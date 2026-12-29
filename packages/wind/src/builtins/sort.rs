@@ -5,13 +5,28 @@
 //! V8 PowerSort and typed-array merge sort kernels over rooted JS values.
 
 use core::cmp::Ordering;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::error::JsError;
 use crate::value::Value;
 
+pub(crate) mod machine;
+
 const K_MIN_GALLOP_WINS: usize = 7;
 const K_MAX_BINARY_INSERTION_SORT_LENGTH: usize = 16;
+const MAX_RUN_STACK: usize = 64;
 const UNUSED_POWER_SLOT: u32 = u32::MAX;
+
+/// Result of one sort comparison, returned in a machine register instead of a multi-word
+/// `Result`. On `Error`, the caller inspects its out-of-band `Option<JsError>` slot.
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderStep {
+    Less = -1,
+    NotLess = 0,
+    Error = 1,
+}
 
 /// Stable sort matching V8's `array-sort.tq` PowerSort comparator order.
 pub(crate) fn power_sort_values<F>(values: &mut Vec<Value>, mut compare: F) -> Result<(), JsError>
@@ -24,15 +39,20 @@ where
         Some((left, right)) => {
             let mut pair = [left, right];
             drive_power_sort(&mut machine, &mut compare, &mut pair)
+        }
     };
     *values = machine.take_values();
     result
+}
+
 fn drive_power_sort<F>(
     machine: &mut machine::PowerSortMachine,
     compare: &mut F,
     pair: &mut [Value; 2],
 ) -> Result<(), JsError>
+where
     F: FnMut(Value, Value) -> Result<Ordering, JsError>,
+{
     loop {
         let less = compare(pair[0], pair[1])? == Ordering::Less;
         if !machine.step_into(less, pair) {
@@ -42,6 +62,7 @@ fn drive_power_sort<F>(
 }
 
 /// Stable merge sort matching V8's `typed-array-sort.tq` comparator order.
+pub(crate) fn merge_sort_values<F>(values: &mut [Value], mut compare: F) -> Result<(), JsError>
 where
     F: FnMut(Value, Value) -> Result<Ordering, JsError>,
 {
@@ -103,7 +124,9 @@ fn binary_insertion_sort<F>(
     start_arg: usize,
     high: usize,
     compare: &mut F,
+) -> bool
 where
+    F: FnMut(Value, Value) -> OrderStep,
 {
     let mut start = if low == start_arg {
         start_arg + 1
@@ -117,6 +140,11 @@ where
         while left < right {
             let middle = left + ((right - left) >> 1);
             let middle_value = values[middle];
+            let order = compare(pivot, middle_value);
+            if order == OrderStep::Error {
+                return false;
+            }
+            if order == OrderStep::Less {
                 right = middle;
             } else {
                 left = middle + 1;
@@ -130,6 +158,7 @@ where
         values[left] = pivot;
         start += 1;
     }
+    true
 }
 
 fn reverse_range(values: &mut [Value], from: usize, to: usize) {
@@ -151,6 +180,71 @@ fn node_power(s1: usize, n1: usize, n2: usize, n: usize) -> u32 {
     let scaled_a = ((a << 30) / n as u64) as u32;
     let scaled_b = ((b << 30) / n as u64) as u32;
     (scaled_a ^ scaled_b).leading_zeros()
+}
+
+/// Sorts unboxed `i32` elements for `(a, b) => a - b` or `b - a` without JS frame overhead.
+/// Uses `i32` order (matching exact `f64` difference) so `i32::MIN - i32::MAX` never overflows.
+#[inline(never)]
+pub(crate) fn sort_i32_numeric(data: &mut [i32], descending: bool) {
+    data.sort_unstable();
+    if descending {
+        data.reverse();
+    }
+}
+
+/// Stably sorts finite `f64` elements for `(a, b) => a - b` or `b - a`, preserving `-0`/`+0`.
+/// Caller guarantees all values are finite so `NaN` and infinity stay on PowerSort like V8.
+#[inline(never)]
+pub(crate) fn sort_f64_numeric(data: &mut [f64], descending: bool) {
+    debug_assert!(data.iter().all(|value| value.is_finite()));
+    data.sort_by(|&left, &right| {
+        let (a, b) = if descending {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        if a < b {
+            Ordering::Less
+        } else if a > b {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    });
+}
+
+/// Sorts boxed `i32` values in place without allocating scratch storage for `PackedValues`.
+/// Every `is_i32` slot with the same value shares identical bits, so unstable sort is exact.
+#[inline(never)]
+pub(crate) fn sort_values_i32_numeric(data: &mut [Value], descending: bool) {
+    debug_assert!(data.iter().all(|value| value.is_i32()));
+    data.sort_unstable_by_key(|left| left.as_i32_unchecked());
+    if descending {
+        data.reverse();
+    }
+}
+
+/// Stably sorts boxed finite numbers in place so `-0`/`+0` order and exact tags stay intact.
+/// Caller rejects holes, non-numbers, `NaN`, and infinities so they keep V8 PowerSort order.
+#[inline(never)]
+pub(crate) fn sort_values_f64_numeric(data: &mut [Value], descending: bool) {
+    debug_assert!(data.iter().all(|value| {
+        value.is_i32() || (value.is_f64() && value.as_f64_unchecked().is_finite())
+    }));
+    data.sort_by(|&left, &right| {
+        let (a, b) = if descending {
+            (right.as_number_unchecked(), left.as_number_unchecked())
+        } else {
+            (left.as_number_unchecked(), right.as_number_unchecked())
+        };
+        if a < b {
+            Ordering::Less
+        } else if a > b {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    });
 }
 
 #[cfg(test)]

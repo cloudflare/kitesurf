@@ -4,12 +4,16 @@
 
 //! BigInt constructor, width functions, and prototype methods wired to `bigint_ops`.
 
+use alloc::format;
+
 use crate::bigint::BigInt;
 
+use super::convert::to_primitive;
 use super::number::{
     BOX_TAG_BIGINT, BuiltinHost, boxed_payload, is_construct_call, set_prototype_none,
     to_integer_arg, to_radix_arg,
 };
+use super::{arg, bigint_ops, err, number_ops, sval, with_roots, Host, R};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
@@ -61,12 +65,16 @@ fn to_bigint_primitive(vm: &mut Vm, value: Value) -> R<BigInt> {
     Err(err(ErrorKind::TypeError, "cannot convert value to BigInt"))
 }
 
+fn to_bigint_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<BigInt> {
+    let primitive = to_primitive(vm, host, value, false)?;
     to_bigint_primitive(vm, primitive)
 }
 
+fn bigint_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if is_construct_call(vm, this, bigint_ctor) {
         return Err(err(ErrorKind::TypeError, "BigInt is not a constructor"));
     }
+    let source = to_primitive(vm, host, arg(args, 0), false)?;
     if source.is_bigint() {
         return Ok(source);
     }
@@ -78,6 +86,7 @@ fn to_bigint_primitive(vm: &mut Vm, value: Value) -> R<BigInt> {
     Ok(alloc_bigint(vm, big))
 }
 
+fn parse_as_n_args(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<(u32, BigInt)> {
     let bits = to_integer_arg(vm, host, arg(args, 0))?;
     if !(0.0..=MAX_SAFE_INTEGER).contains(&bits) {
         return Err(err(
@@ -86,11 +95,13 @@ fn to_bigint_primitive(vm: &mut Vm, value: Value) -> R<BigInt> {
         ));
     }
     let width = bits.min(f64::from(u32::MAX)) as u32;
+    let value = to_bigint_value(vm, host, arg(args, 1))?;
     Ok((width, value))
 }
 
 fn bigint_as_int_n(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -99,6 +110,7 @@ fn bigint_as_int_n(
 
 fn bigint_as_uint_n(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -106,6 +118,7 @@ fn bigint_as_uint_n(
 }
 
 fn wrap_as_n(vm: &mut Vm, host: Host<'_>, args: &[Value], signed: bool) -> R<Value> {
+    let (width, value) = parse_as_n_args(vm, host, args)?;
     let result = if signed {
         bigint_ops::as_int_n(width, &value)?
     } else {
@@ -137,6 +150,7 @@ fn this_bigint(vm: &Vm, this: Value) -> R<BigInt> {
 
 fn bigint_to_string_method(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -223,6 +237,7 @@ pub fn install_bigint_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))

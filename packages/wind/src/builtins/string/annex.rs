@@ -1,10 +1,20 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
 //! Annex B HTML wrapper methods and the `escape`/`unescape` globals.
+
+use alloc::vec::Vec;
 
 use super::extra::uri_global;
 use super::{this_string_id, with_string};
 use crate::builtins::meta::{self, MethodSpec};
+use crate::builtins::uri;
 use crate::builtins::{Host, R, arg, global_fn, to_str};
 use crate::string::{MAX_STRING_UNITS, check_string_limit};
+use crate::value::Value;
+use crate::vm::Vm;
+
 const HTML_TAGS: [(&str, Option<&str>); 13] = [
     ("big", None),
     ("blink", None),
@@ -26,6 +36,8 @@ const QUOTE: u16 = b'"' as u16;
 
 fn push_ascii(out: &mut Vec<u16>, text: &str) {
     out.extend(text.bytes().map(u16::from));
+}
+
 fn push_escaped_attribute(out: &mut Vec<u16>, value: &[u16]) {
     for &unit in value {
         if unit == QUOTE {
@@ -34,6 +46,8 @@ fn push_escaped_attribute(out: &mut Vec<u16>, value: &[u16]) {
             out.push(unit);
         }
     }
+}
+
 fn create_html(tag: &str, attribute: Option<(&str, &[u16])>, content: &[u16]) -> Vec<u16> {
     let mut capacity = content.len().saturating_add(tag.len() * 2 + 5);
     if let Some((name, value)) = attribute {
@@ -77,6 +91,8 @@ fn html_wrapper(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic:
         check_string_limit(units.len(), MAX_STRING_UNITS as usize)?;
         Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
     })
+}
+
 const HTML_METHODS: &[MethodSpec] = &[
     MethodSpec::magic("big", html_wrapper, 1),
     MethodSpec::magic("blink", html_wrapper, 2),
@@ -92,6 +108,7 @@ const HTML_METHODS: &[MethodSpec] = &[
     MethodSpec::magic("fontsize", html_wrapper, 12),
     MethodSpec::magic("link", html_wrapper, 13),
 ];
+
 uri_global!(g_escape, uri::escape_id, "escape");
 uri_global!(g_unescape, uri::unescape_id, "unescape");
 
@@ -99,10 +116,15 @@ uri_global!(g_unescape, uri::unescape_id, "unescape");
 #[inline(never)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>, proto: Value) {
     meta::install_methods(vm, host, proto, HTML_METHODS);
+    let _ = global_fn(vm, "escape", g_escape);
+    let _ = global_fn(vm, "unescape", g_unescape);
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::string::String;
 
     fn u(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()

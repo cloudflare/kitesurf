@@ -5,6 +5,8 @@
 //! `ArraySetLength` (ECMA-262 10.4.2.4), shared by `Object.defineProperty` and
 //! `Reflect.defineProperty`.
 
+use alloc::vec::Vec;
+
 use super::imp::{Desc, OwnEntry, bump_proto, merge_desc, store_entry};
 use crate::atom::Atom;
 use crate::builtins::{R, alloc_dense_values, charge_dense_growth, err, grow_dense_values};
@@ -20,6 +22,7 @@ const CONF: PropertyFlags = PropertyFlags::CONFIGURABLE;
 
 #[rustfmt::skip]
 fn sparse_for_length(vm: &mut Vm, id: ObjectId, len: u32) {
+    let existing = vm.heap.own_elements(id);
     if let Some(e) = existing { if let Some(mut kind) = vm.heap.elements.get_mut(e) { kind.make_sparse(len); } }
     else { let e = vm.heap.alloc_elements(ElementsKind::Empty.into_sparse(len)); let mut h = vm.heap.header(id); h.elements = Some(e); vm.heap.set_header(id, &h); }
     bump_proto(vm, id);
@@ -27,9 +30,19 @@ fn sparse_for_length(vm: &mut Vm, id: ObjectId, len: u32) {
 #[rustfmt::skip]
 pub(super) fn size_array_storage(vm: &mut Vm, id: ObjectId, len: u32) -> R<()> {
     if len > MAX_ARRAY_LEN { sparse_for_length(vm, id, len); return Ok(()); }
+    let elements = match vm.heap.own_elements(id) {
+        Some(e) => e,
+        None => {
             charge_dense_growth(vm, u64::from(len))?;
             let kind = ElementsKind::PackedValues(alloc_dense_values(len as usize)?);
+            let e = vm.heap.alloc_elements(kind);
+            let mut h = vm.heap.header(id);
+            h.elements = Some(e);
+            vm.heap.set_header(id, &h);
+            bump_proto(vm, id);
             return Ok(());
+        }
+    };
     let current = vm.heap.elements.len(elements);
     if len > current { charge_dense_growth(vm, u64::from(len - current))?; }
     if let Some(mut kind) = vm.heap.elements.get_mut(elements) {
@@ -95,11 +108,24 @@ pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, 
         let stop = shrink_stop(vm, id, vm.heap.header(id), new_len);
         let final_len = stop.map_or(new_len, |i| i + 1);
         if final_len != current_len {
+            if let Some(elements) = vm.heap.own_elements(id)
+                && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            {
                 match &mut *kind {
                     ElementsKind::PackedI32(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedF64(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
                     ElementsKind::Sparse(map) => map.shrink(final_len),
+                    ElementsKind::InlineI32 { .. } if final_len == 0 => {
+                        *kind = ElementsKind::Empty;
+                    }
+                    ElementsKind::InlineI32 { len, .. } => {
+                        *len = u32::from(*len).min(final_len) as u8;
+                    }
+                    ElementsKind::InlineValue(_) if final_len == 0 => {
+                        *kind = ElementsKind::Empty;
+                    }
+                    ElementsKind::InlineValue(_) => {}
                     ElementsKind::Empty => {}
                 }
             }

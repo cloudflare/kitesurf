@@ -4,6 +4,8 @@
 
 //! Declarative loader for JavaScript builtin preludes that compile on first use.
 
+use alloc::vec::Vec;
+
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -230,6 +232,7 @@ fn global_value(vm: &mut Vm, name: &str) -> Value {
 }
 
 #[optimize(size)]
+fn cached(vm: &Vm, name: &str) -> Option<Value> {
     if name.is_empty() {
         return None;
     }
@@ -240,6 +243,7 @@ fn global_value(vm: &mut Vm, name: &str) -> Value {
 #[optimize(size)]
 fn store_output(vm: &mut Vm, name: &str, value: Value, hidden: bool) {
     let atom = vm.atoms.intern(name);
+    if hidden || vm.is_hidden_global_atom(atom) {
         vm.declare_hidden(atom, value);
     } else {
         vm.declare_global(atom, value, true);

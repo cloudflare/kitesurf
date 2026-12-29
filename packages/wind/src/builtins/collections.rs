@@ -4,13 +4,24 @@
 
 //! `Map`, `Set`, collection iterators, and ES2025 Set algebra builtins.
 
+mod finalization;
 mod iterable_fast;
+use alloc::vec;
+
 pub(crate) use iterable_fast::plain_array_values;
 #[cfg(test)]
 mod iterable_tests;
+#[cfg(test)]
+mod hashed_tests;
+pub(crate) mod keyed;
 mod set_ops;
 mod shared;
+pub(crate) mod weak;
+#[cfg(test)]
+mod weak_tests;
 
+pub use finalization::run_finalization_cleanup_jobs;
+pub(crate) use iterable_fast::array_fast_path_ok;
 pub(crate) use iterable_fast::string_fast_path_ok;
 pub(crate) use weak::for_each_iterable;
 
@@ -21,78 +32,128 @@ use crate::builtins::meta::{
 use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::{R, arg, ctor, err, make_array_owned, method, with_roots};
 use crate::error::ErrorKind;
+use crate::heap::{Entry, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback_dyn};
+use keyed::{canonical_key, clear, lookup, map_store_obj, next_entry, remove, set_add_obj, size};
 use set_ops::{capture_set_ops, set_op_dispatch};
 use weak::{
+    ACCESSOR_FLAGS, HIDDEN_ITER_PROTO, Host, MAP_ENTRIES, MAP_KEYS, MAP_VALUES, METHOD_FLAGS,
+    SET_ENTRIES, SET_VALUES, bool_value, can_be_held_weakly, create_shaped_proto, ctor_proto,
+    global_proto, hidden_slot_atom, is_callable_value, require_new, set_proto_entry,
+    this_object_payload, this_payload, weak_map_get_value, weak_map_key_error, weak_map_store,
 };
 
+type MapEntry = (Value, Value);
+
+fn has_entry<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
+    lookup::<E>(vm, payload, key).is_some()
 }
 
+fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
+    weak::alloc_payload_object(vm, ObjectKind::Map, proto, 0)
+}
+
+fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
+    if data.is_empty() && data.entries().is_empty() {
+        return weak::alloc_payload_object(vm, ObjectKind::Set, proto, 0);
+    }
+    let raw = vm.heap.sets.alloc_raw(data);
+    vm.heap.notice_buffers();
     weak::alloc_payload_object(vm, ObjectKind::Set, proto, raw)
 }
 
 fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "Map")?;
     let proto = ctor_proto(vm, host, this, "Map")?;
+    let iterable = arg(args, 0);
+    if iterable.is_undefined() || iterable.is_null() {
+        return Ok(alloc_map_instance(vm, proto));
+    }
     let base = vm.enter_roots();
+    let map = alloc_map_instance(vm, proto);
     vm.root_temp(map);
+    let outcome = iterable_fast::fill_map(vm, host, map, proto, iterable, map_set);
     vm.exit_roots(base);
+    outcome.map(|()| map)
 }
 
 fn set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "Set")?;
     let proto = ctor_proto(vm, host, this, "Set")?;
+    let iterable = arg(args, 0);
+    if iterable.is_undefined() || iterable.is_null() {
+        return Ok(alloc_set_instance(vm, proto, SetData::default()));
+    }
     let base = vm.enter_roots();
+    let set = alloc_set_instance(vm, proto, SetData::default());
     vm.root_temp(set);
+    let outcome = iterable_fast::fill_set(vm, host, set, proto, iterable, set_add);
     vm.exit_roots(base);
+    outcome.map(|()| set)
 }
 
 #[rustfmt::skip]
 fn map_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "get Map.prototype.size")?;
+    Ok(Value::from_i32(size::<MapEntry>(vm, p) as i32))
 }
 
 #[rustfmt::skip]
 fn set_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Set, "get Set.prototype.size")?;
+    Ok(Value::from_i32(size::<Value>(vm, p) as i32))
 }
 
+fn map_value(vm: &mut Vm, p: u32, key: Value) -> Option<Value> {
+    lookup::<MapEntry>(vm, p, key).map(|(_, value)| value)
 }
 
 #[rustfmt::skip]
 fn map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.get")?;
+    Ok(map_value(vm, p, arg(args, 0)).unwrap_or(Value::UNDEFINED))
 }
 
 fn map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (id, p) = this_object_payload(vm, this, ObjectKind::Map, "Map.prototype.set")?;
+    map_store_obj(vm, id, p, arg(args, 0), arg(args, 1));
     Ok(this)
 }
 
 fn map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.has")?;
+    Ok(bool_value(has_entry::<MapEntry>(vm, p, arg(args, 0))))
 }
 
 fn map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.delete")?;
+    Ok(bool_value(remove::<MapEntry>(vm, p, arg(args, 0))))
 }
 
 fn map_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.clear")?;
+    clear::<MapEntry>(vm, p);
     Ok(Value::UNDEFINED)
 }
 
 #[rustfmt::skip]
 fn map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (id, p) = this_object_payload(vm, this, ObjectKind::Map, "Map.prototype.getOrInsert")?;
     let key = canonical_key(arg(args, 0)); let value = arg(args, 1);
+    if let Some(found) = map_value(vm, p, key) { return Ok(found); }
+    map_store_obj(vm, id, p, key, value); Ok(value)
 }
 
 #[rustfmt::skip]
 fn map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (id, p) = this_object_payload(vm, this, ObjectKind::Map, "Map.prototype.getOrInsertComputed")?;
     let callback = arg(args, 1);
     if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
     let key = canonical_key(arg(args, 0));
+    if let Some(found) = map_value(vm, p, key) { return Ok(found); }
+    with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); let fresh = vm.heap.header(id).payload as u32; map_store_obj(vm, id, fresh, key, value); Ok(value) })
 }
 
 #[rustfmt::skip]
@@ -101,6 +162,7 @@ fn weak_map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]
     let key = arg(args, 0); let value = arg(args, 1);
     if !can_be_held_weakly(vm, key) { return Err(weak_map_key_error()); }
     if let Some(found) = weak_map_get_value(vm, p, key) { return Ok(found); }
+    weak_map_store(vm, p, key, value); Ok(value)
 }
 
 #[rustfmt::skip]
@@ -110,30 +172,45 @@ fn weak_map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, arg
     if !can_be_held_weakly(vm, key) { return Err(weak_map_key_error()); }
     if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
     if let Some(found) = weak_map_get_value(vm, p, key) { return Ok(found); }
+    with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); weak_map_store(vm, p, key, value); Ok(value) })
 }
 
 fn set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (id, p) = this_object_payload(vm, this, ObjectKind::Set, "Set.prototype.add")?;
+    set_add_obj(vm, id, p, arg(args, 0));
     Ok(this)
 }
 
 fn set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Set, "Set.prototype.has")?;
+    Ok(bool_value(has_entry::<Value>(vm, p, arg(args, 0))))
 }
 
 fn set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Set, "Set.prototype.delete")?;
+    Ok(bool_value(remove::<Value>(vm, p, arg(args, 0))))
 }
 
 fn set_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let p = this_payload(vm, this, ObjectKind::Set, "Set.prototype.clear")?;
+    clear::<Value>(vm, p);
     Ok(Value::UNDEFINED)
 }
 
+fn collection_for_each(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    args: &[Value],
+    kind: ObjectKind,
+) -> R<Value> {
     let method = match kind {
         ObjectKind::Map => "Map.prototype.forEach",
         _ => "Set.prototype.forEach",
+    };
     let payload = this_payload(vm, this, kind, method)?;
     let callback = arg(args, 0);
+    crate::builtins::array::require_callable(vm, callback)?;
     with_callback_dyn(
         vm,
         host,
@@ -158,29 +235,59 @@ fn set_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value
 }
 
 fn map_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    collection_for_each(vm, host, this, args, ObjectKind::Map)
 }
 
 fn set_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    collection_for_each(vm, host, this, args, ObjectKind::Set)
 }
 
+const ITERATOR_TARGET: u8 = 0;
+const ITERATOR_POSITION: u8 = 1;
+
+/// Creates an iterator over `target`. It has no shape, so the slots of the object itself are
+/// free for its state, and no other object has `kind` in its header.
+fn create_iterator(vm: &mut Vm, target: Value, kind: u32) -> Value {
+    let ids = if kind <= MAP_ENTRIES {
+        vm.intrinsics.map_iterator
+    } else {
+        vm.intrinsics.set_iterator
+    };
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::DICT;
+    header.aux = vm.heap.dicts.alloc_raw(DictObject::new());
+    header.proto = ids.proto;
     header.aux_u32 = kind;
+    let id = vm.rooted_alloc_object(SlabClass::Class1, header);
+    vm.heap.set_inline_value(id, ITERATOR_TARGET, target);
+    let start = Value::from_i32(0);
+    vm.heap.set_inline_value(id, ITERATOR_POSITION, start);
+    Value::from_object(id)
 }
 
+pub(crate) fn map_keys(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map.prototype.keys")?;
+    Ok(create_iterator(vm, this, MAP_KEYS))
 }
 
+pub(crate) fn map_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map.prototype.values")?;
+    Ok(create_iterator(vm, this, MAP_VALUES))
 }
 
+fn map_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map.prototype.entries")?;
+    Ok(create_iterator(vm, this, MAP_ENTRIES))
 }
 
+fn set_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Set, "Set.prototype.values")?;
+    Ok(create_iterator(vm, this, SET_VALUES))
 }
 
+pub(crate) fn set_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Set, "Set.prototype.entries")?;
+    Ok(create_iterator(vm, this, SET_ENTRIES))
 }
 
 #[derive(Clone, Copy)]
@@ -227,26 +334,51 @@ impl IterKind {
 
 fn collection_step(vm: &mut Vm, this: Value, iter: IterKind) -> R<Option<Value>> {
     let incompatible = || err(ErrorKind::TypeError, iter.message());
+    let id = this.as_object().ok_or_else(incompatible)?;
     let header = vm.heap.header(id);
     let kind = header.aux_u32;
     if header.kind != ObjectKind::Ordinary || !iter.range().contains(&kind) {
+        return Err(incompatible());
+    }
+    let position = vm.heap.inline_value(id, ITERATOR_POSITION);
+    let Some(position) = position.as_f64() else {
+        return Ok(None);
     };
+    let target = vm.heap.inline_value(id, ITERATOR_TARGET);
+    let target = target.as_object().ok_or_else(incompatible)?;
+    let payload = vm.heap.header(target).payload as u32;
+    let mut cursor = position as u64;
     let item = iter.item(vm, payload, &mut cursor, kind);
+    // An exhausted iterator stays done even when the collection grows again afterwards,
+    // so it keeps no position at all.
+    let position = item.map_or(Value::UNDEFINED, |_| Value::from_number(cursor as f64));
+    vm.heap.set_inline_value(id, ITERATOR_POSITION, position);
+    Ok(item)
 }
 
+/// Advances a Map iterator and returns its next value, or `None` at the end.
+pub(crate) fn map_iterator_step(vm: &mut Vm, this: Value) -> R<Option<Value>> {
     collection_step(vm, this, IterKind::Map)
 }
 
+/// Advances a Set iterator and returns its next value, or `None` at the end.
+pub(crate) fn set_iterator_step(vm: &mut Vm, this: Value) -> R<Option<Value>> {
     collection_step(vm, this, IterKind::Set)
 }
 
 fn iter_next(vm: &mut Vm, this: Value, iter: IterKind) -> R<Value> {
     let item = collection_step(vm, this, iter)?;
+    crate::vm::make_iter_result(vm, item.unwrap_or(Value::UNDEFINED), item.is_none())
+}
+
 fn map_iter_next(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     iter_next(vm, this, IterKind::Map)
 }
 
+fn set_iter_next(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     iter_next(vm, this, IterKind::Set)
+}
+
 fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let items = arg(args, 0);
     let callback = arg(args, 1);
@@ -261,6 +393,7 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
         .map_proto
         .ok_or_else(|| err(ErrorKind::InternalError, "Map prototype missing"))?;
     let base = vm.enter_roots();
+    let map_value = alloc_map_instance(vm, proto);
     vm.root_temp(map_value);
     let outcome = (|| -> R<()> {
         let Some(map_id) = map_value.as_object() else {
@@ -280,6 +413,7 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
             vm.root_temp(item);
             vm.root_temp(mapped);
             vm.root_temp(key);
+            let result = group_into_map(vm, host, map_id, key, item);
             vm.exit_roots(inner);
             result
         })
@@ -288,10 +422,19 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
     outcome.map(|()| map_value)
 }
 
+fn group_into_map(vm: &mut Vm, host: Host<'_>, map_id: ObjectId, key: Value, item: Value) -> R<()> {
+    let payload = vm.heap.header(map_id).payload as u32;
+    if let Some(group) = map_value(vm, payload, key)
+        && let Some(group_id) = group
             .as_object()
             .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Array)
+    {
+        let length = crate::builtins::array_len(vm, group_id);
+        let _ = set_element(vm, host, group, Value::from_i32(length as i32), item, false)?;
+        return Ok(());
     }
     let group = make_array_owned(vm, vec![item])?;
+    map_store_obj(vm, map_id, payload, key, group);
     Ok(())
 }
 
@@ -356,7 +499,9 @@ fn install_proto(
     let native = Value::from_object(native_id);
     for &name in names {
         let atom = vm.atoms.intern(name);
+        set_proto_entry(vm, proto, atom, METHOD_FLAGS, native);
     }
+    set_proto_entry(vm, proto, symbol, METHOD_FLAGS, native);
     let get_name = "get size";
     let get_atom = vm.atoms.intern(get_name);
     let Some(getter_id) =
@@ -366,13 +511,16 @@ fn install_proto(
     };
     let getter = Value::from_object(getter_id);
     let atom = vm.atoms.intern("size");
+    set_proto_entry(vm, proto, atom, ACCESSOR_FLAGS, getter);
     let hidden = hidden_slot_atom(vm, HIDDEN_ITER_PROTO);
+    set_proto_entry(
         vm,
         proto,
         hidden,
         crate::shape::PropertyFlags::NONE,
         Value::from_object(hidden_proto),
     );
+    set_proto_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
 }
 
 #[rustfmt::skip]
@@ -400,6 +548,7 @@ fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str
     else {
         return;
     };
+    set_proto_entry(vm, proto, crate::atom::Atom::NEXT, METHOD_FLAGS, Value::from_object(native_id));
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let tag_value = crate::builtins::sval(vm, tag);
     let _ = crate::builtins::object::define_data(
@@ -427,9 +576,11 @@ fn install_all(vm: &mut Vm) {
         .and_then(Value::as_object);
     let symbol = Atom::from_symbol(sym);
     for (index, &(name, ctor_fn)) in COLLECTION_CTORS.iter().enumerate() {
+        let proto = create_shaped_proto(vm, object_proto);
         vm.root_temp(Value::from_object(proto));
         let ctor_value = ctor(vm, &mut host, name, ctor_fn, Some(proto));
         vm.root_temp(ctor_value);
+        let iter_proto = create_shaped_proto(vm, iterator_proto.or(object_proto));
         vm.root_temp(Value::from_object(iter_proto));
         install_proto(vm, &mut host, proto, ctor_value, index, symbol, iter_proto);
         install_species(vm, ctor_value, proto);
@@ -438,6 +589,7 @@ fn install_all(vm: &mut Vm) {
         let proto_value = Value::from_object(proto);
         if index == 0 {
             vm.intrinsics.map_proto = Some(proto);
+            vm.intrinsics.map_ctor = ctor_value.as_object();
             vm.intrinsics.map_iterator = ids;
             vm.intrinsics.map_entries = crate::builtins::object::own_entry(vm, proto, symbol)
                 .and_then(|entry| entry.value.as_object());
@@ -446,7 +598,10 @@ fn install_all(vm: &mut Vm) {
             method(vm, &mut host, ctor_value, "groupBy", map_group_by);
         } else {
             vm.intrinsics.set_proto = Some(proto);
+            vm.intrinsics.set_ctor = ctor_value.as_object();
             vm.intrinsics.set_iterator = ids;
+            vm.intrinsics.set_values = crate::builtins::object::own_entry(vm, proto, symbol)
+                .and_then(|entry| entry.value.as_object());
         }
     }
     weak::install(vm, &mut host);
@@ -469,6 +624,7 @@ pub fn install_collections_builtins(vm: &mut Vm) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::{String, ToString};
     use crate::realm::Realm;
 
     #[rustfmt::skip]

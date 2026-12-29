@@ -4,16 +4,33 @@
 
 //! `Intl.PluralRules` selection and resolved options.
 
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::super::formatter::{self, choice, locale_matcher, state_fields};
+use super::super::number_format::decimal::Limits;
+use super::super::parts::constant;
 use super::super::{
     BRAND_PLURAL_RULES, Host, LocaleId, Receiver, ResolvedOptions, add_method,
     canonicalize_locale_list, finish_instance, get_option_number, install_intl_class, join_fields,
     make_array_owned, options_object, parsed_locale, requested_parts, split_fields, with_receiver,
 };
+use super::plural_data::{Rules, range_table, select_range};
+use super::plural_operands::PluralOptions;
 use crate::builtins::{R, arg, err, sval, to_num, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
+
+/// What the constructor found out. `compact_display` is empty without compact notation.
+/// The text of all this is the state of the object.
+struct Config {
+    locale: String,
+    kind: &'static str,
+    compact_display: &'static str,
+    options: PluralOptions,
+}
 
 state_fields!(Config {
     locale: String = locale, kind: &'static str = kind,
@@ -33,7 +50,42 @@ state_fields!(Config {
             min_int, min_frac, max_frac, min_sig, max_sig, increment, mode, priority, trailing_zero
         },
         compact_auto
+    }
 });
+
+/// Everything that `select` needs. The rules of a language are text, and to find and split that
+/// text takes longer than to apply the rules.
+struct PluralRules {
+    config: Config,
+    locale: Rc<LocaleId>,
+    rules: Rules,
+    ranges: &'static [u8],
+}
+
+impl PluralRules {
+    fn read(state: &str) -> Self {
+        let config = Config::decode(state);
+        let locale = parsed_locale(&config.locale);
+        let region = locale.region.as_deref().unwrap_or("");
+        Self {
+            rules: Rules::new(&locale.language, region, config.kind == "ordinal"),
+            ranges: range_table(&locale.language),
+            config,
+            locale,
+        }
+    }
+
+    fn of(vm: &mut Vm, host: Host<'_>, this: Value) -> R<Rc<Self>> {
+        formatter::resolved(vm, host, this, BRAND_PLURAL_RULES, Self::read)
+    }
+
+    fn select(&self, number: f64) -> &'static str {
+        self.config
+            .options
+            .select(&self.rules, &self.locale, number)
+    }
+}
+
 fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_receiver(
         vm,
@@ -50,6 +102,10 @@ fn plural_rules_init(vm: &mut Vm, host: Host<'_>, receiver: Receiver, args: &[Va
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
     locale_matcher(vm, host, options)?;
+    let kind = choice(vm, host, options, "type", &["cardinal", "ordinal"])?.unwrap_or("cardinal");
+    let notation = choice(vm, host, options, "notation", formatter::NOTATIONS)?;
+    let notation = notation.unwrap_or("standard");
+    let compact_display = choice(vm, host, options, "compactDisplay", &["short", "long"])?;
     let min_int = get_option_number(vm, host, options, "minimumIntegerDigits", 1.0, 21.0)?
         .map_or(1, |v| v as u32);
     let min_frac_option =
@@ -60,22 +116,73 @@ fn plural_rules_init(vm: &mut Vm, host: Host<'_>, receiver: Receiver, args: &[Va
     let max_frac = max_frac_option.map_or(3, |v| v as u32);
     let min_sig = get_option_number(vm, host, options, "minimumSignificantDigits", 1.0, 21.0)?;
     let max_sig = get_option_number(vm, host, options, "maximumSignificantDigits", 1.0, 21.0)?;
+    let increment = get_option_number(vm, host, options, "roundingIncrement", 1.0, 5000.0)?
+        .map_or(1, |v| v as u32);
+    let mode = choice(vm, host, options, "roundingMode", formatter::ROUNDING_MODES)?;
+    let priorities = formatter::ROUNDING_PRIORITIES;
+    let priority = choice(vm, host, options, "roundingPriority", priorities)?.unwrap_or("auto");
+    let trailing_zeros = formatter::TRAILING_ZEROS;
+    let trailing_zero = choice(vm, host, options, "trailingZeroDisplay", trailing_zeros)?;
     if max_frac < min_frac {
         return Err(err(ErrorKind::RangeError, "invalid fraction digits"));
     }
+    let has_significant = min_sig.is_some() || max_sig.is_some();
     let has_fraction = min_frac_option.is_some() || max_frac_option.is_some();
+    let compact_auto =
+        notation == "compact" && !has_significant && !has_fraction && priority == "auto";
+    let (min_sig, max_sig) = if has_significant {
+        (
+            min_sig.unwrap_or(1.0) as u32,
+            max_sig.unwrap_or(21.0) as u32,
         )
+    } else if compact_auto {
+        (1, 2)
+    } else if priority != "auto" {
+        (1, 21)
     } else {
         (0, 0)
     };
+    if max_sig < min_sig {
+        return Err(err(ErrorKind::RangeError, "invalid significant digits"));
     }
     let parsed = requested_parts(&locales);
+    let config = Config {
+        locale: super::super::resolved_locale_id(&parsed).to_string(),
+        kind,
+        compact_display: match notation {
+            "compact" => compact_display.unwrap_or("short"),
+            _ => "",
+        },
+        options: PluralOptions {
+            notation,
+            limits: Limits {
+                min_int,
+                min_frac,
+                max_frac,
+                min_sig,
+                max_sig,
+                increment,
+                mode: mode.unwrap_or("halfExpand"),
+                priority: if compact_auto {
+                    "morePrecision"
+                } else {
+                    priority
+                },
+                trailing_zero: trailing_zero.unwrap_or("auto"),
+            },
+            compact_auto,
+        },
+    };
+    finish_instance(vm, receiver, BRAND_PLURAL_RULES, &config.encode())
 }
 
 fn plural_select_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let plural = PluralRules::of(vm, host, this)?;
     let number = to_num(vm, host, arg(args, 0))?;
+    Ok(constant(vm, plural.select(number)))
 }
 fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let plural = PluralRules::of(vm, host, this)?;
     let start_value = arg(args, 0);
     let end_value = arg(args, 1);
     if start_value.is_undefined() || end_value.is_undefined() {
@@ -86,22 +193,31 @@ fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value])
     if start.is_nan() || end.is_nan() {
         return Err(err(ErrorKind::RangeError, "selectRange cannot accept NaN"));
     }
+    let category = select_range(plural.ranges, plural.select(start), plural.select(end));
+    Ok(constant(vm, category))
 }
 fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let plural = PluralRules::of(vm, host, this)?;
+    let config = &plural.config;
+    let limits = &config.options.limits;
     with_roots(vm, |vm| {
         let out = ResolvedOptions::new(vm);
         out.text(vm, "locale", &config.locale)?;
         out.text(vm, "type", config.kind)?;
         out.text(vm, "notation", config.options.notation)?;
+        if !config.compact_display.is_empty() {
             out.text(vm, "compactDisplay", config.compact_display)?;
         }
         out.number(vm, "minimumIntegerDigits", limits.min_int)?;
+        if limits.min_sig > 0 {
             out.number(vm, "minimumSignificantDigits", limits.min_sig)?;
             out.number(vm, "maximumSignificantDigits", limits.max_sig)?;
         } else {
             out.number(vm, "minimumFractionDigits", limits.min_frac)?;
             out.number(vm, "maximumFractionDigits", limits.max_frac)?;
         }
+        let mut values = Vec::new();
+        for category in plural.rules.categories() {
             let value = sval(vm, category);
             vm.root_temp(value);
             values.push(value);
@@ -127,6 +243,8 @@ pub(in super::super) fn install_plural_rules(vm: &mut Vm, intl: Value) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

@@ -7,10 +7,14 @@
 #[path = "base64_hex.rs"]
 mod base64_hex;
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::bigint::BigInt;
 
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
+use crate::builtins::convert::to_primitive;
 use crate::builtins::meta::{install_builtin_ctor, install_magic_getters, install_prop_table};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, TypedElement};
@@ -19,13 +23,18 @@ use crate::builtins::{R, alloc_proto, arg, to_bool, to_num, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, SlabClass, TypedArrayData};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::DictObject;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
 
 /// `TypedArrayData::kind` sentinel stored by DataView instances.
 pub(super) const VIEW_KIND: u8 = u8::MAX;
+/// Packed high-payload kind nibble for plain zero-offset mutable local DataViews.
+/// Sits above `TYPED_FLOAT64` (`8`) so `typed_get_fast` and `typed_set_fast` ignore it.
+pub(crate) const FAST_DATA_VIEW: u32 = 0xF;
 /// NativeFn payload tag prefix for the twelve TypedArray constructors.
+pub(crate) const TAG_TA: u64 = 0x100;
 /// NativeFn payload tag for the ArrayBuffer constructor.
 pub(super) const TAG_AB: u64 = 0x201;
 /// NativeFn payload tag for the SharedArrayBuffer constructor.
@@ -33,9 +42,15 @@ pub(super) const TAG_SAB: u64 = 0x202;
 /// NativeFn payload tag for the DataView constructor.
 pub(super) const TAG_DV: u64 = 0x203;
 
+pub(crate) const AB_RESIZABLE: u16 = 1 << 8;
+pub(crate) const AB_SHARED: u16 = 1 << 9;
+pub(crate) const AB_GROWABLE: u16 = 1 << 10;
+pub(crate) const VIEW_TRACKING: u16 = 1 << 11;
 pub(crate) const VIEW_OOB: u16 = 1 << 12;
+pub(super) const AB_IMMUTABLE: u16 = 1 << 13;
 
 pub use super::external::*;
+use super::bytes::{alloc_ta_from_bytes, copy_bytes, load_element};
 pub(super) use super::external::{external_buffer_call, external_typed_call};
 pub(crate) use super::external::{external_atomic_read, external_atomic_write, sync_view_buffer};
 
@@ -84,6 +99,7 @@ pub(crate) fn buffer_ref(vm: &Vm, id: ObjectId) -> R<&ArrayBufferData> {
 pub(crate) fn buffer_mut(
     vm: &mut Vm,
     id: ObjectId,
+) -> R<impl core::ops::DerefMut<Target = ArrayBufferData> + '_> {
     if vm.heap.kind_of(id) != ObjectKind::ArrayBuffer {
         return Err(te("receiver has no ArrayBuffer data"));
     }
@@ -153,9 +169,13 @@ pub(super) fn alloc_immutable_buffer_parts(
     vm.heap.set_header(id, &header);
     id
 }
+/// Allocates a zero-filled ArrayBuffer object via fallible zeroed allocation so fresh Wasm
+/// pages skip redundant clearing while OOM still throws a JavaScript `RangeError`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn alloc_buffer(
     vm: &mut Vm,
+    host: HostRef<'_>,
     len: u32,
     max: u32,
     resizable: bool,
@@ -163,6 +183,21 @@ pub(super) fn alloc_buffer(
     growable: bool,
     proto: Option<ObjectId>,
 ) -> R<ObjectId> {
+    if len > crate::heap::data::MAX_ARRAY_BUFFER_BYTES {
+        return Err(re("ArrayBuffer allocation failed"));
+    }
+    if (len as usize) >= crate::heap::data::LAZY_BUFFER_MIN {
+        let raw = super::bytes::alloc_lazy_buffer_slot(vm, host, len, shared, proto)?;
+        return Ok(alloc_buffer_header(
+            vm, raw, max, resizable, shared, growable, proto,
+        ));
+    }
+    if (len as usize) >= 128 * 1024 {
+        vm.heap.ensure_room_below(len as usize);
+    }
+    let bytes = crate::heap::try_alloc_zeroed_bytes(len as usize)
+        .ok_or_else(|| re("ArrayBuffer allocation failed"))?;
+    debug_assert!(bytes.iter().all(|&byte| byte == 0));
     Ok(alloc_buffer_parts(
         vm, bytes, max, resizable, shared, growable, proto,
     ))
@@ -178,7 +213,53 @@ pub(super) fn alloc_view(
 ) -> ObjectId {
     alloc_view_flags(vm, buf, byte_offset, length, kind, proto, 0)
 }
+/// Packs the arena slot in the low 32 bits and `(data << 4) | tag` in the high 32 bits for
+/// fixed, mutable, zero-offset full-buffer local views so hot accesses need one bounds check.
+pub(crate) fn pack_typed_payload(
+    vm: &Vm,
+    buf: ObjectId,
+    raw: u32,
+    byte_offset: u32,
+    length: u32,
+    kind: u8,
+) -> u64 {
+    let low = u64::from(raw);
+    let (tag, expected_bytes) = if kind <= crate::realm::TYPED_FLOAT64 {
+        let Some(elem_size) = Kind::from_code(kind).map(Kind::elem_size) else {
+            return low;
+        };
+        (
+            u32::from(kind),
+            Some(u64::from(length) * u64::from(elem_size)),
+        )
+    } else if kind == VIEW_KIND {
+        (FAST_DATA_VIEW, None)
+    } else {
+        return low;
+    };
+    let buf_header = vm.heap.header(buf);
+    let data = buf_header.payload as u32;
+    let blocked = if kind == VIEW_KIND {
+        AB_RESIZABLE | AB_GROWABLE | AB_IMMUTABLE | AB_SHARED
+    } else {
+        AB_RESIZABLE | AB_GROWABLE | AB_IMMUTABLE
+    };
+    let plain = byte_offset == 0
+        && data != 0
+        && data < (1 << 28)
+        && buf_header.flags & blocked == 0
         && (!vm.heap.external.has_host_objects() || vm.heap.external.buffer(data).is_none())
+        && vm.heap.array_buffers.get_raw(data).is_some_and(|buffer| {
+            !buffer.is_detached()
+                && expected_bytes.is_none_or(|expected| buffer.len() as u64 == expected)
+        });
+    if !plain {
+        return low;
+    }
+    let fast = (data << 4) | tag;
+    low | (u64::from(fast) << 32)
+}
+
 pub(super) fn alloc_view_flags(
     vm: &mut Vm,
     buf: ObjectId,
@@ -188,14 +269,17 @@ pub(super) fn alloc_view_flags(
     proto: Option<ObjectId>,
     extra_flags: u16,
 ) -> ObjectId {
+    let data = vm.heap.header(buf).payload as u32;
     let raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData {
         buffer: Some(buf),
         byte_offset,
         length,
         kind,
+        data,
     });
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;
+    header.payload = pack_typed_payload(vm, buf, raw, byte_offset, length, kind);
     header.aux_u32 = length;
     header.flags |= extra_flags;
     let view = vm.rooted_alloc_object(SlabClass::Class0, header);
@@ -399,6 +483,11 @@ pub(super) fn species_constructor(
 #[inline(never)]
 pub(super) fn to_trunc(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<f64> {
     let number = to_num(vm, host, value)?;
+    Ok(if number.is_nan() {
+        0.0
+    } else {
+        math::trunc(number)
+    })
 }
 /// Truncates a numeric conversion and rejects values outside `0..=max`.
 #[inline(never)]
@@ -443,6 +532,13 @@ pub(super) fn to_typed_array_length(vm: &mut Vm, host: HostRef<'_>, value: Value
     Ok(trunc as u32)
 }
 /// Normalizes a relative slice/fill index into `0..=len`.
+pub(super) fn norm_rel(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    value: Value,
+    len: u32,
+    default: u32,
+) -> R<u32> {
     if value.is_undefined() {
         return Ok(default);
     }
@@ -458,6 +554,12 @@ pub(super) fn to_typed_array_length(vm: &mut Vm, host: HostRef<'_>, value: Value
     Ok(index as u32)
 }
 /// Resolves a possibly negative index for `at`/`with`; `None` when out of range.
+pub(super) fn relative_index(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    value: Value,
+    len: u32,
+) -> R<Option<u32>> {
     let trunc = to_trunc(vm, host, value)?;
     let limit = f64::from(len);
     let index = if trunc < 0.0 { limit + trunc } else { trunc };
@@ -467,6 +569,7 @@ pub(super) fn to_typed_array_length(vm: &mut Vm, host: HostRef<'_>, value: Value
     Ok(Some(index as u32))
 }
 /// Resolves the starting index for `lastIndexOf`.
+pub(super) fn from_end(vm: &mut Vm, host: HostRef<'_>, value: Value, len: u32) -> R<Option<u32>> {
     let trunc = to_trunc(vm, host, value)?;
     let limit = f64::from(len);
     if trunc < 0.0 {
@@ -501,7 +604,14 @@ fn bigint_element(kind: Kind, big: &BigInt) -> TypedElement {
 }
 
 /// Converts a JS value into a typed array element of `kind`.
+pub(super) fn value_to_element(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    kind: Kind,
+    value: Value,
+) -> R<TypedElement> {
     if kind.is_bigint() {
+        let primitive = to_primitive(vm, host, value, false)?;
         if let Some(id) = primitive.as_bigint() {
             let big = vm.heap.bigint(id).ok_or_else(|| te("invalid BigInt"))?;
             return Ok(bigint_element(kind, big));
@@ -528,6 +638,7 @@ fn bigint_element(kind: Kind, big: &BigInt) -> TypedElement {
 
 /// Converts a value with ECMAScript `ToLength` semantics into a `u64`.
 #[inline(never)]
+pub(super) fn to_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> {
     let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 {
         return Ok(0);
@@ -536,6 +647,7 @@ fn bigint_element(kind: Kind, big: &BigInt) -> TypedElement {
     if number >= max {
         return Ok(9_007_199_254_740_991);
     }
+    Ok(math::trunc(number) as u64)
 }
 /// Converts one typed array element back into a JS value.
 pub(crate) fn element_to_value(vm: &mut Vm, kind: Kind, element: TypedElement) -> R<Value> {
@@ -713,6 +825,7 @@ pub(super) fn ta_field_getter(
 
 pub(super) fn ta_at(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
+    let Some(index) = relative_index(vm, host, arg(args, 0), parts.view.length)? else {
         return Ok(Value::UNDEFINED);
     };
     super::get_iter_value(vm, host, this, index)
@@ -721,6 +834,8 @@ pub(super) fn ta_at(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value])
 pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
+    let start = norm_rel(vm, host, arg(args, 0), len, 0)?;
+    let end = norm_rel(vm, host, arg(args, 1), len, len)?.max(start);
     let count = end - start;
     let result = super::species_create(
         vm,
@@ -751,6 +866,7 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
             current.buf == result_parts.buf && src_start < dst_start && dst_start < src_end;
         if copies_forward {
             let mut data = buffer_mut(vm, result_parts.buf)?;
+            if let Some(bytes) = data.committed_mut()
                 && src_end <= bytes.len()
                 && dst_start + byte_len <= bytes.len()
             {
@@ -760,6 +876,15 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
                 return Ok(result);
             }
         } else {
+            super::bytes::copy_between(
+                vm,
+                host,
+                current.buf,
+                src_start,
+                result_parts.buf,
+                dst_start,
+                byte_len,
+            )?;
             return Ok(result);
         }
     }
@@ -772,6 +897,7 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
                 continue;
             };
             vm.root_temp(value);
+            super::set_result_element(vm, host, result, offset, value)?;
         }
         Ok(result)
     })
@@ -798,6 +924,19 @@ pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
         return Ok(this);
     }
     vm.charge_work(u64::from(end - start))?;
+    let (kind, offset) = {
+        let data = buffer_ref(vm, current.buf)?;
+        let (kind, offset, _) = ops::checked_view(data, &current.view)?;
+        (kind, offset)
+    };
+    let raw = ops::element_to_bits(kind, element)?;
+    if raw != 0 {
+        let byte_end = offset + end as usize * kind.elem_size() as usize;
+        let slot = vm.heap.header(current.buf).payload as u32;
+        if !vm.heap.commit_array_buffer(slot, byte_end) {
+            return Err(re("ArrayBuffer allocation failed"));
+        }
+    }
     let mut data = buffer_mut(vm, current.buf)?;
     ops::fill(&mut data, &current.view, start, end, element)?;
     Ok(this)
@@ -806,6 +945,15 @@ pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
 pub(super) fn ta_reverse(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let parts = ta_checked_write(vm, this)?;
     vm.charge_work(u64::from(parts.view.length))?;
+    let offset = parts.view.byte_offset as usize;
+    let committed = buffer_ref(vm, parts.buf)?.committed_len();
+    if parts.view.length >= 2 && offset < committed {
+        let byte_end = offset + parts.view.length as usize * parts.kind.elem_size() as usize;
+        let slot = vm.heap.header(parts.buf).payload as u32;
+        if !vm.heap.commit_array_buffer(slot, byte_end) {
+            return Err(re("ArrayBuffer allocation failed"));
+        }
+    }
     ops::reverse(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
     Ok(this)
 }

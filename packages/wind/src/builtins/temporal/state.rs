@@ -5,6 +5,9 @@
 //! Serialized state and BigInt helpers for Temporal instances.
 
 use core::str::FromStr;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use temporal_rs::{Calendar, Duration, Instant, TimeZone, ZonedDateTime};
 

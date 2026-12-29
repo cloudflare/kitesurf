@@ -7,9 +7,12 @@
 pub mod view;
 
 mod buffer;
+pub(crate) mod bytes;
 mod construct;
 mod external;
 mod methods;
+use alloc::vec::Vec;
+
 use buffer::*;
 use methods::*;
 
@@ -124,6 +127,7 @@ fn run_reduce(
     } else {
         get_iter_value(vm, host, this, if reverse { len - 1 } else { 0 })?
     };
+    let step_base = vm.heap.roots.len();
     vm.root_temp(acc);
     let iter_roots = vm.heap.roots.len() - 1;
     let limit = if reverse { -1 } else { i64::from(len) };
@@ -135,6 +139,7 @@ fn run_reduce(
         vm.root_temp(value);
         let key = Value::from_number(f64::from(k));
         let next = vm.call_value(callback, Value::UNDEFINED, &[acc, value, key, this], host)?;
+        vm.heap.roots.truncate(step_base);
         vm.root_temp(next);
         acc = next;
         index += step;
@@ -157,7 +162,9 @@ fn run_predicate(
     } else {
         (0, i64::from(len), 1)
     };
+    let step_base = vm.heap.roots.len();
     while cursor != limit {
+        vm.heap.roots.truncate(step_base);
         let index = cursor as u32;
         cursor += step;
         let value = get_iter_value(vm, host, this, index)?;
@@ -192,8 +199,10 @@ fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
     if header.kind != ObjectKind::Closure {
         return false;
     }
+    let Some(chunk) = crate::vm::upvalue::closure_chunk(header) else {
         return false;
     };
+    !vm.chunk_flags(chunk)
         .is_some_and(|flags| flags.has(crate::compiler::bytecode::ChunkFlags::STRICT))
 }
 
@@ -247,12 +256,15 @@ fn ta_callback(
                     Some(len),
                 )?;
                 vm.root_temp(result);
+                let step_base = vm.heap.roots.len();
                 for index in 0..len {
+                    vm.heap.roots.truncate(step_base);
                     let value = get_iter_value(vm, host, this, index)?;
                     vm.root_temp(value);
                     let key = Value::from_number(f64::from(index));
                     let mapped = vm.call_value(callback, this_arg, &[value, key, this], host)?;
                     vm.root_temp(mapped);
+                    set_result_element(vm, host, result, index, mapped)?;
                     vm.heap.roots.truncate(step_base);
                 }
                 Ok(result)
@@ -283,6 +295,7 @@ fn ta_callback(
                 )?;
                 vm.root_temp(result);
                 for (index, &value) in kept.iter().enumerate() {
+                    set_result_element(vm, host, result, index as u32, value)?;
                 }
                 Ok(result)
             }
@@ -557,6 +570,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.array_buffer_proto = Some(ab_proto);
     intrinsics.shared_array_buffer_proto = Some(sab_proto);
     intrinsics.typed_array_proto = Some(ta_proto);
+    intrinsics.typed_array_length_getter = length_getter.as_object();
     intrinsics.typed_array_protos = protos;
     intrinsics.typed_array_ctors = ctors;
     intrinsics.uint8_array_proto = protos[Kind::Uint8.code() as usize];
@@ -570,6 +584,8 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use crate::error::ErrorKind;
 
     fn check(src: &str, expected: &str) {

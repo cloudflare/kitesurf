@@ -4,6 +4,11 @@
 
 //! Side-effect-free text for values in error messages, matching V8's wording.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::number_ops::number_to_string;
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
@@ -93,6 +98,8 @@ pub(crate) fn source_text(vm: &Vm, value: Value) -> Option<String> {
     if header.kind != ObjectKind::Closure {
         return None;
     }
+    let chunk = crate::vm::upvalue::closure_chunk(header)?;
+    Some(vm.chunk_source_text(chunk)?.to_owned())
 }
 
 #[optimize(size)]
@@ -229,6 +236,8 @@ pub(crate) fn function_name(vm: &Vm, value: Value) -> Option<String> {
 
 #[optimize(size)]
 fn chunk_name(vm: &Vm, header: ObjHeader) -> Option<String> {
+    let chunk = crate::vm::upvalue::closure_chunk(header)?;
+    let name = vm.chunk_name(chunk);
     vm.atoms.resolve(name).map(str::to_owned)
 }
 

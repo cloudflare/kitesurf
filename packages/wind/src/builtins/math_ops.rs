@@ -10,6 +10,7 @@ compile_error!("Cold Math kernels need local-math-cold or host-delegation");
 #[cfg(feature = "local-math-cold")]
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, PI};
 use crate::bigint::{BigInt, Sign};
+use crate::platform::math;
 
 use super::bigint_ops::round_shifted;
 use super::number_ops::decode_positive;
@@ -57,6 +58,9 @@ fn log_common(x: f64, base: LogBase) -> f64 {
         return f64::NAN;
     }
     match base {
+        LogBase::Natural => math::ln(x),
+        LogBase::Ten => math::log10(x),
+        LogBase::Two => math::log2(x),
     }
 }
 
@@ -66,6 +70,7 @@ pub fn abs(x: f64) -> f64 {
 
 #[cfg(feature = "local-math-cold")]
 pub fn acos(x: f64) -> f64 {
+    math::acos(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -82,6 +87,7 @@ pub fn acosh(x: f64) -> f64 {
     if x > 67_108_864.0 {
         return log(x) + LN_2;
     }
+    math::acosh(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -92,6 +98,7 @@ pub fn asin(x: f64) -> f64 {
     if !(-1.0..=1.0).contains(&x) {
         return f64::NAN;
     }
+    math::asin(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -102,7 +109,9 @@ pub fn asinh(x: f64) -> f64 {
     let magnitude = x.abs();
     if magnitude > 67_108_864.0 {
         let inv = x.recip();
+        return x.signum() * (math::ln(magnitude) + LN_2 + 0.25 * inv * inv);
     }
+    math::asinh(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -110,6 +119,7 @@ pub fn atan(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
         return x;
     }
+    math::atan(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -169,13 +179,16 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     if x == 0.0 {
         return FRAC_PI_2.copysign(y);
     }
+    math::atan2(y, x)
 }
 
 #[cfg(feature = "local-math-cold")]
 pub fn cbrt(x: f64) -> f64 {
+    keep_special(x, math::cbrt)
 }
 
 pub fn ceil(x: f64) -> f64 {
+    keep_special(x, math::ceil)
 }
 
 pub fn clz32(x: u32) -> u32 {
@@ -190,6 +203,7 @@ pub fn cos(x: f64) -> f64 {
     if x == 0.0 {
         return 1.0;
     }
+    math::cos(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -203,6 +217,7 @@ pub fn cosh(x: f64) -> f64 {
     if x == 0.0 {
         return 1.0;
     }
+    math::cosh(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -216,6 +231,7 @@ pub fn exp(x: f64) -> f64 {
     if x == f64::NEG_INFINITY {
         return 0.0;
     }
+    super::pow::exp(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -226,9 +242,11 @@ pub fn expm1(x: f64) -> f64 {
     if x == f64::NEG_INFINITY {
         return -1.0;
     }
+    math::exp_m1(x)
 }
 
 pub fn floor(x: f64) -> f64 {
+    keep_special(x, math::floor)
 }
 
 pub fn fround(x: f64) -> f64 {
@@ -332,6 +350,7 @@ pub fn hypot(values: &[f64]) -> f64 {
         compensation = (next - sum) - term;
         sum = next;
     }
+    max * math::sqrt(sum)
 }
 
 pub fn imul(a: i32, b: i32) -> i32 {
@@ -354,6 +373,7 @@ pub fn log1p(x: f64) -> f64 {
     if x < -1.0 {
         return f64::NAN;
     }
+    math::ln_1p(x)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -408,11 +428,14 @@ pub(crate) fn extreme<const MIN: bool>(a: f64, b: f64) -> f64 {
 }
 
 pub fn pow(base: f64, exponent: f64) -> f64 {
+    super::pow::pow(base, exponent)
 }
 
 pub fn round(x: f64) -> f64 {
+    if !x.is_finite() || math::fract(x) == 0.0 {
         return x;
     }
+    let truncated = math::trunc(x);
     let fraction = x - truncated;
     if fraction >= 0.5 {
         truncated + 1.0
@@ -435,10 +458,12 @@ pub fn sign(x: f64) -> f64 {
 
 #[cfg(feature = "local-math-cold")]
 pub fn sin(x: f64) -> f64 {
+    odd_kernel(x, math::sin)
 }
 
 #[cfg(feature = "local-math-cold")]
 pub fn sinh(x: f64) -> f64 {
+    keep_special(x, math::sinh)
 }
 
 pub fn sqrt(x: f64) -> f64 {
@@ -447,11 +472,13 @@ pub fn sqrt(x: f64) -> f64 {
     } else if x < 0.0 {
         f64::NAN
     } else {
+        math::sqrt(x)
     }
 }
 
 #[cfg(feature = "local-math-cold")]
 pub fn tan(x: f64) -> f64 {
+    odd_kernel(x, math::tan)
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -462,9 +489,11 @@ pub fn tanh(x: f64) -> f64 {
     if x.is_infinite() {
         return if x.is_sign_negative() { -1.0 } else { 1.0 };
     }
+    math::tanh(x)
 }
 
 pub fn trunc(x: f64) -> f64 {
+    keep_special(x, math::trunc)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -6,6 +6,10 @@
 //! keys are ordered while charging the fuel that long string comparisons cost.
 
 use core::cmp::Ordering;
+use alloc::vec;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::error::{ErrorKind, JsError};
 use crate::string::StringArena;
@@ -126,6 +130,9 @@ pub(crate) fn sort_indices_stable<F: FnMut(usize, usize) -> Ordering>(
     len: usize,
     mut cmp: F,
 ) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_unstable_by(|&left, &right| cmp(left, right).then_with(|| left.cmp(&right)));
+    order
 }
 
 /// Orders keys that are all strings too short to charge fuel, reading each string's view once
@@ -176,8 +183,47 @@ fn string_len(strings: &StringArena, id: StringId) -> u32 {
     string_view(strings, id).map_or_else(|| strings.len(id), view_len)
 }
 
+/// Sorts flat strings of at most 256 code units in one buffer without building `SortKey`s,
+/// falling back whenever any element is non-string, longer, or needs rope flattening.
+pub(super) fn try_sort_short_strings(values: &mut [Value], strings: &StringArena) -> bool {
+    const FREE_LEN: u32 = 256;
+    if values.is_empty() {
+        return true;
+    }
+    if values.len() == 1 {
+        return false;
+    }
+    let mut entries: Vec<(StrView<'_>, usize, Value)> = Vec::with_capacity(values.len());
+    for (index, &value) in values.iter().enumerate() {
+        let Some(id) = value.as_string() else {
+            return false;
+        };
+        let Some(view) = string_view(strings, id) else {
+            return false;
+        };
+        if view_len(view) > FREE_LEN {
+            return false;
+        }
+        entries.push((view, index, value));
+    }
+    entries.sort_unstable_by(|a, b| compare_views(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+    for (slot, (_, _, value)) in values.iter_mut().zip(entries) {
+        *slot = value;
+    }
+    true
+}
+
 /// Flattens a string used as a sort key, charging the work a rope of its length costs.
 pub(crate) fn flatten_sort_string(vm: &mut Vm, id: StringId) -> Result<u32, JsError> {
+    if let Some(view) = string_view(&vm.heap.strings, id) {
+        return Ok(view_len(view));
+    }
+    flatten_rope_sort_string(vm, id)
+}
+
+#[cold]
+#[inline(never)]
+fn flatten_rope_sort_string(vm: &mut Vm, id: StringId) -> Result<u32, JsError> {
     if vm
         .heap
         .strings
@@ -283,6 +329,7 @@ pub(crate) fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use crate::builtins::array_ops::sort_default_lex;
     use crate::heap::ElementsKind;
     use crate::vm::FUEL_EXHAUSTED_MESSAGE;

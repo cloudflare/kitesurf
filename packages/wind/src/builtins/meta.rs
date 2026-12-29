@@ -5,11 +5,16 @@
 //! Builtin function metadata, property attributes, and install-phase helpers.
 
 use core::cmp::Ordering;
+use core::cell::Cell;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
 
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{MagicNativeFnPtr, NativeFnPtr, Vm};
@@ -28,6 +33,7 @@ const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
 
+crate::platform::wind_local! {
     static INSTALL_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -290,7 +296,11 @@ pub(crate) fn install_method_one(
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
             return Err(err(ErrorKind::InternalError, "invalid dictionary object"));
         };
+        let replaced = dict.insert(key, METHOD_FLAGS, native, Value::UNDEFINED);
         drop(dict);
+        if replaced.is_some_and(|old| old.flags.is_accessor()) {
+            vm.heap.shapes.bump_own_accessor_epoch();
+        }
         if vm.heap.header(target_id).flags & crate::heap::FLAG_IS_PROTO != 0 {
             vm.heap.shapes.bump_proto_for_object(target_id);
         }
@@ -669,6 +679,7 @@ fn existing_length(vm: &Vm, id: ObjectId) -> Option<u32> {
         return u32::try_from(int).ok();
     }
     let number = value.as_f64()?;
+    let valid = number.is_finite() && number >= 0.0 && math::fract(number) == 0.0;
     valid.then_some(number as u32)
 }
 

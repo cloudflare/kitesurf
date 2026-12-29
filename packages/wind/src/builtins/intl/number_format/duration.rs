@@ -4,14 +4,21 @@
 
 //! `Intl.DurationFormat` constructor, formatting, and resolved options.
 
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::super::formatter::{self, fields, word};
 use super::super::misc::{DURATION_UNITS, duration_fractional_text, duration_values, list_parts};
+use super::super::parts::{Parts, TaggedParts};
 use super::super::{
     BRAND_DURATION_FORMAT, Host, Receiver, ResolvedOptions, add_method, canonicalize_locale_list,
     finish_instance, get_option_enum, get_option_number, install_intl_class, join_fields,
     numbering_system_name, options_object_strict, requested_parts, resolved_numbering_locale,
     type_value_option, with_receiver,
 };
+use super::format::{ParsedValue, UnitFormatSpec, format_parts_for};
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
@@ -148,14 +155,24 @@ fn duration_format_init(
 fn format_parsed_duration(
     vm: &mut Vm,
     host: Host<'_>,
+    this: Value,
     input: Value,
+) -> R<TaggedParts> {
+    let fields = fields(vm, host, this, BRAND_DURATION_FORMAT)?;
+    let field = |index: usize| fields.get(index).map_or("", String::as_str);
     let values = duration_values(vm, host, input)?;
     let any_negative = values.iter().any(|value| *value < 0.0);
+    let (locale, numbering, style) = (field(0), field(1), field(2));
+    let fractional_digits: Option<u32> = field(3).parse().ok();
+    let unit_style = |index: usize| field(4 + index * 2);
+    let display = |index: usize| field(5 + index * 2);
+    let mut result: Vec<TaggedParts> = Vec::new();
     let mut need_separator = false;
     let mut display_negative_sign = true;
     for index in 0..DURATION_UNITS.len() {
         let unit = DURATION_UNITS[index];
         let singular = unit.trim_end_matches('s');
+        let unit_style = unit_style(index);
         let mut value = values[index];
         let numeric_style = unit_style == "numeric" || unit_style == "2-digit";
         let mut combined_text: Option<String> = None;
@@ -163,6 +180,7 @@ fn format_parsed_duration(
         let mut max_frac = 3u32;
         let mut min_frac = 0u32;
         let mut rounding_mode = "halfExpand";
+        if matches!(index, 6..=8) && field(6 + index * 2) == "numeric" {
             let exponent = match index {
                 6 => 9,
                 7 => 6,
@@ -180,6 +198,7 @@ fn format_parsed_duration(
         }
         let display_required = index == 5
             && need_separator
+            && (display(6) == "always"
                 || values[6] != 0.0
                 || values[7] != 0.0
                 || values[8] != 0.0
@@ -189,6 +208,7 @@ fn format_parsed_duration(
         } else {
             value == 0.0
         };
+        if value_is_zero && display(index) == "auto" && !display_required {
             continue;
         }
         let sign_display = if display_negative_sign {
@@ -200,10 +220,20 @@ fn format_parsed_duration(
         } else {
             "never"
         };
+        let number = match &combined_text {
             Some(text) => ParsedValue::of_text(text)?,
+            None => Some(ParsedValue::of(value)),
         };
+        let number = number.unwrap_or_else(|| ParsedValue::of(f64::NAN));
         let spec = UnitFormatSpec {
+            locale,
+            numbering_system: numbering,
             unit: if numeric_style { None } else { Some(singular) },
+            unit_display: if numeric_style {
+                "short"
+            } else {
+                word(unit_style)
+            },
             min_int: if unit_style == "2-digit" { 2 } else { 1 },
             min_frac,
             max_frac,
@@ -211,23 +241,48 @@ fn format_parsed_duration(
             rounding_mode,
             sign_display,
         };
+        let parts = format_parts_for(&spec, &number);
+        if need_separator && let Some(last) = result.last_mut() {
+            last.push("literal", ":", None);
+            last.copy(&parts, 0..parts.len(), Some(singular));
         } else {
+            let mut first = TaggedParts::default();
+            first.copy(&parts, 0..parts.len(), Some(singular));
+            result.push(first);
+            need_separator = numeric_style;
         }
         if combined_text.is_some() {
             break;
         }
     }
+    let list_style = if style == "digital" { "short" } else { style };
+    let mut texts = Parts::default();
+    for parts in &result {
+        texts.push("element", parts.text());
+    }
+    let mut elements = result.iter();
+    let mut out = TaggedParts::default();
+    for (kind, text) in list_parts(&texts, "unit", list_style, locale).iter() {
+        if kind == "literal" {
+            out.push(kind, text, None);
+        } else if let Some(parts) = elements.next() {
+            out.append(parts);
         }
     }
+    Ok(out)
 }
 
 fn format_duration(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let parts = format_parsed_duration(vm, host, this, arg(args, 0))?;
+    Ok(parts.into_value(vm))
 }
 
 fn format_duration_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    format_parsed_duration(vm, host, this, arg(args, 0))?.to_array(vm, "unit")
 }
 
 fn duration_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let fields = fields(vm, host, this, BRAND_DURATION_FORMAT)?;
     with_roots(vm, |vm| {
         let out = ResolvedOptions::new(vm);
         out.text_or(vm, "locale", &fields, 0, "en")?;

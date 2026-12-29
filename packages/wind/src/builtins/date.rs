@@ -4,26 +4,54 @@
 
 //! ECMA-262 `Date` constructor, statics, and full prototype surface.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use super::date_math as dm;
 use super::meta::{self, MethodSpec};
 use super::{
+    Host, R, alloc_proto, arg, ctor, err, fresh_object, method, sval, set_prop, to_num, to_str,
     with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::number::is_construct_call;
+use crate::builtins::object::{define_data, is_callable, set_function_meta};
 use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
 #[cfg(feature = "temporal")]
 use crate::builtins::temporal::instant::create_instant_value;
 use crate::error::ErrorKind;
+use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{Vm, get_property};
 
+pub(crate) mod cache;
 pub(crate) mod parse;
+
 const NOT_DATE: &str = "this is not a Date object.";
 const NOT_PRIMITIVE: &str = "cannot convert object to primitive value";
 const TO_PRIMITIVE_NAME: &str = "[Symbol.toPrimitive]";
+
+/// Allocates an empty `Date` instance with clipped millisecond bits `time_bits`.
+/// Roots `proto` under `gc_zeal` and pops directly from `free_heads[0]` otherwise.
+#[inline(always)]
+pub(crate) fn alloc_date_object(vm: &mut Vm, proto: ObjectId, time_bits: u64) -> ObjectId {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap.alloc_date_fast(proto, time_bits)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let mut header = crate::heap::ObjHeader::new(ObjectKind::Date);
+        header.proto = Some(proto);
+        header.payload = time_bits;
+        vm.rooted_alloc_object(SlabClass::Class0, header)
+    }
+}
 
 fn require_date(vm: &Vm, this: Value) -> R<ObjectId> {
     this.as_object()
@@ -177,13 +205,20 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     if second.is_finite() { second } else { first }
 }
 
+/// Parses a heap string directly when it is flat ASCII, avoiding a `String` copy.
+/// Non-ASCII and composite strings fall back to lossy UTF-8 conversion.
+fn parse_string_id(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: StringId) -> R<f64> {
     #[cfg(feature = "local-date-parse")]
     {
+        if let Some(text) = vm.heap.strings.fast_ascii_str(id) {
+            return Ok(parse_with_host(host, text));
+        }
         let text = vm.heap.strings.try_to_rust_string_lossy(id)?;
         Ok(parse_with_host(host, &text))
     }
     #[cfg(not(feature = "local-date-parse"))]
     {
+        let call_args = [Value::from_string(id)];
         let result = host
             .host_call_builtin(vm, "Date", "parse", Value::UNDEFINED, &call_args)
             .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Date.parse requires a host")))?;
@@ -191,13 +226,32 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Shown {
+    Date,
+    Time,
+    Both,
+}
+
+/// The text of a time in the time zone of the user.
 #[optimize(size)]
+fn format_local(host: &dyn HostHooks<Vm>, t: f64, shown: Shown) -> String {
     if !t.is_finite() {
         return "Invalid Date".to_owned();
+    }
+    let offset = host.local_tz_offset_ms(t);
+    let local = t + f64::from(offset);
+    let date = || dm::to_date_string(local);
+    let time = || dm::to_time_string(local, offset);
+    match shown {
+        Shown::Date => date(),
+        Shown::Time => time(),
+        Shown::Both => format!("{} {}", date(), time()),
     }
 }
 
 fn adjust_year(year: f64) -> f64 {
+    let int = math::trunc(year);
     if (0.0..=99.0).contains(&int) {
         1900.0 + int
     } else {
@@ -226,6 +280,9 @@ fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc
 }
 
 fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+    if let Some(id) = value.as_string() {
+        return parse_string_id(vm, host, id);
+    }
     if let Some(id) = value.as_object() {
         if vm.heap.kind_of(id) == ObjectKind::Date {
             return Ok(f64::from_bits(vm.heap.header(id).payload));
@@ -233,10 +290,13 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
         if let Some(time) = crate::vm::host_date_time(vm, host, value) {
             return Ok(time);
         }
+    }
     let primitive = to_primitive_impl(vm, host, value, Some("default"), false)?;
     if let Some(number) = primitive.as_f64() {
         return Ok(number);
     }
+    if let Some(id) = primitive.as_string() {
+        return parse_string_id(vm, host, id);
     }
     to_num(vm, host, primitive)
 }
@@ -244,6 +304,7 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
 fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if !is_construct_call(vm, this, date_ctor) {
         let now = dm::time_clip(host.now_ms());
+        return Ok(sval(vm, &format_local(host, now, Shown::Both)));
     }
     let time = match args {
         [] => host.now_ms(),
@@ -252,6 +313,19 @@ fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
             None => single_arg_time(vm, host, *value)?,
         },
         _ => component_time(vm, host, args, false)?,
+    };
+    if this.as_object() == vm.intrinsics.date_ctor
+        && let Some(date_proto) = vm.intrinsics.date_proto
+    {
+        let id = alloc_date_object(vm, date_proto, dm::time_clip(time).to_bits());
+        return Ok(Value::from_object(id));
+    }
+    let proto = match this
+        .as_object()
+        .and_then(|id| crate::vm::fast_prototype(vm, id, Atom::PROTOTYPE))
+    {
+        Some(proto) => proto,
+        None => get_property(vm, host, this, Atom::PROTOTYPE)?.as_object(),
     };
     with_roots(vm, |vm| {
         let id = fresh_object(
@@ -273,6 +347,8 @@ fn date_now(_vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[V
 }
 
 fn date_parse(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let id = to_str(vm, host, arg(args, 0))?;
+    Ok(Value::from_number(parse_string_id(vm, host, id)?))
 }
 
 fn date_utc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
@@ -548,6 +624,10 @@ fn to_temporal_instant(
 
 #[optimize(size)]
 fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
+    let primitive = match crate::vm::ops::date_time_number_fast(vm, this) {
+        Some(time) => Value::from_number(time),
+        None => to_primitive_impl(vm, host, this, Some("number"), false)?,
+    };
     if primitive.is_number() {
         let number = primitive.as_f64().unwrap_or(f64::NAN);
         if !number.is_finite() {
@@ -572,6 +652,7 @@ fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Valu
 }
 
 #[optimize(size)]
+fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) -> Option<ObjectId> {
     let name_atom = vm.atoms.intern(TO_PRIMITIVE_NAME);
     let native = vm.register_native(name_atom, date_to_primitive);
     if let Some(id) = native.as_object() {
@@ -582,6 +663,7 @@ fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Valu
     set_function_meta(vm, native, TO_PRIMITIVE_NAME, 1);
     let atom = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
     let _ = define_data(vm, date_proto, atom, native, PropertyFlags::CONFIGURABLE);
+    native.as_object()
 }
 
 const DATE_METHODS: &[MethodSpec] = &[
@@ -658,6 +740,17 @@ pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
         let _ = define_data(vm, date_proto, gmt_atom, utc, flags);
     }
+    let date_to_primitive = install_to_primitive(vm, date_proto);
+    intrinsics.date_proto = Some(date_proto);
+    intrinsics.date_ctor = constructor.as_object();
+    intrinsics.date_value_of = super::object::own_entry(vm, date_proto, Atom::VALUE_OF)
+        .and_then(|entry| entry.value.as_object());
+    intrinsics.date_to_primitive = date_to_primitive;
+    let iso_atom = vm.atoms.intern("toISOString");
+    intrinsics.date_to_json = super::object::own_entry(vm, date_proto, Atom::TO_JSON)
+        .and_then(|entry| entry.value.as_object());
+    intrinsics.date_to_iso_string = super::object::own_entry(vm, date_proto, iso_atom)
+        .and_then(|entry| entry.value.as_object());
     vm.exit_roots(base);
 }
 
@@ -737,6 +830,47 @@ mod tests {
 
     #[cfg(feature = "local-date-parse")]
     #[test]
+    fn date_string_fast_paths_and_subclass_prototype() {
+        let inputs = [
+            r#"'January 1 2001 00:00:00 +0000'"#,
+            r#"'Jan'.repeat(1) + 'uary 1 ' + '2001 00:00:00 +0000'"#,
+            r#"'Jan 1 2001 (\u00e9) 00:00:00 +0000'"#,
+            r#"({ toString() { return 'January 1 2001 00:00:00 +0000'; } })"#,
+        ];
+        for input in inputs {
+            let source = format!(
+                "[new Date({input}).getTime(), Date.parse({input})].join(',')"
+            );
+            assert_eq!(eval(&source), "978307200000,978307200000", "{input}");
+        }
+
+        let subclass = r#"
+            (() => {
+                class SubDate extends Date {}
+                let reads = 0;
+                const proxy = new Proxy(SubDate, {
+                    get(target, key, receiver) {
+                        if (key === "prototype") reads++;
+                        return Reflect.get(target, key, receiver);
+                    },
+                });
+                const date = Reflect.construct(
+                    Date,
+                    ["January 1 2001 00:00:00 +0000"],
+                    proxy,
+                );
+                return [
+                    date instanceof SubDate,
+                    Object.getPrototypeOf(date) === SubDate.prototype,
+                    date.getTime(),
+                    reads,
+                ].join(",");
+            })()
+        "#;
+        assert_eq!(eval(subclass), "true,true,978307200000,1");
+    }
+
+    #[test]
     fn getters_setters_and_invalid_dates() {
         assert_eq!(eval("new Date(1577934245006).getUTCFullYear()"), "2020");
         assert_eq!(eval("new Date(1577934245006).getUTCMonth()"), "0");
@@ -810,6 +944,23 @@ mod tests {
         let id = string.as_string().expect("string value");
         assert!(realm.vm.heap.strings.to_rust_string_lossy(id).contains("01:00:00"));
     }
+
+    #[test]
+    fn dates_are_shown_in_the_time_zone_of_the_user() {
+        let source = "const d = new Date(0); [d, d.toDateString(), d.toTimeString(), d.toUTCString()].join('|')";
+        for (offset, expected) in [
+            (0, "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)|Thu Jan 01 1970|00:00:00 GMT+0000 (Coordinated Universal Time)"),
+            (3_600_000, "Thu Jan 01 1970 01:00:00 GMT+0100|Thu Jan 01 1970|01:00:00 GMT+0100"),
+            (-19_800_000, "Wed Dec 31 1969 18:30:00 GMT-0530|Wed Dec 31 1969|18:30:00 GMT-0530"),
+        ] {
+            let mut realm = Realm::new().expect("realm");
+            let mut host = ClockHost { now: 0.0, offset };
+            let shown = realm.eval_value(source, &mut host).expect("shown");
+            let shown = realm.vm.heap.strings.to_rust_string_lossy(shown.as_string().expect("text"));
+            assert_eq!(shown, format!("{expected}|Thu, 01 Jan 1970 00:00:00 GMT"), "{offset}");
+        }
+    }
+
     #[test]
     fn constructor_fast_paths_keep_subclassing_and_hints() {
         assert_eq!(eval("var d = new Date(1234); [d.getTime(), new Date(d).getTime(), new Date(NaN).getTime()].join('|')"), "1234|1234|NaN");
@@ -825,5 +976,16 @@ mod tests {
         assert_eq!(eval("var d = new Date(1000); [d - new Date(0), JSON.stringify({d: d})].join('|')"), "1000|{\"d\":\"1970-01-01T00:00:01.000Z\"}");
         assert_eq!(eval("var d = new Date(1000); d.valueOf = function () { return 7; }; d - 0"), "7");
     }
+    /// Only a call without arguments means now.
     #[cfg(feature = "local-date-parse")]
+    #[test]
+    fn a_date_from_a_missing_value_is_invalid() {
+        let mut realm = Realm::new().expect("realm");
+        let mut host = ClockHost { now: 5.0, offset: 0 };
+        let source = "[new Date(), new Date(undefined), new Date({}.missing), new Date(null), new Date(undefined, 1), \
+            new Date(new Date(undefined)), new Date('')].map((d) => d.getTime()).join()";
+        let times = realm.eval_value(source, &mut host).expect("times");
+        let times = realm.vm.heap.strings.to_rust_string_lossy(times.as_string().expect("text"));
+        assert_eq!(times, "5,NaN,NaN,0,NaN,NaN,NaN");
+    }
 }

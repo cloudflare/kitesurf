@@ -4,9 +4,14 @@
 
 //! Extended ES2025 `Array.prototype` methods, iterators, and change-by-copy APIs.
 
+use alloc::vec::Vec;
+
+use smallvec::SmallVec;
+
 use super::format::{array_to_locale_string, array_to_string};
 use super::ops;
 use super::*;
+use crate::platform::math;
 
 const ARRAY_PROTO_EXTRA_METHODS: &[MethodSpec] = &[
     MethodSpec::named("toSorted", ops::sorted, 1),
@@ -25,6 +30,7 @@ const ARRAY_PROTO_EXTRA_METHODS: &[MethodSpec] = &[
     MethodSpec::magic_named("some", callback_method, SEARCH_SOME, 1),
     MethodSpec::magic_named("reduce", callback_method, REDUCE_FORWARD, 1),
     MethodSpec::magic_named("reduceRight", callback_method, REDUCE_BACKWARD, 1),
+    MethodSpec::named("flat", array_flat, 0),
     MethodSpec::magic_named("flatMap", callback_method, BUILD_FLAT_MAP, 1),
     MethodSpec::direct("concat", array_concat),
     MethodSpec::direct("slice", array_slice),
@@ -78,6 +84,7 @@ pub(super) fn install_extra(
         PropertyFlags::CONFIGURABLE,
     );
     crate::builtins::object::add_method(vm, iterator_proto_value, "next", ops::iter_next, 0);
+    let proto_slot = Atom::ARRAY_ITER_PROTO;
     let _ = crate::builtins::object::define_data(
         vm,
         array_proto,
@@ -87,18 +94,59 @@ pub(super) fn install_extra(
     );
 }
 
+/// What a method that calls a function for each element works with. The length is the one at
+/// the start, because elements that the function adds are not visited.
+struct Elements<'a> {
+    source: Value,
+    len: u64,
+    callback: &'a Callback,
+}
+
+impl Elements<'_> {
+    #[inline]
+    fn call(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        index: u64,
+        value: Value,
+    ) -> R<Value> {
+        let args = [value, index_key(index), self.source];
         self.callback.call(vm, host, &args)
+    }
+}
+
+type ElementsBody<'a> = dyn FnMut(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_>) -> R<Value> + 'a;
+
+#[inline]
 fn with_elements(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
+    args: &[Value],
+    this_arg: Value,
+    body: &mut ElementsBody<'_>,
 ) -> R<Value> {
+    let source = to_object(vm, host, this)?;
+    let callback = arg(args, 0);
+    with_roots(vm, |vm| {
+        vm.root_temp(source);
+        vm.root_temp(callback);
+        vm.root_temp(this_arg);
+        let len = length_of(vm, host, source)?;
+        require_callable(vm, callback)?;
         let mut out = None;
         with_callback_dyn(vm, host, callback, this_arg, &mut |vm, host, callback| {
+            let list = Elements {
+                source,
+                len,
+                callback,
+            };
             out = Some(body(vm, host, list)?);
             Ok(())
         })?;
         out.ok_or_else(|| err(ErrorKind::InternalError, "callback body did not run"))
+    })
 }
 
 const SEARCH_FOR_EACH: u16 = 0;
@@ -161,6 +209,7 @@ fn search_elements(
                 }
                 Ok(if by_index {
                     Value::from_i32(-1)
+                } else {
                     Value::UNDEFINED
                 })
             }
@@ -261,44 +310,212 @@ fn filter_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>
     }
 }
 
+enum RootedStorage {
+    Local(Vec<Value>),
+    Heap { array: Value, elements: ElementsId },
+}
+
+/// Holds non-GC values locally and spills to a rooted plain array on the first GC value
+/// so large collections avoid both root-stack growth and temporary array allocations.
 struct RootedList {
+    root_slot: usize,
+    storage: RootedStorage,
 }
 
 impl RootedList {
+    fn new(vm: &mut Vm, cap: usize) -> Self {
+        let root_slot = vm.heap.roots.len();
+        vm.root_temp(Value::UNDEFINED);
+        Self {
+            root_slot,
+            storage: RootedStorage::Local(Vec::with_capacity(cap)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_to_heap(&mut self, vm: &mut Vm, keep: Value) -> R<ElementsId> {
+        let taken = match &mut self.storage {
+            RootedStorage::Local(values) => core::mem::take(values),
+            RootedStorage::Heap { elements, .. } => return Ok(*elements),
+        };
+        let base = vm.enter_roots();
+        vm.root_temp(keep);
+        let array = crate::vm::new_array(vm, ElementsKind::PackedValues(taken));
+        vm.heap.roots.set(self.root_slot, array);
+        vm.exit_roots(base);
         let elements = array
             .as_object()
             .and_then(|id| vm.heap.elements_of(id))
             .ok_or_else(|| err(ErrorKind::InternalError, "rooted list has no elements"))?;
+        self.storage = RootedStorage::Heap { array, elements };
+        Ok(elements)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn spill_and_push(&mut self, vm: &mut Vm, value: Value) -> R<()> {
+        let base = vm.enter_roots();
+        vm.root_temp(value);
+        let result = self
+            .spill_to_heap(vm, value)
+            .and_then(|elements| push_heap_elements(vm, elements, value));
+        vm.exit_roots(base);
+        result
     }
 
+    #[inline]
     fn push(&mut self, vm: &mut Vm, value: Value) -> R<()> {
+        match &mut self.storage {
+            RootedStorage::Local(values) if !value.is_gc_managed() => {
+                values.push(value);
+                Ok(())
+            }
+            RootedStorage::Local(_) => self.spill_and_push(vm, value),
+            RootedStorage::Heap { elements, .. } => push_heap_elements(vm, *elements, value),
         }
     }
 
     fn define_on(&self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<()> {
+        match &self.storage {
+            RootedStorage::Local(values) => {
+                for (index, &value) in values.iter().enumerate() {
+                    if !value.is_empty() {
+                        create_data_property_or_throw(vm, host, target, index as u64, value)?;
+                    }
+                }
+                Ok(())
             }
+            RootedStorage::Heap { elements, .. } => define_heap_on(vm, host, target, *elements),
         }
     }
 
     fn extend_dense(&mut self, vm: &mut Vm, value: Value, len: u64) -> R<bool> {
+        let Some((src_id, has_gc)) = dense_concat_info(vm, value, len) else {
             return Ok(false);
         };
+        if let RootedStorage::Local(data) = &mut self.storage
+            && !has_gc
+        {
+            let Some(kind) = vm.heap.elements.get(src_id) else {
+                return Ok(false);
+            };
+            return Ok(append_dense_kind(kind, data));
+        }
+        self.extend_dense_heap(vm, value, src_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extend_dense_heap(&mut self, vm: &mut Vm, value: Value, src_id: ElementsId) -> R<bool> {
+        let dst_id = match self.storage {
+            RootedStorage::Local(_) => self.spill_to_heap(vm, value)?,
+            RootedStorage::Heap { elements, .. } => elements,
         };
+        let mut taken = take_heap_elements(vm, dst_id)?;
+        let result = vm
+            .heap
+            .elements
+            .get(src_id)
+            .is_some_and(|kind| append_dense_kind(kind, &mut taken));
+        put_heap_elements(vm, dst_id, taken)?;
+        Ok(result)
+    }
+
+    fn into_array(self, vm: &mut Vm) -> R<Value> {
+        match self.storage {
+            RootedStorage::Local(values) => {
+                let kind = crate::builtins::elements_from_owned(values);
+                Ok(crate::vm::new_array(vm, kind))
+            }
+            RootedStorage::Heap { array, .. } => Ok(array),
+        }
+    }
+}
+
+fn push_heap_elements(vm: &mut Vm, elements: ElementsId, value: Value) -> R<()> {
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
+        return Err(err(
+            ErrorKind::InternalError,
+            "rooted list lost its elements",
+        ));
+    };
+    let ElementsKind::PackedValues(data) = &mut *kind else {
+        return Err(err(
+            ErrorKind::InternalError,
+            "rooted list changed its elements",
+        ));
+    };
+    data.push(value);
+    Ok(())
+}
+
+fn take_heap_elements(vm: &mut Vm, elements: ElementsId) -> R<Vec<Value>> {
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
+        return Err(err(
+            ErrorKind::InternalError,
+            "rooted list lost its elements",
+        ));
+    };
+    let ElementsKind::PackedValues(data) = &mut *kind else {
+        return Err(err(
+            ErrorKind::InternalError,
+            "rooted list changed its elements",
+        ));
+    };
+    Ok(core::mem::take(data))
+}
+
+fn put_heap_elements(vm: &mut Vm, elements: ElementsId, values: Vec<Value>) -> R<()> {
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
+        return Err(err(
+            ErrorKind::InternalError,
+            "rooted list lost its elements",
+        ));
+    };
+    let ElementsKind::PackedValues(data) = &mut *kind else {
+        return Err(err(
+            ErrorKind::InternalError,
+            "rooted list changed its elements",
+        ));
+    };
+    *data = values;
+    Ok(())
+}
+
+fn define_heap_on(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    elements: ElementsId,
+) -> R<()> {
+    let len = match vm.heap.elements.get(elements) {
+        Some(ElementsKind::PackedValues(data)) => data.len(),
+        _ => 0,
+    };
+    for index in 0..len {
+        let value = match vm.heap.elements.get(elements) {
+            Some(ElementsKind::PackedValues(data)) => data.get(index).copied(),
+            _ => None,
         };
+        let Some(value) = value else {
             return Err(err(
                 ErrorKind::InternalError,
                 "rooted list lost its elements",
             ));
         };
+        if value.is_empty() {
+            continue;
         }
+        create_data_property_or_throw(vm, host, target, index as u64, value)?;
     }
+    Ok(())
 }
 
 #[optimize(size)]
 fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
     let target = species_target(vm, host, list.source, 0)?;
+    let mut out = RootedList::new(vm, 0);
     for index in 0..list.len {
         let iter_roots = vm.heap.roots.len();
         let Some(value) = present_at(vm, host, list.source, index)? else {
@@ -308,6 +525,9 @@ fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'
         vm.root_temp(mapped);
         if is_array_value(vm, host, mapped)? {
             let mapped_len = length_of(vm, host, mapped)?;
+            if mapped_len > 0 {
+                flatten_into(vm, host, mapped, mapped_len, 0, &mut out)?;
+            }
         } else {
             out.push(vm, mapped)?;
         }
@@ -318,6 +538,7 @@ fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'
             out.define_on(vm, host, result)?;
             Ok(result)
         }
+        None => out.into_array(vm),
     }
 }
 
@@ -381,13 +602,19 @@ fn reduce_impl(
     args: &[Value],
     reverse: bool,
 ) -> R<Value> {
+    let this_arg = Value::UNDEFINED;
     with_elements(vm, host, this, args, this_arg, &mut |vm, host, list| {
         let (mut acc, start) = reduce_initial(vm, host, list.source, args, list.len, reverse)?;
+        let roots = vm.heap.roots.len();
         let end = if reverse { 0 } else { list.len };
         let mut cursor = start;
         while cursor != end {
             let index = if reverse { cursor - 1 } else { cursor };
             cursor = if reverse { index } else { index + 1 };
+            vm.heap.roots.truncate(roots);
+            vm.root_temp(acc);
+            if let Some(value) = present_at(vm, host, list.source, index)? {
+                let args = [acc, value, index_key(index), list.source];
                 acc = list.callback.call(vm, host, &args)?;
             }
         }
@@ -397,6 +624,31 @@ fn reduce_impl(
 
 const REDUCE_FORWARD: u16 = 10;
 const REDUCE_BACKWARD: u16 = 11;
+
+fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
+    if value.is_undefined() {
+        return Ok(1);
+    }
+    let number = if let Some(int) = value.as_i32() {
+        f64::from(int)
+    } else {
+        to_num(vm, host, value)?
+    };
+    if number.is_nan() || number <= 0.0 {
+        return Ok(0);
+    }
+    if number.is_infinite() {
+        return Ok(u32::MAX);
+    }
+    Ok(math::trunc(number).min(f64::from(u32::MAX)) as u32)
+}
+
+struct FlatFrame {
+    source: Value,
+    len: u64,
+    depth: u32,
+    next: u64,
+}
 
 const MAX_FLAT_STACK: usize = 10_000;
 
@@ -410,26 +662,69 @@ fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut RootedList) -> R<
     Ok(true)
 }
 
+fn flatten_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
     len: u64,
+    depth: u32,
     out: &mut RootedList,
 ) -> R<()> {
+    if depth == 0 {
+        if extend_dense(vm, source, len, out)? {
+            return Ok(());
+        }
+        for index in 0..len {
+            if let Some(value) = present_at(vm, host, source, index)? {
                 out.push(vm, value)?;
+            }
+        }
         return Ok(());
     }
     let stack_roots = vm.heap.roots.len();
+    let mut stack: SmallVec<[FlatFrame; 4]> = SmallVec::new();
     stack.push(FlatFrame {
+        source,
+        len,
+        depth,
+        next: 0,
     });
+    while let Some(top) = stack.last_mut() {
+        if top.next >= top.len {
+            stack.pop();
+            vm.heap
+                .roots
+                .truncate(stack_roots + stack.len().saturating_sub(1));
+            continue;
+        }
+        let index = top.next;
+        top.next += 1;
+        let current = top.source;
+        let remaining = top.depth;
+        let Some(value) = present_at(vm, host, current, index)? else {
+            continue;
+        };
         let roots = vm.heap.roots.len();
+        vm.root_temp(value);
+        if remaining > 0 && is_array_value(vm, host, value)? {
+            let nested_len = length_of(vm, host, value)?;
+            if nested_len == 0 || (remaining == 1 && extend_dense(vm, value, nested_len, out)?) {
                 vm.heap.roots.truncate(roots);
+                continue;
+            }
             if stack.len() >= MAX_FLAT_STACK {
                 return Err(err(
                     ErrorKind::RangeError,
                     "Maximum call stack size exceeded",
                 ));
             }
+            stack.push(FlatFrame {
+                source: value,
+                len: nested_len,
+                depth: remaining - 1,
+                next: 0,
+            });
+        } else {
             out.push(vm, value)?;
             vm.heap.roots.truncate(roots);
         }
@@ -437,7 +732,26 @@ fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut RootedList) -> R<
     Ok(())
 }
 
+fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let this = to_object(vm, host, this)?;
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        let depth = flat_depth(vm, host, arg(args, 0))?;
+        let target = species_target(vm, host, this, 0)?;
+        let mut out = RootedList::new(vm, len.min(4096) as usize);
+        flatten_into(vm, host, this, len, depth, &mut out)?;
+        match target {
+            Some(result) => {
                 out.define_on(vm, host, result)?;
+                Ok(result)
+            }
+            None => out.into_array(vm),
+        }
+    })
+}
+
+#[inline]
 pub(super) fn append_dense_kind(kind: &ElementsKind, out: &mut Vec<Value>) -> bool {
     match kind {
         ElementsKind::PackedValues(data) => out.extend_from_slice(data),
@@ -458,6 +772,9 @@ pub(super) fn append_dense_kind(kind: &ElementsKind, out: &mut Vec<Value>) -> bo
 }
 
 fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    if let Some(result) = super::concat::slice_plain(vm, this, args) {
+        return result;
+    }
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -467,6 +784,7 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         let count = end.saturating_sub(start);
         let target = species_target(vm, host, this, count)?;
         if let Some(result) = target {
+            vm.root_temp(result);
             for index in start..end {
                 let Some(element) = present_at(vm, host, this, index)? else {
                     continue;
@@ -483,6 +801,7 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
 
 fn array_join(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this = to_object(vm, host, this)?;
+    let separator = arg(args, 0);
     ops::join_to_value(vm, host, this, separator)
 }
 
@@ -544,6 +863,7 @@ fn concat_item_into(
     if len > u64::from(u32::MAX) {
         return Ok(());
     }
+    if target.is_none() && values.extend_dense(vm, item, len)? {
         *next = next
             .checked_add(len)
             .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
@@ -556,14 +876,42 @@ fn concat_item_into(
     Ok(())
 }
 
+/// Identifies a hole-free dense array matching `len` and whether any element is GC-managed,
+/// so `RootedList` checks the source once and stays local for non-GC values.
+fn dense_concat_info(vm: &Vm, item: Value, len: u64) -> Option<(ElementsId, bool)> {
     let id = item.as_object()?;
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
         return None;
     }
+    let elements = header.elements?;
+    let kind = vm.heap.elements.get(elements)?;
     if u64::from(kind.len()) != len {
         return None;
     }
+    let has_gc = match kind {
+        ElementsKind::PackedValues(data) => {
+            let mut gc = false;
+            for &val in data {
+                if val.is_empty() {
+                    return None;
+                }
+                gc |= val.is_gc_managed();
+            }
+            gc
+        }
+        ElementsKind::InlineValue(val) => {
+            if val.is_empty() {
+                return None;
+            }
+            val.is_gc_managed()
+        }
+        ElementsKind::Sparse(_) | ElementsKind::Empty => return None,
+        ElementsKind::PackedI32(_)
+        | ElementsKind::PackedF64(_)
+        | ElementsKind::InlineI32 { .. } => false,
+    };
+    Some((elements, has_gc))
 }
 
 fn array_concat(
@@ -572,11 +920,15 @@ fn array_concat(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    if let Some(result) = super::concat::concat_plain(vm, this, args) {
+        return result;
+    }
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         root_args(vm, args);
         let target = species_target(vm, host, this, 0)?;
+        let mut values = RootedList::new(vm, 0);
         let mut next = 0u64;
         concat_item_into(vm, host, this, target, &mut values, &mut next)?;
         for &item in args.iter() {
@@ -587,6 +939,7 @@ fn array_concat(
                 write_length(vm, host, result, next)?;
                 Ok(result)
             }
+            None => values.into_array(vm),
         }
     })
 }

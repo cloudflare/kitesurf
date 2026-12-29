@@ -9,8 +9,10 @@ pub mod array_ops;
 pub mod atomics;
 pub mod bigint;
 pub(crate) mod bigint_div;
+pub(crate) mod bigint_mod;
 pub mod bigint_ops;
 pub mod bootstrap;
+pub(crate) mod boxed_string;
 pub mod collections;
 pub mod collections_ops;
 pub mod console;
@@ -36,12 +38,15 @@ mod meta;
 pub mod number;
 pub mod number_ops;
 pub mod object;
+pub(crate) mod pow;
+mod pow_data;
 pub(crate) mod prelude;
 pub mod promise;
 pub mod proxy;
 pub mod reflect;
 pub mod regexp;
 pub mod regexp_cache;
+pub(crate) mod shared;
 pub mod sort;
 pub mod string;
 pub mod string_ops;
@@ -51,6 +56,10 @@ pub mod temporal;
 pub mod typed_array;
 pub mod typed_array_ops;
 pub mod uri;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass, SparseElements};
@@ -202,6 +211,7 @@ pub(crate) fn array_get(vm: &Vm, id: ObjectId, index: u32) -> Value {
 }
 
 pub(crate) fn ensure_elements(vm: &mut Vm, id: ObjectId) -> Option<ElementsId> {
+    if let Some(elements) = vm.heap.own_elements(id) {
         return Some(elements);
     }
     let elements = vm.heap.alloc_elements(ElementsKind::Empty);
@@ -211,8 +221,31 @@ pub(crate) fn ensure_elements(vm: &mut Vm, id: ObjectId) -> Option<ElementsId> {
     Some(elements)
 }
 
+pub(crate) fn elements_from_owned(values: Vec<Value>) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
+    }
+    if values.len() == 1 {
+        let value = values[0];
+        if value.is_i32() {
+            return ElementsKind::InlineI32 {
+                len: 1,
+                data: [value.as_i32_unchecked(), 0, 0],
+            };
+        }
+        if !value.is_empty() {
+            return ElementsKind::InlineValue(value);
+        }
+    }
+    if values.len() <= 3 && values.iter().all(|value| value.is_i32()) {
+        let mut data = [0; 3];
+        for (slot, value) in data.iter_mut().zip(values.iter()) {
+            *slot = value.as_i32_unchecked();
+        }
+        return ElementsKind::InlineI32 {
+            len: values.len() as u8,
+            data,
+        };
     }
     if values.iter().all(|value| value.is_i32()) {
         let data = values
@@ -231,12 +264,25 @@ pub(crate) fn ensure_elements(vm: &mut Vm, id: ObjectId) -> Option<ElementsId> {
     ElementsKind::PackedValues(values)
 }
 
+pub(crate) fn make_array_owned_proto(
+    vm: &mut Vm,
+    values: Vec<Value>,
+    proto: Option<ObjectId>,
+) -> R<Value> {
     with_roots(vm, |vm| {
         for &value in &values {
             vm.root_temp(value);
         }
+        if values.is_empty() {
+            return Ok(new_dense_array(vm, proto, None));
+        }
         let elements = vm.heap.alloc_elements(elements_from_owned(values));
+        Ok(new_dense_array(vm, proto, Some(elements)))
     })
+}
+
+pub(crate) fn make_array_owned(vm: &mut Vm, values: Vec<Value>) -> R<Value> {
+    make_array_owned_proto(vm, values, vm.intrinsics.array_proto)
 }
 
 pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
@@ -270,12 +316,36 @@ pub(crate) fn charge_dense_growth(vm: &mut Vm, delta: u64) -> R<()> {
 }
 
 pub(crate) fn array_with_len_proto(vm: &mut Vm, len: u32, proto: Option<ObjectId>) -> R<Value> {
+    if len == 0 {
         return Ok(new_dense_array(vm, proto, None));
+    }
+    let kind = if len > MAX_DENSE_ARRAY_LEN {
+        ElementsKind::Sparse(Box::new(SparseElements::with_len(len)))
+    } else {
         charge_dense_growth(vm, u64::from(len))?;
+        let bytes = (len as usize).saturating_mul(core::mem::size_of::<Value>());
+        if bytes >= 128 * 1024 {
+            vm.heap.ensure_room_below(bytes);
+        }
         ElementsKind::PackedValues(alloc_dense_values(len as usize)?)
+    };
+    let elements = vm.heap.alloc_elements(kind);
     Ok(new_dense_array(vm, proto, Some(elements)))
+}
+
 pub(crate) fn array_with_len(vm: &mut Vm, len: u32) -> R<Value> {
     array_with_len_proto(vm, len, vm.intrinsics.array_proto)
+}
+
+/// Builds a dense array with its final prototype and elements in one header write.
+/// Callers must already keep `proto` and any GC values inside `elements` rooted.
+#[inline(always)]
+fn new_dense_array(vm: &mut Vm, proto: Option<ObjectId>, elements: Option<ElementsId>) -> Value {
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.shape = ShapeId::DENSE_ARRAY;
+    header.proto = proto;
+    header.elements = elements;
+    Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
 }
 
 fn is_nan(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {

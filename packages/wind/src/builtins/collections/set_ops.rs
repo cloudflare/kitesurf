@@ -4,12 +4,16 @@
 
 //! ES2025 Set algebra methods driven by a lazily compiled prelude over Set table primitives.
 
+use alloc::vec;
+
+use super::keyed::{next_entry, remove, set_add_obj, size};
 use super::weak::{Host, bool_value};
 use super::{alloc_set_instance, has_entry};
 use crate::builtins::prelude::{CaptureMode, PreludeExtra, PreludeSpec};
 use crate::builtins::{R, arg, err, make_array_owned, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SetData};
+use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
 const SET_OPS_CAPTURED: &str = "\0ks_set_ops_captured";

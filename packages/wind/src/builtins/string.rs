@@ -4,16 +4,29 @@
 
 //! ECMA-262 `String` builtins, Annex B HTML wrappers, and URI globals.
 
+pub(crate) mod extra;
+pub(crate) mod replace;
+pub(crate) mod search;
 
+use alloc::format;
+
+use smallvec::SmallVec;
+
+use crate::atom::Atom;
+use crate::builtins::boxed_string::make_string_wrapper;
 use crate::builtins::number::{
+    BOX_TAG_STRING, boxed_string_id, is_construct_call, mark_boxed_prototype, new_target_prototype,
 };
 use crate::builtins::object::define_data;
 use crate::error::ErrorKind;
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{StringId, SymbolId, Value};
+use crate::vm::{NativeFnPtr, Vm};
 
 use super::meta::{self, MethodSpec};
+use super::number_ops;
 use super::string_ops::{self, NormalizationForm, is_lead, is_trail};
 use super::{FALSE, Host, R, TRUE, arg, ctor, err, method, to_i32, to_num, to_str, with_roots};
 use crate::host::HostHooks;
@@ -68,6 +81,12 @@ fn with_string<T>(
 }
 
 pub(crate) fn to_integer_or_infinity(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
+    if let Some(int) = value.as_i32() {
+        return Ok(f64::from(int));
+    }
+    if value.is_undefined() {
+        return Ok(0.0);
+    }
     Ok(number_ops::to_integer_or_infinity(to_num(vm, host, value)?))
 }
 pub(crate) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
@@ -109,6 +128,10 @@ fn resolve_index(index: f64, len: usize) -> Option<usize> {
 fn resolve_unit_index(index: f64, len: usize) -> Option<usize> {
     (0.0..len as f64).contains(&index).then_some(index as usize)
 }
+/// Strings are far shorter than 2^31, so a negative index becomes one past the end.
+/// Loops over text pass a string and an integer nearly every time.
+fn unit_index(this: Value, args: &[Value]) -> Option<(StringId, u32)> {
+    Some((this.as_string()?, arg(args, 0).as_i32()? as u32))
 }
 fn reject_regexp(vm: &mut Vm, host: Host<'_>, value: Value) -> R<()> {
     if super::regexp::is_regexp(vm, host, value)? {
@@ -117,7 +140,10 @@ fn reject_regexp(vm: &mut Vm, host: Host<'_>, value: Value) -> R<()> {
     Ok(())
 }
 fn s_from_chars(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+    if let &[value] = args {
         let unit = to_i32(vm, host, value)? as u16;
+        return Ok(Value::from_string(vm.heap.strings.unit_text(unit)));
+    }
     let mut units: SmallVec<[u16; 32]> = SmallVec::with_capacity(args.len());
     for &value in args {
         units.push(to_i32(vm, host, value)? as u16);
@@ -128,6 +154,9 @@ fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Val
     let mut units: SmallVec<[u16; 32]> = SmallVec::with_capacity(args.len());
     for &value in args {
         let number = to_num(vm, host, value)?;
+        let valid = number.is_finite()
+            && math::fract(number) == 0.0
+            && (0.0..=1_114_111.0).contains(&number);
         if !valid {
             return Err(err(
                 ErrorKind::RangeError,
@@ -199,6 +228,9 @@ fn s_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
 }
 
 fn s_char_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    if let Some((id, index)) = unit_index(this, args) {
+        return Ok(Value::from_string(vm.heap.strings.slice(id, index, 1)));
+    }
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let index = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -208,7 +240,16 @@ fn s_char_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
         Ok(Value::from_string(vm.heap.strings.slice(id, at as u32, 1)))
     })
 }
+fn char_code(vm: &mut Vm, id: StringId, index: u32) -> Value {
+    match vm.heap.string_unit_at(id, index) {
+        Some(unit) => Value::from_i32(i32::from(unit)),
+        None => Value::from_f64(f64::NAN),
+    }
+}
 fn s_char_code(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    if let Some((id, index)) = unit_index(this, args) {
+        return Ok(char_code(vm, id, index));
+    }
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let index = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -226,10 +267,12 @@ fn s_cp_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
         let Some(at) = resolve_unit_index(index, len) else {
             return Ok(Value::UNDEFINED);
         };
+        let Some(first) = vm.heap.string_unit_at(id, at as u32) else {
             return Ok(Value::UNDEFINED);
         };
         if is_lead(first)
             && at + 1 < len
+            && let Some(second) = vm.heap.string_unit_at(id, at as u32 + 1)
             && is_trail(second)
         {
             let code =
@@ -243,6 +286,11 @@ fn s_cp_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
 fn s_concat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let mut id = this_string_id(vm, host, this)?;
     for &value in args {
+        let part = match vm.heap.strings.primitive_text(value) {
+            Some(part) => part,
+            None => vm.with_root(Value::from_string(id), |vm| to_str(vm, host, value))?,
+        };
+        id = vm.heap.strings.concat(id, part)?;
     }
     Ok(Value::from_string(id))
 }
@@ -266,6 +314,18 @@ fn string_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic
         })
     })
 }
+pub(crate) fn search_forward(
+    vm: &mut Vm,
+    id: StringId,
+    search: StringId,
+    start: usize,
+) -> R<Option<usize>> {
+    let found = string_ops::index_of(&mut vm.heap, id, search, start as i64);
+    let end = found.map_or(vm.heap.strings.len(id) as usize, |index| {
+        index + vm.heap.strings.len(search) as usize
+    });
+    vm.charge_work(end.saturating_sub(start) as u64)?;
+    Ok(found)
 }
 fn s_index_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
@@ -287,6 +347,7 @@ fn s_last_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
                 if number.is_nan() {
                     len as f64
                 } else {
+                    clamp_len(math::trunc(number), len) as f64
                 }
             } else {
                 len as f64
@@ -434,6 +495,9 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
 fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: bool) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let target = to_length(vm, host, arg(args, 0))? as i64;
+        if target <= i64::from(vm.heap.strings.len(id)) {
+            return Ok(Value::from_string(id));
+        }
         let value = arg(args, 1);
         let fill = if value.is_undefined() {
             vm.heap.strings.intern_latin1(b" ")
@@ -442,6 +506,7 @@ fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: boo
         } else {
             to_str(vm, host, value)?
         };
+        if target <= i64::from(u32::MAX) && !vm.heap.strings.is_empty(fill) {
             vm.charge_work(target as u64)?;
         }
         let result = string_ops::pad_to(&mut vm.heap, id, target, fill, at_start)?;
@@ -476,11 +541,13 @@ fn s_repeat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
 
 fn s_lower(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
+    vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
     let result = string_ops::to_lower_case(&mut vm.heap, id)?;
     Ok(Value::from_string(result))
 }
 fn s_upper(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
+    vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
     let result = string_ops::to_upper_case(&mut vm.heap, id)?;
     Ok(Value::from_string(result))
 }
@@ -602,6 +669,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         string_ctor,
         method_flags,
     );
+    let prototype_atom = Atom::PROTOTYPE;
     if let Some(ctor_id) = string_ctor.as_object() {
         let _ = define_data(vm, ctor_id, prototype_atom, proto, PropertyFlags::NONE);
     }
@@ -625,6 +693,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     vm.exit_roots(base);
 }
 #[cfg(feature = "annex-b")]
+mod annex;
 pub(crate) type Starts = SmallVec<[u32; 8]>;
 
 /// The positions of non-overlapping matches; an empty pattern yields every position lazily.
@@ -697,6 +766,8 @@ impl Iterator for MatchStarts {
 
 #[cfg(test)]
 pub(super) mod test_util {
+    use alloc::string::String;
+
     use crate::error::{ErrorKind, JsError};
     use crate::realm::Realm;
     use crate::value::{StringId, Value};
@@ -729,6 +800,8 @@ pub(super) mod test_util {
             if let Some(id) = value.as_string() {
                 return self.vm.heap.strings.to_rust_string_lossy(id);
             }
+            let host = &mut self.host;
+            let value = crate::vm::ops::to_string_value_with_host(&mut self.vm, host, value)
                 .unwrap_or_else(|e| panic!("{source}: {e}"));
             let id = value.as_string().unwrap_or(StringId::EMPTY);
             self.vm.heap.strings.to_rust_string_lossy(id)
@@ -751,6 +824,8 @@ pub(super) mod test_util {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
+
     use super::test_util::{TestEnv, err_kind};
     use crate::error::ErrorKind;
 
@@ -827,6 +902,7 @@ mod tests {
         assert_eq!(err_kind("'abc'.includes(/b/)"), ErrorKind::TypeError);
         assert_eq!(err_kind("'x'.repeat(-1)"), ErrorKind::RangeError);
     }
+
     #[test]
     fn slice_views_and_regex_inputs_agree() {
         let mut env = TestEnv::new();
@@ -847,5 +923,24 @@ mod tests {
     }
 
     const LOOPS: &str = crate::vm::FUEL_EXHAUSTED_MESSAGE;
+
+    #[test]
+    fn string_kernels_spend_and_exhaust_back_edge_fuel() {
+        let mut env = TestEnv::new();
+        env.vm.reset_fuel(1_000);
+        let source = "var s = 'ab'.repeat(320); \
+                      s.toUpperCase().indexOf('C') + s.lastIndexOf('c') + s.padStart(704).length";
+        assert_eq!(env.text(source), "702");
+        assert_eq!(env.vm.fuel, 898);
+        let exhausted = (ErrorKind::InternalError, 0, LOOPS.to_owned());
+        for source in [
+            "'a'.repeat(100000).replaceAll('a', \"$'\")",
+            "String.raw({ raw: { length: 2 ** 32 - 1 } })",
+        ] {
+            env.vm.reset_fuel(10_000);
+            let error = env.eval(source).expect_err(source);
             let outcome = (error.kind, env.vm.fuel, error.into_message());
+            assert_eq!(outcome, exhausted, "{source}");
+        }
+    }
 }

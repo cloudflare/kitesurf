@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+
 use super::{native_slot_get, native_slot_set};
 use crate::value::Value;
 use crate::{DefaultHost, Engine};

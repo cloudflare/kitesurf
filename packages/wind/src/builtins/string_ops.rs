@@ -8,6 +8,9 @@
 compile_error!("String normalization needs local-unicode-normalize or host-delegation");
 
 #[cfg(feature = "local-unicode-normalize")]
+use alloc::borrow::Cow;
+use core::ops::ControlFlow;
+use alloc::vec::Vec;
 #[cfg(feature = "local-unicode-normalize")]
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use icu_properties::props::{CaseIgnorable, Cased};
@@ -23,8 +26,10 @@ pub use split::{split_flat_byte, split_str};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
 use crate::string::{
+    SHORT_ASCII, Text, WideSlice, check_string_limit, invalid_string_length, reserve_string_exact,
     reserve_string_units,
 };
+use crate::value::StringId;
 
 type JsResult<T> = Result<T, JsError>;
 type Bounds = Option<(u32, u32)>;
@@ -148,6 +153,7 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [] => Some(0),
         [byte] => find_byte(haystack, *byte),
+        _ => super::string::search::find_bytes_rare(haystack, needle),
     }
 }
 pub fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -323,6 +329,8 @@ fn rfind_units_kmp(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
 fn equals_text_at(hay: Text<'_>, pat: Text<'_>, start: usize) -> bool {
     match (hay, pat) {
         (Text::Latin1(hay), Text::Latin1(pat)) => hay[start..start + pat.len()] == *pat,
+        (Text::Wide(wide), Text::Latin1(pat)) => wide.eq_latin1(start, pat),
+        (Text::Wide(wide), Text::Utf16(pat)) => wide.eq_utf16(start, pat),
         (hay, pat) => {
             let (hay, pat) = (hay.units(), pat.units());
             hay[start..start + pat.len()] == pat[..]
@@ -349,11 +357,16 @@ fn search_pair(
     hay: StringId,
     needle: StringId,
     on_bytes: impl FnOnce(&[u8], &[u8]) -> Option<usize>,
+    on_wide: impl FnOnce(WideSlice<'_>, &[u8]) -> Option<Option<usize>>,
     on_units: impl FnOnce(&[u16], &[u16]) -> Option<usize>,
 ) -> Option<usize> {
     match heap.strings.read_pair(hay, needle) {
         (Text::Latin1(a), Text::Latin1(b)) => on_bytes(a, b),
         (Text::Latin1(_), Text::Utf16(b)) if b.iter().any(|&unit| unit > 0xFF) => None,
+        (Text::Wide(wide), Text::Latin1(pat)) => match on_wide(wide, pat) {
+            Some(found) => found,
+            None => on_units(&Text::Wide(wide).units(), &Text::Latin1(pat).units()),
+        },
         (a, b) => on_units(&a.units(), &b.units()),
     }
 }
@@ -510,6 +523,7 @@ pub fn index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> O
         hay,
         needle,
         |hay, pat| find_bytes_swar(hay, pat, start),
+        |wide, pat| wide.find_latin1(start, pat),
         |hay, pat| find_units(&hay[start..], pat).map(|rel| start + rel),
     )
 }
@@ -527,6 +541,7 @@ pub fn last_index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64)
         hay,
         needle,
         |hay, pat| rfind_bytes(&hay[..prefix], pat),
+        |wide, pat| wide.rfind_latin1(prefix, pat),
         |hay, pat| rfind_units(&hay[..prefix], pat),
     )
 }
@@ -553,6 +568,10 @@ fn trim_bounds<T: Copy>(slice: &[T], unit: impl Fn(T) -> u16, head: bool, tail: 
     (start != 0 || end != slice.len()).then_some((start as u32, end as u32))
 }
 fn trim_impl(heap: &mut Heap, id: StringId, trim_start: bool, trim_end: bool) -> StringId {
+    let bounds = match heap.strings.read(id) {
+        Text::Latin1(bytes) => trim_bounds(bytes, u16::from, trim_start, trim_end),
+        Text::Utf16(units) => trim_bounds(units, |unit| unit, trim_start, trim_end),
+        Text::Wide(wide) => wide.trim_bounds(trim_start, trim_end, is_whitespace),
     };
     match bounds {
         None => id,
@@ -568,6 +587,30 @@ pub fn trim_start(heap: &mut Heap, id: StringId) -> StringId {
 pub fn trim_end(heap: &mut Heap, id: StringId) -> StringId {
     trim_impl(heap, id, false, true)
 }
+/// Maps short ASCII text into a stack buffer in one pass without heap allocation.
+/// Returns `None` for non-ASCII or long text, and `Some(None)` when nothing changes.
+#[inline]
+pub(crate) fn case_ascii_short(
+    bytes: &[u8],
+    to_upper: bool,
+) -> Option<Option<([u8; SHORT_ASCII], u8)>> {
+    if bytes.len() > SHORT_ASCII {
+        return None;
+    }
+    let mut out = [0u8; SHORT_ASCII];
+    let mut changed = false;
+    let (lo, hi) = if to_upper { (b'a', b'z') } else { (b'A', b'Z') };
+    for (dst, &byte) in out.iter_mut().zip(bytes) {
+        if byte >= 0x80 {
+            return None;
+        }
+        let hit = (lo..=hi).contains(&byte);
+        *dst = if hit { byte ^ 0x20 } else { byte };
+        changed |= hit;
+    }
+    Some(changed.then_some((out, bytes.len() as u8)))
+}
+
 /// Whether one Latin-1 byte changes case, or `None` when its mapping leaves Latin-1.
 #[inline]
 fn latin1_case_hit(byte: u8, to_upper: bool) -> Option<bool> {
@@ -627,10 +670,18 @@ fn case_with_limit(
         return Ok(id);
     }
     let text = heap.strings.try_read(id)?;
+    if let Text::Latin1(bytes) = text {
+        if let Some(mapped) = case_ascii_short(bytes, to_upper) {
             return Ok(match mapped {
+                None => id,
+                Some((buf, len)) => heap.strings.alloc_short_ascii(buf, len),
             });
+        }
+        if let Some(changed) = ascii_case_scan(bytes, to_upper) {
+            if !changed {
                 check_string_limit(bytes.len(), limit)?;
                 return Ok(id);
+            }
             let mapped = ascii_case_map(bytes, to_upper, limit)?;
             return Ok(heap.strings.adopt_ascii(mapped));
         }
@@ -720,10 +771,13 @@ fn normalize_with_limit(
         return Ok(id);
     }
     let text = heap.strings.try_read(id)?;
+    if matches!(text, Text::Latin1(bytes) if bytes.is_ascii()) {
         check_string_limit(text.len(), limit)?;
         return Ok(id);
     }
+    let units = text.units();
     let normalized = normalize_units(&units, form, limit)?;
+    if normalized[..] == units[..] {
         return Ok(id);
     }
     Ok(heap.strings.intern_utf16(&normalized))
@@ -843,17 +897,23 @@ pub(crate) fn pad_to(
     if target <= len as i64 {
         return Ok(id);
     }
+    if heap.strings.len(pad) == 0 {
+        return Ok(id);
+    }
     if target as u64 > u64::from(heap.strings.max_string_units()) {
         return invalid_length();
     }
     let target = target as usize;
     let need = target - len;
+    let (text, fill) = heap.strings.read_pair(id, pad);
+    if let (Text::Latin1(text), Text::Latin1(fill)) = (text, fill) {
         if target <= SHORT_ASCII {
             let mut buf = [0u8; SHORT_ASCII];
             place_padded_bytes(&mut buf[..target], text, fill, at_start);
             return Ok(heap.strings.intern_latin1(&buf[..target]));
         }
         let out = padded(text, fill, need, at_start)?;
+        return Ok(heap.strings.adopt_latin1(out));
     }
     let out = padded(&text.units(), &fill.units(), need, at_start)?;
     Ok(heap.strings.intern_utf16(&out))

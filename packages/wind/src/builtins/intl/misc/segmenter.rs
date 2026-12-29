@@ -4,6 +4,10 @@
 
 //! `Intl.Segmenter` segmentation, iterators, and resolved options.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::super::formatter::{choice, locale_matcher};
 use super::super::{
     BRAND_SEGMENTER, Field, Host, INPUT_SLOT, Receiver, ResolvedOptions, STATE_SLOT, add_method,
@@ -15,6 +19,7 @@ use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::builtins::{FALSE, R, TRUE, arg, err, sval, to_num, to_str, with_roots};
 use crate::error::ErrorKind;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
@@ -319,6 +324,7 @@ fn segment_containing(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     let index = if number.is_nan() {
         0
     } else {
+        math::trunc(number) as i64
     };
     if index < 0 || index >= vm.heap.strings.len(input_id) as i64 {
         return Ok(Value::UNDEFINED);

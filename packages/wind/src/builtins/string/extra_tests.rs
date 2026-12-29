@@ -2,10 +2,17 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::string::String;
+
 use super::super::SYMBOL_ITERATOR;
 use super::super::test_util::{TestEnv, err_kind};
 use crate::atom::Atom;
 use crate::error::ErrorKind;
+use crate::heap::FLAG_SHARED_ELEMENTS;
+use crate::value::{ObjectId, Value};
+use crate::vm::Vm;
+use crate::{DefaultHost, Engine};
 
 fn eval(src: &str) -> String {
     crate::eval_fresh(src).unwrap_or_else(|error| panic!("eval failed for {src}: {error}"))
@@ -141,6 +148,216 @@ fn annex_b_html_and_uri_edge_cases() {
         "decodeURIComponent('%C0%AF')",
     ] {
         assert_eq!(err_kind(source), ErrorKind::UriError, "{source}");
+    }
+}
+
+fn global_object(vm: &mut Vm, name: &str) -> ObjectId {
+    let atom = vm.atoms.intern(name);
+    vm.global_binding(atom)
+        .and_then(|binding| binding.value.as_object())
+        .unwrap_or_else(|| panic!("missing global object {name}"))
+}
+
+#[test]
+fn multi_byte_split_and_search_cover_limits_utf16_ropes_and_fallbacks() {
+    let cases: &[(&str, &str)] = &[
+        (r#"JSON.stringify("".split("ab"))"#, r#"[""]"#),
+        (r#"JSON.stringify("a".split("ab"))"#, r#"["a"]"#),
+        (r#"JSON.stringify("a".split("ab", 0))"#, "[]"),
+        (r#"JSON.stringify("a".split("ab", 1))"#, r#"["a"]"#),
+        (
+            r#"JSON.stringify("a--b--c".split("--"))"#,
+            r#"["a","b","c"]"#,
+        ),
+        (r#"JSON.stringify("a--b--c".split("--", 0))"#, "[]"),
+        (r#"JSON.stringify("a--b--c".split("--", 1))"#, r#"["a"]"#),
+        (
+            r#"JSON.stringify("a--b--c".split("--", 2))"#,
+            r#"["a","b"]"#,
+        ),
+        (
+            r#"JSON.stringify("a--b--c".split("--", -1))"#,
+            r#"["a","b","c"]"#,
+        ),
+        (r#"JSON.stringify("a--b--c".split("=="))"#, r#"["a--b--c"]"#),
+        (
+            r#"JSON.stringify("hello\u03b1world".split("\u03b1"))"#,
+            r#"["hello","world"]"#,
+        ),
+        (
+            r#"("a".repeat(200)).split("a".repeat(30) + "b").length"#,
+            "1",
+        ),
+        (
+            r#"("a".repeat(120) + "b" + "a".repeat(120) + "b").split("a".repeat(30) + "b").length"#,
+            "3",
+        ),
+        (
+            r#"("ba".repeat(100)).split("ba".repeat(15) + "c").length"#,
+            "1",
+        ),
+    ];
+    for &(source, expected) in cases {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+    let x40 = "x".repeat(40);
+    assert_eq!(
+        eval(r##"JSON.stringify(("x".repeat(40) + "#include<fog>y").split("#include<fog>"))"##),
+        format!(r#"["{x40}","y"]"#)
+    );
+    assert_eq!(
+        eval(r##"("x".repeat(40) + "#include<fog>y").indexOf("#include<fog>")"##),
+        "40"
+    );
+    assert_eq!(
+        eval(r##"("x".repeat(40) + "#include<fog>y").replaceAll("#include<fog>", "OK")"##),
+        format!("{x40}OKy")
+    );
+}
+
+#[test]
+fn zero_match_multi_byte_split_shares_elements_and_cows_on_mutation() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var a1 = 'short'.split('longer_sep'), \
+             a2 = 'short'.split('longer_sep'), \
+             a3 = 'short'.split('longer_sep'), \
+             b1 = 'hello world'.split('#include<fog>'), \
+             b2 = 'hello world'.split('#include<fog>'), \
+             b3 = 'hello world'.split('#include<fog>'); 0",
+        )
+        .expect("splits");
+    let (a2, a3, b2, b3) = {
+        let vm = &mut engine.realm_mut().vm;
+        (
+            global_object(vm, "a2"),
+            global_object(vm, "a3"),
+            global_object(vm, "b2"),
+            global_object(vm, "b3"),
+        )
+    };
+    {
+        let vm = &engine.realm().vm;
+        for (left, right) in [(a2, a3), (b2, b3)] {
+            let left_header = vm.heap.header(left);
+            let right_header = vm.heap.header(right);
+            assert!(left_header.elements.is_some());
+            assert!(right_header.elements.is_some());
+            if !cfg!(feature = "gc_zeal") {
+                assert_ne!(left_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                assert_ne!(right_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                assert_eq!(left_header.elements, right_header.elements);
+            }
+        }
+    }
+    assert_eq!(
+        engine
+            .eval_script(
+                "a2[0] = 'changed'; b2.push('extra'); \
+                 a3[0] === 'short' && a3.length === 1 && \
+                 b3[0] === 'hello world' && b3.length === 1"
+            )
+            .expect("cow"),
+        "true"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_young(&mut DefaultHost);
+    let roots = vm.collect_roots();
+    crate::gc::collect(&mut vm.heap, &roots, &mut DefaultHost);
+    assert!(
+        vm.heap.miscounted().is_empty(),
+        "{:?}",
+        vm.heap.miscounted()
+    );
+}
+
+#[test]
+fn pad_skips_fill_conversion_when_target_does_not_grow_text() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(() => {
+                var hits = 0;
+                var fill = { toString() { hits++; return 'x'; } };
+                var out = [
+                    'abc'.padStart(2, fill),
+                    'abc'.padStart(2.5, fill),
+                    'abc'.padStart('2', fill),
+                    'abc'.padStart(NaN, fill),
+                    'abc'.padStart(-0, fill),
+                    'abc'.padStart({ valueOf() { return 3; } }, fill),
+                    ''.padStart(0, fill),
+                    'abc'.padEnd(2, fill),
+                    'abc'.padEnd(2.5, fill),
+                    'abc'.padEnd(3, fill),
+                    'abc'.padEnd(-5, fill),
+                    'abc'.padEnd(NaN, fill),
+                    'abc'.padEnd(),
+                    ''.padEnd(0, fill),
+                ];
+                return out.join('|') + '#' + hits;
+            })()"#,
+            "abc|abc|abc|abc|abc|abc||abc|abc|abc|abc|abc|abc|#0",
+        ),
+        (
+            r#"(() => {
+                var out = [];
+                for (var f of [
+                    () => 'abc'.padStart(2.5, Symbol()),
+                    () => 'abc'.padStart(NaN, Symbol()),
+                    () => 'abc'.padEnd(2, Symbol()),
+                    () => 'abc'.padEnd(3, Symbol()),
+                    () => 'abc'.padStart(4, Symbol()),
+                    () => 'abc'.padEnd(4, Symbol()),
+                ]) {
+                    try { out.push(f()); } catch (e) { out.push(e.name); }
+                }
+                return out.join('|');
+            })()"#,
+            "abc|abc|abc|abc|TypeError|TypeError",
+        ),
+        (
+            r#"(() => {
+                function run(method, len) {
+                    var log = [];
+                    var r = String.prototype[method].call(
+                        { toString() { log.push('this'); return 'abc'; } },
+                        { valueOf() { log.push('len'); return len; } },
+                        { toString() { log.push('fill'); return 'x'; } }
+                    );
+                    return r + ':' + log.join(',');
+                }
+                return [
+                    run('padStart', 2),
+                    run('padStart', 3),
+                    run('padStart', 5),
+                    run('padEnd', 2),
+                    run('padEnd', 3),
+                    run('padEnd', 5),
+                ].join('|');
+            })()"#,
+            "abc:this,len|abc:this,len|xxabc:this,len,fill|\
+             abc:this,len|abc:this,len|abcxx:this,len,fill",
+        ),
+        (
+            r#"(() => {
+                var log = [];
+                var badLen = { valueOf() { log.push('len'); throw new RangeError('L'); } };
+                var fill = { toString() { log.push('fill'); return 'x'; } };
+                var out = [];
+                for (var m of ['padStart', 'padEnd']) {
+                    try { 'abc'[m](badLen, fill); out.push('ok'); }
+                    catch (e) { out.push(e.name + ':' + e.message); }
+                    try { String.prototype[m].call(null, badLen, fill); out.push('ok'); }
+                    catch (e) { out.push(e.name); }
+                }
+                return out.join('|') + '#' + log.join(',');
+            })()"#,
+            "RangeError:L|TypeError|RangeError:L|TypeError#len,len",
+        ),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(eval(src), *expected, "{src}");
     }
 }
 

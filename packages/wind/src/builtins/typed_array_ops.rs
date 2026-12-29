@@ -6,6 +6,8 @@
 
 pub mod data_view;
 
+use alloc::vec::Vec;
+
 use data_view::{f16_to_f64, f64_to_f16, to_uint8_clamp};
 
 use crate::builtins::number_ops::to_int32;
@@ -170,6 +172,7 @@ pub(super) fn element_from_bits(kind: TypedArrayKind, raw: u64) -> TypedElement 
     TypedElement::Number(number)
 }
 
+pub(crate) fn number_bits(kind: TypedArrayKind, value: f64) -> Res<u64> {
     Ok(match kind {
         TypedArrayKind::Int8 | TypedArrayKind::Uint8 => u64::from(to_int32(value) as u8),
         TypedArrayKind::Uint8Clamped => u64::from(to_uint8_clamp(value)),
@@ -239,6 +242,11 @@ pub fn get_elem(buffer: &Buf, view: &View, index: u32) -> Res<Option<TypedElemen
     }
     let size = kind.elem_size() as usize;
     let start = offset + index as usize * size;
+    let mut bytes = [0u8; 8];
+    if !buffer.read_bytes(start, &mut bytes[..size]) {
+        return Err(type_error(OOB));
+    }
+    let raw = read_le(&bytes[..size]);
     Ok(Some(element_from_bits(kind, raw)))
 }
 
@@ -251,6 +259,15 @@ pub fn set_elem(buffer: &mut Buf, view: &View, index: u32, value: TypedElement) 
     let size = kind.elem_size() as usize;
     let start = offset + index as usize * size;
     let raw = element_to_bits(kind, value)?;
+    let mut bytes = [0u8; 8];
+    write_le(&mut bytes[..size], raw);
+    let need = buffer
+        .write_need_end(start, &bytes[..size])
+        .ok_or_else(|| type_error(OOB))?;
+    if need > 0 && !buffer.ensure_committed_local(need) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    buffer.write_into_committed(start, &bytes[..size]);
     Ok(true)
 }
 
@@ -262,8 +279,26 @@ pub fn fill(buffer: &mut Buf, view: &View, start: u32, end: u32, value: TypedEle
     if start >= end {
         return Ok(());
     }
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
     let size = kind.elem_size() as usize;
     let raw = element_to_bits(kind, value)?;
+    let byte_start = offset + start * size;
+    let byte_end = offset + end * size;
+    if raw == 0 {
+        let committed = buffer.committed_len();
+        if byte_start < byte_end.min(committed) {
+            let bytes = buffer.committed_mut().ok_or_else(|| type_error(OOB))?;
+            bytes[byte_start..byte_end.min(committed)].fill(0);
+        }
+        return Ok(());
+    }
+    if !buffer.ensure_committed_local(byte_end) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    let bytes = buffer.committed_mut().ok_or_else(|| type_error(OOB))?;
+    let span = &mut bytes[byte_start..byte_end];
     match size {
         1 => span.fill(raw as u8),
         2 => fill_chunks(span, (raw as u16).to_le_bytes()),
@@ -291,10 +326,20 @@ pub fn copy_within(buffer: &mut Buf, view: &View, from: u32, to: u32, count: u32
     if from_end > view.length || to_end > view.length {
         return Err(range_error("copyWithin range is out of bounds"));
     }
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
     let size = kind.elem_size() as usize;
     let source = offset + from as usize * size;
     let target = offset + to as usize * size;
     let bytes = count as usize * size;
+    let need = buffer
+        .copy_within_need_end(source, target, bytes)
+        .ok_or_else(|| type_error(OOB))?;
+    if need > 0 && !buffer.ensure_committed_local(need) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    buffer.copy_within_committed(source, target, bytes);
     Ok(())
 }
 
@@ -311,6 +356,16 @@ pub fn set_from_slice(buffer: &mut Buf, view: &View, offset: u32, source: &[u8])
         return Err(range_error("source elements exceed the TypedArray bounds"));
     }
     let target = start + target_elem * size;
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
+    let need = buffer
+        .write_need_end(target, source)
+        .ok_or_else(|| type_error(OOB))?;
+    if need > 0 && !buffer.ensure_committed_local(need) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    buffer.write_into_committed(target, source);
     Ok(())
 }
 
@@ -318,6 +373,16 @@ pub fn set_from_slice(buffer: &mut Buf, view: &View, offset: u32, source: &[u8])
 pub fn reverse(buffer: &mut Buf, view: &View) -> Res<()> {
     let (kind, offset, byte_length) = checked_view(buffer, view)?;
     let size = kind.elem_size() as usize;
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
+    if view.length < 2 || offset >= buffer.committed_len() {
+        return Ok(());
+    }
+    if !buffer.ensure_committed_local(offset + byte_length) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    let bytes = buffer.committed_mut().ok_or_else(|| type_error(OOB))?;
     reverse_span(&mut bytes[offset..offset + byte_length], size);
     Ok(())
 }
@@ -369,7 +434,10 @@ fn find_match(
     same_value_zero: bool,
     reverse: bool,
 ) -> Res<Option<u32>> {
+    if reverse {
+        data_view::reverse_search(buffer, view, value, from, same_value_zero)
     } else {
+        data_view::search(buffer, view, value, from, same_value_zero)
     }
 }
 
@@ -381,6 +449,16 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
     if length < 2 {
         return Ok(());
     }
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
+    if offset >= buffer.committed_len() {
+        return Ok(());
+    }
+    if !buffer.ensure_committed_local(offset + length * size) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    let owned = buffer.committed_mut().ok_or_else(|| type_error(OOB))?;
     let span = owned
         .get_mut(offset..offset + length * size)
         .ok_or_else(|| type_error(OOB))?;
@@ -498,6 +576,9 @@ fn sort_float(span: &mut [u8], size: usize, exp: u64, mant: u64, sign: u64) -> R
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::{
         Buf, Res, TypedArrayKind as K, TypedElement as E, View, copy_within as copy,
         fill as put_fill, get_elem as get, includes as has, index_of as find,
@@ -591,6 +672,7 @@ mod tests {
     #[test]
     fn fill_copy_within_slice_and_reverse_preserve_guards() {
         let mut buf = mk_buf(vec![0xCC; 32]);
+        buf.owned_mut().expect("owned")[4..20].fill(0);
         let view = mk(K::Uint32, 4, 4);
         put_fill(&mut buf, &view, 1, 3, n(7.0)).unwrap();
         assert_eq!(get(&buf, &view, 1).unwrap(), Some(n(7.0)));

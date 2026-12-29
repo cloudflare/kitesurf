@@ -9,6 +9,7 @@ use crate::builtins::meta::{MethodSpec, install_method_one, install_methods};
 use crate::builtins::{FALSE, R, TRUE, arg, ctor, err};
 use crate::error::ErrorKind;
 use crate::heap::{FinalizationRegistration, FinalizationRegistryData, ObjectKind, WeakRefData};
+use crate::shape::PropertyFlags;
 use crate::value::Value;
 use crate::vm::{NativeFnPtr, Vm};
 
@@ -41,12 +42,103 @@ pub(super) fn weak_map_key_error() -> crate::error::JsError {
     err(ErrorKind::TypeError, "Invalid value used as weak map key")
 }
 
+pub(crate) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
     if let Some(mut data) = vm.heap.weak_maps.get_raw_mut(payload) {
+        data.entries.insert(key, value);
+        data.last_key = key;
+        data.last_value = value;
     }
 }
 
 pub(super) fn weak_map_get_value(vm: &Vm, payload: u32, key: Value) -> Option<Value> {
+    let data = vm.heap.weak_maps.get_raw(payload)?;
+    if data.last_key.to_bits() == key.to_bits() {
+        return Some(data.last_value);
+    }
+    data.entries.get(&key).copied()
+}
+
+#[inline(always)]
+pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: bool) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let (kind, map) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::WeakMap || key.as_object().is_none() {
+        return Value::EMPTY;
+    }
+    let Some(data) = vm.heap.weak_maps.get_raw(map) else {
+        return Value::EMPTY;
+    };
+    if data.last_key.to_bits() == key.to_bits() {
+        return if has_only { TRUE } else { data.last_value };
+    }
+    weak_map_shortcut_miss(vm, map, key, has_only)
+}
+
+#[inline(never)]
+fn weak_map_shortcut_miss(vm: &mut Vm, map: u32, key: Value, has_only: bool) -> Value {
+    let found = vm
+        .heap
         .weak_maps
+        .get_raw(map)
+        .and_then(|data| data.entries.get(&key).copied());
+    let Some(value) = found else {
+        return if has_only { FALSE } else { Value::UNDEFINED };
+    };
+    vm.heap.weak_maps.revise(map, |data| {
+        data.last_key = key;
+        data.last_value = value;
+    });
+    if has_only { TRUE } else { value }
+}
+
+/// Checks `WeakSet.prototype.has` for object keys without entering `call_native_slow`.
+/// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
+#[inline(never)]
+pub(crate) fn weak_set_shortcut(vm: &Vm, this: Value, key: Value) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let (kind, set) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::WeakSet || key.as_object().is_none() {
+        return Value::EMPTY;
+    }
+    let found = vm
+        .heap
+        .weak_sets
+        .get_raw(set)
+        .is_some_and(|data| data.entries.contains(&key));
+    bool_value(found)
+}
+
+/// Adds an object key to a `WeakSet` without entering `call_native_slow`.
+/// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
+#[inline(never)]
+pub(crate) fn weak_set_add_shortcut(vm: &mut Vm, this: Value, key: Value) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let (kind, set) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::WeakSet || key.as_object().is_none() {
+        return Value::EMPTY;
+    }
+    let inserted = vm.heap.weak_sets.mutate_bytes(set, |data| {
+        let before_cap = data.entries.capacity();
+        if !data.entries.insert(key) {
+            return (false, None);
+        }
+        let after_cap = data.entries.capacity();
+        let delta = (after_cap != before_cap).then(|| {
+            let stride = core::mem::size_of::<Value>() + 1;
+            (before_cap * stride, after_cap * stride)
+        });
+        (true, delta)
+    });
+    if inserted == Some(true) {
+        vm.heap.weak_sets.note_write(set);
+    }
+    this
 }
 
 const WEAK_COLLECTION_METHODS: [&str; 7] = [
@@ -207,6 +299,7 @@ fn weak_ref_op(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value], magic: u1
                 return Ok(FALSE);
             };
             Ok(bool_value(data.unregister(token)))
+        }
     }
 }
 
@@ -226,6 +319,7 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
         return Err(err(ErrorKind::TypeError, "WeakRef: invalid target"));
     }
     let proto = ctor_proto(vm, host, this, "WeakRef")?;
+    vm.keep_for_job(target);
     let raw = vm.heap.weak_refs.alloc_raw(WeakRefData {
         target: Some(target),
     });
@@ -253,6 +347,10 @@ fn finalization_registry_ctor(
     let payload_raw = vm
         .heap
         .finalization_registries
+        .alloc_raw(FinalizationRegistryData {
+            cleanup: callback,
+            ..FinalizationRegistryData::default()
+        });
     let value = alloc_payload_object(vm, ObjectKind::FinalizationRegistry, proto, payload_raw);
     vm.exit_roots(base);
     Ok(value)
@@ -321,10 +419,12 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     let object_proto = vm.intrinsics.object_proto;
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     for spec in WEAK_TYPES {
+        let proto = create_shaped_proto(vm, object_proto);
         match spec.slot {
             0 => vm.intrinsics.weak_map_proto = Some(proto),
             1 => vm.intrinsics.weak_set_proto = Some(proto),
             _ => {}
+        }
         vm.root_temp(Value::from_object(proto));
         let ctor_value = ctor(vm, host, spec.name, spec.ctor, Some(proto));
         vm.root_temp(ctor_value);
@@ -348,6 +448,7 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
             );
         }
         install_methods(vm, host, Value::from_object(proto), spec.methods);
+        set_proto_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
         if spec.slot == 3 && vm.proposals {
             let cleanup = MethodSpec::direct("cleanupSome", super::finalization::cleanup_some);
             let _ = install_method_one(vm, host, Value::from_object(proto), cleanup);
@@ -357,6 +458,8 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

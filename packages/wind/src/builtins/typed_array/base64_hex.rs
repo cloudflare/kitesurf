@@ -7,6 +7,9 @@
 #[cfg(not(any(feature = "local-base64-hex", feature = "host-delegation")))]
 compile_error!("Uint8Array base64 and hex need local-base64-hex or host-delegation");
 
+#[cfg(feature = "local-base64-hex")]
+use alloc::vec::Vec;
+
 use super::{ResolvedView, buffer_is_immutable, resolve_ta, sync_view_buffer, ta_checked, te};
 use crate::builtins::object::define_data;
 #[cfg(feature = "local-base64-hex")]
@@ -460,6 +463,8 @@ fn named_ctor(vm: &mut Vm, name: &str) -> Option<Value> {
 
 #[cfg(all(test, feature = "local-base64-hex"))]
 mod tests {
+    use alloc::vec;
+
     use super::{Alphabet, encode_base64_with_limit, encode_hex_with_limit};
     use crate::error::ErrorKind;
 

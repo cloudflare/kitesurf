@@ -4,6 +4,8 @@
 
 //! Host-backed ArrayBuffer, TypedArray, and DataView integration.
 
+use alloc::vec::Vec;
+
 use crate::builtins::typed_array_ops::{OOB, TypedArrayKind as Kind, read_le, type_error, write_le};
 use crate::builtins::R;
 use crate::heap::external::{ExternalBuffer, ExternalView};
@@ -135,6 +137,14 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
     let buffer_len = buffer_len as u32;
     let targets = buffer_view_targets(vm, buf);
     for (id, payload, declared, tracking, view) in targets {
+        if view.kind == VIEW_KIND {
+            let mut header = vm.heap.header(id);
+            if header.payload >> 32 != 0 {
+                header.payload &= 0xFFFF_FFFF;
+                vm.heap.set_header(id, &header);
+            }
+            continue;
+        }
         let Some(kind) = Kind::from_code(view.kind) else {
             continue;
         };
@@ -168,6 +178,7 @@ fn set_view_length(vm: &mut Vm, id: ObjectId, payload: u32, length: u32, oob: bo
     let mut header = vm.heap.header(id);
     if oob {
         header.flags |= VIEW_OOB;
+        header.payload &= 0xFFFF_FFFF;
     } else {
         header.flags &= !VIEW_OOB;
     }
@@ -238,6 +249,7 @@ pub fn alloc_external_buffer(
             views: Default::default(),
         },
     );
+    vm.heap.ask_for_look();
     alloc_buffer_header(vm, raw, max, resizable, shared, growable, proto)
 }
 
@@ -293,8 +305,20 @@ pub fn view_parts(vm: &Vm, id: ObjectId) -> Option<ViewParts> {
     })
 }
 
+/// Returns a full copy of an internal ArrayBuffer, zero-filling uncommitted lazy tail.
+/// Committed bytes are copied directly and the rest stays zero without extra work.
 pub fn buffer_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
     let data = buffer_ref(vm, id).ok()?;
+    let committed = data.committed()?;
+    let mut out = crate::heap::try_alloc_zeroed_bytes(data.len())?;
+    out[..committed.len()].copy_from_slice(committed);
+    Some(out)
+}
+
+/// Returns the committed prefix of an internal ArrayBuffer without copying.
+/// Host exports copy only this prefix into an already zeroed V8 buffer.
+pub fn buffer_committed_bytes(vm: &Vm, id: ObjectId) -> Option<&[u8]> {
+    buffer_ref(vm, id).ok()?.committed()
 }
 
 /// Returns whether an external view tracks buffer length changes.
@@ -330,6 +354,11 @@ pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u3
         Some(ext) => ext.views.clone(),
         None => collect_heap_views(vm, id).into_iter().collect(),
     };
+    for &view_id in &views {
+        let mut header = vm.heap.header(view_id);
+        header.payload &= 0xFFFF_FFFF;
+        vm.heap.set_header(view_id, &header);
+    }
     vm.heap
         .external
         .insert_buffer(payload, ExternalBuffer { handle, len, views });
@@ -341,6 +370,9 @@ pub fn record_external_view(vm: &mut Vm, view: ObjectId, handle: HostHandle) {
     let Some((payload, data)) = view_slot(vm, view) else {
         return;
     };
+    let mut header = vm.heap.header(view);
+    header.payload &= 0xFFFF_FFFF;
+    vm.heap.set_header(view, &header);
     let Some(buffer) = data.buffer else {
         return;
     };
@@ -487,6 +519,9 @@ fn visit_heap_cells(vm: &Vm, mut visit: impl FnMut(ObjectId)) {
             if granule >= cells_len {
                 break;
             }
+            if let Some(id) = ObjectId::from_raw(granule)
+                && vm.heap.is_live(id)
+            {
                 visit(id);
             }
         }
@@ -534,6 +569,7 @@ fn collect_view_target(
     let Some((payload, view)) = view_slot(vm, id) else {
         return;
     };
+    if view.buffer != Some(buf) {
         return;
     }
     if vm.heap.external.view(payload).is_some() {

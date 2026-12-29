@@ -3,9 +3,25 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::DefaultHost;
 use crate::realm::Realm;
+
+mod budget;
+mod compile;
 mod deep_alternation;
+mod differential;
+mod empty_rounds;
+mod fold;
+mod legacy_case;
+mod protocol;
+mod scratch;
+mod search;
+mod start_scan;
+
 #[rustfmt::skip]
 fn check(src: &str, expected: &str) { assert_eq!(crate::eval_fresh(src).expect(src), expected, "{src}"); }
 #[rustfmt::skip]
@@ -194,6 +210,9 @@ fn compile_reinitializes_direct_instances_only() {
 fn legacy_static_accessors_track_matches() {
     check("var d=Object.getOwnPropertyDescriptor(RegExp,'$1');[typeof d.get,d.set===undefined,d.enumerable,d.configurable].join('|')", "function|true|false|true");
     check("var d=Object.getOwnPropertyDescriptor(RegExp,'input');var e=Object.getOwnPropertyDescriptor(RegExp,'$_');[typeof d.get,typeof d.set,d.enumerable,d.configurable,typeof e.get,typeof e.set].join('|')", "function|function|false|true|function|function");
+    check("/(a)(b)?/.exec('xab');var a=[RegExp.input,RegExp.$_,RegExp.lastMatch,RegExp['$&'],RegExp.leftContext,RegExp['$`'],RegExp.rightContext,RegExp[\"$'\"],RegExp.lastParen,RegExp['$+'],RegExp.$1,RegExp.$2].join('|');/(a)(b)?/.exec('xa');[a,RegExp.lastMatch,RegExp.lastParen,RegExp.$1,RegExp.$2].join('#')", "xab|xab|ab|ab|x|x|||b|b|a|b#a##a#");
+    check("var o=[];[[/(a)|(b)/,'a'],[/(a)|(b)/,'b'],[/(a)(b)?(c)?/,'ab'],[/a/,'a'],[/(?:(a)|b)*/,'ab'],[/(1)(2)(3)(4)(5)(6)(7)(8)(9)(x)/,'123456789x'],[/(a)(?!(b))/,'a']].forEach(function(c){c[0].exec(c[1]);o.push(RegExp.lastParen+RegExp['$+'])});o.join()", ",bb,,,,xx,");
+    check("'a1b'.replace(/(a)|(1)|(b)/g,'');var last=RegExp.lastParen;'a1'.match(/(a)|(1)|(b)/g);last+'|'+RegExp['$+']", "b|");
     check("RegExp.input='abc';var a=[RegExp.input,RegExp.$_].join('|');RegExp.$_='xyz';[a,RegExp.input,RegExp.$_].join('#')", "abc|abc#xyz#xyz");
     check("var d=Object.getOwnPropertyDescriptor(RegExp,'$1');var threw=0;for(var v of [undefined,null,23,true,'x',{},/x/,RegExp.prototype]){try{d.get.call(v)}catch(e){if(e instanceof TypeError)threw++}}threw", "8");
     check("/(a)/.exec('a');var before=RegExp.lastMatch;var sub=new (class extends RegExp{})('b');sub.exec('b');RegExp.lastMatch===before&&before==='a'", "true");
@@ -617,6 +636,176 @@ fn regexp_to_string_keeps_lone_surrogates() {
         "55296|3|55296",
     );
     check("new RegExp('a').toString()", "/a/");
+}
+
+#[test]
+fn pattern_id_cache_isolates_heaps_and_invalidates_after_gc() {
+    let mut first = crate::Engine::new().expect("engine");
+    let mut second = crate::Engine::new().expect("engine");
+    assert_eq!(
+        first.eval_script("/^abc$/.test('abc')").expect("first"),
+        "true"
+    );
+    assert_eq!(
+        second.eval_script("/^xyz$/.test('abc')").expect("second"),
+        "false"
+    );
+
+    let snapshot = crate::realm::RealmSnapshot::build().expect("snapshot");
+    let mut snap_a = crate::Engine::from_snapshot(&snapshot);
+    let mut snap_b = crate::Engine::from_snapshot(&snapshot);
+    assert_eq!(
+        snap_a.realm().vm.heap.gc_count(),
+        snap_b.realm().vm.heap.gc_count()
+    );
+    assert_ne!(snap_a.realm().vm.heap.id(), snap_b.realm().vm.heap.id());
+    let source_a = snap_a.realm_mut().vm.heap.alloc_latin1(b"abc");
+    let source_b = snap_b.realm_mut().vm.heap.alloc_latin1(b"xyz");
+    assert_eq!(source_a, source_b);
+    let flags = crate::parser::RegExpFlags(0);
+    let compiled_a =
+        super::engine::compile(&mut snap_a.realm_mut().vm, source_a, flags).expect("compile abc");
+    let compiled_b =
+        super::engine::compile(&mut snap_b.realm_mut().vm, source_b, flags).expect("compile xyz");
+    let vm_a = &mut snap_a.realm_mut().vm;
+    let abc_a = vm_a.heap.alloc_latin1(b"abc");
+    let xyz_a = vm_a.heap.alloc_latin1(b"xyz");
+    assert!(
+        compiled_a
+            .exec_heap_fuel(vm_a, abc_a, 0)
+            .expect("match")
+            .is_some()
+    );
+    assert!(
+        compiled_a
+            .exec_heap_fuel(vm_a, xyz_a, 0)
+            .expect("miss")
+            .is_none()
+    );
+    let vm_b = &mut snap_b.realm_mut().vm;
+    let abc_b = vm_b.heap.alloc_latin1(b"abc");
+    let xyz_b = vm_b.heap.alloc_latin1(b"xyz");
+    assert!(
+        compiled_b
+            .exec_heap_fuel(vm_b, xyz_b, 0)
+            .expect("match")
+            .is_some()
+    );
+    assert!(
+        compiled_b
+            .exec_heap_fuel(vm_b, abc_b, 0)
+            .expect("miss")
+            .is_none()
+    );
+
+    let mut vm = crate::vm::Vm::new();
+    let source = vm.heap.alloc_latin1(b"ab");
+    let compiled = super::engine::compile(&mut vm, source, flags).expect("compile ab");
+    drop(compiled);
+    let before = vm.heap.gc_count();
+    vm.collect_young(&mut crate::DefaultHost);
+    assert!(vm.heap.gc_count() > before);
+    assert!(vm.heap.strings.get(source).is_none());
+    let reused = vm.heap.alloc_latin1(b"cd");
+    assert_eq!(reused, source);
+    let compiled = super::engine::compile(&mut vm, reused, flags).expect("compile cd");
+    let ab = vm.heap.alloc_latin1(b"ab");
+    let cd = vm.heap.alloc_latin1(b"cd");
+    assert!(
+        compiled
+            .exec_heap_fuel(&mut vm, ab, 0)
+            .expect("miss")
+            .is_none()
+    );
+    assert!(
+        compiled
+            .exec_heap_fuel(&mut vm, cd, 0)
+            .expect("match")
+            .is_some()
+    );
+
+    let mut engine = crate::Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script("new RegExp('a' + 'b').test('ab')")
+            .expect("latin1"),
+        "true"
+    );
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("new RegExp('c' + 'd').test('ab')")
+            .expect("miss"),
+        "false"
+    );
+    assert_eq!(
+        engine
+            .eval_script("new RegExp('c' + 'd').test('cd')")
+            .expect("hit"),
+        "true"
+    );
+    assert_eq!(
+        engine
+            .eval_script(r"new RegExp('\u2603').test('\u2603')")
+            .expect("utf16"),
+        "true"
+    );
+}
+
+#[test]
+fn inline_regexp_gc_compile_write_barrier_and_ctor_handle() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(r#"var r = /abc/gi; r.extra = 42; var c = new RegExp("x" + "y", "m");"#)
+        .expect("setup");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"r.source + ":" + r.flags + ":" + r.extra + ":" + r.test("ABC") +
+                   ":" + c.source + ":" + c.flags + ":" + c.test("xy")"#,
+            )
+            .expect("promoted"),
+        "abc:gi:42:true:xy:m:true"
+    );
+    engine
+        .eval_script(r#"r.compile("n" + "e" + "w" + String(7), "s");"#)
+        .expect("compile");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .eval_script(r#"var fill = []; for (var i = 0; i < 200; i++) fill.push("y" + i);"#)
+        .expect("fill");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"r.source + ":" + r.flags + ":" + r.test("new7") + ":" + r.test("abc")"#,
+            )
+            .expect("recompiled"),
+        "new7:s:true:false"
+    );
+    engine
+        .eval_script(r#"var f = Object.freeze(Object.assign(/z/, { k: 1 }));"#)
+        .expect("freeze");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(r#"f.source + ":" + f.k + ":" + f.test("z")"#)
+            .expect("frozen"),
+        "z:1:true"
+    );
 }
 
 #[test]

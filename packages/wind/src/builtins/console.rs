@@ -4,6 +4,8 @@
 
 //! Minimal `console` methods and the `print` global for standalone evaluation.
 
+use alloc::string::String;
+
 use super::object::{define_data, set_function_meta};
 use super::{R, fresh_object, global_fn, sval, to_text};
 use crate::atom::Atom;
@@ -53,6 +55,7 @@ fn format_args(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<S
 
 fn emit_line(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Value> {
     let line = format_args(vm, host, args)?;
+    host.console_write(&line);
     Ok(Value::UNDEFINED)
 }
 
@@ -85,6 +88,7 @@ fn define_console_method(vm: &mut Vm, console: crate::value::ObjectId, name: &st
 #[inline(never)]
 pub fn install_console_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
+    let base = vm.enter_roots();
     let console_proto = fresh_object(
         vm,
         ObjectKind::Ordinary,
@@ -92,6 +96,7 @@ pub fn install_console_builtins(vm: &mut Vm) {
         ShapeId::EMPTY,
         vm.intrinsics.object_proto,
     );
+    vm.root_temp(Value::from_object(console_proto));
     let console = fresh_object(
         vm,
         ObjectKind::Ordinary,
@@ -112,4 +117,43 @@ pub fn install_console_builtins(vm: &mut Vm) {
     let atom = vm.atoms.intern("console");
     vm.declare_global(atom, value, true);
     global_fn(vm, "print", print);
+    vm.exit_roots(base);
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn console_keeps_its_own_empty_prototype() {
+        let source = "const proto = Object.getPrototypeOf(console); \
+            [Object.getPrototypeOf(proto) === Object.prototype, Reflect.ownKeys(proto).length, \
+            Object.prototype.toString.call(proto)].join()";
+        assert_eq!(
+            crate::eval_fresh(source).expect("console"),
+            "true,0,[object Object]"
+        );
+    }
+
+    #[test]
+    fn console_and_print_forward_lines_to_host_hook() {
+        struct CaptureHost(Vec<String>);
+        impl crate::host::HostHooks<crate::vm::Vm> for CaptureHost {
+            fn queues_microtasks(&self) -> bool {
+                false
+            }
+            fn console_write(&mut self, line: &str) {
+                self.0.push(line.to_owned());
+            }
+        }
+        let mut realm = crate::Realm::new().expect("realm");
+        let mut host = CaptureHost(Vec::new());
+        realm
+            .eval_value("console.log('a', 1); print('b', 2);", &mut host)
+            .expect("eval");
+        assert_eq!(host.0, vec!["a 1".to_owned(), "b 2".to_owned()]);
+    }
 }

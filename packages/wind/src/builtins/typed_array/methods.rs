@@ -5,6 +5,8 @@
 //! TypedArray constructors, conversions, and prototype method implementations.
 
 use core::cmp::Ordering;
+use alloc::borrow::ToOwned;
+use alloc::vec::Vec;
 use smallvec::SmallVec;
 
 pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
@@ -64,6 +66,7 @@ pub(super) fn collect_source(
         vm.charge_work(ELEMENT_ACCESS_WORK)?;
         let key = Value::from_number(f64::from(index));
         let value = get_element(vm, host, source, key)?;
+        out.push(value_to_element(vm, host, kind, value)?);
     }
     Ok(out)
 }
@@ -198,10 +201,17 @@ fn store_attached(
     store_element(vm, host, &parts, index, element)
 }
 
+pub(super) fn set_result_element(
+    vm: &mut Vm,
     host: HostRef<'_>,
+    result: Value,
+    index: u32,
+    value: Value,
+) -> R<()> {
     let Ok(parts) = resolve_ta(vm, result) else {
         return Ok(());
     };
+    let element = value_to_element(vm, host, parts.kind, value)?;
     store_attached(vm, host, result, index, element)
 }
 
@@ -295,7 +305,9 @@ pub(super) fn ta_from(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
         let len = set_source_length(vm, host, source)?;
         let target = construct_from_ctor(vm, host, this, len)?;
         vm.root_temp(target);
+        let step_base = vm.heap.roots.len();
         for index in 0..len {
+            vm.heap.roots.truncate(step_base);
             let iter_roots = vm.heap.roots.len();
             vm.charge_work(ELEMENT_ACCESS_WORK)?;
             let key = Value::from_number(f64::from(index));
@@ -343,6 +355,7 @@ pub(super) fn ta_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value])
             vm.root_temp(value);
         }
         for (index, &value) in args.iter().enumerate() {
+            set_result_element(vm, host, target, index as u32, value)?;
         }
         Ok(target)
     })
@@ -406,6 +419,24 @@ pub(super) fn ta_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]
             return Err(re("source is too large"));
         }
         let offset = offset_int as u32;
+        if src_parts.kind == target.kind {
+            let size = target.kind.elem_size() as usize;
+            let byte_len = (source_len as usize)
+                .checked_mul(size)
+                .ok_or_else(|| re("source is too large"))?;
+            let src_start = src_parts.view.byte_offset as usize;
+            let dst_start = target.view.byte_offset as usize + offset as usize * size;
+            super::bytes::copy_between(
+                vm,
+                host,
+                src_parts.buf,
+                src_start,
+                target.buf,
+                dst_start,
+                byte_len,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
         let start = target.view.byte_offset + offset * target.kind.elem_size();
         let bytes = copy_view_as(vm, host, &src_parts, target.kind)?;
         store_bytes(vm, host, target.buf, start as usize, &bytes)?;
@@ -423,6 +454,7 @@ pub(super) fn ta_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]
         vm.charge_work(ELEMENT_ACCESS_WORK)?;
         let key = Value::from_number(f64::from(index));
         let value = get_element(vm, host, source, key)?;
+        let element = value_to_element(vm, host, target.kind, value)?;
         let target_index = offset + index;
         store_current(vm, host, this, target_index, element)?;
     }
@@ -438,10 +470,13 @@ pub(super) fn ta_subarray(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[V
         parts.view.length
     };
     let size = parts.kind.elem_size();
+    let begin = norm_rel(vm, host, arg(args, 0), src_len, 0)?;
     let end_arg = arg(args, 1);
     let (end, tracking) = if end_arg.is_undefined() {
         (src_len, parts.tracking)
     } else {
+        let end = norm_rel(vm, host, end_arg, src_len, src_len)?;
+        (end.max(begin), false)
     };
     let byte_offset = begin
         .checked_mul(size)
@@ -488,6 +523,9 @@ pub(super) fn ta_subarray(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[V
 pub(super) fn ta_copyin(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked_write(vm, this)?;
     let len = parts.view.length;
+    let target = norm_rel(vm, host, arg(args, 0), len, 0)?;
+    let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
+    let end = norm_rel(vm, host, arg(args, 2), len, len)?;
     if start < end && target < len {
         let current = ta_checked_write(vm, this)?;
         let view_len = current.view.length;
@@ -498,6 +536,32 @@ pub(super) fn ta_copyin(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
                 .min(view_len - target);
             if count > 0 {
                 vm.charge_work(u64::from(count))?;
+                let (kind, offset) = {
+                    let data = buffer_ref(vm, current.buf)?;
+                    let (kind, offset, _) = typed_array_ops::checked_view(data, &current.view)?;
+                    (kind, offset)
+                };
+                let from_end = start
+                    .checked_add(count)
+                    .ok_or_else(|| re("copyWithin overflow"))?;
+                let to_end = target
+                    .checked_add(count)
+                    .ok_or_else(|| re("copyWithin overflow"))?;
+                if from_end > current.view.length || to_end > current.view.length {
+                    return Err(re("copyWithin range is out of bounds"));
+                }
+                let size = kind.elem_size() as usize;
+                let source = offset + start as usize * size;
+                let dst = offset + target as usize * size;
+                let bytes = count as usize * size;
+                let need = buffer_ref(vm, current.buf)?
+                    .copy_within_need_end(source, dst, bytes)
+                    .ok_or_else(|| te("TypedArray view is out of bounds"))?;
+                let slot = vm.heap.header(current.buf).payload as u32;
+                if need > 0 && !vm.heap.commit_array_buffer(slot, need) {
+                    return Err(re("ArrayBuffer allocation failed"));
+                }
+                buffer_mut(vm, current.buf)?.copy_within_committed(source, dst, bytes);
             }
         }
     }
@@ -519,7 +583,10 @@ fn sort_values(vm: &mut Vm, host: HostRef<'_>, values: &mut [Value], comparator:
 }
 
 pub(super) fn convert_values(
+    vm: &mut Vm,
     host: HostRef<'_>,
+    kind: Kind,
+    values: &[Value],
 ) -> R<Vec<TypedElement>> {
     let mut out: Vec<TypedElement> = Vec::new();
     out.try_reserve_exact(values.len())
@@ -552,6 +619,15 @@ pub(super) fn sort_typed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Va
         return Err(te("immutable ArrayBuffer"));
     }
     if comparator.is_undefined() {
+        let offset = parts.view.byte_offset as usize;
+        let committed = buffer_ref(vm, parts.buf)?.committed_len();
+        if parts.view.length >= 2 && offset < committed {
+            let byte_end = offset + parts.view.length as usize * parts.kind.elem_size() as usize;
+            let slot = vm.heap.header(parts.buf).payload as u32;
+            if !vm.heap.commit_array_buffer(slot, byte_end) {
+                return Err(re("ArrayBuffer allocation failed"));
+            }
+        }
         typed_array_ops::sort_numeric(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
         return Ok(this);
     }
@@ -603,6 +679,7 @@ pub(super) fn ta_with(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
     } else {
         trunc
     };
+    let element = value_to_element(vm, host, parts.kind, arg(args, 1))?;
     if actual < 0.0 || actual > f64::from(u32::MAX) {
         return Err(re("index is out of range"));
     }
@@ -802,7 +879,9 @@ pub(super) fn join_typed(
             Text::Utf16(&sep_units)
         };
         let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
+        let step_base = vm.heap.roots.len();
         for index in 0..len {
+            vm.heap.roots.truncate(step_base);
             let iter_roots = vm.heap.roots.len();
             if index > 0 {
                 out.push_text(sep_text);

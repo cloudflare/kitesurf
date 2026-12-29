@@ -4,11 +4,17 @@
 
 //! Duration parsing and value normalization for `Intl.DurationFormat`.
 
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 #[cfg(feature = "temporal")]
 use crate::builtins::temporal;
 use super::super::{Host, get_prop};
 use crate::builtins::{R, err, to_num, to_text};
 use crate::error::ErrorKind;
+use crate::platform::math;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -166,6 +172,7 @@ pub(in super::super) fn duration_values(vm: &mut Vm, host: Host<'_>, input: Valu
             }
             any = true;
             let number = to_num(vm, host, raw)?;
+            if !number.is_finite() || math::fract(number) != 0.0 {
                 return Err(err(ErrorKind::RangeError, "invalid duration value"));
             }
             let number = if number == 0.0 { 0.0 } else { number };

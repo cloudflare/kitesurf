@@ -1,3 +1,13 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! What the answer of a trap must not contradict. Few targets have a property that restricts any
+//! answer, so each check first rules that out with a single lookup.
+
+use alloc::format;
+use alloc::vec::Vec;
+
 use super::super::describe::value_text;
 use super::super::object::define_data;
 use super::super::reflect::{
@@ -6,11 +16,32 @@ use super::super::reflect::{
 };
 use super::array_like::{MAX_ITEMS, copy_elements};
 use super::{key_text, key_to_atom, quoted_value, same_value, type_error};
+use crate::atom::Atom;
 use crate::builtins::array::length_of;
 use crate::builtins::{Host, R, err, sval, with_roots};
 use crate::error::{ErrorKind, error_parts};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
+use crate::value::Value;
+use crate::vm::Vm;
+use crate::vm::plain_object::allows_any_answer;
+
+/// Reads the property of `target` if it is one that cannot be changed. The caller needs `used`
+/// afterwards, and by then nothing else may keep it alive.
+fn fixed_property(
+    vm: &mut Vm,
+    host: Host<'_>,
+    target: Value,
+    atom: Atom,
+    used: Value,
+) -> R<Option<PropDesc>> {
+    let found = with_roots(vm, |vm| {
+        vm.root_temp(used);
+        object_get_own_descriptor(vm, host, target, atom)
+    })?;
+    Ok(found.filter(|desc| !desc.configurable.unwrap_or(false)))
+}
+
 /// Checks a get or set trap answer against a property that cannot be changed.
 fn check_fixed(
     vm: &mut Vm,
@@ -20,7 +51,14 @@ fn check_fixed(
     value: Value,
     set: bool,
 ) -> R<()> {
+    if allows_any_answer(vm, target, atom)
+        || (atom == Atom::LENGTH && crate::vm::plain_object::is_writable_dense_array(vm, target))
+    {
+        return Ok(());
+    }
     let Some(desc) = fixed_property(vm, host, target, atom, value)? else {
+        return Ok(());
+    };
     let accessor = desc_is_accessor(&desc);
     let expected = desc.value.unwrap_or(Value::UNDEFINED);
     let violated = if accessor {
@@ -29,9 +67,12 @@ fn check_fixed(
         } else {
             desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !value.is_undefined()
         }
+    } else {
         !desc.writable.unwrap_or(true) && !same_value(vm, value, expected)
+    };
     if !violated {
         return Ok(());
+    }
     let name = key_text(vm, atom);
     if set {
         let kind = if accessor {
@@ -55,20 +96,34 @@ fn check_fixed(
         )
     };
     Err(type_error(&message))
+}
+
 /// A property that cannot be changed has to keep its value.
 /// One that has no getter either is always undefined.
 pub(crate) fn get(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, result: Value) -> R<()> {
     check_fixed(vm, host, target, atom, result, false)
 }
 
+/// Checks a trap that reports success. It must not claim to have changed a property that
+/// cannot be changed.
+pub(crate) fn set(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, value: Value) -> R<()> {
     check_fixed(vm, host, target, atom, value, true)
+}
+
 /// A trap must not hide a property that cannot be deleted, nor one of an object that cannot get
 /// any more. It may claim to have a property that the target lacks.
+pub(crate) fn has(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, present: bool) -> R<()> {
     if present {
+        return Ok(());
+    }
+    let id = target.as_object();
+    let grows = id.is_some_and(|id| vm.heap.header(id).is_extensible());
+    if grows && allows_any_answer(vm, target, atom) {
         return Ok(());
     }
     let Some(desc) = object_get_own_descriptor(vm, host, target, atom)? else {
         return Ok(());
+    };
     let reason = if !desc.configurable.unwrap_or(false) {
         "which exists in the proxy target as non-configurable"
     } else if !object_is_extensible(vm, host, target)? {
@@ -80,6 +135,43 @@ pub(crate) fn get(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, result
         "'has' on proxy: trap returned falsish for property {} {reason}",
         key_text(vm, atom)
     )))
+}
+
+/// Checks a truish `deleteProperty` trap result against non-configurable and non-extensible
+/// targets, skipping the descriptor lookup when the target is extensible and configurable.
+pub(crate) fn delete(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom) -> R<()> {
+    let grows = target
+        .as_object()
+        .is_some_and(|id| vm.heap.header(id).is_extensible());
+    if grows && allows_any_answer(vm, target, atom) {
+        return Ok(());
+    }
+    let Some(target_desc) = object_get_own_descriptor(vm, host, target, atom)? else {
+        return Ok(());
+    };
+    let key_name = key_text(vm, atom);
+    if !target_desc.configurable.unwrap_or(false) {
+        return Err(error_parts(
+            ErrorKind::TypeError,
+            &[
+                "'deleteProperty' on proxy: trap returned truish for property ",
+                key_name.as_str(),
+                " which is non-configurable in the proxy target",
+            ],
+        ));
+    }
+    if !object_is_extensible(vm, host, target)? {
+        return Err(error_parts(
+            ErrorKind::TypeError,
+            &[
+                "'deleteProperty' on proxy: trap returned truish for property ",
+                key_name.as_str(),
+                " but the proxy target is non-extensible",
+            ],
+        ));
+    }
+    Ok(())
+}
 
 fn same_optional(vm: &Vm, incoming: Option<Value>, current: Value) -> bool {
     incoming.is_none_or(|value| same_value(vm, value, current))

@@ -8,6 +8,12 @@ mod format;
 mod methods;
 mod temporal;
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+
+use self::format::{date_digits, zone_offset_minutes};
+pub(super) use self::methods::to_locale_string;
 use self::methods::{
     format_getter, format_range, format_range_to_parts, format_to_parts, resolved_options,
 };
@@ -18,6 +24,7 @@ use super::{
     get_option_string, install_intl_class, join_fields, numbering_system_name, options_object,
     requested_parts, split_fields, tables, type_value_option, with_receiver,
 };
+use super::parts::Digits;
 use crate::builtins::date_math;
 use crate::builtins::{R, arg, err, to_num};
 use crate::error::ErrorKind;
@@ -50,6 +57,10 @@ struct Config {
     default_date: bool,
     hour12_opt: String,
     hour_cycle_opt: String,
+    /// These two follow from the names above and are not part of the state.
+    /// Every date needs them, and finding them means to compare those names with long lists.
+    digits: Digits,
+    offset_minutes: i64,
 }
 
 state_fields!(Config {
@@ -203,6 +214,7 @@ fn supported_calendar(raw: &str) -> Option<String> {
     let canonical = canonicalize_uvalue("ca", raw);
     let resolved = match canonical.as_str() {
         "islamic" | "islamic-rgsa" => "islamic-civil",
+        other if tables::lists(CALENDARS, other) => other,
         _ => return None,
     };
     Some(resolved.to_owned())
@@ -402,6 +414,8 @@ fn build_config(
         .unwrap_or_default();
     let hour_cycle_opt = hour_cycle_option.clone().unwrap_or_default();
     Ok(Config {
+        digits: date_digits(&numbering_system),
+        offset_minutes: zone_offset_minutes(&time_zone),
         locale: resolved_locale.to_string(),
         calendar,
         numbering_system,
@@ -470,6 +484,8 @@ pub(super) fn install(vm: &mut Vm, intl: Value) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::eval_fresh;
     fn eval(source: &str) -> String {
         eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))

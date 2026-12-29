@@ -4,8 +4,11 @@
 
 //! Central installer invoking all extended ECMA-262 builtin modules.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::JsError;
+use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
@@ -31,6 +34,9 @@ pub(super) fn global_eval(
 }
 
 #[optimize(size)]
+fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {
+    vm.collect_if_due(host, source.len());
+    let first = vm.chunks.mark();
     let lazy = !is_late
         && vm.lazy_enabled
         && !vm.installing_builtins
@@ -38,6 +44,24 @@ pub(super) fn global_eval(
     let chunk = if lazy {
         crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
+        vm.heap.ensure_parse_room(source.len());
+        let (arena, mut lazy_refs) = (vm.chunks.take_ast_arena(source.len()), None);
+        let rules = crate::parser::EvalRules {
+            proposals: vm.proposals,
+            skip_lazy_blocks: true,
+            skip_lazy_refs: true,
+            ..Default::default()
+        };
+        let parsed = crate::parser::parse_script_rules_with_scratch(
+            source,
+            &mut vm.atoms,
+            false,
+            rules,
+            arena,
+            &mut lazy_refs,
+        );
+        vm.chunks.return_lazy_refs(lazy_refs);
+        let program = parsed?;
         let compiled = crate::compiler::compile_script(
             &program,
             &mut vm.heap,
@@ -45,10 +69,15 @@ pub(super) fn global_eval(
             &mut vm.chunks,
             false,
         );
+        vm.chunks.return_ast_arena(program.arena);
         let chunk = compiled?;
         vm.attach_source(first, source);
         chunk
     };
+    if is_late {
+        // The mark means nothing any more once the script runs.
+        vm.chunks.mark_late_builtins(first);
+    }
     with_roots(vm, |vm| {
         let closure = alloc_script_closure(vm, chunk);
         vm.root_temp(closure);
@@ -67,12 +96,15 @@ pub(super) fn evaluate_late_builtin(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> R<Value> {
+    evaluate(vm, host, source, true)
 }
 
 pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
+    header.payload = crate::vm::closure_payload(0, Some(chunk));
+    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     let value = Value::from_object(object);
     vm.root_temp(value);
     value
@@ -107,6 +139,7 @@ fn sync_global_object_properties(vm: &mut Vm) {
         .iter()
         .filter_map(|binding| {
             let name = vm.atoms.resolve(binding.atom)?;
+            if name.starts_with("__ks") || !binding.defined {
                 return None;
             }
             let flags = if matches!(name, "undefined" | "NaN" | "Infinity") {
@@ -131,7 +164,31 @@ pub fn install_bootstrap_realm(
 ) -> Result<Intrinsics, JsError> {
     vm.installing_builtins = true;
     let intrinsics = super::bootstrap::install(vm, host)?;
+    let mut intrinsics = install_all(vm, host, intrinsics);
+    crate::vm::install_host_classes(vm, host, &mut intrinsics);
+    crate::vm::mark_shortcuts(vm);
+    capture_to_primitive_intrinsics(vm, &mut intrinsics);
+    vm.chunks.mark_builtins();
     vm.installing_builtins = false;
+    vm.intrinsics = intrinsics;
+    let _ = super::array::array_species_is_default(vm);
+    Ok(intrinsics)
+}
+
+fn capture_to_primitive_intrinsics(vm: &mut Vm, intrinsics: &mut Intrinsics) {
+    if let Some(obj_proto) = intrinsics.object_proto {
+        intrinsics.object_value_of = super::object::own_entry(vm, obj_proto, Atom::VALUE_OF)
+            .and_then(|entry| entry.value.as_object());
+        intrinsics.object_to_string = super::object::own_entry(vm, obj_proto, Atom::TO_STRING)
+            .and_then(|entry| entry.value.as_object());
+    }
+    if let Some(arr_proto) = intrinsics.array_proto {
+        let join_atom = vm.atoms.intern("join");
+        intrinsics.array_to_string = super::object::own_entry(vm, arr_proto, Atom::TO_STRING)
+            .and_then(|entry| entry.value.as_object());
+        intrinsics.array_join = super::object::own_entry(vm, arr_proto, join_atom)
+            .and_then(|entry| entry.value.as_object());
+    }
 }
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.
@@ -153,9 +210,25 @@ pub fn install_all(
     super::bigint::install_bigint_builtins(vm, &mut intrinsics);
     super::date::install_date_builtins(vm, &mut intrinsics);
     super::json::install_json_builtins(vm, &mut intrinsics);
+    super::promise::install_promise_builtins(vm, &mut intrinsics);
     super::generator::install_iterator_builtins(vm);
+    intrinsics.generator = vm.intrinsics.generator;
+    intrinsics.generator_return = vm.intrinsics.generator_return;
+    intrinsics.async_generator = vm.intrinsics.async_generator;
+    intrinsics.iterator_self = vm.intrinsics.iterator_self;
+    intrinsics.async_iterator_self = vm.intrinsics.async_iterator_self;
+    intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
+    intrinsics.map_proto = vm.intrinsics.map_proto;
     intrinsics.set_proto = vm.intrinsics.set_proto;
+    intrinsics.weak_map_proto = vm.intrinsics.weak_map_proto;
+    intrinsics.weak_set_proto = vm.intrinsics.weak_set_proto;
+    intrinsics.map_ctor = vm.intrinsics.map_ctor;
+    intrinsics.set_ctor = vm.intrinsics.set_ctor;
+    intrinsics.map_entries = vm.intrinsics.map_entries;
+    intrinsics.set_values = vm.intrinsics.set_values;
+    intrinsics.map_iterator = vm.intrinsics.map_iterator;
+    intrinsics.set_iterator = vm.intrinsics.set_iterator;
     super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);
     super::disposable::install_disposable_builtins(vm);
     #[cfg(feature = "temporal")]
@@ -165,17 +238,25 @@ pub fn install_all(
     super::string::install_string_builtins(vm, &mut intrinsics);
     super::regexp::install_regexp_builtins_core(vm);
     intrinsics.regexp_ctor = vm.intrinsics.regexp_ctor;
+    intrinsics.regexp_iterator = vm.intrinsics.regexp_iterator;
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
     super::atomics::install_atomics_builtins(vm);
     super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");
     super::console::install_console_builtins(vm);
     sync_global_object_properties(vm);
+    const STATIC_HOLDERS: [&str; 6] = ["Math", "Date", "Number", "String", "JSON", "Reflect"];
+    for (slot, name) in intrinsics.static_holders.iter_mut().zip(STATIC_HOLDERS) {
+        *slot = super::object::get_global(vm, name).and_then(Value::as_object);
+    }
     intrinsics
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use crate::error::ErrorKind;
     use crate::{Engine, eval_fresh};
 
@@ -230,14 +311,19 @@ mod tests {
                 "0",
             ),
             (
+                "['__ks_generator_function_impl','__ks_async_generator_function_impl','__ks_set_iterator_ctor','__ksGeneratorProto','__ksGeneratorNext','__ksGeneratorReturn','__ksGeneratorThrow','__ks_try_get','__ks_async_gen_proto','__ks_async_from_sync_proto','__ks_arguments_thrower','__ks_intl_collator','__ks_intl_number_format','__ks_iter_impl_map','__ks_slot_get','__ks_slot_set','__ks_promise_then','__ks_array_from_async_impl'].map(function(n){return typeof globalThis[n]}).join('|')",
+                "undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined",
             ),
             (
+                "(function(){var n=['__ks_try_get','__ksGeneratorProto','__ks_generator_function_impl','__ks_async_gen_proto','__ks_arguments_thrower','__ks_promise_then','__ks_iter_impl_map'];var out=[];for(var i=0;i<n.length;i++){out.push(eval('typeof '+n[i]))}return out.join('|')})()",
                 "undefined|undefined|undefined|undefined|undefined|undefined|undefined",
             ),
             (
+                "(function(){try{__ks_try_get;return 'none'}catch(e){return e.name}})()",
                 "ReferenceError",
             ),
             (
+                "(function(){try{(function(){'use strict';__ks_try_get=1})();return 'none'}catch(e){return e.name}})()",
                 "ReferenceError",
             ),
             (
@@ -274,6 +360,7 @@ mod tests {
         use crate::value::{ObjectId, ShapeId, Value};
         use crate::vm::NativeFnPtr;
         use crate::vm::property::read_own_slot;
+        use crate::collections::FxHashSet;
 
         let engine = Engine::new().expect("engine");
         let vm = &engine.realm().vm;
@@ -341,6 +428,9 @@ mod tests {
                             enqueue(val, &mut seen, &mut queue);
                         }
                     }
+                    ElementsKind::InlineValue(val) => {
+                        enqueue(*val, &mut seen, &mut queue);
+                    }
                     ElementsKind::Sparse(map) => {
                         for &val in map.values() {
                             enqueue(val, &mut seen, &mut queue);
@@ -348,6 +438,8 @@ mod tests {
                     }
                     ElementsKind::Empty
                     | ElementsKind::PackedI32(_)
+                    | ElementsKind::PackedF64(_)
+                    | ElementsKind::InlineI32 { .. } => {}
                 }
             }
         }

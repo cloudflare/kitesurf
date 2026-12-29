@@ -5,6 +5,7 @@
 //! Legacy `caller` and `arguments` views of a sloppy plain function.
 
 use crate::atom::Atom;
+use crate::compiler::bytecode::ChunkFlags;
 use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
@@ -47,24 +48,31 @@ pub(crate) fn is_legacy_sloppy_function(vm: &Vm, value: Value) -> bool {
     let Some(chunk) = crate::builtins::function::closure_chunk_of(vm, id) else {
         return false;
     };
+    let Some(flags) = vm.chunk_flags(chunk) else {
         return false;
     };
+    flags.0 & RESTRICTED == 0
 }
 
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
+    vm.atoms.resolve(vm.chunk_name(chunk)) == Some(name)
 }
 
 fn is_bound_frame(vm: &Vm, frame: CallFrame) -> bool {
+    vm.chunk_flags(frame.chunk())
         .is_some_and(|flags| flags.0 & BOUND_CHUNK_FLAG != 0)
 }
 
 fn is_eval_frame(vm: &Vm, frame: CallFrame) -> bool {
+    if chunk_named(vm, frame.chunk(), "eval") {
         return true;
     }
+    if !frame.has_flag(FRAME_IS_INVOKE) || !chunk_named(vm, frame.chunk(), "script") {
         return false;
     }
     vm.global_object.is_none_or(|global| {
         vm.regs
+            .get(frame.reg_base() as usize)
             .copied()
             .and_then(Value::as_object)
             == Some(global)
@@ -75,10 +83,12 @@ fn is_strict_frame(vm: &Vm, frame: CallFrame) -> bool {
     if frame.has_flag(FRAME_IS_STRICT) {
         return true;
     }
+    vm.chunk_flags(frame.chunk())
         .is_some_and(|flags| flags.has(ChunkFlags::STRICT))
 }
 
 fn activation_of(vm: &Vm, id: ObjectId) -> Option<usize> {
+    vm.frames.iter().rposition(|frame| frame.closure() == id)
 }
 
 fn caller_of(vm: &Vm, activation: usize) -> Value {
@@ -93,6 +103,7 @@ fn caller_of(vm: &Vm, activation: usize) -> Value {
         if frame.is_entry() || strict {
             return Value::NULL;
         }
+        return Value::from_object(frame.closure());
     }
     Value::NULL
 }

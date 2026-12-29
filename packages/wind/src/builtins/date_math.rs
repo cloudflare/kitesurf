@@ -4,7 +4,11 @@
 
 //! ECMA-262 date calendar math and formatting.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::error::{ErrorKind, JsError, push_padded_u32};
+use crate::platform::math;
 
 pub use super::date::parse::{parse_date, parse_date_with_offset};
 
@@ -28,13 +32,21 @@ const MONTH_NAMES: [&str; 12] = [
 ];
 #[inline]
 fn modulo(n: f64, d: f64) -> f64 {
+    n - math::floor(n / d) * d
 }
 /// Applies ECMAScript `TimeClip`: truncates toward zero and rejects out-of-range times.
+#[inline]
 pub fn time_clip(time: f64) -> f64 {
+    let clipped = math::trunc(time);
+    if clipped.abs() <= MAX_TIME_VALUE {
+        if clipped == 0.0 { 0.0 } else { clipped }
+    } else {
+        f64::NAN
     }
 }
 /// ECMAScript `Day(t)`: number of whole days since the epoch.
 pub fn day(t: f64) -> f64 {
+    math::floor(t / MS_PER_DAY)
 }
 /// ECMAScript `TimeWithinDay(t)`: milliseconds since local midnight.
 pub fn time_within_day(t: f64) -> f64 {
@@ -56,6 +68,8 @@ pub fn day_from_year(y: f64) -> f64 {
     if !y.is_finite() {
         return f64::NAN;
     }
+    365.0 * (y - 1970.0) + math::floor((y - 1969.0) / 4.0) - math::floor((y - 1901.0) / 100.0)
+        + math::floor((y - 1601.0) / 400.0)
 }
 /// ECMAScript `TimeFromYear(y)`.
 pub fn time_from_year(y: f64) -> f64 {
@@ -88,6 +102,7 @@ pub fn year_from_time(t: f64) -> f64 {
     if !t.is_finite() {
         return f64::NAN;
     }
+    math::floor(day(t) / 365.2425 + 1970.0)
 }
 /// ECMAScript `MonthFromTime(t)`, zero-based (`0` is January).
 pub fn month_from_time(t: f64) -> f64 {
@@ -107,15 +122,19 @@ pub fn week_day(t: f64) -> f64 {
     if !days.is_finite() {
         return f64::NAN;
     }
+    math::rem_euclid(math::rem_euclid(days, 7.0) + 4.0, 7.0)
 }
 /// ECMAScript `HourFromTime(t)`.
 pub fn hour_from_time(t: f64) -> f64 {
+    math::floor(modulo(t, MS_PER_DAY) / MS_PER_HOUR)
 }
 /// ECMAScript `MinFromTime(t)`.
 pub fn min_from_time(t: f64) -> f64 {
+    math::floor(modulo(t, MS_PER_HOUR) / MS_PER_MINUTE)
 }
 /// ECMAScript `SecFromTime(t)`.
 pub fn sec_from_time(t: f64) -> f64 {
+    math::floor(modulo(t, MS_PER_MINUTE) / MS_PER_SECOND)
 }
 /// ECMAScript `msFromTime(t)`.
 pub fn ms_from_time(t: f64) -> f64 {
@@ -129,6 +148,10 @@ pub fn make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
     if !hour.is_finite() || !min.is_finite() || !sec.is_finite() || !ms.is_finite() {
         return f64::NAN;
     }
+    math::trunc(hour) * MS_PER_HOUR
+        + math::trunc(min) * MS_PER_MINUTE
+        + math::trunc(sec) * MS_PER_SECOND
+        + math::trunc(ms)
 }
 /// ECMAScript `MakeDay(year, month, date)`.
 #[optimize(size)]
@@ -136,6 +159,10 @@ pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     if !year.is_finite() || !month.is_finite() || !date.is_finite() {
         return f64::NAN;
     }
+    let y = math::trunc(year);
+    let m = math::trunc(month);
+    let dt = math::trunc(date);
+    let ym = y + math::floor(m / 12.0);
     let index = modulo(m, 12.0);
     let mn = if index >= 12.0 { 0.0 } else { index };
     let leap = is_leap_year(ym) && mn >= 2.0;
@@ -181,6 +208,61 @@ fn split_utc(t: f64) -> Option<DateTime> {
         sec: ((within / 1_000) % 60) as u32,
         ms: (within % 1_000) as u32,
     })
+}
+/// Formats `t` as a quoted JSON ISO-8601 UTC string into `out` and returns its byte length.
+/// Returns `None` for non-finite or out-of-range times, which serialize as JSON `null`.
+pub(crate) fn format_iso_json_bytes(t: f64, out: &mut [u8; 29]) -> Option<usize> {
+    const DIGITS2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+    let parts = split_utc(t)?;
+    let mut pos = 0usize;
+    out[pos] = b'"';
+    pos += 1;
+    let put2 = |buf: &mut [u8; 29], p: &mut usize, v: u32| {
+        let i = (v as usize) * 2;
+        buf[*p] = DIGITS2[i];
+        buf[*p + 1] = DIGITS2[i + 1];
+        *p += 2;
+    };
+    if (0..=9_999).contains(&parts.year) {
+        let y = parts.year as u32;
+        put2(out, &mut pos, y / 100);
+        put2(out, &mut pos, y % 100);
+    } else {
+        out[pos] = if parts.year < 0 { b'-' } else { b'+' };
+        pos += 1;
+        let y = parts.year.unsigned_abs() as u32;
+        put2(out, &mut pos, y / 10_000);
+        put2(out, &mut pos, (y / 100) % 100);
+        put2(out, &mut pos, y % 100);
+    }
+    out[pos] = b'-';
+    pos += 1;
+    put2(out, &mut pos, parts.month);
+    out[pos] = b'-';
+    pos += 1;
+    put2(out, &mut pos, parts.day);
+    out[pos] = b'T';
+    pos += 1;
+    put2(out, &mut pos, parts.hour);
+    out[pos] = b':';
+    pos += 1;
+    put2(out, &mut pos, parts.min);
+    out[pos] = b':';
+    pos += 1;
+    put2(out, &mut pos, parts.sec);
+    out[pos] = b'.';
+    pos += 1;
+    out[pos] = b'0' + (parts.ms / 100) as u8;
+    pos += 1;
+    put2(out, &mut pos, parts.ms % 100);
+    out[pos] = b'Z';
+    out[pos + 1] = b'"';
+    Some(pos + 2)
 }
 fn year_iso(year: i64) -> String {
     let mut out = String::with_capacity(7);
@@ -268,9 +350,19 @@ pub fn to_date_string(t: f64) -> String {
     out.push_str(&year);
     out
 }
+/// Formats the local time `t` like `Date.prototype.toTimeString`. The host tells only the offset
+/// of its time zone, and the specification lets the name be left out.
 #[optimize(size)]
+pub fn to_time_string(t: f64, offset_ms: i32) -> String {
     let Some(parts) = split_utc(t) else {
         return "Invalid Date".to_owned();
+    };
+    let sign = if offset_ms < 0 { '-' } else { '+' };
+    let minutes = offset_ms.unsigned_abs() / 60_000;
+    let zone = if offset_ms == 0 {
+        " (Coordinated Universal Time)"
+    } else {
+        ""
     };
     let mut out = String::with_capacity(40);
     push_padded_u32(&mut out, parts.hour, 2);
@@ -324,6 +416,8 @@ mod tests {
         assert_eq!(to_iso_string(date_from_year_check(10000, 1, 1)).expect("ext"), "+010000-01-01T00:00:00.000Z");
         assert_eq!(to_iso_string(f64::NAN).expect_err("nan").kind, ErrorKind::RangeError);
         assert_eq!(to_utc_string(0.0), "Thu, 01 Jan 1970 00:00:00 GMT"); assert_eq!(to_date_string(0.0), "Thu Jan 01 1970");
+        assert_eq!(to_time_string(0.0, 0), "00:00:00 GMT+0000 (Coordinated Universal Time)");
+        assert_eq!(to_utc_string(f64::NAN), "Invalid Date"); assert_eq!(to_date_string(f64::NAN), "Invalid Date"); assert_eq!(to_time_string(f64::NAN, 0), "Invalid Date");
         assert_eq!(to_utc_string(8.64e15), "Sat, 13 Sep 275760 00:00:00 GMT"); assert_eq!(to_utc_string(-8.64e15), "Tue, 20 Apr -271821 00:00:00 GMT");
     }
     #[cfg(feature = "local-date-parse")]

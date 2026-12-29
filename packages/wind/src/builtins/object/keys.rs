@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Own property key listing in specification order: indices, string names, then symbols.
+//! Shared by the fast paths and the generic enumerator.
+
+use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
@@ -15,6 +18,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::Vm;
 
+use super::imp::{KeyKind, complete, is_proxy_header, key_value, keys_of, nn, parse_index_string};
 
 pub(crate) trait OwnKeyTarget {
     fn sink(&mut self) -> OwnKeySink<'_>;
@@ -35,6 +39,7 @@ impl OwnKeyTarget for Vec<KeyKind> {
 }
 
 /// Which own keys a listing keeps.
+/// `StringsOnly` and `SymbolsOnly` restrict the listing; `All` keeps both.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyFilter {
     StringsOnly,
@@ -51,6 +56,7 @@ impl OwnKeySink<'_> {
     #[inline]
     fn push_index(&mut self, vm: &mut Vm, index: u32) {
         match self {
+            Self::Values(out) => out.push(decimal_key(vm, index)),
             Self::Kinds(out) => out.push(KeyKind::Index(index)),
         }
     }
@@ -61,17 +67,78 @@ impl OwnKeySink<'_> {
             Self::Kinds(out) => out.push(KeyKind::Atom(atom)),
         }
     }
-}
-
-}
-
+    #[inline]
+    fn push_symbol(&mut self, symbol: SymbolId) {
+        match self {
+            Self::Values(out) => out.push(Value::from_symbol(symbol)),
+            Self::Kinds(out) => out.push(KeyKind::Atom(Atom::from_symbol(symbol))),
+        }
     }
+    #[inline]
+    fn mark(&self) -> usize {
+        match self {
+            Self::Values(out) => out.len(),
+            Self::Kinds(out) => out.len(),
+        }
+    }
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Values(out) => out.truncate(len),
+            Self::Kinds(out) => out.truncate(len),
+        }
+    }
+    #[inline]
+    fn reverse_from(&mut self, start: usize) {
+        match self {
+            Self::Values(out) => out[start..].reverse(),
+            Self::Kinds(out) => out[start..].reverse(),
+        }
+    }
+}
+
+fn element_slots(vm: &Vm, header: ObjHeader) -> u64 {
+    let Some(elements) = header.elements else {
+        return 0;
+    };
+    match vm.heap.elements.get(elements) {
+        Some(ElementsKind::Sparse(map)) => map.len() as u64,
+        Some(kind) => u64::from(kind.len()),
+        None => 0,
+    }
+}
+
+fn decimal_key(vm: &mut Vm, index: u32) -> Value {
+    let mut digits = [0u8; 10];
+    let mut start = digits.len();
+    let mut rest = index;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    Value::from_string(vm.heap.strings.intern_latin1(&digits[start..]))
+}
+
+/// Returns the array index an atom names, rejecting names that cannot be digits.
+/// Non-digit first bytes and symbols skip the index parse.
+#[inline]
+fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
     if atom.is_symbol() {
+        return None;
     }
+    let text = vm.atoms.resolve(atom)?;
+    match text.as_bytes().first().copied() {
+        Some(byte) if byte.is_ascii_digit() => parse_index_string(text),
+        _ => None,
     }
 }
 
 /// Returns the visible symbol of a symbol-keyed atom, if it names a user symbol.
+/// Private symbols are hidden from own-key listings.
 #[inline]
 fn visible_symbol(atom: Atom) -> Option<SymbolId> {
     if !atom.is_symbol() || crate::vm::is_private_atom(atom) {
@@ -84,15 +151,42 @@ fn listed_flags(flags: PropertyFlags, enumerable: bool) -> bool {
     !enumerable || flags.contains(PropertyFlags::ENUMERABLE)
 }
 
+struct KeyCollector<'a> {
+    vm: &'a Vm,
+    kind: ObjectKind,
+    filter: KeyFilter,
     enumerable: bool,
+    names: SmallVec<[Atom; 8]>,
+    symbols: SmallVec<[Atom; 8]>,
+    listed: SmallVec<[u32; 8]>,
+    scanned: u64,
+}
+
+impl KeyCollector<'_> {
+    fn push(&mut self, atom: Atom) {
+        self.scanned += 1;
+        if crate::vm::is_private_atom(atom) {
+            return;
+        }
+        if atom.is_symbol() {
+            if self.filter == KeyFilter::All && !self.enumerable {
+                self.symbols.push(atom);
             }
+            return;
         }
+        if let Some(index) = atom_index(self.vm, atom) {
+            self.listed.push(index);
+            return;
         }
+        if self.kind == ObjectKind::Array && atom == Atom::LENGTH {
+            return;
         }
+        self.names.push(atom);
     }
 }
 
 /// Lists a plain shaped ordinary object without elements straight into the sink.
+/// Returns false when an index key forces the general sorted path.
 fn try_plain_ordinary(
     vm: &mut Vm,
     header: ObjHeader,
@@ -101,14 +195,53 @@ fn try_plain_ordinary(
     filter: KeyFilter,
     out: &mut OwnKeySink<'_>,
 ) -> R<bool> {
+    let start = out.mark();
+    let include_symbols = filter == KeyFilter::All && !enumerable;
+    let mut symbols: Option<SmallVec<[Atom; 8]>> = None;
+    let mut scanned = 0u64;
+    let mut cursor = header.shape;
+    while cursor.is_dynamic() {
+        let Some(data) = vm.heap.shapes.shape(cursor) else {
+            break;
+        };
+        let atom = data.last_atom();
+        let flags = data.last_slot().flags;
+        cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+        if !listed_flags(flags, enumerable) {
+            continue;
+        }
+        scanned += 1;
+        if crate::vm::is_private_atom(atom) {
+            continue;
+        }
+        if atom.is_symbol() {
+            if include_symbols {
+                symbols.get_or_insert_with(SmallVec::new).push(atom);
+            }
+            continue;
+        }
+        if atom_index(vm, atom).is_some() {
+            out.truncate(start);
+            return Ok(false);
+        }
+        out.push_atom(vm, atom);
     }
+    if charge && let Err(error) = vm.charge_work(scanned * crate::vm::ELEMENT_ACCESS_WORK) {
+        out.truncate(start);
         return Err(error);
     }
+    out.reverse_from(start);
+    if let Some(mut symbols) = symbols {
+        symbols.reverse();
+        for atom in symbols {
+            out.push_atom(vm, atom);
+        }
     }
     Ok(true)
 }
 
 /// Lists only visible symbols, scanning the shape or dictionary without touching elements.
+/// Work is charged after scanning and rolled back if the budget is exceeded.
 fn symbols_into_sink(
     vm: &mut Vm,
     header: ObjHeader,
@@ -116,22 +249,65 @@ fn symbols_into_sink(
     charge: bool,
     out: &mut OwnKeySink<'_>,
 ) -> R<()> {
+    if header.shape != ShapeId::DICT && !vm.heap.shapes.has_symbol(header.shape) {
+        return Ok(());
     }
+    let start = out.mark();
+    let mut scanned = 0u64;
+    if header.shape == ShapeId::DICT {
+        if let Some(dict) = vm.heap.dicts.get_raw(header.aux) {
+            for entry in dict.iter() {
+                if !listed_flags(entry.flags, enumerable) {
+                    continue;
+                }
+                scanned += 1;
+                if let Some(symbol) = visible_symbol(entry.atom) {
+                    out.push_symbol(symbol);
+                }
+            }
+        }
+    } else {
+        let mut cursor = header.shape;
+        while cursor.is_dynamic() {
+            let Some(data) = vm.heap.shapes.shape(cursor) else {
+                break;
+            };
+            let atom = data.last_atom();
+            let flags = data.last_slot().flags;
+            cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+            if !listed_flags(flags, enumerable) {
+                continue;
+            }
+            scanned += 1;
+            if let Some(symbol) = visible_symbol(atom) {
+                out.push_symbol(symbol);
+            }
+        }
+        out.reverse_from(start);
+    }
+    if charge && let Err(error) = vm.charge_work(scanned * crate::vm::ELEMENT_ACCESS_WORK) {
+        out.truncate(start);
         return Err(error);
     }
     Ok(())
 }
 
+/// Adds the present element indices to `listed`, or returns the length of storage without
+/// holes, which needs no list.
+fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) -> u32 {
     let Some(kind) = header
         .elements
         .and_then(|elements| vm.heap.elements.get(elements))
     else {
+        return 0;
     };
     if let ElementsKind::Sparse(map) = kind {
         let present = map.iter().filter(|(_, value)| !value.is_empty());
         listed.extend(present.map(|(index, _)| *index));
+        return 0;
     }
     let Some(dense) = kind.as_dense() else {
+        return 0;
     };
     if let DenseView::Values(values) = dense
         && values.iter().any(|value| value.is_empty())
@@ -141,10 +317,13 @@ fn symbols_into_sink(
             .enumerate()
             .filter(|(_, value)| !value.is_empty());
         listed.extend(present.map(|(index, _)| index as u32));
+        return 0;
     }
+    dense.len() as u32
 }
 
 /// Writes every own key of an object that is neither a proxy nor a host object into `out`.
+/// Indices come first, then string names, then symbols in specification order.
 #[inline]
 pub(crate) fn own_keys_into<S: OwnKeyTarget>(
     vm: &mut Vm,
@@ -187,19 +366,59 @@ fn own_keys_into_sink(
         return Ok(());
     }
 
+    let mut collector = KeyCollector {
+        vm,
+        kind: header.kind,
+        filter,
+        enumerable,
+        names: SmallVec::new(),
+        symbols: SmallVec::new(),
+        listed: SmallVec::new(),
+        scanned: 0,
+    };
+    if header.shape == ShapeId::DICT {
+        if let Some(dict) = vm.heap.dicts.get_raw(header.aux) {
+            for entry in dict.iter() {
+                if listed_flags(entry.flags, enumerable) {
+                    collector.push(entry.atom);
+                }
+            }
+        }
+    } else {
+        let mut cursor = header.shape;
+        while cursor.is_dynamic() {
+            let Some(data) = vm.heap.shapes.shape(cursor) else {
+                break;
+            };
+            let atom = data.last_atom();
+            let flags = data.last_slot().flags;
+            cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+            if listed_flags(flags, enumerable) {
+                collector.push(atom);
+            }
+        }
+        collector.names.reverse();
+        collector.symbols.reverse();
     }
+    let KeyCollector {
         mut names,
         mut symbols,
         mut listed,
         scanned,
+        ..
+    } = collector;
     let typed_count = crate::builtins::reflect::own_index_count(vm, id);
     if charge {
+        let slots = typed_count.map_or_else(|| element_slots(vm, header), u64::from);
         vm.charge_work((slots + scanned) * crate::vm::ELEMENT_ACCESS_WORK)?;
     }
+
+    let mut dense = typed_count.unwrap_or_else(|| element_indices(vm, header, &mut listed));
     if header.kind == ObjectKind::Arguments {
         listed.extend(crate::vm::arguments::mapped_indices(vm, id));
     }
     if !listed.is_empty() {
+        listed.extend(0..core::mem::take(&mut dense));
         if !listed.is_sorted_by(|left, right| left < right) {
             cold_sort_u32(&mut listed, &mut |left, right| left.cmp(&right));
             listed.dedup();
@@ -225,9 +444,11 @@ fn own_keys_into_sink(
 }
 
 /// Built-in names come first even when they were stored after the properties a script added.
+/// Only the names the object kind always lists are forced ahead.
 fn push_leading_names(
     vm: &mut Vm,
     kind: ObjectKind,
+    names: &mut SmallVec<[Atom; 8]>,
     out: &mut OwnKeySink<'_>,
 ) {
     let leading: &[&str] = match kind {
@@ -250,6 +471,7 @@ fn push_leading_names(
 }
 
 /// Returns all own keys in specification order.
+/// Proxies and host objects take their own trap path.
 pub(crate) fn own_keys(vm: &mut Vm, id: ObjectId) -> Vec<KeyKind> {
     let mut keys = Vec::new();
     let _ = own_keys_into(vm, id, false, false, KeyFilter::All, &mut keys);
@@ -292,23 +514,85 @@ fn string_primitive_names(vm: &mut Vm, target: Value) -> R<Value> {
     })
 }
 
+fn own_name_values(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
     let target = nn(target)?;
     let Some(id) = target.as_object() else {
         return string_primitive_names(vm, target);
     };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host || is_proxy_header(header) {
+        return values_from_keys(vm, host, target, false);
     }
-    }
-    };
+    crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
     with_roots(vm, |vm| {
         let mut values = Vec::new();
+        own_keys_into(vm, id, false, false, KeyFilter::StringsOnly, &mut values)?;
+        make_array_owned(vm, values)
+    })
+}
+
+fn collect_symbol_values(vm: &mut Vm, id: ObjectId, values: &mut Vec<Value>) -> R<()> {
+    complete(vm, id)?;
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host {
+        return Ok(());
+    }
+    let mut sink = OwnKeySink::Values(values);
+    symbols_into_sink(vm, header, false, true, &mut sink)
+}
+
+fn own_symbol_values(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
+    let target = nn(target)?;
+    let Some(id) = target.as_object() else {
+        return make_array_owned(vm, Vec::new());
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host || is_proxy_header(header) {
+        return values_from_keys(vm, host, target, true);
+    }
+    with_roots(vm, |vm| {
+        let mut values = Vec::new();
+        collect_symbol_values(vm, id, &mut values)?;
         make_array_owned(vm, values)
     })
 }
 
 /// Implements `Object.getOwnPropertyNames` and `Object.getOwnPropertySymbols`.
+/// Primitives and proxy or host objects use the general key path.
 pub(crate) fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bool) -> R<Value> {
+    let target = arg(args, 0);
+    if symbols {
+        own_symbol_values(vm, host, target)
+    } else {
+        own_name_values(vm, host, target)
+    }
+}
+
+/// Returns an empty array for primitives and shaped objects without visible own symbols.
+/// Nullish inputs, proxies, host objects, dictionaries, and symbol-bearing shapes fall back.
+#[inline(never)]
+pub(crate) fn get_own_property_symbols_shortcut(vm: &mut Vm, argc: u8, first: Value) -> Value {
+    if argc == 0 || first.is_nullish() {
+        return Value::EMPTY;
+    }
+    let Some(id) = first.as_object() else {
+        return crate::vm::new_array(vm, ElementsKind::Empty);
+    };
+    let Some((word0, _, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
+    let kind = (word3 >> 16) & 0xFF;
+    let shape = ShapeId(word0 as u32);
+    if kind == ObjectKind::Proxy as u64
+        || kind == ObjectKind::Host as u64
+        || (shape != ShapeId::EMPTY && shape != ShapeId::DENSE_ARRAY && !shape.is_dynamic())
+    {
+        return Value::EMPTY;
+    }
+    if vm.heap.shapes.has_symbol(shape) {
+        return Value::EMPTY;
+    }
+    crate::vm::new_array(vm, ElementsKind::Empty)
 }
 
 #[cfg(test)]
@@ -461,5 +745,104 @@ mod tests {
             "0|0",
         );
     }
+
+    #[test]
+    fn get_own_property_symbols_shortcut_handles_empty_primitives_symbols_and_deletes() {
+        let source = r#"(() => {
+          const out = [];
+          const u = { id: 1, name: "Ann", tags: [] };
+          const hidden = Object.defineProperty({}, "h", { value: 1 });
+          const emptyCases = [
+            u, {}, [1, 2], Object.create(null), () => {}, hidden,
+            1, "abc", true, Symbol("s"), 1n,
+          ];
+          out.push(String(emptyCases.every((v) => {
+            const r = Object.getOwnPropertySymbols(v);
+            return Array.isArray(r) && r.length === 0;
+          })));
+
+          const errs = [];
+          for (const fn of [
+            () => Object.getOwnPropertySymbols(),
+            () => Object.getOwnPropertySymbols(null),
+            () => Object.getOwnPropertySymbols(undefined),
+            () => new Object.getOwnPropertySymbols({}),
+          ]) {
+            try { fn(); errs.push("ok"); } catch (e) { errs.push(e.name); }
+          }
+          out.push(errs.join(","));
+
+          const s1 = Symbol("s1"), s2 = Symbol("s2");
+          const o = { a: 1 };
+          o[s1] = 10;
+          Object.defineProperty(o, s2, { value: 20, enumerable: false, configurable: true });
+          const beforeDel = Object.getOwnPropertySymbols(o).map((s) => s.description).join(",");
+          delete o[s1];
+          delete o[s2];
+          const afterDel = Object.getOwnPropertySymbols(o).length;
+          out.push(beforeDel + ":" + afterDel);
+
+          const protoWithSym = { [s1]: 1 };
+          const child = Object.create(protoWithSym);
+          child.x = 2;
+          out.push(String(Object.getOwnPropertySymbols(child).length));
+
+          class Priv { #x = 1; #m() { return this.#x; } read() { return this.#m(); } }
+          const privInst = new Priv();
+          out.push([
+            privInst.read(),
+            Object.getOwnPropertySymbols(privInst).length,
+            Object.getOwnPropertySymbols(Priv.prototype).length,
+          ].join(","));
+
+          const dictObj = {};
+          for (let i = 0; i < 80; i++) dictObj["k" + i] = i;
+          const dictEmpty = Object.getOwnPropertySymbols(dictObj).length;
+          dictObj[s1] = 9;
+          const dictOne = Object.getOwnPropertySymbols(dictObj).map((s) => s.description).join(",");
+          out.push(dictEmpty + ":" + dictOne);
+
+          const pr = new Proxy({ [s1]: 1, [s2]: 2 }, { ownKeys() { return [s2, "x", s1]; } });
+          out.push(Object.getOwnPropertySymbols(pr).map((s) => s.description).join(","));
+
+          const fresh = Object.getOwnPropertySymbols(u);
+          fresh.push(99);
+          out.push(String(Object.getOwnPropertySymbols(u).length));
+
+          return out.join("|");
+        })()"#;
+        check(
+            source,
+            "true|TypeError,TypeError,TypeError,TypeError|s1,s2:0|0|1,0,0|0:s1|s2,s1|0",
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine
+                .eval_script(
+                    "class Priv { #x = 1; } \
+                     var u = { id: 1, name: 'Ann', tags: [] }, arr = [1, 2], priv = new Priv(); \
                      var delObj = { a: 1 }; const tmpSym = Symbol.toStringTag; \
+                     delObj[tmpSym] = 1; delete delObj[tmpSym]; 0;",
+                )
+                .expect("setup");
+            let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+            let count = engine
+                .eval_script(
+                    "(() => { let n = 0; \
+                     for (let i = 0; i < 32; i++) { \
+                       n += Object.getOwnPropertySymbols(u).length; \
+                       n += Object.getOwnPropertySymbols(arr).length; \
+                       n += Object.getOwnPropertySymbols(42).length; \
+                       n += Object.getOwnPropertySymbols(priv).length; \
+                       n += Object.getOwnPropertySymbols(delObj).length; \
+                     } return n; })()",
+                )
+                .expect("shortcut loop");
+            assert_eq!(count, "0");
+            assert_eq!(
+                crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+                0,
+            );
+        }
+    }
 }

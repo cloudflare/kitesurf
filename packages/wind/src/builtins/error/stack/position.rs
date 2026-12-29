@@ -4,16 +4,34 @@
 
 //! Line and column of the frames in a stack trace.
 
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
+use crate::atom::{Atom, AtomTable};
+use crate::compiler::bytecode::{ChunkArena, ChunkStorage, SourceText};
+use crate::compiler::lazy_store::LazyStore;
+use crate::value::ChunkId;
 
+/// Byte offset of the instruction before `pc` in `chunk_id`.
+/// Returns 0 when the chunk body is no longer resident.
 #[optimize(size)]
+pub(crate) fn source_offset_at(chunks: &ChunkArena, chunk_id: ChunkId, pc: u32) -> u32 {
+    let Some(chunk) = chunks.get(chunk_id) else {
         return 0;
     };
     let Some(body) = chunk.as_resident() else {
         return 0;
     };
+    let Some(span) = body.span_at(pc.saturating_sub(1) as usize) else {
         return 0;
     };
+    let text = chunks
+        .source_text_by_id(chunks.source_id_of_body(chunk_id, body))
+        .and_then(|source| {
+            let range = span.start as usize..span.end as usize;
+            source.get(range)
+        });
     span.start + text.map_or(0, property_start) as u32
 }
 
@@ -36,11 +54,67 @@ fn property_start(text: &str) -> usize {
 const BLOCK_BYTES: usize = 1024;
 const MAX_TABLES: usize = 64;
 
+const POS_CACHE_LEN: usize = 32;
+
+/// Cached line/column and source-table index for one `(chunk, pc)` stack frame site.
+/// Stamped with `evictions` and cleared in `drop_unused` so reused chunks never hit.
+#[derive(Clone, Copy)]
+struct PosEntry {
+    chunk: u32,
+    pc: u32,
+    evictions: u32,
+    line: u32,
+    column: u32,
+    table_index: u16,
+    resolved: bool,
+}
+
+impl PosEntry {
+    const EMPTY: Self = Self {
+        chunk: 0,
+        pc: 0,
+        evictions: 0,
+        line: 1,
+        column: 1,
+        table_index: u16::MAX,
+        resolved: false,
+    };
+}
+
+#[inline(always)]
+fn pos_slot(chunk: ChunkId, pc: u32) -> usize {
+    let mixed = chunk.0.get().wrapping_mul(0x9E37_79B1) ^ pc.wrapping_mul(0x85EB_CA6B);
+    (mixed as usize) & (POS_CACHE_LEN - 1)
+}
+
+/// Where the lines of recent sources begin and recently resolved frame positions.
+/// Lazily allocated on first stack read so scripts that never read `.stack` pay 0 bytes.
+#[derive(Clone)]
+pub(crate) struct SourceTables {
+    tables: Vec<SourceTable>,
+    pos_cache: Vec<PosEntry>,
+    prepare_atom: Option<Atom>,
+    prepare_atoms_len: usize,
+    prepare_gc: u64,
     prepare_reclaims: u64,
+}
+
+impl Default for SourceTables {
+    fn default() -> Self {
+        Self {
+            tables: Vec::new(),
+            pos_cache: Vec::new(),
+            prepare_atom: None,
+            prepare_atoms_len: usize::MAX,
+            prepare_gc: u64::MAX,
             prepare_reclaims: u64::MAX,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct SourceTable {
+    source: SourceText,
     /// The first byte of each line after the first.
     starts: Vec<u32>,
     /// The UTF-16 units before each block of bytes. ASCII has none, as its units are its bytes.
@@ -49,7 +123,13 @@ pub(super) struct SourceTable {
 }
 
 impl SourceTables {
+    fn index_of(&mut self, source: &SourceText) -> usize {
         // A hit moves its table to the end, so eviction drops the least recent source.
+        if let Some(known) = self
+            .tables
+            .iter()
+            .position(|table| Arc::ptr_eq(&table.source, source))
+        {
             let last = self.tables.len() - 1;
             if known != last {
                 self.tables[known..].rotate_left(1);
@@ -66,24 +146,147 @@ impl SourceTables {
                 }
             }
             return last;
+        }
+        if self.tables.len() == MAX_TABLES {
+            self.tables.remove(0);
+            self.pos_cache.clear();
+        }
+        self.tables.push(SourceTable::new(source));
+        self.tables.len() - 1
+    }
+
     #[optimize(size)]
+    pub(super) fn of(&mut self, source: &SourceText) -> &SourceTable {
+        let index = self.index_of(source);
+        &self.tables[index]
+    }
+
+    fn locate_in_source(
+        &mut self,
+        chunks: &ChunkArena,
+        lazy_store: &LazyStore,
+        chunk_id: ChunkId,
+        offset: u32,
+    ) -> (usize, usize, u16) {
+        let Some(chunk) = chunks.get(chunk_id) else {
+            return (1, 1, u16::MAX);
+        };
+        match &chunk.storage {
+            ChunkStorage::Lazy(lazy_id) => {
+                let Some(entry) = lazy_store.entry(*lazy_id) else {
+                    return (1, 1, u16::MAX);
+                };
+                let script = lazy_store.script_of(*lazy_id, entry);
+                let Some(src) = lazy_store.script_source(script) else {
+                    return (1, 1, u16::MAX);
+                };
+                let idx = self.index_of(&src);
+                let (line, col) = self.tables[idx].locate(offset);
+                (line, col, idx as u16)
             }
+            _ => {
+                let Some(src) = chunks.source_text_by_id(chunks.source_id_of(chunk_id)) else {
+                    return (1, 1, u16::MAX);
+                };
+                let idx = self.index_of(src);
+                let (line, col) = self.tables[idx].locate(offset);
+                (line, col, idx as u16)
+            }
+        }
+    }
+
+    /// Resolves `(line, column, own_url)` for a frame using the direct-mapped position cache.
+    /// Falls back to `source_offset_at` and `SourceTable::locate` on cache miss or eviction.
+    pub(super) fn locate_frame(
+        &mut self,
+        chunks: &ChunkArena,
+        lazy_store: &LazyStore,
+        chunk_id: ChunkId,
+        pc: u32,
+        resolved: bool,
+    ) -> (usize, usize, Option<&str>) {
+        let evictions = chunks.evictions();
+        let slot = pos_slot(chunk_id, pc);
+        if let Some(&entry) = self.pos_cache.get(slot)
+            && entry.chunk == chunk_id.0.get()
+            && entry.pc == pc
+            && entry.resolved == resolved
+            && entry.evictions == evictions
+        {
+            let own_url = self
+                .tables
+                .get(usize::from(entry.table_index))
+                .and_then(|table| table.own_url.as_deref());
+            return (entry.line as usize, entry.column as usize, own_url);
+        }
+        let offset = if resolved {
+            pc
+        } else {
+            source_offset_at(chunks, chunk_id, pc)
+        };
+        let (line, column, table_index) =
+            self.locate_in_source(chunks, lazy_store, chunk_id, offset);
+        if self.pos_cache.is_empty() {
+            self.pos_cache = vec![PosEntry::EMPTY; POS_CACHE_LEN];
+        }
+        self.pos_cache[slot] = PosEntry {
+            chunk: chunk_id.0.get(),
+            pc,
+            evictions,
+            line: line as u32,
+            column: column as u32,
+            table_index,
+            resolved,
+        };
+        let own_url = self
+            .tables
+            .get(usize::from(table_index))
+            .and_then(|table| table.own_url.as_deref());
+        (line, column, own_url)
+    }
+
+    /// Returns the `"prepareStackTrace"` atom if interned, avoiding repeated string hashing.
     /// Re-checks `AtomTable::find` when the live count, reclaim count or `gc_count` changes.
+    pub(super) fn prepare_stack_trace_atom(
+        &mut self,
+        atoms: &AtomTable,
+        gc_count: u64,
+    ) -> Option<Atom> {
+        let live = atoms.live_len();
         let reclaims = atoms.reclaims();
         if self.prepare_atoms_len != live
             || self.prepare_gc != gc_count
             || self.prepare_reclaims != reclaims
         {
+            self.prepare_atom = atoms.find("prepareStackTrace");
+            self.prepare_atoms_len = live;
+            self.prepare_gc = gc_count;
             self.prepare_reclaims = reclaims;
+        }
+        self.prepare_atom
     }
 
+    /// Lets go of sources nothing else holds and clears cached `(chunk, pc)` positions.
+    /// Clearing `pos_cache` ensures freed `ChunkId`s and shifted indices never false-hit.
     #[optimize(size)]
     pub(crate) fn drop_unused(&mut self) {
+        self.tables
+            .retain(|table| Arc::strong_count(&table.source) > 1);
+        self.pos_cache.clear();
+    }
+
+    /// Clears cached `(chunk, pc)` positions when code is swapped out.
+    /// Ensures swapped or reused chunks recompute line and column cleanly.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_pos_cache(&mut self) {
+        self.pos_cache.clear();
     }
 }
 
 impl SourceTable {
     #[optimize(size)]
+    fn new(source: &SourceText) -> Self {
         let mut units = Vec::new();
         if !source.is_ascii() {
             let mut before = 0;
@@ -163,6 +366,11 @@ fn line_starts(source: &str) -> impl Iterator<Item = u32> + '_ {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::string::{String, ToString};
+
+    use super::{BLOCK_BYTES, MAX_TABLES, SourceTables};
+    use crate::compiler::bytecode::{source_text_from_str, source_text_from_string};
 
     fn scanned(source: &str, offset: usize) -> (usize, usize) {
         let before = source[..offset].replace("\r\n", "\n");
@@ -179,6 +387,7 @@ mod tests {
         let mixed = "ab\u{e9}\u{1f600}\n\u{2028}x\u{2029}\r\ny\rz".repeat(150);
         let one_line = "\u{20ac}a\u{1f600}".repeat(BLOCK_BYTES);
         for text in [mixed, one_line, "a;\n".repeat(BLOCK_BYTES), String::new()] {
+            let source = source_text_from_str(&text);
             let mut tables = SourceTables::default();
             for offset in (0..=text.len()).filter(|&at| text.is_char_boundary(at)) {
                 if text.as_bytes().get(offset) == Some(&b'\n') && text[..offset].ends_with('\r') {
@@ -187,16 +396,21 @@ mod tests {
                 let found = tables.of(&source).locate(offset as u32);
                 assert_eq!(found, scanned(&text, offset), "{offset}");
             }
+            assert_eq!(tables.tables.len(), 1);
         }
     }
 
     #[test]
     fn tables_are_bounded_and_let_go_of_dead_sources() {
         let mut tables = SourceTables::default();
+        let kept = source_text_from_str("kept");
         for index in 0..MAX_TABLES * 2 {
+            tables.of(&source_text_from_string(index.to_string()));
         }
         tables.of(&kept);
+        assert_eq!(tables.tables.len(), MAX_TABLES);
         tables.drop_unused();
+        assert_eq!(tables.tables.len(), 1);
     }
 
     #[test]

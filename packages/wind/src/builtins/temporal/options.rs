@@ -16,6 +16,7 @@ use crate::builtins::{R, err, fresh_object, sval, to_num, to_text};
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, Value};
 use crate::vm::{Vm, get_property};
@@ -189,6 +190,7 @@ pub(crate) fn precision_option(
                 "fractionalSecondDigits must be finite",
             ));
         }
+        let digits = math::floor(number);
         if !(0.0..=9.0).contains(&digits) {
             return Err(err(
                 ErrorKind::RangeError,

@@ -4,6 +4,11 @@
 
 //! Small backtracking engine used when duplicate named groups need dynamic backrefs.
 
+use alloc::rc::Rc;
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::super::regexp_cache::{RegExpMatch, is_line_terminator_unit, make_match};
 use crate::error::{ErrorKind, JsError};
@@ -26,6 +31,8 @@ const FLAG_STICKY: u16 = RegExpFlags::STICKY;
 pub struct OwnRegex {
     insts: Vec<Inst>,
     group_count: usize,
+    /// One slot for each group, and then one for each quantifier with rounds it can leave out.
+    slot_count: usize,
     named_groups: Rc<[(Box<str>, u32)]>,
     flags: RegExpFlags,
 }
@@ -39,6 +46,10 @@ enum Inst {
     SaveStart(usize),
     SaveEnd(usize),
     Clear(usize, usize),
+    /// Notes in a slot where an optional round starts.
+    Enter(usize),
+    /// Fails if that round matched nothing, as the specification wants it.
+    Moved(usize),
     Split(usize, usize),
     Jmp(usize),
     Backref(Vec<usize>),
@@ -104,7 +115,11 @@ impl OwnRegex {
                 .or_default()
                 .push(*index as usize);
         }
+        let mut compiler = Compiler {
+            insts: Vec::new(),
+            slots: parser.groups,
             nesting_limit: false,
+        };
         if compiler.emit(&root, &lookup).is_none() {
             if compiler.nesting_limit {
                 return Err(nesting_error());
@@ -117,15 +132,21 @@ impl OwnRegex {
         Ok(Some(Self {
             insts: compiler.insts,
             group_count: parser.groups,
+            slot_count: compiler.slots,
             named_groups: parser.named.into(),
             flags,
         }))
     }
 
+    /// Matches within `budget` steps and returns the match, the steps spent and whether they ran
+    /// out. The unicode and ignore-case flags never get here, so every unit is one character.
+    pub fn exec_units(
         &self,
+        units: &[u16],
         start: u32,
         budget: u64,
     ) -> (Option<RegExpMatch>, u64, bool) {
+        let start_index = start as usize;
         if start_index > units.len() {
             return (None, 0, false);
         }
@@ -141,6 +162,8 @@ impl OwnRegex {
             let (matched, spent, exhausted) = self.run_at(units, candidate, remaining, &mut caps);
             used = used.saturating_add(spent);
             remaining = remaining.saturating_sub(spent);
+            if matched.is_some() || exhausted {
+                return (matched, used, exhausted);
             }
         }
         (None, used, false)
@@ -237,8 +260,16 @@ impl OwnRegex {
                     }
                     pc += 1;
                 }
+                Inst::Enter(slot) => {
                     let slot = *slot;
+                    trail.push((slot, caps[slot]));
+                    caps[slot] = Some((pos, pos));
+                    pc += 1;
+                }
+                Inst::Moved(slot) => {
                     ok = caps[*slot] != Some((pos, pos));
+                    pc += 1;
+                }
                 Inst::Split(first, second) => {
                     choices.push(Choice {
                         pc: *second,
@@ -313,6 +344,7 @@ impl OwnRegex {
     ) -> RegExpMatch {
         let captures = caps
             .iter()
+            .take(self.group_count)
             .map(|&capture| capture.map(|(begin, finish)| begin as u32..finish as u32))
             .collect();
         make_match(
@@ -549,6 +581,7 @@ impl Parser<'_> {
 
 struct Compiler {
     insts: Vec<Inst>,
+    slots: usize,
     nesting_limit: bool,
 }
 
@@ -622,6 +655,30 @@ impl Compiler {
                         break;
                     }
                 }
+                if *max == Some(*min) {
+                    return Some(());
+                }
+                let slot = self.slots;
+                self.slots += 1;
+                let mut splits = Vec::new();
+                for _ in 0..max.map_or(1, |max| max - *min) {
+                    splits.push(self.insts.len());
+                    self.push(Inst::Split(0, 0))?;
+                    self.push(Inst::Enter(slot))?;
+                    self.emit_clear(*clear)?;
+                    self.emit(body, lookup)?;
+                    self.push(Inst::Moved(slot))?;
+                }
+                if max.is_none() {
+                    self.push(Inst::Jmp(splits[0]))?;
+                }
+                let after = self.insts.len();
+                for split in splits {
+                    self.insts[split] = if *greedy {
+                        Inst::Split(split + 1, after)
+                    } else {
+                        Inst::Split(after, split + 1)
+                    };
                 }
             }
             Node::Backref(name) => {
@@ -643,6 +700,7 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     #[test]
     fn nested_repeat_expansion_hits_instruction_budget() {

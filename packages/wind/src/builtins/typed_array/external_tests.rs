@@ -4,6 +4,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use super::*;
 use crate::error::ErrorKind;
@@ -168,6 +172,17 @@ fn external_buffer_syncs_length_detach_and_view_bounds() {
 #[test]
 fn externalize_buffer_clears_bytes_and_keeps_length_and_views() {
     let mut vm = Vm::new();
+    let buf = super::super::view::alloc_buffer(
+        &mut vm,
+        &mut crate::DefaultHost,
+        4,
+        4,
+        false,
+        false,
+        false,
+        None,
+    )
+    .expect("buffer");
     keep(&mut vm, buf);
     let view = super::super::view::alloc_view(&mut vm, buf, 0, 4, Kind::Uint8.code(), None);
     keep(&mut vm, view);
@@ -244,6 +259,40 @@ fn swept_view_leaves_buffer_views_list() {
     assert!(!vm.heap.is_live(wind_view));
     assert!(vm.heap.external.buffer(payload).unwrap().views.is_empty());
     assert_eq!(*host.swept.borrow(), vec![HostHandle::new(2)]);
+}
+
+#[test]
+fn a_young_collection_lets_go_of_dead_views_and_buffers() {
+    let mut vm = Vm::new();
+    let mut host = FakeHost::new();
+    let buffer = |vm: &mut Vm, handle| {
+        let handle = HostHandle::new(handle);
+        let id = alloc_external_buffer(vm, handle, 8, 8, false, false, false, None);
+        keep(vm, id);
+        id
+    };
+    let old = buffer(&mut vm, 1);
+    vm.collect_garbage(&mut host);
+    let payload = vm.heap.header(old).payload as u32;
+    let roots = vm.enter_roots();
+    let handle = HostHandle::new(2);
+    let kind = Kind::Uint8.code();
+    let view = alloc_external_typed_array(&mut vm, old, kind, 0, 8, None, handle, false);
+    let views = |vm: &Vm| vm.heap.external.buffer(payload).map(|b| b.views.len());
+    assert_eq!(views(&vm), Some(1));
+    vm.exit_roots(roots);
+    vm.collect_young(&mut host);
+    assert!(vm.heap.is_live(old) && !vm.heap.is_live(view));
+    assert_eq!(views(&vm), Some(0));
+    assert_eq!(*host.swept.borrow(), [HostHandle::new(2)]);
+    let held = vm.heap.external.bytes();
+    let roots = vm.enter_roots();
+    buffer(&mut vm, 3);
+    assert!(vm.heap.external.bytes() > held);
+    vm.exit_roots(roots);
+    vm.collect_young(&mut host);
+    assert_eq!(*host.swept.borrow(), [2, 3].map(HostHandle::new));
+    assert_eq!(vm.heap.external.bytes(), held);
 }
 
 #[test]
@@ -358,6 +407,8 @@ fn external_accounting_counts_hosted_bytes_once() {
         Some(None)
     );
     let after_buffer = vm.heap.live_bytes();
+    let slot = size_of::<Option<crate::heap::ArrayBufferData>>();
+    assert_eq!(after_buffer, baseline + 32 + 32 + 64 + slot);
     let view = alloc_external_typed_array(
         &mut vm,
         buf,
@@ -370,6 +421,8 @@ fn external_accounting_counts_hosted_bytes_once() {
     );
     keep(&mut vm, view);
     let _ = view;
+    let slot = size_of::<Option<crate::heap::TypedArrayData>>();
+    assert_eq!(vm.heap.live_bytes(), after_buffer + 32 + 32 + slot);
     vm.exit_roots(roots);
     vm.collect_garbage(&mut host);
     assert_eq!(vm.heap.live_bytes(), baseline);
@@ -852,6 +905,7 @@ fn wrappers_of_large_host_buffers_lead_to_a_collection() {
         );
     }
     assert!(made as usize <= (start >> 20) + 1);
+    assert_eq!(vm.heap.miscounted(), []);
     vm.collect_garbage(&mut host);
     assert_eq!(host.swept.borrow().len(), made as usize);
     assert_eq!(vm.heap.gc_threshold(), start);

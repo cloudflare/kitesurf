@@ -4,6 +4,8 @@
 
 //! Regression tests for iterable protocol use and collection iterator prototypes.
 
+use alloc::string::String;
+
 fn eval_fresh_text(src: &str) -> String {
     crate::eval_fresh(src).unwrap_or_else(|error| panic!("eval failed for {src}: {error}"))
 }
@@ -158,4 +160,106 @@ fn collection_and_array_iterator_prototypes_have_tags_and_ancestry() {
     for (script, expected) in cases {
         assert_eq!(&eval_fresh_text(script), expected, "{script}");
     }
+}
+
+#[test]
+fn collection_iterators_keep_their_state_to_themselves() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(function(){var next=new Map().entries().next,stale={a:new Map([[1,2]]),b:0,c:1};delete stale.c;stale.d=1;delete stale.a;return [{},stale,new Set([1]).values(),new Map(),[].values(),1,null].map(function(v){try{next.call(v);return 'ran'}catch(e){return e.name}}).join()})()"#,
+            "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+        ),
+        (
+            r#"(function(){var it=new Map([[1,2],[3,4]]).entries();it.a=5;it.b=6;delete it.a;Object.defineProperty(it,'c',{value:7});var first=it.next().value.join(':');return [first,it.next().value.join(':'),it.next().done,it.b,it.c,Object.keys(it)].join()})()"#,
+            "1:2,3:4,true,6,7,b",
+        ),
+        (
+            r#"(function(){var it=Object.freeze(new Set([1,2]).values());it.next();return [it.next().value,it.next().done,Object.isFrozen(it)].join()})()"#,
+            "2,true,true",
+        ),
+        (
+            r#"(function(){var M=Map;Map=null;var m=new M([['a',1]]);var out=[...m.keys(),...m,...m.values()].join('|');Map=M;return out})()"#,
+            "a|a,1|1",
+        ),
+        (
+            r#"(function(){var m=new Map([['a',1],['b',2]]);var copy=new Map(m);m.delete('a');return [copy.size,JSON.stringify(Object.fromEntries(copy)),[...new Set(copy.values())].join('')].join()})()"#,
+            r#"2,{"a":1,"b":2},12"#,
+        ),
+        (
+            r#"(function(){var m=new Map([[1,'x']]),n=0;for(var [k,v] of m){if(n++<3)m.set(k+1,v+k)}return [...m].join(';')})()"#,
+            "1,x;2,x1;3,x12;4,x123",
+        ),
+        (
+            r#"(function(){var pairs=[...new Map([[1,2]])],again=[...new Set([1]).entries()];pairs[0].push(9);return pairs.concat(again).join(';')})()"#,
+            "1,2,9;1,1",
+        ),
+        (
+            r#"(function(){var proto=Object.getPrototypeOf(new Map().entries()),next=proto.next,calls=0;proto.next=function(){calls++;return next.call(this)};var size=[...new Map([[1,2]])].length+new Map(new Map([[3,4]])).size;proto.next=next;return size+','+calls})()"#,
+            "2,4",
+        ),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(&eval_fresh_text(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn set_and_map_constructors_respect_overrides_subclasses_and_holes() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(function(){var log=[],o=Set.prototype.add;Set.prototype.add=function(v){log.push(v);return o.call(this,v)};var first=new Set([10,20]);Set.prototype.add=o;var gCalls=0;Object.defineProperty(Set.prototype,'add',{configurable:true,get:function(){gCalls++;return o}});var second=new Set([30]);delete Set.prototype.add;Set.prototype.add=o;Set.prototype.add=42;var threw='';try{new Set([1])}catch(e){threw=e.name}var empty=new Set().size===0&&new Set(null).size===0;Set.prototype.add=o;return [log.join(','),first.size,gCalls,empty,threw,second.has(30)].join('|')})()"#,
+            "10,20|2|1|true|TypeError|true",
+        ),
+        (
+            r#"(function(){var log=[],o=Map.prototype.set;Map.prototype.set=function(k,v){log.push(k+':'+v);return o.call(this,k,v)};var first=new Map([['a',1],['b',2]]);Map.prototype.set=o;class SubMap extends Map{set(k,v){return super.set(k,v*10)}}var sub=new SubMap([['x',3]]);var emptySub=new SubMap();Map.prototype.set=null;var threw='';try{new Map([['a',1]])}catch(e){threw=e.name}var empty=new Map().size===0&&new Map(undefined).size===0;Map.prototype.set=o;return [log.join(','),first.size,sub.get('x'),sub instanceof SubMap,emptySub instanceof SubMap&&emptySub.size===0,threw,empty].join('|')})()"#,
+            "a:1,b:2|2|30|true|true|TypeError|true",
+        ),
+        (
+            r#"(function(){var hits=0;Object.defineProperty(Array.prototype,1,{configurable:true,get:function(){hits++;return 99}});var s=new Set([1,,3]);var m=new Map([[1,2],[3,,]]);delete Array.prototype[1];var listed=[...s].join(',');var pHits=0;var proxy=new Proxy(Set.prototype,{get:function(target,key){if(key==='add')pHits++;return target[key]}});var nt=function(){};nt.prototype=proxy;var rs=Reflect.construct(Set,[[7]],nt);return [listed,m.size,m.get(3),hits,pHits,rs.has(7)].join('|')})()"#,
+            "1,99,3|2|99|2|1|true",
+        ),
+        (
+            r#"(function(){var sum=0;for(var x of [1,2,3])sum+=x;var calls=0,o=Array.prototype[Symbol.iterator];Array.prototype[Symbol.iterator]=function(){calls++;return o.call(this)};var first=new Set([4,5]);Array.prototype[Symbol.iterator]=o;var second=new Set([6,7]);return [sum,calls,first.size,second.size].join('|')})()"#,
+            "6|1|2|2",
+        ),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(&eval_fresh_text(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn bulk_map_and_set_constructors_handle_tombstones_duplicates_and_growth() {
+    let script = r#"(function(){
+        var pairs12=[];
+        for(var i=0;i<12;i++)pairs12.push(['k'+i,i]);
+        pairs12.push(['k2',99],[-0,'z'],[0,'z2']);
+        var m12=new Map(pairs12);
+        var keys12=[...m12.keys()].join(',');
+        var order0=Object.is([...m12.keys()][12],0);
+        var src=new Map();
+        for(var j=0;j<12;j++)src.set('a'+j,j);
+        src.delete('a0');src.delete('a5');src.set('a5',555);
+        var copy=new Map(src);
+        var copyKeys=[...copy.keys()].join(',');
+        var bigPairs=new Map(Array.from({length:20},function(_,i){return ['b'+i,{n:i}]}));
+        var bigCopy=new Map(bigPairs);
+        var s6=new Set([1,2,3,4,5,6]);
+        var s11=new Set([1,2,3,4,5,6,2,-0,0,NaN,NaN]);
+        var s20=new Set(Array.from({length:20},function(_,i){return 's'+i}));
+        return [
+            m12.size,m12.get('k2'),m12.get(0),order0,keys12,
+            copy.size,copyKeys,copy.get('a5'),copy.has('a0'),
+            bigPairs.size,bigCopy.size,bigPairs.get('b19').n,
+            bigCopy.get('b0').n,bigCopy.get('b19').n,
+            s6.size+':'+[...s6].join(','),s11.size,
+            s20.size,s20.has('s0'),s20.has('s19')
+        ].join('|');
+    })()"#;
+    let expected = concat!(
+        "13|99|z2|true|k0,k1,k2,k3,k4,k5,k6,k7,k8,k9,k10,k11,0|",
+        "11|a1,a2,a3,a4,a6,a7,a8,a9,a10,a11,a5|555|false|",
+        "20|20|19|0|19|6:1,2,3,4,5,6|8|20|true|true"
+    );
+    assert_eq!(&eval_fresh_text(script), expected, "{script}");
 }

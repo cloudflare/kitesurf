@@ -6,7 +6,16 @@
 
 use super::*;
 
+pub(super) fn require_own_iterator_slots(vm: &Vm, receiver: Value) -> R<()> {
+    let slots = [
+        Atom::ARRAY_ITER_KIND,
+        Atom::ARRAY_ITER_TARGET,
+        Atom::ARRAY_ITER_INDEX,
+    ];
     let own = receiver.as_object().is_some_and(|id| {
+        slots
+            .iter()
+            .all(|&slot| crate::builtins::object::own_entry(vm, id, slot).is_some())
     });
     if own {
         Ok(())

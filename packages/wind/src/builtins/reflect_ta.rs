@@ -47,6 +47,7 @@ pub(super) fn define_own(
 }
 
 /// Returns the number of integer index keys, or `None` for non-indexed objects.
+pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
     let view = crate::vm::property::typed_view(vm, id)?;
     if view.kind == TYPED_DATA_VIEW {
         return None;
@@ -74,6 +75,9 @@ pub(super) fn define_own(
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+
     use crate::error::ErrorKind;
     use crate::{Engine, RealmSnapshot};
     fn eval(source: &str) -> String {
@@ -84,6 +88,22 @@ mod tests {
         let mut engine = Engine::from_snapshot(snapshot);
         engine.eval_value(source).expect_err("expected error").kind
     }
+    #[test]
+    fn reflect_keeps_signed_names_distinct_from_element_indices() {
+        let source = r#"
+            var a = [10, 20];
+            a.tag = 0;
+            a['+1'] = 30;
+            var keys = Reflect.ownKeys(a).join();
+            var named = Reflect.getOwnPropertyDescriptor(a, '+1').value;
+            Reflect.deleteProperty(a, '+1');
+            var deleted = !Reflect.has(a, '+1');
+            Reflect.defineProperty(a, '+4', { value: 40 });
+            [keys, named, deleted, a[1], a.length, a['+4'], 4 in a].join('|');
+        "#;
+        assert_eq!(eval(source), "0,1,length,tag,+1|30|true|20|2|40|false");
+    }
+
     #[test]
     fn reflect_methods_cover_all_thirteen_operations_on_ordinary_objects() {
         let source = r#"
@@ -207,8 +227,56 @@ ok = ok && Reflect.set(ta, "0", 4, receiver) === true && receiver[0] === 4 && ta
 ok ? "ok" : "fail";
 "#; assert_eq!(eval(source), "ok");
     }
+    fn own_keys_engine(setup: &str, fuel: u64) -> Engine {
+        let mut engine = Engine::from_snapshot(RealmSnapshot::shared().expect("snapshot"));
+        engine.eval_script(setup).expect("setup");
+        engine.realm_mut().vm.reset_fuel(fuel);
+        engine
+    }
+    #[test]
+    fn own_keys_fuel_charges_each_key_once() {
+        for (setup, expected) in [
+            ("var x = new Uint8Array(256)", ("256", 936)),
+            ("var x = new Uint8Array(252); x.a = 1; x.b = 2; x.c = 3; x[Symbol.iterator] = 4", ("256", 936)),
+            ("var x = new Proxy(new Uint8Array(256), {})", ("256", 936)),
+            ("var x = []; for (var i = 0; i < 256; i++) x.push(i)", ("257", 936)),
+            ("var x = [, 1, , 3, , 5, , 7]", ("5", 998)),
+            ("var x = []; x[1e5] = 1; x[1e6] = 2; x[1e7] = 3; x[2e9 - 1] = 4", ("5", 999)),
+            ("var x = { a: 1, b: 2, c: 3, [Symbol.iterator]: 4 }", ("4", 999)),
+        ] {
+            let mut engine = own_keys_engine(setup, 1_000);
             let text = engine
                 .eval_script("Reflect.ownKeys(x).length")
                 .unwrap_or_else(|e| e.into_message());
+            assert_eq!((text.as_str(), engine.realm().vm.fuel), expected, "{setup}");
+        }
+    }
+    #[test]
+    fn own_keys_fuel_stops_typed_arrays_before_materializing_keys() {
+        let mut engine = own_keys_engine("var x = new Uint8Array(65536)", u64::MAX);
+        let target = engine.eval_value("x").expect("typed array");
+        let vm = &mut engine.realm_mut().vm;
+        vm.reset_fuel(1_000);
+        let before = vm.heap.strings.live_bytes();
+        let error = super::super::object_own_keys(vm, &mut crate::DefaultHost, target).err();
         let outcome = (error.map(|e| e.into_message()), vm.fuel, vm.heap.strings.live_bytes());
+        assert_eq!(outcome, (Some(crate::vm::FUEL_EXHAUSTED_MESSAGE.to_owned()), 0, before));
+    }
+    #[test]
+    fn own_keys_order_holds_for_every_element_storage() {
+        for (source, expected) in [
+            ("var t = new Uint8Array(3); t.b = 1; t.a = 2; t[Symbol.iterator] = 3; Reflect.ownKeys(t).map(String).join()", "0,1,2,b,a,Symbol(Symbol.iterator)"),
+            ("var k = Reflect.ownKeys(new Float64Array(1001)); k.every(function (key, i) { return key === String(i); }) + ',' + k.length", "true,1001"),
+            ("var a = []; for (var i = 0; i < 300; i++) a.push(i); var k = Reflect.ownKeys(a); k.every(function (key, i) { return i === 300 ? key === 'length' : key === String(i); }) + ',' + k.length", "true,301"),
+            ("var a = [10, 20, 30]; a.x = 1; a[Symbol.iterator] = 0; Reflect.ownKeys(a).map(String).join()", "0,1,2,length,x,Symbol(Symbol.iterator)"),
+            ("Reflect.ownKeys(['a', {}, 1.5]).join()", "0,1,2,length"),
+            ("var a = [, 1, , 3]; a.y = 0; Reflect.ownKeys(a).join()", "1,3,length,y"),
+            ("var a = []; a[70000] = 1; a[5] = 2; a[4294967294] = 3; a[100000] = 4; Reflect.ownKeys(a).join()", "5,70000,100000,4294967294,length"),
+            ("var o = { 1: 'a', 5: 'b', x: 0 }; o[0] = 0; Reflect.ownKeys(o).join()", "0,1,5,x"),
+            ("var o = { b: 1, 2: 'x', a: 2, 1: 'y' }; o[0] = 'z'; o[1] = 'w'; o[100000] = 0; Reflect.ownKeys(o).join()", "0,1,2,100000,b,a"),
+            ("var o = { a: 1 }; o[4294967295] = 2; o[3] = 4; Reflect.ownKeys(o).join()", "3,a,4294967295"),
+        ] {
+            assert_eq!(eval(source), expected, "{source}");
+        }
+    }
 }

@@ -5,11 +5,15 @@
 //! Number constructor, statics, and prototype methods wired to `number_ops`.
 
 use super::bigint_ops;
+use super::boxed_string::make_string_wrapper;
 use super::meta::{self, MethodSpec};
 use super::object::{b, define_data};
 use super::{Host, arg, err, number_ops, sval, with_roots, R};
+use crate::atom::Atom;
 use crate::error::ErrorKind;
+use crate::heap::{ObjHeader, ObjectKind};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -22,9 +26,16 @@ const BOX_TAG_NUMBER: u32 = 0x4b53_6202;
 const BOX_TAG_BOOLEAN: u32 = 0x4b53_6203;
 const BOX_TAG_SYMBOL: u32 = 0x4b53_6204;
 pub(super) const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
+/// Whether the tag of an object can mark it as a boxed value. Other kinds of objects use the
+/// same field for something else.
+pub(super) fn may_be_boxed(header: ObjHeader) -> bool {
+    matches!(header.kind, ObjectKind::Ordinary | ObjectKind::BoxedString)
+        && header.shape == ShapeId::DICT
+}
 /// Returns the boxed-wrapper tag name for Object.prototype.toString.
 pub(crate) fn boxed_tag_name(vm: &Vm, id: ObjectId) -> Option<&'static str> {
     let header = vm.heap.header(id);
+    if !may_be_boxed(header) {
         return None;
     }
     match header.aux_u32 {
@@ -35,6 +46,12 @@ pub(crate) fn boxed_tag_name(vm: &Vm, id: ObjectId) -> Option<&'static str> {
     }
 }
 /// Boxes one primitive into a dictionary object with a hidden GC-visible slot.
+pub(super) fn boxed_wrapper(
+    vm: &mut Vm,
+    proto: Option<ObjectId>,
+    tag: u32,
+    payload: Value,
+) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(payload);
         let id = super::fresh_object(
@@ -58,6 +75,7 @@ pub(crate) fn boxed_tag_name(vm: &Vm, id: ObjectId) -> Option<&'static str> {
 pub(super) fn boxed_payload(vm: &Vm, value: Value, tag: u32) -> Option<Value> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
+    if !may_be_boxed(header) || header.aux_u32 != tag {
         return None;
     }
     vm.heap.get_inline(id, 0)
@@ -69,8 +87,11 @@ pub(super) fn set_prototype_none(vm: &mut Vm, constructor: Value, proto: Value) 
         let _ = define_data(vm, id, Atom::PROTOTYPE, proto, PropertyFlags::NONE);
     }
 }
+/// Tags a prototype as a boxed value. The payload takes a slot of the object itself, so none
+/// of its properties may live there.
 #[optimize(size)]
 pub(crate) fn mark_boxed_prototype(vm: &mut Vm, proto: ObjectId, tag: u32, payload: Value) {
+    let _ = crate::builtins::reflect::ensure_dict(vm, proto);
     let mut header = vm.heap.header(proto);
     header.aux_u32 = tag;
     vm.heap.set_header(proto, &header);
@@ -108,6 +129,12 @@ pub(crate) fn new_target_prototype(
     this: Value,
     fallback: Option<ObjectId>,
 ) -> R<Option<ObjectId>> {
+    if let Some(id) = this.as_object()
+        && let Some(proto) = crate::vm::constructor_prototype(vm, id)
+    {
+        return Ok(proto.or(fallback));
+    }
+    let atom = Atom::PROTOTYPE;
     let value = get_property(vm, host, this, atom)?;
     Ok(value.as_object().or(fallback))
 }
@@ -164,6 +191,7 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     let Some(proto) = vm.intrinsics.boolean_proto else {
         return Ok(());
     };
+    let ctor_atom = Atom::CONSTRUCTOR;
     let value = super::ctor(vm, host, "Boolean", boolean_ctor, Some(proto));
     let proto_value = Value::from_object(proto);
     set_prototype_none(vm, value, proto_value);
@@ -320,8 +348,10 @@ fn number_is_predicate(
         1 => value.as_f64().is_some_and(f64::is_finite),
         2 => value
             .as_f64()
+            .is_some_and(|number| number.is_finite() && math::fract(number) == 0.0),
         3 => value.as_f64().is_some_and(f64::is_nan),
         4 => value.as_f64().is_some_and(|number| {
+            number.is_finite() && math::fract(number) == 0.0 && number.abs() <= MAX_SAFE_INTEGER
         }),
         _ => false,
     };
@@ -334,7 +364,16 @@ fn number_parse_float(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let source = arg(args, 0);
+    if let Some(id) = source.as_string() {
         let number = vm.heap.strings.try_with_text(id, number_ops::parse_float)?;
+        return Ok(Value::from_number(number));
+    }
+    // The text of a number always reads back as that number. Only the sign of zero is not
+    // printed, and adding zero drops it.
+    if let Some(number) = source.as_f64() {
+        return Ok(Value::from_number(number + 0.0));
+    }
     let text = super::to_str(vm, host, source)?;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_string(text));
@@ -346,16 +385,35 @@ fn number_parse_float(
     })
 }
 
+/// The number that `parseInt` finds in the decimal text of another number. An exponent ends the
+/// digits early, so numbers that are printed with one go through their text.
+fn whole_part(value: Value) -> Option<f64> {
+    let number = value.as_f64()?;
+    let plain = value.is_i32() || (1e-6..1e15).contains(&number.abs());
+    plain.then(|| math::trunc(number))
+}
+
 fn number_parse_int(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let source = arg(args, 0);
+    let radix = match arg(args, 1) {
+        radix if radix.is_undefined() => Some(0),
+        radix => radix.as_i32(),
+    };
+    if let (Some(id), Some(radix)) = (source.as_string(), radix) {
         let number = vm
             .heap
             .strings
             .try_with_text(id, |text| number_ops::parse_int(text, radix))?;
+        return Ok(Value::from_number(number));
+    }
+    if let (Some(number), Some(0 | 10)) = (whole_part(source), radix) {
+        return Ok(Value::from_number(number));
+    }
     let text = super::to_str(vm, host, source)?;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_string(text));
@@ -381,6 +439,17 @@ fn number_to_string_method(
 ) -> R<Value> {
     let value = this_number(vm, this)?;
     let radix = to_radix_arg(vm, host, arg(args, 0))?;
+    let number = Value::from_number(value);
+    if radix == 10
+        && let Some(id) = vm.heap.strings.primitive_text(number)
+    {
+        return Ok(Value::from_string(id));
+    }
+    if let Some(int) = number.as_i32() {
+        let mut buffer = [0; number_ops::INT_DIGITS];
+        let text = number_ops::int_digits(int, u32::from(radix), &mut buffer);
+        return Ok(Value::from_string(vm.heap.strings.intern_latin1(text)));
+    }
     #[cfg(feature = "local-number-formatters")]
     {
         let text = number_ops::number_to_string(value, radix);
@@ -402,6 +471,10 @@ fn number_to_fixed(
     let value = this_number(vm, this)?;
     let digits = to_integer_arg(vm, host, arg(args, 0))?;
     check_digits(digits, DigitRange::Fixed)?;
+    let mut buffer = [0; number_ops::FIXED_DIGITS];
+    if let Some(text) = number_ops::short_fixed(value, digits as u32, &mut buffer) {
+        return Ok(Value::from_string(vm.heap.strings.intern_ascii(text)));
+    }
     #[cfg(feature = "local-number-formatters")]
     {
         let text = number_ops::to_fixed(value, digits as u32)?;
@@ -606,6 +679,7 @@ pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
@@ -650,7 +724,65 @@ mod tests {
         assert_eq!(eval("Number.prototype.constructor === Number"), "true");
     }
 
+    #[test]
+    fn parsers_read_numbers_like_their_text() {
+        let source = "const values = [0, -0, 7, -7, 2147483647, 1.9, -1.9, 0.5, -0.5, 1e-6, 1e-7, \
+                -2.5e-9, 999999999999999.5, 1e15, 1e20, 1e21, 1.5e300, NaN, Infinity, -Infinity, \
+                4294967296.75, 0.000123]; \
+            const same = (a, b) => Object.is(a, b); \
+            values.every((v) => same(parseInt(v), parseInt(String(v))) \
+                && same(parseInt(v, 10), parseInt(String(v), 10)) \
+                && same(parseInt(v, 16), parseInt(String(v), 16)) \
+                && same(parseFloat(v), parseFloat(String(v))))";
+        assert_eq!(eval(source), "true");
+        let text = "[parseInt('42', 10), parseInt(' -0x1F'), parseInt('0x1F', 10), \
+            parseInt('z', 36), parseInt('12', undefined), parseInt('12', 1), parseInt('12', '3'), \
+            parseInt('9' + '9', 10), parseInt('x42y'.slice(1, 3)), parseInt('\\u20034é'), \
+            parseFloat('é'), parseFloat('1.5é'), +'\\u20037', +' 12 ', +'1é', '3' * '4'].join()";
+        assert_eq!(
+            eval(text),
+            "42,-31,0,35,12,NaN,5,99,42,4,NaN,1.5,7,12,NaN,12"
+        );
+    }
+
+    #[test]
+    fn parse_int_converts_the_text_before_the_radix() {
+        let source = "const log = []; const n = parseInt(\
+                { toString() { log.push('text'); return '1' + '1' } }, \
+                { valueOf() { log.push('radix'); for (let i = 0; i < 9; i++) log.concat([i]); \
+                    return 2 } }); \
+            let thrown = 0; try { parseInt(Symbol()) } catch (e) { thrown = e instanceof TypeError } \
+            [n, thrown, ...log].join()";
+        assert_eq!(eval(source), "3,true,text,radix");
+    }
+
     #[cfg(feature = "local-number-formatters")]
+    #[test]
+    fn number_text_has_one_form_everywhere() {
+        let source = "const values = [0, -0, 5, -5, 10, 2147483647, -2147483648, 4294967296, 0.1, \
+                -1.25, 1e21, 1e-7, NaN, Infinity, -Infinity, true, false, null, undefined]; \
+            const name = (v) => Object.keys({ [v]: 1 })[0]; \
+            values.map((v) => [String(v), '' + v, v + '', `${v}`, name(v), `<${v}>`.slice(1, -1)]) \
+                .map((texts) => texts.every((t) => t === texts[0]) ? texts[0] : texts.join('!')) \
+                .join()";
+        assert_eq!(
+            eval(source),
+            "0,0,5,-5,10,2147483647,-2147483648,4294967296,0.1,-1.25,1e+21,1e-7,NaN,Infinity,\
+             -Infinity,true,false,null,undefined"
+        );
+        let radix = "[(255).toString(16), (-255).toString(2), (35).toString(36), (0).toString(2), \
+            (-0).toString(8), (4294967295).toString(16), (0.5).toString(2), (NaN).toString(2), \
+            new Number(10).toString(3)].join()";
+        assert_eq!(eval(radix), "ff,-11111111,z,0,0,ffffffff,0.1,NaN,101");
+        let fixed = "[(1.005).toFixed(2), (1.45).toFixed(1), (-0.0001).toFixed(2), (0).toFixed(2), \
+            (-1.5).toFixed(0), (2.5).toFixed(0), (1e21).toFixed(2), (3).toFixed(), \
+            (123.456).toFixed(20), (0.000001).toFixed(7), new Number(1 / 3).toFixed('3')].join()";
+        assert_eq!(
+            eval(fixed),
+            "1.00,1.4,-0.00,0.00,-2,3,1e+21,3,123.45600000000000306954,0.0000010,0.333"
+        );
+    }
+
     #[cfg(feature = "local-number-formatters")]
     #[test]
     fn number_prototype_formatting_methods() {

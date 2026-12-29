@@ -8,18 +8,22 @@ use crate::bigint::BigInt;
 
 use super::meta::{MethodSpec, install_methods};
 use super::object::{define_data, is_callable};
+use super::convert::to_primitive;
 use super::prelude::{CaptureMode, PreludeSpec};
+use super::symbol::SYMBOL_TO_STRING_TAG;
 use super::typed_array::view;
 use super::typed_array_ops::{
     OOB, TypedArrayKind, element_from_bits, number_bits, range_error, read_le, type_error, write_le,
 };
 use super::{
+    FALSE, Host, R, TRUE, arg, bigint_ops, err, fresh_object, number_ops, set_prop, sval, to_bool,
     to_num, with_roots,
 };
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
@@ -198,10 +202,16 @@ fn validate_target(
 }
 
 #[optimize(size)]
+fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R<usize> {
     let number = if let Some(int) = value.as_i32() {
         f64::from(int)
     } else {
         to_num(vm, host, value)?
+    };
+    let trunc = if number.is_nan() {
+        0.0
+    } else {
+        math::trunc(number)
     };
     if !trunc.is_finite() || !(0.0..=MAX_SAFE_INTEGER).contains(&trunc) {
         return Err(range_error("Atomics index is out of range"));
@@ -249,6 +259,14 @@ fn read_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize) -> R<u64
     if data.is_detached() {
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
+    if !data.is_local() {
+        return Err(type_error("TypedArray view is out of bounds"));
+    }
+    let mut raw = [0u8; 8];
+    if !data.read_bytes(start, &mut raw[..size]) {
+        return Err(type_error(OOB));
+    }
+    Ok(read_le(&raw[..size]))
 }
 
 #[optimize(size)]
@@ -258,6 +276,28 @@ fn write_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize, raw: u6
     if let Some(result) = view::external_atomic_write(vm, host, target.buffer, start, size, raw) {
         return result;
     }
+    {
+        let data = view::buffer_ref(vm, target.buffer)?;
+        if data.is_detached() {
+            return Err(type_error("cannot use Atomics on a detached buffer"));
+        }
+        if !data.is_local() {
+            return Err(type_error("TypedArray view is out of bounds"));
+        }
+    }
+    if view::buffer_is_immutable(vm, target.buffer) {
+        return Err(type_error("immutable ArrayBuffer"));
+    }
+    let mut bytes = [0u8; 8];
+    write_le(&mut bytes[..size], raw);
+    let slot = vm.heap.header(target.buffer).payload as u32;
+    match vm
+        .heap
+        .write_array_buffer_bytes(slot, start, &bytes[..size])
+    {
+        Some(true) => Ok(()),
+        Some(false) => Err(range_error("ArrayBuffer allocation failed")),
+        None => Err(type_error(OOB)),
     }
 }
 
@@ -266,6 +306,8 @@ fn element_value(vm: &mut Vm, kind: TypedArrayKind, raw: u64) -> R<Value> {
 }
 
 #[optimize(size)]
+fn to_bigint_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
+    let primitive = to_primitive(vm, host, value, false)?;
     if primitive.is_bigint() {
         return Ok(primitive);
     }
@@ -297,7 +339,9 @@ fn bigint_bits(vm: &Vm, value: Value) -> R<u64> {
 }
 
 #[optimize(size)]
+fn value_bits(vm: &mut Vm, host: Host<'_>, kind: TypedArrayKind, value: Value) -> R<u64> {
     if kind.is_bigint() {
+        let converted = to_bigint_primitive(vm, host, value)?;
         return bigint_bits(vm, converted);
     }
     let number = to_num(vm, host, value)?;
@@ -332,6 +376,7 @@ fn apply_op(op: ModifyOp, old: u64, operand: u64, mask: u64) -> u64 {
 fn atomics_load(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let typed = arg(args, 0);
     let target = validate_target(vm, host, typed, false, false)?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
     let target = revalidate_access(vm, host, typed, false, false, index)?;
     let raw = read_raw(vm, host, &target, index)?;
     element_value(vm, target.kind, raw)
@@ -341,6 +386,7 @@ fn atomics_load(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
 fn atomics_store(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let typed = arg(args, 0);
     let target = validate_target(vm, host, typed, false, true)?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
     let value = arg(args, 2);
     if target.kind.is_bigint() {
         return with_roots(vm, |vm| {
@@ -360,9 +406,12 @@ fn atomics_store(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R
 }
 
 #[optimize(size)]
+fn atomic_modify(vm: &mut Vm, host: Host<'_>, args: &[Value], op: ModifyOp) -> R<Value> {
     let typed = arg(args, 0);
     let target = validate_target(vm, host, typed, false, true)?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
     let mask = mask_for(target.kind);
+    let operand = value_bits(vm, host, target.kind, arg(args, 2))?;
     let target = revalidate_access(vm, host, typed, false, true, index)?;
     let old = read_raw(vm, host, &target, index)?;
     write_raw(vm, host, &target, index, apply_op(op, old, operand, mask))?;
@@ -374,9 +423,11 @@ macro_rules! atomics_modify {
         $(
             fn $native(
                 vm: &mut Vm,
+                host: &mut dyn HostHooks<Vm>,
                 _this: Value,
                 args: &[Value],
             ) -> R<Value> {
+                atomic_modify(vm, host, args, ModifyOp::$op)
             }
         )*
     };
@@ -395,6 +446,9 @@ atomics_modify! {
 fn atomics_compare_exchange(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let typed = arg(args, 0);
     let target = validate_target(vm, host, typed, false, true)?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
+    let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
+    let replacement = value_bits(vm, host, target.kind, arg(args, 3))?;
     let target = revalidate_access(vm, host, typed, false, true, index)?;
     let old = read_raw(vm, host, &target, index)?;
     if old == expected {
@@ -419,9 +473,12 @@ struct WaitParams {
 }
 
 #[optimize(size)]
+fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
     let typed = arg(args, 0);
     let target = validate_target(vm, host, typed, true, false)?;
     require_shared(&target)?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
+    let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
     let timeout_number = to_num(vm, host, arg(args, 3))?;
     let timeout = if timeout_number.is_nan() {
         f64::INFINITY
@@ -463,7 +520,11 @@ fn call_wait_helper(vm: &mut Vm, host: Host<'_>, method: &str, args: &[Value]) -
 
 #[optimize(size)]
 fn atomics_wait(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+    let wait = prepare_wait(vm, host, args)?;
     let outcome = if wait.equal { "timed-out" } else { "not-equal" };
+    vm.can_block
+        .then(|| sval(vm, outcome))
+        .ok_or_else(|| type_error("Atomics.wait cannot be called in this context"))
 }
 
 #[optimize(size)]
@@ -493,6 +554,7 @@ fn wait_async_result(vm: &mut Vm, host: Host<'_>, is_async: bool, value: Value) 
 
 #[optimize(size)]
 fn atomics_wait_async(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+    let wait = prepare_wait(vm, host, args)?;
     if !wait.equal || wait.timeout == 0.0 {
         let outcome = if wait.equal { "timed-out" } else { "not-equal" };
         let value = sval(vm, outcome);
@@ -510,6 +572,7 @@ fn atomics_wait_async(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value])
 fn atomics_notify(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let typed = arg(args, 0);
     let target = validate_target(vm, host, typed, true, false)?;
+    let index = access_index(vm, host, &target, arg(args, 1))?;
     let count_arg = arg(args, 2);
     let count = if count_arg.is_undefined() {
         f64::INFINITY
@@ -594,6 +657,10 @@ pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use crate::error::ErrorKind;
 
     fn eval(source: &str) -> String {

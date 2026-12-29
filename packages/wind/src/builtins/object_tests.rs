@@ -2,6 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::host::{HostHandle, HostHooks, PropDesc};
@@ -72,12 +77,145 @@ impl HostHooks<Vm> for ObjectHost {
 
 fn eval(realm: &mut Realm, host: &mut ObjectHost, source: &str) -> String {
     let value = realm.vm.eval_source(source, host).expect("eval");
+    let text = ops::to_string_value_with_host(&mut realm.vm, host, value).expect("string");
     let id = text.as_string().expect("string value");
     realm.vm.heap.strings.to_rust_string_lossy(id)
 }
 
 fn run(source: &str) -> String {
     crate::eval_fresh(source).unwrap_or_else(|error| panic!("eval failed: {error}\n{source}"))
+}
+
+#[test]
+fn object_statics_list_typed_array_indices() {
+    for (source, expected) in [
+        ("Object.keys(new Uint8Array([7, 8])).join()", "0,1"),
+        ("Object.values(new Uint8Array([7, 8])).join()", "7,8"),
+        ("Object.entries(new Uint8Array([7])).join()", "0,7"),
+        (
+            "let a = new Uint8Array(1); a.x = 1; Object.keys(a).join()",
+            "0,x",
+        ),
+        (
+            "Object.getOwnPropertyNames(new Uint8Array(2)).join()",
+            "0,1",
+        ),
+        ("JSON.stringify({ ...new Uint8Array([7]) })", r#"{"0":7}"#),
+        ("Object.assign([], new Uint8Array([7, 8])).join()", "7,8"),
+        ("Object.keys(new DataView(new ArrayBuffer(2))).length", "0"),
+        ("Object.keys(new Uint8Array(0)).length", "0"),
+    ] {
+        let actual = crate::eval_fresh(source).map_err(|error| error.to_string());
+        assert_eq!(actual.as_deref(), Ok(expected), "{source}");
+    }
+    let detached = "let b = new ArrayBuffer(2), a = new Uint8Array(b); b.transfer(); \
+        Object.keys(a).length";
+    assert_eq!(crate::eval_fresh(detached).unwrap(), "0");
+}
+
+#[test]
+fn for_in_visits_typed_array_indices() {
+    let keys = "let n = []; for (const k in a) n.push(k); n.join()";
+    for (setup, expected) in [
+        ("let a = new Int16Array(2);", "0,1"),
+        ("let a = new Uint8Array(2); a.x = 1;", "0,1,x"),
+        ("let a = new Uint8Array(0);", ""),
+        ("let a = new DataView(new ArrayBuffer(2));", ""),
+        (
+            "let b = new ArrayBuffer(2), a = new Uint8Array(b); b.transfer();",
+            "",
+        ),
+    ] {
+        let source = format!("{setup} {keys}");
+        assert_eq!(crate::eval_fresh(&source).unwrap(), expected, "{setup}");
+    }
+}
+
+#[test]
+fn array_length_survives_dictionary_storage() {
+    for (setup, expected) in [
+        ("a.x = 1; a.y = 2; delete a.x;", "3,3,3"),
+        ("Reflect.defineProperty(a, 'x', { value: 1 });", "3,3,3"),
+        ("def(a, 'x', { value: 1 });", "3,3,3"),
+        ("def(a, 'x', { get() { return 1; } });", "3,3,3"),
+        ("for (let i = 0; i < 100; i++) a['k' + i] = i;", "3,3,3"),
+        ("a.x = 1; a.y = 2; delete a.x; a.push(4);", "4,4,4"),
+        ("def(a, 'x', { value: 1 }); a.push(4);", "4,4,4"),
+        ("def(a, 'x', { value: 1 }); a[5] = 4;", "6,6,6"),
+        ("def(a, 'x', { value: 1 }); a.length = 1;", "1,1,1"),
+        ("a.x = 1; a.y = 2; delete a.x; a.length = 1;", "1,1,1"),
+    ] {
+        let source = format!(
+            "const def = Object.defineProperty; let a = [1, 2, 3]; {setup} let n = 0; \
+             for (let i = 0; i < a.length; i++) n++; \
+             [n, a.length, Reflect.get(a, 'length')].join()"
+        );
+        assert_eq!(crate::eval_fresh(&source).unwrap(), expected, "{setup}");
+    }
+    let typed = "let a = new Uint8Array(3); a.x = 1; a.y = 2; delete a.x; a.length";
+    assert_eq!(crate::eval_fresh(typed).unwrap(), "3");
+}
+
+#[test]
+fn plain_spread_owns_its_slots_and_preserves_the_destination_prototype() {
+    let source = r#"
+        var base = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 };
+        var copy = { ...base };
+        var extended = { __proto__: null, ...base, a: 11, extra: 12 };
+        base.j = 13;
+        copy.i = 14;
+        [copy.a, copy.j, base.i, extended.a, extended.i, extended.j, extended.extra,
+         Object.getPrototypeOf(extended) === null, Object.keys(copy).join("")].join("|")
+    "#;
+    assert_eq!(run(source), "1|10|9|11|9|10|12|true|abcdefghij");
+}
+
+#[test]
+fn object_spread_orders_keys_and_rechecks_each_descriptor() {
+    let source = r#"
+        var log = [], sym = Symbol("end");
+        var src = {
+            get z() {
+                log.push("z");
+                delete this.gone;
+                Object.defineProperty(this, "hidden", { enumerable: true });
+                this.newKey = 7;
+                return 2;
+            },
+            get [sym]() { log.push("sym"); return 3; },
+            gone: 4,
+            get 1() { log.push("1"); return 1; },
+        };
+        Object.defineProperty(src, "hidden", { value: 5, configurable: true });
+        var copy = { ...src };
+        [log.join(), Object.keys(copy).join(), copy[sym], copy.hidden].join("|")
+    "#;
+    assert_eq!(run(source), "1,z,sym|1,z,hidden|3|5");
+}
+
+#[test]
+fn object_spread_copies_string_code_units_and_typed_indices() {
+    let source = r#"
+        var text = { ...null, ...undefined, ..."a😀" };
+        var bytes = { ...new Uint8Array([4, 5]) };
+        [Object.keys(text).join(), text[0], text[1] + text[2], bytes[0], bytes[1]].join("|")
+    "#;
+    assert_eq!(run(source), "0,1,2|a|😀|4|5");
+}
+
+#[test]
+fn object_spread_reads_host_values_after_descriptors() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = ObjectHost::default();
+    let object = realm.vm.alloc_host_object(HostHandle::new(21), false);
+    let atom = realm.vm.intern("hostObj");
+    realm.vm.declare_global(atom, object, true);
+    let result = eval(&mut realm, &mut host, "var o = { ...hostObj }; o.a + o.b");
+    assert_eq!(result, "3");
+    assert_eq!(
+        (host.own_keys_calls, host.desc_calls, host.get_calls),
+        (1, 2, 2)
+    );
 }
 
 #[test]
@@ -880,14 +1018,24 @@ fn object_tags_follow_the_value_and_its_prototype() {
 
 #[test]
 fn rope_string_key_lists_pass_the_old_limit() {
+    let length = if cfg!(feature = "gc_zeal") {
+        300
+    } else {
+        1_048_577
+    };
+    let make = format!("const s = 'a'.repeat({length}); ");
     for (body, expected) in [
+        ("Object.keys(s).length", length),
+        ("Object.getOwnPropertyNames(s).length", length + 1),
         (
             "(() => { let n = 0; for (const k in s) n++; return n; })()",
+            length,
         ),
     ] {
         let source = format!("(() => {{ {make} return {body}; }})()");
         assert_eq!(
             crate::eval_fresh(&source).expect(&source),
+            expected.to_string(),
             "{source}"
         );
     }

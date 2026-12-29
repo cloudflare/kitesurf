@@ -4,6 +4,8 @@
 
 //! Cold heap-only JSON serializer for the slow path.
 
+use alloc::string::String;
+
 use smallvec::SmallVec;
 
 use super::buf::JsonBuf;

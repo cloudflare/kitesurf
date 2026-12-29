@@ -4,6 +4,8 @@
 
 //! ECMAScript `Error` builtins, native error subclasses, and Aggregated Error.
 
+pub(crate) mod stack;
+
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
@@ -31,6 +33,9 @@ pub(crate) fn gc_native(
 #[rustfmt::skip]
 mod imp {
 use super::*;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const NONE: PropertyFlags = PropertyFlags::NONE;
@@ -55,6 +60,15 @@ fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId
     if let Some(id) = this.as_object()
         && matches!(vm.heap.kind_of(id), ObjectKind::NativeFn | ObjectKind::Closure)
     {
+        let fast = crate::vm::constructor_prototype(vm, id);
+        if let Some(Some(proto)) = fast {
+            return Ok(proto);
+        }
+        if fast.is_none()
+            && let Some(proto) = prototype_of(vm, host, this)?
+        {
+            return Ok(proto);
+        }
     }
     let intrinsic = match label {
         "Error" => vm.intrinsics.error_proto,
@@ -82,18 +96,55 @@ fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId
 
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 
+/// Called without `new`, an error constructor ignores `this`, which old class code passes along.
+/// With `new` it is the constructor, or stands for the class that extends it.
 fn make_error(
     vm: &mut Vm,
     host: Host<'_>,
     this: Value,
+    (label, func): (&str, NativeFnPtr),
     message: Value,
     options: Value,
 ) -> R<(ObjectId, Value)> {
+    let proto = if this.as_object() == vm.intrinsics.error_ctor
+        && core::ptr::fn_addr_eq(func, error_ctor as NativeFnPtr)
+        && let Some(proto) = vm.intrinsics.error_proto
+    {
+        proto
+    } else {
+        let constructing = crate::builtins::number::is_construct_call(vm, this, func);
+        let class = if constructing { this } else { Value::UNDEFINED };
+        proto_of(vm, host, class, label)?
+    };
+    let (id, value, needs_message) =
+        if let Some(id) = stack::alloc_error(vm, proto, message.as_string()) {
+            (id, Value::from_object(id), !message.is_undefined() && !message.is_string())
+        } else {
+            let id = fresh_object(
+                vm,
+                ObjectKind::Ordinary,
+                SlabClass::Class2,
+                ShapeId::EMPTY,
+                Some(proto),
+            );
+            let value = Value::from_object(id);
+            vm.root_temp(value);
+            stack::capture(vm, id);
+            (id, value, !message.is_undefined())
+        };
+    if needs_message {
         let string_id = to_str(vm, host, message)?;
         let message_value = Value::from_string(string_id);
         vm.root_temp(message_value);
+        let _ = define_data(vm, id, Atom::MESSAGE, message_value, HIDDEN)?;
         stack::set_message(vm, id, string_id);
     }
+    if options.is_object()
+        && crate::builtins::reflect::object_has(vm, host, options, Atom::CAUSE)?
+    {
+        let cause = get_property(vm, host, options, Atom::CAUSE)?;
+        vm.root_temp(cause);
+        let _ = define_data(vm, id, Atom::CAUSE, cause, HIDDEN)?;
     }
     Ok((id, value))
 }
@@ -106,8 +157,10 @@ fn build(
     this: Value,
     args: &[Value],
     label: &str,
+    func: NativeFnPtr,
 ) -> R<Value> {
     with_roots(vm, |vm| {
+        let (_, value) = make_error(vm, host, this, (label, func), arg(args, 0), arg(args, 1))?;
         Ok(value)
     })
 }
@@ -182,6 +235,7 @@ fn aggregate_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     with_roots(vm, |vm| {
         let errors_arg = arg(args, 0);
         vm.root_temp(errors_arg);
+        let (id, value) = make_error(vm, host, this, ("AggregateError", aggregate_error_ctor), arg(args, 1), arg(args, 2))?;
         let errors = iterable_array(vm, host, errors_arg)?;
         vm.root_temp(errors);
         let errors_atom = atom(vm, "errors");
@@ -282,6 +336,13 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
                 .union(PropertyFlags::ENUMERABLE)
                 .union(PropertyFlags::CONFIGURABLE);
             let _ = define_data(vm, ctor_id, limit_atom, limit, flags);
+            let ctor_shape = vm.heap.shape_of(ctor_id);
+            if let Some(slot) = vm.heap.shapes.lookup(ctor_shape, limit_atom)
+                && !slot.flags.is_accessor()
+            {
+                intrinsics.error_ctor_shape = Some(ctor_shape);
+                intrinsics.error_stack_limit_offset = slot.offset;
+            }
         }
         let error_ctor_id = error_ctor.as_object();
         let subclasses: &[(&str, NativeFnPtr, u32, Option<ObjectId>)] = &[
@@ -296,6 +357,10 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         for &(label, func, length, proto) in subclasses {
             let proto = proto.unwrap_or_else(|| super::alloc_proto(vm, Some(error_proto)));
             let ctor_value = install_ctor(vm, &mut host, label, func, proto, length);
+            if label == "TypeError" {
+                intrinsics.type_error_ctor = ctor_value.as_object();
+                vm.intrinsics.type_error_ctor = ctor_value.as_object();
+            }
             let _ = define_data(vm, proto, message_atom, empty, HIDDEN);
             if let Some(parent) = error_ctor_id {
                 let _ =
@@ -312,6 +377,10 @@ pub(crate) use imp::is_error_object;
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests {
+    use alloc::format;
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+
     use crate::Engine;
     use crate::error::{ErrorKind, JsError};
     use crate::host::HostHooks;
@@ -406,6 +475,38 @@ mod tests {
         assert!(probe_stack.contains("\n    at <anonymous>:1:1"), "{probe_stack}");
         assert_eq!(run("new Error().message"), "");
         assert_eq!(run("typeof new Error('m').stack"), "string");
+    }
+    /// Classes from before `class` call the constructor on their own object. It makes another one.
+    #[test]
+    fn an_error_constructor_called_as_a_function_ignores_its_receiver() {
+        for (source, expected) in [
+            (
+                "function Old(m) { this.made = Error.call(this, m) } Old.prototype = Object.create(Error.prototype); const o = new Old('m'); [o.made === o, Object.hasOwn(o, 'message'), Object.hasOwn(o, 'stack'), o.made.message, Object.getPrototypeOf(o.made) === Error.prototype].join()",
+                "false,false,false,m,true",
+            ),
+            (
+                "const e = new RangeError('a'); e.make = TypeError; const f = e.make('b'); [f === e, e.message, f.message, f instanceof TypeError, f instanceof RangeError].join()",
+                "false,a,b,true,false",
+            ),
+            (
+                "class Errors { static Fail = TypeError } const e = Errors.Fail('x'); [e instanceof Errors, Object.getPrototypeOf(e) === TypeError.prototype].join()",
+                "false,true",
+            ),
+            (
+                "const e = new Error('a'), all = AggregateError.call(e, [1], 'b'); [all === e, 'errors' in e, all.errors.length, all.message, e.message].join()",
+                "false,false,1,b,a",
+            ),
+            (
+                "class Sub extends RangeError {} class Own extends Sub { constructor() { super('m', { cause: 1 }) } } const e = new Own; [e instanceof Own, Object.getPrototypeOf(e) === Own.prototype, e.message, e.cause].join()",
+                "true,true,m,1",
+            ),
+            (
+                "const e = Reflect.construct(TypeError, ['m'], Array); [Array.isArray(e), Object.getPrototypeOf(e) === Array.prototype, Error.isError(e)].join()",
+                "false,true,true",
+            ),
+        ] {
+            assert_eq!(run(source), expected, "{source}");
+        }
     }
     #[test]
     fn error_prototype_constructor_and_own_keys() {
@@ -542,6 +643,7 @@ mod tests {
             assert_eq!(run(source), *expected, "{source}");
         }
     }
+    #[test]
     fn is_error_rejects_forged_brand_shapes_and_accepts_genuine_subclasses() {
         let source = r#"
             const fakeSup = Object.defineProperties({}, {
@@ -571,4 +673,98 @@ mod tests {
         );
     }
     #[test]
+    fn shaped_errors_match_chrome_descriptors_and_order() {
+        let source = r#"(() => {
+const show=o=>Reflect.ownKeys(o).map(k=>{
+const d=Object.getOwnPropertyDescriptor(o,k);
+return String(k)+":"+(d.get?"G":"")+(d.set?"S":"")+
+(d.writable?"w":"")+(d.configurable?"c":"");
+}).join(",");
+class X extends Error {}
+const cases=[new Error(),new Error(undefined),new Error('x'),new Error(''),
+new Error(null),new Error('x',{cause:undefined}),new Error('x',{cause:1}),
+new Error(undefined,{cause:1}),new TypeError('x'),new TypeError(),
+new AggregateError([1],'x'),new AggregateError([]),new X(),new X('m',{cause:1})];
+const out=cases.map(show);
+out.push(JSON.stringify(new Error('x')));
+out.push(Object.keys(new Error('x')).length);
+let m='';for(let i=0;i<4;i++)m+=new Error('m').message;
+out.push(m);
+return out.join('|');
+})()"#;
+        let expected = concat!(
+            "stack:GSc|stack:GSc|stack:GSc,message:wc|stack:GSc,message:wc|",
+            "stack:GSc,message:wc|stack:GSc,message:wc,cause:wc|",
+            "stack:GSc,message:wc,cause:wc|stack:GSc,cause:wc|",
+            "stack:GSc,message:wc|stack:GSc|",
+            "stack:GSc,message:wc,errors:wc|stack:GSc,errors:wc|",
+            "stack:GSc|stack:GSc,message:wc,cause:wc|{}|0|mmmm"
+        );
+        assert_eq!(run(source), expected, "{source}");
+    }
+    #[test]
+    fn shaped_error_mutations_keep_shared_accessor_isolated() {
+        let source = r#"(() => {
+const out=[];
+const e1=new Error('a'),e2=new Error('b');
+Object.defineProperty(e1,'stack',{get(){return 'custom'}});
+out.push(e1.stack);
+out.push(typeof Object.getOwnPropertyDescriptor(e1,'stack').get);
+out.push(e2.stack.startsWith('Error: b'));
+out.push([e2,e1,e2,e1].map(e=>e.stack.slice(0,6)).join(','));
+delete e2.stack;
+out.push(Object.getOwnPropertyNames(e2).join(','));
+out.push(e2.message);
+out.push('stack' in e2);
+const e3=new Error('c');e3.stack=1;
+out.push(e3.stack);
+out.push(typeof Object.getOwnPropertyDescriptor(e3,'stack').get);
+const e4=Object.freeze(new Error('d'));
+const d4s=Object.getOwnPropertyDescriptor(e4,'stack');
+const d4m=Object.getOwnPropertyDescriptor(e4,'message');
+out.push(Object.isFrozen(e4));
+out.push(d4s.configurable);
+out.push(d4m.writable);
+out.push(e4.message);
+out.push(e4.stack.startsWith('Error: d'));
+const e5=new Error('e');
+Object.defineProperty(e5,'message',{value:'f',writable:false,configurable:false});
+out.push(e5.message);
+out.push(e5.stack.startsWith('Error: e'));
+const e6=new Error('g');
+Object.defineProperty(e6,'stack',{value:5});
+out.push(e6.stack);
+out.push(Object.getOwnPropertyDescriptor(e6,'stack').value);
+try{null.x}catch(e){
+out.push([e instanceof TypeError,Object.getOwnPropertyNames(e).join(','),
+e.stack.startsWith('TypeError:')].join(':'));
+}
+return out.join('|');
+})()"#;
+        let expected = concat!(
+            "custom|function|true|Error:,custom,Error:,custom|message|b|false|",
+            "1|function|true|false|false|d|true|f|true|5|5|true:stack,message:true"
+        );
+        assert_eq!(run(source), expected, "{source}");
+    }
+    #[test]
+    fn error_stack_trace_limit_fast_path_respects_mutations() {
+        let source = r#"(() => {
+function a(){return b()}
+function b(){return c()}
+function c(){return new Error('z')}
+const frames=e=>e.stack===undefined?'undef':e.stack.split('\n').length-1;
+const out=[];
+out.push(frames(a())>=3);
+Error.stackTraceLimit=0;out.push(frames(a()));
+Error.stackTraceLimit=2;out.push(frames(a()));
+Error.stackTraceLimit=undefined;out.push(frames(a()));
+Error.extra=1;Error.stackTraceLimit=1;out.push(frames(a()));
+Object.defineProperty(Error,'stackTraceLimit',{get(){return 5},configurable:true});
+out.push(frames(a()));
+delete Error.stackTraceLimit;out.push(frames(a()));
+return out.join('|');
+})()"#;
+        assert_eq!(run(source), "true|0|2|undef|1|undef|undef", "{source}");
+    }
 }

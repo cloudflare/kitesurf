@@ -4,6 +4,10 @@
 
 //! `Intl.DisplayNames` name resolution and resolved options.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use super::super::formatter::{choice, fields, locale_matcher};
 use super::super::{
     BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, Field, Host, Receiver, ResolvedOptions, add_method,
@@ -101,6 +105,7 @@ fn display_or_code(name: Option<&'static str>, fallback_none: bool, code: &str) 
     }
 }
 fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     let kind = fields.get(2).map(String::as_str).unwrap_or("language");
     let fallback_none = fields.get(3).map(String::as_str) == Some("none");
     let code = to_text(vm, host, arg(args, 0))?;
@@ -146,6 +151,7 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
                 return Err(err(ErrorKind::RangeError, "invalid currency code"));
             }
             let upper = code.to_ascii_uppercase();
+            if tables::lists(CURRENCIES, &upper) {
                 let Some(name) = name_of(CURRENCY_NAMES, &upper) else {
                     return Ok(sval(vm, &upper));
                 };
@@ -161,6 +167,7 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
                 return Err(err(ErrorKind::RangeError, "invalid calendar code"));
             }
             let lower = code.to_ascii_lowercase();
+            if tables::lists(CALENDARS, &lower) || !fallback_none {
                 Some(lower)
             } else {
                 None
@@ -185,6 +192,7 @@ const TYPES: &[&str] = &[
     "language", "region", "script", "currency", "calendar", "dateTimeField",
 ];
 fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     with_roots(vm, |vm| {
         let out = ResolvedOptions::new(vm);
         out.fields(vm, &fields, RESOLVED_FIELDS)?;

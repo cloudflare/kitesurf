@@ -21,6 +21,9 @@ mod dispatch;
 pub(crate) mod state;
 pub mod zoned;
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::atom::Atom;
 use crate::builtins::error::stack::is_error_header;
 use crate::builtins::meta::{MethodImpl, define_method_native, set_flags};
@@ -52,6 +55,10 @@ pub(crate) const TAG_DURATION: u32 = 6;
 pub(crate) const TAG_INSTANT: u32 = 7;
 /// Internal slot tag for `Temporal.ZonedDateTime`.
 pub(crate) const TAG_ZONED: u32 = 8;
+
+// Header `aux_u32` base for Temporal instances, disjoint from other `0x4b53_*` tags.
+// Keeps `payload` exclusive to Error stack traces so the two never collide on `Ordinary`.
+const TEMPORAL_AUX_BASE: u32 = 0x4b53_7400;
 
 /// Internal symbol holding a temporal object's serialized state string.
 const STATE_SYMBOL: SymbolId = SymbolId(0x4000_0001);
@@ -148,18 +155,23 @@ fn init_constructor(
 }
 
 fn write_tag(vm: &mut Vm, id: ObjectId, tag: u32) {
+    debug_assert!((TAG_DATE..=TAG_ZONED).contains(&tag));
     let mut header = vm.heap.header(id);
+    header.aux_u32 = TEMPORAL_AUX_BASE + tag;
     vm.heap.set_header(id, &header);
 }
 
 /// Returns the temporal type tag stored in an object's header, if any.
 pub(crate) fn value_tag(vm: &Vm, value: Value) -> Option<u32> {
     let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary {
         return None;
     }
     if is_error_header(&header) {
         return None;
     }
+    let tag = header.aux_u32.checked_sub(TEMPORAL_AUX_BASE)?;
     (TAG_DATE..=TAG_ZONED).contains(&tag).then_some(tag)
 }
 
@@ -195,19 +207,40 @@ pub(crate) fn instance_state(vm: &Vm, value: Value, tag: u32) -> Option<String> 
 
 /// Resolves the prototype a temporal constructor call builds its instance on. Only the
 /// constructor itself, or the context wind passes for another new target, is accepted.
+fn resolve_construct_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     func: NativeFnPtr,
     name: &str,
+) -> R<ObjectId> {
+    let not_new = || {
+        err(
             ErrorKind::TypeError,
             &format!("Temporal.{name} requires 'new'"),
+        )
     };
+    let id = this.as_object().ok_or_else(not_new)?;
     let header = vm.heap.header(id);
+    if header.kind != ObjectKind::NativeFn {
+        return Err(not_new());
     }
+    let matches = vm
+        .natives
+        .get(header.aux_u32 as usize)
+        .is_some_and(|native| core::ptr::fn_addr_eq(native.func, func));
+    if !matches {
+        return Err(not_new());
     }
+    let proto = get_property(vm, host, this, Atom::PROTOTYPE)?;
+    proto
+        .as_object()
+        .or(vm.intrinsics.object_proto)
+        .ok_or_else(|| err(ErrorKind::TypeError, "prototype missing"))
 }
 
+/// Creates a fresh Temporal instance for a constructor call with `new`.
+/// Rejects plain calls so `.call` cannot overwrite headers on existing objects.
 pub(crate) fn create_instance(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -217,6 +250,8 @@ pub(crate) fn create_instance(
     tag: u32,
     state: &str,
 ) -> R<Value> {
+    let proto = resolve_construct_proto(vm, host, this, func, name)?;
+    instantiate(vm, proto, tag, state)
 }
 
 /// Builds a temporal instance using the intrinsic prototype for `name`.
@@ -255,6 +290,9 @@ pub fn install_temporal_builtins(vm: &mut Vm) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+    use alloc::string::String;
+
     use crate::error::ErrorKind;
 
     fn eval(src: &str) -> String {
@@ -298,6 +336,7 @@ mod tests {
                       eraYear:-2147483648, month:1, day:1})";
         assert_eq!(eval_err(source), ErrorKind::RangeError);
     }
+
     fn eval_in(realm: &mut crate::realm::Realm, src: &str) -> String {
         let mut host = crate::DefaultHost;
         let value = realm.vm.eval_source(src, &mut host).expect(src);
@@ -402,4 +441,305 @@ mod tests {
         }
     }
 
+    fn live_traces(engine: &mut crate::Engine) -> usize {
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine.realm().vm.heap.stack_traces.live_len()
+    }
+
+    #[test]
+    fn errors_in_low_trace_slots_are_not_temporal_objects() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let source = r#"
+            var errs;
+            (function() {
+                errs = [];
+                for (var i = 0; i < 8; i++) {
+                    var e = new Error("e" + i);
+                    e.year = 2025; e.month = 3; e.day = 15;
+                    e.hour = 4; e.minute = 5; e.second = 6;
+                    e.days = 2;
+                    e.toString = function() { return "1970-01-01T00:00:00Z"; };
+                    errs.push(e);
+                }
+            })();
+            (function() {
+                var out = [];
+                for (var i = 0; i < errs.length; i++) {
+                    var x = errs[i];
+                    out.push(new Temporal.PlainDate(2020, 1, 1).with(x).toString());
+                    out.push(Temporal.PlainDate.from(x).toString());
+                    out.push(Temporal.PlainTime.from(x).toString());
+                    out.push(Temporal.PlainDateTime.from(x).toString());
+                    out.push(Temporal.PlainYearMonth.from(x).toString());
+                    out.push(Temporal.PlainMonthDay.from(x).toString());
+                    out.push(String(Temporal.Duration.from(x).days));
+                    out.push(String(Temporal.Instant.from(x).epochMilliseconds));
+                    x.timeZone = "UTC";
+                    out.push(Temporal.ZonedDateTime.from(x).timeZoneId);
+                }
+                return out.join(",");
+            })()
+        "#;
+        let one = "2025-03-15,2025-03-15,04:05:06,2025-03-15T04:05:06,2025-03,03-15,2,0,UTC";
+        assert_eq!(
+            engine.eval_script(source).expect("low slots"),
+            [one; 8].join(",")
+        );
+        assert_eq!(engine.eval_script("errs = null; 0").expect("drop"), "0");
+        let _ = live_traces(&mut engine);
+        let reused = r#"
+            var errs;
+            (function() {
+                errs = [];
+                for (var i = 0; i < 8; i++) {
+                    var e = new Error("n" + i);
+                    e.year = 2025; e.month = 3; e.day = 15;
+                    e.toString = function() { return "1970-01-01T00:00:00Z"; };
+                    errs.push(e);
+                }
+            })();
+            (function() {
+                var out = [];
+                for (var i = 0; i < errs.length; i++) {
+                    var x = errs[i];
+                    out.push(new Temporal.PlainDate(2020, 1, 1).with(x).toString());
+                    out.push(Temporal.PlainDate.from(x).toString());
+                }
+                return out.join(",");
+            })()
+        "#;
+        assert_eq!(
+            engine.eval_script(reused).expect("reused slots"),
+            vec!["2025-03-15"; 16].join(",")
+        );
+        let iterator = r#"
+            (function() {
+                var it = "ab".matchAll(/a/g);
+                it.year = 2025;
+                return new Temporal.PlainDate(2020, 1, 1).with(it).toString();
+            })()
+        "#;
+        assert_eq!(
+            engine.eval_script(iterator).expect("iterator"),
+            "2025-01-01"
+        );
+    }
+
+    #[test]
+    fn temporal_call_cannot_overwrite_error_trace_slots() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let before = live_traces(&mut engine);
+        let setup = r#"
+            var victim1 = new Error("secret1");
+            victim1.stack = "kept-override";
+            var victim2 = new Error("secret2");
+            var pad = [];
+            for (var i = 0; i < 6; i++) pad.push(new Error("pad" + i));
+            "ok"
+        "#;
+        assert_eq!(engine.eval_script(setup).expect("setup"), "ok");
+        assert_eq!(
+            engine
+                .eval_script("Object.setPrototypeOf(victim2, Temporal.PlainDate.prototype); 0")
+                .expect("proto"),
+            "0"
+        );
+        let error = engine
+            .eval_script("Temporal.PlainDate.call(victim2, 2020, 1, 1)")
+            .expect_err("call");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "Object.setPrototypeOf(victim2, Error.prototype); \
+                     victim2.stack.startsWith('Error: secret2')"
+                )
+                .expect("victim2"),
+            "true"
+        );
+        let attached = r#"
+            var att1 = Reflect.construct(Error, ["att1"], Temporal.PlainDate);
+            var att2 = new Error("att2");
+            Object.setPrototypeOf(att2, Temporal.PlainDate.prototype);
+            "ok"
+        "#;
+        assert_eq!(engine.eval_script(attached).expect("attached"), "ok");
+        for source in [
+            "Temporal.PlainDate.call(att1, 2020, 1, 1)",
+            "Temporal.PlainTime.call(att1, 1, 2, 3)",
+            "Temporal.PlainDate.call(att2, 2020, 1, 1)",
+            "Reflect.get(Temporal.PlainDate.prototype, 'year', att1)",
+        ] {
+            let error = engine.eval_script(source).expect_err(source);
+            assert_eq!(error.kind, ErrorKind::TypeError);
+        }
+        assert_eq!(
+            engine.eval_script("victim1.stack").expect("victim1"),
+            "kept-override"
+        );
+        assert_eq!(
+            engine
+                .eval_script("att1.stack.startsWith('Error: att1')")
+                .expect("att1"),
+            "true"
+        );
+        assert_eq!(
+            engine
+                .eval_script("att2.stack.startsWith('Error: att2')")
+                .expect("att2"),
+            "true"
+        );
+        assert_eq!(
+            engine
+                .eval_script("att1 = null; att2 = null; pad = null; 0")
+                .expect("drop"),
+            "0"
+        );
+        let _ = live_traces(&mut engine);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "var fresh = new Error('fresh'); \
+                     fresh.stack.startsWith('Error: fresh')"
+                )
+                .expect("fresh"),
+            "true"
+        );
+        let _ = live_traces(&mut engine);
+        assert_eq!(
+            engine.eval_script("victim1.stack").expect("victim1"),
+            "kept-override"
+        );
+        assert_eq!(
+            engine
+                .eval_script("victim2.stack.startsWith('Error: secret2')")
+                .expect("victim2"),
+            "true"
+        );
+        assert_eq!(
+            engine
+                .eval_script("victim1 = null; victim2 = null; fresh = null; 0")
+                .expect("cleanup"),
+            "0"
+        );
+        assert_eq!(live_traces(&mut engine), before);
+    }
+
+    #[test]
+    fn stack_trace_limit_undefined_and_capture_preserve_temporal_tags() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let before = live_traces(&mut engine);
+        let setup = r#"
+            Error.stackTraceLimit = undefined;
+            var e = Reflect.construct(Error, ["x"], Temporal.PlainDateTime);
+            "ok"
+        "#;
+        assert_eq!(engine.eval_script(setup).expect("setup"), "ok");
+        let error = engine
+            .eval_script("Temporal.PlainDateTime.call(e, 2020, 1, 2, 12, 34, 56)")
+            .expect_err("call");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        assert_eq!(
+            engine
+                .eval_script("e.stack = 'override'; e.stack")
+                .expect("override"),
+            "override"
+        );
+        for source in [
+            "Reflect.get(Temporal.PlainDateTime.prototype, 'year', e)",
+            "Reflect.get(Temporal.PlainDate.prototype, 'year', e)",
+        ] {
+            let error = engine.eval_script(source).expect_err(source);
+            assert_eq!(error.kind, ErrorKind::TypeError);
+        }
+        let dt_accessor = r#"
+            var dt = new Temporal.PlainDateTime(2024, 6, 15, 10, 20, 30);
+            Object.defineProperty(dt, "stack", Object.getOwnPropertyDescriptor(e, "stack"));
+            dt.stack = "dt-override";
+            [dt.stack, dt.toString()].join("|")
+        "#;
+        assert_eq!(
+            engine.eval_script(dt_accessor).expect("dt accessor"),
+            "dt-override|2024-06-15T10:20:30"
+        );
+        assert_eq!(
+            engine.eval_script("e = null; dt = null; 0").expect("drop"),
+            "0"
+        );
+        assert_eq!(live_traces(&mut engine), before);
+        let dt_capture = r#"
+            var e2 = Reflect.construct(Error, ["x"], Temporal.PlainDateTime);
+            var dt2 = new Temporal.PlainDateTime(2024, 6, 15, 10, 20, 30);
+            Error.captureStackTrace(dt2);
+            dt2.stack = "dt2-override";
+            [dt2.stack, dt2.toString()].join("|")
+        "#;
+        assert_eq!(
+            engine.eval_script(dt_capture).expect("dt capture"),
+            "dt2-override|2024-06-15T10:20:30"
+        );
+        let restored = r#"
+            Error.stackTraceLimit = 10;
+            Error.captureStackTrace(e2);
+            e2.stack.startsWith("Error")
+        "#;
+        assert_eq!(engine.eval_script(restored).expect("restored"), "true");
+        let error = engine
+            .eval_script("Reflect.get(Temporal.PlainDate.prototype, 'year', e2)")
+            .expect_err("still not temporal");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        let d = r#"
+            var d = new Temporal.PlainDate(2024, 6, 15);
+            Error.captureStackTrace(d);
+            [d.toString(), typeof d.stack].join("|")
+        "#;
+        assert_eq!(engine.eval_script(d).expect("d"), "2024-06-15|string");
+        assert_eq!(
+            engine
+                .eval_script("d.stack = 'custom'; [d.stack, d.toString()].join('|')")
+                .expect("custom"),
+            "custom|2024-06-15"
+        );
+        assert_eq!(
+            engine
+                .eval_script("Error.captureStackTrace(d); d.toString()")
+                .expect("recapture"),
+            "2024-06-15"
+        );
+    }
+
+    #[test]
+    fn temporal_subclassing_and_reflect_construct_work() {
+        let subclass = r#"
+            class SubDate extends Temporal.PlainDate {
+                constructor(y, m, d) {
+                    super(y, m, d);
+                    this.tag = 'sub';
+                }
+            }
+            const s = new SubDate(2025, 4, 5);
+            [s instanceof SubDate, s instanceof Temporal.PlainDate, s.toString(), s.tag].join("|")
+        "#;
+        assert_eq!(eval(subclass), "true|true|2025-04-05|sub");
+        let reflect = r#"
+            function Custom() {}
+            Custom.prototype = Object.create(Temporal.PlainTime.prototype);
+            const r = Reflect.construct(Temporal.PlainTime, [9, 8, 7], Custom);
+            [Object.getPrototypeOf(r) === Custom.prototype, r.toString()].join("|")
+        "#;
+        assert_eq!(eval(reflect), "true|09:08:07");
+        assert_eq!(
+            eval_err(
+                "Temporal.PlainDate.call(Object.create(Temporal.PlainDate.prototype), 2020, 1, 1)"
+            ),
+            ErrorKind::TypeError
+        );
+        assert_eq!(
+            eval_err("Temporal.PlainDate.call(Temporal.PlainTime, 2020, 1, 1)"),
+            ErrorKind::TypeError
+        );
+    }
 }

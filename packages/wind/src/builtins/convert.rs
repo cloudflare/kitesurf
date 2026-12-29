@@ -4,6 +4,8 @@
 
 //! ECMAScript object-aware conversions for builtin methods.
 
+use alloc::format;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
@@ -17,7 +19,9 @@ fn call_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
+    name: Atom,
 ) -> Result<Option<Value>, JsError> {
+    let method = get_property(vm, host, value, name)?;
     if !is_callable(vm, method) {
         return Ok(None);
     }
@@ -34,6 +38,9 @@ pub(crate) fn to_primitive(
     if !value.is_object() {
         return Ok(value);
     }
+    if let Some(prim) = ops::to_primitive_object_fast(vm, value, !hint_string) {
+        return Ok(prim);
+    }
     let base = vm.enter_roots();
     vm.root_temp(value);
     let result = to_primitive_object(vm, host, value, hint_string);
@@ -41,6 +48,8 @@ pub(crate) fn to_primitive(
     result
 }
 
+#[cold]
+#[inline(never)]
 fn to_primitive_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -63,7 +72,10 @@ fn to_primitive_object(
             "Cannot convert object to primitive value",
         ));
     }
+    let order = if hint_string {
+        [Atom::TO_STRING, Atom::VALUE_OF]
     } else {
+        [Atom::VALUE_OF, Atom::TO_STRING]
     };
     for name in order {
         if let Some(result) = call_method(vm, host, value, name)?
@@ -97,6 +109,8 @@ pub(crate) fn to_string_value(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<Value, JsError> {
+    if let Some(id) = vm.heap.strings.primitive_text(value) {
+        return Ok(Value::from_string(id));
     }
     if value.is_object() {
         let primitive = to_primitive(vm, host, value, true)?;
@@ -130,6 +144,7 @@ pub(crate) fn to_number(
     }
     ops::to_number(vm, host, value)
 }
+
 /// Converts a string value to a number outside the recursion frame.
 #[inline(never)]
 fn string_to_number(vm: &mut Vm, id: crate::value::StringId) -> Result<f64, JsError> {
@@ -137,3 +152,6 @@ fn string_to_number(vm: &mut Vm, id: crate::value::StringId) -> Result<f64, JsEr
     strings.try_with_text(id, number_ops::string_to_number)
 }
 
+#[cfg(test)]
+#[path = "convert_tests.rs"]
+mod tests;

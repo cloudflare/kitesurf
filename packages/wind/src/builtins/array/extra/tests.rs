@@ -3,6 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::{DefaultHost, eval_fresh};
 
 fn eval(source: &str) -> String {
@@ -262,4 +266,255 @@ fn index_conversions_that_change_length_use_generic_paths() {
         let call = format!("(function(){{{source}}})()");
         assert_eq!(eval(&call), expected, "{name}: {source}");
     }
+}
+
+#[test]
+fn to_locale_string_breaks_cycles_like_chrome() {
+    let rows: &[(&str, &str)] = &[
+        ("var a = [1]; a.push(a); return a.toLocaleString()", "1,"),
+        ("var a = []; a.push(a); return a.toLocaleString()", ""),
+        (
+            "var a = [1]; a.push(a, a, 2); return a.toLocaleString()",
+            "1,,,2",
+        ),
+        (
+            "var a = [1], b = [2, a]; a.push(b); return a.toLocaleString()",
+            "1,2,",
+        ),
+        ("var x = [1, 2]; return [x, x].toLocaleString()", "1,2,1,2"),
+        (
+            "var o = { length: 2, 0: 1, toLocaleString: Array.prototype.toLocaleString }; \
+             o[1] = o; return o.toLocaleString()",
+            "1,",
+        ),
+        (
+            "var a = [1]; \
+             a.push({ toLocaleString: function() { return '<' + a.toLocaleString() + '>'; } }); \
+             return a.toLocaleString()",
+            "1,<>",
+        ),
+        (
+            "var fail = true; \
+             var a = [1, { toLocaleString: function() { \
+               if (fail) throw new Error('boom'); return 'ok'; \
+             } }]; \
+             try { a.toLocaleString(); } catch (e) {} \
+             fail = false; return a.toLocaleString()",
+            "1,ok",
+        ),
+        (
+            "var reads = 0; \
+             var o = { get length() { reads++; return 2; }, 0: 1, \
+                       toLocaleString: Array.prototype.toLocaleString }; \
+             o[1] = o; return o.toLocaleString() + '#' + reads",
+            "1,#2",
+        ),
+        (
+            "var first = true; \
+             var o = { get length() { if (!first) throw new RangeError('len'); \
+                                      first = false; return 1; }, \
+                       0: { toLocaleString: function() { return o.toLocaleString(); } }, \
+                       toLocaleString: Array.prototype.toLocaleString }; \
+             try { o.toLocaleString(); return 'ok'; } catch (e) { return e.name + ':' + e.message; }",
+            "RangeError:len",
+        ),
+        (
+            "var a = [1]; var p = new Proxy(a, {}); a.push(p); var r1 = p.toLocaleString(); \
+             var b = [1]; var q = new Proxy(b, {}); b.push(b); \
+             return r1 + '|' + q.toLocaleString()",
+            "1,|1,1,",
+        ),
+        (
+            "var chain = []; \
+             for (var i = 0; i < 6; i++) chain.push([i]); \
+             for (var i = 0; i < 6; i++) chain[i].push(chain[(i + 1) % 6]); \
+             return chain[0].toLocaleString() + '|' + chain[0].toLocaleString()",
+            "0,1,2,3,4,5,|0,1,2,3,4,5,",
+        ),
+    ];
+    for (source, expected) in rows {
+        let call = format!("(function(){{{source}}})()");
+        assert_eq!(eval(&call), *expected, "{source}");
+    }
+}
+
+#[test]
+fn join_and_to_locale_string_share_cycle_detection_across_js_calls() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var a = [1]; \
+             a.push({ toString: function() { return '<' + a.join('-') + '>'; } }); \
+             return a.join('-')",
+            "1-<>",
+        ),
+        (
+            "var a = [1]; \
+             a.push({ toString: function() { return '<' + a.toLocaleString() + '>'; } }); \
+             return a.join('-')",
+            "1-<>",
+        ),
+        (
+            "var a = [1]; \
+             a.push({ toLocaleString: function() { return '<' + a.join('-') + '>'; } }); \
+             return a.toLocaleString()",
+            "1,<>",
+        ),
+        (
+            "var a = [1]; \
+             a.push({ toLocaleString: function() { return a; } }); \
+             return a.toLocaleString()",
+            "1,",
+        ),
+        (
+            "var a = [1]; var p = new Proxy(a, {}); a.push(p); var r1 = p.join(); \
+             var b = [1]; var q = new Proxy(b, {}); b.push(b); \
+             return r1 + '|' + q.join()",
+            "1,|1,1,",
+        ),
+        (
+            "var a = [1, 2]; \
+             var r1 = a.join({ toString: function() { return '[' + a.join('-') + ']'; } }); \
+             var r2 = a.join({ toString: function() { return '[' + a.toLocaleString() + ']'; } }); \
+             return r1 + '|' + r2",
+            "1[1-2]2|1[1,2]2",
+        ),
+        (
+            "var log = []; var a = [1]; \
+             a.push({ toString: function() { \
+               return a.join({ toString: function() { log.push('sep'); return '|'; } }); \
+             } }); \
+             return a.join('-') + '#' + log.join(',')",
+            "1-#sep",
+        ),
+        (
+            "var a = [1]; \
+             a.push({ toString: function() { \
+               return a.join({ toString: function() { throw new RangeError('S'); } }); \
+             } }); \
+             try { a.join('-'); return 'ok'; } catch (e) { return e.name + ':' + e.message; }",
+            "RangeError:S",
+        ),
+        (
+            "var fail = true; \
+             var a = [1, { toString: function() { \
+               if (fail) throw new Error('boom'); return '<' + a.join('-') + '>'; \
+             } }]; \
+             try { a.join('-'); } catch (e) {} \
+             fail = false; return a.join('-')",
+            "1-<>",
+        ),
+        (
+            "var c = []; \
+             for (var i = 0; i < 6; i++) c.push([i]); \
+             for (var i = 0; i < 6; i++) { \
+               let next = c[(i + 1) % 6]; \
+               c[i].push({ toString: function() { return next.join(','); } }); \
+             } \
+             return c[0].join(',') + '|' + c[0].join(',')",
+            "0,1,2,3,4,5,|0,1,2,3,4,5,",
+        ),
+        (
+            "var a = [1]; \
+             a.push({ toString: function() { a[1] = 2; return '<' + a.join('-') + '>'; } }); \
+             return a.join('-')",
+            "1-<1-2>",
+        ),
+    ];
+    for (source, expected) in rows {
+        let call = format!("(function(){{{source}}})()");
+        assert_eq!(eval(&call), *expected, "{source}");
+    }
+}
+
+#[test]
+fn join_and_to_locale_string_respect_to_primitive_and_array_overrides() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var a = [1, 2]; a.toString = function() { return 'X'; }; \
+             var b = [1, 2]; b.join = function() { return 'J'; }; \
+             var c = [1, 2]; c[Symbol.toPrimitive] = function(h) { return 'P:' + h; }; \
+             return [a, b, c].join('|')",
+            "X|J|P:string",
+        ),
+        (
+            "var o = { [Symbol.toPrimitive]: function(h) { return 'prim:' + h; }, \
+                       toString: function() { return 'ts'; } }; \
+             var sep = { [Symbol.toPrimitive]: function(h) { return ':' + h + ':'; }, \
+                         toString: function() { return 'ts'; } }; \
+             return [o, 2].join(sep)",
+            "prim:string:string:2",
+        ),
+        (
+            "return [{ toLocaleString: function() { \
+               return { [Symbol.toPrimitive]: function(h) { return 'R:' + h; } }; \
+             } }].toLocaleString()",
+            "R:string",
+        ),
+        (
+            "var a = [1]; a.toString = function() { return 'CUSTOM'; }; \
+             a.push({ toLocaleString: function() { return a; } }); \
+             return a.toLocaleString()",
+            "1,CUSTOM",
+        ),
+        (
+            "var saved = Array.prototype.join; \
+             Array.prototype.join = function() { return 'PROTO'; }; \
+             try { return saved.call([[1, 2]], ','); } \
+             finally { Array.prototype.join = saved; }",
+            "PROTO",
+        ),
+        (
+            "var saved = Array.prototype.toString; \
+             Array.prototype.toString = function() { return 'PTS'; }; \
+             try { return [[1, 2]].join(','); } \
+             finally { Array.prototype.toString = saved; }",
+            "PTS",
+        ),
+        (
+            "var bad = { [Symbol.toPrimitive]: function() { return {}; } }; \
+             var out = []; \
+             for (var f of [ \
+               function() { return [bad].join(','); }, \
+               function() { return [1, 2].join(bad); }, \
+               function() { return [Symbol()].join(','); }, \
+               function() { return [[Symbol()]].join(','); }, \
+             ]) { try { out.push(f()); } catch (e) { out.push(e.name); } } \
+             return out.join('|')",
+            "TypeError|TypeError|TypeError|TypeError",
+        ),
+    ];
+    for (source, expected) in rows {
+        let call = format!("(function(){{{source}}})()");
+        assert_eq!(eval(&call), *expected, "{source}");
+    }
+}
+
+#[test]
+fn flat_descriptor_depths_species_and_array_like() {
+    assert_eq!(
+        eval("[Array.prototype.flat.length, Array.prototype.flat.name].join('|')"),
+        "0|flat"
+    );
+    assert_eq!(
+        eval(
+            "[JSON.stringify([1,[2,[3]]].flat(0)),\
+              JSON.stringify([1,[2,[3]]].flat(-1)),\
+              JSON.stringify([1,[2,[3]]].flat(NaN)),\
+              JSON.stringify([1,[2,[3]]].flat(undefined)),\
+              JSON.stringify([1,[2,[3]]].flat(1)),\
+              JSON.stringify([1,[2,[3]]].flat(Infinity))].join('|')"
+        ),
+        "[1,[2,[3]]]|[1,[2,[3]]]|[1,[2,[3]]]|[1,2,[3]]|[1,2,[3]]|[1,2,3]"
+    );
+    assert_eq!(
+        eval(
+            "(function(){class Sub extends Array{} var f=new Sub([1,2],[3]).flat(); \
+              return (f instanceof Sub)+'|'+JSON.stringify(f);})()"
+        ),
+        "true|[1,2,3]"
+    );
+    assert_eq!(
+        eval("JSON.stringify(Array.prototype.flat.call({length:2,0:[1,2],1:3}))"),
+        "[1,2,3]"
+    );
 }

@@ -7,17 +7,27 @@ use crate::atom::{Atom, format_u32, format_usize};
 use crate::error::{ErrorKind, error_parts};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
+use crate::platform::math;
 use crate::realm::Intrinsics;
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::vm::{NativeFnPtr, Vm, get_property, set_element, set_property};
+use alloc::borrow::Cow;
 
 use super::{
     FALSE, R, TRUE, arg, array_len, ctor, err, fresh_object, make_array_owned, proxy, sval,
     with_roots,
 };
 
+// Once a closure has real length and name properties, a missing one was deleted.
+// Synthesizing it again would hide the inherited value and undo that deletion.
+pub(crate) const CLOSURE_META_FLAG: u16 = 1 << 14;
 #[rustfmt::skip]
 mod imp {
 use super::*;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::vec::Vec;
 use crate::builtins::meta::{self, MethodSpec};
 use super::keys::{own_keys, own_keys_into, KeyFilter};
 use super::integrity::{
@@ -40,6 +50,7 @@ pub(crate) struct Desc {
     pub writable: Option<bool>, pub enumerable: Option<bool>, pub configurable: Option<bool>,
 }
 impl Desc {
+    pub(super) fn accessor(&self) -> bool { self.get.is_some() || self.set.is_some() }
     /// Builds a full data descriptor from attribute flags.
     pub(crate) fn data(value: Value, flags: PropertyFlags) -> Self { Self { value: Some(value), writable: Some(flags.is_writable()), enumerable: Some(flags.contains(ENUM)), configurable: Some(flags.contains(CONF)), ..Self::default() } }
 }
@@ -63,19 +74,51 @@ pub(crate) enum KeyKind { Index(u32), Atom(Atom) }
 pub(crate) fn is_callable(vm: &Vm, value: Value) -> bool { proxy::is_callable_value(vm, value) }
 pub(super) fn convert_dict(vm: &mut Vm, id: ObjectId) -> R<()> { crate::builtins::reflect::ensure_dict(vm, id).map(|_| ()) }
 pub(crate) fn bump_proto(vm: &mut Vm, id: ObjectId) { if vm.heap.header(id).flags & crate::heap::FLAG_IS_PROTO != 0 { vm.heap.shapes.bump_proto_for_object(id); } }
+/// Adds the properties that the object has had all along, but that nothing has looked for yet.
+/// Closures and boxed strings only get some of theirs when that happens.
 pub(super) fn complete(vm: &mut Vm, id: ObjectId) -> R<()> { crate::vm::materialize_closure_meta(vm, id) }
 /// Reads one own property entry without consulting the prototype chain.
+pub(crate) fn own_entry(vm: &Vm, id: ObjectId, atom: Atom) -> Option<OwnEntry> {
+    let h = vm.heap.header(id);
+    if h.shape == ShapeId::DICT {
+        let e = vm.heap.dicts.get_raw(h.aux)?.get(atom)?;
+        return Some(OwnEntry { flags: e.flags, value: e.value, setter: e.setter });
+    }
+    let slot = vm.heap.shapes.lookup(h.shape, atom)?;
+    let raw = crate::vm::property::read_own_slot(vm, id, h, slot.offset);
+    let (value, setter) = if slot.flags.is_accessor() {
+        crate::vm::property::read_shaped_accessor(vm, slot.flags, raw)
+    } else {
+        (raw, Value::UNDEFINED)
+    };
+    Some(OwnEntry { flags: slot.flags.without_accessor_pair(), value, setter })
+}
 pub(crate) fn element_value(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> { let value = vm.heap.elements.get_elem(vm.heap.elements_of(id)?, index)?; (!value.is_empty()).then_some(value) }
 pub(super) fn index_atom(vm: &mut Vm, index: u32) -> Atom { vm.atoms.intern_u32(index) }
 pub(crate) fn key_atom(vm: &mut Vm, key: KeyKind) -> Atom {
     match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom }
 }
 fn remove_element(vm: &mut Vm, id: ObjectId, index: u32) -> R<()> {
+    if let Some(mut kind) = vm.heap.own_elements(id).and_then(|e| vm.heap.elements.get_mut(e)) {
+        if matches!(
+            &*kind,
+            ElementsKind::PackedI32(_)
+                | ElementsKind::PackedF64(_)
+                | ElementsKind::InlineI32 { .. }
+                | ElementsKind::InlineValue(_)
+        ) {
+            kind.promote_to_values();
+        }
         match &mut *kind { ElementsKind::PackedValues(values) => { if let Some(slot) = values.get_mut(index as usize) { *slot = Value::EMPTY; } } ElementsKind::Sparse(map) => { map.remove(&index); } _ => {} }
     }
     bump_proto(vm, id); Ok(())
 }
+pub(crate) fn parse_index_string(text: &str) -> Option<u32> { if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) { return None; } let index = text.parse::<u32>().ok()?; (index != u32::MAX).then_some(index) }
+// Most arguments objects have an ordinary kind, so they are told apart by their hidden length,
+// callee and Symbol.iterator properties.
 fn is_arguments_object(vm: &mut Vm, id: ObjectId) -> bool {
+    let h = vm.heap.header(id); if !matches!(h.kind, ObjectKind::Ordinary | ObjectKind::Arguments) || h.proto != vm.intrinsics.object_proto { return false; }
+    let Some(length) = own_entry(vm, id, Atom::LENGTH) else { return false; }; let Some(callee) = own_entry(vm, id, Atom::CALLEE) else { return false; };
     let iter_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_ITERATOR); let Some(iterator) = own_entry(vm, id, iter_atom) else { return false; };
     !length.flags.contains(ENUM) && !length.flags.is_accessor() && length.value.as_i32().is_some() && !callee.flags.contains(ENUM) && !iterator.flags.contains(ENUM)
 }
@@ -100,6 +143,7 @@ pub(crate) fn builtin_tag(vm: &mut Vm, host: Host<'_>, value: Value) -> R<&'stat
 pub(crate) fn install_stdlib_tags(vm: &mut Vm, host: Host<'_>) {
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     for (name, text) in [("Map", "Map"), ("Set", "Set"), ("WeakMap", "WeakMap"), ("WeakSet", "WeakSet"), ("Promise", "Promise"), ("BigInt", "BigInt")] {
+        let Some(ctor) = get_global(vm, name) else { continue }; let proto_atom = Atom::PROTOTYPE;
         let Ok(proto) = get_property(vm, host, ctor, proto_atom) else { continue }; let Some(proto_id) = proto.as_object() else { continue };
         let value = sval(vm, text); vm.root_temp(value); let _ = define_data(vm, proto_id, tag_atom, value, PropertyFlags::CONFIGURABLE);
     }
@@ -114,9 +158,12 @@ pub(crate) fn key_kind(vm: &mut Vm, host: Host<'_>, key: Value) -> R<KeyKind> {
     if let Some(index) = key.as_i32() && let Ok(index) = u32::try_from(index) && index != u32::MAX { return Ok(KeyKind::Index(index)); }
     if key.is_f64() {
         let n = key.as_f64_unchecked();
+        if n.is_finite() && n >= 0.0 && math::fract(n) == 0.0 && n <= f64::from(u32::MAX - 1) { return Ok(KeyKind::Index(n as u32)); }
     }
     let atom = property_key_atom(vm, host, key)?;
     if atom.is_symbol() { return Ok(KeyKind::Atom(atom)); }
+    let index = vm.atoms.resolve(atom).and_then(parse_index_string);
+    Ok(index.map_or(KeyKind::Atom(atom), KeyKind::Index))
 }
 /// Converts a canonical key back to its JavaScript value form.
 pub(crate) fn key_value(vm: &mut Vm, key: KeyKind) -> Value {
@@ -125,6 +172,7 @@ pub(crate) fn key_value(vm: &mut Vm, key: KeyKind) -> Value {
             let mut buf = [0u8; 20];
             sval(vm, format_usize(index as usize, &mut buf))
         }
+        KeyKind::Atom(atom) => crate::vm::atom_key_value(vm, atom),
     }
 }
 pub(crate) fn own_enumerable_keys(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Vec<Value>> {
@@ -203,6 +251,9 @@ fn own_key_entry(vm: &mut Vm, id: ObjectId, key: KeyKind) -> Option<OwnEntry> {
 use super::descriptor::entry_from_desc;
 pub(super) use super::descriptor::{fresh_entry, merge_desc};
 pub(crate) fn store_entry(vm: &mut Vm, id: ObjectId, atom: Atom, entry: OwnEntry) -> R<()> {
+    if crate::vm::property::store_in_shape(vm, id, atom, entry.flags, entry.value, entry.setter) {
+        return Ok(());
+    }
     if entry.flags.is_accessor()
         && super::descriptor::store_accessor_in_shape(
             vm, id, atom, entry.flags, entry.value, entry.setter,
@@ -212,10 +263,17 @@ pub(crate) fn store_entry(vm: &mut Vm, id: ObjectId, atom: Atom, entry: OwnEntry
     }
     convert_dict(vm, id)?;
     let is_array = vm.heap.header(id).kind == ObjectKind::Array;
+    let len_atom = is_array.then_some(Atom::LENGTH);
     let len = if is_array { super::array_len(vm, id) } else { 0 };
     let raw = vm.heap.header(id).aux;
+    let replaced = {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else { return Err(err(ErrorKind::InternalError, "invalid dictionary object")); };
+        let replaced = dict.insert(atom, entry.flags, entry.value, entry.setter);
         if let Some(la) = len_atom && la != atom && !dict.contains_key(la) { dict.insert(la, WRITE, Value::from_number(f64::from(len)), Value::UNDEFINED); }
+        replaced
+    };
+    if replaced.is_some_and(|old| old.flags.is_accessor()) {
+        vm.heap.shapes.bump_own_accessor_epoch();
     }
     bump_proto(vm, id);
     Ok(())
@@ -247,12 +305,17 @@ pub(crate) fn define_mapped_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &
     Ok(true)
 }
 fn sync_array_length(vm: &mut Vm, id: ObjectId, len: u32) {
+    let atom = Atom::LENGTH;
     let h = vm.heap.header(id);
     if h.shape != ShapeId::DICT { return; }
     if let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) && let Some(e) = dict.get_mut(atom) { e.value = Value::from_number(f64::from(len)); }
 }
 fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
     complete(vm, id)?;
+    if let Some(index) = crate::vm::property_cold::atom_index(vm, atom) {
+        if crate::vm::arguments::is_mapped(vm, id, index) {
+            return define_mapped_index(vm, id, index, desc);
+        }
         convert_dict(vm, id)?;
     }
     let entry = match own_entry(vm, id, atom) {
@@ -269,9 +332,11 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
     }
     let h = vm.heap.header(id);
     let is_array = h.kind == ObjectKind::Array;
+    if is_array && index >= super::array_len(vm, id) { let len_atom = Atom::LENGTH; if !crate::builtins::object::array_length::array_length_writable(vm, id, len_atom) { return Ok(false); } }
     let atom = index_atom(vm, index);
     if let Some(value) = element_value(vm, id, index) {
         let Some(merged) = merge_desc(vm, OwnEntry { flags: crate::vm::property_cold::element_flags(vm.heap.header(id)), value, setter: Value::UNDEFINED }, desc) else { return Ok(false) };
+        if merged.flags == DATA_DEFAULT && let Some(elements) = vm.heap.own_elements(id) {
             vm.heap.elements.set_elem(elements, index, merged.value);
             bump_proto(vm, id);
             return Ok(true);
@@ -287,6 +352,16 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
         return Ok(ok);
     }
     if vm.heap.header(id).flags & FLAG_EXTENSIBLE == 0 { return Ok(false); }
+    let elements = match vm.heap.own_elements(id) {
+        Some(e) => e,
+        None => {
+            let e = vm.heap.alloc_elements(ElementsKind::Empty);
+            let mut next = vm.heap.header(id);
+            next.elements = Some(e);
+            vm.heap.set_header(id, &next);
+            e
+        }
+    };
     vm.heap.elements.set_elem(elements, index, desc.value.unwrap_or(Value::UNDEFINED));
     if is_array { sync_array_length(vm, id, super::array_len(vm, id)); }
     bump_proto(vm, id); Ok(true)
@@ -320,7 +395,9 @@ pub(crate) fn define_own(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind
         KeyKind::Index(index) => define_index(vm, id, index, desc),
         KeyKind::Atom(atom) => {
             if atom == Atom::LENGTH && vm.heap.kind_of(id) == ObjectKind::Array { return crate::builtins::object::array_length::define_array_length(vm, host, id, atom, desc); }
+            let defined = define_atom(vm, id, atom, desc)?;
             if defined { crate::vm::sync_global_definition(vm, id, atom); }
+            Ok(defined)
         }
     }
 }
@@ -339,6 +416,9 @@ pub(crate) fn get_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = 
 /// Sets own `name` and `length` properties on a function object.
 pub(crate) fn set_function_meta(vm: &mut Vm, func: Value, name: &str, length: u32) {
     let Some(id) = func.as_object() else { return };
+    let (name_atom, length_atom) = (Atom::NAME, Atom::LENGTH);
+    let _ = define_data(vm, id, length_atom, Value::from_i32(length as i32), META_FLAGS);
+    let value = sval(vm, name); let _ = define_data(vm, id, name_atom, value, META_FLAGS);
 }
 /// Registers a native method and defines it with method attributes.
 pub(crate) fn add_method(
@@ -363,11 +443,15 @@ pub(crate) fn add_accessor(vm: &mut Vm, target: Value, name: &str, getter: Optio
 pub(crate) fn b(value: bool) -> Value { if value { TRUE } else { FALSE } }
 /// Requires `value` to be an object, throwing a TypeError otherwise.
 pub(crate) fn require_object(value: Value, message: &str) -> R<ObjectId> { value.as_object().ok_or_else(|| err(ErrorKind::TypeError, message)) }
+pub(super) fn nn(value: Value) -> R<Value> { if value.is_nullish() { return Err(err(ErrorKind::TypeError, "Cannot convert undefined or null to object")); } Ok(value) }
+pub(super) fn own_get(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<Value> {
     match key { KeyKind::Index(i) => crate::vm::get_element(vm, host, target, Value::from_number(f64::from(i))), KeyKind::Atom(atom) => get_property(vm, host, target, atom) }
 }
+pub(super) fn own_set(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind, value: Value) -> R<bool> {
     match key { KeyKind::Index(i) => set_element(vm, host, target, Value::from_number(f64::from(i)), value, true), KeyKind::Atom(atom) => set_property(vm, host, target, atom, value, true) }
 }
 pub(crate) fn str_idx(vm: &mut Vm, id: StringId, index: u32) -> Value {
+    let unit = vm.heap.string_code_unit_for_index(id, index).unwrap_or(0);
     let id = if unit <= 0xFF { vm.heap.strings.intern_latin1(&[unit as u8]) } else { vm.heap.strings.intern_utf16(&[unit]) };
     Value::from_string(id)
 }
@@ -401,6 +485,7 @@ fn proxy_keys(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Vec<KeyKind>> {
         Ok(keys)
     })
 }
+pub(super) fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<Option<OwnEntry>> {
     let Some(id) = target.as_object() else {
         let Some(string_id) = target.as_string() else { return Ok(None) };
         let len = vm.heap.strings.len(string_id);
@@ -437,6 +522,7 @@ fn proxy_keys(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Vec<KeyKind>> {
     }
     Ok(None)
 }
+pub(super) fn own_key_list(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Vec<KeyKind>> {
     let target = nn(target)?;
     let Some(id) = target.as_object() else {
         let Some(string_id) = target.as_string() else { return Ok(Vec::new()) };
@@ -447,6 +533,7 @@ fn proxy_keys(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Vec<KeyKind>> {
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         keys.extend((0..len).map(KeyKind::Index));
+        keys.push(KeyKind::Atom(Atom::LENGTH));
         return Ok(keys);
     };
     let header = vm.heap.header(id);
@@ -458,6 +545,7 @@ fn proxy_keys(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Vec<KeyKind>> {
 fn filter_symbol_keys(keys: Vec<KeyKind>, symbols: bool) -> Vec<KeyKind> {
     keys.into_iter().filter(|key| match key { KeyKind::Index(_) => !symbols, KeyKind::Atom(atom) => atom.is_symbol() == symbols }).collect()
 }
+pub(super) fn keys_of(vm: &mut Vm, host: Host<'_>, target: Value, symbols: bool) -> R<Vec<KeyKind>> {
     Ok(filter_symbol_keys(own_key_list(vm, host, target)?, symbols))
 }
 pub(crate) fn object_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -466,6 +554,8 @@ pub(crate) fn object_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Valu
     if !source.is_nullish() { let boxed = crate::builtins::number::box_primitive(vm, host, source)?; if !boxed.is_undefined() { return Ok(boxed); } }
     with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto))))
 }
+pub(super) fn is_host_object(vm: &Vm, target: Value) -> bool { target.as_object().is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Host) }
+fn object_keys(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { keys_fast(vm, host, args) }
 fn object_values(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 1) }
 fn object_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 2) }
 fn object_assign(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { assign(vm, host, args) }
@@ -498,23 +588,85 @@ fn define_error(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind) -> R<cr
     Ok(error_parts(ErrorKind::TypeError, &["Cannot redefine property: ", name]))
 }
 #[optimize(size)]
+fn collect_props(vm: &mut Vm, host: Host<'_>, props: Value) -> R<Vec<(KeyKind, Desc)>> {
     let props = nn(props)?;
+    let mut pending = Vec::new();
+    vm.root_temp(props);
+    let keys = own_key_list(vm, host, props)?;
+    for &key in &keys {
+        if let KeyKind::Atom(atom) = key { vm.root_atom(atom); }
+    }
+    for key in keys {
+        let Some(entry) = own_lookup(vm, host, props, key)? else { continue };
+        if !entry.flags.contains(ENUM) { continue; }
+        let atom = key_atom(vm, key);
+        let desc_value = crate::builtins::reflect::object_get(vm, host, props, atom, props)?;
+        vm.root_temp(desc_value);
+        let desc = to_desc(vm, host, desc_value)?;
+        for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
+            vm.root_temp(value);
+        }
+        pending.push((key, desc));
+    }
+    Ok(pending)
+}
 #[optimize(size)]
+fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(target));
+        let pending = collect_props(vm, host, props)?;
+        for (key, desc) in pending {
             if !define_fast(vm, host, target, key, &desc)? {
+                return Err(define_error(vm, host, target, key)?);
+            }
         }
+        Ok(())
+    })
+}
+fn create_class_for_props(
+    vm: &Vm,
+    proto: Option<ObjectId>,
+    pending: &[(KeyKind, Desc)],
+) -> SlabClass {
+    let mut named: u16 = 0;
+    for (key, desc) in pending {
+        match key {
+            KeyKind::Atom(_) => named = named.saturating_add(1),
+            KeyKind::Index(_) => {
                 let plain = !desc.accessor()
                     && desc.writable == Some(true)
+                    && desc.enumerable == Some(true)
+                    && desc.configurable == Some(true);
                 if !plain {
                     return SlabClass::Class0;
                 }
             }
         }
+    }
+    crate::vm::class_for_create(vm, proto, (named > 0).then_some(named))
+}
+#[inline(never)]
 #[optimize(size)]
+fn create_with_props(
+    vm: &mut Vm,
+    host: Host<'_>,
+    proto_value: Value,
+    proto: Option<ObjectId>,
+    props: Value,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(proto_value);
+        let pending = collect_props(vm, host, props)?;
+        let class = create_class_for_props(vm, proto, &pending);
+        let id = fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto);
+        let value = Value::from_object(id);
+        vm.root_temp(value);
         for (key, desc) in pending {
             if !define_fast(vm, host, id, key, &desc)? {
+                return Err(define_error(vm, host, id, key)?);
+            }
         }
+        Ok(value)
     })
 }
 fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
@@ -527,6 +679,13 @@ fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
         let text = crate::builtins::describe::value_text(vm, proto_value);
         return Err(error_parts(ErrorKind::TypeError, &[PROTO_PREFIX, text.as_str()]));
     };
+    let props = arg(args, 1);
+    if !props.is_undefined() {
+        return create_with_props(vm, host, proto_value, proto, props);
+    }
+    let class = crate::vm::class_for_create(vm, proto, None);
+    let id = fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto);
+    Ok(Value::from_object(id))
 }
 fn object_create(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { create(vm, host, args) }
 #[optimize(size)]
@@ -593,6 +752,7 @@ fn object_get_own_property_descriptor(vm: &mut Vm, host: Host<'_>, _this: Value,
         });
     }
     let key = key_kind(vm, host, arg(args, 1))?;
+    match own_lookup(vm, host, target, key)? { Some(entry) => Ok(entry_object(vm, entry)), None => Ok(Value::UNDEFINED) }
 }
 #[optimize(size)]
 fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -605,8 +765,11 @@ fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value
         for &key in &keys {
             if let KeyKind::Atom(atom) = key { vm.root_atom(atom); }
         }
+        let step_base = vm.heap.roots.len();
         for key in keys {
+            vm.heap.roots.truncate(step_base);
             let Some(entry) = own_lookup(vm, host, target, key)? else { continue };
+            let desc_obj = entry_object(vm, entry);
             vm.root_temp(desc_obj);
             match key {
                 KeyKind::Atom(atom) => crate::vm::property::add_property(vm, result_id, atom, DATA_DEFAULT, desc_obj)?,
@@ -647,6 +810,7 @@ fn object_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) ->
     })
 }
 fn object_has_own(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+    if let Some(found) = crate::vm::plain_object::has_own(vm, arg(args, 0), arg(args, 1)) { return Ok(b(found)); }
     let target = nn(arg(args, 0))?;
     let key = key_kind(vm, host, arg(args, 1))?;
     Ok(b(own_lookup(vm, host, target, key)?.is_some()))
@@ -675,6 +839,10 @@ fn proto_own_value(vm: &mut Vm, host: Host<'_>, this: Value, key: Value) -> R<Op
     let key = key_kind(vm, host, key)?;
     let this = nn(this)?;
     own_lookup(vm, host, this, key)
+}
+fn proto_has_own_property(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    if let Some(found) = crate::vm::plain_object::has_own(vm, this, arg(args, 0)) { return Ok(b(found)); }
+    Ok(b(proto_own_value(vm, host, this, arg(args, 0))?.is_some()))
 }
 fn proto_property_is_enumerable(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     Ok(b(proto_own_value(vm, host, this, arg(args, 0))?.is_some_and(|e| e.flags.contains(ENUM))))
@@ -730,6 +898,7 @@ fn legacy_lookup(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], gette
 fn proto_lookup_getter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { legacy_lookup(vm, host, this, args, true) }
 fn proto_lookup_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { legacy_lookup(vm, host, this, args, false) }
 fn proto_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let this = nn(this)?; let atom = Atom::TO_STRING; let method = get_property(vm, host, this, atom)?;
     if !is_callable(vm, method) { return Err(err(ErrorKind::TypeError, "toString is not a function")); }
     vm.call_value(method, this, &[], host)
 }
@@ -737,6 +906,7 @@ fn proto_value_of(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> 
 fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     if this.is_undefined() { return Ok(sval(vm, "[object Undefined]")); }
     if this.is_null() { return Ok(sval(vm, "[object Null]")); }
+    if is_host_object(vm, this) && let Some(tag) = host.host_call_builtin(vm, "Object", "toString", this, &[]) { return tag; }
     let builtin = builtin_tag(vm, host, this)?;
     let atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let raw = get_property(vm, host, this, atom)?;
@@ -793,8 +963,12 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let proto_value = Value::from_object(object_proto);
         let object_value = ctor(vm, &mut host, "Object", object_ctor, Some(object_proto));
         let Some(object_id) = object_value.as_object() else { return Ok(()) };
+        intrinsics.object_ctor = Some(object_id);
+        vm.intrinsics.object_ctor = Some(object_id);
+        let prototype_atom = Atom::PROTOTYPE;
         let _ = define_data(vm, object_id, prototype_atom, proto_value, PropertyFlags::NONE);
         set_function_meta(vm, object_value, "Object", 1);
+        let ctor_atom = Atom::CONSTRUCTOR;
         let _ = define_data(vm, object_proto, ctor_atom, object_value, METHOD_FLAGS); crate::builtins::number::install_boolean_builtins(vm, &mut host)?;
         meta::install_methods(vm, &mut host, object_value, STATIC_METHODS);
         meta::install_methods(vm, &mut host, proto_value, PROTO_METHODS);
@@ -802,10 +976,18 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         Ok(())
     });
 }}
+pub(crate) mod copy;
+mod define_props;
 pub(crate) mod descriptor;
 mod integrity;
 mod keys;
 mod proto;
+use copy::{assign, collect_kinds, keys_fast};
+use descriptor::{define_fast, entry_object, to_desc};
+pub(crate) use define_props::{create_shortcut, define_properties_shortcut};
+pub(crate) use descriptor::store_accessor_in_shape;
+pub(crate) use keys::{get_own_property_symbols_shortcut, own_keys, own_keys_into, KeyFilter};
+pub(crate) use proto::{get_proto, is_prototype_of_shortcut, set_proto};
 use proto::{ProtoStep, for_each_proto, object_proto_value, object_set_prototype_of, refused_proto};
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
@@ -818,6 +1000,9 @@ pub use imp::property_key_atom;
 pub(crate) use integrity::typed_array_prevent_extensions_blocked;
 #[path = "array_length.rs"]
 pub(crate) mod array_length;
+#[cfg(test)]
+#[path = "object_host_tests.rs"]
+mod object_host_tests;
 #[cfg(test)]
 #[path = "object_model_tests.rs"]
 mod object_model_tests;

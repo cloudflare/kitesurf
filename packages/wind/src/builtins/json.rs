@@ -4,9 +4,15 @@
 
 //! ECMA-262 `JSON` parse/stringify, reviver/replacer, and raw JSON support.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::array::is_array_value;
+use crate::collections::SeededHashSet;
 
 use super::json_codec::{
+    Indent, JsonBuf, json_parse_string_with_sources, push_f64_buf, push_i32_buf, type_error,
+    validate_json_primitive, write_string,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
@@ -16,9 +22,11 @@ use crate::compiler::bytecode::Entry;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::string::ChunkCursor;
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{
     Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
 };
@@ -26,6 +34,7 @@ use crate::vm::{
 #[path = "json_revive.rs"]
 mod revive;
 
+pub(super) const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
 
 fn is_raw_json(header: &ObjHeader) -> bool {
@@ -48,6 +57,7 @@ fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
 }
 
 #[optimize(size)]
+pub(crate) fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value> {
     if key.is_string() {
         return Ok(key);
     }
@@ -55,6 +65,7 @@ fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
 }
 
 #[optimize(size)]
+pub(crate) fn array_index(vm: &Vm, key: Value) -> Option<u32> {
     let id = key.as_string()?;
     let units = vm.heap.strings.code_units(id);
     if units.is_empty() || units.len() > 10 {
@@ -74,6 +85,12 @@ fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
 }
 
 #[optimize(size)]
+pub(crate) fn holder_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    key: Value,
+) -> R<Value> {
     if let Some(index) = array_index(vm, key) {
         return get_element(vm, host, holder, Value::from_number(f64::from(index)));
     }
@@ -90,15 +107,18 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
     if number.is_infinite() {
         return Ok(MAX_SAFE as u64);
     }
+    Ok(math::trunc(number).min(MAX_SAFE) as u64)
 }
 
 #[optimize(size)]
+pub(crate) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
     let length = get_property(vm, host, value, Atom::LENGTH)?;
     vm.root_temp(length);
     to_length(vm, host, length)
 }
 
 #[optimize(size)]
+pub(crate) fn create_json_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -120,6 +140,7 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
 }
 
 #[optimize(size)]
+pub(crate) fn delete_json_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -189,6 +210,52 @@ fn is_raw_json_native(
     Ok(if raw { Value::TRUE } else { Value::FALSE })
 }
 
+#[optimize(size)]
+pub(crate) fn ordered_object_keys(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> R<Vec<Value>> {
+    let roots = vm.heap.roots.len();
+    let raw_keys = match own_enumerable_keys(vm, host, value) {
+        Ok(keys) => keys,
+        Err(error) => {
+            vm.heap.roots.truncate(roots);
+            return Err(error);
+        }
+    };
+    for &key in &raw_keys {
+        vm.root_temp(key);
+    }
+    let proxy = value
+        .as_object()
+        .is_some_and(|id| is_proxy_header(vm.heap.header(id)));
+    let mut indexed: Vec<(u32, Value)> = Vec::new();
+    let mut named: Vec<Value> = Vec::new();
+    for raw in raw_keys {
+        let key = match key_string(vm, host, raw) {
+            Ok(key) => key,
+            Err(error) => {
+                vm.heap.roots.truncate(roots);
+                return Err(error);
+            }
+        };
+        vm.root_temp(key);
+        match array_index(vm, key) {
+            Some(index) if !proxy => indexed.push((index, key)),
+            _ => named.push(key),
+        }
+    }
+    let mut order: Vec<usize> = (0..indexed.len()).collect();
+    cold_sort_indices(&mut order, &mut |left, right| {
+        indexed[left].0.cmp(&indexed[right].0)
+    });
+    let mut keys: Vec<Value> = order.iter().map(|&index| indexed[index].1).collect();
+    keys.extend(named);
+    vm.heap.roots.truncate(roots);
+    Ok(keys)
+}
+
 fn reviver_needs_no_context(vm: &mut Vm, reviver: Value) -> bool {
     let Some(id) = reviver.as_object() else {
         return false;
@@ -199,13 +266,29 @@ fn reviver_needs_no_context(vm: &mut Vm, reviver: Value) -> bool {
     !target.entry.has(Entry::READS_EXTRA_ARGS) && target.entry.parameters() <= 2
 }
 
+#[inline(always)]
+fn empty_atom(atoms: &mut crate::atom::AtomTable) -> Atom {
+    match Atom::of_static(StringId::EMPTY) {
+        Some(known) => atoms.known_or_intern(known, ""),
+        None => atoms.intern(""),
     }
 }
 
 #[optimize(size)]
+pub(crate) fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Value)> {
+    let atom = empty_atom(&mut vm.atoms);
+    let shape = vm
+        .heap
+        .shapes
         .transition_engine(ShapeId::EMPTY, atom, PropertyFlags::DEFAULT);
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = shape;
+    header.proto = vm.intrinsics.object_proto;
+    let root = vm.rooted_alloc_object(SlabClass::Class1, header);
+    vm.heap.set_inline_fresh(root, 0, value);
     let holder = Value::from_object(root);
     vm.root_temp(holder);
+    let empty = Value::from_string(StringId::EMPTY);
     Ok((root, holder, empty))
 }
 
@@ -215,12 +298,54 @@ fn parse_native(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
+    if args.len() <= 1
+        && let Some(text) = arg(args, 0).as_string()
+    {
+        return super::json_codec::json_parse_string_vm(vm, text);
+    }
+    let text = to_str(vm, host, arg(args, 0))?;
     let reviver = arg(args, 1);
     with_roots(vm, |vm| {
+        vm.root_temp(Value::from_string(text));
         vm.root_temp(reviver);
         if reviver_needs_no_context(vm, reviver) {
+            let parsed = super::json_codec::json_parse_string_vm(vm, text)?;
+            vm.root_temp(parsed);
+            let (_, holder, empty) = root_holder(vm, parsed)?;
+            return revive::revive_root(vm, host, holder, empty, parsed, reviver, None);
         }
+        if !is_callable(vm, reviver) {
+            return super::json_codec::json_parse_string_vm(vm, text);
+        }
+        parse_with_sources(vm, host, text, reviver)
     })
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn parse_with_sources(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    text: StringId,
+    reviver: Value,
+) -> R<Value> {
+    let object_proto = vm.intrinsics.object_proto;
+    let array_proto = vm.intrinsics.array_proto;
+    let (parsed, mut sources) = json_parse_string_with_sources(
+        text,
+        &mut vm.heap,
+        &mut vm.atoms,
+        object_proto,
+        array_proto,
+    )?;
+    vm.root_temp(parsed);
+    for entry in &sources.entries {
+        vm.root_temp(entry.value);
+    }
+    let (root, holder, empty) = root_holder(vm, parsed)?;
+    sources.attach_root(root, empty_atom(&mut vm.atoms));
+    revive::revive_root(vm, host, holder, empty, parsed, reviver, Some(&sources))
 }
 
 fn enter_stringify_guard(vm: &mut Vm) -> R<crate::vm::NativeCallGuard<'_>> {
@@ -239,6 +364,7 @@ fn build_property_list(
     }
     let length = length_of(vm, host, replacer)?;
     let mut list: Vec<Value> = Vec::new();
+    let mut seen: SeededHashSet<Atom> = SeededHashSet::default();
     for index in 0..length {
         let iter_mark = vm.heap.roots.len();
         let item = get_element(vm, host, replacer, Value::from_number(index as f64))?;
@@ -532,12 +658,20 @@ fn stringify_native(
     args: &[Value],
 ) -> R<Value> {
     let value = arg(args, 0);
+    if args.len() <= 1 {
+        match super::json_codec::json_stringify_direct(vm, value, "")? {
+            super::json_codec::DirectResult::Value(id) => return Ok(Value::from_string(id)),
+            super::json_codec::DirectResult::Omitted => return Ok(Value::UNDEFINED),
+            super::json_codec::DirectResult::Fallback => {}
+        }
+    }
     let replacer = arg(args, 1);
     let space = arg(args, 2);
     let gap = compute_gap(vm, host, space)?;
     let replacer_callable = is_callable(vm, replacer);
     with_roots(vm, |vm| {
         vm.root_temp(value);
+        if replacer_callable || replacer.is_object() {
             vm.root_temp(replacer);
         }
         if !replacer_callable && replacer.is_object() {
@@ -556,6 +690,14 @@ fn stringify_native(
         } else {
             (None, build_property_list(vm, host, replacer)?)
         };
+        if replacer_fn.is_none() && property_list.is_none() {
+            match super::json_codec::json_stringify_direct(vm, value, &gap)? {
+                super::json_codec::DirectResult::Value(id) => {
+                    return Ok(Value::from_string(id));
+                }
+                super::json_codec::DirectResult::Omitted => return Ok(Value::UNDEFINED),
+                super::json_codec::DirectResult::Fallback => {}
+            }
         }
         let (_, holder, empty) = root_holder(vm, value)?;
         let mut state = StringifyState {
@@ -576,6 +718,16 @@ fn stringify_native(
         }
         Ok(Value::from_string(id))
     })
+}
+
+/// Direct `run_map` entry for 1-argument `JSON.parse` on a string input.
+/// Returns `Value::EMPTY` on syntax error so `json_parse` handles throwing.
+#[inline(never)]
+pub(crate) fn json_parse_shortcut(vm: &mut Vm, id: crate::value::StringId) -> Value {
+    match super::json_codec::json_parse_string_vm(vm, id) {
+        Ok(value) => value,
+        Err(_) => Value::EMPTY,
+    }
 }
 
 /// Fast path for 1- and 2-argument `JSON.stringify` native shortcuts.

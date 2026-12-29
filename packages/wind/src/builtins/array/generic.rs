@@ -6,24 +6,42 @@
 //! index-aware `[[HasProperty]]`, strict `[[Set]]`/`[[Delete]]`, and species.
 
 use crate::atom::Atom;
+use crate::builtins::object::{Desc, KeyKind, define_data, define_own, element_value, own_entry};
+use crate::builtins::number::is_construct_call;
+use crate::builtins::{boxed_string, proxy};
 use crate::builtins::symbol::SYMBOL_SPECIES;
+use crate::builtins::{
+    R, array_len, array_with_len_proto, ensure_elements, err, make_array_owned_proto,
+};
 use crate::error::ErrorKind;
+use crate::heap::{
     DenseView, ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
     ObjectKind, ObjHeader,
+};
 use crate::host::{HostHooks, PropDesc};
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
+use crate::vm::property::bump_proto_if_needed;
 use crate::vm::property_errors;
+use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 
 use super::index_key;
 
 /// Returns the dense elements of a plain array, or of an unmapped `arguments` object, whose own
 /// data `length` matches the count in that storage. Nothing else can be read element by element
 /// without the property protocol.
+#[inline(always)]
 pub(super) fn slice_source_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
     if let Some(elements) = super::concat::plain_array_elements(vm, value) {
         return Some(elements);
     }
+    slice_source_elements_other(vm, value)
+}
+
+#[cold]
+#[inline(never)]
+fn slice_source_elements_other(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
@@ -71,8 +89,17 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
             "Cannot convert undefined or null to object",
         ));
     }
+    let object = if value.is_object() {
+        value
+    } else {
+        crate::builtins::number::box_primitive(vm, host, value)?
+    };
+    if let Some(id) = object.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::BoxedString
+    {
         boxed_string::store_characters(vm, id)?;
     }
+    Ok(object)
 }
 
 fn is_proxy_header(header: ObjHeader) -> bool {
@@ -96,6 +123,8 @@ fn own_has_element(vm: &Vm, id: ObjectId, header: ObjHeader, index: u64) -> bool
     };
     if crate::vm::arguments::is_mapped(vm, id, index) || boxed_string::has_character(vm, id, index)
     {
+        return true;
+    }
     header
         .elements
         .and_then(|elements| vm.heap.elements.get_elem(elements, index))
@@ -110,6 +139,7 @@ pub(super) fn has_at(
     target: Value,
     index: u64,
 ) -> R<bool> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
     if let Some(string_id) = target.as_string() {
         return Ok(index < u64::from(vm.heap.strings.len(string_id)));
     }
@@ -159,10 +189,81 @@ pub(super) fn has_at(
 /// Reads an own element of an array or of an ordinary object such as `arguments`, which keeps
 /// its elements in the same dense storage. Any step of a loop may change it, so this decides anew
 /// each time, but with one lookup where `has_at` and `get_at` need two.
+#[inline]
+fn own_element(vm: &Vm, target: Value, index: u64) -> Option<Value> {
+    let id = target.as_object()?;
     let header = vm.heap.header(id);
     if !matches!(header.kind, ObjectKind::Array | ObjectKind::Ordinary)
         || header.shape == ShapeId::PROXY
     {
+        return None;
+    }
+    element_value(vm, id, u32::try_from(index).ok()?)
+}
+
+/// Reads an element that `HasProperty` finds, and returns `None` for a hole. Both ways spend
+/// the same fuel, so the limit does not depend on how an array is stored.
+#[inline]
+pub(crate) fn present_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    index: u64,
+) -> R<Option<Value>> {
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        vm.charge_work(ELEMENT_ACCESS_WORK)?;
+        let atom = index_atom(vm, index);
+        if !proxy::proxy_has(vm, host, id, atom)? {
+            return Ok(None);
+        }
+        vm.charge_work(ELEMENT_ACCESS_WORK)?;
+        return proxy::proxy_get(vm, host, id, atom, target).map(Some);
+    }
+    if let Some(value) = own_element(vm, target, index) {
+        vm.charge_work(2 * ELEMENT_ACCESS_WORK)?;
+        return Ok(Some(value));
+    }
+    if !has_at(vm, host, target, index)? {
+        return Ok(None);
+    }
+    super::get_at(vm, host, target, index).map(Some)
+}
+
+/// Reads an element for a method that treats a hole as `undefined`. The object `{ length: n }`
+/// only tells `Array.from` how often to call its function, and has nothing to look up.
+#[inline]
+pub(crate) fn value_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    index: u64,
+) -> R<Value> {
+    let known = match own_element(vm, target, index) {
+        None if is_only_length(vm, target) => Some(Value::UNDEFINED),
+        element => element,
+    };
+    match known {
+        Some(value) => vm.charge_work(ELEMENT_ACCESS_WORK).map(|()| value),
+        None => super::get_at(vm, host, target, index),
+    }
+}
+
+fn is_only_length(vm: &mut Vm, target: Value) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    let shape = vm.heap.shapes.shape(header.shape);
+    header.kind == ObjectKind::Ordinary
+        && shape.is_some_and(|shape| shape.prop_count() == 1 && shape.last_atom() == Atom::LENGTH)
+        && header
+            .elements
+            .is_none_or(|elements| vm.heap.elements.len(elements) == 0)
+        && crate::vm::inherits_no_index(vm, header.proto)
+}
+
 fn proto_set_chain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -202,6 +303,7 @@ fn proto_set_chain(
             return Ok(false);
         }
         if own_has_element(vm, proto, header, index) {
+            if header.flags & FLAG_FROZEN != 0 || header.kind == ObjectKind::BoxedString {
                 let atom = lookup.unwrap_or_else(|| index_atom(vm, index));
                 return Err(property_errors::read_only(vm, target, atom));
             }
@@ -217,6 +319,7 @@ fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DICT {
         return;
     }
+    let atom = Atom::LENGTH;
     let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
         return;
     };
@@ -246,6 +349,7 @@ pub(super) fn array_length_writable(vm: &mut Vm, id: ObjectId) -> bool {
     if header.shape.is_reserved() && header.shape != ShapeId::DICT {
         return true;
     }
+    own_entry(vm, id, Atom::LENGTH).is_none_or(|entry| entry.flags.is_writable())
 }
 
 /// Returns true when an array can take dense-storage mutations directly.
@@ -253,6 +357,7 @@ pub(super) fn dense_mutable(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     header.kind == ObjectKind::Array
         && header.shape != ShapeId::DICT
+        && header.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS) == 0
         && header.is_extensible()
         && array_length_writable(vm, id)
 }
@@ -282,7 +387,29 @@ fn range_has_holes(vm: &Vm, id: ObjectId, range: core::ops::Range<u64>) -> bool 
     }
 }
 
+/// Returns a mutable dense array without holes after charging the `units` its fast path does;
+/// the generic fallback is charged per element access instead.
+pub(super) fn charged_dense(vm: &mut Vm, target: Value, units: u64) -> R<Option<ObjectId>> {
     charged_dense_range(vm, target, units, 0..u64::MAX)
+}
+
+/// Unshares a mutable shared array before a dense mutator runs its fast path.
+/// Cold because ordinary arrays never carry the shared flag.
+#[cold]
+#[inline(never)]
+fn unshare_shared_array(vm: &mut Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape == ShapeId::DICT
+        || header.flags & FLAG_SHARED_ELEMENTS == 0
+        || header.flags & (FLAG_FROZEN | FLAG_SEALED) != 0
+        || !header.is_extensible()
+        || !array_length_writable(vm, id)
+    {
+        return false;
+    }
+    vm.heap.own_elements(id);
+    dense_mutable(vm, id)
 }
 
 /// Like `charged_dense`, for an operation that touches only the elements in `range`. Looking for
@@ -293,6 +420,38 @@ pub(super) fn charged_dense_range(
     units: u64,
     range: core::ops::Range<u64>,
 ) -> R<Option<ObjectId>> {
+    let Some(id) = target.as_object() else {
+        return Ok(None);
+    };
+    if !dense_mutable(vm, id) {
+        if !unshare_shared_array(vm, id) || range_has_holes(vm, id, range) {
+            return Ok(None);
+        }
+    } else if range_has_holes(vm, id, range) {
+        return Ok(None);
+    }
+    vm.charge_work(units)?;
+    Ok(Some(id))
+}
+
+/// An array whose elements can move down together. Holes move like values when no prototype has
+/// an element that would show through them.
+pub(super) fn shiftable(vm: &mut Vm, target: Value, len: u64) -> R<Option<ObjectId>> {
+    if let Some(id) = target.as_object()
+        && crate::vm::inherits_no_index(vm, vm.heap.header(id).proto)
+        && dense_mutable(vm, id)
+        && let Some(elements) = vm.heap.elements_of(id)
+        && !matches!(
+            vm.heap.elements.get(elements),
+            Some(ElementsKind::Sparse(_))
+        )
+    {
+        vm.charge_work(len)?;
+        return Ok(Some(id));
+    }
+    charged_dense(vm, target, len)
+}
+
 /// Returns true when no prototype in `target`'s chain has an own property at
 /// `index`, so a dense write can skip `[[Set]]` prototype interception.
 pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
@@ -320,6 +479,10 @@ fn proto_chain_clear(vm: &Vm, id: ObjectId) -> bool {
     let mut cursor = vm.heap.header(id).proto;
     while let Some(proto) = cursor {
         let header = vm.heap.header(proto);
+        if matches!(
+            header.kind,
+            ObjectKind::Host | ObjectKind::Proxy | ObjectKind::BoxedString
+        ) || header.shape == ShapeId::PROXY
         {
             return false;
         }
@@ -358,6 +521,10 @@ pub(super) fn proto_range_clear(vm: &mut Vm, id: ObjectId, start: u32, count: u3
     if count == 0 {
         return true;
     }
+    let proto = vm.heap.header(id).proto;
+    if crate::vm::inherits_no_index(vm, proto) {
+        return true;
+    }
     if count > 8 && proto_chain_clear(vm, id) {
         return true;
     }
@@ -380,10 +547,18 @@ pub(super) fn put_at(
     index: u64,
     value: Value,
 ) -> R<()> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
     let Some(id) = target.as_object() else {
         return Err(err(ErrorKind::TypeError, "cannot set array element"));
     };
     let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Proxy {
+        let atom = index_atom(vm, index);
+        if !proxy::proxy_set(vm, host, id, atom, value, target)? {
+            return Err(property_errors::refused_by_proxy(vm, "set", atom));
+        }
+        return Ok(());
+    }
     if matches!(
         header.kind,
         ObjectKind::Host | ObjectKind::TypedArray | ObjectKind::Arguments | ObjectKind::BoxedString
@@ -415,7 +590,11 @@ pub(super) fn put_at(
             let atom = index_atom(vm, index);
             return Err(property_errors::read_only(vm, target, atom));
         }
+        if let Some(slot) = element_slot
+            && let Some(elements) = vm.heap.own_elements(id)
+        {
             vm.heap.elements.set_elem(elements, slot, value);
+            bump_proto_if_needed(vm, id);
         }
         return Ok(());
     }
@@ -443,6 +622,7 @@ pub(super) fn put_at(
             && let Some(elements) = ensure_elements(vm, id)
         {
             vm.heap.elements.set_elem(elements, slot, value);
+            bump_proto_if_needed(vm, id);
             bump_dict_array_length(vm, id, index);
             return Ok(());
         }
@@ -457,6 +637,10 @@ pub(super) fn put_at(
 fn clear_element(kind: &mut ElementsKind, index: u32) {
     if matches!(
         kind,
+        ElementsKind::PackedI32(_)
+            | ElementsKind::PackedF64(_)
+            | ElementsKind::InlineI32 { .. }
+            | ElementsKind::InlineValue(_)
     ) {
         let _ = kind.promote_to_values();
     }
@@ -488,6 +672,7 @@ pub(super) fn delete_at(
     target: Value,
     index: u64,
 ) -> R<()> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
     let Some(id) = target.as_object() else {
         return Ok(());
     };
@@ -495,7 +680,13 @@ pub(super) fn delete_at(
     if header.kind == ObjectKind::TypedArray {
         return Ok(());
     }
+    if header.kind == ObjectKind::Proxy {
         let atom = index_atom(vm, index);
+        if !proxy::proxy_delete_property(vm, host, id, atom)? {
+            return Err(property_errors::not_deletable(vm, target, atom));
+        }
+        return Ok(());
+    }
     let dense = own_has_element(vm, id, header, index);
     if matches!(
         header.kind,
@@ -512,7 +703,12 @@ pub(super) fn delete_at(
             return Err(property_errors::not_deletable(vm, target, atom));
         }
         if let Ok(slot) = u32::try_from(index)
+            && let Some(elements) = vm.heap.own_elements(id)
         {
+            if let Some(mut kind) = vm.heap.elements.get_mut(elements) {
+                clear_element(&mut kind, slot);
+            }
+            bump_proto_if_needed(vm, id);
         }
     }
     Ok(())
@@ -530,17 +726,23 @@ pub(super) fn create_data_property_or_throw(
         return Err(err(ErrorKind::TypeError, "result is not an object"));
     };
     let header = vm.heap.header(id);
+    // An array without named properties has no index among them. Most results are such arrays,
+    // and turning every index into a name costs more than the write.
+    let atom = (header.shape != ShapeId::DENSE_ARRAY).then(|| index_atom(vm, index));
     if !is_proxy_header(header)
         && header.kind == ObjectKind::Array
         && header.shape != ShapeId::DICT
+        && header.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_IS_PROTO) == 0
         && header.is_extensible()
         && index < u64::from(u32::MAX)
+        && !atom.is_some_and(|atom| own_has_atom(vm, header, atom))
         && let Ok(slot) = u32::try_from(index)
         && let Some(elements) = ensure_elements(vm, id)
     {
         vm.heap.elements.set_elem(elements, slot, value);
         return Ok(());
     }
+    let atom = atom.unwrap_or_else(|| index_atom(vm, index));
     let defined = if is_proxy_header(header) {
         let desc = PropDesc::data(value, true, true, true);
         proxy::proxy_define_own_property(vm, host, id, atom, &desc)?
@@ -575,13 +777,19 @@ pub(super) fn species_create(
     original: Value,
     len: u64,
 ) -> R<Option<Value>> {
+    if makes_plain_arrays(vm, original) {
         return plain_array_result(len);
+    }
     // A host array's constructor is another realm's %Array%, which the spec ignores.
     let target = super::proxy_target(vm, original)?;
     if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
         return plain_array_result(len);
     }
+    let constructor_atom = Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
+    if is_foreign_array_constructor(vm, host, ctor)
+        || (is_construct_call(vm, ctor, super::array_ctor) && array_species_is_default(vm))
+    {
         return plain_array_result(len);
     }
     if ctor.is_object() {
@@ -591,6 +799,7 @@ pub(super) fn species_create(
             ctor = Value::UNDEFINED;
         }
     }
+    if ctor.is_undefined() || is_construct_call(vm, ctor, super::array_ctor) {
         return plain_array_result(len);
     }
     let target = construct_value_inner(vm, host, ctor, &[Value::from_number(len as f64)])?;
@@ -606,9 +815,101 @@ fn plain_array_result(len: u64) -> R<Option<Value>> {
     Ok(None)
 }
 
+fn is_foreign_array_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Host && host.host_is_array_constructor(vm, header.host_handle())
+}
+
+/// Returns whether `Array.prototype.constructor` and `Array[Symbol.species]` are unchanged.
+/// Tests the epoch-cached bit in `vm.array_iteration`; writes to either holder clear it.
+#[inline]
+pub(crate) fn array_species_is_default(vm: &mut Vm) -> bool {
+    crate::vm::array_species_intact(vm)
+}
+
+/// Returns whether default array species and `Symbol.isConcatSpreadable` are unchanged.
+/// Tracked separately so prototype or spreadable edits leave species fast paths intact.
+#[inline]
+pub(super) fn array_concat_is_default(vm: &mut Vm) -> bool {
+    crate::vm::array_concat_intact(vm)
+}
+
+/// Computes the species and concat integrity bits for `vm.array_iteration` on epoch miss.
+/// Returns the intrinsic `Array` constructor when found so the caller keeps it watched.
 pub(crate) fn check_array_protocol_flags(
     vm: &Vm,
     array_proto: ObjectId,
+) -> (u32, Option<ObjectId>) {
+    let Some(ctor) = own_entry(vm, array_proto, Atom::CONSTRUCTOR) else {
+        return (0, None);
+    };
+    if ctor.flags.is_accessor() || !is_construct_call(vm, ctor.value, super::array_ctor) {
+        return (0, None);
+    }
+    let Some(ctor_id) = ctor.value.as_object() else {
+        return (0, None);
+    };
+    let Some(species) = own_entry(vm, ctor_id, Atom::from_symbol(SYMBOL_SPECIES)) else {
+        return (0, Some(ctor_id));
+    };
+    if !species.flags.is_accessor()
+        || !is_construct_call(vm, species.value, super::array_species_getter)
+    {
+        return (0, Some(ctor_id));
+    }
+    let mut flags = crate::vm::ARRAY_SPECIES_INTACT;
+    let spreadable = Atom::from_symbol(super::SYMBOL_CONCAT_SPREADABLE);
+    if let Some(object_proto) = vm.intrinsics.object_proto
+        && vm.heap.proto_of(array_proto) == Some(object_proto)
+        && vm.heap.proto_of(object_proto).is_none()
+        && own_entry(vm, array_proto, spreadable).is_none()
+        && own_entry(vm, object_proto, spreadable).is_none()
+    {
+        flags |= crate::vm::ARRAY_CONCAT_INTACT;
+    }
+    (flags, Some(ctor_id))
+}
+
+/// Whether `original` is an array that inherits its constructor, and that is still `Array`.
+/// Nearly every array is one, and finding that out takes a single lookup.
+pub(crate) fn makes_plain_arrays(vm: &mut Vm, original: Value) -> bool {
+    let Some(id) = original.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Array
+        && header.shape == ShapeId::DENSE_ARRAY
+        && header.proto == vm.intrinsics.array_proto
+        && array_species_is_default(vm)
+}
+
+pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectId>) -> R<Value> {
+    if args.is_empty() {
         return array_with_len_proto(vm, 0, proto);
+    }
+    if args.len() == 1 {
+        if let Some(len) = args[0].as_i32() {
+            if len < 0 {
+                return Err(err(ErrorKind::RangeError, "Invalid array length"));
+            }
             return array_with_len_proto(vm, len as u32, proto);
+        }
+        if let Some(number) = args[0].as_f64() {
+            if !number.is_finite()
+                || number < 0.0
+                || math::fract(number) != 0.0
+                || number > f64::from(u32::MAX)
+            {
+                return Err(err(ErrorKind::RangeError, "Invalid array length"));
+            }
             return array_with_len_proto(vm, number as u32, proto);
+        }
+    }
+    make_array_owned_proto(vm, args.to_vec(), proto)
+}
+
+#[cfg(test)]
+mod species_tests;

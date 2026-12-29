@@ -5,15 +5,24 @@
 //! Pure dense-array operations and stable fallible sort kernels.
 
 use core::cmp::Ordering;
+use alloc::vec::Vec;
 
 use crate::error::JsError;
 use crate::heap::ElementsKind;
+use crate::string::{JsStringData, StringArena};
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
 
 mod lex_sort;
+mod search;
+#[cfg(test)]
+mod search_tests;
 pub(crate) use lex_sort::{SortKey, lex_key, sort_with_keys};
 pub(crate) use lex_sort::sort_indices_stable;
+pub(crate) use search::{
+    DenseHit, search_dense_fwd, search_dense_rev, search_shortcut_fwd, search_shortcut_rev,
+};
+
 /// Comparison mode for [`index_of_dense`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IndexEqMode {
@@ -28,6 +37,7 @@ pub fn sort_default_lex(elements: &mut ElementsKind, vm: &mut Vm) -> Result<bool
     match elements {
         ElementsKind::Empty => Ok(true),
         ElementsKind::PackedI32(data) => {
+            sort_i32_lex(data);
             Ok(true)
         }
         ElementsKind::PackedF64(data) => {
@@ -40,6 +50,9 @@ pub fn sort_default_lex(elements: &mut ElementsKind, vm: &mut Vm) -> Result<bool
             Ok(true)
         }
         ElementsKind::PackedValues(data) => {
+            if lex_sort::try_sort_short_strings(data, &vm.heap.strings) {
+                return Ok(true);
+            }
             let mut keys = Vec::with_capacity(data.len());
             for &value in data.iter() {
                 let Some(key) = lex_key(value, vm)? else {
@@ -49,6 +62,11 @@ pub fn sort_default_lex(elements: &mut ElementsKind, vm: &mut Vm) -> Result<bool
             }
             sort_with_keys(data, &keys, vm)?;
             Ok(true)
+        }
+        ElementsKind::InlineValue(_) => Ok(true),
+        ElementsKind::InlineI32 { .. } => {
+            elements.materialize_vec();
+            sort_default_lex(elements, vm)
         }
         ElementsKind::Sparse(_) => Ok(false),
     }
@@ -62,6 +80,10 @@ pub fn reverse_dense(elements: &mut ElementsKind) -> bool {
         ElementsKind::PackedI32(data) => reverse_slice(data),
         ElementsKind::PackedF64(data) => reverse_slice(data),
         ElementsKind::PackedValues(data) => reverse_slice(data),
+        ElementsKind::InlineValue(_) => true,
+        ElementsKind::InlineI32 { len, data } => {
+            reverse_slice(&mut data[..usize::from(*len).min(3)])
+        }
     }
 }
 
@@ -74,6 +96,7 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
     if begin >= finish {
         return !matches!(elements, ElementsKind::Sparse(_));
     }
+    elements.materialize_vec();
     match elements {
         ElementsKind::Empty => true,
         ElementsKind::Sparse(_) => false,
@@ -105,6 +128,7 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
             data[begin..finish].fill(value);
             true
         }
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -125,6 +149,13 @@ pub fn copy_within_dense(elements: &mut ElementsKind, from: u32, to: u32, count:
         ElementsKind::PackedI32(data) => copy_slice(data, source, target, length),
         ElementsKind::PackedF64(data) => copy_slice(data, source, target, length),
         ElementsKind::PackedValues(data) => copy_slice(data, source, target, length),
+        ElementsKind::InlineI32 { len, data } => copy_slice(
+            &mut data[..usize::from(*len).min(3)],
+            source,
+            target,
+            length,
+        ),
+        ElementsKind::InlineValue(_) => true,
     }
 }
 
@@ -140,6 +171,23 @@ pub fn slice_dense(elements: &ElementsKind, start: u32, end: u32) -> Option<Elem
         ElementsKind::PackedI32(data) => Some(ElementsKind::PackedI32(data[lo..hi].to_vec())),
         ElementsKind::PackedF64(data) => Some(ElementsKind::PackedF64(data[lo..hi].to_vec())),
         ElementsKind::PackedValues(data) => Some(ElementsKind::PackedValues(data[lo..hi].to_vec())),
+        ElementsKind::InlineI32 { len, data } => {
+            let sliced = &ElementsKind::inline_i32_slice(*len, data)[lo..hi];
+            if sliced.is_empty() {
+                return Some(ElementsKind::Empty);
+            }
+            let mut out = [0; 3];
+            out[..sliced.len()].copy_from_slice(sliced);
+            Some(ElementsKind::InlineI32 {
+                len: sliced.len() as u8,
+                data: out,
+            })
+        }
+        ElementsKind::InlineValue(v) => Some(if lo == hi {
+            ElementsKind::Empty
+        } else {
+            ElementsKind::InlineValue(*v)
+        }),
     }
 }
 
@@ -150,12 +198,19 @@ pub fn index_of_dense(
     from: u32,
     mode: IndexEqMode,
 ) -> Option<u32> {
+    search::index_of_dense_pure(elements, target, from, mode)
 }
 
 /// Appends dense values, preserving or widening storage; returns the new length.
 pub fn push_dense(elements: &mut ElementsKind, values: &[Value]) -> Option<u32> {
     let new_len = u32::try_from(elements.len() as usize + values.len()).ok()?;
     let len = elements.len();
+    if let [value] = values
+        && !matches!(elements, ElementsKind::Empty | ElementsKind::Sparse(_))
+    {
+        elements.set(len, *value);
+        return Some(new_len);
+    }
     splice_dense(elements, len, 0, values, u64::from(len)).map(|_| new_len)
 }
 
@@ -166,6 +221,21 @@ pub fn pop_dense(elements: &mut ElementsKind) -> Option<Value> {
         ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
         ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),
         ElementsKind::PackedValues(data) => data.pop().map(hole_to_undefined),
+        ElementsKind::InlineI32 { len, data } => {
+            let count = usize::from(*len);
+            let value = *data.get(count.checked_sub(1)?)?;
+            if count == 1 {
+                *elements = ElementsKind::Empty;
+            } else {
+                *len = (count - 1) as u8;
+            }
+            Some(Value::from_i32(value))
+        }
+        ElementsKind::InlineValue(v) => {
+            let value = *v;
+            *elements = ElementsKind::Empty;
+            Some(value)
+        }
     }
 }
 
@@ -176,6 +246,22 @@ pub fn shift_dense(elements: &mut ElementsKind) -> Option<Value> {
         ElementsKind::PackedI32(data) => take_first(data).map(Value::from_i32),
         ElementsKind::PackedF64(data) => take_first(data).map(Value::from_f64),
         ElementsKind::PackedValues(data) => take_first(data).map(hole_to_undefined),
+        ElementsKind::InlineI32 { len, data } => {
+            let n = usize::from(*len).min(3);
+            let first = Value::from_i32(*data.first()?);
+            if n <= 1 {
+                *elements = ElementsKind::Empty;
+            } else {
+                data.copy_within(1..n, 0);
+                *len = (n - 1) as u8;
+            }
+            Some(first)
+        }
+        ElementsKind::InlineValue(v) => {
+            let value = *v;
+            *elements = ElementsKind::Empty;
+            Some(value)
+        }
     }
 }
 
@@ -202,6 +288,7 @@ pub fn splice_dense(
     let end = begin.saturating_add(delete_count).min(len);
     let begin = begin as usize;
     let end = end as usize;
+    elements.materialize_vec();
     match elements {
         ElementsKind::Sparse(_) => None,
         ElementsKind::Empty => {
@@ -243,6 +330,7 @@ pub fn splice_dense(
             splice_copy(data, begin, end, items);
             Some(deleted)
         }
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -331,11 +419,24 @@ const fn build_static_latin1() -> [u8; 128] {
 
 const STATIC_LATIN1: [u8; 128] = build_static_latin1();
 
+fn string_view(strings: &StringArena, id: StringId) -> Option<StrView<'_>> {
     if !id.is_gc_managed() {
         if id.0 == 0 || id.0 > 128 {
+            return Some(StrView::Latin1(&[]));
         }
         let index = (id.0 - 1) as usize;
+        return Some(StrView::Latin1(&STATIC_LATIN1[index..=index]));
     }
+    match strings.get(id) {
+        Some(data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })) => {
+            Some(StrView::Latin1(data.ascii_bytes().unwrap_or(&[])))
+        }
+        Some(JsStringData::Slice { parent, start, .. }) if *parent == StringId::EMPTY => Some(
+            StrView::Latin1(strings.shared_text(*start).map_or(&[], str::as_bytes)),
+        ),
+        Some(JsStringData::Latin1 { bytes, .. }) => Some(StrView::Latin1(bytes)),
+        Some(JsStringData::Utf16 { units, .. }) => Some(StrView::Utf16(units)),
+        _ => None,
     }
 }
 
@@ -350,6 +451,10 @@ fn compare_views(left: StrView<'_>, right: StrView<'_>) -> Ordering {
 
 /// Compares flattened string handles by UTF-16 code units, matching JS `<`.
 pub(crate) fn str_cmp(strings: &StringArena, left: StringId, right: StringId) -> Ordering {
+    match (string_view(strings, left), string_view(strings, right)) {
+        (Some(left_view), Some(right_view)) => compare_views(left_view, right_view),
+        _ => strings.compare(left, right),
+    }
 }
 
 fn compare_latin1_utf16(latin1: &[u8], utf16: &[u16]) -> Ordering {
@@ -363,9 +468,52 @@ fn compare_latin1_utf16(latin1: &[u8], utf16: &[u16]) -> Ordering {
     latin1.len().cmp(&utf16.len())
 }
 
+const POWERS_OF_TEN: [u64; 10] = {
+    let mut powers = [1; 10];
+    let mut index = 1;
+    while index < powers.len() {
+        powers[index] = powers[index - 1] * 10;
+        index += 1;
+    }
+    powers
+};
+/// Set for everything but negative numbers, whose sign comes before all digits.
+const NOT_NEGATIVE: u64 = 1 << 40;
+
+/// Sorts integers by their decimal text. Writing that text for every comparison would take most
+/// of the time, and the digits of a number fit in one word next to how many there are.
+fn sort_i32_lex(data: &mut [i32]) {
+    let mut keys: Vec<u64> = data.iter().map(|&value| i32_lex_key(value)).collect();
+    // Only equal numbers have equal keys, so nobody can see which of them comes first.
+    keys.sort_unstable();
+    for (slot, key) in data.iter_mut().zip(keys) {
+        *slot = i32_of_lex_key(key);
     }
 }
 
+/// Fills the digits up to ten, so that they compare like text. Of two that are equal then, as
+/// for 1 and 10, the shorter number comes first.
+fn i32_lex_key(value: i32) -> u64 {
+    let magnitude = value.unsigned_abs();
+    let last = magnitude.checked_ilog10().unwrap_or(0) as usize;
+    let digits = u64::from(magnitude) * POWERS_OF_TEN[9 - last];
+    let sign = if value < 0 { 0 } else { NOT_NEGATIVE };
+    sign | (digits << 4) | last as u64
+}
+
+fn i32_of_lex_key(key: u64) -> i32 {
+    let last = (key & 0xF) as usize;
+    let digits = (key & (NOT_NEGATIVE - 1)) >> 4;
+    let magnitude = (digits / POWERS_OF_TEN[9 - last]) as i64;
+    let value = if key < NOT_NEGATIVE {
+        -magnitude
+    } else {
+        magnitude
+    };
+    value as i32
+}
+
+fn hole_to_undefined(value: Value) -> Value {
     if value.is_empty() {
         Value::UNDEFINED
     } else {
@@ -389,8 +537,35 @@ fn f64_to_values(data: &[f64]) -> Vec<Value> {
     data.iter().map(|&item| Value::from_f64(item)).collect()
 }
 
+pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
+    }
+    match values {
+        [a] if a.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 1,
+                data: [a.as_i32_unchecked(), 0, 0],
+            };
+        }
+        [a] if !a.is_empty() => return ElementsKind::InlineValue(*a),
+        [a, b] if a.is_i32() && b.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 2,
+                data: [a.as_i32_unchecked(), b.as_i32_unchecked(), 0],
+            };
+        }
+        [a, b, c] if a.is_i32() && b.is_i32() && c.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 3,
+                data: [
+                    a.as_i32_unchecked(),
+                    b.as_i32_unchecked(),
+                    c.as_i32_unchecked(),
+                ],
+            };
+        }
+        _ => {}
     }
     if values.iter().all(|value| value.is_i32()) {
         let data = values
@@ -403,6 +578,9 @@ fn f64_to_values(data: &[f64]) -> Vec<Value> {
         let data = values.iter().map(|value| number_to_f64(*value)).collect();
         return ElementsKind::PackedF64(data);
     }
+    ElementsKind::PackedValues(copy_values(values))
+}
+
 /// As `kind_from_values`, but a `Vec` that becomes `PackedValues` is kept as it is instead
 /// of being copied again. It is not shrunk, so a collected vector keeps its grown capacity.
 pub(crate) fn kind_from_values_owned(values: Vec<Value>) -> ElementsKind {
@@ -412,11 +590,26 @@ pub(crate) fn kind_from_values_owned(values: Vec<Value>) -> ElementsKind {
     kind_from_values(&values)
 }
 
+/// Most literals are short, and a bulk copy in Wasm leaves the compiled code even for a single
+/// value. Appending one after the other stays inside.
+fn copy_values(values: &[Value]) -> Vec<Value> {
+    const FEW: usize = 8;
+    if values.len() > FEW {
+        return values.to_vec();
+    }
+    let mut copy = Vec::with_capacity(values.len());
+    for &value in values {
+        copy.push(value);
+    }
+    copy
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::boxed::Box;
+    use alloc::string::ToString;
     use crate::heap::Heap;
     use crate::value::{ObjectId, SymbolId};
     use crate::bigint::BigInt;
@@ -434,6 +627,7 @@ mod tests {
     }
 
     fn sparse() -> ElementsKind {
+        ElementsKind::Sparse(Box::default())
     }
 
     fn i32_values(values: &[i32]) -> Vec<Value> {
@@ -456,6 +650,9 @@ mod tests {
     fn assert_i32(elements: &ElementsKind, expected: &[i32]) {
         match elements {
             ElementsKind::PackedI32(data) => assert_eq!(data, expected),
+            ElementsKind::InlineI32 { len, data } => {
+                assert_eq!(ElementsKind::inline_i32_slice(*len, data), expected)
+            }
             other => panic!("expected PackedI32, got {other:?}"),
         }
     }
@@ -470,6 +667,9 @@ mod tests {
     fn assert_values(elements: &ElementsKind, expected: &[Value]) {
         match elements {
             ElementsKind::PackedValues(data) => assert_eq!(data, expected),
+            ElementsKind::InlineValue(value) => {
+                assert_eq!(core::slice::from_ref(value), expected)
+            }
             other => panic!("expected PackedValues, got {other:?}"),
         }
     }
@@ -487,7 +687,13 @@ mod tests {
         let mut int_data = ints(&[10, 2, -1, 0, 100, -20, i32::MIN, i32::MAX]);
         assert!(sort_default_lex(&mut int_data, &mut vm).unwrap());
         assert_i32(&int_data, &[-1, -20, i32::MIN, 0, 10, 100, 2, i32::MAX]);
+        let mut many: Vec<i32> = (-1200..1200).chain((0..31).map(|bit| 1 << bit)).collect();
+        many.extend([999_999_999, 1_000_000_000, -1_000_000_000, 0, 7]);
+        let mut expected = many.clone();
+        expected.sort_by_key(ToString::to_string);
+        let mut many = ints(&many);
         assert!(sort_default_lex(&mut many, &mut vm).unwrap());
+        assert_i32(&many, &expected);
         let values = [
             10.0,
             2.0,

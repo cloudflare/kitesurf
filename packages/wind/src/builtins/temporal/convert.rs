@@ -5,6 +5,7 @@
 //! Conversions between JavaScript values and `temporal_rs` values.
 
 use core::str::FromStr;
+use alloc::string::ToString;
 
 use temporal_rs::fields::{CalendarFields, DateTimeFields, ZonedDateTimeFields};
 use temporal_rs::options::{
@@ -23,6 +24,7 @@ use temporal_rs::{
 use crate::builtins::{R, err, to_num};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -536,6 +538,7 @@ pub(crate) fn to_partial_duration(
         }
         let number = finite_f64(vm, host, raw)?;
         let integral = |v: f64| -> R<i64> {
+            if math::fract(v) != 0.0 || v < i64::MIN as f64 || v > i64::MAX as f64 {
                 Err(err(
                     ErrorKind::RangeError,
                     "duration field must be an integer",
@@ -545,6 +548,7 @@ pub(crate) fn to_partial_duration(
             }
         };
         let integral128 = |v: f64| -> R<i128> {
+            if math::fract(v) != 0.0 || v < i128::MIN as f64 || v > i128::MAX as f64 {
                 Err(err(
                     ErrorKind::RangeError,
                     "duration field must be an integer",

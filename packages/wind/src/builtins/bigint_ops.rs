@@ -4,6 +4,10 @@
 
 //! Pure ECMA-262 BigInt arithmetic, bitwise, width, and conversion kernels.
 
+use core::cmp::Ordering;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::bigint::{BigInt, BigIntOverflow, BigUint, MAX_BIGINT_BITS, Sign, try_vec_with_capacity};
 
 use super::number_ops::{
@@ -12,6 +16,7 @@ use super::number_ops::{
 };
 use crate::builtins::bigint_div::{self, DivisionScratch};
 use crate::error::{ErrorKind, JsError, range_error};
+use crate::platform::math;
 use crate::value::BigIntId;
 use crate::vm::Vm;
 
@@ -180,6 +185,10 @@ fn wrap_bits(bits: u32, value: &BigInt, signed: bool) -> Result<BigInt, JsError>
     if signed && low.bit(u64::from(bits - 1)) {
         let mut digits = low_digits(low.magnitude(), bits).map_err(|_| overflow_error())?;
         twos_complement(&mut digits, bits);
+        return Ok(BigInt::from_biguint(
+            Sign::Minus,
+            BigUint::from_u64_vec(digits),
+        ));
     }
     Ok(low)
 }
@@ -190,23 +199,36 @@ fn low_bits(value: &BigInt, bits: u32) -> Result<BigUint, BigIntOverflow> {
     if value.sign() == Sign::Minus && digits.iter().any(|&limb| limb != 0) {
         twos_complement(&mut digits, bits);
     }
+    Ok(BigUint::from_u64_vec(digits))
 }
 
+fn low_digits(magnitude: &BigUint, bits: u32) -> Result<Vec<u64>, BigIntOverflow> {
+    let words = bits.div_ceil(64) as usize;
     let mut digits = try_vec_with_capacity(words)?;
+    magnitude.with_u64_limbs(|src| digits.extend(src.iter().take(words).copied()));
     digits.resize(words, 0);
     mask_top(&mut digits, bits);
     Ok(digits)
 }
 
+fn mask_top(digits: &mut [u64], bits: u32) {
+    if !bits.is_multiple_of(64) {
         let last = digits.len() - 1;
+        digits[last] &= (1u64 << (bits % 64)) - 1;
     }
 }
 
+fn twos_complement(digits: &mut [u64], bits: u32) {
     for limb in digits.iter_mut() {
         *limb = !*limb;
     }
     mask_top(digits, bits);
+    let mut carry = true;
     for limb in digits.iter_mut() {
+        let (sum, wrapped) = limb.overflowing_add(u64::from(carry));
+        *limb = sum;
+        carry = wrapped;
+        if !carry {
             break;
         }
     }
@@ -312,6 +334,7 @@ pub(crate) fn bigint_to_string(vm: &mut Vm, id: BigIntId, radix: u8) -> Result<S
 #[inline]
 pub(crate) fn round_shifted(magnitude: &BigUint, shift: u64) -> u64 {
     let shifted = magnitude >> shift;
+    let mut quotient = shifted.low_u64();
     let remainder = magnitude - (&shifted << shift);
     let half = BigUint::from(1u8) << (shift - 1);
     if remainder > half || (remainder == half && (quotient & 1) == 1) {
@@ -337,6 +360,7 @@ pub fn to_f64(value: &BigInt) -> f64 {
         };
     }
     if bits <= 53 {
+        let small = magnitude.low_u64();
         let value = small as f64;
         return if negative { -value } else { value };
     }
@@ -357,13 +381,49 @@ pub fn to_f64(value: &BigInt) -> f64 {
     f64::from_bits(sign_mask | (exponent_field << 52) | (quotient & ((1u64 << 52) - 1)))
 }
 
+/// Converts an integral finite Number to the BigInt of the same value.
+/// Fractions and non-finite Numbers have no such BigInt and yield `None`.
+pub fn from_f64_exact(number: f64) -> Option<BigInt> {
+    if !number.is_finite() || math::fract(number) != 0.0 {
+        return None;
+    }
+    if number == 0.0 {
+        return Some(BigInt::ZERO);
+    }
     let (mantissa, exponent) = decode_positive(number.abs());
+    let magnitude = if exponent >= 0 {
         BigInt::from(mantissa).checked_shl(exponent as u64).ok()?
+    } else {
         BigInt::from(mantissa >> (-exponent) as u32)
+    };
     Some(if number < 0.0 { -magnitude } else { magnitude })
+}
+
+/// Compares a BigInt with a Number by exact value; `to_f64` rounds past 2^53 and to infinity.
+/// A NaN Number is unordered, and the infinities lie beyond every BigInt.
+pub fn cmp_f64(value: &BigInt, number: f64) -> Option<Ordering> {
+    if number.is_nan() {
+        return None;
+    }
+    if number.is_infinite() {
+        return Some(if number > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    let floor = math::floor(number);
+    let order = value.cmp(&from_f64_exact(floor)?);
+    if order.is_eq() && floor < number {
+        return Some(Ordering::Less);
+    }
+    Some(order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn int(text: &str) -> BigInt {
         from_str_ecma(text).expect("valid BigInt literal")
@@ -660,5 +720,111 @@ mod tests {
         assert_eq!(to_f64(&(-huge)), f64::NEG_INFINITY);
         let max_finite_plus = (BigInt::from(1u8) << 1024u32) - (BigInt::from(1u8) << 970u32);
         assert_eq!(to_f64(&max_finite_plus), f64::INFINITY);
+    }
+
+    const MIXED_COMPARE_CASES: &str = r#"
+false: 2n ** 53n + 1n == 2 ** 53
+false: 2 ** 53 == 2n ** 53n + 1n
+true: 2n ** 53n == 2 ** 53
+true: 2 ** 53 != 2n ** 53n - 1n
+true: 9007199254740992n == 9007199254740993
+false: 9007199254740993 == 9007199254740993n
+true: 2n ** 1023n == 2 ** 1023
+false: 2 ** 1023 == 2n ** 1023n + 1n
+true: 2n ** 1024n - 2n ** 971n == Number.MAX_VALUE
+false: 2n ** 1024n - 2n ** 970n == Infinity
+false: 1n == 1.5
+false: 1.5 == 1n
+true: 0n == -0
+true: -0 == 0n
+false: 1n == NaN
+false: NaN == 1n
+false: 10n ** 400n == Infinity
+false: Infinity == 10n ** 400n
+false: -(10n ** 400n) == -Infinity
+false: 0n == null
+false: undefined == 0n
+true: 1n == true
+true: false == 0n
+true: 1n == "1"
+true: "1" == 1n
+true: 0n == ""
+true: " \n" == 0n
+false: 1n == "1.0"
+false: "1.5" == 1n
+false: 1n == "1n"
+true: "0x1" == 1n
+false: "x" == 0n
+true: 9007199254740993n == "9007199254740993"
+false: "9007199254740992" == 9007199254740993n
+true: 1n == { valueOf() { return 1; } }
+true: 2n ** 53n + 1n > 2 ** 53
+true: 2 ** 53 < 2n ** 53n + 1n
+false: 2n ** 53n + 1n <= 2 ** 53
+false: 2 ** 53 >= 2n ** 53n + 1n
+true: 2n ** 53n - 1n < 2 ** 53
+true: 2 ** 53 > 2n ** 53n - 1n
+true: 1n < 1.5
+true: 1.5 > 1n
+true: 2n > 1.5
+true: -1n > -1.5
+true: -2n < -1.5
+false: 1n < 1
+true: 1n <= 1
+false: -1.5 >= -1n
+true: 0n <= -0
+false: 0n < -0
+true: -0 >= 0n
+false: 1n < NaN
+false: 1n >= NaN
+false: NaN <= 1n
+false: NaN > 1n
+true: 10n ** 400n < Infinity
+false: 10n ** 400n >= Infinity
+true: Infinity > 10n ** 400n
+true: -(10n ** 400n) > -Infinity
+false: -Infinity >= -(10n ** 400n)
+true: 2n ** 1024n > Number.MAX_VALUE
+false: 2n ** 1024n - 2n ** 971n > Number.MAX_VALUE
+true: Number.MAX_VALUE < 2n ** 1024n - 2n ** 970n
+true: 1n < "2"
+true: "2" > 1n
+false: 1n < "1.5"
+false: 1n >= "1.5"
+false: "1.5" > 1n
+false: "1.5" <= 1n
+false: 1n < "x"
+false: "x" >= 1n
+true: "" < 1n
+true: 9007199254740992n < "9007199254740993"
+true: "9007199254740993" > 9007199254740992n
+true: 0n < "0x1"
+true: -1n < "-0"
+true: 0n <= null
+true: null >= 0n
+true: -1n < null
+false: 0n < undefined
+false: undefined >= 0n
+true: 1n > false
+true: true <= 1n
+"#;
+
+    #[test]
+    fn mixed_compare_operators_are_exact() {
+        let cases: Vec<(&str, &str)> = MIXED_COMPARE_CASES
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .collect();
+        let list: Vec<String> = cases.iter().map(|(_, expr)| format!("({expr})")).collect();
+        let source = format!("[{}].join()", list.join(", "));
+        let output = crate::eval_fresh(&source).expect("mixed comparisons");
+        assert_eq!(output.split(',').count(), cases.len());
+        let failures: Vec<&str> = cases
+            .iter()
+            .zip(output.split(','))
+            .filter(|((expected, _), actual)| expected != actual)
+            .map(|((_, expr), _)| *expr)
+            .collect();
+        assert!(failures.is_empty(), "mismatched: {failures:?}");
     }
 }

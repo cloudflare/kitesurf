@@ -4,6 +4,8 @@
 
 //! Wiring for iterator helper objects, prototypes, and generator method tables.
 
+use alloc::{format, vec};
+
 use crate::builtins::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
 use crate::builtins::object::{define_accessor, define_data, get_global, set_function_meta};
 use crate::builtins::prelude::{CaptureMode, PreludeOutput, PreludeSpec};
@@ -523,6 +525,7 @@ pub(crate) fn install_iterator_natives(
                 MethodSpec::symbol(SYMBOL_ASYNC_DISPOSE, async_iter_dispose),
             ],
         );
+        crate::vm::remember_generators(vm, generator_proto, async_gen_proto, proto);
         let iter_native = create_iterator_ctor(vm, host, proto)?;
         vm.root_temp(iter_native);
         crate::builtins::generator::record_intrinsic_iterator(vm, iter_native, proto);

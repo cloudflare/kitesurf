@@ -2,8 +2,15 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+//! Decimal numbers for formatting and plural rules: how they are parsed and rounded, and the
+//! digits that remain.
 
+use alloc::format;
 
+use smallvec::{SmallVec, smallvec};
+
+use crate::builtins::number_ops::{INT_DIGITS, int_digits};
+use crate::platform::math;
 
 const MAX_POINT: i64 = 1_000_000_000_000_000;
 const MIN_POINT: i64 = -323;
@@ -12,12 +19,47 @@ const ICU_MIN_POINT: i64 = -999_999_999;
 const ICU_ZERO_MAX_SCALE: i64 = 999_999_999;
 const ICU_ZERO_MIN_SCALE: i64 = -1_000_000_032;
 
+/// Digits without leading or trailing zeros, and how many of them are before the point. The
+/// shortest text of a Number has at most 17, so only other numbers need memory for them.
 #[derive(Clone, Debug)]
 pub(in crate::builtins::intl) struct Decimal {
     pub(crate) digits: SmallVec<[u8; 32]>,
     pub(crate) point: i64,
 }
+
+impl Decimal {
+    pub(crate) fn zero() -> Self {
+        Self {
+            digits: smallvec![0],
+            point: 1,
+        }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.digits[..] == [0]
+    }
+
+    /// The decimal with the same text as the Number `value`, which is finite and not negative.
+    /// Most numbers are small integers, and those need no search for the shortest text.
+    pub(crate) fn of(value: f64) -> Self {
+        let small = value as i32;
+        if f64::from(small) != value {
+            let mut buffer = ryu_js::Buffer::new();
+            return parse_decimal_text(buffer.format(value)).unwrap_or_else(Self::zero);
+        }
+        let mut buffer = [0; INT_DIGITS];
+        let text = int_digits(small, 10, &mut buffer);
+        let used = text.iter().rposition(|&digit| digit != b'0');
+        Self {
+            digits: text[..=used.unwrap_or(0)]
+                .iter()
+                .map(|digit| digit - b'0')
+                .collect(),
             point: text.len() as i64,
+        }
+    }
+}
+
 fn parse_exponent(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     let (negative, digits) = match bytes.first() {
@@ -57,6 +99,7 @@ pub(super) fn icu_exponent_error(dec: &Decimal, text: &str) -> bool {
     dec.point <= ICU_MIN_POINT
 }
 
+pub(super) fn parse_decimal_text(text: &str) -> Option<Decimal> {
     let text = text.trim();
     let rest = text
         .strip_prefix('-')
@@ -66,6 +109,7 @@ pub(super) fn icu_exponent_error(dec: &Decimal, text: &str) -> bool {
         Some(pos) => (&rest[..pos], parse_exponent(&rest[pos + 1..])?),
         None => (rest, 0),
     };
+    let mut digits = SmallVec::new();
     let mut point = None;
     for ch in mantissa.chars() {
         if ch == '.' {
@@ -84,6 +128,7 @@ pub(super) fn icu_exponent_error(dec: &Decimal, text: &str) -> bool {
         .saturating_add(exponent);
     let first = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
     if first == digits.len() {
+        return Some(Decimal::zero());
     }
     digits.drain(..first);
     point = point
@@ -95,6 +140,7 @@ pub(super) fn icu_exponent_error(dec: &Decimal, text: &str) -> bool {
     Some(Decimal { digits, point })
 }
 fn round_decimal(dec: &mut Decimal, keep: i64, mode: &str, positive: bool) {
+    if dec.is_zero() {
         return;
     }
     let len = dec.digits.len() as i64;
@@ -133,8 +179,10 @@ fn round_decimal(dec: &mut Decimal, keep: i64, mode: &str, positive: bool) {
     if keep <= 0 {
         if keep == 0 && up {
             let new_point = dec.point - keep + 1;
+            dec.digits = smallvec![1];
             dec.point = new_point;
         } else {
+            *dec = Decimal::zero();
         }
         return;
     }
@@ -160,33 +208,149 @@ fn round_decimal(dec: &mut Decimal, keep: i64, mode: &str, positive: bool) {
         dec.digits.pop();
     }
 }
+/// How many digits a number gets, and how it is rounded to them.
+/// The options are the ones of the same names that `Intl.NumberFormat` takes.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::builtins::intl) struct Limits {
+    pub(crate) min_int: u32,
+    pub(crate) min_frac: u32,
+    pub(crate) max_frac: u32,
+    pub(crate) min_sig: u32,
+    pub(crate) max_sig: u32,
+    pub(crate) increment: u32,
+    pub(crate) mode: &'static str,
+    pub(crate) priority: &'static str,
+    pub(crate) trailing_zero: &'static str,
+}
+
+impl Limits {
+    pub(crate) const DEFAULT: Self = Self {
+        min_int: 1,
+        min_frac: 0,
+        max_frac: 3,
+        min_sig: 0,
+        max_sig: 0,
+        increment: 1,
+        mode: "halfExpand",
+        priority: "auto",
+        trailing_zero: "auto",
     };
+
+    /// Replaces the limits for digits, as compact and scientific notation do.
+    /// The other options stay in effect.
+    pub(crate) fn with_fraction(self, max_frac: u32) -> Self {
+        Self {
+            min_frac: 0,
+            max_frac,
+            min_sig: 0,
+            max_sig: 0,
+            ..self
         }
     }
+}
+
+/// Most numbers have fewer digits than this. The rest moves to the heap.
+/// Both halves of a rounded number are ASCII text.
 type Text = SmallVec<[u8; 32]>;
+
+/// A number after rounding, with all the zeros that belong into its text.
+/// Number formatting and plural rules both start from this.
+#[derive(Debug)]
+pub(in crate::builtins::intl) struct Rounded {
+    pub(crate) integer: Text,
+    pub(crate) fraction: Text,
     pub(crate) magnitude: i64,
+    pub(crate) is_zero: bool,
+}
+
+impl Rounded {
+    pub(crate) fn new(mut dec: Decimal, limits: &Limits, negative: bool) -> Self {
         if dec.is_zero() || dec.point < MIN_POINT {
             dec = Decimal::zero();
         }
+        if dec.is_zero() {
+            dec.point = 1;
         }
+        let by_significance = round_to_limits(&mut dec, limits, negative);
+        let is_zero = dec.is_zero();
         let len = dec.digits.len() as i64;
+        let (whole, rest) = dec.digits.split_at(dec.point.clamp(0, len) as usize);
+        let ascii = |digit: &u8| b'0' + digit;
+        let mut integer: Text = whole.iter().map(ascii).collect();
+        integer.extend(zeros(dec.point - len));
+        if integer.is_empty() {
+            integer.push(b'0');
         }
+        let mut fraction: Text = zeros(-dec.point).collect();
+        fraction.extend(rest.iter().map(ascii));
+        let missing = if by_significance {
+            limits.min_sig as i32 - significant_count(&integer, &fraction)
+        } else {
+            limits.min_frac as i32 - fraction.len() as i32
+        };
         fraction.extend(zeros(i64::from(missing)));
+        if limits.trailing_zero == "stripIfInteger" && fraction.iter().all(|&digit| digit == b'0') {
+            fraction.clear();
         }
         let padding = zeros(i64::from(limits.min_int) - integer.len() as i64);
+        integer.insert_many(0, padding);
+        Self {
+            integer,
+            fraction,
             magnitude: if is_zero { i64::MIN } else { dec.point - 1 },
+            is_zero,
         }
     }
 }
+
 pub(in crate::builtins::intl) fn zeros(count: i64) -> impl Iterator<Item = u8> {
+    core::iter::repeat_n(b'0', count.max(0) as usize)
+}
+
+/// The zero before the point of a number below one counts as a digit here.
+/// The zeros after the point that follow it do not.
+fn significant_count(integer: &[u8], fraction: &[u8]) -> i32 {
+    let from_first = |digits: &[u8]| {
+        let first = digits.iter().position(|&digit| digit != b'0');
+        first.map_or(0, |first| (digits.len() - first) as i32)
+    };
+    match from_first(integer) {
+        0 => 1 + from_first(fraction),
+        count => count + fraction.len() as i32,
     }
 }
+
+/// Rounds the number, and tells whether the limits for significant digits decided how.
+/// With a priority other than `auto`, that depends on the number.
+fn round_to_limits(dec: &mut Decimal, limits: &Limits, negative: bool) -> bool {
     let by_fraction = dec.point + i64::from(limits.max_frac);
     let by_digits = i64::from(limits.max_sig);
+    let by_significance = limits.max_sig > 0
+        && match limits.priority {
+            "morePrecision" => by_digits >= by_fraction,
+            "lessPrecision" => by_digits < by_fraction,
+            _ => true,
+        };
+    if limits.increment > 1 && limits.max_sig == 0 {
+        quantize_increment(
+            dec,
+            limits.increment,
+            limits.max_frac,
+            negative,
+            limits.mode,
+        );
     } else {
+        let keep = if by_significance {
+            by_digits
         } else {
+            by_fraction
+        };
+        round_decimal(dec, keep, limits.mode, !negative);
     }
+    by_significance
 }
+
+fn quantize_increment(
     dec: &mut Decimal,
     increment: u32,
     max_frac: u32,
@@ -282,6 +446,7 @@ pub(super) fn decimal_to_f64(dec: &Decimal) -> f64 {
         if exponent < -324 {
             continue;
         }
+        out += f64::from(*digit) * math::powi(10.0, exponent as i32);
     }
     out
 }

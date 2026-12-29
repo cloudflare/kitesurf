@@ -3,6 +3,13 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! ECMAScript `Proxy` exotic object: traps, invariants, and `Proxy.revocable`.
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::collections::FxHashSet;
 use crate::atom::Atom;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError, error_parts};
@@ -11,6 +18,7 @@ use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::call_text::not_constructible;
+use crate::vm::plain_object;
 use crate::vm::Vm;
 use super::reflect::{
     atom_key, complete_descriptor, desc_is_accessor, ensure_dict, object_define_own, object_delete,
@@ -24,6 +32,8 @@ use super::{
     FLAG_NON_CONSTRUCTIBLE, R, arg, ctor, err, fresh_object, make_array_owned, method, sval,
     to_bool, with_roots,
 };
+mod array_like;
+pub(crate) mod checks;
 pub(crate) use checks::{
     create_list_from_array_like, from_property_descriptor, is_compatible_descriptor,
     merge_descriptor,
@@ -122,6 +132,7 @@ pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
 }
 pub(crate) use crate::vm::ops::value_to_atom as key_to_atom;
 fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
+    let flags = crate::vm::upvalue::closure_chunk(header).and_then(|chunk| vm.chunk_flags(chunk));
     let non_ctor =
         ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::METHOD;
     header.flags & FLAG_NON_CONSTRUCTIBLE == 0 && flags.is_some_and(|flags| flags.0 & non_ctor == 0)
@@ -221,6 +232,8 @@ fn call_trap(
     args: &[Value],
 ) -> R<Value> {
     let vm = guard.vm();
+    if let Some(result) = crate::vm::call_plain_trap(vm, host, trap, handler, args) {
+        return result;
     }
     call_function_weighted(vm, host, trap, handler, args, 2)
 }
@@ -259,6 +272,7 @@ fn get_trap(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     handler: Value,
+    atom: Atom,
 ) -> R<Option<Value>> {
     let value = if let Some(handler_id) = handler.as_object()
         && let Some(value) = plain_object::read_cached(vm, handler_id, atom)
@@ -278,6 +292,7 @@ fn get_trap(
         return Ok(None);
     }
     if !is_callable_value(vm, value) {
+        let name = vm.atoms.resolve(atom).unwrap_or("");
         return Err(error_parts(
             ErrorKind::TypeError,
             &["proxy handler trap ", name, " is not a function"],
@@ -304,6 +319,12 @@ fn hop(
         let (payload, data) = active_proxy(vm, current)?;
         vm.root_temp(data.target);
         vm.root_temp(data.handler);
+        let trap = match plain_object::read_trap(vm, payload, data, trap) {
+            Some(Some(trap)) if is_callable_value(vm, trap) => Some(trap),
+            Some(None) => None,
+            _ => get_trap(vm, host, data.handler, trap)?,
+        };
+        if let Some(trap) = trap {
             vm.root_temp(trap);
             return Ok(Hop::Trap { data, trap });
         }
@@ -317,6 +338,11 @@ fn hop(
     }
 }
 
+/// Whether a definition on `receiver` goes straight to `target`. It does for a proxy that only
+/// watches reads and assignments, whose `set` trap mostly ends with `Reflect.set`.
+pub(crate) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool {
+    plain_object::proxy_defines_on(vm, receiver, target)
+}
 fn target_has_call(vm: &Vm, target: Value) -> bool {
     match target.as_object() {
         Some(id) if vm.heap.kind_of(id) == ObjectKind::Proxy => {
@@ -340,6 +366,7 @@ fn create_proxy(
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(handler);
+        let data = ProxyData::new(target, handler);
         let raw = vm.heap.proxies.alloc_raw(data);
         let mut header = ObjHeader::new(ObjectKind::Proxy);
         if target_has_call(vm, target) {
@@ -370,6 +397,8 @@ fn revoke_proxy_native(
         data.revoked = true;
         data.target = Value::NULL;
         data.handler = Value::NULL;
+        data.trap_slots = [0xFF; 3];
+        data.handler_shape = ShapeId::EMPTY;
     }
     Ok(Value::UNDEFINED)
 }
@@ -378,6 +407,9 @@ fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: b
         return Ok(());
     };
     let raw = ensure_dict(vm, id)?;
+    let name_atom = Atom::NAME;
+    let length_atom = Atom::LENGTH;
+    let proto_atom = Atom::PROTOTYPE;
     let name_value = sval(vm, name);
     {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
@@ -566,6 +598,20 @@ pub fn proxy_get(
     atom: Atom,
     receiver: Value,
 ) -> R<Value> {
+    if let Some(outcome) = crate::vm::fast_proxy_get(vm, host, id, atom, receiver) {
+        return outcome;
+    }
+    proxy_get_slow(vm, host, id, atom, receiver)
+}
+#[cold]
+#[inline(never)]
+fn proxy_get_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    atom: Atom,
+    receiver: Value,
+) -> R<Value> {
     with_proxy_trap_guard(vm, |guard| {
         {
             let vm = guard.vm();
@@ -587,6 +633,21 @@ pub fn proxy_get(
 }
 /// Implements the `Proxy` `[[Set]]` internal method and its trap.
 pub fn proxy_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    atom: Atom,
+    value: Value,
+    receiver: Value,
+) -> R<bool> {
+    if let Some(outcome) = crate::vm::fast_proxy_set(vm, host, id, atom, value, receiver) {
+        return outcome;
+    }
+    proxy_set_slow(vm, host, id, atom, value, receiver)
+}
+#[cold]
+#[inline(never)]
+fn proxy_set_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     id: ObjectId,
@@ -617,11 +678,18 @@ pub fn proxy_set(
         if !to_bool(vm, result) {
             return Ok(false);
         }
+        checks::set(vm, host, data.target, atom, value)?;
         Ok(true)
     })
 }
 /// Implements the `Proxy` `[[HasProperty]]` internal method and its trap.
 pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: Atom) -> R<bool> {
+    crate::vm::fast_proxy_has(vm, host, id, atom)
+        .unwrap_or_else(|| proxy_has_slow(vm, host, id, atom))
+}
+#[cold]
+#[inline(never)]
+fn proxy_has_slow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: Atom) -> R<bool> {
     with_proxy_trap_guard(vm, |guard| {
         {
             let vm = guard.vm();
@@ -638,10 +706,23 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
         let vm = guard.vm();
         vm.root_temp(result);
         let present = to_bool(vm, result);
+        checks::has(vm, host, data.target, atom, present)?;
+        Ok(present)
     })
 }
 /// Implements the `Proxy` `[[Delete]]` internal method and its trap.
 pub fn proxy_delete_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    atom: Atom,
+) -> R<bool> {
+    crate::vm::fast_proxy_delete(vm, host, id, atom)
+        .unwrap_or_else(|| proxy_delete_property_slow(vm, host, id, atom))
+}
+#[cold]
+#[inline(never)]
+fn proxy_delete_property_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     id: ObjectId,
@@ -665,6 +746,7 @@ pub fn proxy_delete_property(
         if !to_bool(vm, result) {
             return Ok(false);
         }
+        checks::delete(vm, host, data.target, atom)?;
         Ok(true)
     })
 }
@@ -1100,6 +1182,9 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         Ok(trap_result)
     })
 }
+#[cfg(test)]
+#[path = "proxied_callback_tests.rs"]
+mod proxied_callback_tests;
 #[cfg(test)]
 #[path = "proxy_tests.rs"]
 mod tests;

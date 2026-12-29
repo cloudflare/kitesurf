@@ -4,6 +4,10 @@
 
 //! Property lookup, key order and prototype changes, with answers taken from V8.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::realm::Realm;
 use crate::vm::ops;
 

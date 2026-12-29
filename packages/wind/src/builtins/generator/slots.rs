@@ -13,6 +13,7 @@ use crate::value::{ObjectId, SymbolId, Value};
 use crate::vm::Vm;
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+const KIND_NAMES: [&str; 4] = [
     "\0ksIterHelperSlot",
     "\0ksIterWrapSlot",
     "\0ksAsyncFromSyncSlot",

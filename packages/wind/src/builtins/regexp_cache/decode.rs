@@ -4,9 +4,14 @@
 
 //! ECMAScript RegExp pattern decoding into code points for regress.
 
+use alloc::vec::Vec;
+
 use crate::error::{ErrorKind, JsError};
 use crate::parser::RegExpFlags;
 
+use super::{
+    HIGH_SURROGATE_END, HIGH_SURROGATE_START, LOW_SURROGATE_END, LOW_SURROGATE_START, hex_value,
+};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 const MAX_DECODED_LENGTH: usize = 2_097_152;
@@ -279,4 +284,12 @@ pub(super) fn decode_pattern(units: &[u16], flags: RegExpFlags) -> Result<Vec<u3
         (true, false) => super::legacy_case::spell_out_classes(&decoded),
         (false, _) => decoded,
     })
+}
+
+pub(crate) fn is_high_surrogate(unit: u16) -> bool {
+    (HIGH_SURROGATE_START..=HIGH_SURROGATE_END).contains(&unit)
+}
+
+pub(crate) fn is_low_surrogate(unit: u16) -> bool {
+    (LOW_SURROGATE_START..=LOW_SURROGATE_END).contains(&unit)
 }

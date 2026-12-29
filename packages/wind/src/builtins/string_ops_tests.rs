@@ -3,6 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::value::Value;
 #[cfg(feature = "local-unicode-normalize")]
 use NormalizationForm::{Nfc, Nfd, Nfkc, Nfkd};
 const EMPTY: StringId = StringId::EMPTY;
@@ -42,6 +47,10 @@ fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) -> V
 }
 fn st(heap: &mut Heap, id: StringId, sep: Option<StringId>, lim: usize) -> Vec<String> {
     let parts = split_str(heap, id, sep, lim);
+    parts.iter().map(|&part| t(heap, text_id(part))).collect()
+}
+fn text_id(value: Value) -> StringId {
+    value.as_string().expect("a string")
 }
 fn is_range<T>(result: Result<T, JsError>) -> bool {
     matches!(result, Err(err) if err.kind == ErrorKind::RangeError)
@@ -302,6 +311,60 @@ fn repeat_and_pad_use_the_shared_string_limit() {
     }
 }
 #[test]
+fn pad_with_empty_fill_returns_receiver_for_any_target_length() {
+    let mut heap = Heap::new();
+    let abc = s(&mut heap, "abc");
+    assert_eq!(pad_start(&mut heap, abc, i64::MAX, EMPTY).unwrap(), abc);
+    assert_eq!(pad_end(&mut heap, abc, i64::MAX, EMPTY).unwrap(), abc);
+
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(() => {
+                var calls = 0;
+                var emptyObj = { toString() { calls++; return ''; } };
+                var out = [
+                    'abc'.padStart(Infinity, ''),
+                    'abc'.padEnd(Infinity, ''),
+                    'abc'.padStart(0x7fffffff, ''),
+                    'abc'.padEnd(0x7fffffff, ''),
+                    'abc'.padStart(Number.MAX_SAFE_INTEGER, ''),
+                    'abc'.padEnd(Number.MAX_SAFE_INTEGER, ''),
+                    'abc'.padStart(2 ** 30, emptyObj),
+                    'abc'.padEnd(2 ** 30, emptyObj),
+                    ''.padStart(Infinity, ''),
+                    ''.padEnd(Infinity, ''),
+                ];
+                return out.join('|') + '#' + calls;
+            })()"#,
+            "abc|abc|abc|abc|abc|abc|abc|abc||#2",
+        ),
+        (
+            r#"(() => {
+                var out = [];
+                for (var f of [
+                    () => 'abc'.padStart(Infinity, ' '),
+                    () => 'abc'.padEnd(Infinity, ' '),
+                    () => 'abc'.padStart(2 ** 30),
+                    () => 'abc'.padEnd(2 ** 30),
+                    () => 'abc'.padStart(Infinity, Symbol()),
+                    () => 'abc'.padEnd(Infinity, Symbol()),
+                ]) {
+                    try { out.push(f()); } catch (e) { out.push(e.name); }
+                }
+                return out.join('|');
+            })()"#,
+            "RangeError|RangeError|RangeError|RangeError|TypeError|TypeError",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            crate::eval_fresh(source).unwrap_or_else(|e| panic!("{source}: {e}")),
+            *expected,
+            "{source}"
+        );
+    }
+}
+#[test]
 fn slicing_and_split_follow_ecmascript_rules() {
     let mut heap = Heap::new();
     let abc = s(&mut heap, "abc");
@@ -321,10 +384,42 @@ fn slicing_and_split_follow_ecmascript_rules() {
     assert_eq!(split_str(&mut heap, list, Some(EMPTY), 10).len(), 5);
     assert!(split_str(&mut heap, EMPTY, Some(EMPTY), 10).is_empty());
     let halves = split_str(&mut heap, face, Some(EMPTY), 10);
+    assert_eq!(u(&heap, text_id(halves[0])), vec![0xD83D]);
+    assert_eq!(u(&heap, text_id(halves[1])), vec![0xDE00]);
     assert_eq!(
         st(&mut heap, trailing, Some(dashes), 10),
         vec!["a", "b", ""]
     );
+}
+
+#[test]
+fn split_flat_byte_matches_split_str_across_lengths_and_limits() {
+    let mut heap = Heap::new();
+    let comma = s(&mut heap, ",");
+    let long = "abcdefghij,".repeat(5);
+    for text in [
+        "",
+        "abc",
+        ",",
+        ",,,",
+        "a,b,c,d",
+        "0123456789ABCD,0123456789ABCDE,x",
+        "\u{e9},\u{e0},a,\u{e9}\u{e0}",
+        long.as_str(),
+    ] {
+        let id = s(&mut heap, text);
+        for lim in [0, 1, 2, 3, 10, usize::MAX] {
+            let fast: Vec<String> = split_flat_byte(&mut heap, id, b',', lim)
+                .iter()
+                .map(|&part| t(&heap, text_id(part)))
+                .collect();
+            assert_eq!(
+                fast,
+                st(&mut heap, id, Some(comma), lim),
+                "{text:?} lim={lim}"
+            );
+        }
+    }
 }
 
 fn naive_find(hay: &[u16], needle: &[u16]) -> Option<usize> {

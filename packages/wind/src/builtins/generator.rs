@@ -28,6 +28,9 @@ pub(crate) use core::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
     use crate::builtins::R;
     use crate::builtins::err;
     use crate::error::ErrorKind;
@@ -74,6 +77,7 @@ mod tests {
     fn eval_js(realm: &mut Realm, src: &str) -> R<String> {
         let mut host = crate::DefaultHost;
         let value = realm.vm.eval_source(src, &mut host)?;
+        let text = ops::to_string_value_with_host(&mut realm.vm, &mut host, value)?;
         let id = text
             .as_string()
             .ok_or_else(|| err(ErrorKind::TypeError, "no string"))?;
@@ -367,6 +371,91 @@ mod tests {
             GeneratorAction::Raise(sent)
         );
         assert_eq!(yielded.state, GeneratorState::Executing);
+    }
+
+    #[test]
+    fn generator_return_runs_finally_without_entering_catch_or_assigning_the_yield() {
+        let src = r#"
+            var log = [], obj = { value: 5 };
+            function* g() {
+                try {
+                    try { obj.value = yield 1; log.push("continued"); }
+                    catch (e) { log.push("caught"); }
+                    finally { log.push("inner"); yield 2; }
+                } finally { log.push("outer"); }
+            }
+            var it = g(), a = it.next(), b = it.return(9), c = it.next();
+            [a.value, b.value, b.done, c.value, c.done, obj.value, log.join()].join("|")
+        "#;
+        assert_eq!(
+            crate::eval_fresh(src).unwrap(),
+            "1|2|false|9|true|5|inner,outer"
+        );
+    }
+
+    #[test]
+    fn generator_return_keeps_next_throw_and_disposal_distinct() {
+        let src = r#"
+            var log = [];
+            function* g() {
+                using resource = { [Symbol.dispose]() { log.push("dispose"); } };
+                try { var x = yield 1; log.push(x); }
+                catch (e) { log.push("caught:" + e); }
+                finally { log.push("finally"); }
+            }
+            var a = g(), b = g(), c = g();
+            a.next(); a.next(2);
+            b.next(); b.throw(3);
+            c.next(); log.push(c.return(4).value);
+            log.join()
+        "#;
+        assert_eq!(
+            crate::eval_fresh(src).unwrap(),
+            "2,finally,dispose,caught:3,finally,dispose,finally,dispose,4"
+        );
+    }
+
+    #[test]
+    fn generator_return_closes_suspended_destructuring_once() {
+        let src = r#"
+            var log = [];
+            function run(mode) {
+                var iter = {
+                    [Symbol.iterator]() { return this; },
+                    next() { return { value: undefined, done: false }; },
+                    return() {
+                        log.push(this === iter && arguments.length === 0);
+                        if (mode === 1) throw new Error("close");
+                        return mode === 2 ? null : {};
+                    }
+                };
+                function* g() { var x; [x = yield 1] = iter; log.push("continued"); }
+                var it = g(); it.next();
+                try { log.push(it.return(7).value); }
+                catch (e) { log.push(e.name); }
+                log.push(it.next().done);
+            }
+            run(0); run(1); run(2); log.join()
+        "#;
+        assert_eq!(
+            crate::eval_fresh(src).unwrap(),
+            "true,7,true,true,Error,true,true,TypeError,true"
+        );
+    }
+
+    #[test]
+    fn generator_return_closes_loop_then_finally_after_delegation() {
+        let src = r#"
+            var log = [];
+            function* source() { try { yield 1; } finally { log.push("loop"); } }
+            function* g() {
+                try { for (var x of source()) { yield* [x]; } }
+                finally { log.push("outer"); }
+            }
+            var it = g(); it.next(); var result = it.return(8);
+            [result.value, result.done, log.join()].join("|")
+        "#;
+        assert_eq!(crate::eval_fresh(src).unwrap(), "8|true|loop,outer");
     }
 
     #[test]
@@ -854,6 +943,7 @@ asyncIterProto|proto=Object.prototype|extensible=true|names=|symbols=[Symbol(Sym
 AsyncFunction|proto=function|extensible=true|names=length:data:w0e0c1=number:1,name:data:w0e0c1=str:AsyncFunction,prototype:data:w0e0c0=obj:asyncFuncProto|symbols=
 asyncFuncProto|proto=Function.prototype|extensible=true|names=constructor:data:w0e0c1=obj:AsyncFunction|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:AsyncFunction
 asyncFromSyncProto|proto=asyncIterProto|extensible=true|names=next:data:w1e0c1=fn:next/1,return:data:w1e0c1=fn:return/1,throw:data:w1e0c1=fn:throw/1|symbols=
+arrayIteratorProto|proto=Iterator.prototype|extensible=true|names=next:data:w1e0c1=fn:next/0|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:Array Iterator"#;
         assert_eq!(dump, expected);
     }
 
@@ -905,6 +995,12 @@ asyncFromSyncProto|proto=asyncIterProto|extensible=true|names=next:data:w1e0c1=f
 
     #[test]
     fn async_generator_queued_requests_all_succeed_and_settle_in_order() {
+        let requests = if cfg!(feature = "gc_zeal") {
+            300
+        } else {
+            262_150
+        };
+        let source = r#"
                 var settled = 0;
                 var outOfOrder = 0;
                 var failed = 0;
@@ -913,6 +1009,8 @@ asyncFromSyncProto|proto=asyncIterProto|extensible=true|names=next:data:w1e0c1=f
                   async function* seq(n) {
                     for (var i = 0; i < n; i++) yield i;
                   }
+                  var g = seq(REQUESTS);
+                  for (var i = 0; i < REQUESTS; i++) {
                     g.next().then(function (r) {
                       if (r.done || r.value !== settled) outOfOrder++;
                       settled++;
@@ -921,10 +1019,15 @@ asyncFromSyncProto|proto=asyncIterProto|extensible=true|names=next:data:w1e0c1=f
                   async function* normal() { yield 10; yield 20; yield 12; }
                   for await (var v of normal()) { normalSum += v; }
                 })();
+                "#
+        .replace("REQUESTS", &requests.to_string());
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.eval_script(&source).expect("async gen queue test");
         assert_eq!(
             engine
                 .eval_script("failed + '|' + outOfOrder + '|' + settled + '|' + normalSum")
                 .expect("result"),
+            format!("0|0|{requests}|42")
         );
     }
 }

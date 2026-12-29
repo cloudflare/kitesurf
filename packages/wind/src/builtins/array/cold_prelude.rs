@@ -122,6 +122,7 @@ pub(super) const NATIVES: &[PreludeExtra] = &[
 const PRELUDE: &str = concat!(
     "(function(functionCall,IntrinsicArray,RangeErrorCtor,TypeErrorCtor,mathFloor,",
     "asyncIteratorSymbol,iteratorSymbol,ObjectCtor,globalObject,isConstructor,construct,toObject,",
+    "lengthOf,defineElement,isSloppy,promiseIntrinsic){",
     "\"use strict\";",
     "function toInteger(v){if(v===undefined)return 0;var n=+v;if(n!==n)return 0;",
     "if(n===Infinity||n===-Infinity)return n;return n<0?-mathFloor(-n):mathFloor(n);}",
@@ -216,6 +217,7 @@ pub(super) const SPEC: PreludeSpec = PreludeSpec {
     source: PRELUDE,
     capture: CaptureMode::Paths {
         intrinsics: &INTRINSICS,
+        extras: NATIVES,
     },
     captured: CAPTURED,
     prefix: &[],
@@ -257,6 +259,9 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn crate::host::HostHooks<Vm>, ct
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::Engine;
 
     #[test]

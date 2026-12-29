@@ -4,10 +4,18 @@
 
 //! Join formatting, splice and sort, searching, ES2023 copies, and iterators.
 
+use alloc::format;
+use alloc::vec::Vec;
+
+use super::array_ops::{DenseHit, IndexEqMode};
 use super::sort_host::{collect_sortable, sort_defined_values, sort_generic};
 use super::*;
+use super::join::{self, COMMA};
+use crate::builtins::{Host, err, fresh_object, make_array, to_str};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
+use crate::platform::math;
 use crate::string::{Text, TextBuilder, invalid_string_length};
+use crate::value::{ShapeId, StringId, Value};
 use crate::vm::{get_property, ops, set_property};
 
 pub(super) fn to_string_id_value(
@@ -18,6 +26,7 @@ pub(super) fn to_string_id_value(
     if let Some(id) = value.as_string() {
         return Ok(id);
     }
+    to_str(vm, host, value)
 }
 
 pub(super) fn join_to_value(
@@ -26,23 +35,83 @@ pub(super) fn join_to_value(
     target: Value,
     separator: Value,
 ) -> R<Value> {
+    let base = vm.enter_roots();
+    vm.root_temp(target);
+    vm.root_temp(separator);
+    let mut entered = false;
+    let outcome = (|| -> R<Value> {
+        let len = length_of(vm, host, target)?;
+        let mut sep = TextBuilder::default();
+        if separator.is_undefined() {
+            sep.push_text(COMMA);
+        } else {
+            let id = to_string_id_value(vm, host, separator)?;
+            sep.push_string(&vm.heap.strings, id);
+        }
+        if len == 0 {
+            return Ok(Value::from_string(StringId::EMPTY));
+        }
+        if let Some(id) = target.as_object() {
+            if !super::format::enter_active_join(vm, id) {
+                return Ok(Value::from_string(StringId::EMPTY));
+            }
+            entered = true;
+        }
         let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
+        write_join_parts(vm, host, target, len, sep.as_text(), &mut out)?;
         let (id, buf) = out.try_finish_pooled(&mut vm.heap.strings)?;
         vm.scratch.put_bytes(buf);
         Ok(Value::from_string(id))
+    })();
+    if entered {
+        super::format::leave_active_join(vm);
+    }
+    vm.exit_roots(base);
+    outcome
 }
 
 fn join_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
+    out: &mut TextBuilder,
 ) -> R<()> {
     let object_id = target.as_object();
     if let Some(id) = object_id
+        && vm.active_joins.contains(&id)
     {
         return Ok(());
     }
+    // Nested arrays recurse in Rust without re-entering JS, so count each level against the
+    // native stack budget while letting cyclic arrays above short-circuit to empty text.
+    let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+        return Err(err(
+            ErrorKind::RangeError,
+            "Maximum call stack size exceeded",
+        ));
+    };
+    let vm = &mut *guard.vm;
+    let base = vm.enter_roots();
+    vm.root_temp(target);
+    let mut entered = false;
+    let outcome = (|| -> R<()> {
+        let len = length_of(vm, host, target)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if let Some(id) = object_id {
+            if !super::format::enter_active_join(vm, id) {
+                return Ok(());
+            }
+            entered = true;
+        }
+        write_join_parts(vm, host, target, len, COMMA, out)
+    })();
+    if entered {
+        super::format::leave_active_join(vm);
     }
+    vm.exit_roots(base);
+    outcome
 }
 
 fn write_join_parts(
@@ -50,16 +119,36 @@ fn write_join_parts(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
     len: u64,
+    separator: Text<'_>,
+    out: &mut TextBuilder,
 ) -> R<()> {
+    let dense = target
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Array);
+    let mut index = 0;
+    while index < len {
+        if let Some(id) = dense {
+            let (next, work) = join::push_dense_run(&vm.heap, id, index, len, separator, out);
+            vm.charge_work(work)?;
             if out.is_failed() {
                 return Err(invalid_string_length());
             }
+            if next != index {
+                index = next;
+                continue;
+            }
+        }
+        let written = out.len();
         if index > 0 {
+            out.push_text(separator);
         }
         let value = get_at(vm, host, target, index)?;
+        append_join_element(vm, host, value, out)?;
         if out.is_failed() {
             return Err(invalid_string_length());
         }
+        vm.charge_work((out.len() - written) as u64)?;
+        index += 1;
     }
     Ok(())
 }
@@ -68,12 +157,23 @@ pub(super) fn append_join_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
+    out: &mut TextBuilder,
 ) -> R<()> {
+    if value.is_nullish() || out.push_primitive(&vm.heap.strings, value) {
         return Ok(());
     }
     if let Some(object_id) = value.as_object() {
+        let header = vm.heap.header(object_id);
+        if header.kind == ObjectKind::Array
+            && header.shape == ShapeId::DENSE_ARRAY
+            && header.proto == vm.intrinsics.array_proto
+            && crate::vm::name_lists::clean_to_primitive_protos(vm)
+        {
+            return join_into(vm, host, value, out);
         }
     }
+    let id = to_str(vm, host, value)?;
+    out.push_string(&vm.heap.strings, id);
     Ok(())
 }
 
@@ -172,6 +272,7 @@ fn splice_delete_count(vm: &mut Vm, host: Host<'_>, args: &[Value], len: u64, at
     if number.is_infinite() {
         return Ok(remaining);
     }
+    let capped = math::trunc(number).min(remaining as f64);
     Ok(capped as u64)
 }
 
@@ -248,17 +349,123 @@ pub(super) fn require_comparator(vm: &Vm, comparator: Value) -> R<()> {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum NumericDenseKind {
+    I32,
+    F64,
+    ValuesI32,
+    ValuesF64,
+}
+
+/// Scans `PackedValues` once to separate all-`i32` arrays from mixed finite numbers.
+/// Stops at the first hole, non-number, `NaN`, or infinity so the array stays untouched.
+fn classify_numeric_values(data: &[Value]) -> Option<NumericDenseKind> {
+    let mut all_i32 = true;
+    for &value in data {
+        if value.is_i32() {
+            continue;
+        }
+        if !value.is_f64() || !value.as_f64_unchecked().is_finite() {
+            return None;
+        }
+        all_i32 = false;
+    }
+    Some(if all_i32 {
+        NumericDenseKind::ValuesI32
+    } else {
+        NumericDenseKind::ValuesF64
+    })
+}
+
+/// Sorts dense numeric arrays in place after verifying mutability and charging O(n log n)
+/// fuel, returning `Ok(false)` untouched on any non-number, non-finite float, or hole.
+fn try_sort_numeric_dense(vm: &mut Vm, target: Value, len: u64, descending: bool) -> R<bool> {
+    let Some(id) = charged_dense_range(vm, target, 0, 0..0)? else {
+        return Ok(false);
+    };
+    let Some(elements) = vm.heap.elements_of(id) else {
+        return Ok(false);
+    };
+    let Some(numeric_kind) = (match vm.heap.elements.get(elements) {
+        Some(ElementsKind::PackedI32(data)) if data.len() as u64 == len => {
+            Some(NumericDenseKind::I32)
+        }
+        Some(ElementsKind::InlineI32 { len: n, .. }) if u64::from(*n) == len && *n <= 3 => {
+            Some(NumericDenseKind::I32)
+        }
+        Some(ElementsKind::PackedF64(data))
+            if data.len() as u64 == len && data.iter().all(|value| value.is_finite()) =>
+        {
+            Some(NumericDenseKind::F64)
+        }
+        Some(ElementsKind::PackedValues(data)) if data.len() as u64 == len => {
+            classify_numeric_values(data)
+        }
+        _ => None,
+    }) else {
+        return Ok(false);
+    };
+    vm.charge_work(len.saturating_mul(u64::from(64 - len.leading_zeros())))?;
+    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
+        return Ok(false);
+    };
+    match (&mut *kind, numeric_kind) {
+        (ElementsKind::PackedI32(data), _) => {
+            crate::builtins::sort::sort_i32_numeric(data, descending);
+            Ok(true)
+        }
+        (ElementsKind::InlineI32 { len: n, data }, _) => {
+            crate::builtins::sort::sort_i32_numeric(&mut data[..usize::from(*n)], descending);
+            Ok(true)
+        }
+        (ElementsKind::PackedF64(data), _) => {
+            crate::builtins::sort::sort_f64_numeric(data, descending);
+            Ok(true)
+        }
+        (ElementsKind::PackedValues(data), NumericDenseKind::ValuesI32) => {
+            crate::builtins::sort::sort_values_i32_numeric(data, descending);
+            Ok(true)
+        }
+        (ElementsKind::PackedValues(data), NumericDenseKind::ValuesF64) => {
+            crate::builtins::sort::sort_values_f64_numeric(data, descending);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 #[optimize(size)]
 pub(super) fn sort_array_like(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
     comparator: Value,
+    len: u64,
 ) -> R<()> {
+    if len < 2 {
+        return Ok(());
     }
+    if comparator.is_undefined() {
+        if let Some(id) = charged_dense(vm, target, len * u64::from(64 - len.leading_zeros()))?
+            && let Some((elements, mut kind)) = take_kind(vm, id)
+        {
+            if matches!(kind, ElementsKind::Sparse(_)) {
+                restore_kind(vm, elements, kind);
+            } else {
+                root_kind_values(vm, &kind);
+                let outcome = array_ops::sort_default_lex(&mut kind, vm);
+                restore_kind(vm, elements, kind);
+                if outcome? {
+                    return Ok(());
+                }
             }
         }
+    } else if let Some(descending) = crate::vm::trivial_sub_comparator(vm, comparator)
+        && try_sort_numeric_dense(vm, target, len, descending)?
+    {
+        return Ok(());
     }
+    sort_generic(vm, host, target, comparator, len)
 }
 
 #[optimize(size)]
@@ -274,6 +481,8 @@ pub(super) fn sort(
         let comparator = arg(args, 0);
         vm.root_temp(comparator);
         require_comparator(vm, comparator)?;
+        let len = length_of(vm, host, this)?;
+        sort_array_like(vm, host, this, comparator, len)?;
         Ok(this)
     })
 }
@@ -308,6 +517,7 @@ pub(super) fn slice_to_array(
                 array_ops::slice_dense(kind, start32, end32)
             })
     {
+        vm.charge_work(end.saturating_sub(start))?;
         return array_from_kind(vm, sliced);
     }
     with_roots(vm, |vm| {
@@ -371,8 +581,22 @@ pub(super) fn index_of(
         }
         let search = arg(args, 0);
         let from = from_index(vm, host, arg(args, 1), len)?;
+        let hit: DenseHit =
+            array_ops::search_dense_fwd(vm, this, search, from, len, IndexEqMode::StrictEq);
+        if !hit.is_bail() {
+            let visited = hit
+                .index()
+                .map_or(len, |i| u64::from(i) + 1)
+                .saturating_sub(from);
+            vm.charge_work(visited)?;
+            return Ok(hit
+                .index()
+                .map_or(Value::from_i32(-1), |i| index_key(u64::from(i))));
         }
         for index in from..len {
+            if let Some(value) = present_at(vm, host, this, index)?
+                && ops::strict_eq_value(vm, value, search)
+            {
                 return Ok(index_key(index));
             }
         }
@@ -404,9 +628,24 @@ pub(super) fn rindex(
         if start < 0 {
             return Ok(Value::from_i32(-1));
         }
+        let start_u64 = start as u64;
+        let hit: DenseHit = array_ops::search_dense_rev(vm, this, search, start_u64, len);
+        if !hit.is_bail() {
+            let visited = hit
+                .index()
+                .map_or(start_u64 + 1, |i| start_u64 + 1 - u64::from(i));
+            vm.charge_work(visited)?;
+            return Ok(hit
+                .index()
+                .map_or(Value::from_i32(-1), |i| index_key(u64::from(i))));
+        }
         let mut cursor = start;
         while cursor >= 0 {
             let index = cursor as u64;
+            if let Some(value) = present_at(vm, host, this, index)?
+                && ops::strict_eq_value(vm, value, search)
+            {
+                return Ok(index_key(index));
             }
             cursor -= 1;
         }
@@ -429,6 +668,15 @@ pub(super) fn includes(
         }
         let search = arg(args, 0);
         let from = from_index(vm, host, arg(args, 1), len)?;
+        let hit: DenseHit =
+            array_ops::search_dense_fwd(vm, this, search, from, len, IndexEqMode::SameValueZero);
+        if !hit.is_bail() {
+            let visited = hit
+                .index()
+                .map_or(len, |i| u64::from(i) + 1)
+                .saturating_sub(from);
+            vm.charge_work(visited)?;
+            return Ok(if hit.index().is_some() { TRUE } else { FALSE });
         }
         for index in from..len {
             let value = get_at(vm, host, this, index)?;
@@ -508,6 +756,7 @@ pub(super) fn make_array_iterator(
         let id = fresh_object(
             vm,
             ObjectKind::Ordinary,
+            SlabClass::Class2,
             ShapeId::EMPTY,
             proto_value.as_object(),
         );
@@ -526,6 +775,7 @@ pub(super) fn make_array_iterator(
     })
 }
 
+pub(crate) fn keys(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
@@ -543,6 +793,7 @@ pub(super) fn values(
     make_array_iterator(vm, host, this, 1)
 }
 
+pub(crate) fn entries(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
@@ -557,6 +808,33 @@ pub(super) fn iter_next(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
+    let item = iterator_step(vm, host, this)?;
+    crate::vm::make_iter_result(vm, item.unwrap_or(Value::UNDEFINED), item.is_none())
+}
+
+/// Creates the iterator that a loop over `array` would have at `position`.
+pub(crate) fn iterator_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    array: Value,
+    position: i32,
+) -> R<Value> {
+    iterator_at_kind(vm, host, array, position, 1)
+}
+
+pub(crate) fn iterator_at_kind(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    array: Value,
+    position: i32,
+    kind: i32,
+) -> R<Value> {
+    let iterator = make_array_iterator(vm, host, array, kind)?;
+    let slot = Atom::ARRAY_ITER_INDEX;
+    set_property(vm, host, iterator, slot, Value::from_i32(position), false)?;
+    Ok(iterator)
+}
+
 /// Advances an unchanged iterator over the elements of a typed array, or over an array element
 /// that is present. Every other case returns `None` before anything changed.
 fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Value>> {
@@ -596,12 +874,19 @@ fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Value>> {
     Ok(value)
 }
 
+/// Advances an array iterator and returns its next value, or `None` at the end.
+pub(crate) fn iterator_step(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> R<Option<Value>> {
     if let Some(value) = step_in_place(vm, this)? {
         return Ok(Some(value));
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);
         super::iter_slots::require_own_iterator_slots(vm, this)?;
+        let kind_slot = Atom::ARRAY_ITER_KIND;
         let kind_value = get_property(vm, host, this, kind_slot)?;
         let Some(kind) = kind_value.as_i32() else {
             return Err(err(
@@ -609,18 +894,22 @@ fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Value>> {
                 "Array Iterator next called on incompatible receiver",
             ));
         };
+        let target_slot = Atom::ARRAY_ITER_TARGET;
         let target = get_property(vm, host, this, target_slot)?;
         if target.is_undefined() {
+            return Ok(None);
         }
         vm.root_temp(target);
         let len = match crate::builtins::typed_array::view::iteration_length(vm, target)? {
             Some(len) => len,
             None => length_of(vm, host, target)?,
         };
+        let index_slot = Atom::ARRAY_ITER_INDEX;
         let index_value = get_property(vm, host, this, index_slot)?;
         let index = to_length(vm, host, index_value)?;
         if index >= len {
             let _ = set_property(vm, host, this, target_slot, Value::UNDEFINED, false)?;
+            return Ok(None);
         }
         let value = match kind {
             0 => index_key(index),
@@ -634,5 +923,6 @@ fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Value>> {
         vm.root_temp(value);
         let next_index = Value::from_number((index + 1) as f64);
         let _ = set_property(vm, host, this, index_slot, next_index, false)?;
+        Ok(Some(value))
     })
 }

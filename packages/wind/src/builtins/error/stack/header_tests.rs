@@ -4,6 +4,8 @@
 
 //! The first line of a stack and the names of its scripts. All expected values come from V8.
 
+use alloc::format;
+
 use crate::eval_fresh;
 
 fn first_lines(rows: &[(&str, &str)]) {

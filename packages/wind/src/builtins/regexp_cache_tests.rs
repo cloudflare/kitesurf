@@ -4,6 +4,10 @@
 
 use super::*;
 
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::AtomTable;
 use crate::parser::parse_script;
 
@@ -75,6 +79,29 @@ fn regex_validation_work_is_flat_in_alternatives() {
         parse_script(&source, &mut atoms, false).expect("parse");
         assert_eq!(full_compiles(), 0, "alternatives={count}");
         assert_eq!(validate_calls(), 1, "alternatives={count}");
+    }
+}
+
+#[test]
+fn valid_literals_caches_large_patterns_and_separates_flags() {
+    let mut pattern = String::from("vlit_cache_0");
+    for index in 1..150 {
+        pattern.push_str(&format!("|vlit_cache_{index}"));
+    }
+    assert!(pattern.len() > 512 && pattern.len() <= 4096);
+    reset_counters();
+    let mut atoms = AtomTable::new();
+    for (source, calls) in [
+        (format!("let a = /{pattern}/i;"), 1),
+        (format!("let b = /{pattern}/i;"), 1),
+        (format!("let c = /{pattern}/g;"), 2),
+        (format!("let d = /{pattern}/g;"), 2),
+        (format!("let e = /{pattern}/i;"), 2),
+        (format!("let x = /vlit_huge_{}/;", "z".repeat(4200)), 3),
+        (format!("let y = /vlit_huge_{}/;", "z".repeat(4200)), 4),
+    ] {
+        parse_script(&source, &mut atoms, false).expect("parse");
+        assert_eq!(validate_calls(), calls);
     }
 }
 
@@ -272,6 +299,7 @@ fn regexp_source_escaping_matches_es2025() {
         assert_eq!(heap_text(&heap, source), expected);
     }
 }
+
 #[test]
 fn escape_regexp_limits_match_output_size() {
     let mut heap = Heap::new();
@@ -297,3 +325,37 @@ fn escape_regexp_limits_match_output_size() {
     assert_eq!(heap_text(&heap, escaped), "\\u2028");
 }
 
+#[test]
+fn parsed_literal_cache_reuses_ir_clears_and_skips_leading_loop() {
+    super::clear_parsed_literals();
+    reset_counters();
+    let mut atoms = AtomTable::new();
+    parse_script(
+        "let a = /^re_parsed_anchor$/; let b = /re_parsed_sticky/y; \
+         let c = /re_parsed_plain/; let d = /re_parsed_loop+x/;",
+        &mut atoms,
+        false,
+    )
+    .expect("parse");
+    assert_eq!(full_compiles(), 0);
+    assert!(super::parsed::take(&units("^re_parsed_anchor$"), flags(0)).is_some());
+    assert!(super::parsed::take(&units("re_parsed_sticky"), flags(RegExpFlags::STICKY)).is_some());
+    assert!(super::parsed::take(&units("re_parsed_plain"), flags(0)).is_some());
+    assert!(super::parsed::take(&units("re_parsed_loop+x"), flags(0)).is_none());
+    assert!(super::parsed::take(&units("^re_parsed_anchor$"), flags(0)).is_none());
+    let mut atoms = AtomTable::new();
+    parse_script("let e = /^re_parsed_clear$/;", &mut atoms, false).expect("parse");
+    super::clear_parsed_literals();
+    assert!(super::parsed::take(&units("^re_parsed_clear$"), flags(0)).is_none());
+    let mut atoms = AtomTable::new();
+    parse_script(
+        "let f = /^re_parsed_sweep_keep$/; let g = /^re_parsed_sweep_drop$/;",
+        &mut atoms,
+        false,
+    )
+    .expect("parse");
+    super::sweep_parsed_literals();
+    assert!(super::parsed::take(&units("^re_parsed_sweep_keep$"), flags(0)).is_some());
+    super::sweep_parsed_literals();
+    assert!(super::parsed::take(&units("^re_parsed_sweep_drop$"), flags(0)).is_none());
+}

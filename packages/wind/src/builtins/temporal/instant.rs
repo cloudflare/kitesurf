@@ -4,11 +4,14 @@
 
 //! `Temporal.Instant` builtin.
 
+use alloc::string::ToString;
+
 use temporal_rs::Instant;
 
 use crate::builtins::{R, arg, err, to_num};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
@@ -61,6 +64,7 @@ fn instant_from_epoch_milliseconds(
     args: &[Value],
 ) -> R<Value> {
     let number = to_num(vm, host, arg(args, 0))?;
+    if !number.is_finite() || math::fract(number) != 0.0 || number.abs() > 8_640_000_000_000_000.0 {
         return Err(err(
             ErrorKind::RangeError,
             "epochMilliseconds is out of range",

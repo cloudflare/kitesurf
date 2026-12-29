@@ -4,14 +4,36 @@
 
 //! ECMA-262 RegExp compilation, bounded literal caches, and UTF-16-safe matching.
 
+use core::cell::{Cell, RefCell};
+use alloc::collections::VecDeque;
+use core::ops::Range;
+use alloc::rc::Rc;
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+#[cfg(test)]
+use std::thread_local;
+
+use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::hash::{SeededBuildHasher, SeededHashMap};
+use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::parser::RegExpFlags;
+use crate::shape::PropertyFlags;
 use crate::string::{MAX_STRING_UNITS, Text, TextView, invalid_string_length, reserve_string_exact};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::vm::Vm;
 
 mod decode;
+mod legacy_case;
+mod parsed;
+
+pub(crate) use decode::{is_high_surrogate, is_low_surrogate};
+#[cfg(test)]
+pub(crate) use parsed::clear as clear_parsed_literals;
 pub(crate) use parsed::sweep_stale as sweep_parsed_literals;
 use parsed::{flag_bit, parse_flag_units};
 
@@ -107,23 +129,97 @@ impl RegExpMatch {
     }
 }
 
+/// What a search may still spend and what it has spent. A global loop shares one of these, so it
+/// reads and charges the fuel of the VM once, however many matches it finds.
+#[derive(Debug)]
+pub(crate) struct Steps {
+    left: u64,
+    used: u64,
+    exhausted: bool,
+}
 
+impl Steps {
+    pub(crate) fn new(left: u64) -> Self {
+        Self {
+            left,
+            used: 0,
+            exhausted: false,
+        }
+    }
+
+    pub(crate) fn of(vm: &Vm) -> Self {
+        Self::new(vm.regex_work_budget())
+    }
+
+    /// Runs one search, which gets its budget and returns what it found, the steps it took and
+    /// whether they ran out.
+    pub(crate) fn run<T>(
+        &mut self,
+        search: impl FnOnce(u64) -> (Option<T>, u64, bool),
+    ) -> Option<T> {
+        let (found, used, exhausted) = search(self.left);
+        #[cfg(test)]
+        STEPS_SPENT.with(|spent| spent.set(spent.get() + used));
+        self.left = self.left.saturating_sub(used);
+        self.used = self.used.saturating_add(used);
+        self.exhausted |= exhausted;
+        found
+    }
+
+    /// A search that ran out of steps has decided nothing. It ends the script like an endless
+    /// loop, because reporting it as a failed match would be a wrong answer.
+    pub(crate) fn charge(&self, vm: &mut Vm) -> Result<(), JsError> {
+        if self.exhausted {
+            return Err(vm.exhaust_fuel());
+        }
         if vm.fuel == u64::MAX {
             return Ok(());
         }
+        vm.charge_regex_work(self.used)
+    }
 }
 
+crate::platform::wind_local! {
     static MATCH_SCRATCH: Cell<Option<Box<regress::MatchScratch>>> = const { Cell::new(None) };
     /// Literals without errors. The same code is often parsed again, when a function is called
     /// for the first time or a script runs twice, and checking a pattern is slow.
     static VALID_LITERALS: RefCell<ValidLiterals> = const { RefCell::new(ValidLiterals::new()) };
+}
 
 /// Borrows the reusable `MatchScratch` and returns it bounded on drop.
+/// Nested matches take a fresh buffer so callbacks and getters never alias state.
+pub(crate) struct ScratchGuard {
+    scratch: Option<Box<regress::MatchScratch>>,
+}
 
+impl ScratchGuard {
+    #[inline]
+    pub(crate) fn take() -> Self {
         let scratch = MATCH_SCRATCH.with(Cell::take);
+        let scratch = scratch.unwrap_or_else(|| Box::new(regress::MatchScratch::default()));
+        Self {
+            scratch: Some(scratch),
+        }
+    }
 
+    #[inline]
+    pub(crate) fn get_mut(&mut self) -> &mut regress::MatchScratch {
+        self.scratch.as_deref_mut().expect("scratch guard active")
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take()
+            && scratch.captures().len() <= MAX_RETAINED_CAPTURES
+        {
+            MATCH_SCRATCH.with(|cell| cell.set(Some(scratch)));
+        }
+    }
+}
 #[derive(Debug)]
 pub struct CompiledRegExp {
+    pub(crate) regex: regress::Regex,
     flags: RegExpFlags,
     named_groups: Rc<[(Box<str>, u32)]>,
 }
@@ -136,6 +232,8 @@ impl CompiledRegExp {
         named_groups: Vec<(Box<str>, u32)>,
     ) -> Result<Self, JsError> {
         compile_named(pattern, validate_regexp_flags(flags)?, named_groups)
+    }
+
     /// Returns the flags this pattern was compiled with.
     #[inline]
     pub fn flags(&self) -> RegExpFlags {
@@ -154,16 +252,75 @@ impl CompiledRegExp {
         self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
-
+    pub(crate) fn exec_view_into(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+        scratch: &mut regress::MatchScratch,
+    ) -> Option<Range<usize>> {
+        let mut start = start as usize;
+        if self.unicode_input() {
+            start = text.character_start(start);
+        }
+        let len = match text {
+            TextView::Ascii(ascii) => ascii.len(),
+            TextView::Wide(units) => units.len(),
+        };
+        if start > len {
+            return None;
+        }
+        let re = &self.regex;
+        steps.run(|budget| match text {
+            TextView::Ascii(ascii) => {
+                re.find_from_ascii_bytes_with_scratch(ascii.as_bytes(), start, budget, scratch)
+            }
+            TextView::Wide(units) if self.unicode_input() => {
+                re.find_from_utf16_with_scratch(units, start, budget, scratch)
+            }
+            TextView::Wide(units) => re.find_from_ucs2_with_scratch(units, start, budget, scratch),
+        })
+    }
+    pub(crate) fn exec_view_with_scratch(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+        scratch: &mut regress::MatchScratch,
+    ) -> Option<RegExpMatch> {
+        let range = self.exec_view_into(text, start, steps, scratch)?;
+        Some(self.build_from_scratch(range, scratch.captures()))
     }
 
+    pub(crate) fn exec_view(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+    ) -> Option<RegExpMatch> {
+        let mut guard = ScratchGuard::take();
+        self.exec_view_with_scratch(text, start, steps, guard.get_mut())
+    }
+
+    /// Matches a heap string from `start` without a limit, for callers that have no VM. Offsets
+    /// are UTF-16 code units, whichever way the heap stores the text.
+    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
         let mut steps = Steps::new(u64::MAX);
+        heap.with_string_view(input, false, |text| self.exec_view(text, start, &mut steps))
     }
 
     fn unicode_input(&self) -> bool {
         self.flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0
     }
 
+    pub(crate) fn build_from_scratch(
+        &self,
+        range: Range<usize>,
+        raw: &[Option<Range<usize>>],
+    ) -> RegExpMatch {
+        let index = |range: &Range<usize>| range.start as u32..range.end as u32;
+        let captures = raw.iter().map(|c| c.as_ref().map(index)).collect();
+        self.build_match(index(&range), captures)
     }
     fn build_match(&self, range: Range<u32>, captures: Vec<Option<Range<u32>>>) -> RegExpMatch {
         make_match(
@@ -300,19 +457,77 @@ impl ValidLiterals {
 }
 /// Parses and validates ES2025 RegExp flags from a Rust string.
 pub fn parse_regexp_flags(flags: &str) -> Result<RegExpFlags, JsError> {
+    let units = flags
+        .chars()
+        .map(|ch| if ch.is_ascii() { ch as u16 } else { 0 });
+    parse_flag_units(units).ok_or_else(|| invalid_flags(flags))
 }
 
 /// Parses and validates ES2025 RegExp flags from UTF-16 code units.
 pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
+    parse_flag_units(flags.iter().copied())
+        .ok_or_else(|| invalid_flags(&String::from_utf16_lossy(flags)))
 }
 
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
+    if flags == StringId::EMPTY {
+        return Ok(RegExpFlags(0));
+    }
+    if !flags.is_gc_managed() {
+        return flag_bit((flags.0 - 1) as u16)
+            .map(RegExpFlags)
+            .ok_or_else(|| invalid_flags(&heap.strings.to_rust_string_lossy(flags)));
+    }
+    let parsed = match heap.strings.text(flags) {
+        Some(Text::Latin1(bytes)) => parse_flag_units(bytes.iter().map(|&b| u16::from(b))),
+        Some(Text::Utf16(units)) => parse_flag_units(units.iter().copied()),
+        Some(Text::Wide(wide)) => parse_flag_units(wide.iter()),
+        None => parse_flag_units(
+            (0..heap.strings.len(flags)).map(|i| heap.strings.code_unit_at(flags, i).unwrap_or(0)),
+        ),
+    };
+    parsed.ok_or_else(|| invalid_flags(&heap.strings.to_rust_string_lossy(flags)))
 }
 
+/// The atom of `lastIndex`, which every new RegExp and every match needs. The heap remembers it,
+/// so it is only looked up by its text once.
+pub(crate) fn last_index_atom(vm: &mut Vm) -> Atom {
+    let lookups = &mut vm.heap.regexp_lookups;
+    *lookups
+        .last_index
+        .get_or_insert_with(|| vm.atoms.intern("lastIndex"))
+}
+
+/// The shape of a RegExp without other properties than `lastIndex`. A literal in a loop makes a
+/// new object every time, and a dictionary for each would take longer than a short match.
+pub(crate) fn regexp_shape(vm: &mut Vm) -> ShapeId {
+    if let Some(shape) = vm.heap.regexp_lookups.object_shape {
+        return shape;
+    }
+    let atom = last_index_atom(vm);
+    let shapes = &mut vm.heap.shapes;
     let shape = shapes.transition_engine(ShapeId::EMPTY, atom, PropertyFlags::WRITABLE);
+    vm.heap.regexp_lookups.object_shape = Some(shape);
+    shape
 }
 
+/// Creates a RegExp. The caller keeps the source and the flags alive until this returns, because
+/// nothing refers to them before the object exists.
+pub(crate) fn alloc_regexp(
+    vm: &mut Vm,
+    source: StringId,
+    flags_bits: u16,
+    compiled: crate::heap::CompiledHandle,
+    proto: Option<ObjectId>,
+) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::RegExp);
+    header.shape = regexp_shape(vm);
+    header.proto = proto;
+    header.set_regexp(source, flags_bits, compiled);
+    let id = vm.rooted_alloc_object(SlabClass::Class1, header);
+    vm.heap.set_inline_primitive(id, 0, Value::from_i32(0));
+    id
 }
 
 /// Returns the canonical flag string in `dgimsuvy` order.
@@ -538,6 +753,10 @@ fn invalid_pattern(pattern: &[u16], flags: RegExpFlags, reason: &str) -> JsError
     )
 }
 
+fn validate_regexp_flags(flags: RegExpFlags) -> Result<RegExpFlags, JsError> {
+    let both = flags.0 & RegExpFlags::UNICODE != 0 && flags.0 & RegExpFlags::UNICODE_SETS != 0;
+    if flags.0 & !ALL_FLAGS != 0 || both {
+        return Err(invalid_flags(&regexp_flags_to_string(flags)));
     }
     Ok(flags)
 }
@@ -546,11 +765,50 @@ fn invalid_pattern(pattern: &[u16], flags: RegExpFlags, reason: &str) -> JsError
 thread_local! {
     static FULL_REGEX_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VALIDATE_REGEXP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STEPS_SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The steps all searches on this thread took since the last call. They are an exact measure of
+/// the work, so a test can tell whether it grows with the text.
+#[cfg(test)]
+pub(crate) fn take_steps_spent() -> u64 {
+    STEPS_SPENT.with(|spent| spent.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn add_steps_spent(used: u64) {
+    STEPS_SPENT.with(|spent| spent.set(spent.get() + used));
+}
+
+#[inline(never)]
+pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), JsError> {
+    if pattern.len() > MAX_REMEMBERED_BYTES {
+        let units: Vec<u16> = pattern.encode_utf16().collect();
+        return validate_regexp(&units, flags);
+    }
     if VALID_LITERALS.with_borrow(|known| known.contains(pattern, flags.0)) {
+        return Ok(());
+    }
+    let units: Vec<u16> = pattern.encode_utf16().collect();
+    #[cfg(test)]
+    VALIDATE_REGEXP_CALLS.with(|count| count.set(count.get() + 1));
+    let flags = validate_regexp_flags(flags)?;
+    let (codepoints, regress_flags) = decode_and_flags(&units, flags)?;
+    let mut ire = regress::backends::try_parse(codepoints.iter().copied(), regress_flags)
+        .map_err(|err| invalid_pattern(&units, flags, &err.to_string()))?;
     VALID_LITERALS.with_borrow_mut(|known| known.insert(pattern, flags.0));
+    if parsed::cannot_have_leading_loop(pattern, flags) {
+        parsed::remember(
+            units,
+            flags,
+            Box::new(move || {
+                regress::backends::optimize(&mut ire);
                 regress::backends::try_emit(&ire).map(regress::Regex::from)
+            }),
+        );
+    }
+    Ok(())
+}
 /// Validates a pattern and flags without optimizing or emitting the regex.
 pub fn validate_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<(), JsError> {
     #[cfg(test)]
@@ -592,9 +850,16 @@ fn compile_named(
     flags: RegExpFlags,
     named: Vec<(Box<str>, u32)>,
 ) -> Result<CompiledRegExp, JsError> {
+    let regex = match parsed::take(pattern, flags) {
         Some(finish) => {
             finish().map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))?
         }
+        None => {
+            let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
+            regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags)
+                .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))?
+        }
+    };
     #[cfg(test)]
     FULL_REGEX_COMPILES.with(|count| count.set(count.get() + 1));
     Ok(CompiledRegExp {
@@ -612,10 +877,15 @@ pub(super) struct PatternScan {
 
 #[optimize(size)]
 pub(super) fn scan_pattern(pattern: &[u16], unicode_sets: bool) -> PatternScan {
+    let has_named = pattern
+        .windows(3)
+        .any(|w| w == [u16::from(b'('), u16::from(b'?'), u16::from(b'<')]);
+    if !has_named {
         return PatternScan {
             named: Vec::new(),
             backrefs: Vec::new(),
         };
+    }
     let mut named = Vec::new();
     let mut backrefs = Vec::new();
     let mut group_index = 0u32;

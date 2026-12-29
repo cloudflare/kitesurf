@@ -4,6 +4,8 @@
 
 //! `Temporal.Now` builtin.
 
+use alloc::format;
+
 use temporal_rs::host::{HostClock, HostHooks as TemporalHostHooks, HostTimeZone};
 use temporal_rs::now::Now;
 use temporal_rs::provider::TimeZoneProvider;
@@ -13,6 +15,7 @@ use temporal_rs::{TemporalResult, TimeZone};
 use crate::builtins::{R, arg, fresh_object, sval};
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
@@ -30,6 +33,7 @@ impl HostClock for ClockHost<'_> {
     fn get_host_epoch_nanoseconds(&self) -> TemporalResult<EpochNanoseconds> {
         let ms = self.host.now_ms();
         let ns = if ms.is_finite() {
+            math::trunc(ms * 1_000_000.0) as i128
         } else {
             0
         };

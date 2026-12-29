@@ -7,7 +7,17 @@
 #[cfg(not(any(feature = "local-number-formatters", feature = "host-delegation")))]
 compile_error!("Number formatting needs local-number-formatters or host-delegation");
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+#[cfg(feature = "local-number-formatters")]
+use alloc::format;
+#[cfg(feature = "local-number-formatters")]
+use alloc::string::ToString;
+#[cfg(feature = "local-number-formatters")]
+use alloc::vec::Vec;
+
 use crate::bigint::{BigInt, BigIntOverflow};
+use crate::platform::math;
 #[cfg(feature = "local-number-formatters")]
 use crate::bigint::BigUint;
 
@@ -15,7 +25,9 @@ use super::bigint_ops::to_f64;
 #[cfg(feature = "local-number-formatters")]
 use crate::error::{ErrorKind, JsError};
 
+mod digits;
 pub(crate) use digits::{DIGIT_PAIRS, FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
+
 #[cfg(feature = "local-number-formatters")]
 const MAX_DIGITS: u32 = 100;
 
@@ -75,6 +87,7 @@ fn format_radix(_value: f64, _radix: u8) -> String {
 fn format_radix(value: f64, radix: u8) -> String {
     let negative = value.is_sign_negative();
     let value = value.abs();
+    let mut integer = math::floor(value);
     let fraction = value - integer;
     let mut delta = 0.5 * (next_up(value) - value);
     let min_positive = f64::from_bits(1);
@@ -307,6 +320,26 @@ pub fn to_fixed(value: f64, digits: u32) -> Result<String, JsError> {
             "toFixed() digits argument must be between 0 and 100",
         ));
     }
+    if !value.is_finite() || value.abs() >= 1e21 {
+        return Ok(number_to_string(value, 10));
+    }
+    let (mantissa, exponent) = decode_positive(value.abs());
+    let scaled = BigUint::from(mantissa) * pow10(digits);
+    let shift = exponent.unsigned_abs();
+    let rounded = if exponent < 0 {
+        (scaled + (BigUint::from(1u8) << (shift - 1))) >> shift
+    } else {
+        scaled << shift
+    };
+    let places = digits as usize;
+    let mut text = format!("{:0>1$}", rounded.to_str_radix(10), places + 1);
+    if places > 0 {
+        text.insert(text.len() - places, '.');
+    }
+    if value < 0.0 {
+        text.insert(0, '-');
+    }
+    Ok(text)
 }
 
 /// Formats `Number.prototype.toExponential(fractionDigits)`.
@@ -444,6 +477,7 @@ pub(super) fn parse_digits(digits: &str, radix: u8) -> Option<BigInt> {
 
 /// More significant digits than this can only be infinity in a Number.
 fn radix_digit_limit(radix: u8) -> usize {
+    math::ceil(1025.0 / math::log2(f64::from(radix))) as usize
 }
 
 fn parse_radix_digits(digits: &str, radix: u8) -> Option<f64> {
@@ -623,12 +657,14 @@ pub fn to_integer_or_infinity(value: f64) -> f64 {
     if value.is_nan() || value == 0.0 {
         return 0.0;
     }
+    let truncated = math::trunc(value);
     if truncated == 0.0 { 0.0 } else { truncated }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn is_negative_zero(value: f64) -> bool {
         value == 0.0 && value.is_sign_negative()
@@ -710,6 +746,19 @@ mod tests {
     #[test]
     fn to_fixed_cases_and_range_errors() {
         assert_eq!(to_fixed(0.0, 0).unwrap(), "0");
+        assert_eq!(to_fixed(2.949029909160572e-18, 9).unwrap(), "0.000000000");
+        assert_eq!(
+            to_fixed(-2.949029909160572e-18, 20).unwrap(),
+            "-0.00000000000000000295"
+        );
+        assert_eq!(
+            to_fixed(5e-324, 100).unwrap(),
+            format!("0.{}", "0".repeat(100))
+        );
+        assert_eq!(
+            to_fixed(999999999999999900000.0, 1).unwrap(),
+            "999999999999999868928.0"
+        );
         assert_eq!(to_fixed(-0.0, 2).unwrap(), "0.00");
         assert_eq!(to_fixed(1.35, 1).unwrap(), "1.4");
         assert_eq!(to_fixed(1.25, 1).unwrap(), "1.3");

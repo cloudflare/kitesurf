@@ -4,8 +4,12 @@
 
 //! ECMAScript `Reflect` builtins and shared object internal-method helpers.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
+use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -23,6 +27,7 @@ use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, sval, with_root
 
 #[path = "reflect_ta.rs"]
 mod reflect_ta;
+pub(crate) use reflect_ta::own_index_count;
 pub(crate) fn define_typed_numeric(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -127,6 +132,9 @@ pub fn object_get(
     receiver: Value,
 ) -> R<Value> {
     let id = object_id(target)?;
+    if let Some(found) = crate::vm::plain_object::read_cached(vm, id, atom) {
+        return Ok(found);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(receiver);
@@ -141,6 +149,9 @@ pub(crate) fn object_has(
     atom: Atom,
 ) -> R<bool> {
     let id = object_id(target)?;
+    if let Some(found) = crate::vm::plain_object::has_cached(vm, id, atom) {
+        return Ok(found);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_atom(atom);
@@ -218,8 +229,10 @@ fn call_setter(
     if !is_callable_value(vm, setter) {
         return Ok(false);
     }
+    vm.call_value_weighted(setter, receiver, &[value], host, 3)?;
     Ok(true)
 }
+
 pub fn object_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -240,6 +253,7 @@ pub fn object_set(
         // An index belongs with the elements, where a definition puts it.
         // Everything else ends up where an assignment to the target would put it.
         if receiver.as_object() != Some(id)
+            && proxy::defines_on(vm, receiver, id)
             && vm.atoms.index_of(atom).is_none()
             && crate::vm::plain_object::assign(vm, id, atom, value)
         {
@@ -404,9 +418,35 @@ const METHODS: &[MethodSpec] = &[
     MethodSpec::magic("set", reflect_method, 12),
     MethodSpec::magic("setPrototypeOf", reflect_method, 13),
 ];
+
+/// Installs the global `Reflect` object and its thirteen methods.
+pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let base = vm.enter_roots();
+    let id = fresh_object(
+        vm,
+        ObjectKind::Ordinary,
+        SlabClass::Class3,
+        ShapeId::EMPTY,
+        vm.intrinsics.object_proto,
+    );
+    let reflect = Value::from_object(id);
+    vm.root_temp(reflect);
+    meta::install_methods(vm, host, reflect, METHODS);
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let tag = sval(vm, "Reflect");
+    vm.root_temp(tag);
+    let _ = super::object::define_data(vm, id, tag_atom, tag, PropertyFlags::CONFIGURABLE);
+    super::object::install_stdlib_tags(vm, host);
+    let atom = vm.atoms.intern("Reflect");
+    vm.declare_global(atom, reflect, true);
+    vm.exit_roots(base);
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "gc_zeal")]
     use super::*;
+    use alloc::format;
 
     #[test]
     fn reflect_set_negative_controls_return_false_without_mutating() {
@@ -451,6 +491,7 @@ mod tests {
     #[test]
     fn object_set_keeps_newly_allocated_string_and_object_values_under_gc_zeal() {
         let mut vm = Vm::new();
+        let mut host = crate::DefaultHost;
         let base = vm.enter_roots();
         let target = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
         vm.root_temp(target);

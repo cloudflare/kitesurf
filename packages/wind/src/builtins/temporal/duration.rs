@@ -11,6 +11,7 @@ use temporal_rs::Duration;
 use crate::builtins::{R, arg, err, to_num};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
@@ -28,6 +29,7 @@ use super::{TAG_DURATION, create_instance};
 
 fn duration_field_i64(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i64> {
     let number = to_num(vm, host, value)?;
+    if !number.is_finite() || math::fract(number) != 0.0 {
         return Err(err(
             ErrorKind::RangeError,
             "duration field must be an integer",
@@ -41,6 +43,7 @@ fn duration_field_i64(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -
 
 fn duration_field_i128(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i128> {
     let number = to_num(vm, host, value)?;
+    if !number.is_finite() || math::fract(number) != 0.0 {
         return Err(err(
             ErrorKind::RangeError,
             "duration field must be an integer",

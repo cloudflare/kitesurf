@@ -4,13 +4,22 @@
 
 //! ES2025 `Array` constructor and `Array.prototype` builtins.
 
+pub(crate) mod concat;
 mod extra;
 mod format;
+pub(crate) mod from;
 mod cold_prelude;
 mod generic;
 mod iter_slots;
+pub(crate) mod join;
 mod ops;
+use alloc::format;
+use alloc::boxed::Box;
+
+pub(crate) use ops::{entries, iterator_at, iterator_at_kind, iterator_step, keys};
 mod sort_host;
+#[cfg(test)]
+mod callback_tests;
 #[cfg(test)]
 mod concat_tests;
 #[cfg(test)]
@@ -19,6 +28,8 @@ mod extra_tests;
 mod host_tests;
 #[cfg(test)]
 mod ops_tests;
+#[cfg(test)]
+mod sort_tests;
 
 use super::array_ops;
 use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
@@ -29,6 +40,7 @@ use super::{
     make_array_owned, to_bool, to_num, with_roots,
 };
 use crate::atom::Atom;
+use crate::platform::math;
 use crate::builtins::symbol::{
     SYMBOL_IS_CONCAT_SPREADABLE, SYMBOL_ITERATOR as WELL_KNOWN_ITERATOR, SYMBOL_SPECIES,
     SYMBOL_UNSCOPABLES,
@@ -39,8 +51,13 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, SymbolId, Value};
+use crate::vm::{
     Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback_dyn,
+};
 use from::array_from;
+pub(crate) use generic::{
+    array_species_is_default, check_array_protocol_flags, makes_plain_arrays, present_at, value_at,
+};
 use generic::{
     array_length_writable, charged_dense, charged_dense_range, create_data_property_or_throw,
     delete_at, dense_mutable, index_atom, is_callable, proto_range_clear, put_at, shiftable,
@@ -93,6 +110,20 @@ pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     vm.intrinsics.array_proto = Some(array_proto);
     let base = vm.enter_roots();
     reset_array_proto(vm, array_proto);
+    let ctor_id = install_array(vm, &mut host, array_proto, object_proto);
+    intrinsics.array_ctor = ctor_id;
+    vm.intrinsics.array_ctor = ctor_id;
+    let values = Atom::from_symbol(SYMBOL_ITERATOR);
+    intrinsics.array_values = crate::builtins::object::own_entry(vm, array_proto, values)
+        .and_then(|entry| entry.value.as_object());
+    vm.intrinsics.array_values = intrinsics.array_values;
+    let slot = Atom::ARRAY_ITER_PROTO;
+    if let Some(entry) = crate::builtins::object::own_entry(vm, array_proto, slot)
+        && let Some(proto) = entry.value.as_object()
+    {
+        intrinsics.array_iterator = crate::vm::iterator_ids(vm, proto);
+        vm.intrinsics.array_iterator = intrinsics.array_iterator;
+    }
     vm.exit_roots(base);
 }
 
@@ -105,6 +136,7 @@ fn reset_array_proto(vm: &mut Vm, array_proto: ObjectId) {
     header.shape = ShapeId::EMPTY;
     header.aux = 0;
     header.flags |= FLAG_EXTENSIBLE | FLAG_IS_PROTO;
+    header.elements = None;
     vm.heap.set_header(array_proto, &header);
 }
 
@@ -115,6 +147,7 @@ fn install_array(
     host: &mut dyn HostHooks<Vm>,
     array_proto: ObjectId,
     object_proto: Option<ObjectId>,
+) -> Option<ObjectId> {
     let array_atom = vm.atoms.intern("Array");
     let ctor_value = match vm.global_binding(array_atom) {
         Some(binding) if binding.defined && binding.value.is_object() => binding.value,
@@ -148,6 +181,7 @@ fn install_array(
 
     let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
     extra::install_extra(vm, host, array_proto, object_proto, iterator_atom);
+    ctor_value.as_object()
 }
 
 fn array_species_getter(
@@ -157,6 +191,12 @@ fn array_species_getter(
     _args: &[Value],
 ) -> R<Value> {
     Ok(this)
+}
+
+/// Reports whether `value` is the intrinsic `get [Symbol.species]` getter.
+/// Shared by `Array` and `%TypedArray%` epoch-cached species intactness checks.
+pub(crate) fn is_default_species_getter(vm: &Vm, value: Value) -> bool {
+    super::number::is_construct_call(vm, value, array_species_getter)
 }
 
 /// Installs the built-in `[Symbol.species]` getter on a constructor.
@@ -212,8 +252,25 @@ pub(crate) fn array_ctor(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    // Intrinsic Array.prototype is non-writable and non-configurable, so plain calls skip
+    // the lookup while subclasses and Reflect.construct contexts still read newTarget.
+    if this.as_object() != vm.intrinsics.array_ctor
+        && crate::builtins::number::is_construct_call(vm, this, array_ctor)
     {
+        return with_roots(vm, |vm| {
+            let proto = crate::builtins::number::new_target_prototype(
+                vm,
+                host,
+                this,
+                vm.intrinsics.array_proto,
+            )?;
+            if let Some(id) = proto {
+                vm.root_temp(Value::from_object(id));
+            }
+            generic::array_from_args(vm, args, proto)
+        });
     }
+    generic::array_from_args(vm, args, vm.intrinsics.array_proto)
 }
 
 fn array_is_array(
@@ -298,6 +355,7 @@ pub(super) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u64> {
     if number.is_infinite() || number >= MAX_SAFE_LENGTH as f64 {
         return Ok(MAX_SAFE_LENGTH);
     }
+    Ok(math::floor(number) as u64)
 }
 pub(super) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<u64> {
     // A dense array's length is its element count, which needs no conversion step.
@@ -319,10 +377,17 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
         ));
     }
     if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        return crate::builtins::proxy::proxy_get(vm, host, id, Atom::LENGTH, target);
+    }
+    if let Some(id) = target.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
     {
         let header = vm.heap.header(id);
         if header.shape == ShapeId::DICT {
+            if crate::builtins::object::own_entry(vm, id, Atom::LENGTH).is_some() {
+                return get_property(vm, host, target, Atom::LENGTH);
             }
             let length = dict_array_length(vm, id);
             return Ok(Value::from_number(length as f64));
@@ -332,6 +397,7 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
     if let Some(id) = target.as_string() {
         return Ok(Value::from_number(f64::from(vm.heap.strings.len(id))));
     }
+    get_property(vm, host, target, Atom::LENGTH)
 }
 
 fn dict_array_length(vm: &Vm, id: ObjectId) -> u64 {
@@ -346,6 +412,7 @@ fn dict_array_length(vm: &Vm, id: ObjectId) -> u64 {
             .resolve(entry.atom)
             .and_then(crate::builtins::object::parse_index_string)
         {
+            length = length.max(u64::from(index) + 1);
         }
     }
     length
@@ -357,6 +424,18 @@ pub(super) fn write_length(
     target: Value,
     length: u64,
 ) -> R<()> {
+    let atom = Atom::LENGTH;
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        let value = Value::from_number(length as f64);
+        if crate::builtins::proxy::proxy_set(vm, host, id, atom, value, target)? {
+            return Ok(());
+        }
+        return Err(crate::vm::property_errors::refused_by_proxy(
+            vm, "set", atom,
+        ));
+    }
     if let Some(id) = target.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
     {
@@ -375,6 +454,9 @@ pub(super) fn write_length(
         if length <= MAX_DENSE_ARRAY_LEN && length > existing {
             charge_dense_growth(vm, u64::from(length - existing))?;
         }
+        let needs_elements = match vm
+            .heap
+            .own_elements(id)
             .and_then(|elements| vm.heap.elements.get_mut(elements))
         {
             Some(mut kind) => resize_array_kind(&mut kind, length)?,
@@ -382,6 +464,7 @@ pub(super) fn write_length(
         };
         if needs_elements {
             let kind = if length > MAX_DENSE_ARRAY_LEN {
+                ElementsKind::Sparse(Box::new(SparseElements::with_len(length)))
             } else {
                 ElementsKind::PackedValues(alloc_dense_values(length as usize)?)
             };
@@ -397,6 +480,7 @@ pub(super) fn write_length(
         {
             entry.value = Value::from_number(f64::from(length));
         }
+        crate::vm::property::bump_proto_if_needed(vm, id);
         return Ok(());
     }
     let value = Value::from_number(length as f64);
@@ -412,6 +496,12 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> R<bool> {
         return Ok(false);
     }
     let len = length as usize;
+    if matches!(
+        kind,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_)
+    ) {
+        kind.materialize_vec();
+    }
     match kind {
         ElementsKind::PackedI32(data) => {
             if len <= data.len() {
@@ -438,6 +528,7 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> R<bool> {
             Ok(false)
         }
         ElementsKind::Empty => Ok(length > 0),
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -455,6 +546,13 @@ pub(super) fn get_at(
     target: Value,
     index: u64,
 ) -> R<Value> {
+    vm.charge_work(ELEMENT_ACCESS_WORK)?;
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        let atom = index_atom(vm, index);
+        return crate::builtins::proxy::proxy_get(vm, host, id, atom, target);
+    }
     if index <= i32::MAX as u64 {
         return get_element(vm, host, target, index_key(index));
     }
@@ -477,6 +575,7 @@ fn integer_index(vm: &mut Vm, host: Host<'_>, value: Value, default: i64) -> R<i
     if number.is_infinite() {
         return Ok(if number > 0.0 { i64::MAX } else { i64::MIN / 2 });
     }
+    Ok(math::trunc(number) as i64)
 }
 
 pub(super) fn relative_index(vm: &mut Vm, host: Host<'_>, value: Value, len: u64) -> R<i64> {
@@ -518,6 +617,7 @@ pub(super) fn root_kind_values(vm: &mut Vm, kind: &ElementsKind) {
                 vm.root_temp(value);
             }
         }
+        ElementsKind::InlineValue(value) => vm.root_temp(*value),
         ElementsKind::Sparse(map) => {
             for &value in map.values() {
                 vm.root_temp(value);
@@ -538,6 +638,9 @@ pub(super) fn array_from_kind(vm: &mut Vm, kind: ElementsKind) -> R<Value> {
             vm.intrinsics.array_proto,
         );
         let value = Value::from_object(id);
+        if matches!(kind, ElementsKind::Empty) {
+            return Ok(value);
+        }
         vm.root_temp(value);
         let elements = vm.heap.alloc_elements(kind);
         let mut header = vm.heap.header(id);
@@ -583,8 +686,20 @@ fn dense_add(vm: &mut Vm, id: ObjectId, args: &[Value], prepend: bool) -> R<Opti
     let Some(elements) = ensure_elements(vm, id) else {
         return Ok(None);
     };
+    let result = if prepend || count32 != 1 {
+        vm.heap.elements.with_mut(elements, |kind| {
+            if prepend {
+                array_ops::unshift_dense(kind, args)
+            } else {
+                array_ops::push_dense(kind, args)
+            }
+        })
     } else {
+        vm.heap
+            .elements
+            .with_mut_at(elements, len, |kind| array_ops::push_dense(kind, args))
     };
+    Ok(result.flatten())
 }
 
 fn add_ends(
@@ -650,6 +765,7 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
                         .get(kind.len().saturating_sub(1))
                         .is_none_or(|item| !item.is_empty())
             })
+            && let Some(mut kind) = vm.heap.elements.get_mut_to_pop(elements)
         {
             return Ok(array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED));
         }
@@ -676,6 +792,7 @@ fn array_shift(
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
         if let Some(id) = shiftable(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
@@ -706,6 +823,8 @@ pub(super) fn array_reverse(
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        if let Some(id) = charged_dense(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
             && array_ops::reverse_dense(&mut kind)

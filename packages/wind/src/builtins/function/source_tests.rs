@@ -4,6 +4,10 @@
 
 //! `Function.prototype.toString` returns the source text of user functions.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::compiler::lazy_store::LazyPolicy;
 use crate::error::ErrorKind;
 use crate::realm::RealmOptions;

@@ -298,6 +298,10 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
     with_roots(vm, |vm| {
         let error = arg(args, 0); let suppressed = arg(args, 1); let message = arg(args, 2);
         vm.root_temp(error); vm.root_temp(suppressed); vm.root_temp(message);
+        let constructing = crate::builtins::number::is_construct_call(vm, this, suppressed_error_ctor);
+        let class = if constructing { this } else { Value::UNDEFINED };
+        let proto = ctor_proto(vm, host, class, "SuppressedError")?;
+        let object = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class2, ShapeId::EMPTY, Some(proto));
         let value = Value::from_object(object);
         vm.root_temp(value);
         crate::builtins::error::stack::capture(vm, object);
@@ -425,6 +429,8 @@ pub(crate) use imp::install_disposable_builtins;
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::Engine;
 
     fn eval(source: &str) -> String {
