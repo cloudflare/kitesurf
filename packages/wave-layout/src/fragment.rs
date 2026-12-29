@@ -1071,6 +1071,9 @@ struct RecentRare {
 /// enough to find nearly all that are the same.
 const RECENT_RARE: usize = 8;
 
+/// Entries of the undo log kept for the next mark once the last one closes.
+const INLINE_LOG_KEEP: usize = 64;
+
 /// Grow a vector of lines, items or glyphs in quarter steps of its length, so that a long page
 /// does not hold twice the room of the text it has.
 fn grow_text<T>(buf: &mut Vec<T>, extra: usize) {
@@ -1307,6 +1310,11 @@ pub struct FragmentTree {
     inline_node_extra: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_extra_seen: FxHashSet<(NodeId, FragmentId)>,
     inline_log: Vec<InlineChange>,
+    /// How many marks are still open. Only a rollback to one of them can undo a registration,
+    /// so none is logged while this is zero.
+    open_marks: u32,
+    #[cfg(test)]
+    inline_log_peak: usize,
     /// Fragments of floated first letters, by the text node they start. The rest of that text
     /// has its own fragment in `inline_node_fragment`, which holds one per node.
     letter_fragments: FxHashMap<NodeId, FragmentId>,
@@ -1813,7 +1821,7 @@ impl FragmentTree {
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
         let before = self.inline_node_fragment.insert(node, fragment);
-        self.inline_log.push(InlineChange::Line(node, before));
+        self.log_inline(InlineChange::Line(node, before));
     }
 
     /// Whether any fragment since the last layout had its text evicted. It can outlast them, so
@@ -1896,12 +1904,12 @@ impl FragmentTree {
             .or_default()
             .push(fragment);
         self.inline_extra_seen.insert((node, fragment));
-        self.inline_log.push(InlineChange::Extra(node));
+        self.log_inline(InlineChange::Extra(node));
     }
 
     pub fn register_letter_node(&mut self, node: NodeId, fragment: FragmentId) {
         let before = self.letter_fragments.insert(node, fragment);
-        self.inline_log.push(InlineChange::Letter(node, before));
+        self.log_inline(InlineChange::Letter(node, before));
     }
 
     pub fn inline_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
@@ -2029,7 +2037,7 @@ impl FragmentTree {
     /// place of its older fragment.
     pub fn register_split_part(&mut self, node: NodeId, fragment: FragmentId) {
         let before = self.put_split_part(node, fragment);
-        self.inline_log.push(InlineChange::SplitPart(node, before));
+        self.log_inline(InlineChange::SplitPart(node, before));
     }
 
     fn put_split_part(&mut self, node: NodeId, fragment: FragmentId) -> Option<FragmentId> {
@@ -2084,7 +2092,20 @@ impl FragmentTree {
         letters.filter_map(|&id| self.current(id)).find(is_beside)
     }
 
-    pub fn mark(&self) -> FragmentMark {
+    /// Note a registration that a rollback may have to undo, while some mark can still reach it.
+    fn log_inline(&mut self, change: InlineChange) {
+        if self.open_marks == 0 {
+            return;
+        }
+        self.inline_log.push(change);
+        #[cfg(test)]
+        {
+            self.inline_log_peak = self.inline_log_peak.max(self.inline_log.len());
+        }
+    }
+
+    pub fn mark(&mut self) -> FragmentMark {
+        self.open_marks = self.open_marks.saturating_add(1);
         FragmentMark {
             alloc_order: self.alloc_order.len(),
             rare: self.rare.len(),
@@ -2106,6 +2127,24 @@ impl FragmentTree {
     /// for every inline element and every text of the page.
     pub(crate) fn drop_undo_log(&mut self) {
         self.inline_log = Vec::new();
+        self.open_marks = 0;
+    }
+
+    /// Close one open mark. Once the last one closes, no rollback can reach the log, so it can go.
+    pub fn release(&mut self) {
+        self.open_marks = self.open_marks.saturating_sub(1);
+        if self.open_marks > 0 {
+            return;
+        }
+        self.inline_log.clear();
+        if self.inline_log.capacity() > INLINE_LOG_KEEP {
+            self.inline_log.shrink_to(INLINE_LOG_KEEP);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inline_log_peak(&self) -> usize {
+        self.inline_log_peak
     }
 
     pub fn rollback(&mut self, mark: FragmentMark) {

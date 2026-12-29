@@ -797,6 +797,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let frag = self.layout_cell(cell_id, child);
         let width = self.ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.width);
         self.ctx.fragments.rollback(mark);
+        self.ctx.fragments.release();
         self.ctx.oof_candidates.truncate(oof_mark);
         self.ctx.suppress_cache = prev_suppress;
         width

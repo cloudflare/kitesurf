@@ -21,6 +21,7 @@ mod left_behind;
 mod shells;
 mod text_edits;
 mod trials;
+mod undo_log;
 mod waiting_boxes;
 
 const BASE_CSS: &str =

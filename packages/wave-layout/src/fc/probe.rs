@@ -119,6 +119,7 @@ impl LayoutCtx<'_> {
         self.float_replay = outer_replay;
         let probed = self.measure_fragment(fragment);
         self.fragments.rollback(mark);
+        self.fragments.release();
         self.oof_candidates.truncate(oof_mark);
         self.suppress_cache = prev_suppress;
         self.cache.measures.insert_probed(id, hash, probed);
@@ -169,6 +170,7 @@ impl LayoutCtx<'_> {
     /// this loses nothing that an edit in one of the boxes has to know.
     pub(crate) fn give_up(&mut self, trial: Trial) {
         self.free_since(trial.mark);
+        self.fragments.release();
     }
 
     /// Whether a trial can be the layout of its box, without giving it up.

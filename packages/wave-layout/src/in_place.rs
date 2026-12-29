@@ -154,17 +154,21 @@ impl LayoutEngine {
         let (new, is_complete) = self.lay_out_alone(doc, text, box_id, &old.space);
         let is_same = is_complete && self.looks_the_same(&old, new);
         if is_complete && !is_same {
-            return self.resize_text(doc, text, &old, new, &before);
+            let resized = self.resize_text(doc, text, &old, new, &before);
+            self.fragments.release();
+            return resized;
         }
         let is_same = is_same
             && self.passes_the_same_trials(doc, text, box_id)
             && self.has_the_same_sizes(doc, text, box_id);
         if !is_same {
             self.fragments.rollback(before);
+            self.fragments.release();
             return false;
         }
         self.forget_layouts_in(id);
         self.fragments.swap_text(id, new, &before);
+        self.fragments.release();
         self.forget_replaced_layouts(id);
         self.round_content(&old);
         true
@@ -300,6 +304,7 @@ impl LayoutEngine {
             let (new, is_complete) = self.lay_out_alone(doc, text, id, &space);
             let new = self.fragments.look_of(new);
             self.fragments.rollback(mark);
+            self.fragments.release();
             is_complete && new == Some(**look)
         })
     }

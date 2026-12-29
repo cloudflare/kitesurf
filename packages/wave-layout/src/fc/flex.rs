@@ -1279,13 +1279,19 @@ pub(crate) mod helpers {
         let is_in_place = |item: &Item| cfg.is_row || (item.tried.abs_block_y - origin - item.block_offset).abs() <= 1.0;
         let is_lost = |item: &Item| item.tried.trial.is_some() && !(item.keeps_own && is_in_place(item));
         if let Some(first) = items.iter().position(is_lost) {
-            if let Some(trial) = items[first].tried.trial { ctx.give_up(trial); }
-            for item in &mut items[first..] { item.tried.trial = None; }
+            if let Some(trial) = items[first].tried.trial {
+                ctx.give_up(trial);
+                items[first].tried.trial = None;
+            }
+            for item in &mut items[first..] {
+                if item.tried.trial.take().is_some() { ctx.fragments.release(); }
+            }
         }
         let first = items.iter().find_map(|item| item.tried.trial);
         let first_left = first.map_or(ctx.oof_candidates.len(), |trial| trial.first_left);
         for item in items.iter_mut() {
             let Some(trial) = item.tried.trial else { continue };
+            ctx.fragments.release();
             let start = trial.first_left - first_left;
             item.frag = Some(trial.fragment);
             item.waiting = (start, start + trial.left);

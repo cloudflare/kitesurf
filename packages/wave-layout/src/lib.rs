@@ -2910,6 +2910,7 @@ impl LayoutEngine {
         );
         if had_lines && self.is_empty_fragment(new_id) {
             self.fragments.drop_stand_ins(&before);
+            self.fragments.release();
             return false;
         }
         if box_id != fragment.box_id {
@@ -2926,6 +2927,7 @@ impl LayoutEngine {
         self.fragments.shift_content(new_id, shift);
         self.fragments.replace_fragment_content(old_id, new_id);
         self.fragments.drop_stand_ins(&before);
+        self.fragments.release();
         self.trim_giant_inline(old_id, abs_y, band, rect.height, writing_mode);
         if let Some((border, padding)) = edges {
             self.fragments.set_border(old_id, border);

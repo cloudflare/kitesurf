@@ -225,7 +225,7 @@ impl<'a> LayoutCtx<'a> {
         self
     }
 
-    pub(crate) fn mark(&self) -> LayoutMark {
+    pub(crate) fn mark(&mut self) -> LayoutMark {
         LayoutMark {
             fragments: self.fragments.mark(),
             copied: self.copied.len(),
@@ -874,9 +874,13 @@ impl<'a> LayoutCtx<'a> {
             return None;
         }
         let mark = self.fragments.mark();
-        let (root, copied) = self.fragments.copy_subtree_from(prev, prev_id)?;
+        let Some((root, copied)) = self.fragments.copy_subtree_from(prev, prev_id) else {
+            self.fragments.release();
+            return None;
+        };
         if !self.replay(root, entry.flags, &copied) {
             self.fragments.rollback(mark);
+            self.fragments.release();
             return None;
         }
         if self.suppress_cache || self.is_trying {
@@ -890,6 +894,7 @@ impl<'a> LayoutCtx<'a> {
         }
         self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;
         self.cache_hits += 1;
+        self.fragments.release();
         Some(root)
     }
 

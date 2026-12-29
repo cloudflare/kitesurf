@@ -463,6 +463,7 @@ mod inner {
             fragment = layout_block_inner(ctx, box_id, space, exclusions);
             ctx.column_trial = None;
         }
+        ctx.fragments.release();
         fragment
     }
 
@@ -1496,12 +1497,19 @@ mod inner {
 
         fn layout_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) {
             let plan = self.plan_in_flow(child, style, kind);
-            let mark = self.ctx.mark();
+            // Facts that no child layout changes: a mark is only needed where a take_back can
+            // follow, and one that is never used would keep the undo log open for the whole page.
+            let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
+            let settles_top = self.collapse_top_open && kind == BoxKind::AnonymousBlock;
+            let beside = plan.avoid_floats && plan.child_bfc && inline_style.is_auto_sizing();
+            let ruby = self.ctx.boxes.has_ruby() && self.ctx.has_only_inline_children(child);
+            let mark = (settles_top || beside || ruby).then(|| self.ctx.mark());
             if plan.mirrored {
                 self.exclusions.toggle_mirror(plan.space.bfc_container_inline);
             }
             let mut fragment = self.ctx.layout_among_floats(child, &plan.space, self.exclusions);
             if self.collapse_top_open && kind == BoxKind::AnonymousBlock && self.settle_before_lines(style, fragment, &plan) {
+                let mark = mark.expect("a collapsing anonymous block needs its mark");
                 self.ctx.take_back(mark);
                 fragment = self.ctx.layout_among_floats(child, &plan.space, self.exclusions);
             }
@@ -1509,6 +1517,9 @@ mod inner {
                 self.exclusions.toggle_mirror(self.bfc_container_inline);
             }
             self.place_in_flow(child, style, kind, &plan, mark, fragment);
+            if mark.is_some() {
+                self.ctx.fragments.release();
+            }
         }
 
         /// Margins adjoining this block's top edge, without the ones of the child being placed.
@@ -1718,7 +1729,7 @@ mod inner {
 
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
-        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, mark: LayoutMark, mut fragment: FragmentId) {
+        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, mark: Option<LayoutMark>, mut fragment: FragmentId) {
             let child_is_solid = self.ctx.last_block_is_solid;
             let child_node = self.ctx.boxes.get(child).and_then(|node| node.node_id);
             let InFlowPlan { edges, space, avoid_floats, child_bfc, floats_before, .. } = plan;
@@ -1824,6 +1835,7 @@ mod inner {
                     let beside = if collapses || orthogonal || kind == BoxKind::Table {
                         None
                     } else {
+                        let mark = mark.expect("a box beside floats needs its mark");
                         self.layout_beside_floats(child, style, plan, mark, search_top, child_block)
                     };
                     let band_available = band.2 - band.1 + inline_margins.0 + inline_margins.1;
@@ -1831,6 +1843,7 @@ mod inner {
                         band = beside_band;
                         Some(fragment)
                     } else if (band_available - child_inline).abs() > FIT_SLACK {
+                        let mark = mark.expect("a box laid out again in its band needs its mark");
                         self.ctx.take_back(mark);
                         Some(self.layout_in_band(child, &plan.space, band_available))
                     } else {
@@ -1902,6 +1915,7 @@ mod inner {
             if self.ctx.boxes.has_ruby() && self.exclusions.len() == *floats_before && self.ctx.has_only_inline_children(child) {
                 let wanted = self.annotation_space_for(style, placed_border_top, edges, child_bfc);
                 if (wanted - space.annotation_space).abs() > 1e-3 {
+                    let mark = mark.expect("a box with ruby annotations needs its mark");
                     self.ctx.take_back(mark);
                     fragment = self.layout_with_annotation_space(child, space, wanted);
                     self.ctx.fragments.set_margin(fragment, margin);

@@ -177,10 +177,18 @@ impl LayoutEngine {
         let opened = self.open_block(id, &entry, content, &flow)?;
         self.fragments.take_pending(id);
         let mark = self.fragments.mark();
-        let placed = self.run_in_place(doc, text, &space, opened.in_place, opened.order)?;
+        let Some(placed) = self.run_in_place(doc, text, &space, opened.in_place, opened.order)
+        else {
+            self.fragments.release();
+            return None;
+        };
         self.put_back_lifted(opened.lifted);
-        let fresh = self.settle_children(content, &opened.kept, &placed)?;
+        let Some(fresh) = self.settle_children(content, &opened.kept, &placed) else {
+            self.fragments.release();
+            return None;
+        };
         self.fragments.drop_stand_ins(&mark);
+        self.fragments.release();
 
         let entry = *self.cache.layout_of(block, id)?;
         let looks_the_same = self.look_of_block(id, &entry)? == look;

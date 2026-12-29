@@ -1650,10 +1650,15 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         }
         if let Some(trial) = items[index].tried.and_then(|tried| tried.trial) {
             ctx.give_up(trial);
+            if let Some(tried) = &mut items[index].tried {
+                tried.trial = None;
+            }
         }
         for &later in &trial_order[pos..] {
             if let Some(tried) = &mut items[later].tried {
-                tried.trial = None;
+                if tried.trial.take().is_some() {
+                    ctx.fragments.release();
+                }
             }
         }
         break;
@@ -1685,6 +1690,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let mut laid = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         if let Some(trial) = item.tried.and_then(|tried| tried.trial) {
+            ctx.fragments.release();
             let start = trial.first_left - first_left;
             let end = start + trial.left;
             ctx.oof_candidates
