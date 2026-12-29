@@ -1337,17 +1337,15 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_braced_var_names() {
+    fn braced_var_names_are_refused_and_fallback_braces_kept() {
         let map = lookup_of(&[("--x", "10px")]);
         let lookup = |name: &str| map.get(name).copied();
         let limits = StyleLimits::default();
         let cases = [
-            ("var({--x})", Ok("10px")),
-            ("var({--x}, 10px)", Ok("10px")),
-            ("var({--missing}, 10px)", Ok("10px")),
-            ("var({--x} y)", Err(VarError::Malformed)),
-            ("var({})", Err(VarError::Malformed)),
-            ("var({--x --y})", Err(VarError::Malformed)),
+            ("var({--x})", Err(VarError::Malformed)),
+            ("var(--missing, {red})", Ok("{red}")),
+            ("var(--x, {red})", Ok("10px")),
+            ("var(--missing, red)", Ok("red")),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -1357,10 +1355,9 @@ mod tests {
             );
         }
         assert_eq!(
-            try_borrow_simple_var("var({--x}, 10px)", lookup),
-            Some("10px")
+            try_borrow_simple_var("var(--missing, {red})", lookup),
+            Some("{red}")
         );
-        assert_eq!(try_borrow_simple_var("var({--x})", lookup), Some("10px"));
     }
 
     #[test]
