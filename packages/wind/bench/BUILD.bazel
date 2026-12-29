@@ -53,6 +53,12 @@ rust_binary(
         ":lto_manual": [
             "-Clto=fat",
             "-Ccodegen-units=1",
+            # Duplicate the single native interpreter dispatch block into its handlers
+            # so each opcode keeps its own indirect-branch prediction entry.
+            "-Cllvm-args=-tail-dup-pred-size=2000",
+            "-Cllvm-args=-tail-dup-succ-size=2000",
+            "-Cllvm-args=-tail-dup-indirect-size=40",
+            "-Cllvm-args=-tail-dup-size=20",
         ],
         "//conditions:default": [],
     }),
