@@ -714,3 +714,223 @@ fn x86_wide_div_helpers_match_portable() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+fn barrett_random_limbs(rng: &mut XorShift, len: usize) -> Vec<u64> {
+    let mut limbs = Vec::with_capacity(len);
+    for _ in 0..len {
+        limbs.push(rng.next());
+    }
+    limbs[len - 1] |= 1u64 << 63;
+    limbs
+}
+
+#[cfg(target_arch = "x86_64")]
+fn barrett_moduli(n: usize, rng: &mut XorShift) -> Vec<Vec<u64>> {
+    let mut moduli = Vec::new();
+    let mut power = vec![0u64; n];
+    power[n - 1] = 1;
+    moduli.push(power);
+    let mut plus1 = vec![0u64; n];
+    plus1[0] = 1;
+    plus1[n - 1] = 1;
+    moduli.push(plus1);
+    let mut plus5 = vec![0u64; n];
+    plus5[0] = 5;
+    plus5[n - 1] = 1;
+    moduli.push(plus5);
+    let mut top63 = vec![0u64; n];
+    top63[n - 1] = 1u64 << 63;
+    moduli.push(top63);
+    moduli.push(vec![u64::MAX; n]);
+    let mut minus19 = vec![u64::MAX; n];
+    minus19[0] = u64::MAX - 18;
+    moduli.push(minus19);
+    let mut random_count = 0;
+    while random_count < 2 {
+        let r = barrett_random_limbs(rng, n);
+        if !moduli.contains(&r) {
+            moduli.push(r);
+            random_count += 1;
+        }
+    }
+    if n == 6 {
+        moduli.push(vec![
+            0xb9feffffffffaaab,
+            0x1eabfffeb153ffff,
+            0x6730d2a0f6b0f624,
+            0x64774b84f38512bf,
+            0x4b1ba7b6434bacd7,
+            0x1a0111ea397fe69a,
+        ]);
+    }
+    moduli
+}
+
+#[cfg(target_arch = "x86_64")]
+fn barrett_check_rem(
+    scratch: &mut DivisionScratch,
+    x: &BigInt,
+    m_limbs: &[u64],
+    m: &BigInt,
+    m_id: u32,
+    n: usize,
+    tag: &str,
+) {
+    let (sign, limbs) = x.to_u64_digits();
+    let divisor = Divisor {
+        limbs: m_limbs,
+        id: m_id,
+        gc_count: 1,
+    };
+    let got = rem_long(scratch, sign, &limbs, divisor).expect("rem_long");
+    let expected = x.checked_rem(m).expect("checked_rem");
+    assert_eq!(got, expected, "n={n} tag={tag} x={x} m={m}");
+}
+
+#[cfg(target_arch = "x86_64")]
+fn barrett_check_both_signs(
+    scratch: &mut DivisionScratch,
+    mag: &BigInt,
+    m_limbs: &[u64],
+    m: &BigInt,
+    m_id: u32,
+    n: usize,
+    tag: &str,
+) {
+    barrett_check_rem(scratch, mag, m_limbs, m, m_id, n, tag);
+    let neg = -mag.clone();
+    barrett_check_rem(scratch, &neg, m_limbs, m, m_id, n, tag);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn barrett_test_rem() {
+    let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+    let mut next_id = 1u32;
+    for n in [2usize, 3, 4, 5, 6, 7, 8, 9, 16, 32, 64] {
+        let moduli = barrett_moduli(n, &mut rng);
+        for (m_idx, m_limbs) in moduli.iter().enumerate() {
+            let m_id = next_id;
+            next_id += 1;
+            let is_power = m_idx == 0;
+            let m = BigInt::from_u64_slice(Sign::Plus, m_limbs);
+            let one = BigInt::from(1u8);
+            let m_plus_1 = &m + &one;
+            let two_m = &m + &m;
+            let two_m_minus_1 = &two_m - &one;
+            let two_m_plus_1 = &two_m + &one;
+            let max_2n = BigInt::from_u64_slice(Sign::Plus, &vec![u64::MAX; 2 * n]);
+            let mut scratch = DivisionScratch::default();
+
+            barrett_check_rem(&mut scratch, &m_plus_1, m_limbs, &m, m_id, n, "M+1 hit1");
+            assert_eq!(scratch.divisor_hits, 1, "n={n} m_idx={m_idx} hit1");
+            assert!(scratch.barrett_mu.is_empty(), "n={n} m_idx={m_idx} mu1");
+
+            barrett_check_rem(
+                &mut scratch,
+                &two_m_minus_1,
+                m_limbs,
+                &m,
+                m_id,
+                n,
+                "2M-1 hit2",
+            );
+            assert_eq!(scratch.divisor_hits, 2, "n={n} m_idx={m_idx} hit2");
+            if is_power {
+                assert!(
+                    scratch.barrett_mu.is_empty(),
+                    "n={n} m_idx={m_idx} power mu"
+                );
+            } else {
+                assert_eq!(scratch.barrett_mu.len(), n + 1, "n={n} m_idx={m_idx} mu2");
+            }
+
+            barrett_check_rem(&mut scratch, &two_m, m_limbs, &m, m_id, n, "2M hit3");
+            assert_eq!(scratch.divisor_hits, 3, "n={n} m_idx={m_idx} hit3");
+            if is_power {
+                assert!(scratch.barrett_mu.is_empty());
+            } else {
+                assert_eq!(scratch.barrett_mu.len(), n + 1);
+            }
+
+            for (tag, x) in [("2M+1", &two_m_plus_1), ("B2n-1", &max_2n)] {
+                barrett_check_both_signs(&mut scratch, x, m_limbs, &m, m_id, n, tag);
+            }
+            for (tag, x) in [("M+1", &m_plus_1), ("2M-1", &two_m_minus_1), ("2M", &two_m)] {
+                let neg = -x.clone();
+                barrett_check_rem(&mut scratch, &neg, m_limbs, &m, m_id, n, tag);
+            }
+
+            for len in n..=2 * n {
+                let random_limbs = barrett_random_limbs(&mut rng, len);
+                let random = BigInt::from_u64_slice(Sign::Plus, &random_limbs);
+                barrett_check_both_signs(&mut scratch, &random, m_limbs, &m, m_id, n, "rand");
+                let mut alt: Vec<u64> = (0..len)
+                    .map(|i| if i % 2 == 0 { 0 } else { u64::MAX })
+                    .collect();
+                if alt[len - 1] == 0 {
+                    alt[len - 1] = 1;
+                }
+                let alternating = BigInt::from_u64_slice(Sign::Plus, &alt);
+                barrett_check_both_signs(&mut scratch, &alternating, m_limbs, &m, m_id, n, "alt");
+            }
+
+            let fallback_limbs = barrett_random_limbs(&mut rng, 2 * n + 2);
+            let fallback = BigInt::from_u64_slice(Sign::Plus, &fallback_limbs);
+            barrett_check_both_signs(&mut scratch, &fallback, m_limbs, &m, m_id, n, "fallback");
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn barrett_test_mul_mod() {
+    const BLS_PRIME: [u64; 6] = [
+        0xb9feffffffffaaab,
+        0x1eabfffeb153ffff,
+        0x6730d2a0f6b0f624,
+        0x64774b84f38512bf,
+        0x4b1ba7b6434bacd7,
+        0x1a0111ea397fe69a,
+    ];
+    let mut rng = XorShift(0x243f_6a88_85a3_08d3);
+    let cases = [
+        (6usize, false),
+        (6, true),
+        (8, false),
+        (8, true),
+        (16, false),
+        (32, false),
+    ];
+    for (case_idx, &(n, same)) in cases.iter().enumerate() {
+        let m_limbs = if n == 6 {
+            BLS_PRIME.to_vec()
+        } else {
+            let mut limbs: Vec<u64> = (0..n).map(|_| rng.next()).collect();
+            limbs[n - 1] = 1;
+            limbs[0] |= 1;
+            limbs[1] = 1;
+            limbs
+        };
+        let m = BigInt::from_u64_slice(Sign::Plus, &m_limbs);
+        let x = BigInt::from_u64_slice(Sign::Plus, &barrett_random_limbs(&mut rng, n));
+        let y = BigInt::from_u64_slice(Sign::Plus, &barrett_random_limbs(&mut rng, n));
+        let rhs = if same { &x } else { &y };
+        let expected = (&x * rhs).checked_rem(&m).expect("checked_rem");
+        let mut scratch = DivisionScratch::default();
+        let m_id = case_idx as u32 + 100;
+        for call in 0..4 {
+            let got = try_mul_mod_fast(&mut scratch, &x, rhs, &m, m_id, 1, same)
+                .expect("try_mul_mod_fast")
+                .expect("mul_mod result");
+            assert_eq!(got, expected, "n={n} same={same} call={call}");
+        }
+        assert_eq!(scratch.barrett_mu.len(), n + 1, "n={n} same={same} mu");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_barrett_reduction_matches_knuth_division() {
+    barrett_test_rem();
+    barrett_test_mul_mod();
+}

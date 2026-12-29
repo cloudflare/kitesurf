@@ -37,6 +37,10 @@ pub(crate) struct DivisionScratch {
     divisor_reciprocal: u64,
     divisor_id: u32,
     divisor_gc: u64,
+    #[cfg(target_arch = "x86_64")]
+    barrett_mu: Vec<u64>,
+    #[cfg(target_arch = "x86_64")]
+    divisor_hits: u32,
     u64_divisor: u64,
     u64_reciprocal: u64,
 }
@@ -532,6 +536,32 @@ fn mul_mod_6x6(
     reduce_small_product(scratch, prod_sign, trim_slice(&buf), divisor)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn mul_mod_8x8(
+    scratch: &mut DivisionScratch,
+    prod_sign: Sign,
+    x_slice: &[u64],
+    y_slice: &[u64],
+    divisor: Divisor<'_>,
+    same: bool,
+) -> Result<BigInt, BigIntOverflow> {
+    let a = [
+        x_slice[0], x_slice[1], x_slice[2], x_slice[3], x_slice[4], x_slice[5], x_slice[6],
+        x_slice[7],
+    ];
+    let buf = if same {
+        crate::bigint::wide::sqr_8(a)
+    } else {
+        let b = [
+            y_slice[0], y_slice[1], y_slice[2], y_slice[3], y_slice[4], y_slice[5], y_slice[6],
+            y_slice[7],
+        ];
+        crate::bigint::wide::mul_8x8(a, b)
+    };
+    reduce_small_product(scratch, prod_sign, trim_slice(&buf), divisor)
+}
+
 fn mul_mod_slices(
     scratch: &mut DivisionScratch,
     prod_sign: Sign,
@@ -552,6 +582,10 @@ fn mul_mod_slices(
     }
     if x_slice.len() == 6 && y_slice.len() == 6 && !same {
         return mul_mod_6x6(scratch, prod_sign, x_slice, y_slice, divisor).map(Some);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if x_slice.len() == 8 && y_slice.len() == 8 {
+        return mul_mod_8x8(scratch, prod_sign, x_slice, y_slice, divisor, same).map(Some);
     }
     let cap = x_slice.len() + y_slice.len();
     if cap > 2 * MAX_DIVISOR_LIMBS {
@@ -614,6 +648,10 @@ fn prepare_divisor(
         && scratch.divisor_gc == divisor.gc_count
         && scratch.divisor_raw.len() == n
     {
+        #[cfg(target_arch = "x86_64")]
+        {
+            scratch.divisor_hits = scratch.divisor_hits.saturating_add(1);
+        }
         return Ok(());
     }
     prepare_divisor_slow(scratch, divisor)
@@ -642,7 +680,16 @@ fn prepare_divisor_slow(
     if limbs_eq(&scratch.divisor_raw, y_digits) {
         scratch.divisor_id = divisor.id;
         scratch.divisor_gc = divisor.gc_count;
+        #[cfg(target_arch = "x86_64")]
+        {
+            scratch.divisor_hits = scratch.divisor_hits.saturating_add(1);
+        }
         return Ok(());
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        scratch.barrett_mu.clear();
+        scratch.divisor_hits = 1;
     }
     scratch.divisor_raw.clear();
     scratch.divisor_raw.extend_from_slice(y_digits);
@@ -654,6 +701,186 @@ fn prepare_divisor_slow(
     scratch.divisor_id = divisor.id;
     scratch.divisor_gc = divisor.gc_count;
     Ok(())
+}
+
+// Caches floor(B^(2n)/M) after the second hit so single-use divisors pay no setup
+// while repeated modPow and field moduli switch to half-multiply Barrett reduction.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn prepare_barrett_mu(scratch: &mut DivisionScratch) {
+    let n = scratch.divisor_raw.len();
+    if !(2..=MAX_DIVISOR_LIMBS).contains(&n) {
+        return;
+    }
+    if scratch.divisor_raw[n - 1] == 1 && scratch.divisor_raw[..n - 1].iter().all(|&w| w == 0) {
+        return;
+    }
+    let div_len = 2 * n + 1;
+    ensure_len(&mut scratch.dividend, div_len);
+    for slot in &mut scratch.dividend[..2 * n] {
+        *slot = !0u64;
+    }
+    scratch.dividend[2 * n] = !(1u64 << scratch.divisor_shift);
+    scratch.barrett_mu.clear();
+    scratch.barrett_mu.resize(n + 1, 0);
+    let reciprocal = scratch.divisor_reciprocal;
+    let DivisionScratch {
+        dividend,
+        divisor,
+        barrett_mu,
+        ..
+    } = scratch;
+    let dividend = &mut dividend[..div_len];
+    let divisor = &divisor[..n];
+    let mu = &mut barrett_mu[..=n];
+    let d_top = divisor[n - 1];
+    let d_next = divisor[n - 2];
+    for j in (0..=n).rev() {
+        let window = &mut dividend[j..=j + n];
+        let u1 = !window[n];
+        let u0 = !window[n - 1];
+        let mut q = refine_quotient(u1, u0, window, n - 2, d_top, d_next, reciprocal);
+        if q != 0 {
+            let borrow = sub_mul_inverted(&mut window[..n], divisor, q);
+            if u1 < borrow {
+                q -= 1;
+                let sub_borrow = add_back_inverted(&mut window[..n], divisor);
+                debug_assert_eq!(borrow - sub_borrow, u1);
+            }
+        }
+        mu[j] = q;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn rem_barrett_into(
+    x_sign: Sign,
+    x_slice: &[u64],
+    modulus: &[u64],
+    mu: &[u64],
+    q_buf: &mut [u64],
+    r_buf: &mut [u64],
+) -> Result<BigInt, BigIntOverflow> {
+    let n = modulus.len();
+    let q1 = &x_slice[n - 1..];
+    let k = q1.len();
+    crate::bigint::wide::barrett_upper_half(q1, mu, n, &mut q_buf[..k + 2]);
+    let q3 = trim_slice(&q_buf[2..k + 2]);
+    crate::bigint::wide::barrett_lower_half(q3, modulus, &mut r_buf[..n + 1]);
+    let mut borrow = false;
+    for (i, slot) in r_buf[..n + 1].iter_mut().enumerate() {
+        let xi = x_slice.get(i).copied().unwrap_or(0);
+        let (d1, b1) = xi.overflowing_sub(*slot);
+        let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+        *slot = d2;
+        borrow = b1 || b2;
+    }
+    while r_buf[n] != 0 || cmp_slices(&r_buf[..n], modulus) != Ordering::Less {
+        let mut sub_borrow = false;
+        for (slot, &m) in r_buf[..n].iter_mut().zip(modulus) {
+            let (d1, b1) = slot.overflowing_sub(m);
+            let (d2, b2) = d1.overflowing_sub(u64::from(sub_borrow));
+            *slot = d2;
+            sub_borrow = b1 || b2;
+        }
+        r_buf[n] = r_buf[n].wrapping_sub(u64::from(sub_borrow));
+    }
+    BigInt::try_from_u64_slice(x_sign, &r_buf[..n])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn rem_barrett_slices(
+    scratch: &mut DivisionScratch,
+    x_sign: Sign,
+    x_slice: &[u64],
+    n: usize,
+) -> Result<BigInt, BigIntOverflow> {
+    if n == 6 {
+        let m: [u64; 6] = scratch.divisor_raw[..6].try_into().unwrap();
+        let mu: [u64; 7] = scratch.barrett_mu[..7].try_into().unwrap();
+        let rem = crate::bigint::wide::barrett_reduce_6(x_slice, &m, &mu);
+        return BigInt::try_from_u64_slice(x_sign, &rem);
+    }
+    if n == 8 {
+        let m: [u64; 8] = scratch.divisor_raw[..8].try_into().unwrap();
+        let mu: [u64; 9] = scratch.barrett_mu[..9].try_into().unwrap();
+        let rem = crate::bigint::wide::barrett_reduce_8(x_slice, &m, &mu);
+        return BigInt::try_from_u64_slice(x_sign, &rem);
+    }
+    let k = x_slice.len() - (n - 1);
+    ensure_len(&mut scratch.dividend, k + 2);
+    ensure_len(&mut scratch.quotient, n + 1);
+    let DivisionScratch {
+        divisor_raw,
+        barrett_mu,
+        dividend,
+        quotient,
+        ..
+    } = scratch;
+    rem_barrett_into(
+        x_sign,
+        x_slice,
+        &divisor_raw[..n],
+        &barrett_mu[..n + 1],
+        &mut dividend[..k + 2],
+        &mut quotient[..n + 1],
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn rem_barrett_product(
+    scratch: &mut DivisionScratch,
+    x_sign: Sign,
+    x_len: usize,
+    n: usize,
+) -> Result<BigInt, BigIntOverflow> {
+    if n == 6 {
+        let DivisionScratch {
+            product,
+            divisor_raw,
+            barrett_mu,
+            ..
+        } = scratch;
+        let m: [u64; 6] = divisor_raw[..6].try_into().unwrap();
+        let mu: [u64; 7] = barrett_mu[..7].try_into().unwrap();
+        let rem = crate::bigint::wide::barrett_reduce_6(&product[..x_len], &m, &mu);
+        return BigInt::try_from_u64_slice(x_sign, &rem);
+    }
+    if n == 8 {
+        let DivisionScratch {
+            product,
+            divisor_raw,
+            barrett_mu,
+            ..
+        } = scratch;
+        let m: [u64; 8] = divisor_raw[..8].try_into().unwrap();
+        let mu: [u64; 9] = barrett_mu[..9].try_into().unwrap();
+        let rem = crate::bigint::wide::barrett_reduce_8(&product[..x_len], &m, &mu);
+        return BigInt::try_from_u64_slice(x_sign, &rem);
+    }
+    let k = x_len - (n - 1);
+    ensure_len(&mut scratch.dividend, k + 2);
+    ensure_len(&mut scratch.quotient, n + 1);
+    let DivisionScratch {
+        product,
+        divisor_raw,
+        barrett_mu,
+        dividend,
+        quotient,
+        ..
+    } = scratch;
+    rem_barrett_into(
+        x_sign,
+        &product[..x_len],
+        &divisor_raw[..n],
+        &barrett_mu[..n + 1],
+        &mut dividend[..k + 2],
+        &mut quotient[..n + 1],
+    )
 }
 
 /// Loads `x << shift` bitwise-inverted into `out` so the inner subtract-multiply loop becomes a
@@ -890,6 +1117,15 @@ fn rem_long(
     let n = divisor.limbs.len();
     let x_len = x_slice.len();
     prepare_divisor(scratch, divisor)?;
+    #[cfg(target_arch = "x86_64")]
+    if (n..=2 * n).contains(&x_len) {
+        if scratch.barrett_mu.len() != n + 1 && scratch.divisor_hits >= 2 {
+            prepare_barrett_mu(scratch);
+        }
+        if scratch.barrett_mu.len() == n + 1 {
+            return rem_barrett_slices(scratch, x_sign, x_slice, n);
+        }
+    }
     let shift = scratch.divisor_shift;
     let reciprocal = scratch.divisor_reciprocal;
     ensure_len(&mut scratch.dividend, x_len + 1);
@@ -911,6 +1147,15 @@ fn rem_long_product(
 ) -> Result<BigInt, BigIntOverflow> {
     let n = divisor.limbs.len();
     prepare_divisor(scratch, divisor)?;
+    #[cfg(target_arch = "x86_64")]
+    if (n..=2 * n).contains(&x_len) {
+        if scratch.barrett_mu.len() != n + 1 && scratch.divisor_hits >= 2 {
+            prepare_barrett_mu(scratch);
+        }
+        if scratch.barrett_mu.len() == n + 1 {
+            return rem_barrett_product(scratch, x_sign, x_len, n);
+        }
+    }
     let shift = scratch.divisor_shift;
     let reciprocal = scratch.divisor_reciprocal;
     ensure_len(&mut scratch.dividend, x_len + 1);
