@@ -1,0 +1,108 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Small pages whose sizes and places were read in Chrome.
+
+use crate::geometry::PhysicalRect;
+use crate::LayoutEngine;
+use wave_dom::{Document, NodeId};
+use wave_text::TextContext;
+
+struct Page {
+    doc: Document,
+    text: TextContext,
+    engine: LayoutEngine,
+}
+
+impl Page {
+    fn new(css: &str, body: &str) -> Self {
+        let html = format!("<!doctype html><style>body{{margin:0}}{css}</style>{body}");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document(&doc, &mut text);
+        Self { doc, text, engine }
+    }
+
+    fn node(&self, selector: &str) -> NodeId {
+        let found = self.doc.query_selector(self.doc.root(), selector);
+        found.expect("selector").expect("element")
+    }
+
+    fn rect(&self, selector: &str) -> Option<PhysicalRect> {
+        let tree = self.engine.fragments();
+        let id = *tree.fragments_for_node(self.node(selector)).first()?;
+        tree.get(id).map(|fragment| fragment.border_rect)
+    }
+
+    /// The height of an element after one read of it, which lays out the skipped boxes around it.
+    fn read_height(&mut self, selector: &str) -> Option<f32> {
+        let node = self.node(selector);
+        let (doc, text) = (&mut self.doc, &mut self.text);
+        self.engine
+            .ensure_skipped_descendant_laid_out(doc, text, node);
+        self.rect(selector).map(|rect| rect.height)
+    }
+}
+
+const SKIP: &str = "section{content-visibility:auto;contain-intrinsic-size:0 100px;\
+    position:absolute;top:2000px;width:300px}#leaf{height:70px}";
+
+#[test]
+fn one_read_opens_every_skipped_box_around_an_element() {
+    for depth in [1, 2, 3, 6] {
+        let (open, close) = ("<section>".repeat(depth), "</section>".repeat(depth));
+        let mut page = Page::new(SKIP, &format!("{open}<div id=leaf></div>{close}"));
+        assert_eq!(page.read_height("#leaf"), Some(70.0), "{depth} boxes");
+    }
+}
+
+#[test]
+fn a_read_opens_a_skipped_box_from_any_depth() {
+    let read = || {
+        let (open, close) = ("<div>".repeat(505), "</div>".repeat(505));
+        let around = "<div><div><div><div><div><div><div><div>";
+        let body = format!("{around}<section>{open}<div id=leaf></div>{close}</section>");
+        Page::new(SKIP, &body).read_height("#leaf")
+    };
+    // Unoptimized frames are large.
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    let height = thread.spawn(read).expect("a thread").join();
+    assert_eq!(height.expect("no panic"), Some(70.0));
+}
+
+#[test]
+fn an_empty_canvas_has_no_size() {
+    let sizes = [
+        ("width=0 height=0", (0.0, 0.0)),
+        ("width=0", (0.0, 150.0)),
+        ("width=10 height=20", (10.0, 20.0)),
+        ("width=x", (300.0, 150.0)),
+        ("", (300.0, 150.0)),
+    ];
+    for (attrs, size) in sizes {
+        let page = Page::new("", &format!("<canvas {attrs}></canvas>"));
+        let rect = page.rect("canvas").expect("a box");
+        assert_eq!((rect.width, rect.height), size, "{attrs}");
+    }
+}
+
+#[test]
+fn math_functions_raise_a_box_like_the_length_they_give() {
+    let top = |align: &str| {
+        let css = "body{font-size:20px;line-height:20px}span{display:inline-block}";
+        let body = format!(
+            "<div><span id=a>x</span><span id=b style='vertical-align:{align}'>x</span></div>"
+        );
+        let page = Page::new(css, &body);
+        let [a, b] = ["#a", "#b"].map(|id| page.rect(id).expect("a box").y);
+        a - b
+    };
+    assert_eq!(top("2px"), 2.0);
+    assert_eq!(top("max(2px, 1%)"), 2.0);
+    assert_eq!(top("max(2px, 50%)"), 10.0);
+    assert_eq!(top("min(2px, 50%)"), 2.0);
+    assert_eq!(top("clamp(1px, 20%, 9px)"), 4.0);
+}

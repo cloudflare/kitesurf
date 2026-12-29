@@ -27,6 +27,8 @@ pub mod marker_chars;
 pub mod query;
 mod query_ext;
 #[cfg(test)]
+mod chrome_match_tests;
+#[cfg(test)]
 mod freed_blocks_tests;
 #[cfg(test)]
 mod reshape_tests;
@@ -759,14 +761,9 @@ fn push_row_hits(
 fn node_connected_to_document(doc: &Document, node: NodeId) -> bool {
     let root = doc.root();
     let mut current = Some(node);
-    let mut steps = 0usize;
     while let Some(id) = current {
         if id == root {
             return true;
-        }
-        steps += 1;
-        if steps > 100_000 {
-            return false;
         }
         let Some(links) = doc.links(id) else {
             return false;
@@ -1008,31 +1005,37 @@ impl LayoutEngine {
         text: &mut TextContext,
         node: NodeId,
     ) -> bool {
+        let mut opened = FxHashSet::default();
+        // A skipped box in another one is only known once that one is laid out.
+        while self.open_skipped_ancestors(doc, node, &mut opened) {
+            if self.sync_style_skips(doc) {
+                doc.resolve_unlocked_styles();
+            }
+            self.auto_boxes_dirty = true;
+            self.layout_pass(doc, text, true);
+        }
+        !opened.is_empty()
+    }
+
+    /// Mark the skipped boxes around `node` to be laid out. A box in `opened` is not marked again.
+    fn open_skipped_ancestors(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        opened: &mut FxHashSet<NodeId>,
+    ) -> bool {
         if self.auto_skipped.is_empty() || !self.fragments.fragments_for_node(node).is_empty() {
             return false;
         }
-        let mut materialized = false;
+        let before = opened.len();
         let mut cur = doc.links(node).and_then(|links| links.parent);
-        let mut steps = 0usize;
         while let Some(id) = cur {
-            steps += 1;
-            if steps > 512 {
-                break;
-            }
             if self.auto_skipped.contains(&id) && self.auto_materialized.insert(id) {
-                materialized = true;
+                opened.insert(id);
             }
             cur = doc.links(id).and_then(|links| links.parent);
         }
-        if !materialized {
-            return false;
-        }
-        if self.sync_style_skips(doc) {
-            doc.resolve_unlocked_styles();
-        }
-        self.auto_boxes_dirty = true;
-        self.layout_pass(doc, text, true);
-        true
+        opened.len() > before
     }
 
     /// Keep the `auto` elements around the focused `node` laid out while it holds focus.
@@ -1041,12 +1044,7 @@ impl LayoutEngine {
         let mut forced = FxHashSet::default();
         if let Some(node) = node {
             let mut cur = Some(node);
-            let mut steps = 0usize;
             while let Some(id) = cur {
-                steps += 1;
-                if steps > 512 {
-                    break;
-                }
                 if self.boxes.auto_nodes().contains(&id) {
                     forced.insert(id);
                 }
@@ -1075,12 +1073,7 @@ impl LayoutEngine {
             };
             let mut skipped_ancestor = false;
             let mut current = Some(frag);
-            let mut steps = 0usize;
             while let Some(id) = current {
-                steps += 1;
-                if steps > 512 {
-                    break;
-                }
                 let Some(fragment) = self.fragments.get(id) else {
                     break;
                 };
@@ -2961,12 +2954,7 @@ impl LayoutEngine {
     fn freed_ancestor(&self, doc: &Document, node: NodeId) -> Option<FragmentId> {
         let mut found = None;
         let mut current = Some(node);
-        let mut steps = 0usize;
         while let Some(id) = current {
-            steps += 1;
-            if steps > 512 {
-                break;
-            }
             let block = self
                 .fragments
                 .fragments_for_node(id)
