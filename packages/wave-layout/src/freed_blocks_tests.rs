@@ -173,7 +173,7 @@ fn edits_inside_a_freed_block_match_a_fresh_layout() {
 #[test]
 fn a_text_edit_in_a_freed_block_matches_a_fresh_layout() {
     let body = "<div class='spacer'></div><section id='far'>\
-                <p id='p' style='width:30px'>one</p></section>";
+                <p id='p' style='width:30px'>one</p><p>two</p></section>";
     let mut page = Page::new(body, true);
     let far = page.node("far");
     assert!(page.is_freed(far));
@@ -192,7 +192,7 @@ fn a_text_edit_in_a_freed_block_matches_a_fresh_layout() {
 #[test]
 fn two_text_edits_in_a_freed_block_match_a_fresh_layout() {
     let body = "<div class='spacer'></div><section id='far'>\
-                <p id='p' style='width:30px'>one</p></section>";
+                <p id='p' style='width:30px'>one</p><p>two</p></section>";
     let mut page = Page::new(body, true);
     let far = page.node("far");
     assert!(page.is_freed(far));
