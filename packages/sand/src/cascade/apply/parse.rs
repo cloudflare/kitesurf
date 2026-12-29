@@ -919,13 +919,15 @@ const ALIGN_COMPILE_KEYWORDS: &[(&str, AlignValue)] = &[
     ("space-between", AlignValue::SpaceBetween),
     ("space-around", AlignValue::SpaceAround),
     ("space-evenly", AlignValue::SpaceEvenly),
+    ("flow-start", AlignValue::FlexStart),
+    ("flow-end", AlignValue::FlexEnd),
 ];
-const ALIGN_CONTENT_MASK: u32 = 0xe4fd;
-const JUSTIFY_CONTENT_MASK: u32 = 0xfcf9;
-const ALIGN_ITEMS_MASK: u32 = 0x7fd;
-const ALIGN_SELF_MASK: u32 = 0x7ff;
-const JUSTIFY_ITEMS_MASK: u32 = 0x1ffd;
-const JUSTIFY_SELF_MASK: u32 = 0x1fff;
+const ALIGN_CONTENT_MASK: u32 = 0x1e4fd;
+const JUSTIFY_CONTENT_MASK: u32 = 0x1fcf9;
+const ALIGN_ITEMS_MASK: u32 = 0x187fd;
+const ALIGN_SELF_MASK: u32 = 0x187ff;
+const JUSTIFY_ITEMS_MASK: u32 = 0x19ffd;
+const JUSTIFY_SELF_MASK: u32 = 0x19fff;
 
 pub(crate) fn parse_align_compile(prop: PropertyId, v: &str) -> Option<AlignValue> {
     use PropertyId::*;
@@ -970,6 +972,10 @@ fn parse_align_baseline(trimmed: &str) -> Option<AlignValue> {
     None
 }
 
+const ALIGN_KEYWORD_ALIASES: &[(&str, AlignValue)] = &[
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+];
 fn parse_content_position(word: &str, inline: bool) -> Option<AlignValue> {
     const CONTENT: &[AlignValue] = &[
         AlignValue::Start,
@@ -979,13 +985,16 @@ fn parse_content_position(word: &str, inline: bool) -> Option<AlignValue> {
         AlignValue::Center,
     ];
     const INLINE: &[AlignValue] = &[AlignValue::Left, AlignValue::Right];
-    find_ci(CONTENT, AlignValue::as_str, word).or_else(|| {
-        if inline {
-            find_ci(INLINE, AlignValue::as_str, word)
-        } else {
-            None
-        }
-    })
+    if let Some(found) = find_ci(CONTENT, AlignValue::as_str, word) {
+        return Some(found);
+    }
+    if let Some(found) = find_str(ALIGN_KEYWORD_ALIASES, word) {
+        return Some(found);
+    }
+    if inline {
+        return find_ci(INLINE, AlignValue::as_str, word);
+    }
+    None
 }
 
 fn parse_self_position(word: &str, inline: bool) -> Option<AlignValue> {
@@ -2251,6 +2260,23 @@ mod tests {
         assert_eq!(parse_justify_items("safe normal"), None);
         assert_eq!(parse_justify_items("unsafe stretch"), None);
         assert_eq!(parse_justify_items("safe center"), Some(AlignValue::Center));
+        assert_eq!(
+            parse_justify_items("safe flow-start"),
+            Some(AlignValue::FlexStart)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignContent, "flow-end"),
+            Some(AlignValue::FlexEnd)
+        );
+        assert_eq!(
+            parse_align_compile(PropertyId::AlignContent, "flow-start"),
+            Some(AlignValue::FlexStart)
+        );
+        assert_eq!(
+            parse_align_compile(PropertyId::AlignContent, "flex-start"),
+            Some(AlignValue::FlexStart)
+        );
+        assert_eq!(AlignValue::FlexStart.as_str(), "flow-start");
         assert_eq!(parse_text_align("-moz-center"), None);
         assert_eq!(
             parse_text_align("-webkit-center"),
