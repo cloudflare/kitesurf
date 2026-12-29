@@ -44,7 +44,7 @@ pub struct MatchCache {
     memo_enabled: bool,
     backtrack_depth: u32,
     /// Nested `:is()` results for one top-level match; keys are list pointers into the
-    /// borrowed rule index, so they are cleared when that match ends.
+    /// borrowed rule index, so they are cleared before the next match.
     is_memo: rustc_hash::FxHashMap<(u32, usize, u32), MatchResult>,
 }
 
@@ -67,12 +67,9 @@ impl MatchCache {
         self.attempt_count = 0;
         self.attempts.clear();
         self.backtrack_depth = 0;
-        self.is_memo.clear();
-    }
-
-    fn end_match(&mut self) {
-        self.is_memo.clear();
-        self.backtrack_depth = 0;
+        if !self.is_memo.is_empty() {
+            self.is_memo.clear();
+        }
     }
 
     fn is_memo_get(&self, node: NodeId, list: usize, scope: u32) -> Option<MatchResult> {
@@ -211,9 +208,7 @@ pub fn matches_selector_with_has_cache<D: DomView>(
     cache: &mut MatchCache,
 ) -> bool {
     cache.begin_match(sel.flags.needs_memo);
-    let matched = matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched;
-    cache.end_match();
-    matched
+    matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched
 }
 
 fn matches_selector_inner<D: DomView>(
@@ -238,9 +233,7 @@ pub(crate) fn matches_selector_presence_checked<D: DomView>(
     cache: &mut MatchCache,
 ) -> bool {
     cache.begin_match(sel.flags.needs_memo);
-    let matched = matches_selector_ready(dom, node, sel, ctx, cache) == MatchResult::Matched;
-    cache.end_match();
-    matched
+    matches_selector_ready(dom, node, sel, ctx, cache) == MatchResult::Matched
 }
 
 /// False when the last compound of `sel` fails on `node` whatever the scope root is.
@@ -258,10 +251,7 @@ pub(crate) fn subject_can_match<D: DomView>(
         return true;
     }
     cache.begin_match(sel.flags.needs_memo);
-    let matched = dom.is_element(node)
-        && match_compound(dom, node, subject, ctx, cache) == MatchResult::Matched;
-    cache.end_match();
-    matched
+    dom.is_element(node) && match_compound(dom, node, subject, ctx, cache) == MatchResult::Matched
 }
 
 #[inline]
@@ -280,7 +270,7 @@ fn matches_selector_ready<D: DomView>(
     if unmatchable || !dom.is_element(node) {
         return MatchResult::Failed;
     }
-    match_ops_result(dom, node, &sel.ops, ctx, cache)
+    match_complex(dom, node, &sel.ops, ctx, cache)
 }
 
 pub fn matches_selector_list<D: DomView>(
@@ -302,12 +292,9 @@ pub(crate) fn matches_selector_list_with_cache<D: DomView>(
 ) -> bool {
     let needs_memo = list.selectors.iter().any(|sel| sel.flags.needs_memo);
     cache.begin_match(needs_memo);
-    let matched = list
-        .selectors
+    list.selectors
         .iter()
-        .any(|sel| matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched);
-    cache.end_match();
-    matched
+        .any(|sel| matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched)
 }
 
 #[inline(always)]
@@ -327,37 +314,11 @@ fn match_ops<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
-    dom.is_element(node) && match_ops_element(dom, node, ops, ctx, cache)
+    dom.is_element(node) && match_complex(dom, node, ops, ctx, cache) == MatchResult::Matched
 }
 
 fn is_combinator(op: &SelectorOp) -> bool {
     matches!(op, SelectorOp::Combinator(_))
-}
-
-/// Matching for a node the caller already knows is an element.
-fn match_ops_result<D: DomView>(
-    dom: &D,
-    node: NodeId,
-    ops: &[SelectorOp],
-    ctx: &Ctx,
-    cache: &mut MatchCache,
-) -> MatchResult {
-    if dom.is_element(node) {
-        match_complex(dom, node, ops, ctx, cache)
-    } else {
-        MatchResult::Failed
-    }
-}
-
-#[inline]
-fn match_ops_element<D: DomView>(
-    dom: &D,
-    node: NodeId,
-    ops: &[SelectorOp],
-    ctx: &Ctx,
-    cache: &mut MatchCache,
-) -> bool {
-    match_ops_result(dom, node, ops, ctx, cache) == MatchResult::Matched
 }
 
 /// Matches a compound and the combinators after it, reporting how far a failure reaches.
@@ -981,7 +942,7 @@ fn matches_any<D: DomView>(
             if !passes_doc_presence(sel, ctx) || !passes_ancestor_filter(masks, branch, ctx) {
                 continue;
             }
-            match match_ops_result(dom, node, &sel.ops, ctx, cache) {
+            match match_complex(dom, node, &sel.ops, ctx, cache) {
                 MatchResult::Matched => return MatchResult::Matched,
                 MatchResult::Exhausted => return MatchResult::Exhausted,
                 _ => {}
