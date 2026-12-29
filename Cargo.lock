@@ -1549,16 +1549,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
-name = "num-bigint"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
 name = "num-derive"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3402,17 +3392,15 @@ dependencies = [
  "arrayvec",
  "fast-float2",
  "hashbrown 0.17.1",
- "icu_collections",
  "icu_normalizer",
  "icu_properties",
+ "libm",
  "memchr",
- "num-bigint",
  "regress",
  "rustc-hash",
  "ryu-js",
  "smallvec",
  "temporal_rs",
- "thin-vec",
  "unicode-ident",
 ]
 

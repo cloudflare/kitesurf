@@ -11,8 +11,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rustc_hash::FxHashMap;
 use wind::builtins::promise::drain_microtasks;
+use wind::collections::FxHashMap;
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::realm::Realm;

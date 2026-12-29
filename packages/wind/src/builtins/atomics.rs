@@ -23,6 +23,7 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
@@ -207,7 +208,11 @@ fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R
     } else {
         to_num(vm, host, value)?
     };
-    let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
+    let trunc = if number.is_nan() {
+        0.0
+    } else {
+        math::trunc(number)
+    };
     if !trunc.is_finite() || !(0.0..=MAX_SAFE_INTEGER).contains(&trunc) {
         return Err(range_error("Atomics index is out of range"));
     }

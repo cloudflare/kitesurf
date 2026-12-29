@@ -17,6 +17,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::bigint::{BigInt, BigIntOverflow};
+use crate::platform::math;
 #[cfg(feature = "local-number-formatters")]
 use crate::bigint::BigUint;
 
@@ -86,7 +87,7 @@ fn format_radix(_value: f64, _radix: u8) -> String {
 fn format_radix(value: f64, radix: u8) -> String {
     let negative = value.is_sign_negative();
     let value = value.abs();
-    let mut integer = value.floor();
+    let mut integer = math::floor(value);
     let fraction = value - integer;
     let mut delta = 0.5 * (next_up(value) - value);
     let min_positive = f64::from_bits(1);
@@ -476,7 +477,7 @@ pub(super) fn parse_digits(digits: &str, radix: u8) -> Option<BigInt> {
 
 /// More significant digits than this can only be infinity in a Number.
 fn radix_digit_limit(radix: u8) -> usize {
-    (1025.0 / f64::from(radix).log2()).ceil() as usize
+    math::ceil(1025.0 / math::log2(f64::from(radix))) as usize
 }
 
 fn parse_radix_digits(digits: &str, radix: u8) -> Option<f64> {
@@ -656,7 +657,7 @@ pub fn to_integer_or_infinity(value: f64) -> f64 {
     if value.is_nan() || value == 0.0 {
         return 0.0;
     }
-    let truncated = value.trunc();
+    let truncated = math::trunc(value);
     if truncated == 0.0 { 0.0 } else { truncated }
 }
 

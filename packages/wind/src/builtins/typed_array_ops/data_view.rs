@@ -8,6 +8,8 @@ use alloc::vec::Vec;
 
 use memchr::{memchr, memrchr};
 
+use crate::platform::math;
+
 use super::{
     Buf, DETACHED, OOB, Res, TypedArrayKind, TypedElement, View, checked_view, element_from_bits,
     element_to_bits, range_error, read_le, type_error, write_le,
@@ -25,10 +27,12 @@ pub(super) fn f16_to_f64(bits: u16) -> f64 {
     let mantissa = bits & 0x3FF;
     match (exponent, mantissa) {
         (0, 0) => 0.0 * sign,
-        (0, _) => sign * f64::from(mantissa) * 2f64.powi(-24),
+        (0, _) => sign * f64::from(mantissa) * math::powi(2.0, -24),
         (31, 0) => f64::INFINITY * sign,
         (31, _) => f64::NAN,
-        _ => sign * (1.0 + f64::from(mantissa) / 1024.0) * 2f64.powi(i32::from(exponent) - 15),
+        _ => {
+            sign * (1.0 + f64::from(mantissa) / 1024.0) * math::powi(2.0, i32::from(exponent) - 15)
+        }
     }
 }
 
@@ -83,7 +87,7 @@ pub(super) fn to_uint8_clamp(value: f64) -> u8 {
     if value >= 255.0 {
         return 255;
     }
-    value.round_ties_even() as u8
+    math::rint(value) as u8
 }
 
 fn checked_data_view(buffer: &Buf, view: &View) -> Res<(usize, usize)> {
@@ -324,11 +328,11 @@ fn byte_matches(kind: TypedArrayKind, target: TypedElement) -> Option<u8> {
         return None;
     };
     match kind {
-        TypedArrayKind::Int8 if (-128.0..=127.0).contains(&value) && value.fract() == 0.0 => {
+        TypedArrayKind::Int8 if (-128.0..=127.0).contains(&value) && math::fract(value) == 0.0 => {
             Some(value as i8 as u8)
         }
         TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped
-            if (0.0..=255.0).contains(&value) && value.fract() == 0.0 =>
+            if (0.0..=255.0).contains(&value) && math::fract(value) == 0.0 =>
         {
             Some(value as u8)
         }

@@ -5,6 +5,8 @@
 //! Plural categories of numbers. They depend on how a number is written, so it is rounded in the
 //! same way as for its text.
 
+use crate::platform::math;
+
 use super::super::LocaleId;
 use super::super::number_format::decimal::{Decimal, Limits, Rounded, zeros};
 use super::plural_data::{Operands, Rules};
@@ -76,7 +78,7 @@ impl PluralOptions {
         const EXACT: f64 = 1e15;
         let limits = &self.limits;
         let size = value.abs();
-        let whole = size < EXACT && size.trunc() == size;
+        let whole = size < EXACT && math::trunc(size) == size;
         let rounds_fractions = limits.max_sig == 0 && limits.increment == 1;
         if whole && rounds_fractions && self.notation == "standard" {
             let zeros = match limits.trailing_zero {

@@ -13,6 +13,7 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjHeader, ObjectKind};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -347,10 +348,10 @@ fn number_is_predicate(
         1 => value.as_f64().is_some_and(f64::is_finite),
         2 => value
             .as_f64()
-            .is_some_and(|number| number.is_finite() && number.fract() == 0.0),
+            .is_some_and(|number| number.is_finite() && math::fract(number) == 0.0),
         3 => value.as_f64().is_some_and(f64::is_nan),
         4 => value.as_f64().is_some_and(|number| {
-            number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER
+            number.is_finite() && math::fract(number) == 0.0 && number.abs() <= MAX_SAFE_INTEGER
         }),
         _ => false,
     };
@@ -389,7 +390,7 @@ fn number_parse_float(
 fn whole_part(value: Value) -> Option<f64> {
     let number = value.as_f64()?;
     let plain = value.is_i32() || (1e-6..1e15).contains(&number.abs());
-    plain.then(|| number.trunc())
+    plain.then(|| math::trunc(number))
 }
 
 fn number_parse_int(

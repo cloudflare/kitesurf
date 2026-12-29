@@ -40,6 +40,7 @@ use super::{
     make_array_owned, to_bool, to_num, with_roots,
 };
 use crate::atom::Atom;
+use crate::platform::math;
 use crate::builtins::symbol::{
     SYMBOL_IS_CONCAT_SPREADABLE, SYMBOL_ITERATOR as WELL_KNOWN_ITERATOR, SYMBOL_SPECIES,
     SYMBOL_UNSCOPABLES,
@@ -354,7 +355,7 @@ pub(super) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u64> {
     if number.is_infinite() || number >= MAX_SAFE_LENGTH as f64 {
         return Ok(MAX_SAFE_LENGTH);
     }
-    Ok(number.floor() as u64)
+    Ok(math::floor(number) as u64)
 }
 pub(super) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<u64> {
     // A dense array's length is its element count, which needs no conversion step.
@@ -574,7 +575,7 @@ fn integer_index(vm: &mut Vm, host: Host<'_>, value: Value, default: i64) -> R<i
     if number.is_infinite() {
         return Ok(if number > 0.0 { i64::MAX } else { i64::MIN / 2 });
     }
-    Ok(number.trunc() as i64)
+    Ok(math::trunc(number) as i64)
 }
 
 pub(super) fn relative_index(vm: &mut Vm, host: Host<'_>, value: Value, len: u64) -> R<i64> {

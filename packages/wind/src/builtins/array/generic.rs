@@ -19,6 +19,7 @@ use crate::heap::{
     ObjectKind, ObjHeader,
 };
 use crate::host::{HostHooks, PropDesc};
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use crate::vm::property::bump_proto_if_needed;
@@ -899,7 +900,7 @@ pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectI
         if let Some(number) = args[0].as_f64() {
             if !number.is_finite()
                 || number < 0.0
-                || number.fract() != 0.0
+                || math::fract(number) != 0.0
                 || number > f64::from(u32::MAX)
             {
                 return Err(err(ErrorKind::RangeError, "Invalid array length"));

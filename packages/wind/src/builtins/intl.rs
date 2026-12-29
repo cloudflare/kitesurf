@@ -28,6 +28,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::atom::Atom;
+use crate::platform::math;
 use crate::builtins::meta::{
     MethodImpl, MethodSpec, define_method_native, install_magic_getters, install_methods, set_flags,
 };
@@ -422,12 +423,12 @@ impl ResolvedOptions {
 #[rustfmt::skip] pub(super) fn get_option_number(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, min: f64, max: f64) -> R<Option<f64>> {
     let value = option_get(vm, host, options, name)?; if value.is_undefined() { return Ok(None) }
     let number = to_num(vm, host, value)?;
-    if number.is_nan() || number < min || number > max { Err(err(ErrorKind::RangeError, "value is out of range for the given option")) } else { Ok(Some(number.floor())) }
+    if number.is_nan() || number < min || number > max { Err(err(ErrorKind::RangeError, "value is out of range for the given option")) } else { Ok(Some(math::floor(number))) }
 }
 #[rustfmt::skip] pub(super) fn to_length_u32(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u32> {
     if let Some(int) = value.as_i32() { return Ok(int.max(0) as u32) }
     let number = to_num(vm, host, value)?;
-    if number.is_nan() || number <= 0.0 { Ok(0) } else if number.is_infinite() || number >= f64::from(u32::MAX) { Ok(u32::MAX) } else { Ok(number.trunc() as u32) }
+    if number.is_nan() || number <= 0.0 { Ok(0) } else if number.is_infinite() || number >= f64::from(u32::MAX) { Ok(u32::MAX) } else { Ok(math::trunc(number) as u32) }
 }
 pub(super) fn join_fields<T: AsRef<str>>(fields: &[T]) -> String {
     let texts: Vec<&str> = fields.iter().map(AsRef::as_ref).collect();

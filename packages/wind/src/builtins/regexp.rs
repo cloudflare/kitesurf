@@ -30,6 +30,7 @@ use crate::builtins::symbol::{
 use crate::error::ErrorKind;
 use crate::heap::{CompiledHandle, ElementsKind, ObjectKind, RegExpData, SlabClass};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::parser::RegExpFlags as Flags;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
 use crate::string::{TextBuilder, push_units};
@@ -867,7 +868,7 @@ fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut Replace
         let index = prop(vm, host, result, "index")?;
         let number = to_num(vm, host, index)?;
         let len = job.input_units.len();
-        let pos = if number.is_nan() || number <= 0.0 { 0 } else if number >= len as f64 { len } else { number.trunc() as usize };
+        let pos = if number.is_nan() || number <= 0.0 { 0 } else if number >= len as f64 { len } else { math::trunc(number) as usize };
         let captures = collect_captures(vm, host, result, count)?;
         let named = prop(vm, host, result, "groups")?;
         vm.root_temp(named);

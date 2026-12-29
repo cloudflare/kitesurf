@@ -7,6 +7,7 @@ use crate::builtins::boxed_string;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, ObjHeader};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
@@ -149,7 +150,7 @@ pub(crate) fn typed_numeric_index_valid(
     index: f64,
 ) -> bool {
     if !index.is_finite()
-        || index.fract() != 0.0
+        || math::fract(index) != 0.0
         || (index == 0.0 && index.is_sign_negative())
         || index < 0.0
         || index > f64::from(u32::MAX)

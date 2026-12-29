@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::array::is_array_value;
-use crate::collections::HashSet;
+use crate::collections::SeededHashSet;
 
 use super::json_codec::{
     Indent, JsonBuf, json_parse_string_with_sources, push_f64_buf, push_i32_buf, type_error,
@@ -22,6 +22,7 @@ use crate::compiler::bytecode::Entry;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::string::ChunkCursor;
@@ -106,7 +107,7 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
     if number.is_infinite() {
         return Ok(MAX_SAFE as u64);
     }
-    Ok(number.trunc().min(MAX_SAFE) as u64)
+    Ok(math::trunc(number).min(MAX_SAFE) as u64)
 }
 
 #[optimize(size)]
@@ -363,7 +364,7 @@ fn build_property_list(
     }
     let length = length_of(vm, host, replacer)?;
     let mut list: Vec<Value> = Vec::new();
-    let mut seen: HashSet<Atom> = HashSet::new();
+    let mut seen: SeededHashSet<Atom> = SeededHashSet::default();
     for index in 0..length {
         let iter_mark = vm.heap.roots.len();
         let item = get_element(vm, host, replacer, Value::from_number(index as f64))?;

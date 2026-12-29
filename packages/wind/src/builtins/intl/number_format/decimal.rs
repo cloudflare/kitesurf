@@ -10,6 +10,7 @@ use alloc::format;
 use smallvec::{SmallVec, smallvec};
 
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
+use crate::platform::math;
 
 const MAX_POINT: i64 = 1_000_000_000_000_000;
 const MIN_POINT: i64 = -323;
@@ -445,7 +446,7 @@ pub(super) fn decimal_to_f64(dec: &Decimal) -> f64 {
         if exponent < -324 {
             continue;
         }
-        out += f64::from(*digit) * 10f64.powi(exponent as i32);
+        out += f64::from(*digit) * math::powi(10.0, exponent as i32);
     }
     out
 }

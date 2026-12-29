@@ -10,6 +10,7 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::{date_math, math_ops, number_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::string::{BUFFER_PARENT, JsStringData};
 use crate::value::{ShapeId, StringId, Value};
 
@@ -225,7 +226,7 @@ pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value
                 let Some(exact) = first.as_f64() else {
                     return Value::EMPTY;
                 };
-                return number(exact.sqrt());
+                return number(math::sqrt(exact));
             }
             if first.is_i32() {
                 return first;
@@ -235,9 +236,9 @@ pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value
             }
             let exact = first.as_f64_unchecked();
             let out = match Shortcut(sc) {
-                Shortcut::FLOOR => exact.floor(),
-                Shortcut::CEIL => exact.ceil(),
-                Shortcut::TRUNC => exact.trunc(),
+                Shortcut::FLOOR => math::floor(exact),
+                Shortcut::CEIL => math::ceil(exact),
+                Shortcut::TRUNC => math::trunc(exact),
                 _ => math_ops::round(exact),
             };
             number(out)
@@ -346,7 +347,7 @@ pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value
             bool_value(if sc == Shortcut::NUMBER_IS_FINITE.0 {
                 n.is_finite()
             } else {
-                n.is_finite() && n.trunc() == n
+                n.is_finite() && math::trunc(n) == n
             })
         }
         Shortcut::IS_ARRAY => {

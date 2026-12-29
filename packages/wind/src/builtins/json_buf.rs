@@ -12,6 +12,7 @@ const DIGITS2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324
 use super::stringify::{DirectResult, FastError, write_escaped};
 use super::{Ctx, short_ascii_clean};
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
+use crate::platform::math;
 use crate::string::{
     MAX_STRING_UNITS, StringArena, copy_slice_no_bulk, copy_up_to_8, invalid_string_length,
 };
@@ -761,7 +762,7 @@ pub(super) fn write_f64_to_buf(dst: &mut [u8], pos: usize, value: f64) -> usize 
     let abs = value.abs();
     if abs < 1_000_000_000.0 {
         let scaled = value * 8.0;
-        if scaled == scaled.trunc() {
+        if scaled == math::trunc(scaled) {
             let mut at = pos;
             if value.is_sign_negative() {
                 dst[at] = b'-';
@@ -776,7 +777,7 @@ pub(super) fn write_f64_to_buf(dst: &mut [u8], pos: usize, value: f64) -> usize 
             }
             return at;
         }
-    } else if abs < 9_007_199_254_740_992.0 && value == value.trunc() {
+    } else if abs < 9_007_199_254_740_992.0 && value == math::trunc(value) {
         let mut at = pos;
         if value.is_sign_negative() {
             dst[at] = b'-';

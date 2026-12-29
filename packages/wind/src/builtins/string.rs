@@ -19,6 +19,7 @@ use crate::builtins::number::{
 };
 use crate::builtins::object::define_data;
 use crate::error::ErrorKind;
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{StringId, SymbolId, Value};
@@ -153,8 +154,9 @@ fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Val
     let mut units: SmallVec<[u16; 32]> = SmallVec::with_capacity(args.len());
     for &value in args {
         let number = to_num(vm, host, value)?;
-        let valid =
-            number.is_finite() && number.fract() == 0.0 && (0.0..=1_114_111.0).contains(&number);
+        let valid = number.is_finite()
+            && math::fract(number) == 0.0
+            && (0.0..=1_114_111.0).contains(&number);
         if !valid {
             return Err(err(
                 ErrorKind::RangeError,
@@ -345,7 +347,7 @@ fn s_last_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
                 if number.is_nan() {
                     len as f64
                 } else {
-                    clamp_len(number.trunc(), len) as f64
+                    clamp_len(math::trunc(number), len) as f64
                 }
             } else {
                 len as f64

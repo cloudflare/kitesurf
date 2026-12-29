@@ -20,6 +20,7 @@ use crate::heap::{
     payload_index,
 };
 use crate::host::{HostHooks, PropDesc};
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -69,7 +70,7 @@ fn stack_limit(vm: &Vm) -> Option<usize> {
     if limit.is_infinite() || limit >= MAX_STACK_FRAMES as f64 {
         return Some(MAX_STACK_FRAMES);
     }
-    Some(limit.trunc() as usize)
+    Some(math::trunc(limit) as usize)
 }
 
 fn page_frames(vm: &Vm) -> impl Iterator<Item = &CallFrame> {

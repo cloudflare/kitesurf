@@ -23,6 +23,7 @@ use crate::builtins::temporal::instant::create_instant_value;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -250,7 +251,7 @@ fn format_local(host: &dyn HostHooks<Vm>, t: f64, shown: Shown) -> String {
 }
 
 fn adjust_year(year: f64) -> f64 {
-    let int = year.trunc();
+    let int = math::trunc(year);
     if (0.0..=99.0).contains(&int) {
         1900.0 + int
     } else {

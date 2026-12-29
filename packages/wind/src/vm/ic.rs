@@ -7,6 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
 use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::platform::math;
 use crate::value::{ElementsId, ObjectId, OverflowId, ShapeId, Value};
 
 use super::Vm;
@@ -1054,7 +1055,7 @@ pub(crate) fn element_value_to_index(vm: &Vm, key: Value) -> Option<u32> {
     }
     if key.is_f64() {
         let number = key.as_f64_unchecked();
-        if (0.0..f64::from(u32::MAX)).contains(&number) && number.fract() == 0.0 {
+        if (0.0..f64::from(u32::MAX)).contains(&number) && math::fract(number) == 0.0 {
             return Some(number as u32);
         }
     }

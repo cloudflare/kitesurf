@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::builtins::number_ops;
+use crate::platform::math;
 use crate::string::{JsStringData, StringArena, Text};
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
@@ -225,7 +226,7 @@ fn parse_int_non_string(first: Value, radix: i32) -> Value {
             return Value::from_i32(0);
         }
         if (1e-6..1e15).contains(&value.abs()) {
-            return number(value.trunc());
+            return number(math::trunc(value));
         }
     }
     Value::EMPTY

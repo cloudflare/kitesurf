@@ -24,6 +24,7 @@ use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
+use crate::platform::math;
 use crate::small_map::SmallMap;
 
 pub use crate::compiler::verify::verify_chunk;
@@ -829,7 +830,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn emit_number(&mut self, dst: u8, number: f64, span: Span) -> Result<(), JsError> {
-        let smi = number.fract() == 0.0
+        let smi = math::fract(number) == 0.0
             && (-32768.0..=32767.0).contains(&number)
             && !(number == 0.0 && number.is_sign_negative());
         if smi {

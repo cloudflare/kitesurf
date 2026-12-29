@@ -6,6 +6,7 @@ use crate::builtins::typed_array::view::{FAST_DATA_VIEW, buffer_info};
 use crate::builtins::typed_array::view::{buffer_is_immutable, view_parts};
 use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::heap::ObjectKind;
+use crate::platform::math;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, ops};
 
@@ -42,7 +43,7 @@ fn fast_dv_offset(value: Value) -> Option<u32> {
     if number.is_nan() {
         return Some(0);
     }
-    let trunc = number.trunc();
+    let trunc = math::trunc(number);
     if !(0.0..=f64::from(u32::MAX)).contains(&trunc) {
         return None;
     }

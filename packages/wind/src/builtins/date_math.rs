@@ -8,6 +8,7 @@ use alloc::borrow::ToOwned;
 use alloc::string::String;
 
 use crate::error::{ErrorKind, JsError, push_padded_u32};
+use crate::platform::math;
 
 pub use super::date::parse::{parse_date, parse_date_with_offset};
 
@@ -31,12 +32,12 @@ const MONTH_NAMES: [&str; 12] = [
 ];
 #[inline]
 fn modulo(n: f64, d: f64) -> f64 {
-    n - (n / d).floor() * d
+    n - math::floor(n / d) * d
 }
 /// Applies ECMAScript `TimeClip`: truncates toward zero and rejects out-of-range times.
 #[inline]
 pub fn time_clip(time: f64) -> f64 {
-    let clipped = time.trunc();
+    let clipped = math::trunc(time);
     if clipped.abs() <= MAX_TIME_VALUE {
         if clipped == 0.0 { 0.0 } else { clipped }
     } else {
@@ -45,7 +46,7 @@ pub fn time_clip(time: f64) -> f64 {
 }
 /// ECMAScript `Day(t)`: number of whole days since the epoch.
 pub fn day(t: f64) -> f64 {
-    (t / MS_PER_DAY).floor()
+    math::floor(t / MS_PER_DAY)
 }
 /// ECMAScript `TimeWithinDay(t)`: milliseconds since local midnight.
 pub fn time_within_day(t: f64) -> f64 {
@@ -67,8 +68,8 @@ pub fn day_from_year(y: f64) -> f64 {
     if !y.is_finite() {
         return f64::NAN;
     }
-    365.0 * (y - 1970.0) + ((y - 1969.0) / 4.0).floor() - ((y - 1901.0) / 100.0).floor()
-        + ((y - 1601.0) / 400.0).floor()
+    365.0 * (y - 1970.0) + math::floor((y - 1969.0) / 4.0) - math::floor((y - 1901.0) / 100.0)
+        + math::floor((y - 1601.0) / 400.0)
 }
 /// ECMAScript `TimeFromYear(y)`.
 pub fn time_from_year(y: f64) -> f64 {
@@ -101,7 +102,7 @@ pub fn year_from_time(t: f64) -> f64 {
     if !t.is_finite() {
         return f64::NAN;
     }
-    (day(t) / 365.2425 + 1970.0).floor()
+    math::floor(day(t) / 365.2425 + 1970.0)
 }
 /// ECMAScript `MonthFromTime(t)`, zero-based (`0` is January).
 pub fn month_from_time(t: f64) -> f64 {
@@ -121,19 +122,19 @@ pub fn week_day(t: f64) -> f64 {
     if !days.is_finite() {
         return f64::NAN;
     }
-    (days.rem_euclid(7.0) + 4.0).rem_euclid(7.0)
+    math::rem_euclid(math::rem_euclid(days, 7.0) + 4.0, 7.0)
 }
 /// ECMAScript `HourFromTime(t)`.
 pub fn hour_from_time(t: f64) -> f64 {
-    (modulo(t, MS_PER_DAY) / MS_PER_HOUR).floor()
+    math::floor(modulo(t, MS_PER_DAY) / MS_PER_HOUR)
 }
 /// ECMAScript `MinFromTime(t)`.
 pub fn min_from_time(t: f64) -> f64 {
-    (modulo(t, MS_PER_HOUR) / MS_PER_MINUTE).floor()
+    math::floor(modulo(t, MS_PER_HOUR) / MS_PER_MINUTE)
 }
 /// ECMAScript `SecFromTime(t)`.
 pub fn sec_from_time(t: f64) -> f64 {
-    (modulo(t, MS_PER_MINUTE) / MS_PER_SECOND).floor()
+    math::floor(modulo(t, MS_PER_MINUTE) / MS_PER_SECOND)
 }
 /// ECMAScript `msFromTime(t)`.
 pub fn ms_from_time(t: f64) -> f64 {
@@ -147,10 +148,10 @@ pub fn make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
     if !hour.is_finite() || !min.is_finite() || !sec.is_finite() || !ms.is_finite() {
         return f64::NAN;
     }
-    hour.trunc() * MS_PER_HOUR
-        + min.trunc() * MS_PER_MINUTE
-        + sec.trunc() * MS_PER_SECOND
-        + ms.trunc()
+    math::trunc(hour) * MS_PER_HOUR
+        + math::trunc(min) * MS_PER_MINUTE
+        + math::trunc(sec) * MS_PER_SECOND
+        + math::trunc(ms)
 }
 /// ECMAScript `MakeDay(year, month, date)`.
 #[optimize(size)]
@@ -158,10 +159,10 @@ pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     if !year.is_finite() || !month.is_finite() || !date.is_finite() {
         return f64::NAN;
     }
-    let y = year.trunc();
-    let m = month.trunc();
-    let dt = date.trunc();
-    let ym = y + (m / 12.0).floor();
+    let y = math::trunc(year);
+    let m = math::trunc(month);
+    let dt = math::trunc(date);
+    let ym = y + math::floor(m / 12.0);
     let index = modulo(m, 12.0);
     let mn = if index >= 12.0 { 0.0 } else { index };
     let leap = is_leap_year(ym) && mn >= 2.0;

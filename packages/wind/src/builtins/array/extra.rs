@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 use super::format::{array_to_locale_string, array_to_string};
 use super::ops;
 use super::*;
+use crate::platform::math;
 
 const ARRAY_PROTO_EXTRA_METHODS: &[MethodSpec] = &[
     MethodSpec::named("toSorted", ops::sorted, 1),
@@ -639,7 +640,7 @@ fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32>
     if number.is_infinite() {
         return Ok(u32::MAX);
     }
-    Ok(number.trunc().min(f64::from(u32::MAX)) as u32)
+    Ok(math::trunc(number).min(f64::from(u32::MAX)) as u32)
 }
 
 struct FlatFrame {

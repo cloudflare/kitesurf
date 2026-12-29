@@ -11,6 +11,7 @@ use super::swar::ascii_ident_continue_len;
 use super::syntax_at;
 use super::{is_line_terminator_char, Lexer, Token, TokenKind};
 use crate::error::Span;
+use crate::platform::math;
 use crate::parser::PError as JsError;
 use crate::parser::ast::RegExpFlags;
 
@@ -78,7 +79,7 @@ fn ldexp(value: f64, exp: i64) -> f64 {
     if exp < -1100 {
         return 0.0;
     }
-    value * 2f64.powi(exp as i32)
+    value * math::powi(2.0, exp as i32)
 }
 
 #[inline]

@@ -15,6 +15,7 @@ use temporal_rs::{Calendar, MonthCode, TinyAsciiStr, UtcOffset};
 use crate::builtins::{R, err};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -25,7 +26,7 @@ use super::{TAG_DATE, TAG_DATETIME, TAG_MONTH_DAY, TAG_YEAR_MONTH, TAG_ZONED, va
 
 fn to_positive_u8(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u8> {
     let number = finite_f64(vm, host, value)?;
-    let truncated = number.trunc();
+    let truncated = math::trunc(number);
     let clamped = truncated.clamp(0.0, 255.0) as u8;
     if clamped == 0 {
         return Err(err(ErrorKind::RangeError, "value must be positive"));
@@ -35,9 +36,7 @@ fn to_positive_u8(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<
 
 fn to_i32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i32> {
     let number = finite_f64(vm, host, value)?;
-    Ok(number
-        .trunc()
-        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+    Ok(math::trunc(number).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
 }
 
 fn to_time_component(
@@ -48,7 +47,10 @@ fn to_time_component(
 ) -> R<(u16, bool)> {
     let number = finite_f64(vm, host, value)?;
     let negative = number < 0.0;
-    Ok((number.trunc().clamp(0.0, f64::from(max)) as u16, negative))
+    Ok((
+        math::trunc(number).clamp(0.0, f64::from(max)) as u16,
+        negative,
+    ))
 }
 
 /// Rejects a negative time field when overflow is `reject`.

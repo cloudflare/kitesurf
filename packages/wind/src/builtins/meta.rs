@@ -14,6 +14,7 @@ use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{MagicNativeFnPtr, NativeFnPtr, Vm};
@@ -678,7 +679,7 @@ fn existing_length(vm: &Vm, id: ObjectId) -> Option<u32> {
         return u32::try_from(int).ok();
     }
     let number = value.as_f64()?;
-    let valid = number.is_finite() && number >= 0.0 && number.fract() == 0.0;
+    let valid = number.is_finite() && number >= 0.0 && math::fract(number) == 0.0;
     valid.then_some(number as u32)
 }
 

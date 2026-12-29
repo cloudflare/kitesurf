@@ -19,6 +19,7 @@ use super::{Config, DIGITS};
 use crate::builtins::{R, err, to_num, to_text};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -326,7 +327,7 @@ impl NumberFormatter {
         match self.locale.language.as_str() {
             "de" if long => {
                 let exponent = thousands(3);
-                let number = original / 10f64.powi(exponent);
+                let number = original / math::powi(10.0, exponent);
                 let options = PluralOptions::DEFAULT;
                 let one = options.select(self.rules(), &self.locale, number) == "one";
                 let word = match exponent {

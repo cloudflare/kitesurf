@@ -23,6 +23,7 @@ use crate::builtins::{R, alloc_proto, arg, to_bool, to_num, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, SlabClass, TypedArrayData};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::DictObject;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
@@ -482,7 +483,11 @@ pub(super) fn species_constructor(
 #[inline(never)]
 pub(super) fn to_trunc(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<f64> {
     let number = to_num(vm, host, value)?;
-    Ok(if number.is_nan() { 0.0 } else { number.trunc() })
+    Ok(if number.is_nan() {
+        0.0
+    } else {
+        math::trunc(number)
+    })
 }
 /// Truncates a numeric conversion and rejects values outside `0..=max`.
 #[inline(never)]
@@ -642,7 +647,7 @@ pub(super) fn to_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> 
     if number >= max {
         return Ok(9_007_199_254_740_991);
     }
-    Ok(number.trunc() as u64)
+    Ok(math::trunc(number) as u64)
 }
 /// Converts one typed array element back into a JS value.
 pub(crate) fn element_to_value(vm: &mut Vm, kind: Kind, element: TypedElement) -> R<Value> {

@@ -7,6 +7,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+pub(crate) mod math;
+
 #[cfg(target_arch = "wasm32")]
 mod wasm32;
 #[cfg(target_arch = "wasm32")]

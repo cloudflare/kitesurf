@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use wind::collections::{FxHashMap, FxHashSet};
 use wind::error::{ErrorKind, JsError};
 use wind::heap::{FLAG_CTOR, ObjectKind};
 use wind::host::{HostHandle, HostHooks, PropDesc};

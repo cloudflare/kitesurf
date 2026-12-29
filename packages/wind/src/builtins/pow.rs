@@ -272,7 +272,7 @@ pub(crate) fn pow(x: f64, y: f64) -> f64 {
         return x * x;
     }
     if y == 0.5 && x > 0.0 {
-        return x.sqrt();
+        return crate::platform::math::sqrt(x);
     }
     let ix = x.to_bits();
     let iy = y.to_bits();

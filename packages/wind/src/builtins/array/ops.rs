@@ -13,6 +13,7 @@ use super::*;
 use super::join::{self, COMMA};
 use crate::builtins::{Host, err, fresh_object, make_array, to_str};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
+use crate::platform::math;
 use crate::string::{Text, TextBuilder, invalid_string_length};
 use crate::value::{ShapeId, StringId, Value};
 use crate::vm::{get_property, ops, set_property};
@@ -271,7 +272,7 @@ fn splice_delete_count(vm: &mut Vm, host: Host<'_>, args: &[Value], len: u64, at
     if number.is_infinite() {
         return Ok(remaining);
     }
-    let capped = number.trunc().min(remaining as f64);
+    let capped = math::trunc(number).min(remaining as f64);
     Ok(capped as u64)
 }
 

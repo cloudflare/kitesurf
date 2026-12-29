@@ -7,6 +7,7 @@ use crate::atom::{Atom, format_u32, format_usize};
 use crate::error::{ErrorKind, error_parts};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
+use crate::platform::math;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -157,7 +158,7 @@ pub(crate) fn key_kind(vm: &mut Vm, host: Host<'_>, key: Value) -> R<KeyKind> {
     if let Some(index) = key.as_i32() && let Ok(index) = u32::try_from(index) && index != u32::MAX { return Ok(KeyKind::Index(index)); }
     if key.is_f64() {
         let n = key.as_f64_unchecked();
-        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX - 1) { return Ok(KeyKind::Index(n as u32)); }
+        if n.is_finite() && n >= 0.0 && math::fract(n) == 0.0 && n <= f64::from(u32::MAX - 1) { return Ok(KeyKind::Index(n as u32)); }
     }
     let atom = property_key_atom(vm, host, key)?;
     if atom.is_symbol() { return Ok(KeyKind::Atom(atom)); }

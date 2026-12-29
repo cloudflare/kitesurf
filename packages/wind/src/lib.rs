@@ -4,10 +4,14 @@
 
 //! Kitesurf-native pure-Rust ECMAScript engine.
 
+#![no_std]
 #![feature(optimize_attribute)]
+#![cfg_attr(target_arch = "wasm32", feature(core_float_math))]
 #![deny(unsafe_code)]
 
 extern crate alloc;
+#[cfg(any(test, not(target_arch = "wasm32")))]
+extern crate std;
 
 pub mod atom;
 pub(crate) mod bigint;

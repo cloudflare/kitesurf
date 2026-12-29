@@ -16,6 +16,7 @@ use super::number_ops::{
 };
 use crate::builtins::bigint_div::{self, DivisionScratch};
 use crate::error::{ErrorKind, JsError, range_error};
+use crate::platform::math;
 use crate::value::BigIntId;
 use crate::vm::Vm;
 
@@ -383,7 +384,7 @@ pub fn to_f64(value: &BigInt) -> f64 {
 /// Converts an integral finite Number to the BigInt of the same value.
 /// Fractions and non-finite Numbers have no such BigInt and yield `None`.
 pub fn from_f64_exact(number: f64) -> Option<BigInt> {
-    if !number.is_finite() || number.fract() != 0.0 {
+    if !number.is_finite() || math::fract(number) != 0.0 {
         return None;
     }
     if number == 0.0 {
@@ -411,7 +412,7 @@ pub fn cmp_f64(value: &BigInt, number: f64) -> Option<Ordering> {
             Ordering::Greater
         });
     }
-    let floor = number.floor();
+    let floor = math::floor(number);
     let order = value.cmp(&from_f64_exact(floor)?);
     if order.is_eq() && floor < number {
         return Some(Ordering::Less);
