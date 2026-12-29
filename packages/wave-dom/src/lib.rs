@@ -5953,6 +5953,14 @@ impl Document {
         )
     }
 
+    /// Whether a `media` attribute, or a condition of a `sizes` attribute, matches the page.
+    pub fn media_matches(&self, media: Option<&str>) -> bool {
+        let list = self.parse_media_list(media);
+        let guard = self.shared_lock.read();
+        let device = self.stylist.device();
+        media_list_matches(list.read_with(&guard), device, self.quirks_mode, &guard)
+    }
+
     fn sheet_url_data(&self, base_url: Option<&Url>) -> UrlExtraData {
         match base_url {
             Some(url) => UrlExtraData::from(url.clone()),

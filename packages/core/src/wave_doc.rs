@@ -2039,16 +2039,7 @@ impl WaveDoc {
         } else {
             1280.0
         };
-        let height = if viewport.height > 0.0 {
-            viewport.height
-        } else {
-            720.0
-        };
-        let print_media = self.dom.is_print_media();
-        let dark = self.dom.is_dark_color_scheme();
-        if let Some(candidate) =
-            self.picture_source_candidate(target, width, height, print_media, dark, dpr)
-        {
+        if let Some(candidate) = self.picture_source_candidate(target, width, dpr) {
             return Some(candidate);
         }
         let src = self
@@ -2057,7 +2048,7 @@ impl WaveDoc {
             .filter(|src| !src.is_empty());
         if let Some(srcset) = self.dom.attr(target, &local_name!("srcset")) {
             let source_size = || match self.dom.attr(target, &local_name!("sizes")) {
-                Some(sizes) => parse_sizes_attribute(sizes, width, height, print_media, dark),
+                Some(sizes) => parse_sizes_attribute(&self.dom, sizes, width),
                 None => width,
             };
             let candidates = srcset_candidates(srcset, src, source_size);
@@ -2095,9 +2086,6 @@ impl WaveDoc {
         &self,
         target: NodeId,
         width: f32,
-        height: f32,
-        print_media: bool,
-        dark: bool,
         dpr: f32,
     ) -> Option<ImageSource> {
         let parent = self.dom.links(target)?.parent?;
@@ -2126,16 +2114,15 @@ impl WaveDoc {
                     continue;
                 }
             }
-            if let Some(media) = self.dom.attr(id, &local_name!("media")) {
-                if !media_query_matches(Some(media), width, height, print_media, dark) {
-                    continue;
-                }
+            let media = self.dom.attr(id, &local_name!("media"));
+            if !self.dom.media_matches(media) {
+                continue;
             }
             let Some(srcset) = self.dom.attr(id, &local_name!("srcset")) else {
                 continue;
             };
             let source_size = || match self.dom.attr(id, &local_name!("sizes")) {
-                Some(sizes) => parse_sizes_attribute(sizes, width, height, print_media, dark),
+                Some(sizes) => parse_sizes_attribute(&self.dom, sizes, width),
                 None => width,
             };
             let candidates = srcset_candidates(srcset, None, source_size);
@@ -3293,14 +3280,8 @@ impl WaveDoc {
     }
 
     fn link_media_matches(&self, node: NodeId) -> bool {
-        let viewport = self.dom.viewport();
-        media_query_matches(
-            self.dom.attr(node, &local_name!("media")),
-            viewport.width,
-            viewport.height,
-            self.dom.is_print_media(),
-            self.dom.is_dark_color_scheme(),
-        )
+        self.dom
+            .media_matches(self.dom.attr(node, &local_name!("media")))
     }
 
     fn link_accepts_stylesheet(&self, node: NodeId, url: &str) -> bool {
@@ -4281,98 +4262,6 @@ fn contains_non_latin(text: &str) -> bool {
         .any(|ch| crate::dom::source_scan::is_non_latin_svg(ch as u32))
 }
 
-fn media_query_matches(
-    media: Option<&str>,
-    width: f32,
-    height: f32,
-    print_media: bool,
-    dark: bool,
-) -> bool {
-    let Some(raw) = media.map(str::trim).filter(|value| !value.is_empty()) else {
-        return true;
-    };
-    raw.split(',')
-        .any(|query| single_media_query_matches(query.trim(), width, height, print_media, dark))
-}
-
-fn single_media_query_matches(
-    query: &str,
-    width: f32,
-    height: f32,
-    print_media: bool,
-    dark: bool,
-) -> bool {
-    let lower = query.to_ascii_lowercase();
-    let mut rest = lower.as_str();
-    let mut negate = false;
-    if let Some(stripped) = rest.strip_prefix("not ") {
-        negate = true;
-        rest = stripped.trim();
-    } else if let Some(stripped) = rest.strip_prefix("only ") {
-        rest = stripped.trim();
-    }
-    let mut parts = rest.split(" and ");
-    let first = parts.next().unwrap_or_default().trim();
-    let mut matched = if first.starts_with('(') {
-        media_condition_matches(first, width, height, dark)
-    } else {
-        match first {
-            "all" => true,
-            "screen" => !print_media,
-            "print" => print_media,
-            "" => true,
-            _ => false,
-        }
-    };
-    if matched {
-        matched = parts.all(|part| media_condition_matches(part.trim(), width, height, dark));
-    }
-    if negate {
-        !matched
-    } else {
-        matched
-    }
-}
-
-fn media_condition_matches(condition: &str, width: f32, height: f32, dark: bool) -> bool {
-    let inner = condition
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim();
-    let Some((name, value)) = inner.split_once(':') else {
-        return true;
-    };
-    let name = name.trim().to_ascii_lowercase();
-    let value = value.trim().to_ascii_lowercase();
-    match name.as_str() {
-        "prefers-color-scheme" => match value.as_str() {
-            "dark" => dark,
-            "light" => !dark,
-            _ => false,
-        },
-        "orientation" => match value.as_str() {
-            "portrait" => height >= width,
-            "landscape" => width > height,
-            _ => true,
-        },
-        _ => {
-            let Some(px) = parse_css_length_px(&value, width) else {
-                return true;
-            };
-            match name.as_str() {
-                "min-width" => width >= px,
-                "max-width" => width <= px,
-                "width" => (width - px).abs() < 0.5,
-                "min-height" => height >= px,
-                "max-height" => height <= px,
-                "height" => (height - px).abs() < 0.5,
-                _ => true,
-            }
-        }
-    }
-}
-
 fn is_supported_picture_source_type(type_hint: &str) -> bool {
     let essence = type_hint.split(';').next().unwrap_or_default().trim();
     if essence.is_empty() {
@@ -4670,13 +4559,7 @@ fn find_media_condition_end(entry: &str) -> Option<usize> {
     None
 }
 
-fn parse_sizes_attribute(
-    sizes: &str,
-    width: f32,
-    height: f32,
-    print_media: bool,
-    dark: bool,
-) -> f32 {
+fn parse_sizes_attribute(dom: &Document, sizes: &str, width: f32) -> f32 {
     for raw in sizes.split(',') {
         let entry = raw.trim();
         if entry.is_empty() {
@@ -4698,8 +4581,7 @@ fn parse_sizes_attribute(
         if px < 0.0 {
             continue;
         }
-        let matches = condition
-            .is_none_or(|cond| media_query_matches(Some(cond), width, height, print_media, dark));
+        let matches = condition.is_none_or(|cond| dom.media_matches(Some(cond)));
         if matches {
             return px;
         }
@@ -5334,5 +5216,35 @@ mod tests {
         assert!(log.has(node(5, 2)));
         assert!(log.has(node(5, 3)));
         assert!(!log.has(node(5, 4)));
+    }
+
+    #[test]
+    fn media_attributes_match_as_in_style_sheets() {
+        let mut doc = Document::from_html("<p>");
+        doc.set_viewport(Viewport {
+            width: 800.0,
+            height: 600.0,
+            hidpi_scale: 1.0,
+        });
+        for media in [
+            "",
+            "screen and (min-width: 100px)",
+            "(width >= 600px)",
+            "(hover)",
+            "(pointer: fine)",
+            "(prefers-reduced-motion: reduce), screen",
+        ] {
+            assert!(doc.media_matches(Some(media)), "{media}");
+        }
+        for media in [
+            "print",
+            "(max-width: 100px)",
+            "(prefers-reduced-motion: reduce)",
+            "(unknown: 1)",
+            "not (unknown: 1)",
+        ] {
+            assert!(!doc.media_matches(Some(media)), "{media}");
+        }
+        assert!(doc.media_matches(None));
     }
 }
