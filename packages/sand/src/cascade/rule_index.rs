@@ -3057,28 +3057,40 @@ impl Builder<'_> {
             #[cfg(test)]
             crate::test_support::bump_work(1);
             let simple = selector.pseudo_element.is_none();
-            match &selector.ops[..] {
-                [SelectorOp::Class(class)] if simple => {
-                    let atom = self.atoms.intern(class);
-                    matcher.simple_atom_flags.push((atom, SIMPLE_CLASS_FLAG));
-                }
-                [SelectorOp::Tag { name, ns }]
-                    if simple && matches!(ns, NamespaceMatch::Any | NamespaceMatch::Unprefixed) =>
-                {
-                    let atom = self.atoms.intern_ascii_lowercase(name);
-                    matcher.simple_atom_flags.push((atom, SIMPLE_TAG_FLAG));
-                }
-                [SelectorOp::Id(id)] if simple => {
-                    let atom = self.atoms.intern(id);
-                    matcher.simple_atom_flags.push((atom, SIMPLE_ID_FLAG));
-                }
-                _ => {
-                    matcher.complex.selectors.push(selector.clone());
-                }
+            let op = match &selector.ops[..] {
+                [op] if simple => Some(op),
+                _ if simple => scoped_simple_op(&selector.ops),
+                _ => None,
+            };
+            let added = op.is_some_and(|op| self.push_scope_atom(&mut matcher, op));
+            if selector.ops.len() != 1 || !added {
+                matcher.complex.selectors.push(selector.clone());
             }
         }
         matcher.finish_simple_atoms();
         Some(matcher)
+    }
+
+    fn push_scope_atom(&mut self, matcher: &mut ScopeMatcher, op: &SelectorOp) -> bool {
+        match op {
+            SelectorOp::Class(class) => {
+                let atom = self.atoms.intern(class);
+                matcher.simple_atom_flags.push((atom, SIMPLE_CLASS_FLAG));
+            }
+            SelectorOp::Tag {
+                name,
+                ns: NamespaceMatch::Any | NamespaceMatch::Unprefixed,
+            } => {
+                let atom = self.atoms.intern_ascii_lowercase(name);
+                matcher.simple_atom_flags.push((atom, SIMPLE_TAG_FLAG));
+            }
+            SelectorOp::Id(id) => {
+                let atom = self.atoms.intern(id);
+                matcher.simple_atom_flags.push((atom, SIMPLE_ID_FLAG));
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn push_rules(
@@ -4339,6 +4351,23 @@ fn prepare_selector<'t>(text: Cow<'t, str>, scoped: bool) -> Cow<'t, str> {
     } else {
         text
     }
+}
+
+/// Extracts the simple compound of a `:where(:scope) <simple>` scope limit selector.
+fn scoped_simple_op(ops: &[SelectorOp]) -> Option<&SelectorOp> {
+    let [op, SelectorOp::Combinator(Combinator::Descendant), SelectorOp::Is(scope)] = ops else {
+        return None;
+    };
+    let branch = scope.first()?;
+    if scope.len() != 1
+        || !matches!(
+            branch.ops.as_ref(),
+            [SelectorOp::Pseudo(PseudoClass::Scope)]
+        )
+    {
+        return None;
+    }
+    Some(op)
 }
 
 fn scope_selector_text(text: &str) -> String {
