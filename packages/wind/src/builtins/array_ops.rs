@@ -5,6 +5,7 @@
 //! Pure dense-array operations and stable fallible sort kernels.
 
 use core::cmp::Ordering;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::JsError;
@@ -87,6 +88,8 @@ pub fn reverse_dense(elements: &mut ElementsKind) -> bool {
     }
 }
 
+pub(crate) const PACK_FILL_MIN_LEN: usize = 128;
+
 /// Fills `[start, end)`, keeping unboxed storage when the value fits.
 pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Value) -> bool {
     let len = elements.len();
@@ -130,6 +133,26 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
         }
         ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
+}
+
+/// Packs full-range large numeric fills into unboxed storage before delegating other fills.
+/// Kept separate from `fill_dense` so short fills keep the exact in-place fast path and size.
+pub fn fill_dense_pack(elements: &mut ElementsKind, start: u32, end: u32, value: Value) -> bool {
+    if start == 0
+        && let ElementsKind::PackedValues(data) = elements
+        && end as usize == data.len()
+    {
+        let finish = data.len();
+        if let Some(integer) = value.as_i32() {
+            *elements = ElementsKind::PackedI32(vec![integer; finish]);
+            return true;
+        }
+        if value.is_number() {
+            *elements = ElementsKind::PackedF64(vec![number_to_f64(value); finish]);
+            return true;
+        }
+    }
+    fill_dense(elements, start, end, value)
 }
 
 /// Copies `count` elements from `from` to `to` like `memmove`; false when out of range.
@@ -788,6 +811,49 @@ mod tests {
         assert!(fill_dense(&mut values, 0, 1, Value::TRUE));
         assert!(matches!(values, ElementsKind::PackedValues(_)));
         assert!(!fill_dense(&mut sparse(), 0, 1, Value::NULL));
+    }
+
+    #[test]
+    fn fill_dense_packs_full_numeric_packed_values() {
+        let mut values = packed(&[Value::EMPTY; 128]);
+        assert!(fill_dense_pack(&mut values, 0, 128, Value::from_i32(7)));
+        let data = match &values {
+            ElementsKind::PackedI32(data) => data,
+            other => panic!("expected PackedI32, got {other:?}"),
+        };
+        assert_eq!(data.len(), 128);
+        assert!(data.iter().all(|&value| value == 7));
+
+        let mut values = packed(&[Value::EMPTY; 128]);
+        assert!(fill_dense_pack(&mut values, 0, 128, Value::from_f64(-0.0)));
+        let data = f64_data(&values);
+        assert_eq!(data.len(), 128);
+        assert!(data[0].is_sign_negative());
+        assert!(data.iter().all(|value| value.is_sign_negative()));
+
+        let mut values = packed(&[Value::EMPTY; 128]);
+        assert!(fill_dense_pack(&mut values, 1, 127, Value::from_i32(7)));
+        let data = match &values {
+            ElementsKind::PackedValues(data) => data,
+            other => panic!("expected PackedValues, got {other:?}"),
+        };
+        assert_eq!(data.len(), 128);
+        assert_eq!(data[0], Value::EMPTY);
+        assert_eq!(data[127], Value::EMPTY);
+        assert!(
+            data[1..127]
+                .iter()
+                .all(|&value| value == Value::from_i32(7))
+        );
+
+        let mut values = packed(&[Value::EMPTY; 128]);
+        assert!(fill_dense_pack(&mut values, 0, 128, Value::TRUE));
+        assert_values(&values, &[Value::TRUE; 128]);
+
+        let mut values = packed(&[Value::EMPTY; 16]);
+        assert!(fill_dense(&mut values, 0, 16, Value::from_i32(0)));
+        assert!(matches!(values, ElementsKind::PackedValues(_)));
+        assert_values(&values, &[Value::from_i32(0); 16]);
     }
 
     #[test]

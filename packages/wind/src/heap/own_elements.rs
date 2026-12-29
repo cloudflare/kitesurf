@@ -230,6 +230,7 @@ impl super::Heap {
         header.flags &= !super::FLAG_SHARED_ELEMENTS;
         header.payload = 0;
         self.set_header(id, &header);
+        self.elements.bump_detach_epoch();
         owned
     }
 
