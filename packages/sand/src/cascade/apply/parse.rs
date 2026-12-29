@@ -1594,7 +1594,7 @@ pub(super) fn parse_number(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> 
 #[inline(never)]
 pub(super) fn parse_integer(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<i32> {
     let trimmed = v.trim_ascii();
-    if let Ok(value) = trimmed.parse::<i32>() {
+    if let Some(value) = crate::cascade::rule_index::compiled_val::signed_int_clamped(trimmed) {
         return Some(value);
     }
     if !trimmed.contains('(') {
@@ -2017,6 +2017,12 @@ mod tests {
         assert_eq!(parse_integer("calc(1.5)", &c, &l), Some(2));
         assert_eq!(parse_integer("calc(-1.5)", &c, &l), Some(-1));
         assert_eq!(parse_integer("1.", &c, &l), None);
+        assert_eq!(parse_integer("9999999999", &c, &l), Some(i32::MAX));
+        assert_eq!(parse_integer("-9999999999", &c, &l), Some(i32::MIN));
+        assert_eq!(parse_integer("calc(1e20)", &c, &l), Some(i32::MAX));
+        for bad in ["1.5", "1e3", "5px"] {
+            assert_eq!(parse_integer(bad, &c, &l), None, "{bad}");
+        }
     }
 
     #[test]

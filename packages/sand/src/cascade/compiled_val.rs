@@ -257,9 +257,7 @@ fn compile_number(
         FlexGrow | FlexShrink => compile_non_negative_number(text, limits),
         TabSize => compile_tab_size(text, limits),
         ZIndex if crate::ascii::eq_ci(text, "auto") => CompiledValue::Auto,
-        ZIndex | Order => text
-            .parse::<i32>()
-            .map_or(CompiledValue::Raw, CompiledValue::Int),
+        ZIndex | Order => signed_int_clamped(text).map_or(CompiledValue::Raw, CompiledValue::Int),
         ColumnCount if crate::ascii::eq_ci(text, "auto") => CompiledValue::Auto,
         ColumnCount => compile_positive_int_or_calc(text, i32::MAX as u32, limits),
         Orphans | Widows => compile_positive_int_or_calc(text, i32::MAX as u32, limits),
@@ -333,17 +331,35 @@ fn compile_font_weight(text: &str) -> CompiledValue {
         .map_or(CompiledValue::Raw, CompiledValue::Num)
 }
 
+/// Parse a signed CSS integer, clamping overflow to the `i32` range.
+pub(crate) fn signed_int_clamped(text: &str) -> Option<i32> {
+    let bytes = text.as_bytes();
+    let (negative, digits) = match bytes.first()? {
+        b'-' => (true, &bytes[1..]),
+        b'+' => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &digit in digits {
+        value = (value * 10 + i64::from(digit - b'0')).min(i64::from(i32::MAX) + 1);
+    }
+    if negative {
+        Some(i32::try_from(-value).unwrap_or(i32::MIN))
+    } else {
+        Some(value.min(i64::from(i32::MAX)) as i32)
+    }
+}
+
 /// Parse a positive CSS integer, clamping values above `max`.
 pub(crate) fn positive_int_clamped(text: &str, max: u32) -> Option<i32> {
-    let digits = text.strip_prefix('+').unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let value = signed_int_clamped(text)?;
+    if value <= 0 {
         return None;
     }
-    if digits.bytes().all(|b| b == b'0') {
-        return None;
-    }
-    let value = digits.parse::<u32>().unwrap_or(max).min(max);
-    i32::try_from(value).ok()
+    Some(value.min(max.min(i32::MAX as u32) as i32))
 }
 
 fn compile_positive_int(text: &str, max: u32) -> CompiledValue {
@@ -545,6 +561,15 @@ mod tests {
             CompiledValue::EmptyContent
         );
         assert_eq!(compile_value(P::ZIndex, "-3"), CompiledValue::Int(-3));
+        assert_eq!(
+            compile_value(P::ZIndex, "9999999999"),
+            CompiledValue::Int(i32::MAX)
+        );
+        assert_eq!(
+            compile_value(P::Order, "-9999999999"),
+            CompiledValue::Int(i32::MIN)
+        );
+        assert_eq!(compile_value(P::ZIndex, "1.5"), CompiledValue::RawNoVar);
         assert_eq!(
             compile_value(P::Transform, "rotate(1deg)"),
             CompiledValue::RawNoVar

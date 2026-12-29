@@ -669,7 +669,9 @@ fn valid_type(kind: SyntaxType, value: &str, limits: &StyleLimits) -> bool {
         )
         .is_some_and(|images| images.len() == 1 && !matches!(images.first(), Some(BgImage::None))),
         SyntaxType::Url => parse_url(value).is_some(),
-        SyntaxType::Integer => value.parse::<i64>().is_ok(),
+        SyntaxType::Integer => {
+            crate::cascade::rule_index::compiled_val::signed_int_clamped(value).is_some()
+        }
         SyntaxType::Angle => valid_angle(value),
         SyntaxType::Time => eval_time(value, &ctx, limits).is_some(),
         SyntaxType::Resolution => parse_resolution(value).is_some(),
@@ -872,6 +874,10 @@ mod tests {
         assert!(ok(SyntaxType::Angle, "45deg"));
         assert!(ok(SyntaxType::CustomIdent, "ease-in"));
         assert!(!ok(SyntaxType::Integer, "1.5"));
+        assert!(ok(SyntaxType::Integer, "-109"));
+        assert!(ok(SyntaxType::Integer, "+5"));
+        assert!(ok(SyntaxType::Integer, "9999999999"));
+        assert!(!ok(SyntaxType::Integer, "+"));
         assert!(ok(SyntaxType::Number, "-2.5"));
         assert!(ok(SyntaxType::Percentage, "25%"));
         assert!(ok(SyntaxType::LengthPercentage, "calc(10px + 5%)"));

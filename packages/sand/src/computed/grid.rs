@@ -503,9 +503,12 @@ impl<'a> Value<'a> {
     ) -> Option<(i32, bool)> {
         self.skip_ws();
         let token = self.token_at(self.pos)?;
+        let limit = MAX_REPEAT as i32;
         match token.kind {
             TokenKind::Number { is_int: true, .. } => {
-                let value = self.text(token).parse::<i32>().ok()?;
+                let value =
+                    crate::cascade::rule_index::compiled_val::signed_int_clamped(self.text(token))?
+                        .clamp(-limit, limit);
                 (!at_least_one || value >= 1).then_some(())?;
                 self.pos += 1;
                 Some((value, true))
@@ -516,9 +519,13 @@ impl<'a> Value<'a> {
                 let number = at_least_one
                     .then_some(1.0)
                     .map_or(number, |m| number.max(m));
-                let rounded = (number + 0.5).floor();
-                let fits = rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX);
-                fits.then_some((rounded as i32, false))
+                let rounded = (number + 0.5)
+                    .floor()
+                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+                    as i32;
+                let value = rounded.clamp(-limit, limit);
+                (!at_least_one || value >= 1).then_some(())?;
+                Some((value, false))
             }
             _ => None,
         }
@@ -1183,6 +1190,10 @@ mod tests {
         );
         assert_eq!(
             parse_track_list("repeat(20000000, 1fr)", &c, &l),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_track_list("repeat(9999999999, 1fr)", &c, &l),
             Some(expected)
         );
         assert_eq!(parse_track_list("repeat(2, repeat(2, 1fr))", &c, &l), None);
@@ -1194,6 +1205,18 @@ mod tests {
         let (c, l) = eval();
         assert!(parse_track_list("repeat(70000, 10px)", &c, &l).is_some());
         assert_eq!(parse_grid_line("span 70000"), Some(GridLine::Span(70000)));
+        assert_eq!(
+            parse_grid_line("span 9999999999"),
+            Some(GridLine::Span(10_000_000))
+        );
+        assert_eq!(
+            parse_grid_line("9999999999"),
+            Some(GridLine::Number(10_000_000))
+        );
+        assert_eq!(
+            parse_grid_line("-9999999999"),
+            Some(GridLine::Number(-10_000_000))
+        );
     }
 
     #[test]

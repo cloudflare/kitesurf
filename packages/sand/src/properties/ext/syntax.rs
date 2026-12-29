@@ -895,7 +895,9 @@ fn parse_integer(min: i32, max: i32, input: &mut Input<'_>, ctx: &ExtCtx<'_>) ->
     let component = input.next_component()?;
     let (value, is_math) = match component.kind() {
         ComponentKind::Number if component.is_int() => {
-            (f64::from(component.text().parse::<i32>().ok()?), false)
+            let value =
+                crate::cascade::rule_index::compiled_val::signed_int_clamped(component.text())?;
+            (f64::from(value), false)
         }
         ComponentKind::Function => {
             let value = eval_number(component.text(), ctx.eval, ctx.limits)?;
@@ -2054,6 +2056,18 @@ mod tests {
             Some(ExtValue::Integer(-4))
         );
         assert_eq!(parse_value(syntax, "calc(2.5)"), Some(ExtValue::Integer(3)));
+        let any = Box::leak(Box::new(Syntax::Integer {
+            min: i32::MIN,
+            max: i32::MAX,
+        }));
+        assert_eq!(
+            parse_value(any, "9999999999"),
+            Some(ExtValue::Integer(i32::MAX))
+        );
+        assert_eq!(
+            parse_value(any, "-9999999999"),
+            Some(ExtValue::Integer(i32::MIN))
+        );
     }
 
     #[test]
