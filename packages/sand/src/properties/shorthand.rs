@@ -2930,7 +2930,7 @@ fn expand_flex_flow(
     Some(())
 }
 
-const OVERFLOW_KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
+const OVERFLOW_KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "auto", "overlay"];
 
 fn normalize_alignment(value: String) -> String {
     if crate::ascii::eq_ci(&value, "first baseline") {

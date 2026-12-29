@@ -23,14 +23,19 @@ pub static ROWS: &[ExtRow] = rows! {
     ColumnSpan => "none", NONE_ALL;
     EmptyCells => "show", Syntax::Keywords(&["show", "hide"]);
     Hyphens => "manual", Syntax::Keywords(&["manual", "none", "auto"]);
-    ImageRendering => "auto", Syntax::OneOf(&[
-        Syntax::Alias(&[("-moz-crisp-edges", "crisp-edges")]),
-        Syntax::Keywords(&["auto", "smooth", "high-quality", "crisp-edges", "pixelated"]),
+    ImageRendering => "auto", Syntax::Keywords(&[
+        "auto",
+        "smooth",
+        "high-quality",
+        "crisp-edges",
+        "pixelated",
+        "-webkit-optimize-contrast",
     ]);
     Isolation => "auto", Syntax::Keywords(&["auto", "isolate"]);
     Resize => "none", Syntax::AxisAliases {
         horizontal: &[
             ("none", "none"),
+            ("auto", "both"),
             ("both", "both"),
             ("horizontal", "horizontal"),
             ("vertical", "vertical"),
@@ -39,6 +44,7 @@ pub static ROWS: &[ExtRow] = rows! {
         ],
         vertical: &[
             ("none", "none"),
+            ("auto", "both"),
             ("both", "both"),
             ("horizontal", "horizontal"),
             ("vertical", "vertical"),
@@ -393,6 +399,20 @@ mod tests {
         assert!(std::mem::size_of::<ComputedBox>() <= 200);
         assert!(std::mem::size_of::<PaintStyle>() <= 180);
         assert!(!ROWS.is_empty());
+    }
+
+    #[test]
+    fn compat_basic_keywords() {
+        let (styles, parent, _) =
+            resolve_two(".parent { image-rendering: -webkit-optimize-contrast; resize: auto; }");
+        assert_eq!(
+            serialized(&styles, parent, "image-rendering").as_deref(),
+            Some("-webkit-optimize-contrast")
+        );
+        assert_eq!(
+            serialized(&styles, parent, "resize").as_deref(),
+            Some("both")
+        );
     }
 
     #[test]

@@ -206,7 +206,7 @@ fn emphasis_style(
 static EMPHASIS_STYLE_SYNTAX: Syntax = Syntax::OneOf(&[NONE, STR, Syntax::Custom(emphasis_style)]);
 
 /// `baseline-shift` keywords, which `vertical-align` also accepts.
-pub(crate) const BASELINE_SHIFTS: &[&str] = &["sub", "super", "top", "center", "bottom"];
+pub(crate) const BASELINE_SHIFTS: &[&str] = &["sub", "super", "top", "bottom"];
 
 pub static ROWS: &[ExtRow] = rows! {
     BaselineShift => "0px", Syntax::OneOf(&[
@@ -263,8 +263,15 @@ pub static ROWS: &[ExtRow] = rows! {
         AUTO,
         Syntax::FlagSet(&TEXT_UNDERLINE_POSITION),
     ]);
-    UnicodeBidi => "normal", Syntax::Keywords(&[
-        "normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext",
+    UnicodeBidi => "normal", Syntax::OneOf(&[
+        Syntax::Keywords(&[
+            "normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext",
+        ]),
+        Syntax::Alias(&[
+            ("-webkit-isolate", "isolate"),
+            ("-webkit-isolate-override", "isolate-override"),
+            ("-webkit-plaintext", "plaintext"),
+        ]),
     ]);
 };
 #[cfg(test)]
@@ -581,6 +588,18 @@ mod tests {
             (PropertyId::TextUnderlinePosition, "left right", None),
             (PropertyId::UnicodeBidi, "normal", Some("normal")),
             (PropertyId::UnicodeBidi, "embed", Some("embed")),
+            (PropertyId::UnicodeBidi, "-webkit-isolate", Some("isolate")),
+            (
+                PropertyId::UnicodeBidi,
+                "-webkit-isolate-override",
+                Some("isolate-override"),
+            ),
+            (
+                PropertyId::UnicodeBidi,
+                "-webkit-plaintext",
+                Some("plaintext"),
+            ),
+            (PropertyId::BaselineShift, "center", None),
             (
                 PropertyId::UnicodeBidi,
                 "bidi-override",

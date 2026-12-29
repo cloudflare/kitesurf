@@ -236,7 +236,7 @@ pub(crate) fn parse_specified_color_at_depth(
     if depth > max_color_depth(limits) {
         return None;
     }
-    match fast_color(css_trimmed(input)) {
+    match fast_color(css_trimmed(input), dark_mode) {
         FastColor::Parsed(color) => Some(color),
         FastColor::Rejected => None,
         FastColor::Fallback => parse_with_tokenizer(input, dark_mode, eval, limits, depth),
@@ -249,7 +249,7 @@ enum FastColor {
 }
 const MAX_KEYWORD_LEN: usize = 24;
 // Plain ASCII hex colors and color keywords skip the CSS tokenizer.
-fn fast_color(trimmed: &str) -> FastColor {
+fn fast_color(trimmed: &str, dark_mode: bool) -> FastColor {
     let bytes = trimmed.as_bytes();
     let Some(&first) = bytes.first() else {
         return FastColor::Rejected;
@@ -261,7 +261,7 @@ fn fast_color(trimmed: &str) -> FastColor {
     if !alphabetic {
         return FastColor::Fallback;
     }
-    parse_keyword(trimmed).map_or(FastColor::Rejected, FastColor::Parsed)
+    parse_keyword(trimmed, dark_mode).map_or(FastColor::Rejected, FastColor::Parsed)
 }
 // A leading `#` that is not plain hex digits falls back to the tokenizer.
 fn fast_hex(trimmed: &str) -> FastColor {
@@ -312,7 +312,7 @@ fn parse_color(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedCol
         }
         TokenKind::Ident => {
             let name = stream.ident()?;
-            parse_keyword(&name)
+            parse_keyword(&name, ctx.dark_mode)
         }
         TokenKind::Function => parse_function(stream, ctx, depth),
         _ => None,
@@ -405,7 +405,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
         _ => return None,
     })
 }
-fn parse_keyword(name: &str) -> Option<SpecifiedColor> {
+fn parse_keyword(name: &str, dark_mode: bool) -> Option<SpecifiedColor> {
     if eq_ci(name, "transparent") {
         return Some(SpecifiedColor::Absolute(
             Color::TRANSPARENT_BLACK.adjust_computed(),
@@ -413,6 +413,16 @@ fn parse_keyword(name: &str) -> Option<SpecifiedColor> {
     }
     if eq_ci(name, "currentcolor") {
         return Some(SpecifiedColor::CurrentColor);
+    }
+    if eq_ci(name, "-webkit-focus-ring-color") {
+        let [r, g, b] = if dark_mode {
+            [0xEE, 0xEE, 0xEE]
+        } else {
+            [0xE5, 0x97, 0x00]
+        };
+        return Some(SpecifiedColor::Absolute(
+            Color::srgb_legacy(r, g, b, 1.0).adjust_computed(),
+        ));
     }
     if let Some([r, g, b]) = lookup(name) {
         let color = Color::srgb_legacy(r, g, b, 1.0);
@@ -985,6 +995,7 @@ mod fast_path_tests {
             spec("Canvas"),
             Some(SpecifiedColor::System("canvas"))
         ));
+        assert!(spec("-webkit-focus-ring-color").is_some());
         assert!(spec("notacolor").is_none());
         assert!(spec("   ").is_none());
     }

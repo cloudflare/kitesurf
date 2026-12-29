@@ -54,10 +54,10 @@ const CURSOR_KEYWORDS: &[&str] = &[
 ];
 
 const CURSOR_ALIASES: &[(&str, &str)] = &[
-    ("-moz-grab", "grab"),
-    ("-moz-grabbing", "grabbing"),
-    ("-moz-zoom-in", "zoom-in"),
-    ("-moz-zoom-out", "zoom-out"),
+    ("-webkit-grab", "grab"),
+    ("-webkit-grabbing", "grabbing"),
+    ("-webkit-zoom-in", "zoom-in"),
+    ("-webkit-zoom-out", "zoom-out"),
 ];
 
 const CURSOR_KIND: Syntax = Syntax::OneOf(&[
@@ -169,8 +169,8 @@ static POINTER_EVENTS: Syntax = Syntax::Keywords(&[
 static TOUCH_ACTION: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["none", "auto", "manipulation"]),
     Syntax::AnyOrder(&[
-        Syntax::Keywords(&["pan-x"]),
-        Syntax::Keywords(&["pan-y"]),
+        Syntax::Keywords(&["pan-x", "pan-left", "pan-right"]),
+        Syntax::Keywords(&["pan-y", "pan-up", "pan-down"]),
         Syntax::Keywords(&["pinch-zoom"]),
     ]),
 ]);
@@ -269,6 +269,9 @@ mod tests {
             (PropertyId::CaretColor, "12px", None),
             (PropertyId::Cursor, "default", Some("default")),
             (PropertyId::Cursor, "auto", Some("auto")),
+            (PropertyId::Cursor, "-webkit-grab", Some("grab")),
+            (PropertyId::Cursor, "-webkit-zoom-out", Some("zoom-out")),
+            (PropertyId::Cursor, "-moz-grab", None),
             (
                 PropertyId::Cursor,
                 "url(\"https://example.com/\"), alias",
@@ -436,6 +439,17 @@ mod tests {
             (PropertyId::ScrollbarWidth, "auto thin", None),
             (PropertyId::TouchAction, "auto", Some("auto")),
             (PropertyId::TouchAction, "none", Some("none")),
+            (
+                PropertyId::TouchAction,
+                "pan-left pan-up",
+                Some("pan-left pan-up"),
+            ),
+            (
+                PropertyId::TouchAction,
+                "pan-down pinch-zoom pan-left",
+                Some("pan-left pan-down pinch-zoom"),
+            ),
+            (PropertyId::TouchAction, "pan-left pan-right", None),
             (
                 PropertyId::TouchAction,
                 "manipulation",
