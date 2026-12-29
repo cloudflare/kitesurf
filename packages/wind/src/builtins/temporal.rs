@@ -21,6 +21,9 @@ mod dispatch;
 pub(crate) mod state;
 pub mod zoned;
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::atom::Atom;
 use crate::builtins::error::stack::is_error_header;
 use crate::builtins::meta::{MethodImpl, define_method_native, set_flags};
@@ -287,6 +290,9 @@ pub fn install_temporal_builtins(vm: &mut Vm) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+    use alloc::string::String;
+
     use crate::error::ErrorKind;
 
     fn eval(src: &str) -> String {

@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::string::ToString;
+
 /// Each row is strict code and the error that V8 throws for it.
 #[test]
 fn private_member_errors_name_the_member() {

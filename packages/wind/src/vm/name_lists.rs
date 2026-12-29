@@ -5,7 +5,9 @@
 //! Cached per-shape key lists and prototype checks shared across loops and `Object` statics.
 //! Entries stay bounded and hold no strings, so dead text is collected while shape keys live.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::heap::ObjectKind;

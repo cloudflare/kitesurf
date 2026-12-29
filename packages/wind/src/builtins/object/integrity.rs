@@ -4,6 +4,8 @@
 
 //! Integrity levels: preventExtensions, seal, freeze, and the checks for them.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;

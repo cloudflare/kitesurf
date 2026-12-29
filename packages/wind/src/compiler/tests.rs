@@ -58,6 +58,8 @@ mod verifier_edges;
 mod wide_local_calls;
 
 use super::*;
+use alloc::string::String;
+
 use crate::DefaultHost;
 use crate::atom::AtomTable;
 use crate::heap::Heap;

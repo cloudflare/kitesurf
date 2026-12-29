@@ -4,6 +4,9 @@
 
 //! Object literal and property-name parsing.
 
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 use super::super::ast::{ExprId, ExprKind, MethodKind, PropAst, PropId, PropKey};
 use super::super::lexer::{Punct, TokenKind};
 use super::super::stmt::{MethodOptions, ParamArity};

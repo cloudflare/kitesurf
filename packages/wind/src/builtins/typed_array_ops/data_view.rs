@@ -4,6 +4,8 @@
 
 //! DataView endian reads/writes, ArrayBuffer lifecycle helpers, and scalar codecs.
 
+use alloc::vec::Vec;
+
 use memchr::{memchr, memrchr};
 
 use super::{
@@ -486,6 +488,9 @@ pub(super) fn reverse_search(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::{
         Buf, Res, TypedArrayKind as K, TypedElement as E, View, detach, f16_to_f64, f64_to_f16,
         get_value as get, resize, set_value as set, transfer,

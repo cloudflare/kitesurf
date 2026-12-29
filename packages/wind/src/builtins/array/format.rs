@@ -4,6 +4,8 @@
 
 //! `Array.prototype.toString` and `toLocaleString` formatting helpers.
 
+use alloc::format;
+
 use super::join::COMMA;
 use super::ops;
 use crate::builtins::sval;

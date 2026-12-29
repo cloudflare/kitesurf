@@ -5,6 +5,9 @@
 //! Frames of generators among those of other functions. Registers above the running function
 //! hold leftovers, so each case also runs with collections between and within its steps.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::Value;

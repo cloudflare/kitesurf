@@ -6,6 +6,9 @@
 
 use std::collections::HashMap;
 use std::thread;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
 
 use crate::DefaultHost;
 use crate::error::{ErrorKind, JsError};

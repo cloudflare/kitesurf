@@ -4,6 +4,9 @@
 
 //! Checks what a script or a global eval declares before any of it takes effect.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::error::{ErrorKind, JsError};
@@ -272,6 +275,8 @@ fn cannot_declare(vm: &Vm, what: &str, atom: Atom) -> JsError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::eval_fresh;
 
     #[test]

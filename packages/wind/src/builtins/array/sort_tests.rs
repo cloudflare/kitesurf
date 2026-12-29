@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::value::{ElementsId, ObjectId, Value};
 use crate::vm::FUEL_EXHAUSTED_MESSAGE;
 use crate::{ElementsKind, Engine, eval_fresh};

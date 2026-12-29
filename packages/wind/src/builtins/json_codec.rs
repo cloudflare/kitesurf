@@ -4,6 +4,8 @@
 //! Direct-to-heap JSON parsing and SWAR/SIMD-escaped JSON serialization.
 
 use core::cell::Cell;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError, Span};
@@ -79,7 +81,7 @@ pub struct JsonSource {
 pub struct JsonSources {
     pub entries: Vec<JsonSource>,
     root: Option<(Value, Span)>,
-    index: rustc_hash::FxHashMap<ObjectId, rustc_hash::FxHashMap<Atom, usize>>,
+    index: crate::collections::FxHashMap<ObjectId, crate::collections::FxHashMap<Atom, usize>>,
     text: String,
 }
 #[rustfmt::skip]

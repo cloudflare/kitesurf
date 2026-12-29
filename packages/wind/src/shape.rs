@@ -5,6 +5,10 @@
 //! Hidden classes in a transition tree, and the epochs that tell when a prototype changed.
 //! Objects that no shape can describe keep their properties in a dictionary.
 
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;

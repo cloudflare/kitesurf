@@ -53,6 +53,8 @@ pub(super) fn scan_ascii_stop<const HIGH: bool>(bytes: &[u8]) -> usize {
     }
     offset
 }
+use alloc::vec::Vec;
+
 pub(super) use crate::platform::short_ascii_clean;
 #[optimize(size)]
 #[rustfmt::skip]

@@ -5,7 +5,9 @@
 //! The table of global bindings. An instruction that has resolved its name keeps the slot of
 //! the binding, so a slot answers for one name only and never moves.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use alloc::vec::Vec;
+
+use crate::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -422,6 +424,9 @@ mod sync_tests;
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::Engine;
     use crate::counters::{Event, total};
     use crate::error::JsError;

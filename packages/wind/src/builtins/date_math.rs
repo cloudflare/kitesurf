@@ -4,6 +4,9 @@
 
 //! ECMA-262 date calendar math and formatting.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::error::{ErrorKind, JsError, push_padded_u32};
 
 pub use super::date::parse::{parse_date, parse_date_with_offset};

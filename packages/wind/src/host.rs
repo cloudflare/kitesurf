@@ -5,6 +5,9 @@
 //! Host seam traits implemented by embedders and the Kitesurf V8 bridge.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::builtins::promise::Job;

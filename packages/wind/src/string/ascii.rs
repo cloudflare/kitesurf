@@ -9,6 +9,8 @@ use super::StringArena;
 use crate::atom::Atom;
 use crate::value::StringId;
 use core::ops::Range;
+use alloc::boxed::Box;
+use alloc::string::String;
 
 pub(crate) const SHORT: usize = 12;
 pub(super) const NO_ATOM: u32 = 0xF_FFFF;
@@ -506,6 +508,9 @@ impl StringArena {
 mod tests {
     use super::super::StringArena;
     use super::*;
+    use alloc::{format, vec};
+    use alloc::borrow::ToOwned;
+    use alloc::vec::Vec;
 
     #[test]
     fn text_of_every_length_reads_the_same() {

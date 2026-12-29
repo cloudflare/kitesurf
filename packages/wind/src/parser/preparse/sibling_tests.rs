@@ -6,6 +6,9 @@
 //! Each test runs on a 4 MiB stack so debug frames match the compiler limits suite.
 
 use std::thread;
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::atom::AtomTable;
 use crate::error::ErrorKind;

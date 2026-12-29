@@ -4,7 +4,7 @@
 
 //! Restoring evicted chunks through the embedder's store and evicting them back.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 use crate::compiler::bytecode::{Chunk, ChunkBody, ChunkStorage};
 use crate::compiler::restore_chunk;

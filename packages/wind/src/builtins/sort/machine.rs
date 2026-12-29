@@ -5,6 +5,8 @@
 //! Steppable V8 PowerSort state machine driven in-loop from `finish_invoked`.
 //! Produces the exact comparison sequence of `sort.rs` with hot merge states inline.
 
+use alloc::vec::Vec;
+
 use crate::value::Value;
 
 use super::{

@@ -4,6 +4,9 @@
 
 //! Prototype operations: getPrototypeOf, setPrototypeOf, and the __proto__ accessor.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+
 use crate::builtins::{R, arg, err, proxy};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind};
@@ -204,6 +207,8 @@ pub(crate) fn is_prototype_of_shortcut(vm: &Vm, argc: u8, this: Value, first: Va
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

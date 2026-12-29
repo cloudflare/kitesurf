@@ -8,8 +8,9 @@
 compile_error!("String normalization needs local-unicode-normalize or host-delegation");
 
 #[cfg(feature = "local-unicode-normalize")]
-use std::borrow::Cow;
-use std::ops::ControlFlow;
+use alloc::borrow::Cow;
+use core::ops::ControlFlow;
+use alloc::vec::Vec;
 #[cfg(feature = "local-unicode-normalize")]
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use icu_properties::props::{CaseIgnorable, Cased};

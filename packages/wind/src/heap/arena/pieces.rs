@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use core::ops::Range;
+use alloc::vec::Vec;
 use super::{Arena, BufferBytes};
 use crate::heap::bits::{BitSet, take_highest};
 pub(crate) const PIECE: usize = 4096;

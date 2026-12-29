@@ -5,6 +5,9 @@
 //! Exotic objects can share a shape with ordinary ones, so a shape match alone proves nothing
 //! about names that only the object's kind can answer.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::host::{HostHandle, HostHooks, PropDesc};

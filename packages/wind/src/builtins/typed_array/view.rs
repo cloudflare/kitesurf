@@ -7,6 +7,9 @@
 #[path = "base64_hex.rs"]
 mod base64_hex;
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::bigint::BigInt;
 
 use crate::atom::Atom;

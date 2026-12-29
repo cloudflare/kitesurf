@@ -5,8 +5,9 @@
 //! Fixed-address static slot for the active `Vm` during `run_u32`.
 
 use core::cell::{Cell, RefCell};
+use alloc::vec::Vec;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::collections::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::ChunkArena;
@@ -254,8 +255,8 @@ fn empty_placeholder() -> Vm {
         host_roots: super::HostRoots::default(),
         #[cfg(feature = "intl")]
         shared_natives: Vec::new(),
-        microtasks: std::collections::VecDeque::new(),
-        host_microtasks: std::collections::VecDeque::new(),
+        microtasks: alloc::collections::VecDeque::new(),
+        host_microtasks: alloc::collections::VecDeque::new(),
         active_job: None,
         skip_host_microtask: false,
         await_suspend: 0,
@@ -375,6 +376,8 @@ mod tests {
         SLOT, Vm, active_body, active_code, active_upvals, active_upvals_len, empty_placeholder,
     };
     use std::sync::{Arc, Mutex};
+    use alloc::string::String;
+    use alloc::vec::Vec;
 
     use crate::error::JsError;
     use crate::host::{CodeStore, HostHandle, HostHooks};

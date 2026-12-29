@@ -271,7 +271,7 @@ impl Flow<'_> {
                 let (yes, no) = self.condition(*test);
                 self.written = yes;
                 self.expr(*consequent);
-                let first = std::mem::replace(&mut self.written, no);
+                let first = core::mem::replace(&mut self.written, no);
                 self.expr(*alternate);
                 self.written &= first;
             }
@@ -512,7 +512,7 @@ impl Flow<'_> {
                 if let Some(name) = arena.functions[func.0 as usize].name {
                     self.hide(name);
                 }
-                let before = std::mem::take(&mut self.written);
+                let before = core::mem::take(&mut self.written);
                 self.closure(*func);
                 self.written = before;
             }
@@ -590,15 +590,15 @@ impl Flow<'_> {
     /// written when a `break` ends the loop.
     fn loop_body(&mut self, body: StmtId) -> u64 {
         let start = self.written;
-        let breaks = std::mem::replace(&mut self.breaks, UNREACHED);
-        let continues = std::mem::replace(&mut self.continues, UNREACHED);
+        let breaks = core::mem::replace(&mut self.breaks, UNREACHED);
+        let continues = core::mem::replace(&mut self.continues, UNREACHED);
         self.stmt(body);
         self.written &= self.continues;
         if self.far_continue {
             self.written &= start;
         }
         self.continues = continues;
-        std::mem::replace(&mut self.breaks, breaks)
+        core::mem::replace(&mut self.breaks, breaks)
     }
 
     fn switch(&mut self, discriminant: ExprId, cases: Range) {
@@ -608,7 +608,7 @@ impl Flow<'_> {
         for case in cases {
             self.expr(case.test);
         }
-        let outer = std::mem::replace(&mut self.breaks, UNREACHED);
+        let outer = core::mem::replace(&mut self.breaks, UNREACHED);
         for case in cases {
             // The clause above can run into this one, but then it has written even more than the
             // code in front of the `switch`.
@@ -618,7 +618,7 @@ impl Flow<'_> {
         if !cases.iter().any(|case| case.test.is_none()) {
             self.written &= start;
         }
-        self.written &= std::mem::replace(&mut self.breaks, outer);
+        self.written &= core::mem::replace(&mut self.breaks, outer);
     }
 
     fn try_stmt(&mut self, block: StmtId, handler: Option<&CatchClause>, finalizer: StmtId) {

@@ -167,6 +167,10 @@ fn to_json_raw_json_and_errors() {
     );
 }
 
+use alloc::format;
+use alloc::string::String;
+use std::println;
+
 use crate::atom::AtomTable;
 use crate::builtins::json_codec::{MAX_JSON_DEPTH, json_parse_into_heap, json_stringify_value};
 use crate::heap::{ElementsKind, Heap, ObjHeader};

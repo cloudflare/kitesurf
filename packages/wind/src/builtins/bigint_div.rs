@@ -6,6 +6,7 @@
 //! caching.
 
 use core::cmp::Ordering;
+use alloc::vec::Vec;
 
 use crate::bigint::{
     BigInt, BigIntOverflow, BigUint, Sign, mul_schoolbook_into, mul_wide, sqr_schoolbook_into,

@@ -5,6 +5,9 @@
 //! Weak cache of recent 2..=7-byte ASCII strings built by joining text with an integer.
 //! Reusing a live string keeps its cached property atom and avoids repeated allocations.
 
+use alloc::vec;
+use alloc::boxed::Box;
+
 use super::build::SHORT_JOIN_MAX;
 use super::StringArena;
 use crate::value::StringId;
@@ -247,6 +250,7 @@ impl StringArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use crate::atom::Atom;
     use crate::string::JsStringData;
     use crate::value::Value;

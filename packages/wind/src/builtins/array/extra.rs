@@ -4,6 +4,8 @@
 
 //! Extended ES2025 `Array.prototype` methods, iterators, and change-by-copy APIs.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::format::{array_to_locale_string, array_to_string};

@@ -6,6 +6,8 @@
 //! and a binary search reads only a few entries of it.
 
 use core::cmp::Ordering;
+#[cfg(test)]
+use alloc::format;
 
 /// Finds the value of `key` among entries such as `key=value`, which are separated by spaces and
 /// must be sorted by key. An entry without a separator has an empty value.

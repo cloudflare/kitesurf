@@ -6,6 +6,8 @@
 //! The specification tries a sticky copy of the RegExp at every index. A search finds the same
 //! first index where it matches, so one pass over the matches gives the same pieces.
 
+use alloc::vec::Vec;
+
 use super::plain::{PlainRx, is_native, plain_rx};
 use super::*;
 use crate::heap::RegExpProtocol;

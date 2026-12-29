@@ -5,6 +5,10 @@
 //! Unit tests for slab allocation, element promotion, and heap arenas.
 
 use super::*;
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::gc::RootScope;
 use crate::host::HostHandle;

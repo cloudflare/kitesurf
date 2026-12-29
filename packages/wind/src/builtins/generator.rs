@@ -28,6 +28,9 @@ pub(crate) use core::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
     use crate::builtins::R;
     use crate::builtins::err;
     use crate::error::ErrorKind;

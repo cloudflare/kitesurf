@@ -6,7 +6,9 @@
 
 use core::hash::{BuildHasher, Hasher};
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashMap;
+#[cfg(test)]
+use std::thread_local;
+use crate::collections::HashMap;
 
 const SECRET0: u64 = 0x2d35_8dcc_aa6c_78a5;
 const SECRET1: u64 = 0x8bb8_4b93_962e_acc9;
@@ -403,6 +405,9 @@ pub(crate) type SeededHashMap<K, V> = HashMap<K, V, SeededBuildHasher>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
 
     #[test]
     fn instance_seed_is_nonzero_and_stable() {

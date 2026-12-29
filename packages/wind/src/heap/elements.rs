@@ -5,6 +5,9 @@
 //! Indexed elements storage with unboxed numeric fast paths and promotion.
 
 use core::ops::{Deref, DerefMut};
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
@@ -578,7 +581,7 @@ impl ElementsKind {
 pub struct ElementsArena {
     pub(super) slots: Arena<ElementsKind>,
     #[cfg(any(test, debug_assertions))]
-    shared: rustc_hash::FxHashSet<u32>,
+    shared: crate::collections::FxHashSet<u32>,
     pub(super) has_values: super::bits::BitSet,
     pub(super) spares: super::spare_elements::SpareElements,
     layout_epoch: u32,
@@ -597,7 +600,7 @@ impl ElementsArena {
         Self {
             slots: Arena::empty_placeholder(),
             #[cfg(any(test, debug_assertions))]
-            shared: rustc_hash::FxHashSet::default(),
+            shared: crate::collections::FxHashSet::default(),
             has_values: super::bits::BitSet::default(),
             spares: super::spare_elements::SpareElements::default(),
             layout_epoch: 0,

@@ -6,6 +6,7 @@
 //! more would otherwise be read from start to end by every young collection.
 
 use core::ops::Range;
+use alloc::vec::Vec;
 
 /// About one to three kibibytes, depending on the container.
 const PART: usize = 128;

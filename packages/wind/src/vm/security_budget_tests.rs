@@ -5,6 +5,10 @@
 //! Regression tests and negative controls for execution budget, termination,
 //! unwind poisoning, and core dispatch safety.
 
+use alloc::format;
+use alloc::vec::Vec;
+use std::thread_local;
+
 use crate::error::{ErrorKind, JsError, TerminationReason};
 use crate::vm::FUEL_EXHAUSTED_MESSAGE;
 use crate::{DefaultHost, Engine, Realm};

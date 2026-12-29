@@ -4,6 +4,11 @@
 
 //! Module namespace objects: native Rust eager and deferred proxies over live bindings.
 
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, own_entry};
 use crate::builtins::proxy::same_value;

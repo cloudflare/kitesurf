@@ -5,6 +5,7 @@
 //! Array-facing glue for V8-parity PowerSort: element collection, writeback, and comparison.
 
 use core::cmp::Ordering;
+use alloc::vec::Vec;
 
 use super::*;
 use crate::builtins::convert::to_string_value;
@@ -309,6 +310,9 @@ fn write_sorted_values(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::ToString;
+
     use crate::compiler::lazy_store::LazyPolicy;
     use crate::realm::RealmOptions;
     use crate::vm::FUEL_EXHAUSTED_MESSAGE;

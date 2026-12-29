@@ -5,6 +5,9 @@
 //! A class field takes the same fast path as a property of an object literal. Unlike a literal,
 //! it can also meet an existing object, and then it still has to define and not assign.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+
 use crate::AtomTable;
 use crate::Engine;
 use crate::Heap;

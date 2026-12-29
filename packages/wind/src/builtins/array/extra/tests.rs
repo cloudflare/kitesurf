@@ -3,6 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::{DefaultHost, eval_fresh};
 
 fn eval(source: &str) -> String {

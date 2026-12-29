@@ -5,6 +5,10 @@
 //! `Error.prepareStackTrace`: the format hook and the CallSite objects it receives.
 
 use core::fmt::Write as _;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::builtins::generator::slots::hidden_slot_atom;
 use crate::builtins::object::{define_data, element_value, own_entry, set_function_meta};

@@ -4,7 +4,9 @@
 
 //! Pure ECMA-262 BigInt arithmetic, bitwise, width, and conversion kernels.
 
-use std::cmp::Ordering;
+use core::cmp::Ordering;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::bigint::{BigInt, BigIntOverflow, BigUint, MAX_BIGINT_BITS, Sign, try_vec_with_capacity};
 
@@ -420,6 +422,7 @@ pub fn cmp_f64(value: &BigInt, number: f64) -> Option<Ordering> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn int(text: &str) -> BigInt {
         from_str_ecma(text).expect("valid BigInt literal")

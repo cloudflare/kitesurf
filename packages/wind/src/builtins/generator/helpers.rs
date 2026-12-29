@@ -4,6 +4,9 @@
 
 //! Non-constructible native wrappers for Iterator helper and generator methods.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::meta::MethodSpec;
 use crate::builtins::prelude::{CaptureMode, PreludeExtra, PreludeOutput, PreludeSpec};
@@ -472,6 +475,8 @@ const STATIC_METHODS: [MethodSpec; 4] = [
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     #[test]
     fn iterator_constructor_rejects_direct_calls_and_construction() {
         let source = r#"(() => {

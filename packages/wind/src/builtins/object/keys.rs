@@ -5,6 +5,8 @@
 //! Own property key listing in specification order: indices, string names, then symbols.
 //! Shared by the fast paths and the generic enumerator.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -416,7 +418,7 @@ fn own_keys_into_sink(
         listed.extend(crate::vm::arguments::mapped_indices(vm, id));
     }
     if !listed.is_empty() {
-        listed.extend(0..std::mem::take(&mut dense));
+        listed.extend(0..core::mem::take(&mut dense));
         if !listed.is_sorted_by(|left, right| left < right) {
             cold_sort_u32(&mut listed, &mut |left, right| left.cmp(&right));
             listed.dedup();

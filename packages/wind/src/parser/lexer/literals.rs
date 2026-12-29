@@ -186,7 +186,7 @@ fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
     {
         clean.insert(dot + 1, b'0');
     }
-    let text = std::str::from_utf8(&clean)
+    let text = core::str::from_utf8(&clean)
         .map_err(|_| syntax_at("Invalid or unexpected token", start, start + slice.len()))?;
     text.parse::<f64>()
         .map_err(|_| syntax_at("Invalid or unexpected token", start, start + slice.len()))

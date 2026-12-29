@@ -5,6 +5,9 @@
 //! Values of properties that do not fit in the cell of their object. Their buffers lie among the
 //! cells, so the header of the object leads to a value without another table in between.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{
     GRANULE_BYTES, Heap, ObjHeader, PAGE_GRANULES, PAGE_SHIFT, checked_next_page_end, max_granules,
 };

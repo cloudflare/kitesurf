@@ -4,6 +4,8 @@
 
 //! External host namespace modules: export discovery and live binding registration.
 
+use alloc::string::String;
+
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::host::HostHooks;

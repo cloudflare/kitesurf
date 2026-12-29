@@ -4,6 +4,8 @@
 
 //! Behavior of `Error.prepareStackTrace` and the CallSite objects it receives.
 
+use alloc::string::String;
+
 fn eval(source: &str) -> String {
     crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
 }

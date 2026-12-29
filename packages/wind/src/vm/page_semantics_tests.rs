@@ -5,6 +5,8 @@
 //! Unusual objects that pages do use, where a shortcut for ordinary ones must not answer. The
 //! expected values follow the specification and are what V8 returns.
 
+use alloc::format;
+
 /// Evaluates each script. In it, `t` calls a function and returns the name of what it throws.
 fn check(cases: &[(&str, &str)]) {
     const CATCH: &str = "const t = (f) => { try { return f() } catch (e) { return e.name } };";

@@ -5,6 +5,11 @@
 //! A loop that runs in the interpreter must do what the built-in does. `Reflect.apply` always
 //! calls the built-in, so most tests compare the two in everything that a page can see.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::counters::{Event, total};
 use crate::error::JsError;
 use crate::host::HostHooks;

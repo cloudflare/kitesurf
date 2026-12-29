@@ -283,6 +283,9 @@ fn member_flags(vm: &Vm, id: crate::value::ObjectId) -> PropertyFlags {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+
     fn check(source: &str, expected: &str) {
         let result = crate::eval_fresh(source).unwrap_or_else(|error| error.to_string());
         assert_eq!(result, expected, "{source}");

@@ -6,6 +6,11 @@
 //! operators give one by one.
 
 use super::*;
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::{
     BinaryConstOp, ChunkBody, CompareTest, Opcode, decode_c, decode_imm8, decode_op, decode_sbx,
     decode_sjx, encode_abc, encode_abx,

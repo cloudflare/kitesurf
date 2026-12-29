@@ -5,6 +5,10 @@
 //! Objects with up to forty properties. What a cached site reads and writes is compared with
 //! `Reflect.get`, which never consults a cache, while the object grows, shrinks and changes.
 
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::{NONE, assert_fast, pic_tables, run, slow_paths};
 use crate::Engine;
 use crate::counters::{Event, total};

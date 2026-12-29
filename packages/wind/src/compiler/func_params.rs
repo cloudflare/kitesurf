@@ -4,6 +4,9 @@
 
 //! Function parameter binding and parameter/body scope helpers.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -789,6 +792,9 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::error::ErrorKind;
     use crate::eval_fresh;
 

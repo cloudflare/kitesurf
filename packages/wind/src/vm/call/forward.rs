@@ -6,6 +6,7 @@
 //! those of a direct call lets the target run in the current loop instead of a nested one.
 
 use core::num::NonZeroU32;
+use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
@@ -743,6 +744,8 @@ pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunct
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use crate::counters::{Event, total};
     use crate::eval_fresh;
 

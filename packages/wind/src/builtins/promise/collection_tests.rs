@@ -5,6 +5,9 @@
 //! Reactions, jobs and suspended frames are roots only through what can still run them.
 //! Weak references tell what survived, and arena counts that nothing was left behind.
 
+use alloc::format;
+use alloc::string::String;
+
 #[cfg(not(feature = "gc_zeal"))]
 use crate::builtins::promise::drain_microtasks;
 use crate::error::JsError;

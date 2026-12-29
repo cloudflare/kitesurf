@@ -5,6 +5,8 @@
 //! Species, capabilities and calls to `then`. Pages can replace all three, so each has a
 //! general path, and a check that lets a plain promise skip it without a visible difference.
 
+use alloc::borrow::ToOwned;
+
 use crate::atom::Atom;
 use crate::builtins::object::own_entry;
 use crate::builtins::reflect::object_get;

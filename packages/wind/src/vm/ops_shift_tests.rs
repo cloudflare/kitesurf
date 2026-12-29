@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+
 #[test]
 fn unsigned_shift_results_are_unsigned() {
     let source = "((x, y, s) => { let z = x; z >>>= 0; \

@@ -261,6 +261,7 @@ pub(super) fn is_worth_it(freed: usize, young: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     const MB: usize = 1024 * 1024;
 

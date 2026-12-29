@@ -5,6 +5,9 @@
 //! Pure 64-bit limb arithmetic for BigUint.
 //! Keeps hot loops free of u32 packing and shrink reallocations.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use super::{BigIntOverflow, try_vec_with_capacity, try_vec_zeroed};
 
 const KARATSUBA_THRESHOLD: usize = 24;

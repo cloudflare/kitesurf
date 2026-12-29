@@ -5,6 +5,10 @@
 //! Module evaluation host adapters: `EvalHooks` forwards non-module host hooks to the embedder
 //! while resolving deferred modules, and `EvalHost` executes sync and async module bodies.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::builtins::promise::Job;
 use crate::error::{ErrorKind, JsError};
 use crate::host::{BufferViewSpec, HostHandle, HostHooks, RejectionOp};

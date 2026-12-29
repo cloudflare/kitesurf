@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::{format, vec};
+use alloc::vec::Vec;
+
 use crate::gc::young_tests::{engine, run};
 use crate::gc::{RootScope, collect, collect_young};
 use crate::heap::{

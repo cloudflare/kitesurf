@@ -4,6 +4,8 @@
 
 //! Shared installation and conversion helpers for plain Temporal types.
 
+use alloc::format;
+
 use crate::builtins::{R, arg, err, sval};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;

@@ -7,6 +7,15 @@
 #[cfg(not(any(feature = "local-number-formatters", feature = "host-delegation")))]
 compile_error!("Number formatting needs local-number-formatters or host-delegation");
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+#[cfg(feature = "local-number-formatters")]
+use alloc::format;
+#[cfg(feature = "local-number-formatters")]
+use alloc::string::ToString;
+#[cfg(feature = "local-number-formatters")]
+use alloc::vec::Vec;
+
 use crate::bigint::{BigInt, BigIntOverflow};
 #[cfg(feature = "local-number-formatters")]
 use crate::bigint::BigUint;
@@ -654,6 +663,7 @@ pub fn to_integer_or_infinity(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn is_negative_zero(value: f64) -> bool {
         value == 0.0 && value.is_sign_negative()

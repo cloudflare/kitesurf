@@ -6,6 +6,8 @@
 //! through it, so it can tell the collector which old slots may refer to something young.
 
 use core::ops::{Deref, DerefMut, Range};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use super::bits::BitSet;
 use super::parts::Parts;

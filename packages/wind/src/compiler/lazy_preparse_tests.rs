@@ -6,6 +6,10 @@
 //! Covers parse rules, execution parity across function kinds, and shared snapshots.
 
 use std::sync::{Arc, Mutex};
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::Engine;
 use crate::atom::{Atom, AtomTable};

@@ -4,9 +4,11 @@
 
 //! Heap live-byte accounting across object cells, strings, and owned buffers.
 
+use alloc::vec::Vec;
+
 macro_rules! counts {
     ($heap:ident: $($arena:ident)*) => {
-        vec![$((
+        ::alloc::vec![$((
             stringify!($arena),
             $heap.$arena.buffer_bytes(),
             $heap.$arena.recompute_bytes(),

@@ -5,6 +5,8 @@
 //! Object.entries allocates one array per pair and one around them. Making them together
 //! updates the counters of the heap once and keeps the free list in a register.
 
+use alloc::vec::Vec;
+
 use super::arena::Arena;
 use super::spare_elements::SpareElements;
 use super::{ElementsKind, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};

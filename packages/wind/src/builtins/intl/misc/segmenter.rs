@@ -4,6 +4,10 @@
 
 //! `Intl.Segmenter` segmentation, iterators, and resolved options.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::super::formatter::{choice, locale_matcher};
 use super::super::{
     BRAND_SEGMENTER, Field, Host, INPUT_SLOT, Receiver, ResolvedOptions, STATE_SLOT, add_method,

@@ -5,6 +5,8 @@
 //! `ArraySetLength` (ECMA-262 10.4.2.4), shared by `Object.defineProperty` and
 //! `Reflect.defineProperty`.
 
+use alloc::vec::Vec;
+
 use super::imp::{Desc, OwnEntry, bump_proto, merge_desc, store_entry};
 use crate::atom::Atom;
 use crate::builtins::{R, alloc_dense_values, charge_dense_growth, err, grow_dense_values};

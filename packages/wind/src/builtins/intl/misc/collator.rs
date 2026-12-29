@@ -4,6 +4,11 @@
 
 //! `Intl.Collator` construction, comparison, and resolved options.
 
+use alloc::vec;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::super::formatter::locale_matcher;
 use super::super::{
     BRAND_COLLATOR, Field, Host, ResolvedOptions, add_method, alloc_intl_instance, brand_state,

@@ -3,6 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::value::Value;
 #[cfg(feature = "local-unicode-normalize")]
 use NormalizationForm::{Nfc, Nfd, Nfkc, Nfkd};

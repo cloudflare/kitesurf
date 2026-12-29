@@ -3,6 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use std::cell::RefCell;
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::error::ErrorKind;
 use crate::eval_fresh;

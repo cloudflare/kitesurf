@@ -4,6 +4,9 @@
 
 //! Arrow function cover grammar and speculative parameter parsing.
 
+#[cfg(test)]
+use std::thread_local;
+
 use super::super::ast::{ExprId, ExprKind, FunctionKind, Range};
 use super::super::lexer::{Punct, TokenKind};
 use super::super::pattern::FormalParams;
@@ -609,6 +612,10 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use super::{ArrowCache, ParenArrow, paren_arrow_possible, paren_arrow_scan, take_arrow_work};
     use crate::atom::AtomTable;
     use crate::parser::parse_script;

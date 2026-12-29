@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -532,6 +534,9 @@ pub(crate) fn define_class(
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
 
     use crate::Engine;
     use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};

@@ -4,6 +4,9 @@
 
 //! Syntax errors that name a token or an identifier, in the words that V8 uses.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use super::Parser;
 use super::lexer::{Kw, Token, TokenKind};
 use super::{PError, PResult, kw_name, punct_name};

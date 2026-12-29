@@ -5,6 +5,10 @@
 //! Insertion-ordered storage of `Map` and `Set`, scanned while small and hashed once it grows.
 //! Iterators hold sequence numbers, so a table can drop holes without knowing its iterators.
 
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use super::arena::BufferBytes;
 use super::{Arena, Heap};
 use crate::value::Value;

@@ -6,6 +6,9 @@
 //! shape. All sites share these tables, keyed by prototype or shape and name, instead of
 //! growing their own.
 
+use alloc::vec;
+use alloc::boxed::Box;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::IcKind;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};

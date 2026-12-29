@@ -4,6 +4,8 @@
 
 //! Destructuring binding and assignment codegen.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;

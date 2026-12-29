@@ -5,6 +5,13 @@
 //! An object has room for eight properties in its cell. The ones after those take another path
 //! at every site, whether it adds them, overwrites them or reads them.
 
+use alloc::format;
+use alloc::string::ToString;
+#[cfg(not(feature = "gc_zeal"))]
+use alloc::vec;
+#[cfg(not(feature = "gc_zeal"))]
+use alloc::boxed::Box;
+
 use super::assert_fast;
 
 const FILL: &str = "const first = (o) => { o.a = 1; o.b = 2; o.c = 3; o.d = 4; o.e = 5; o.f = 6; \

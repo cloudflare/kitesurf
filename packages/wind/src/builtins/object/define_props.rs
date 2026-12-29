@@ -238,6 +238,8 @@ pub(crate) fn define_properties_shortcut(
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

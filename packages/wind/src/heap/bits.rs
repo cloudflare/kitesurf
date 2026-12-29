@@ -5,6 +5,8 @@
 //! A set of small numbers. The collector keeps one bit for every slot and every granule, which
 //! is under one percent of the heap.
 
+use alloc::vec::Vec;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BitSet {
     words: Vec<u64>,

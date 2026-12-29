@@ -5,6 +5,9 @@
 //! `Error` stack traces: frames kept from construction, text rendered on the first read.
 
 use core::fmt::Write as _;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
@@ -548,7 +551,7 @@ pub(super) fn trace_of(vm: &Vm, id: ObjectId) -> Option<&StackTraceData> {
 /// One frame's name, URL, position and constructor mark, shared by stack text and call sites.
 struct FrameInfo {
     name: Option<String>,
-    url: Option<std::sync::Arc<str>>,
+    url: Option<alloc::sync::Arc<str>>,
     line: usize,
     column: usize,
     construct: bool,
@@ -615,6 +618,9 @@ fn append_frames(frames: &[FrameInfo], text: &mut String) {
 #[cfg(test)]
 mod tests {
     use core::cell::RefCell;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
 
     use crate::Engine;
     use crate::compiler::evict_chunk;

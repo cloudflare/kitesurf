@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{Find, MatchStarts, SIMD_THRESHOLD, Starts, find_byte, find_bytes, find_units};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;

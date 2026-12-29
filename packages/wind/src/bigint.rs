@@ -7,6 +7,10 @@
 use core::cmp::Ordering;
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Rem, Shl, Shr, Sub, SubAssign};
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 #[cfg(test)]
 use core::ops::{BitAnd, BitOr, BitXor, Not};
 mod arith;

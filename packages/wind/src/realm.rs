@@ -4,7 +4,8 @@
 
 //! Realm intrinsics, the prebuilt `RealmSnapshot`, and script evaluation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::vec::Vec;
 
 use crate::builtins::install_bootstrap_realm;
 use crate::error::JsError;
@@ -614,6 +615,10 @@ fn shrink_snapshot(vm: &mut Vm) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "gc_zeal"))]
+    use alloc::format;
+    #[cfg(not(feature = "gc_zeal"))]
+    use alloc::string::{String, ToString};
 
     #[test]
     fn proposals_option_controls_proposal_builtins_and_syntax() {

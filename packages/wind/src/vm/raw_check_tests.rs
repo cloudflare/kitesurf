@@ -4,6 +4,9 @@
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use alloc::vec;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::host::{CodeStore, HostHooks};
 use crate::realm::Realm;

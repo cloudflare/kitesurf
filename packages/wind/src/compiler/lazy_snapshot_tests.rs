@@ -5,6 +5,9 @@
 //! Lazy snapshot sharing, rebuild accounting, and eviction tests.
 
 use std::sync::{Arc, Mutex};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::Engine;
 use crate::compiler::lazy::LazyCompilerSnapshot;

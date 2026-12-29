@@ -4,6 +4,11 @@
 
 //! Duration parsing and value normalization for `Intl.DurationFormat`.
 
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 #[cfg(feature = "temporal")]
 use crate::builtins::temporal;
 use super::super::{Host, get_prop};

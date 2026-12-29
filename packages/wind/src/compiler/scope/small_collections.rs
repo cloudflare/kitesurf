@@ -4,6 +4,10 @@
 
 //! List-backed compiler indexes that spill to hashing above a small size.
 
+use alloc::vec::Vec;
+#[cfg(test)]
+use std::thread_local;
+
 use smallvec::SmallVec;
 
 use crate::small_map::SmallMap;

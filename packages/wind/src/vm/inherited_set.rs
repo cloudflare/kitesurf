@@ -268,6 +268,8 @@ mod index_tests;
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use crate::eval_fresh;
 
     #[test]

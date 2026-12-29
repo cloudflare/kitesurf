@@ -7,7 +7,9 @@
 
 #![allow(private_interfaces)]
 
-use std::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use super::{
     ArrayElem, ClassAst, ClassElementAst, ClassId, ExportSpecifier, Expr, ExprId, ExprKind, FnId,

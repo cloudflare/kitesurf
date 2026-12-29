@@ -5,6 +5,8 @@
 //! Collections that also free code. Only here, never on an allocation, can a chunk disappear, so
 //! Rust code can use its number until it runs a script.
 
+use alloc::vec::Vec;
+
 use super::Vm;
 use crate::gc::{Code, GcStats, collect_with_code};
 use crate::host::HostHooks;

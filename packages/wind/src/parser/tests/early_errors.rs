@@ -4,6 +4,10 @@
 
 //! Early errors and parser depth/stack-overflow negative controls.
 
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::{parse_err, parse_ok, parse_ok_strict, parse_program};
 use crate::atom::AtomTable;
 use crate::parser::parse_script;

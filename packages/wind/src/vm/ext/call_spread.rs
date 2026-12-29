@@ -4,6 +4,8 @@
 
 //! Spread and holder-array calls.
 
+use alloc::vec::Vec;
+
 use super::super::call::{call_ic, construct_ic, copy_elements_to_regs};
 use super::super::{ExtOutcome, iter};
 use super::{ExtArgs, Step, holder_array_values, read_reg, set_dest};
@@ -371,6 +373,9 @@ fn try_spread_plain(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::counters::{Event, total};
     use crate::error::JsError;
     use crate::heap::SlabClass;

@@ -136,9 +136,11 @@ pub(crate) fn is_callable_inner(vm: &Vm, value: Value) -> bool {
     crate::builtins::proxy::is_callable_value(vm, value)
 }
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::collections::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ExtOp, Opcode, VerifiedChunkBody, encode_abx};
@@ -416,9 +418,9 @@ pub struct Vm {
     pub(crate) shared_natives: Vec<(NativeFnPtr, Value)>,
     // Jobs belong to the realm, not to its replaceable Promise constructor.
     // A ring buffer reuses drained slots even when jobs continuously enqueue more.
-    pub(crate) microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
+    pub(crate) microtasks: alloc::collections::VecDeque<crate::builtins::promise::Job>,
     // Jobs accepted by the embedder's queue; its callback pops them in order.
-    pub(crate) host_microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
+    pub(crate) host_microtasks: alloc::collections::VecDeque<crate::builtins::promise::Job>,
     pub(crate) active_job: Option<crate::builtins::promise::Job>,
     pub(crate) skip_host_microtask: bool,
     pub(crate) await_suspend: u32,
@@ -600,8 +602,8 @@ impl Vm {
             host_roots: HostRoots::default(),
             #[cfg(feature = "intl")]
             shared_natives: Vec::new(),
-            microtasks: std::collections::VecDeque::new(),
-            host_microtasks: std::collections::VecDeque::new(),
+            microtasks: alloc::collections::VecDeque::new(),
+            host_microtasks: alloc::collections::VecDeque::new(),
             active_job: None,
             skip_host_microtask: false,
             await_suspend: 0,
@@ -1198,7 +1200,7 @@ impl Vm {
         &mut self,
         hidden: FxHashMap<Atom, Value>,
     ) -> FxHashMap<Atom, Value> {
-        std::mem::replace(&mut self.hidden_globals, hidden)
+        core::mem::replace(&mut self.hidden_globals, hidden)
     }
 
     /// Returns the top frame or `None` when no frame is active.

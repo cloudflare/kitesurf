@@ -4,6 +4,8 @@
 
 //! Generator suspension records and iterator installation.
 
+use alloc::vec::Vec;
+
 use crate::builtins::object::define_data;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_DYNAMIC_CTOR, GeneratorState, ObjectKind, SlabClass};

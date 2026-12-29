@@ -210,6 +210,7 @@ pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use crate::bigint::{BigUint, Sign};
     use crate::builtins::bigint_div::{self, DivisionScratch};
 

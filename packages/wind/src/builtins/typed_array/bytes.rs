@@ -4,6 +4,8 @@
 
 //! Copies bytes in and out of a buffer, whose bytes are in the heap or belong to the host.
 
+use alloc::vec::Vec;
+
 use crate::builtins::typed_array_ops::{
     TypedArrayKind as Kind, TypedElement, element_from_bits, element_to_bits, read_le,
     write_element_bytes, write_le,

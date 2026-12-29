@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::PAGE_EMPTY;
 use super::super::{Heap, ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SlabClass};
 use crate::host::NoopHostHooks;

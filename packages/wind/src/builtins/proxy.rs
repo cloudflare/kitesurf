@@ -3,7 +3,13 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! ECMAScript `Proxy` exotic object: traps, invariants, and `Proxy.revocable`.
-use rustc_hash::FxHashSet;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::collections::FxHashSet;
 use crate::atom::Atom;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError, error_parts};

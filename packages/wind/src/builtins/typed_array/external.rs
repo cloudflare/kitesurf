@@ -4,6 +4,8 @@
 
 //! Host-backed ArrayBuffer, TypedArray, and DataView integration.
 
+use alloc::vec::Vec;
+
 use crate::builtins::typed_array_ops::{OOB, TypedArrayKind as Kind, read_le, type_error, write_le};
 use crate::builtins::R;
 use crate::heap::external::{ExternalBuffer, ExternalView};

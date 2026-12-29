@@ -4,6 +4,9 @@
 
 //! DataView, ArrayBuffer, and SharedArrayBuffer prototype builtins.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use super::bytes::{copy_between, copy_bytes};
 use super::view::{
     AB_IMMUTABLE, TAG_AB, TAG_DV, TAG_SAB, VIEW_KIND, VIEW_TRACKING, alloc_buffer,

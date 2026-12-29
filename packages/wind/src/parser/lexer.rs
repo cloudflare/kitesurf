@@ -229,7 +229,7 @@ pub struct Lexer<'a> {
     pub(super) trivia_line_term: bool,
     forbid_html_comments: bool,
     /// Start of the first thing that is not first-line trivia, once a `-->` has searched for it.
-    first_line_trivia_end: std::cell::Cell<usize>,
+    first_line_trivia_end: core::cell::Cell<usize>,
 }
 
 impl<'a> Lexer<'a> {
@@ -241,7 +241,7 @@ impl<'a> Lexer<'a> {
             number_value: 0.0,
             trivia_line_term: false,
             forbid_html_comments: false,
-            first_line_trivia_end: std::cell::Cell::new(usize::MAX),
+            first_line_trivia_end: core::cell::Cell::new(usize::MAX),
         }
     }
 

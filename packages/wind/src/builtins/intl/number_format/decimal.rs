@@ -5,6 +5,8 @@
 //! Decimal numbers for formatting and plural rules: how they are parsed and rounded, and the
 //! digits that remain.
 
+use alloc::format;
+
 use smallvec::{SmallVec, smallvec};
 
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};

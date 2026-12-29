@@ -4,6 +4,8 @@
 
 //! Constructors keep the prototype `newTarget` gave them while option getters run page code.
 
+use alloc::format;
+
 use crate::eval_fresh;
 
 /// Every `Intl` constructor, its tag argument, and an options object whose getter runs the

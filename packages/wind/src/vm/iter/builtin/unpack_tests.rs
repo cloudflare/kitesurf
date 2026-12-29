@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::string::ToString;
+
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::{ChunkArena, ExtOp, ITER_STEP_SKIP_DONE, Opcode, decode_a, decode_op};
 use crate::compiler::{compile_script, instruction_words};

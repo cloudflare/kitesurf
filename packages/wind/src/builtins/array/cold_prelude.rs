@@ -259,6 +259,9 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn crate::host::HostHooks<Vm>, ct
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::Engine;
 
     #[test]

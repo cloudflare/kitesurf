@@ -4,6 +4,9 @@
 
 //! Lexer-focused tests: numerics, strings, templates, regexps, identifiers, SWAR bounds.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+
 use super::super::ast::{ExprId, ExprKind, StmtKind, TemplatePart};
 use super::super::*;
 use super::{parse_err, parse_ok, parse_program};

@@ -6,7 +6,9 @@
 
 use core::fmt;
 use core::ops::{Deref, DerefMut};
-use std::borrow::Cow;
+use alloc::borrow::{Cow, ToOwned};
+use alloc::boxed::Box;
+use alloc::string::String;
 
 /// Byte-offset span within a UTF-8 JavaScript source buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -345,4 +347,4 @@ impl fmt::Display for JsError {
     }
 }
 
-impl std::error::Error for JsError {}
+impl core::error::Error for JsError {}

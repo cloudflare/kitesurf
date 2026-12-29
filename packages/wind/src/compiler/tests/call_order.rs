@@ -5,6 +5,8 @@
 //! A call reads its method before its arguments, a template converts each value before the next
 //! one is evaluated, and an iterator that fails is not closed.
 
+use alloc::format;
+
 fn check(rows: &[(&str, &str)]) {
     for (source, expected) in rows {
         let actual = crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));

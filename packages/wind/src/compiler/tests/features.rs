@@ -5,6 +5,10 @@
 //! Scope, fusion, verifier, swap, and module regression tests.
 
 use std::cell::RefCell;
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::super::{
     compile_script, deserialize_chunk, evict_chunk, restore_chunk, serialize_chunk, verify_chunk,

@@ -4,6 +4,10 @@
 
 //! A for-in loop can end in many ways, and none of them may keep its state alive.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::Engine;
 use crate::counters::{Event, total};
 

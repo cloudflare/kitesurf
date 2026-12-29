@@ -169,6 +169,11 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use super::{IdentCache, IdentCacheEntry};
     use crate::atom::Atom;
     use crate::atom::AtomTable;

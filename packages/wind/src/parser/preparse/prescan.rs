@@ -6,7 +6,7 @@
 //! They skip comments, strings, templates and regexps without touching the lexer.
 
 use memchr::{memchr, memchr2};
-use rustc_hash::FxHashMap;
+use crate::collections::FxHashMap;
 use smallvec::SmallVec;
 
 use super::super::expr::{ArrowCache, ParenArrow};

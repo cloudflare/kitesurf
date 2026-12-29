@@ -2,6 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::vec;
+use alloc::vec::Vec;
+#[cfg(not(feature = "gc_zeal"))]
+use alloc::string::String;
+
 use crate::heap::{BufferBytes, ElementsKind, Heap, UpvalueCell};
 #[cfg(not(feature = "gc_zeal"))]
 use crate::heap::{WeakMapData, WeakSetData, room};

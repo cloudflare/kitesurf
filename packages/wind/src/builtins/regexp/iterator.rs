@@ -6,6 +6,8 @@
 //! Iterators keep matcher and input in inline slots so no state array or dict lookup is needed.
 
 use super::*;
+use alloc::vec::Vec;
+
 use crate::builtins::array_ops::kind_from_values_owned;
 use crate::builtins::string_ops::{is_lead, is_trail};
 use crate::builtins::regexp_cache::ScratchGuard;

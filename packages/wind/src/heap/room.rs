@@ -5,6 +5,8 @@
 //! Room requests and cell-table growth helpers for the Wasm allocator.
 //! Kept apart from `heap.rs` so the heap module stays within its line budget.
 
+use alloc::vec::Vec;
+
 use super::trim::for_arenas;
 use super::{ElementsKind, GRANULE_BYTES, Heap, UpvalueCell};
 use crate::string::{BUFFER_PARENT, JsStringData, StringArena, Text, TextView, VIEW_CACHED_LEN};

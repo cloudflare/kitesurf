@@ -4,6 +4,8 @@
 
 //! Reads the caller bindings that the compiler records for direct eval.
 
+use alloc::vec::Vec;
+
 use super::Vm;
 use crate::atom::Atom;
 use crate::value::ChunkId;

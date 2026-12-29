@@ -212,6 +212,9 @@ fn enter(vm: &mut Vm, call: Call) -> Option<Target> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::ToString;
+
     use crate::Engine;
     use crate::counters::{Event, total};
 

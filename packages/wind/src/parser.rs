@@ -21,6 +21,10 @@ mod stmt;
 #[cfg(test)]
 mod tests;
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 pub use ast::*;
 pub use import_scripts::import_scripts_literals;
 
@@ -255,7 +259,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) eval_privates: Vec<Atom>,
     pub(crate) failed_arrows: SmallSet<u64>,
     pub(crate) arrow_cache: expr::ArrowCache,
-    pub(crate) brace_ends: rustc_hash::FxHashMap<u32, u32>,
+    pub(crate) brace_ends: crate::collections::FxHashMap<u32, u32>,
     pub(crate) decode_surrogates: bool,
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
@@ -399,7 +403,7 @@ pub(crate) fn parse_site_text(text: &str, atoms: &mut AtomTable) -> Option<(AstA
     parser.ctx.allow_super_call = true;
     parser.ctx.allow_await = true;
     let expr = parser.parse_expression().ok()?;
-    (parser.prev_end as usize == text.len()).then(|| (std::mem::take(&mut parser.arena), expr))
+    (parser.prev_end as usize == text.len()).then(|| (core::mem::take(&mut parser.arena), expr))
 }
 
 /// Parses an ES module (always strict).
@@ -642,8 +646,8 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn enter_function_scope(&mut self, enter: ScopeEnter) -> SavedContext {
-        let labels = std::mem::take(&mut self.labels);
-        let label_names = std::mem::take(&mut self.label_names);
+        let labels = core::mem::take(&mut self.labels);
+        let label_names = core::mem::take(&mut self.label_names);
         let saved = self.snapshot(labels, label_names, enter.is_arrow);
         self.mentions_arguments = false;
         self.mentions_new_target = false;

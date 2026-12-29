@@ -3,6 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::parser::parse_module_with_proposals;
 type Src = (&'static str, Option<&'static str>, &'static str);
 fn info(src: &str, atoms: &mut AtomTable) -> ModuleStaticInfo {

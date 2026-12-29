@@ -5,6 +5,9 @@
 //! The tables that only the compiler needs. One function after the other fills the same ones,
 //! because otherwise each would allocate them and grow them step by step.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use super::FuncCtx;
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;

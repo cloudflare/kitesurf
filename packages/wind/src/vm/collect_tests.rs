@@ -5,6 +5,9 @@
 //! Collections that run code of the page first. An embedder writes its cached properties back
 //! before every collection, and a property can have a setter.
 
+use alloc::format;
+use std::thread_local;
+
 use crate::Engine;
 use crate::builtins::promise::drain_microtasks;
 use crate::host::HostHooks;

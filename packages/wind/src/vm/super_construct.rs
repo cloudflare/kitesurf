@@ -4,6 +4,8 @@
 
 //! `super(...)` in a constructor, and in the arrows and direct evals inside one.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
@@ -163,6 +165,10 @@ pub(super) fn field_init(vm: &mut Vm, constructor: ObjectId) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+
     use crate::compiler::lazy_store::LazyPolicy;
     use crate::realm::RealmOptions;
 

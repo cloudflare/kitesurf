@@ -4,6 +4,8 @@
 
 //! An object like `document.all`: scripts take it for `undefined`, except in strict comparisons.
 
+use alloc::format;
+
 use crate::Engine;
 use crate::error::JsError;
 use crate::host::HostHooks;

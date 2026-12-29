@@ -5,7 +5,8 @@
 //! Object members for the direct JSON serializer, in the order property enumeration uses:
 //! integer keys ascending, then names in insertion order.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 

@@ -4,6 +4,10 @@
 
 //! Regression tests for local register reuse and loop-head lexical resets.
 
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::compile_source;
 use crate::DefaultHost;
 use crate::atom::AtomTable;

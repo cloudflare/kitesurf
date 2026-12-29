@@ -4,6 +4,10 @@
 
 //! Temporal object formatting and `toLocaleString` overrides.
 
+use alloc::borrow::ToOwned;
+#[cfg(feature = "temporal")]
+use alloc::string::String;
+
 use super::format::{
     assemble_parts, calendar_month_name, local_components, push_day, push_full_year,
     push_month_number, push_short_year,

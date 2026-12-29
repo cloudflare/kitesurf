@@ -4,6 +4,9 @@
 
 //! Names a callee or another expression in an error from the source text, as V8 prints it.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::atom::AtomTable;
 use crate::builtins::describe::{call_site_text, function_name, value_text};
 use crate::builtins::number_ops::{INT_DIGITS, int_digits, number_to_string};

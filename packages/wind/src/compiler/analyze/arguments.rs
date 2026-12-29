@@ -5,6 +5,9 @@
 //! Decides how a function gets its `arguments`: from its registers, as an object, or as an object
 //! that shares its elements with the parameters.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::compiler::function::ParamPlan;
 use super::walk::{AstScan, scan_class, scan_expr, scan_function, scan_stmt};
 use crate::atom::Atom;

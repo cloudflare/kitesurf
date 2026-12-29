@@ -10,6 +10,8 @@ mod number_array;
 mod object;
 mod primary;
 
+use alloc::vec::Vec;
+
 pub(crate) use arrow::{ArrowCache, ParenArrow};
 #[cfg(test)]
 pub(crate) use arrow::{add_arrow_scan_bytes, take_arrow_work};
@@ -41,7 +43,7 @@ impl Parser<'_> {
         &mut self,
         parse: impl FnOnce(&mut Self) -> Result<T, JsError>,
     ) -> Result<T, JsError> {
-        let saved = std::mem::replace(&mut self.allow_in, true);
+        let saved = core::mem::replace(&mut self.allow_in, true);
         let result = parse(self);
         self.allow_in = saved;
         result
@@ -53,7 +55,7 @@ impl Parser<'_> {
         &mut self,
         parse: impl FnOnce(&mut Self) -> Result<T, JsError>,
     ) -> Result<T, JsError> {
-        let saved = std::mem::replace(&mut self.allow_in, false);
+        let saved = core::mem::replace(&mut self.allow_in, false);
         let result = parse(self);
         self.allow_in = saved;
         result

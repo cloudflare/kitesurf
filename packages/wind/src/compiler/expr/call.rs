@@ -673,6 +673,9 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+
     use crate::eval_fresh;
 
     #[test]

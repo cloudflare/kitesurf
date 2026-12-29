@@ -7,6 +7,9 @@
 
 use core::cell::RefCell;
 use std::sync::Arc;
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use super::ChunkId;
 use crate::DefaultHost;

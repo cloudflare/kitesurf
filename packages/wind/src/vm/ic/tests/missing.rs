@@ -5,6 +5,9 @@
 //! Code asks for properties that only some objects have. The answer is `undefined` until the
 //! property appears, which can happen on any object of the chain.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::Engine;
 
 use super::{assert_fast, run};

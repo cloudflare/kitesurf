@@ -4,6 +4,8 @@
 
 //! Variable declarations, `for` statements, functions and methods.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::super::ast::{

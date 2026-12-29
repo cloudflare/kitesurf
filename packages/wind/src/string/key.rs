@@ -216,6 +216,7 @@ impl StringArena {
 mod tests {
     use super::super::JsStringData;
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn remembering_a_key_takes_no_memory() {

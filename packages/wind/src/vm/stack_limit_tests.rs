@@ -4,6 +4,11 @@
 
 //! Stack-limit recursion cases run on a thread with a 2 MiB stack.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::DefaultHost;
 use crate::error::JsError;
 use crate::host::HostHooks;

@@ -4,6 +4,9 @@
 
 //! Compact columnar and token-dictionary rANS codecs for Wind cold stores.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use memchr::memchr2;
 
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
@@ -681,7 +684,7 @@ pub fn encode_strings(strings: &[&[u8]], sc: &mut ColdCodecScratch, out: &mut Ve
         }
     }
     sc.ranked
-        .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        .sort_unstable_by_key(|entry| core::cmp::Reverse(entry.0));
     sc.slot_to_id.fill(254);
     let dict_len = sc.ranked.len().min(254);
     let (mut dict_bytes, mut dict_lens) = (Vec::new(), [0u8; 254]);
@@ -887,6 +890,8 @@ pub fn decode_strings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{format, vec};
+    use alloc::string::String;
 
     fn xorshift(mut s: u64, n: usize) -> Vec<u8> {
         (0..n)

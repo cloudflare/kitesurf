@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::{format, vec};
+use alloc::boxed::Box;
+
 use super::{
     ARRAY_ITER_SELF_INTACT, CURSOR_MASK, GENERATOR_RETURN_INTACT, KEPT_ARGS_TAG,
     MAP_ITER_SELF_INTACT, SET_ITER_SELF_INTACT, STRING_INTACT, TYPED_ARRAY_INTACT, WIDE_TAG_SHIFT,

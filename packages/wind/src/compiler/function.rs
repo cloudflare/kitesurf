@@ -4,6 +4,9 @@
 
 //! Function, arrow, method, and root chunk compilation.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;

@@ -4,6 +4,9 @@
 
 //! Construction of the per-call `arguments` object and its parameter map.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::error::JsError;
@@ -373,6 +376,8 @@ fn build(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use crate::eval_fresh;
 
     const DESCRIBE: &str = "

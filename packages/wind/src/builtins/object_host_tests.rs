@@ -5,6 +5,7 @@
 //! Built-ins that ask for the prototype of an object of the page, which only the host knows.
 
 use std::collections::HashMap;
+use alloc::string::String;
 
 use crate::error::JsError;
 use crate::host::{HostHandle, HostHooks, PropDesc};

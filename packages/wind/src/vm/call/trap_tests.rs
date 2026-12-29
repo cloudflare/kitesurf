@@ -5,6 +5,10 @@
 //! Traps that run as frames of the current loop have to do the same as those called from Rust,
 //! which `Reflect` and all other built-ins still do.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::Engine;
 use crate::counters::{Event, total};
 use crate::error::ErrorKind;

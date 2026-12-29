@@ -4,10 +4,12 @@
 
 //! RegExp compilation with duplicate named capture group backreferences.
 
-use std::cell::RefCell;
-use std::ops::Range;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use core::cell::RefCell;
+use core::ops::Range;
+use alloc::rc::Rc;
+use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
@@ -1204,6 +1206,7 @@ fn has_duplicate_backref(scan: &PatternScan) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn compiled() -> Rc<CompiledPattern> {
         Rc::new(compile_variants(&[u16::from(b'a')], RegExpFlags(0)).expect("compile"))

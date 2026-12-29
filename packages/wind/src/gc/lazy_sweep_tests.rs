@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{collect, collect_due, collect_young};
 use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass, WeakRefData};
 use crate::host::{HostHandle, HostHooks, NoopHostHooks};

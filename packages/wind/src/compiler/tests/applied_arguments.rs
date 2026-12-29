@@ -5,6 +5,11 @@
 //! A function that only passes its arguments on, with `x.apply(y, arguments)`, needs no object
 //! for them. Every other use, and every other `apply`, must still see a real one.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::compile_source;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_op};
 use crate::counters::{Event, total};

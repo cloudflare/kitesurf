@@ -5,9 +5,11 @@
 //! Source text recorded on chunks for `Function.prototype.toString` and stack traces.
 //! Chunk slots index this shared table instead of cloning source arcs per function.
 
-use std::sync::{Arc, Weak};
+use alloc::sync::{Arc, Weak};
+use alloc::boxed::Box;
+use alloc::string::String;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::collections::{FxHashMap, FxHashSet};
 
 use crate::compiler::lazy_store::LazyStore;
 use crate::error::Span;

@@ -5,6 +5,9 @@
 //! Maps have to do what a list of names and values does, whatever holds them at the moment. The
 //! list is written out in the script, so it does not depend on anything that is tested here.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::Engine;
 use crate::value::ShapeId;
 

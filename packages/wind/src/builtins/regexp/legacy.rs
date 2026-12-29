@@ -5,6 +5,8 @@
 //! Annex B legacy `RegExp` statics and `RegExp.prototype.compile`.
 
 use super::*;
+use alloc::vec;
+
 use crate::builtins::meta;
 use crate::heap::ElementsKind;
 use crate::value::ElementsId;

@@ -4,6 +4,10 @@
 
 //! Results that Chrome 159 and JavaScriptCore agree on. Each expected value was read from both.
 
+use alloc::{format, vec};
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 use crate::Engine;
 
 fn assert_results(cases: &[(&str, &str, &str)]) {

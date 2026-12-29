@@ -247,6 +247,9 @@ fn new_object_learn_slow(vm: &mut Vm, bx: u16, pc_addr: usize) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+
     use crate::Engine;
     use crate::counters::{Event, total};
 

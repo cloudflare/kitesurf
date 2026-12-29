@@ -4,7 +4,9 @@
 
 //! `Intl.PluralRules` selection and resolved options.
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::super::formatter::{self, choice, locale_matcher, state_fields};
 use super::super::number_format::decimal::Limits;
@@ -241,6 +243,8 @@ pub(in super::super) fn install_plural_rules(vm: &mut Vm, intl: Value) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

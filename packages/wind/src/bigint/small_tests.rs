@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use core::cmp::Ordering;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use super::*;
 

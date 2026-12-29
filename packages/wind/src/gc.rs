@@ -5,6 +5,8 @@
 //! Non-moving mark-sweep collector with two generations. A mark outlives the collection that
 //! set it: an object with one is old, and a young collection neither reads nor frees it.
 
+use alloc::vec::Vec;
+
 use crate::heap::{Heap, payload_index};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};

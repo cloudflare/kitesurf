@@ -4,6 +4,11 @@
 
 //! Zero-AST preparser for deferred function bodies.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+#[cfg(test)]
+use std::thread_local;
+
 use smallvec::SmallVec;
 
 use super::ast::Range;

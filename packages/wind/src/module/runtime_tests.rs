@@ -4,6 +4,10 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::runtime::{
     HOST_HANDLE_BIT, HOST_POOL, HOST_RANGES, HOST_STRIDE, HostPool, ImportProgress, ModuleId,
@@ -17,7 +21,7 @@ use crate::host::{HostHandle, HostHooks, RejectionOp};
 use crate::realm::Realm;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property, set_property};
-use rustc_hash::FxHashMap;
+use crate::collections::FxHashMap;
 
 type Res<T> = Result<T, JsError>;
 

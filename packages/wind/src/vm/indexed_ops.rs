@@ -354,6 +354,9 @@ fn convert_key(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+
     #[test]
     fn add_wrap_f64_and_mask_cases_match_v8() {
         let cases = [

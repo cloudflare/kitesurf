@@ -4,6 +4,8 @@
 
 //! Annex B HTML wrapper methods and the `escape`/`unescape` globals.
 
+use alloc::vec::Vec;
+
 use super::extra::uri_global;
 use super::{this_string_id, with_string};
 use crate::builtins::meta::{self, MethodSpec};
@@ -121,6 +123,8 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>, proto: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::string::String;
 
     fn u(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()

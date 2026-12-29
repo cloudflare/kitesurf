@@ -5,6 +5,8 @@
 //! Tests for `StringArena::text_places` and `get_elem_by_name` text-keyed fast paths.
 //! Covers cache hits, proven `StringId` reuse across young and lazy sweeps, bounds, and fallbacks.
 
+use alloc::string::String;
+
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
 use crate::string::{MAX_CACHED_SHAPE, TextPlaceSlot};
 use crate::value::{ShapeId, StringId, Value};

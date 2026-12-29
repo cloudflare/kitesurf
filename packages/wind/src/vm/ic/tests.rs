@@ -5,6 +5,12 @@
 //! A cache that never fills still returns the right value, so only a count reveals it.
 //! Each source below isolates one reason why a site used to leave the fast path.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+#[cfg(not(feature = "gc_zeal"))]
+use alloc::vec;
+
 use crate::Engine;
 use crate::counters::{Event, total};
 

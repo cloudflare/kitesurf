@@ -5,7 +5,7 @@
 //! Private class members. Each evaluation of a class makes new keys for them, and an object keeps
 //! them in its shape under those keys, where the caches for properties can find them.
 
-use rustc_hash::FxHashSet;
+use crate::collections::FxHashSet;
 
 use super::Vm;
 use super::call::{enter_private, store_pc};

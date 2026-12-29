@@ -4,6 +4,10 @@
 
 //! Verifier and swap edge cases that reject malformed chunks without panicking.
 
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::decode::{instruction_words, jump_target};
 use crate::compiler::bytecode::{

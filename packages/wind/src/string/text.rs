@@ -5,10 +5,13 @@
 //! Strings read in place. Comparing two strings or using one as a property key needs no copy,
 //! and scripts do both far more often than they build new text.
 
-use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::ops::ControlFlow;
-use std::sync::Arc;
+use alloc::borrow::Cow;
+use core::cmp::Ordering;
+use core::ops::ControlFlow;
+use alloc::sync::Arc;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use smallvec::{SmallVec, smallvec};
 
@@ -50,7 +53,7 @@ impl<'a> Text<'a> {
         }
     }
 
-    pub(crate) fn range(self, range: &std::ops::Range<u32>) -> Self {
+    pub(crate) fn range(self, range: &core::ops::Range<u32>) -> Self {
         self.part(range.start, range.end.saturating_sub(range.start))
     }
 
@@ -778,7 +781,7 @@ impl StringArena {
             _ => {}
         }
         match self.text(id)? {
-            Text::Latin1(bytes) if bytes.is_ascii() => std::str::from_utf8(bytes).ok(),
+            Text::Latin1(bytes) if bytes.is_ascii() => core::str::from_utf8(bytes).ok(),
             _ => None,
         }
     }
@@ -1241,6 +1244,7 @@ impl<'a> ChunkCursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn arena_with_samples() -> (StringArena, Vec<StringId>) {
         let mut arena = StringArena::new();

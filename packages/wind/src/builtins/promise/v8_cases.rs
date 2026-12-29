@@ -11,6 +11,10 @@ mod order;
 mod shape;
 mod subclass;
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 struct Case {
     name: &'static str,
     source: &'static str,

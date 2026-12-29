@@ -4,7 +4,8 @@
 
 //! `DateTimeFormat` prototype methods, bound formatting, and range formatting.
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::format;
 
 use super::format::{assemble_parts, local_components};
 use super::temporal::{check_temporal_range, format_temporal_value, temporal_kind};

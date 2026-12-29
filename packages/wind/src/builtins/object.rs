@@ -11,7 +11,7 @@ use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property, set_element, set_property};
-use std::borrow::Cow;
+use alloc::borrow::Cow;
 
 use super::{
     FALSE, R, TRUE, arg, array_len, ctor, err, fresh_object, make_array_owned, proxy, sval,
@@ -24,6 +24,9 @@ pub(crate) const CLOSURE_META_FLAG: u16 = 1 << 14;
 #[rustfmt::skip]
 mod imp {
 use super::*;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::vec::Vec;
 use crate::builtins::meta::{self, MethodSpec};
 use super::keys::{own_keys, own_keys_into, KeyFilter};
 use super::integrity::{

@@ -5,6 +5,9 @@
 use super::*;
 use crate::error::ErrorKind;
 use std::sync::Arc;
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 #[test]
 fn static_strings_cover_empty_and_single_ascii_bytes() {

@@ -5,6 +5,8 @@
 //! Constants stay the same for as long as their chunk does. Those that one collection has marked
 //! are of no interest to the young ones after it, and a large script has very many of them.
 
+use alloc::vec::Vec;
+
 use super::ChunkArena;
 use super::ConstArray;
 use crate::compiler::expr::unwrap_paren;
@@ -153,7 +155,7 @@ impl ChunkArena {
     #[cfg(test)]
     pub(crate) fn visit_marked_constants(&self, visit: &mut impl FnMut(Value)) {
         let new = self.recent.iter().chain(&self.renewed).copied();
-        let new: rustc_hash::FxHashSet<ChunkId> = new.collect();
+        let new: crate::collections::FxHashSet<ChunkId> = new.collect();
         for id in (0..self.len()).map(ChunkId::from_index) {
             let chunk = self.get(id).filter(|_| !new.contains(&id));
             let constants = chunk.map_or(&[][..], |chunk| chunk.constants());
@@ -178,6 +180,8 @@ impl ChunkArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::boxed::Box;
     use crate::compiler::bytecode::{ChunkBody, Opcode, VerifiedChunkBody, encode_abx};
     use crate::vm::Vm;
 

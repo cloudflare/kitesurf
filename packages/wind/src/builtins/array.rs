@@ -13,6 +13,9 @@ mod generic;
 mod iter_slots;
 pub(crate) mod join;
 mod ops;
+use alloc::format;
+use alloc::boxed::Box;
+
 pub(crate) use ops::{entries, iterator_at, iterator_at_kind, iterator_step, keys};
 mod sort_host;
 #[cfg(test)]

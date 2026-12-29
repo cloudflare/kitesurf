@@ -4,6 +4,10 @@
 
 //! Tests for deferred function stubs, snapshots, plans, and lazy-store reuse.
 use std::collections::HashMap;
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 use super::*;
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::ChunkBody;

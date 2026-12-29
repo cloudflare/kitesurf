@@ -21,7 +21,11 @@ mod rope_tests;
 mod slots_tests;
 mod tables;
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::builtins::meta::{

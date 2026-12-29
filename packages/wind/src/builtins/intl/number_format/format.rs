@@ -6,7 +6,10 @@
 //! The other formatters write their numbers in the same way.
 
 use core::cell::OnceCell;
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
 
 use super::super::misc::{PluralOptions, Rules};
 use super::super::parts::{Digits, Parts, digits_of};

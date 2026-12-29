@@ -6,7 +6,7 @@
 //! native stack are both about 1 MiB, so the budget stops well below them. Each stage charges its
 //! shadow bytes since entry plus a fixed estimate for the unreadable native stack at every level.
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 use crate::error::{ErrorKind, JsError};
 
@@ -423,6 +423,7 @@ pub(crate) fn limit_error() -> JsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn guard_stops_recursive_walk_and_resets() {

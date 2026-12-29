@@ -2,6 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::Engine;
 
 /// Evaluates on a small stack, so that a pass that recurses once per alternative overflows it.

@@ -4,8 +4,11 @@
 
 //! ECMA-262 `JSON` parse/stringify, reviver/replacer, and raw JSON support.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::array::is_array_value;
-use std::collections::HashSet;
+use crate::collections::HashSet;
 
 use super::json_codec::{
     Indent, JsonBuf, json_parse_string_with_sources, push_f64_buf, push_i32_buf, type_error,

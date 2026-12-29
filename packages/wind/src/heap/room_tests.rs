@@ -3,6 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 #[cfg(not(feature = "gc_zeal"))]
+use alloc::vec;
+#[cfg(not(feature = "gc_zeal"))]
+use alloc::vec::Vec;
+
+#[cfg(not(feature = "gc_zeal"))]
 use crate::heap::{ElementsKind, Heap, room};
 #[cfg(not(feature = "gc_zeal"))]
 use crate::value::Value;

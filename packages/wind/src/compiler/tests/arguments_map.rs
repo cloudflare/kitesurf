@@ -4,6 +4,10 @@
 
 //! Parameter-mapped `arguments` object selection and semantics.
 
+use alloc::vec;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 use super::compile_source;
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_op};
 use crate::value::ChunkId;

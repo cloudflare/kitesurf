@@ -5,6 +5,11 @@
 //! Regression tests for constant pools over 65535 entries and chunked array keys.
 
 use std::sync::{Mutex, MutexGuard};
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use super::compile_source;
 use crate::atom::AtomTable;

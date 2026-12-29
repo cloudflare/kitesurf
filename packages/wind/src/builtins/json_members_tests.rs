@@ -2,6 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 #[track_caller]
 fn check(cases: &[(&str, &str)]) {
     let mut failures = Vec::new();

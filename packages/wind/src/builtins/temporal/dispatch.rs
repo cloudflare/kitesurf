@@ -6,6 +6,8 @@
 //! A magic value packs the instance tag in the high bits and the field id in
 //! the low six bits, so all accessors share one native and one receiver check.
 
+use alloc::format;
+
 use temporal_rs::Sign;
 use temporal_rs::{
     Duration, Instant, PlainDate, PlainDateTime, PlainMonthDay, PlainTime, PlainYearMonth,

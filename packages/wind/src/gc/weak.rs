@@ -5,6 +5,9 @@
 //! Weak collections, weak references and finalization registries. An entry that a young
 //! collection does not see is old on both sides, so it cannot have to go.
 
+#[cfg(test)]
+use std::thread_local;
+
 use super::mark::{Work, drain};
 use crate::heap::{Edges, Heap, NO_KEY_STRING, payload_index, trim_map};
 use crate::value::{ObjectId, Value};

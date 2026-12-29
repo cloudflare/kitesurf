@@ -5,6 +5,9 @@
 //! `Object.keys`, `values`, `entries` and `assign`. A plain object is listed at once, and the
 //! general path looks every key up again, because a getter or a proxy can change what follows.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};

@@ -4,6 +4,10 @@
 
 use super::*;
 
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::AtomTable;
 use crate::parser::parse_script;
 

@@ -4,6 +4,9 @@
 
 //! Interned property-key and identifier atoms.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use hashbrown::HashTable;
 
 use crate::builtins::number_ops::DIGIT_PAIRS;
@@ -853,6 +856,8 @@ impl AtomTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{format, vec};
+    use alloc::string::ToString;
     use crate::counters::{Event, total};
 
     #[test]

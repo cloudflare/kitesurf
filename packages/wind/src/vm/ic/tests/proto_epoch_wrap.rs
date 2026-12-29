@@ -5,6 +5,8 @@
 //! Cache lookups across 32-bit prototype and object epoch saturation are checked deterministically.
 //! Each test verifies that saturated epochs miss, reset to `1`, and keep reads current.
 
+use alloc::string::String;
+
 use crate::compiler::bytecode::IcKind;
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;

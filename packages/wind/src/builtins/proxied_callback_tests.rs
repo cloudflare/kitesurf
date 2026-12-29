@@ -4,6 +4,8 @@
 
 //! A proxy of a function is a function. Pages wrap callbacks this way to watch or limit calls.
 
+use alloc::format;
+
 use crate::Engine;
 
 #[test]

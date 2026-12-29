@@ -5,6 +5,10 @@
 //! `instanceof` in the interpreter loop has to notice whatever can change the answer, even
 //! after the same site has seen the same function many times.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+
 use crate::counters::{Event, total};
 use crate::value::Value;
 use crate::{Engine, eval_fresh};

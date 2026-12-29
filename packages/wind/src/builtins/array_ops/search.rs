@@ -597,6 +597,7 @@ fn find_f64<const REV: bool>(slice: &[f64], needle: f64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn packed_values_matches_mixed_int_and_float_boxes() {

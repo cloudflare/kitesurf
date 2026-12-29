@@ -36,8 +36,12 @@ use crate::realm::{Intrinsics, Realm};
 use crate::value::{ChunkId, Value};
 use crate::SmallMap;
 use crate::vm::{Vm, get_property};
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
+use crate::collections::{FxHashMap, FxHashSet};
+use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 type Res<T> = Result<T, JsError>;
 
 pub(super) const HOST_STRIDE: u32 = 1 << 16;

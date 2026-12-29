@@ -5,6 +5,10 @@
 //! A condition jumps without computing a value, and must decide the same as its value does.
 
 use super::*;
+use alloc::{format, vec};
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::{Opcode, decode_op};
 
 /// Records every operand that is evaluated, so that a condition cannot skip or repeat one.

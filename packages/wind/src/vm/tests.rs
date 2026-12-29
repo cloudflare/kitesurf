@@ -4,6 +4,10 @@
 
 //! Register VM unit tests: frames, dispatch, calls, ICs, upvalues, exceptions, GC.
 
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::{
     encode_abc, encode_abci, encode_abx, ChunkBody, ChunkFlags, ExceptionHandler, ExtOp, IcKind,
     Opcode, PrimKind, UpvalueDesc, VerifiedChunkBody,

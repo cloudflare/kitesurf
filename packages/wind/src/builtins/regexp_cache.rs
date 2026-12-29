@@ -4,10 +4,16 @@
 
 //! ECMA-262 RegExp compilation, bounded literal caches, and UTF-16-safe matching.
 
-use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::ops::Range;
-use std::rc::Rc;
+use core::cell::{Cell, RefCell};
+use alloc::collections::VecDeque;
+use core::ops::Range;
+use alloc::rc::Rc;
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+#[cfg(test)]
+use std::thread_local;
 
 use smallvec::SmallVec;
 

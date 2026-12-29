@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use std::ops::Range;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::builtins::regexp_cache::{CompiledRegExp, RegExpMatch, Steps};
 use crate::heap::Heap;

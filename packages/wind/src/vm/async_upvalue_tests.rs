@@ -4,6 +4,8 @@
 
 //! Regression tests for upvalues captured by suspended async functions and generators.
 
+use alloc::string::String;
+
 use crate::builtins::promise::drain_microtasks;
 use crate::realm::Realm;
 use crate::vm::ops;

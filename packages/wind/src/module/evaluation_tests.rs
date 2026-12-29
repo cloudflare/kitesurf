@@ -4,6 +4,9 @@
 
 //! Dynamic import settlement: recorded errors, single evaluation, and host access.
 
+use alloc::format;
+use alloc::string::String;
+
 use super::runtime::{ImportProgress, ModuleRuntime};
 use super::runtime_tests::{Loader, TestHost, as_text, drive, realm, run_module};
 use crate::builtins::promise::drain_microtasks;

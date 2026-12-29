@@ -500,6 +500,9 @@ pub(super) fn scope_op(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::error::ErrorKind;
     use crate::eval_fresh;
 

@@ -4,6 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use alloc::vec;
 
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
 use crate::counters::{Event, total};

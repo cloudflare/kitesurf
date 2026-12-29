@@ -6,6 +6,7 @@
 //! The counts are per thread because the test harness runs tests in parallel.
 
 use core::cell::Cell;
+use std::thread_local;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event {

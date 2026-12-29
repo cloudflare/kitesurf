@@ -6,6 +6,8 @@
 //! a key is only found when both agree on every representation of its value.
 
 use core::hash::{Hash, Hasher};
+#[cfg(test)]
+use std::thread_local;
 
 use crate::hash::{
     SeededHasher, U32_ODD_HALVES, U32_SECRET0, U32_SECRET1, hash_u32, hash_u32_keyed,
@@ -216,6 +218,8 @@ mod tests {
     use crate::value::StringId;
 
     use super::*;
+    use alloc::format;
+    use alloc::vec::Vec;
     use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};
 
     fn latin1_id(heap: &mut Heap, text: &str) -> Value {

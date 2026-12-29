@@ -4,6 +4,8 @@
 
 //! `Temporal.Instant` builtin.
 
+use alloc::string::ToString;
+
 use temporal_rs::Instant;
 
 use crate::builtins::{R, arg, err, to_num};

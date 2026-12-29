@@ -33,6 +33,12 @@ pub(crate) mod upval_slab;
 #[cfg(test)]
 mod tests;
 
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+#[cfg(test)]
+use std::thread_local;
+
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
 pub use data::{
     ArgumentsData, ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
@@ -62,7 +68,7 @@ pub use header::{
 pub(crate) use header::{FLAG_CLEAN, FLAG_INLINE_UPVALS, FLAG_SHARED_ELEMENTS, FLAG_VAR_OBJECT};
 
 use crate::bigint::BigInt;
-use rustc_hash::FxHashMap;
+use crate::collections::FxHashMap;
 
 use crate::atom::Atom;
 use crate::gc::RootStack;

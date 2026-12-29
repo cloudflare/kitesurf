@@ -4,6 +4,8 @@
 
 //! Direct serializer for a `JSON.stringify` replacer array (the property list).
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::buf::JsonBuf;

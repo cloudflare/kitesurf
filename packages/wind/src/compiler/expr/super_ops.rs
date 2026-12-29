@@ -4,6 +4,8 @@
 
 //! `super` operations, function name inference, and shared call helpers.
 
+use alloc::boxed::Box;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;

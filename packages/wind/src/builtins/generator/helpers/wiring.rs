@@ -4,6 +4,8 @@
 
 //! Wiring for iterator helper objects, prototypes, and generator method tables.
 
+use alloc::{format, vec};
+
 use crate::builtins::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
 use crate::builtins::object::{define_accessor, define_data, get_global, set_function_meta};
 use crate::builtins::prelude::{CaptureMode, PreludeOutput, PreludeSpec};

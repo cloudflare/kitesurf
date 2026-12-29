@@ -5,6 +5,10 @@
 //! When the host hears about rejections. Each event carries the number of entries in `log`,
 //! which shows the turn it arrived in relative to the jobs around it.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::builtins::promise::drain_microtasks;
 use crate::host::{HostHooks, RejectionOp};
 use crate::realm::Realm;

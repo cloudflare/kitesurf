@@ -5,6 +5,9 @@
 //! Completion values of script and direct eval code, which `eval` and `Runtime.evaluate` return,
 //! cross-checked against the Test262 `cptn-*` cases for each statement kind.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use crate::eval_fresh;
 
 #[track_caller]

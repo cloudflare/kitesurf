@@ -4,6 +4,9 @@
 
 //! ES2025 syntax coverage, cover grammar, early errors, and depth controls.
 
+use alloc::format;
+use alloc::string::String;
+
 use super::super::ast::{ExprKind, StmtKind};
 use super::{parse_err, parse_module_err, parse_ok, parse_program};
 

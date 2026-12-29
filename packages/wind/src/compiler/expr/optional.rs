@@ -244,6 +244,8 @@ impl Compiler<'_> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+
     use crate::eval_fresh;
 
     fn check(setup: &str, cases: &[(&str, &str)]) {

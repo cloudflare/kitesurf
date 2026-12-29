@@ -4,6 +4,8 @@
 
 //! Labeled statement lowering.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;

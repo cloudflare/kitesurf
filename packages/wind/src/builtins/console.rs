@@ -4,6 +4,8 @@
 
 //! Minimal `console` methods and the `print` global for standalone evaluation.
 
+use alloc::string::String;
+
 use super::object::{define_data, set_function_meta};
 use super::{R, fresh_object, global_fn, sval, to_text};
 use crate::atom::Atom;
@@ -120,6 +122,11 @@ pub fn install_console_builtins(vm: &mut Vm) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     #[test]
     fn console_keeps_its_own_empty_prototype() {
         let source = "const proto = Object.getPrototypeOf(console); \

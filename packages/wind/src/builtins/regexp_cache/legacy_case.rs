@@ -5,6 +5,8 @@
 //! Classes under the `i` flag without `u` or `v`. regress folds them as if `u` was set, where the
 //! long s and the Kelvin sign equal `s` and `k`, so `/[\W_]/i` matched both of those letters.
 
+use alloc::vec::Vec;
+
 use super::hex_value;
 
 fn is(point: Option<&u32>, ascii: u8) -> bool {

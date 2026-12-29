@@ -6,6 +6,8 @@
 //! over an array has no iterator at all: it keeps a position where others keep an object.
 
 use core::num::NonZeroI32;
+#[cfg(feature = "gc_zeal")]
+use alloc::vec;
 
 use super::resume::Step;
 use super::*;

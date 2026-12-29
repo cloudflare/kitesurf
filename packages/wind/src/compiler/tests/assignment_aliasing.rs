@@ -4,6 +4,9 @@
 
 //! Assignment destination aliasing regressions.
 
+use alloc::{format, vec};
+use alloc::vec::Vec;
+
 use super::compile_source;
 use crate::compiler::bytecode::{
     ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,

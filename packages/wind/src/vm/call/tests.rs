@@ -6,6 +6,11 @@
 //! Kept out of `call.rs` so the dispatch module stays below the file line limit.
 
 use super::*;
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::{Opcode, VerifiedChunkBody, encode_abc, encode_abx};
 use crate::host::HostHandle;

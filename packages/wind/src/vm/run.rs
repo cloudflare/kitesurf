@@ -5,6 +5,9 @@
 //! Script evaluation, host-to-JS call entrypoints, and unwind-safe run guards.
 //! Keeps trampoline execution and panic cleanup isolated from `Vm` state layout.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::{SourceText, source_text_from_string};
 use crate::error::JsError;
 use crate::host::HostHooks;

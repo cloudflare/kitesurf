@@ -5,6 +5,8 @@
 //! Async generators: the frame of a generator plus the queue of calls that wait for it.
 //! The first request belongs to the running body, and settling it is what a `yield` does.
 
+use alloc::vec::Vec;
+
 use super::gen_impl::*;
 use super::*;
 use crate::builtins::promise::{

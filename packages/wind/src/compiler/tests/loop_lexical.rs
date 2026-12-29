@@ -4,6 +4,9 @@
 
 //! Per-iteration lexical environments for `for-in` and classic `for` loops.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use super::compile_source;
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_op};

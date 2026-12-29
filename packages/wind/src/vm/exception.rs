@@ -4,6 +4,8 @@
 
 //! Exception handler lookup, frame unwinding, and finally completion state.
 
+use alloc::string::String;
+
 use crate::builtins::number_ops::number_to_string;
 use crate::compiler::bytecode::{ChunkBody, ExceptionHandler};
 use crate::error::{ErrorKind, JsError, push_i64, push_u64};
@@ -720,6 +722,9 @@ pub(crate) fn pop_cold_frame(vm: &mut Vm, _frame_index: usize, has_cold: bool, c
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use super::{raise_error, thrown_to_error, OpResult, Vm};
     use crate::atom::Atom;
     use crate::error::{ErrorKind, JsError};

@@ -415,6 +415,9 @@ fn push_apply_arguments_fast_body(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedR
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::counters::{Event, total};
     use crate::compiler::bytecode::{ExtOp, Opcode, SPREAD_TAIL_MODE, decode_a, decode_op};
     use crate::compiler::instruction_words;

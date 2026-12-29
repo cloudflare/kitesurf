@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::vec::Vec;
+
 use super::super::{JsStringData, Pending, StringArena};
 use super::super::text::Text;
 use crate::value::{StringId, Value};

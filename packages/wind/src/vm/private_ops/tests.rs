@@ -6,6 +6,9 @@
 //! counts show the first, and objects of other classes with equal names the second.
 
 use std::cell::RefCell;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::Engine;
 use crate::atom::Atom;

@@ -4,6 +4,8 @@
 
 //! Annex B block-level function declarations and switch lexical scoping.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::Ctx;

@@ -5,7 +5,7 @@
 //! The microtask queue. Promise jobs are records rather than closures, but they wait in the
 //! same queue as `queueMicrotask` callbacks, because their order is visible to the page.
 
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
 
 use crate::builtins::object::is_callable;
 use crate::builtins::{Host, R, arg, err, with_roots};
@@ -718,6 +718,8 @@ impl MicrotaskQueue {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::drain_microtasks;
     use crate::realm::Realm;
     use crate::DefaultHost;

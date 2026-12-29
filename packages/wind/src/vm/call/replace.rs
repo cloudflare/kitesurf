@@ -2,7 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use std::ops::Range;
+use core::ops::Range;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::error::{ErrorKind, JsError};

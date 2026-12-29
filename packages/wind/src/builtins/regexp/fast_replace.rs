@@ -5,6 +5,8 @@
 //! Streams cached simple `RegExp` replacements into a stack buffer without allocating a RegExp.
 //! Unsupported patterns and fuel exhaustion return `Value::EMPTY` for the slow path to handle.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::ascii_scan::{FastAsciiClass, is_digit, is_word};
@@ -540,6 +542,8 @@ pub(super) fn replace_cached_shortcut(
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::counters::{Event, total};
 
     fn eval_finite(source: &str) -> String {

@@ -4,6 +4,8 @@
 
 //! Explicit Resource Management lowering: `using` and `await using`.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ASYNC_DISPOSE, SYMBOL_DISPOSE};
 use crate::compiler::bytecode::*;
@@ -740,6 +742,9 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+
     use crate::eval_fresh;
 
     fn run(source: &str) -> String {

@@ -4,6 +4,10 @@
 
 //! A `var` without an initializer starts as `undefined`, whatever its register held before.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 fn check(rows: &[(&str, &str)]) {
     for (source, expected) in rows {
         let actual = crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));

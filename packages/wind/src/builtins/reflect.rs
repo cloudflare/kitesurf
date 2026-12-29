@@ -4,6 +4,9 @@
 
 //! ECMAScript `Reflect` builtins and shared object internal-method helpers.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
@@ -443,6 +446,7 @@ pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 mod tests {
     #[cfg(feature = "gc_zeal")]
     use super::*;
+    use alloc::format;
 
     #[test]
     fn reflect_set_negative_controls_return_false_without_mutating() {

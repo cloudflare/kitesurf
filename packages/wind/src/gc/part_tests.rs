@@ -5,6 +5,8 @@
 //! Large containers, of which a young collection only reads the parts that were written to. The
 //! checks in `check` read all others. The gc_zeal build would take minutes to fill them.
 
+use alloc::format;
+
 use super::young_tests::{engine, run};
 
 /// Fills the container of `setup`, makes it old, and stores a young value for each `$` in

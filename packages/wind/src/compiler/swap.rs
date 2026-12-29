@@ -4,6 +4,10 @@
 
 //! Deterministic binary codec and eviction/restore for `ChunkBody` code swapping.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::decode::instruction_words;
 use crate::compiler::bytecode::*;
@@ -905,6 +909,7 @@ pub(crate) fn evict_chunk_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     struct RefuseStore {
         min: usize,

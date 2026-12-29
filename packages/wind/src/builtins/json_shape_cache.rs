@@ -5,6 +5,8 @@
 //! Fixed-size shape prediction cache for repeated objects during `JSON.parse`.
 //! Matches raw unescaped ASCII key slices directly against `AtomTable` entries.
 
+use alloc::boxed::Box;
+
 use crate::atom::{Atom, AtomTable};
 use crate::heap::SlabClass;
 use crate::value::{ShapeId, Value};

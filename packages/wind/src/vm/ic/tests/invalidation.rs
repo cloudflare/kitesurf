@@ -5,6 +5,8 @@
 //! Every cached read is compared with `Reflect.get`, which never consults an inline cache.
 //! The matrix crosses each kind of cached site with each way a prototype can change.
 
+use alloc::format;
+
 /// Compiles a fresh site per case, because a site that already went megamorphic hides bugs
 /// in the earlier states.
 const HARNESS: &str = r#"

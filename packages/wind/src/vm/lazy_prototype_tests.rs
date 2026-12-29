@@ -5,6 +5,9 @@
 //! A function creates its `prototype` when something first looks for it. No script may be able
 //! to tell, whichever way it looks.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use crate::Engine;
 
 fn check(source: &str) {

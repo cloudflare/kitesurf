@@ -4,6 +4,11 @@
 
 //! Side-effect-free text for values in error messages, matching V8's wording.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::number_ops::number_to_string;
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};

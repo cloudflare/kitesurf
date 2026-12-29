@@ -4,6 +4,9 @@
 
 //! Declaration-scope early errors, checked as each construct closes.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::small_map::{SmallMap, SmallSet};
@@ -196,7 +199,7 @@ impl VarScopeTracker {
             && let Some(child) = self.frames.pop()
             && let Some(parent) = self.frames.last_mut()
         {
-            *parent = std::mem::replace(parent, VarBucket::Empty).merge(child);
+            *parent = core::mem::replace(parent, VarBucket::Empty).merge(child);
         }
     }
 

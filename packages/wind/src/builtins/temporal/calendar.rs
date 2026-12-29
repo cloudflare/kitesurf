@@ -5,6 +5,8 @@
 //! Calendar identifier parsing and `PrepareCalendarFields` helpers.
 
 use core::str::FromStr;
+use alloc::format;
+use alloc::string::String;
 
 use temporal_rs::fields::{CalendarFields, YearMonthCalendarFields};
 use temporal_rs::partial::PartialTime;

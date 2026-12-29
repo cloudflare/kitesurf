@@ -5,6 +5,8 @@
 //! Two equal worlds see the same changes. A cached site reads or writes one of them, and
 //! `Reflect` the other, because it never consults an inline cache.
 
+use alloc::format;
+
 use crate::Engine;
 use crate::counters::{Event, total};
 use crate::heap::ElementsKind;

@@ -4,6 +4,8 @@
 
 //! Class field, static-entry, metadata, and constructor bytecode helpers.
 
+use alloc::string::String;
+
 use crate::atom::Atom;
 use crate::builtins::object::parse_index_string;
 use crate::compiler::bytecode::*;
@@ -579,6 +581,9 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     fn run(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

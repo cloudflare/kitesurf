@@ -5,6 +5,9 @@
 //! Property descriptors in the form of objects. Reading one looks up six names, most of which
 //! neither the object nor its prototypes have.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+
 use crate::atom::Atom;
 use crate::builtins::describe::value_text;
 use crate::builtins::reflect::{object_get, object_has};
@@ -765,6 +768,8 @@ pub(super) fn entry_object(vm: &mut Vm, entry: OwnEntry) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

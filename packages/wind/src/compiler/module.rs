@@ -6,6 +6,9 @@
 
 const MAX_FOLD_DEPTH: u32 = 512;
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -250,7 +253,7 @@ pub(crate) fn module_root_bindings(
         &mut functions,
     )
     .map_err(JsError::into_inner)?;
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = crate::collections::FxHashSet::default();
     Ok(decls
         .into_iter()
         .filter(|(atom, _)| seen.insert(*atom))

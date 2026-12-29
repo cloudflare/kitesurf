@@ -2,6 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::AtomTable;
 use crate::builtins::json_codec::json_parse_into_heap;
 use crate::heap::Heap;

@@ -5,6 +5,8 @@
 //! `instanceof` with a function that has nothing unusual about it, so that only the walk up the
 //! prototype chain is left. Everything else goes to `ops::instance_of`.
 
+use alloc::boxed::Box;
+
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_HAS_INSTANCE;
 use crate::compiler::bytecode::entry::TrivialTag;

@@ -5,9 +5,10 @@
 //! What is certain about the locals of a function without inner functions and `eval`. Nothing
 //! else can reach them, so its own source shows every value they can hold.
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
 
-use rustc_hash::FxHashMap;
+use crate::collections::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;

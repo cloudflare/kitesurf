@@ -5,6 +5,9 @@
 //! Focused Miri baseline tests covering Wind's unsafe sites across x86_64 and i686.
 //! Forced cell/register moves and deep runtime transitions live in `miri_tests::stress*`.
 
+use alloc::vec;
+use alloc::string::String;
+
 use crate::atom::AtomTable;
 use crate::parser::{parse_module, parse_script};
 use crate::{Cold, Engine};

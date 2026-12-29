@@ -5,6 +5,8 @@
 //! What a burst of garbage leaves behind. These tests count the room in all lists of the heap, as
 //! the bytes that are alive say nothing about it. The gc_zeal build never has any garbage.
 
+use alloc::format;
+
 use crate::builtins::promise::drain_microtasks;
 use crate::heap::PromiseData;
 use crate::host::HostHandle;

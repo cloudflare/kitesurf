@@ -4,6 +4,8 @@
 
 //! Constant-array checks for bytecode verification.
 
+use alloc::string::String;
+
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{

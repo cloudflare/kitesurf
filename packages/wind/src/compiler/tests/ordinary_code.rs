@@ -5,6 +5,10 @@
 //! Code without much arithmetic must not get longer for the sake of numeric code. These are the
 //! loops of the small benchmarks and the methods that object-oriented programs call most.
 
+use alloc::{format, vec};
+use alloc::string::String;
+use std::println;
+
 use super::numeric_code::{ALL_ON, assert_round, body_named, ops_in};
 use super::{compile_source, instruction_words};
 use crate::compiler::bytecode::{

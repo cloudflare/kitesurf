@@ -8,6 +8,10 @@ mod format;
 mod methods;
 mod temporal;
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+
 use self::format::{date_digits, zone_offset_minutes};
 pub(super) use self::methods::to_locale_string;
 use self::methods::{
@@ -480,6 +484,8 @@ pub(super) fn install(vm: &mut Vm, intl: Value) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::eval_fresh;
     fn eval(source: &str) -> String {
         eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))

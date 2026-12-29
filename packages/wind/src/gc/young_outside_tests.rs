@@ -5,6 +5,9 @@
 //! Old objects that get young values in properties outside their cell. Those lie in a buffer that
 //! the collector only reads with its owner, so every way to write one has to report the owner.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use super::young_tests::{ZEAL, engine, run};
 use crate::counters::{Event, total};
 

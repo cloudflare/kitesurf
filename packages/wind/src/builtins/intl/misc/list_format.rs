@@ -4,6 +4,8 @@
 
 //! `Intl.ListFormat` formatting, parts, and resolved options.
 
+use alloc::string::String;
+
 use super::super::formatter::{choice, fields, locale_matcher};
 use super::super::parts::Parts;
 use super::super::{

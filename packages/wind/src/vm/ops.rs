@@ -24,7 +24,10 @@ pub(crate) use to_primitive_fast::{
 };
 
 use crate::bigint::BigInt;
-use std::cmp::Ordering;
+use core::cmp::Ordering;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Res<T> = Result<T, JsError>;

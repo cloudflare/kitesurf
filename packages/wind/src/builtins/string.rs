@@ -8,6 +8,8 @@ pub(crate) mod extra;
 pub(crate) mod replace;
 pub(crate) mod search;
 
+use alloc::format;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -762,6 +764,8 @@ impl Iterator for MatchStarts {
 
 #[cfg(test)]
 pub(super) mod test_util {
+    use alloc::string::String;
+
     use crate::error::{ErrorKind, JsError};
     use crate::realm::Realm;
     use crate::value::{StringId, Value};
@@ -818,6 +822,8 @@ pub(super) mod test_util {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
+
     use super::test_util::{TestEnv, err_kind};
     use crate::error::ErrorKind;
 

@@ -652,6 +652,8 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use crate::{DefaultHost, Engine, eval_fresh};
 
     fn check(cases: &[(&str, &str)]) {

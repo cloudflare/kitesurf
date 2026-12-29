@@ -23,6 +23,8 @@ mod spans;
 mod verified;
 
 include!("bytecode/exports.rs");
+use alloc::boxed::Box;
+
 pub(crate) use arena::trim_list;
 pub use arena::{ChunkArena, ChunkMark, CodeStats};
 pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};

@@ -4,6 +4,8 @@
 
 //! Slots for values that the host keeps alive, released without a search.
 
+use alloc::vec::Vec;
+
 use crate::value::Value;
 
 /// Values that the host keeps alive. Each has a slot, so the host can release it without a search.

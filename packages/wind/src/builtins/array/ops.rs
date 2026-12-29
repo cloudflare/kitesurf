@@ -4,6 +4,9 @@
 
 //! Join formatting, splice and sort, searching, ES2023 copies, and iterators.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use super::array_ops::{DenseHit, IndexEqMode};
 use super::sort_host::{collect_sortable, sort_defined_values, sort_generic};
 use super::*;

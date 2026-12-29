@@ -5,6 +5,10 @@
 //! New text put together from pieces. Every piece goes straight into its place, because most
 //! results are so short that one temporary string costs more than all the copying.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use smallvec::{SmallVec, smallvec};
 
 use super::ascii::{JsStringData, SHORT};

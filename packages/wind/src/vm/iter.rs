@@ -157,6 +157,9 @@ mod gen_step;
 
 #[rustfmt::skip] mod gen_impl {
 use super::*;
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 const HIDDEN_ASYNC_PROTO: &str = "__ks_async_gen_proto";
 

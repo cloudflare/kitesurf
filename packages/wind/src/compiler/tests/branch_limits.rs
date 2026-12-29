@@ -5,6 +5,9 @@
 //! Deep-input compiler tests for analysis walkers, upvalue closes, and jump expansion.
 
 use std::thread;
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::ToString;
 
 use crate::atom::Atom;
 use crate::atom::AtomTable;

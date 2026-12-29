@@ -535,6 +535,8 @@ pub(crate) fn return_iter_result(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Iter
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use crate::eval_fresh;
 
     #[test]

@@ -9,6 +9,9 @@
 #[path = "../intl/collator.rs"]
 pub(crate) mod collator;
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, get_global, own_entry, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;

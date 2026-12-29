@@ -5,6 +5,9 @@
 //! In-loop built-in subclass construction and lightweight native constructor shims.
 //! These paths avoid building temporary `new_target_context` dictionaries on hot calls.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::Entry;
 use crate::error::JsError;

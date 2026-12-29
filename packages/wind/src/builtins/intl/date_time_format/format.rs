@@ -4,7 +4,10 @@
 
 //! Date and time part assembly and localized field values.
 
-use std::borrow::Cow;
+use alloc::borrow::{Cow, ToOwned};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use super::temporal::convert_calendar_parts;
 use super::{Config, DateParts};

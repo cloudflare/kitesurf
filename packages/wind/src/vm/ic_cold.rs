@@ -947,6 +947,9 @@ pub(crate) fn set_prop_ic(
 #[cfg(test)]
 mod tests {
     /// Runs `body` for every ordered pair of ways to build `{ p: 1, q: 2 }`.
+    use alloc::format;
+    use alloc::string::String;
+
     fn for_each_pair(body: &str) -> String {
         let source = format!(
             "(() => {{ 'use strict'; \

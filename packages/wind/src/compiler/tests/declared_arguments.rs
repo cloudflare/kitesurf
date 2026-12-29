@@ -5,6 +5,8 @@
 //! Functions that declare a variable, function or parameter called `arguments`. Only some of
 //! these declarations replace the object of the call.
 
+use alloc::format;
+
 fn check(cases: &[(&str, &str)]) {
     for (source, expected) in cases {
         assert_eq!(super::eval_both(source), *expected, "{source}");

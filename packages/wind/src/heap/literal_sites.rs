@@ -5,7 +5,10 @@
 //! Per-site slab-class learning for `Opcode::NewObject` literals with constant bytecode.
 //! Settled classes live in a bounded 2-way table on `Heap` instead of patching code.
 
-use rustc_hash::FxHashMap;
+use alloc::vec;
+use alloc::boxed::Box;
+
+use crate::collections::FxHashMap;
 
 use super::{Heap, SLAB_CLASSES, SlabClass};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
@@ -309,6 +312,8 @@ pub(crate) fn drop_dead_literal_chunks(heap: &mut Heap, is_live: impl Fn(ChunkId
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::vec::Vec;
     use crate::compiler::bytecode::{Opcode, decode_bx, decode_op};
     use crate::{DefaultHost, Engine};
 

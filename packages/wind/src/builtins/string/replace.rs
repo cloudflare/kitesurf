@@ -5,6 +5,8 @@
 //! `replace` and `replaceAll` for a pattern that is text. A plain search needs no regular
 //! expression, and the parts of the result are copied directly from where they are.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::string_ops;

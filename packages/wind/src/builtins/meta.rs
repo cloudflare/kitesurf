@@ -5,7 +5,10 @@
 //! Builtin function metadata, property attributes, and install-phase helpers.
 
 use core::cmp::Ordering;
-use std::cell::Cell;
+use core::cell::Cell;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
 
 use crate::atom::Atom;
 use crate::error::ErrorKind;

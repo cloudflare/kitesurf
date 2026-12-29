@@ -5,6 +5,9 @@
 //! Fast-scan constant numeric array literals straight from source bytes.
 //! Falls back to the normal parser without mutating state on any mismatch.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use super::super::ast::{ArrayElem, ExprId, ExprKind};
 use super::super::Parser;
 use crate::compiler::bytecode::{CONST_ARRAY_MIN_LEN, ConstArray};
@@ -403,6 +406,7 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
     use crate::atom::AtomTable;
     use crate::error::ErrorKind;
     use crate::heap::ElementsKind;

@@ -4,6 +4,8 @@
 
 //! Primary expressions: literals, arrays, templates, `new`, `import`, functions.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::super::ast::{ArrayElem, ExprId, ExprKind, TemplatePart, TemplateQuasi};
@@ -201,7 +203,7 @@ impl Parser<'_> {
                 clean.push(b);
             }
         }
-        let clean_str = std::str::from_utf8(&clean).unwrap_or("0");
+        let clean_str = core::str::from_utf8(&clean).unwrap_or("0");
         let id = self.arena.intern_str(clean_str)?;
         Ok(self.arena.push_expr(ExprKind::BigInt(id), span))
     }

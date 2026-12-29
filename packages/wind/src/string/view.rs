@@ -2,7 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use super::{JsStringData, STATIC_LATIN1, StringArena, ascii, invalid_string_length};
 use crate::builtins::regexp_cache::{advance_string_index, is_high_surrogate, is_low_surrogate};
@@ -222,7 +224,7 @@ impl StringArena {
             compound: crate::heap::bits::BitSet::default(),
             shared: SharedSlots::default(),
             view: ViewCache::default(),
-            literals: rustc_hash::FxHashMap::default(),
+            literals: crate::collections::FxHashMap::default(),
             short_cache: super::short_cache::ShortCacheSlot::default(),
             text_places: super::text_places::TextPlaceSlot::empty(),
             call_limit: 0,
@@ -754,6 +756,8 @@ impl StringArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{format, vec};
+    use alloc::borrow::ToOwned;
     use crate::string::Text;
 
     fn latin1(arena: &mut StringArena, id: StringId) -> Option<&[u8]> {

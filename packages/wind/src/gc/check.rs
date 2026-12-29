@@ -5,7 +5,9 @@
 //! Test builds look at the whole heap around every young collection. A write that the collector
 //! did not hear about then fails the test that made it, and not some later one.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use alloc::vec::Vec;
+
+use crate::collections::{FxHashMap, FxHashSet};
 
 use crate::heap::bits::BitSet;
 use crate::heap::{Edges, FLAG_CLEAN, Heap, ObjectKind, Trace, payload_index};

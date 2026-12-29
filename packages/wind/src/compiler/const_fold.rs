@@ -338,6 +338,9 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::error::ErrorKind;
 
     fn eval(source: &str) -> String {

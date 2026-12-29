@@ -5,6 +5,9 @@
 //! Differential tests proving `PowerSortMachine` matches `power_sort_values`
 //! comparison-for-comparison.
 
+use alloc::{format, vec};
+use alloc::vec::Vec;
+
 use super::{MAX_RETAINED_TEMP, PowerSortMachine};
 use crate::builtins::sort::power_sort_values;
 use crate::value::Value;

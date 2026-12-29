@@ -7,9 +7,11 @@
 mod early_functions;
 mod patterns;
 
+use alloc::vec::Vec;
+
 pub(crate) use patterns::reads_class_name_early;
 
-use rustc_hash::FxHashMap;
+use crate::collections::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::small_map::SmallMap;

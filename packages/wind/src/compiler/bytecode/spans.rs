@@ -5,6 +5,9 @@
 //! Where the instructions of a function are in the source. Only errors ask for it, but as a plain
 //! list it takes twice as much memory as the code. The compiler packs it when a function is done.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::error::Span;
 
 /// A search decodes at most this many runs. Most functions have fewer, and need no index.

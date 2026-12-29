@@ -4,7 +4,12 @@
 
 //! ES module items: `import` and `export` declarations and import attributes.
 
-use rustc_hash::FxHashSet;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::collections::FxHashSet;
 use smallvec::SmallVec;
 
 use super::decl_scope::FEW_NAMES;
@@ -750,6 +755,7 @@ impl Parser<'_> {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+    use alloc::vec;
     use crate::builtins::sval;
     use crate::error::{ErrorKind, JsError as CoreError};
     use crate::module::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
@@ -757,7 +763,7 @@ mod runtime_tests {
     use crate::value::Value;
     use crate::vm::ops::to_string_value_with_host;
     use crate::vm::{Vm, get_property, own_enumerable_keys, set_property};
-    use rustc_hash::FxHashMap;
+    use crate::collections::FxHashMap;
 
     type Res<T> = Result<T, CoreError>;
 

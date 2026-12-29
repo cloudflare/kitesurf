@@ -5,6 +5,9 @@
 //! Every shortcut has to give what the general path gives, so most cases run on an object with a
 //! shape and on one without.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::Engine;
 use crate::counters::{Event, total};
 use crate::value::ShapeId;

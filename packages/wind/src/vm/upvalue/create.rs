@@ -6,6 +6,9 @@
 
 #[cfg(not(feature = "gc_zeal"))]
 use core::num::NonZeroU32;
+use alloc::vec::Vec;
+#[cfg(feature = "gc_zeal")]
+use alloc::vec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, decode_bx};

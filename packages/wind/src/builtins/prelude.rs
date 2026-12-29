@@ -4,6 +4,8 @@
 
 //! Declarative loader for JavaScript builtin preludes that compile on first use.
 
+use alloc::vec::Vec;
+
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
 use crate::value::Value;

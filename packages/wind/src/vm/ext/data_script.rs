@@ -5,6 +5,9 @@
 //! Direct evaluation of large single-binding JSON data scripts without building an AST or chunk.
 //! Large object/array literal scripts otherwise keep AST, source copies, and bytecode live at once.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_js_literal;
 use crate::error::{ErrorKind, JsError};

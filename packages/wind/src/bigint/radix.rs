@@ -4,6 +4,11 @@
 
 //! Radix parsing, formatting, and division helpers.
 
+use alloc::vec;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::{BigIntOverflow, BigUint, MAX_BIGINT_BITS, check_bits};
 use crate::string::MAX_STRING_UNITS;
 

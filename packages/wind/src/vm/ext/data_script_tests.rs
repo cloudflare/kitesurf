@@ -6,6 +6,8 @@
 //! Every case verifies compiled-chunk parity to confirm whether the fast path or compiler ran.
 
 use core::fmt::Write;
+use alloc::format;
+use alloc::string::{String, ToString};
 
 use super::MIN_DATA_SCRIPT_BYTES;
 use crate::Engine;

@@ -4,6 +4,8 @@
 
 //! Iterative lowering for long binary, logical, and member chains.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::ExtOp;

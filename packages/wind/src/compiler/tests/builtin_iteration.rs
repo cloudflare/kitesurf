@@ -4,6 +4,9 @@
 
 //! Loops and patterns over built-in iterators, which skip the calls a page could observe.
 
+use alloc::format;
+use alloc::string::ToString;
+
 fn check(cases: &[(&str, &str)]) {
     for (body, expected) in cases {
         let source = format!("const log = []; {body}; log.join()");

@@ -4,6 +4,8 @@
 
 //! Expression dispatch, destination-driven operands, and binary fusion.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::dynamic_scope::dynamic_error;

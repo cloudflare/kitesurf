@@ -5,6 +5,9 @@
 //! Functions that a built-in calls once per element. A typical one is so short that checking
 //! it before every call costs more than running it, so the built-in checks it once.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::builtins::function::FLAG_BOUND;

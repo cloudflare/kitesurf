@@ -4,6 +4,11 @@
 
 //! `Intl.DurationFormat` constructor, formatting, and resolved options.
 
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::super::formatter::{self, fields, word};
 use super::super::misc::{DURATION_UNITS, duration_fractional_text, duration_values, list_parts};
 use super::super::parts::{Parts, TaggedParts};

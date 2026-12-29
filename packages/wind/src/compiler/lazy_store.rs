@@ -4,7 +4,10 @@
 
 //! Deferred function compilation: per-VM lazy entries, stub chunks, and compilation.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
@@ -185,7 +188,7 @@ pub(crate) fn with_vm_store<R>(
     vm: &mut crate::vm::Vm,
     run: impl FnOnce(&mut crate::vm::Vm, &mut LazyStore) -> R,
 ) -> R {
-    let mut store = std::mem::take(&mut vm.lazy_store);
+    let mut store = core::mem::take(&mut vm.lazy_store);
     let result = run(vm, &mut store);
     vm.lazy_store = store;
     result
@@ -280,7 +283,7 @@ pub(crate) fn compile_function_program(
     source: &SourceText,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
-    let mut store = std::mem::take(&mut vm.lazy_store);
+    let mut store = core::mem::take(&mut vm.lazy_store);
     store.proposals = vm.proposals;
     let script = store.add_script(Arc::clone(source));
     let result = crate::compiler::compile_function_in_vm(
@@ -473,7 +476,7 @@ pub(crate) fn compile_lazy_entry(
                     0
                 }
             };
-            compiler.lazy_store = Some(std::mem::take(store));
+            compiler.lazy_store = Some(core::mem::take(store));
             let extra_flags = chunk_flags
                 & (ChunkFlags::METHOD | ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR);
             let pre_ptrs = if let Some(pre) = prealloc.take() {

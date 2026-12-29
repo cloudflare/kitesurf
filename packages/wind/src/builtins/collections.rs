@@ -6,6 +6,8 @@
 
 mod finalization;
 mod iterable_fast;
+use alloc::vec;
+
 pub(crate) use iterable_fast::plain_array_values;
 #[cfg(test)]
 mod iterable_tests;
@@ -622,6 +624,7 @@ pub fn install_collections_builtins(vm: &mut Vm) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::{String, ToString};
     use crate::realm::Realm;
 
     #[rustfmt::skip]

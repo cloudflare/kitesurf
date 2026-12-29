@@ -5,6 +5,8 @@
 //! Global accesses that have to look their name up. Each one leaves the slot of the binding in
 //! its instruction when it can, so that the next run needs no lookup.
 
+use alloc::format;
+
 use super::super::{OpResult, exception, frame::FRAME_IS_STRICT};
 use super::direct_eval::{self, GlobalLookup};
 use super::{chunk_atom, read_reg, set_dest, top_chunk};

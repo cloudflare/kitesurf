@@ -5,6 +5,8 @@
 //! Direct-mapped `(shape, StringId) -> slot offset` cache packed into one `u64` per entry.
 //! Owned by `StringArena` and cleared whenever strings are swept so reused ids never hit.
 
+use alloc::boxed::Box;
+
 use crate::value::{ShapeId, StringId};
 
 const TEXT_PLACE_BITS: u32 = 8;

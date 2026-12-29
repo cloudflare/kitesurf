@@ -4,6 +4,9 @@
 
 //! Guarded direct iteration for plain arrays and strings whose built-in iterator is unchanged.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::weak::{Host, Sink, SYMBOL_ITERATOR, for_each_iterable, is_callable_value};

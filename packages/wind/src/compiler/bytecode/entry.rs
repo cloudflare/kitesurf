@@ -420,6 +420,9 @@ impl Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use crate::atom::Atom;
     use crate::compiler::bytecode::{UpvalueDesc, VerifiedChunkBody, encode_abc, encode_abx};
 

@@ -4,6 +4,11 @@
 
 //! Unit tests for the zero-AST deferred function-body preparser.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::AtomTable;
 use crate::parser::ast::{FunctionAst, LazyBits, Program};
 use crate::parser::{EvalRules, parse_direct_eval, parse_script_with_lazy};

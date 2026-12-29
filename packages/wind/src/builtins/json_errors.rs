@@ -4,6 +4,10 @@
 
 //! Errors of `JSON.parse`, in the words that V8 uses.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::error::{ErrorKind, JsError};
 
 /// How much of the source V8 prints on each side of a token.

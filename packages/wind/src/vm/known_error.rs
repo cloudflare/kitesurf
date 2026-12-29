@@ -4,6 +4,9 @@
 
 //! Messages for the errors that compiled code throws itself, in the words that V8 uses.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::builtins::describe::{call_site_text, value_text};
 use crate::compiler::bytecode::{CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, KnownError};
 use crate::error::{ErrorKind, JsError, error_parts, error_wrap};

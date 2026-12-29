@@ -5,6 +5,8 @@
 //! Canonical dense sequence: one bounds-checked view over packed elements and dense
 //! `TypedArray` bytes, so iterating, unpacking and spreading share one element reader.
 
+use alloc::vec::Vec;
+
 use crate::error::JsError;
 use crate::heap::{DenseView, ElementsKind, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};

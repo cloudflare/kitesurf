@@ -429,6 +429,8 @@ pub(crate) use imp::install_disposable_builtins;
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::Engine;
 
     fn eval(source: &str) -> String {

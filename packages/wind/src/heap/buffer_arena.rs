@@ -5,6 +5,9 @@
 //! One-based slot arena for `ArrayBufferData` whose free entries hold empty slices.
 //! Hot TypedArray accesses borrow bytes directly without checking an `Option` discriminant.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::arena::{ArenaMeta, ArenaMutFixed, BufferBytes};
 use super::bits::BitSet;
 use super::data::{ArrayBufferData, TypedArrayData};
@@ -515,6 +518,9 @@ fn is_zero_store(kind: u8, value: crate::value::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::{ArrayBufferData, BufferArena};
 
     #[test]

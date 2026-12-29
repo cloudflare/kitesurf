@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
 
 pub(super) const NO_SINGLE: u32 = u32::MAX;
@@ -472,6 +475,8 @@ pub(crate) fn test_literal_direct(vm: &mut Vm, source: Sid, flags_bits: u16, inp
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::counters::{Event, total};
     use crate::{Engine, eval_fresh};
 

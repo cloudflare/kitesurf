@@ -4,7 +4,11 @@
 
 //! Small backtracking engine used when duplicate named groups need dynamic backrefs.
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::super::regexp_cache::{RegExpMatch, is_line_terminator_unit, make_match};
 use crate::error::{ErrorKind, JsError};
@@ -696,6 +700,7 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     #[test]
     fn nested_repeat_expansion_hits_instruction_budget() {

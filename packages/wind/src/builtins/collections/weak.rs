@@ -458,6 +458,8 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

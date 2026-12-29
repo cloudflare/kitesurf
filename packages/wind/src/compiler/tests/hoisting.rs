@@ -4,6 +4,8 @@
 
 //! The expected values come from V8. Each case runs in its own realm, as a script.
 
+use alloc::string::ToString;
+
 #[test]
 fn hoisted_functions_and_variables_match_v8() {
     let cases = [

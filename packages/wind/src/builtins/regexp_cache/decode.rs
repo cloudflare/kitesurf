@@ -4,6 +4,8 @@
 
 //! ECMAScript RegExp pattern decoding into code points for regress.
 
+use alloc::vec::Vec;
+
 use crate::error::{ErrorKind, JsError};
 use crate::parser::RegExpFlags;
 

@@ -4,6 +4,8 @@
 
 //! Shared copy-on-write array construction for cached built-in results.
 
+use alloc::vec::Vec;
+
 use crate::heap::{
     ElementsKind, FLAG_EXTENSIBLE, FLAG_SHARED_ELEMENTS, ObjHeader, ObjectKind, SlabClass,
 };
@@ -80,6 +82,10 @@ pub(crate) fn finish_split_array(
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+
     use crate::heap::{ElementsKind, FLAG_SHARED_ELEMENTS};
     use crate::value::{ObjectId, Value};
     use crate::vm::Vm;

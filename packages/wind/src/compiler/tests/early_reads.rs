@@ -5,6 +5,11 @@
 //! Only a variable that can be read before it is written starts as `undefined`. The functions
 //! here get more arguments than they name, so any other one starts with an old value.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::{compile_source, instruction_words};
 use crate::compiler::bytecode::{Opcode, PrimKind, decode_b, decode_bx, decode_c, decode_op};
 use crate::value::ChunkId;

@@ -5,6 +5,8 @@
 //! A pattern gives its names their values from left to right, so a default can safely read the
 //! names before it. Only names that something can read too early keep their checks.
 
+use alloc::vec::Vec;
+
 use super::{LexDecl, RefTracker, expr_references_any};
 use crate::atom::Atom;
 use crate::compiler::analyze::walk::visit_expr;

@@ -6,6 +6,10 @@
 //! keys are ordered while charging the fuel that long string comparisons cost.
 
 use core::cmp::Ordering;
+use alloc::vec;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::error::{ErrorKind, JsError};
 use crate::string::StringArena;
@@ -325,6 +329,7 @@ pub(crate) fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use crate::builtins::array_ops::sort_default_lex;
     use crate::heap::ElementsKind;
     use crate::vm::FUEL_EXHAUSTED_MESSAGE;

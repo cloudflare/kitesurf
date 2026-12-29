@@ -6,7 +6,9 @@
 //! `str` can hold one, so a character for private use stands in for it. If a name really has such a
 //! character, its two halves are written that way as well, so different names never look the same.
 
-use std::borrow::Cow;
+use alloc::borrow::Cow;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::parser::{SURROGATE_PLACEHOLDER_BASE, parser_units, surrogate_placeholder_unit};
 

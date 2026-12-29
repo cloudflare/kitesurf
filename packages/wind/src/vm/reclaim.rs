@@ -4,6 +4,8 @@
 
 //! Interner atom reclamation for an idle VM.
 
+use alloc::vec;
+
 use super::Vm;
 use crate::atom::Atom;
 
@@ -116,6 +118,9 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+    use alloc::string::{String, ToString};
+
     use crate::{Engine, atom::Atom, value::SymbolId};
     use crate::value::Value;
 

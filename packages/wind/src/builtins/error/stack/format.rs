@@ -5,7 +5,7 @@
 //! Direct stack trace formatting for the common path where `Error.prepareStackTrace` is unset.
 //! Formats straight into `TextBuilder` without `Vec<FrameInfo>`, `String` copies, or `fmt::write`.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 use smallvec::SmallVec;
 
@@ -342,6 +342,8 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::{Engine, eval_fresh};
 
     fn eval(source: &str) -> String {

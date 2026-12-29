@@ -14,8 +14,12 @@ use crate::parser::ast::{
 use crate::value::Value;
 use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
-use std::cell::{Ref, RefCell};
-use std::collections::VecDeque;
+use core::cell::{Ref, RefCell};
+use alloc::collections::VecDeque;
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 mod resolve;
 

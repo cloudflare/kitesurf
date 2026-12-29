@@ -5,6 +5,7 @@
 //! Math constants and functions wired to the ES2025 `math_ops` kernels.
 
 use core::f64::consts::{E, FRAC_1_SQRT_2, LN_10, LN_2, LOG10_E, LOG2_E, PI, SQRT_2};
+use alloc::vec::Vec;
 
 use super::meta::{self, MethodSpec};
 use super::number::{BuiltinHost, to_number_arg};
@@ -557,6 +558,7 @@ pub fn install_math_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))

@@ -4,6 +4,9 @@
 
 //! Class declarations, class expressions, private names, and static blocks.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use super::ast::{
     ClassAst, ClassElementAst, ClassId, ExprId, ExprKind, MethodKind, PropKey, Range, StmtId,
     StmtKind,

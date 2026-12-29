@@ -7,6 +7,10 @@
 //! runs the rest of what finishes inside the running frame, and the cold family helpers below
 //! run everything that allocates a root scope, calls the host or throws.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
 use crate::builtins::describe::value_text;

@@ -4,6 +4,10 @@
 
 //! Public VM reflection helpers for host bridges (define, delete, has, keys, extensibility).
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::builtins::object::{Desc, KeyKind, define_own, key_kind, property_key_atom};
 use crate::builtins::reflect::{
     object_delete, object_has, object_is_extensible, object_own_keys, object_prevent_extensions,

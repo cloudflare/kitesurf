@@ -2,6 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 fn eval(source: &str) -> String {
     crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
 }

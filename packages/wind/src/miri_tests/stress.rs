@@ -12,6 +12,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use alloc::string::String;
+use alloc::vec::Vec;
+use std::{eprintln, thread_local};
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
+use alloc::vec;
 
 use crate::error::{ErrorKind, JsError};
 use crate::heap::SlabClass;

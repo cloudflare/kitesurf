@@ -4,6 +4,8 @@
 
 //! String builtins and for-in keep converted strings alive while later arguments run page code.
 
+use alloc::format;
+
 use super::young_tests::{engine, run};
 use crate::Engine;
 

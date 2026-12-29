@@ -5,6 +5,9 @@
 //! Loops over arrays remember that nothing has changed how arrays iterate. Whatever a page changes
 //! after that has to take effect in the very next loop.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use super::{ARRAY_INTACT, GENERATOR_INTACT, MAP_INTACT};
 use crate::{DefaultHost, Engine, eval_fresh};
 

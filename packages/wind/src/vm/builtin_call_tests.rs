@@ -5,6 +5,9 @@
 //! Shortcuts on the way into built-ins: methods of strings, `typeof`, appending to arrays and
 //! property keys. Each case first warms its site, and then changes what the site relied on.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use crate::Engine;
 use crate::counters::{Event, total};
 

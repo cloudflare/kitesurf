@@ -7,6 +7,8 @@
 #![feature(optimize_attribute)]
 #![deny(unsafe_code)]
 
+extern crate alloc;
+
 pub mod atom;
 pub(crate) mod bigint;
 pub(crate) mod branchless;
@@ -17,6 +19,7 @@ pub mod compiler;
 mod cold_sort;
 pub mod cold_codec;
 pub mod cold_store;
+pub mod collections;
 #[cfg(test)]
 mod counters;
 pub mod error;
@@ -37,6 +40,8 @@ pub mod string;
 mod tuning;
 pub mod value;
 pub mod vm;
+
+use alloc::string::{String, ToString};
 
 use crate::builtins::number_ops::number_to_string;
 use crate::realm::RealmSnapshot;

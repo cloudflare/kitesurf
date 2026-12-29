@@ -112,6 +112,10 @@ mod tests {
     #[cfg(feature = "local-number-formatters")]
     use super::super::to_fixed;
     use super::*;
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
+    #[cfg(feature = "local-number-formatters")]
+    use alloc::vec;
 
     #[cfg(feature = "local-number-formatters")]
     #[test]

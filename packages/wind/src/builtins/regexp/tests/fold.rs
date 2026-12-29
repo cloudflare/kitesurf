@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use std::collections::{BTreeSet, HashMap};
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 const SPECIALS: [u32; 5] = [0x17F, 0x212A, 0x1E9E, 0x131, 0x130];
 const BLOCK_MARGIN: u32 = 100_000;

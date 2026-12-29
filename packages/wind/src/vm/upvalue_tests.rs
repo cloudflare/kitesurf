@@ -7,6 +7,9 @@
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::{DefaultHost, Engine};
 use crate::host::CodeStore;

@@ -5,6 +5,10 @@
 //! Cold helpers for chunked Latin-1 `TextBuilder` storage above `CHUNK_BYTES`.
 //! Keeping completed chunks behind an optional box preserves the two-variant `Units` fast path.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::super::JsStringData;

@@ -6,7 +6,9 @@
 //! Pass 1 hoists var/function and block lexical bindings with init spans; pass 2
 //! resolves identifiers while emitting and chains upvalue descriptors through parents.
 
-use rustc_hash::FxHashMap;
+use alloc::boxed::Box;
+
+use crate::collections::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;

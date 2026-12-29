@@ -10,6 +10,8 @@ pub(crate) mod class_fields;
 #[path = "class_def.rs"]
 mod class_def;
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -41,9 +43,9 @@ impl Drop for ClassBuild {
     #[inline(never)]
     fn drop(&mut self) {
         // Outline the Vec deallocations so unwind pads stay small.
-        drop(std::mem::take(&mut self.instance_fields));
-        drop(std::mem::take(&mut self.instance_private_methods));
-        drop(std::mem::take(&mut self.static_entries));
+        drop(core::mem::take(&mut self.instance_fields));
+        drop(core::mem::take(&mut self.instance_private_methods));
+        drop(core::mem::take(&mut self.static_entries));
     }
 }
 

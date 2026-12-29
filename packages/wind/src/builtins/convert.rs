@@ -4,6 +4,8 @@
 
 //! ECMAScript object-aware conversions for builtin methods.
 
+use alloc::format;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;

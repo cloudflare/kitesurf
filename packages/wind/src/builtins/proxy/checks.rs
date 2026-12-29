@@ -5,6 +5,9 @@
 //! What the answer of a trap must not contradict. Few targets have a property that restricts any
 //! answer, so each check first rules that out with a single lookup.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use super::super::describe::value_text;
 use super::super::object::define_data;
 use super::super::reflect::{

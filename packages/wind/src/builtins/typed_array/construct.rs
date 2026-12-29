@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::collections::{array_fast_path_ok, plain_array_values};
 use crate::builtins::number_ops::to_int32;
@@ -375,6 +378,8 @@ fn make_typed_array_with(
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     fn run(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }

@@ -3,6 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::DefaultHost;
 use crate::heap::data::{GEN_FLAG_INLINE_THIS, GenExtra};
 use crate::heap::GeneratorData;

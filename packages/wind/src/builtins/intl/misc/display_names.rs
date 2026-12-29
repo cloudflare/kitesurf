@@ -4,6 +4,10 @@
 
 //! `Intl.DisplayNames` name resolution and resolved options.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use super::super::formatter::{choice, fields, locale_matcher};
 use super::super::{
     BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, Field, Host, Receiver, ResolvedOptions, add_method,

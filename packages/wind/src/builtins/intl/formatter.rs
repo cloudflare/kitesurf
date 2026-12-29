@@ -8,8 +8,14 @@
 use core::any::Any;
 use core::convert::Infallible;
 use core::hash::Hasher;
-use std::cell::RefCell;
-use std::rc::Rc;
+use core::cell::RefCell;
+use alloc::rc::Rc;
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+#[cfg(test)]
+use std::thread_local;
 
 use rustc_hash::FxHasher;
 
@@ -284,8 +290,8 @@ impl StateField for u32 {
 macro_rules! state_fields {
     ($name:ident { $($field:ident : $type:ty = $($part:ident).+),+ $(,)? } build $build:expr) => {
         impl $name {
-            fn encode(&self) -> String {
-                let mut parts: Vec<String> = Vec::new();
+            fn encode(&self) -> ::alloc::string::String {
+                let mut parts: ::alloc::vec::Vec<::alloc::string::String> = ::alloc::vec::Vec::new();
                 $(
                     let value = <$type as $crate::builtins::intl::formatter::StateField>::write(
                         &self.$($part).+,
@@ -298,7 +304,7 @@ macro_rules! state_fields {
                 let fields = split_fields(text);
                 let mut index = 0usize;
                 let mut next = || {
-                    let value = fields.get(index).map(String::as_str).unwrap_or("");
+                    let value = fields.get(index).map(::alloc::string::String::as_str).unwrap_or("");
                     index += 1;
                     value
                 };

@@ -6,6 +6,8 @@
 #![allow(dead_code, unused_imports)]
 #![recursion_limit = "512"]
 
+extern crate alloc;
+
 #[path = "support.rs"]
 mod support;
 pub(crate) use support::{atom, builtins, parser, platform, shape, small_map, vm};

@@ -4,6 +4,10 @@
 
 //! Direct eval compilation from the caller's recorded bindings.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode};
 use crate::compiler::dynamic_scope::DynamicScope;
@@ -164,7 +168,7 @@ impl Program {
                     compiler.lazy_origin = 0;
                     compiler.lazy_policy = lazy.policy;
                     compiler.proposals = lazy.proposals;
-                    compiler.lazy_store = Some(std::mem::take(lazy.store));
+                    compiler.lazy_store = Some(core::mem::take(lazy.store));
                 }
                 let result = self.compile_eval_body(&mut compiler, scope, class_init);
                 if let Some(lazy) = lazy.as_deref_mut() {

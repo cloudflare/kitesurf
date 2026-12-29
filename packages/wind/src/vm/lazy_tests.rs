@@ -4,6 +4,10 @@
 
 //! VM first-call compilation, lifetime rules, and hookup tests.
 use std::cell::RefCell;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use super::*;
 use crate::compiler::bytecode::{ChunkFlags, ChunkStorage, Entry};
 use crate::compiler::{evict_chunk, restore_chunk};

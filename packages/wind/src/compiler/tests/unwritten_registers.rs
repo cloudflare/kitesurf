@@ -5,6 +5,10 @@
 //! A frame starts with what earlier calls left in its registers, and tests fill those with a
 //! number that nobody expects. Shorter code must not let any of it reach a variable.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 /// Runs each function body with private variables and next to an inner function, by both
 /// compilers, and with every function compiled at once or in its first call.
 fn check(cases: &[(&str, &str)]) {

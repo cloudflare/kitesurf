@@ -4,11 +4,12 @@
 
 //! Small maps: a linear scan until the map grows, then a shared non-generic index.
 
-use std::{
-    borrow::Borrow,
-    fmt,
-    hash::{Hash, Hasher},
-};
+use core::fmt;
+use core::borrow::Borrow;
+use core::hash::{Hash, Hasher};
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use rustc_hash::FxHasher;
 
@@ -307,7 +308,7 @@ impl<K, V> SmallMap<K, V> {
 
 impl<'a, K, V> IntoIterator for &'a SmallMap<K, V> {
     type Item = &'a (K, V);
-    type IntoIter = std::slice::Iter<'a, (K, V)>;
+    type IntoIter = core::slice::Iter<'a, (K, V)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter()
@@ -316,7 +317,7 @@ impl<'a, K, V> IntoIterator for &'a SmallMap<K, V> {
 
 impl<K, V> IntoIterator for SmallMap<K, V> {
     type Item = (K, V);
-    type IntoIter = std::vec::IntoIter<(K, V)>;
+    type IntoIter = alloc::vec::IntoIter<(K, V)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.into_iter()
@@ -385,7 +386,10 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
         let hash = Self::hash(&key);
         if let Some(slot) = self.find_slot(&key, hash) {
-            return Some(std::mem::replace(&mut self.entries[slot as usize].1, value));
+            return Some(core::mem::replace(
+                &mut self.entries[slot as usize].1,
+                value,
+            ));
         }
         self.push_entry(key, value, hash);
         None
@@ -530,6 +534,8 @@ impl<T: Eq + Hash> FromIterator<T> for SmallSet<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::string::String;
 
     #[test]
     fn promotes_and_looks_up() {

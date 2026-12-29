@@ -7,6 +7,10 @@
 
 #![allow(private_interfaces)]
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::StrId;
 use super::arena::reset_vec;
 use crate::error::ErrorKind;
@@ -197,10 +201,12 @@ impl StringPool {
         span.map_or(0, |s| (s.kind_len & STR_LEN_MASK) as usize)
     }
 
-    pub fn to_utf16(&self, id: StrId) -> std::borrow::Cow<'_, [u16]> {
+    pub fn to_utf16(&self, id: StrId) -> alloc::borrow::Cow<'_, [u16]> {
         match self.slice(id) {
-            PoolStr::Ascii(b) => std::borrow::Cow::Owned(b.iter().map(|&c| u16::from(c)).collect()),
-            PoolStr::Utf16(u) => std::borrow::Cow::Borrowed(u),
+            PoolStr::Ascii(b) => {
+                alloc::borrow::Cow::Owned(b.iter().map(|&c| u16::from(c)).collect())
+            }
+            PoolStr::Utf16(u) => alloc::borrow::Cow::Borrowed(u),
         }
     }
 

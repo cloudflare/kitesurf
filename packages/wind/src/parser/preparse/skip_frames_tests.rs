@@ -5,6 +5,10 @@
 //! Regression tests for in-place declared-name marks, zero-scope block ref filtering,
 //! fused property chains, async/yield guards, and preparser mark rollback.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::AtomTable;
 use crate::parser::ast::{FunctionAst, FunctionKind, LazyBits, Program};
 use crate::parser::parse_script_with_lazy;

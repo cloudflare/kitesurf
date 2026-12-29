@@ -5,6 +5,8 @@
 //! Object cells are handed out page by page. A young collection then only has to sweep the
 //! pages that were in use since the last one, and new objects lie close together.
 
+use alloc::vec::Vec;
+
 use super::bits::take_highest;
 use super::trim::MIN_TRIM_BYTES;
 use super::{

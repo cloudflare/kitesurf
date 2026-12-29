@@ -6,6 +6,7 @@
 //! long, so a nested loop, a cold frame and a result object would each cost more than its work.
 
 use core::ops::ControlFlow;
+use alloc::vec::Vec;
 
 use super::builtin::array_item;
 use super::gen_impl::*;

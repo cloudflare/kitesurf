@@ -5,6 +5,9 @@
 //! `f.apply(this, arguments)` is how older class libraries construct every object. Reading each
 //! argument by name would intern its index and search the object, so plain elements are copied.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::array_len;
 use crate::builtins::object::own_entry;
@@ -72,6 +75,9 @@ pub(crate) fn stored_length(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Opt
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+    use alloc::string::String;
+
     use crate::counters::{Event, total};
 
     /// Each list is also read one property at a time in script, which never uses the copy.

@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::vec::Vec;
+
 use crate::heap::SlabClass;
 use crate::host::{HostHandle, PropDesc};
 

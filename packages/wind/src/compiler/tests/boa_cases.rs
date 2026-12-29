@@ -4,6 +4,11 @@
 
 //! Compiles and verifies all 19 `scripts/hotpath/boa-cases.mjs` benchmark sources.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use std::eprintln;
+
 use super::super::{compile_script, verify_chunk};
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::ChunkArena;

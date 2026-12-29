@@ -4,7 +4,9 @@
 
 //! Line and column of the frames in a stack trace.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ChunkStorage, SourceText};
@@ -364,6 +366,9 @@ fn line_starts(source: &str) -> impl Iterator<Item = u32> + '_ {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::string::{String, ToString};
+
     use super::{BLOCK_BYTES, MAX_TABLES, SourceTables};
     use crate::compiler::bytecode::{source_text_from_str, source_text_from_string};
 

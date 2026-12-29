@@ -6,6 +6,9 @@
 //! it may ever have at the same time.
 
 use core::cell::Cell;
+use alloc::format;
+use alloc::string::ToString;
+use std::thread_local;
 
 use crate::counters::{Event, total};
 use crate::error::JsError;

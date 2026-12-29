@@ -4,7 +4,7 @@
 
 //! Deferred script compilation controls and first-call compilation helpers.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 use crate::compiler::bytecode::{ChunkMark, CodeStats, SourceText, source_text_from_str};
 use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy};

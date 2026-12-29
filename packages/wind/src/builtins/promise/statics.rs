@@ -5,6 +5,8 @@
 //! The remaining functions on the constructor. All of them work for any constructor that
 //! follows the capability protocol, so they go through one instead of making a promise.
 
+use alloc::format;
+
 use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;

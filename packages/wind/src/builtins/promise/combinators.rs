@@ -5,6 +5,9 @@
 //! `all`, `allSettled`, `any`, `race` and the keyed proposals. Cold paths run from a
 //! prelude; the plain-array fast paths of `all`, `allSettled` and `race` stay in Rust.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::object::define_data;
 use crate::builtins::prelude::{CaptureMode, PreludeExtra, PreludeOutput, PreludeSpec};

@@ -5,6 +5,9 @@
 //! Fixed-size per-parse cache for repeated ASCII string values during `JSON.parse`.
 //! Avoids duplicate string cells and buffers without retaining entries across parses.
 
+use alloc::vec;
+use alloc::boxed::Box;
+
 use crate::string::{JsStringData, StringArena};
 use crate::value::StringId;
 
@@ -134,6 +137,7 @@ fn hash_bytes(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use crate::gc::collect;
     use crate::heap::Heap;
     use crate::host::NoopHostHooks;

@@ -51,6 +51,8 @@ pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use crate::{DefaultHost, Engine, eval_fresh};
 
     #[test]

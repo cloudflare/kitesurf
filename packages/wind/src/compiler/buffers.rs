@@ -6,6 +6,8 @@
 //! same ones, and keeps a copy without the room that was left for more.
 
 use core::mem::size_of;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
@@ -375,6 +377,10 @@ pub(crate) fn finalize_detached(
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
     use super::{
         LARGE_BUF_BYTES, PREALLOC_MIN_SOURCE, PendingChunk, PreallocBuffers, finalize_detached,
         finish_boxed, release_or_clear, take_in_place_with_hint,

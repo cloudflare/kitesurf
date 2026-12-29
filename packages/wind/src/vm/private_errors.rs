@@ -4,6 +4,8 @@
 
 //! What can be wrong with the use of a private member, and the words of V8 for it.
 
+use alloc::string::String;
+
 use super::Vm;
 use super::call_text::with_site;
 use crate::atom::{Atom, AtomTable};

@@ -7,9 +7,11 @@
 //! `CallMethodIc` window `[dst, receiver, args..]` at `a` (`b=argc`, `c=ic`); `Ext` is two
 //! words (`encode_abx(Ext, op, arg0)` + payload); jumps are relative to the next instruction.
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -315,11 +317,11 @@ fn new_boxed(parent: Option<usize>, strict: bool, arrow: bool, name: Atom) -> Bo
 
 #[derive(Default)]
 pub(crate) struct FuncSnapshotCache {
-    pub(crate) parent: Option<std::sync::Arc<crate::compiler::lazy::LazyParentSnapshot>>,
+    pub(crate) parent: Option<alloc::sync::Arc<crate::compiler::lazy::LazyParentSnapshot>>,
     pub(crate) full: Option<(
         i64,
         u32,
-        std::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
+        alloc::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
     )>,
     #[cfg(test)]
     pub(crate) restored_origin: Option<i64>,

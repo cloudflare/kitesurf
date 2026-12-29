@@ -4,6 +4,9 @@
 
 //! Public linear-memory, string, and construct ABI for zero-crossing embedders.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ElementsKind, Heap};

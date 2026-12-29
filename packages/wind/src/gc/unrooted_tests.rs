@@ -5,6 +5,10 @@
 //! Builtins hold values in Rust locals while page code runs. Each case collects inside that
 //! page code, then allocates, so a value that nothing roots is freed and its cell used again.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::young_tests::{engine, run};
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};

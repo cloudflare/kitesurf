@@ -4,6 +4,8 @@
 
 //! Regression tests for iterable protocol use and collection iterator prototypes.
 
+use alloc::string::String;
+
 fn eval_fresh_text(src: &str) -> String {
     crate::eval_fresh(src).unwrap_or_else(|error| panic!("eval failed for {src}: {error}"))
 }

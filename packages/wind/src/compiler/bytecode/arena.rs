@@ -7,7 +7,9 @@
 
 use core::mem::{replace, size_of, size_of_val};
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use super::{
     Chunk, ChunkFlags, ChunkStorage, Entry, InlineCache, SourceText, SwappedChunk, UpvalueDesc,

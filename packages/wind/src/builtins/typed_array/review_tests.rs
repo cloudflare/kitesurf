@@ -4,6 +4,8 @@
 
 //! Focused tests for TypedArray and Atomics review fixes.
 
+use alloc::string::String;
+
 use crate::error::ErrorKind;
 use crate::realm::RealmOptions;
 

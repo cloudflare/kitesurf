@@ -4,6 +4,8 @@
 
 //! Identifier and keyword lexing including `\uXXXX` and `\u{XXXXX}` escapes.
 
+use alloc::string::String;
+
 use super::swar::ascii_ident_continue_len;
 use super::syntax_at;
 use super::{Kw, TokenKind};

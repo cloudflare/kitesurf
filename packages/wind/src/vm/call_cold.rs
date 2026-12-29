@@ -841,6 +841,7 @@ pub(super) fn call_unusual(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
     use crate::heap::ObjectKind;
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))

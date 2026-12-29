@@ -4,6 +4,9 @@
 
 //! Regression tests for calls made from frames with wide locals above slot 256.
 
+use alloc::format;
+use alloc::string::String;
+
 fn locals(prefix: &str, count: usize) -> String {
     let mut source = String::new();
     for index in 0..count {

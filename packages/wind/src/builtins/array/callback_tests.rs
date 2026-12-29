@@ -6,6 +6,9 @@
 //! the cases cover what the function may be and what it may do to the loop that calls it.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 
 use crate::Engine;
 use crate::compiler::evict_chunk;

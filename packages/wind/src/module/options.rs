@@ -4,6 +4,8 @@
 
 //! Dynamic `import(specifier, options)` import attribute extraction.
 
+use alloc::string::String;
+
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::value::Value;

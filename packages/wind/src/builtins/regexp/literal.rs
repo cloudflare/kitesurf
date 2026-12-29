@@ -2,7 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use std::ops::Range;
+use core::ops::Range;
+use alloc::vec::Vec;
 
 use super::plain::{PlainRx, store_last_index_direct};
 use super::*;

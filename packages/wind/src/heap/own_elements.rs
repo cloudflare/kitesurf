@@ -4,6 +4,8 @@
 
 //! Element lists of arrays: the first write to a shared or missing list gives the array its own.
 
+use alloc::vec::Vec;
+
 use super::arena::BufferBytes;
 use super::elements::{ElementsArena, ElementsKind};
 use crate::value::{ElementsId, Value};

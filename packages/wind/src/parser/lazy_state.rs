@@ -4,6 +4,9 @@
 
 //! Parser-side lazy metadata: free references and function flags.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::small_map::SmallSet;
@@ -164,7 +167,7 @@ impl<'a> Parser<'a> {
             eval_privates: Vec::new(),
             failed_arrows: SmallSet::default(),
             arrow_cache: super::expr::ArrowCache::default(),
-            brace_ends: rustc_hash::FxHashMap::default(),
+            brace_ends: crate::collections::FxHashMap::default(),
             decode_surrogates: false,
             proposals: false,
             skip_lazy_blocks: false,
@@ -504,7 +507,7 @@ impl<'a> Parser<'a> {
         self.pop_lazy_frame(!is_arrow, own_name, true);
         let names = match self.lazy_refs.as_deref() {
             Some(state) => self.arena.append_names(state.scratch_free.iter().copied()),
-            None => self.arena.append_names(std::iter::empty()),
+            None => self.arena.append_names(core::iter::empty()),
         };
         self.lazy_depth = saved_depth;
         names

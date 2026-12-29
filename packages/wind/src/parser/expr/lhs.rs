@@ -382,6 +382,8 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use crate::eval_fresh;
 
     #[test]

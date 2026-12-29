@@ -4,6 +4,8 @@
 
 use super::*;
 use core::num::NonZeroU32;
+use alloc::vec;
+use alloc::vec::Vec;
 
 fn atom(raw: u32) -> Atom {
     Atom(raw)

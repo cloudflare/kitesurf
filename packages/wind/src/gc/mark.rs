@@ -6,8 +6,10 @@
 //! old ones that were written to, because no others can refer to a young value.
 
 use core::cell::RefCell;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
-use rustc_hash::FxHashMap;
+use crate::collections::FxHashMap;
 
 use crate::heap::{
     Arena, ClosureData, Edges, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,

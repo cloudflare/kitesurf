@@ -5,6 +5,8 @@
 //! The collections that the interpreter starts itself. Embedders that ask for one get a full
 //! collection, because they rely on dead host objects and weak references to be noticed.
 
+use alloc::vec::Vec;
+
 use super::Vm;
 use super::frame::{
     CLEAR_ON_RETURN, FRAME_IS_ASYNC, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,

@@ -7,6 +7,8 @@
 
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::value::UpvalId;
 
@@ -527,6 +529,7 @@ impl UpvalSlab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn upval(n: u32) -> UpvalId {
         UpvalId::new(NonZeroU32::new(n).expect("nonzero"))

@@ -5,6 +5,9 @@
 //! Chunk body data types and function flags stored on each compiled bytecode chunk.
 //! Shared by the compiler, runtime chunk storage and Kani proof crate.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::Span;
 use crate::value::Value;

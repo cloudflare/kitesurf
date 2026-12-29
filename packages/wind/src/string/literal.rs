@@ -118,6 +118,8 @@ impl StringArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     fn units(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()

@@ -4,7 +4,9 @@
 
 //! Flat lazy-entry table with pooled upvalue plans and deduplicated private names.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::small_map::{SmallMap, SmallSet};
 
@@ -604,7 +606,7 @@ impl LazyStore {
     #[optimize(size)]
     pub(crate) fn undo_pending(&mut self) -> usize {
         let mut bytes = 0;
-        for id in std::mem::take(&mut self.pending) {
+        for id in core::mem::take(&mut self.pending) {
             if let Some(taken) = self.take_entry(id) {
                 bytes += taken.bytes();
                 self.entry_free.push(id);
@@ -705,8 +707,8 @@ impl LazyStore {
     }
     #[optimize(size)]
     fn compact_plans(&mut self) {
-        let old_descs = std::mem::take(&mut self.plan_descs);
-        let old_ids = std::mem::take(&mut self.plan_binding_ids);
+        let old_descs = core::mem::take(&mut self.plan_descs);
+        let old_ids = core::mem::take(&mut self.plan_binding_ids);
         let mut descs = Vec::with_capacity(self.live_plan_items);
         let mut ids = Vec::with_capacity(self.live_plan_items);
         for (index, entry) in self.entries.iter_mut().enumerate() {

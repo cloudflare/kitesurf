@@ -5,6 +5,9 @@
 //! Young collections: what they keep, what they free and what they leave alone. Each of them is
 //! also followed by the checks in `check`.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+
 use super::{collect, collect_young};
 use crate::counters::{Event, total};
 use crate::error::JsError;

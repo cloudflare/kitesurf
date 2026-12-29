@@ -4,6 +4,8 @@
 
 //! Lowering for sync `for of` and async `for await` iterator loops.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
 use crate::compiler::bytecode::*;
@@ -710,6 +712,8 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::{DefaultHost, eval_fresh};
 
     fn run(source: &str) -> String {

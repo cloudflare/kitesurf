@@ -5,6 +5,8 @@
 //! Quantifiers around something that can match nothing. A round that is not required and matches
 //! nothing fails, and required rounds may match nothing as often as the pattern says.
 
+use alloc::format;
+
 use crate::Engine;
 
 /// Runs each pattern with little fuel, so none of them can end because it is spent.

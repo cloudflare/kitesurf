@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Cold ordinary-object dictionary, definition, and key-enumeration helpers.
 mod delete;
+use alloc::vec::Vec;
+
 pub use delete::delete_property;
 pub(crate) use delete::{delete_index, delete_property_raw};
 pub(super) use delete::remove_dense_element;

@@ -4,7 +4,12 @@
 
 //! JavaScript strings: static ASCII, Latin-1, UTF-16, slices, ropes, and cached hashes.
 
-use rustc_hash::FxHashMap;
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::collections::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use crate::compiler::bytecode::SourceText;

@@ -5,6 +5,10 @@
 //! Async functions that wait in every kind of place, and what they leave behind. A register
 //! that `await` forgot to keep shows up as a wrong value, so the rows return all they computed.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::builtins::promise::drain_microtasks;
 use crate::realm::Realm;
 use crate::{DefaultHost, Engine};

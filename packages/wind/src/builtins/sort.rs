@@ -5,6 +5,8 @@
 //! V8 PowerSort and typed-array merge sort kernels over rooted JS values.
 
 use core::cmp::Ordering;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::error::JsError;
 use crate::value::Value;

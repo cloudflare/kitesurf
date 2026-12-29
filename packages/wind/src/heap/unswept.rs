@@ -2,7 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use super::arena::PIECE;
 use super::pages::Swept;
 use super::{Heap, PAGE_SHIFT, SLAB_CLASSES, SlabClass};

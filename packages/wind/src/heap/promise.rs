@@ -5,7 +5,9 @@
 //! Promise slots, reactions, and the state behind the functions promises hand to pages.
 //! Everything here is plain data, so a pending `await` costs a record and not a closure.
 
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use super::Edges;
 use super::arena::BufferBytes;

@@ -5,6 +5,10 @@
 //! Promise builtins against a host that records what it is told, which is how embedders
 //! learn about rejections nobody handled.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::host::HostHooks;
 use super::*;
 use crate::builtins::err;

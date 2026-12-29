@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use core::num::NonZeroU32;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::DefaultHost;
 use crate::atom::{Atom, AtomTable};

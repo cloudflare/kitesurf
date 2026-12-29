@@ -5,6 +5,10 @@
 //! The packed list must answer like the plain one that it was made of, and those who read it must
 //! find the same as before.
 
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use super::{INDEXED_RUNS, LARGE_SPAN_RUNS, MANY_WORDS, SpanTable, SpanWriter};
 use crate::compiler::bytecode::ChunkId;
 use crate::error::Span;

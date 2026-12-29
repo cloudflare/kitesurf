@@ -7,6 +7,7 @@
 
 use core::cell::{Cell, OnceCell, RefCell};
 use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::vec::Vec;
 
 use crate::heap::{GRANULE_BYTES, PAGE_GRANULES};
 use crate::value::Value;

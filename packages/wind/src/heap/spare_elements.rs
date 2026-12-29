@@ -4,6 +4,10 @@
 
 //! Spare element buffers kept by the sweep for short arrays and entry pairs.
 
+use alloc::vec::Vec;
+#[cfg(not(feature = "gc_zeal"))]
+use alloc::vec;
+
 use crate::value::Value;
 
 pub(super) const SPARE_PAIR_CAP: usize = 2;

@@ -8,6 +8,9 @@
 compile_error!("URI functions need local-uri or host-delegation");
 
 #[cfg(feature = "local-uri")]
+use alloc::vec::Vec;
+
+#[cfg(feature = "local-uri")]
 use crate::builtins::string_ops::{is_lead, is_trail};
 #[cfg(feature = "local-uri")]
 use crate::error::{ErrorKind, JsError};

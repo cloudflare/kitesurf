@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkArena, ChunkMark};
 use crate::error::{ErrorKind, Span};
@@ -18,7 +20,7 @@ pub(crate) struct LazyParentSnapshot {
     pub(crate) strict: bool,
     pub(crate) class_init: bool,
     pub(crate) super_call: bool,
-    pub(crate) scopes: Vec<std::sync::Arc<crate::compiler::scope::ScopeSnapshot>>,
+    pub(crate) scopes: Vec<alloc::sync::Arc<crate::compiler::scope::ScopeSnapshot>>,
     pub(crate) dynamic_scopes: Vec<crate::compiler::dynamic_scope::DynamicScope>,
     pub(crate) eval: crate::compiler::dynamic_scope::EvalState,
     pub(crate) const_regs: Vec<(u8, crate::value::Value)>,
@@ -34,7 +36,7 @@ pub(crate) struct LazyParentSnapshot {
 /// Compiler context for a deferred function: ancestor scopes, private names, and binding ids.
 #[derive(Clone, Debug)]
 pub struct LazyCompilerSnapshot {
-    pub(crate) parents: Vec<std::sync::Arc<LazyParentSnapshot>>,
+    pub(crate) parents: Vec<alloc::sync::Arc<LazyParentSnapshot>>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     pub(crate) next_binding_id: u32,
 }

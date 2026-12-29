@@ -5,6 +5,9 @@
 //! Text patterns: the results of `replace`, `replaceAll` and `split`, and every way in which
 //! an argument can make them leave the short path.
 
+use alloc::format;
+use alloc::string::ToString;
+
 fn check(source: &str) {
     let result = crate::eval_fresh(&format!("(() => {{ {source} }})()"));
     let result = result.unwrap_or_else(|error| error.to_string());

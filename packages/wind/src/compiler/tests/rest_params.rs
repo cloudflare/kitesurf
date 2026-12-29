@@ -5,6 +5,9 @@
 //! Bytecode classification and runtime behavior of virtual rest parameters,
 //! including iterator fallbacks, mutations, and GC rooting.
 
+use alloc::format;
+use alloc::string::String;
+
 use super::compile_source;
 use crate::compiler::bytecode::{
     ExtOp, Opcode, REST_LENGTH_ONLY, SPREAD_REST_MODE, decode_a, decode_bx, decode_op,

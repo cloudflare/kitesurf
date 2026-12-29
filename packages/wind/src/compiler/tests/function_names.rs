@@ -4,6 +4,8 @@
 
 //! Inferred function and class names from object literals and initializers.
 
+use alloc::string::String;
+
 fn eval(source: &str) -> String {
     super::eval_both(source)
 }

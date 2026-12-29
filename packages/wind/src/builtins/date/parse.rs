@@ -8,7 +8,9 @@
 compile_error!("Date parsing needs local-date-parse or host-delegation");
 
 #[cfg(feature = "local-date-parse")]
-use std::borrow::Cow;
+use alloc::borrow::Cow;
+#[cfg(feature = "local-date-parse")]
+use alloc::string::String;
 
 #[cfg(feature = "local-date-parse")]
 use smallvec::SmallVec;
@@ -714,6 +716,7 @@ pub fn parse_date_with_offset(_input: &str, _local_tz_offset_ms: i32) -> f64 {
 #[cfg(all(test, feature = "local-date-parse"))]
 mod tests {
     use super::*;
+    use alloc::borrow::ToOwned;
 
     #[test]
     fn byte_helpers_months_weekdays_and_comments() {

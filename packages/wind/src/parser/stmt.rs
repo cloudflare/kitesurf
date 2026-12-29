@@ -6,6 +6,9 @@
 
 mod decl;
 
+use alloc::format;
+use alloc::vec::Vec;
+
 pub(crate) use decl::{FunctionMode, FunctionSpec, MethodOptions, ParamArity};
 
 use smallvec::SmallVec;

@@ -4,6 +4,8 @@
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     struct PanicHost;
 
     impl crate::host::HostHooks<crate::vm::Vm> for PanicHost {

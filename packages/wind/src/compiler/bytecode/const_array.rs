@@ -5,6 +5,8 @@
 //! Packed primitive constant arrays stored on chunks and copied on evaluation.
 //! Shared by the compiler, verifier, collector and Kani proof crate.
 
+use alloc::boxed::Box;
+
 use crate::value::Value;
 
 /// Packed primitive array literal stored on a chunk and copied on each evaluation.

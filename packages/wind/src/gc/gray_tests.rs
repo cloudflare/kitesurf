@@ -4,6 +4,9 @@
 
 //! Tests for ephemerons in the gray graph export.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{GrayGraphSnapshot, RootScope};
 use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass, WeakMapData};
 use crate::value::{ObjectId, Value};

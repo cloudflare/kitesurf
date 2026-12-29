@@ -294,6 +294,10 @@ fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> 
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+
     use crate::counters::{Event, total};
     use crate::{Engine, eval_fresh};
 

@@ -5,8 +5,9 @@
 //! Gives memory back when a full collection finds much more room than values. Otherwise one burst
 //! of garbage would keep the heap at its largest size for as long as the page lives.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash};
+use crate::collections::HashMap;
+use core::hash::{BuildHasher, Hash};
+use alloc::vec::Vec;
 
 use super::Heap;
 

@@ -3,6 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::error::ErrorKind;
 use crate::string::MAX_STRING_UNITS;
 

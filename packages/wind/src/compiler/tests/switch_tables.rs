@@ -5,6 +5,11 @@
 //! A `switch` with constant cases looks the value up in a table. It has to choose the same
 //! clause as comparing the value with one case after the other, which these tests do as well.
 
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::{compile_source, eval_both, run_with};
 use crate::compiler::bytecode::{
     ChunkBody, CompareTest, ExtOp, Opcode, PRIM_TYPE, PRIM_TYPE_LAST, TYPEOF_SWITCH_TABLE,

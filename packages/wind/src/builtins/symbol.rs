@@ -4,6 +4,11 @@
 
 //! ECMAScript `Symbol` builtins, well-known symbols, and the global symbol registry.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
@@ -487,6 +492,7 @@ const CONF_ONLY: u8 = PropertyFlags::CONFIGURABLE.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use crate::DefaultHost;
     use crate::realm::Realm;
 

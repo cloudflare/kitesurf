@@ -5,7 +5,10 @@
 //! Direct eval runtime execution and arguments object construction.
 
 use core::ops::ControlFlow;
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError, error_parts, error_wrap};
@@ -708,7 +711,7 @@ fn compile_eval_program(
 ) -> Result<ChunkId, JsError> {
     if let Some(script) = lazy_script {
         let first = vm.chunks.mark();
-        let mut store = std::mem::take(&mut vm.lazy_store);
+        let mut store = core::mem::take(&mut vm.lazy_store);
         let policy = store.policy;
         let proposals = vm.proposals;
         let result = {

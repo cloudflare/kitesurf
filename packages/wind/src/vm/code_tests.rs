@@ -5,6 +5,9 @@
 //! Code that nothing can run any more is freed, and all other code still works. Most tests let
 //! new code take the freed numbers, because a forgotten reference would then run that instead.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::error::JsError;
 use crate::gc::GcStats;
 use crate::host::HostHooks;

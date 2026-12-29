@@ -5,6 +5,8 @@
 //! Builders for cached for-in lists over dictionaries and element storage.
 //! They snapshot keys at loop start so later mutations fall back to checks.
 
+use alloc::vec::Vec;
+
 use super::*;
 
 enum StartElements {

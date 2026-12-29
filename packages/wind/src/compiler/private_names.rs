@@ -4,6 +4,8 @@
 
 //! Per-evaluation private-name keys and private member bytecode helpers.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;

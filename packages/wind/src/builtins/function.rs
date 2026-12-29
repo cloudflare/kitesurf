@@ -5,6 +5,10 @@
 //! ECMAScript `Function` builtins: `call`, `apply`, `bind`, `toString`, and
 //! `Symbol.hasInstance`.
 
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{

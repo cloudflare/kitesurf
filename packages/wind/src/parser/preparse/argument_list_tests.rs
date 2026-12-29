@@ -4,6 +4,10 @@
 
 //! Skipped inner functions keep the rest list and the arguments object of the function around them.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 const CASES: [(&str, &str); 13] = [
     (
         "(function (...v) { function next() { @ return v.length + ':' + v[1]; } show(next()); })(1, 2, 3);",

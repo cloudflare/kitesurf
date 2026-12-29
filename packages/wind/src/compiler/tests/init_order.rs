@@ -6,6 +6,10 @@
 //! or class that declares it. Tests fill unused registers, so a missing check returns a number.
 
 use super::*;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_op};
 use crate::compiler::lazy_store::LazyPolicy;
 use crate::realm::RealmOptions;

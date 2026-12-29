@@ -5,6 +5,7 @@
 //! Conversions between JavaScript values and `temporal_rs` values.
 
 use core::str::FromStr;
+use alloc::string::ToString;
 
 use temporal_rs::fields::{CalendarFields, DateTimeFields, ZonedDateTimeFields};
 use temporal_rs::options::{

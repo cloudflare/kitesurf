@@ -6,6 +6,7 @@
 //! Avoids temporary Vec allocations and shrink reallocations on hot VM paths.
 
 use core::cmp::Ordering;
+use alloc::boxed::Box;
 
 use super::arith::{mul_wide, mul_wide_split, sqr_wide};
 use super::{BigInt, BigUint, Limbs, Sign, inline_u64};

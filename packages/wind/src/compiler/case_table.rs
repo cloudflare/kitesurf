@@ -5,6 +5,9 @@
 //! Constant `switch` cases. One instruction finds the clause of a value in a hash table, because
 //! a chain of tests takes longest for the default and for all the cases near the end.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::{Opcode, TYPEOF_SWITCH_TABLE, encode_abx, encode_sjx};
 use crate::compiler::emit::{Fixup, FixupKind, FuncCtx};
 pub(crate) use crate::compiler::strict_key::strict_key;
@@ -338,6 +341,7 @@ impl FuncCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn table(strings: &mut StringArena, cases: &[Value]) -> Vec<Value> {
         let mut slots = vec![Value::EMPTY; (cases.len() * 2).next_power_of_two()];

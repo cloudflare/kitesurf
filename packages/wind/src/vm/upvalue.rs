@@ -4,6 +4,8 @@
 
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::function::FLAG_BOUND;
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};

@@ -5,6 +5,8 @@
 //! Promise objects and their settlement. Errors become rejections in here, so settling a
 //! promise cannot fail and callers do not have to decide where a throwing `then` belongs.
 
+use alloc::{format, vec};
+
 use crate::builtins::number::{is_construct_call, new_target_prototype};
 use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;

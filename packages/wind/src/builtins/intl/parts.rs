@@ -6,6 +6,8 @@
 //! so the parts become strings of their own only for `formatToParts` and the like.
 
 use core::ops::Range;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};

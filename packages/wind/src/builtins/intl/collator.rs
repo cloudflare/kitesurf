@@ -4,6 +4,10 @@
 
 //! Locale-sensitive string comparison and case mapping.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::builtins::intl::{
     BRAND_COLLATOR, DEFAULT_LOCALE, brand_state, canonicalize_locale_list, get_global_value,
     make_bound_function, split_fields,

@@ -4,6 +4,8 @@
 
 //! Binding patterns, formal parameters, and early-error validators.
 
+use alloc::vec::Vec;
+
 pub(crate) use super::decl_scope::collect_pat_names;
 
 use super::decl_scope::{FEW_NAMES, resolve_obj_error};

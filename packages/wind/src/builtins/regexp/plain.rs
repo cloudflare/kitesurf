@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::engine::Matches;
@@ -49,7 +52,7 @@ pub(super) fn is_native(vm: &Vm, value: V, func: NFn) -> bool {
         && vm
             .natives
             .get(header.aux_u32 as usize)
-            .is_some_and(|native| std::ptr::fn_addr_eq(native.func, func))
+            .is_some_and(|native| core::ptr::fn_addr_eq(native.func, func))
 }
 
 /// Every write to a prototype moves the epoch that inline caches depend on, so the ten lookups

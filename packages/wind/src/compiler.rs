@@ -12,6 +12,10 @@ pub(crate) mod case_table;
 mod proof_facts;
 mod strict_key;
 mod class;
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 pub(crate) use class::private_atom;
 mod const_fold;
 mod dynamic_scope;
@@ -58,7 +62,7 @@ use crate::heap::Heap;
 use crate::parser::PError;
 use crate::parser::ast::Program;
 use crate::value::ChunkId;
-use rustc_hash::FxHashMap;
+use crate::collections::FxHashMap;
 
 type CResult<T> = Result<T, PError>;
 
@@ -190,7 +194,7 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
     if f.code.len() <= reach {
         return Ok(false);
     }
-    let old_fixups = std::mem::take(&mut f.fixups);
+    let old_fixups = core::mem::take(&mut f.fixups);
     let mut expansions: Vec<PendingExpansion> = Vec::new();
     let mut expansion_of: Vec<Option<usize>> = vec![None; old_fixups.len()];
     for (index, fixup) in old_fixups.iter().enumerate() {
@@ -434,7 +438,7 @@ pub fn compile_script_in_vm(
         compiler.lazy_origin = 0;
         compiler.lazy_policy = policy;
         compiler.proposals = proposals;
-        compiler.lazy_store = Some(std::mem::take(store));
+        compiler.lazy_store = Some(core::mem::take(store));
         let result = compiler.compile_root(program, None, strict);
         *store = compiler.lazy_store.take().unwrap_or_default();
         result
@@ -463,7 +467,7 @@ pub(crate) fn compile_script_in_vm_pending(
         compiler.lazy_origin = 0;
         compiler.lazy_policy = policy;
         compiler.proposals = proposals;
-        compiler.lazy_store = Some(std::mem::take(store));
+        compiler.lazy_store = Some(core::mem::take(store));
         let result = compiler.compile_root_pending(program, None, strict);
         *store = compiler.lazy_store.take().unwrap_or_default();
         result
@@ -512,7 +516,7 @@ pub(crate) fn compile_function_in_vm(
         compiler.lazy_origin = 0;
         compiler.lazy_policy = policy;
         compiler.proposals = proposals;
-        compiler.lazy_store = Some(std::mem::take(store));
+        compiler.lazy_store = Some(core::mem::take(store));
         compiler.push_func(None, false, false, crate::atom::Atom::INVALID);
         let result = compiler.compile_child_function(fn_id, 0, 0);
         *store = compiler.lazy_store.take().unwrap_or_default();

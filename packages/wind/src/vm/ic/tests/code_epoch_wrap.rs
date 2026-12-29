@@ -6,6 +6,10 @@
 //! Each test verifies that swapped or freed chunks cannot match stale cache entries.
 
 use std::sync::{Arc, Mutex};
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::compiler::bytecode::ChunkStorage;
 use crate::error::JsError;

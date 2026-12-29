@@ -5,6 +5,8 @@
 //! Built-in classes that the embedder defines too. One prototype stands for both, so its methods
 //! have to work on the embedder's instances, whose internal slots only the embedder can read.
 
+use alloc::borrow::ToOwned;
+
 use crate::atom::Atom;
 use crate::builtins::object::{KeyKind, get_global, own_entry, own_keys};
 use crate::builtins::promise::call_stateful_function;
@@ -211,6 +213,9 @@ fn mark_branded(vm: &mut Vm, proto: ObjectId, ctor: Value, index: u8, branded: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
     use crate::error::ErrorKind;
     use crate::host::HostHandle;
     use crate::realm::Realm;

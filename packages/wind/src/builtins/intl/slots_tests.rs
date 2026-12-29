@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
+use alloc::format;
+
 use crate::eval_fresh;
 #[test]
 fn intl_internal_slots_are_invisible_to_reflection() {

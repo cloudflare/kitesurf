@@ -4,7 +4,10 @@
 
 //! ECMA-262 RegExp constructor, prototype accessors, and String match helpers.
 
-use std::ops::Range;
+use core::ops::Range;
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::number::{is_construct_call, new_target_prototype};
 use super::number_ops::to_uint32;

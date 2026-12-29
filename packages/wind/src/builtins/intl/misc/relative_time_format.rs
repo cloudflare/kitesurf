@@ -4,7 +4,9 @@
 
 //! `Intl.RelativeTimeFormat` formatting, parts, and resolved options.
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
 
 use super::super::formatter::{self, choice, locale_matcher, word};
 use super::super::number_format::NumberFormatter;

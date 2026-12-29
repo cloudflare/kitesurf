@@ -5,6 +5,10 @@
 //! A slow path must root the operand it is not converting: user code run for the other
 //! operand can overwrite the only register that still held it, then trigger a collection.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::bigint::BigInt;
 
 use crate::atom::Atom;

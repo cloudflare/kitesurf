@@ -4,6 +4,10 @@
 
 //! Source that needs more than 255 registers.
 
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::eval_fresh;
 
 fn run(source: &str) -> String {

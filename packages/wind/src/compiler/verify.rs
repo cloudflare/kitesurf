@@ -4,6 +4,9 @@
 
 //! Bytecode verifier.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::decode::sign_extend_24;

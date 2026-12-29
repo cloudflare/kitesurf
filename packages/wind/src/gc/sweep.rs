@@ -106,6 +106,8 @@ fn unlink_view(heap: &mut Heap, buffer: ObjectId, view: ObjectId) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::super::{RootScope, collect};
     use crate::heap::{
         ElementsKind, FLAG_TRACE, Heap, ObjHeader, ObjectKind, SlabClass, StackTraceData,

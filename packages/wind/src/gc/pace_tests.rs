@@ -5,6 +5,8 @@
 //! Which kind of collection comes next, decided by what the last ones found. The gc_zeal build
 //! does not ask, because it alternates between the two.
 
+use alloc::format;
+
 use super::GcStats;
 use crate::builtins::typed_array::view::alloc_external_buffer;
 use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};

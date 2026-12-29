@@ -5,6 +5,9 @@
 //! What a promise operation costs, counted instead of timed, and who runs the jobs.
 //! Budgets are here too, because a chain of jobs is a loop without a back edge.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use crate::builtins::promise::{Job, drain_microtasks, run_job};
 use crate::counters::{Event, total};
 use crate::error::JsError;

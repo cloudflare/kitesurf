@@ -4,6 +4,9 @@
 
 //! Objects with more properties than a computed key may give a shape.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+
 use crate::counters::{Event, total};
 
 /// Declares `names` and `object`, which has them all as properties written in the source.

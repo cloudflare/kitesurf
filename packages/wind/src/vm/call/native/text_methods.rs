@@ -5,6 +5,8 @@
 //! Native shortcuts for text slicing, padding, repeating, replacing, joining, and `Array.at`.
 //! Keeps flat Latin-1 and dense-array calls off `call_known_fallback` and temporary buffers.
 
+use alloc::vec::Vec;
+
 use crate::builtins::string::replace::replace_all_plain;
 use crate::heap::{ElementsKind, ObjectKind};
 use crate::string::SHORT_ASCII;

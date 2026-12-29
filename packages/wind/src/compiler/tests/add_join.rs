@@ -5,6 +5,8 @@
 //! Addition-chain lowering semantics, bytecode, and swap verification.
 //! Cases cover coercion order, overflow, non-ASCII single characters, and window bounds.
 
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_op};
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
 

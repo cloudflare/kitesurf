@@ -5,6 +5,7 @@
 //! Pure dense-array operations and stable fallible sort kernels.
 
 use core::cmp::Ordering;
+use alloc::vec::Vec;
 
 use crate::error::JsError;
 use crate::heap::ElementsKind;
@@ -606,6 +607,9 @@ fn copy_values(values: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::boxed::Box;
+    use alloc::string::ToString;
     use crate::heap::Heap;
     use crate::value::{ObjectId, SymbolId};
     use crate::bigint::BigInt;

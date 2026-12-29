@@ -5,6 +5,10 @@
 //! Property keys held only in Rust locals while page code runs. Each case collects inside a
 //! getter or trap, then allocates symbols or strings that take the freed ids.
 
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::young_tests::{engine, run};
 use crate::atom::Atom;
 use crate::error::JsError;

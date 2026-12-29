@@ -6,6 +6,7 @@
 //! file, because the collector frees whatever it is not told about.
 
 use core::ops::Range;
+use alloc::vec::Vec;
 
 use crate::bigint::BigInt;
 

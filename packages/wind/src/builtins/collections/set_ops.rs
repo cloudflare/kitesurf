@@ -4,6 +4,8 @@
 
 //! ES2025 Set algebra methods driven by a lazily compiled prelude over Set table primitives.
 
+use alloc::vec;
+
 use super::keyed::{next_entry, remove, set_add_obj, size};
 use super::weak::{Host, bool_value};
 use super::{alloc_set_instance, has_entry};

@@ -4,6 +4,9 @@
 
 //! Global lexical TDZ checks ignore declarations in nested blocks.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+
 fn eval(source: &str) -> String {
     super::eval_both(source)
 }

@@ -5,6 +5,7 @@
 //! Generator parameter-prologue execution, spread flattening, and array builders.
 
 use core::ops::Range;
+use alloc::vec::Vec;
 use smallvec::SmallVec;
 use super::*;
 use crate::builtins::array_ops::{kind_from_values, kind_from_values_owned};

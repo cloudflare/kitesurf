@@ -4,6 +4,8 @@
 
 //! Cold `Vm` clone used when a realm snapshot is copied.
 
+use alloc::vec::Vec;
+
 use super::Vm;
 
 impl Clone for Vm {

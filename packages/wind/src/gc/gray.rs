@@ -5,8 +5,11 @@
 //! The graph of objects that no root of this heap reaches, for the cycle collector that decides
 //! about references between this heap and V8.
 
+use alloc::vec::Vec;
+
 use hashbrown::HashMap;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use crate::collections::FxHashMap;
+use rustc_hash::FxBuildHasher;
 
 use crate::heap::bits::BitSet;
 use crate::heap::{Heap, ObjHeader, ObjectKind, payload_index};

@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use alloc::{format, vec};
 
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;

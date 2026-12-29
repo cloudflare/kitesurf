@@ -652,6 +652,10 @@ pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use crate::error::ErrorKind;
 
     fn eval(source: &str) -> String {

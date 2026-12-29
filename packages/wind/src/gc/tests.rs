@@ -4,6 +4,10 @@
 
 //! Unit tests for rooting, mark-sweep, ephemerons, weak refs, and gray graphs.
 
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use super::weak::take_ephemeron_visits;
 use super::{RootScope, collect};
 use crate::heap::{

@@ -358,6 +358,8 @@ impl VerifiedChunkBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::boxed::Box;
     use crate::compiler::bytecode::{Opcode, PicEntry, encode_abx};
 
     #[test]

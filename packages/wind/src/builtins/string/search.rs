@@ -127,6 +127,8 @@ pub(crate) fn find_bytes_rare_starts(hay: &[u8], pat: &[u8], limit: usize) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     #[test]
     fn rare_search_handles_empty_short_longer_and_boundary_needles() {

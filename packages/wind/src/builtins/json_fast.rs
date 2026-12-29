@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 #![allow(clippy::too_many_arguments)]
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 use smallvec::SmallVec;
 

@@ -6,6 +6,7 @@
 //! array for its constructor, which costs more than joining a few elements.
 
 use core::iter::once;
+use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
@@ -536,6 +537,9 @@ fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>>
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::counters::{Event, total};
     use crate::heap::ElementsKind;
 

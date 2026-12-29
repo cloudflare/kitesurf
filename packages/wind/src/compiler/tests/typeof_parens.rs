@@ -4,6 +4,8 @@
 
 //! `typeof` of a parenthesized unresolvable identifier, and tests of a type.
 
+use alloc::string::String;
+
 fn eval(source: &str) -> String {
     super::eval_both(source)
 }

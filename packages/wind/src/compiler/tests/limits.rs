@@ -6,6 +6,10 @@
 
 use std::thread;
 use std::time::{Duration, Instant};
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::atom::AtomTable;

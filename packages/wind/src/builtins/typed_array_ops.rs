@@ -6,6 +6,8 @@
 
 pub mod data_view;
 
+use alloc::vec::Vec;
+
 use data_view::{f16_to_f64, f64_to_f16, to_uint8_clamp};
 
 use crate::builtins::number_ops::to_int32;
@@ -574,6 +576,9 @@ fn sort_float(span: &mut [u8], size: usize, exp: u64, mant: u64, sign: u64) -> R
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::{
         Buf, Res, TypedArrayKind as K, TypedElement as E, View, copy_within as copy,
         fill as put_fill, get_elem as get, includes as has, index_of as find,

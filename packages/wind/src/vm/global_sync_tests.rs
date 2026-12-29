@@ -5,6 +5,9 @@
 //! Code reads a global from a copy of the property. Every way to change the property must reach
 //! every way to read the global, also in functions that have read it before.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use crate::Engine;
 
 /// Each reads the global `x` in another way, or tells why that is not possible.

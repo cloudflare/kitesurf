@@ -57,6 +57,10 @@ pub mod typed_array;
 pub mod typed_array_ops;
 pub mod uri;
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass, SparseElements};
 use crate::host::HostHooks;

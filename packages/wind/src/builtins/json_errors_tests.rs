@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+
 /// Each row is a text and the message of the error that `JSON.parse` throws for it in V8.
 #[test]
 fn parse_errors_match_v8() {

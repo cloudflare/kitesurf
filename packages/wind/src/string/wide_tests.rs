@@ -3,6 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use std::cmp::Ordering;
+use alloc::vec;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::*;
 use crate::string::{Text, TextView};

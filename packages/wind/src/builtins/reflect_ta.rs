@@ -75,6 +75,9 @@ pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+
     use crate::error::ErrorKind;
     use crate::{Engine, RealmSnapshot};
     fn eval(source: &str) -> String {

@@ -5,6 +5,8 @@
 #![feature(optimize_attribute)]
 #![allow(dead_code, unused_imports)]
 
+extern crate alloc;
+
 #[path = "support.rs"]
 mod support;
 pub(crate) use support::{atom, builtins, parser, platform, shape, small_map, vm};

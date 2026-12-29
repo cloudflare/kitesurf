@@ -5,6 +5,10 @@
 //! Random functions full of side effects, compiled eagerly and lazily by the AST compiler.
 
 use super::*;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::value::ChunkId;
 use crate::vm::Vm;
 use crate::{DefaultHost, Realm};

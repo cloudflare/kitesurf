@@ -4,6 +4,8 @@
 
 //! Cold `Heap` clone used when a realm snapshot is copied.
 
+use alloc::vec::Vec;
+
 use super::Heap;
 use super::unswept;
 
@@ -58,7 +60,7 @@ impl Heap {
             generators: super::Arena::empty_placeholder(),
             arguments: super::Arena::empty_placeholder(),
             stack_traces: super::Arena::empty_placeholder(),
-            stack_trace_objects: rustc_hash::FxHashMap::default(),
+            stack_trace_objects: crate::collections::FxHashMap::default(),
             external: super::external::ExternalBinary::default(),
             roots: crate::gc::RootStack::new(),
             keep_during_job: Vec::new(),

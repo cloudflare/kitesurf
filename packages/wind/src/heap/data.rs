@@ -5,8 +5,10 @@
 //! Kind-specific payload structs owned by the heap's typed arenas.
 
 use core::sync::atomic::{AtomicU16, Ordering};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -560,13 +562,13 @@ pub struct FinalizationRegistryData {
     pub cleanup: Value,
     /// Registered cleanup cells (unregistered entries are tombstoned with `target = EMPTY`).
     pub registrations: Vec<FinalizationRegistration>,
-    pub(crate) ready: std::collections::VecDeque<FinalizationRegistration>,
+    pub(crate) ready: alloc::collections::VecDeque<FinalizationRegistration>,
     /// Intrusive next-slot chain parallel to `registrations` for cells sharing a token.
     pub(crate) next_same_token: Vec<u32>,
     /// Maps each active `unregister_token` to `(head_slot, active_count)` in `registrations`.
-    pub(crate) token_heads: rustc_hash::FxHashMap<Value, (u32, u32)>,
+    pub(crate) token_heads: crate::collections::FxHashMap<Value, (u32, u32)>,
     /// Counts how many entries in `ready` carry each `unregister_token`.
-    pub(crate) ready_token_counts: rustc_hash::FxHashMap<Value, u32>,
+    pub(crate) ready_token_counts: crate::collections::FxHashMap<Value, u32>,
     /// Number of tombstoned entries currently in `registrations`.
     pub(crate) tombstones: usize,
     /// Set while the registry waits in `Heap::pending_finalizations`,

@@ -4,6 +4,8 @@
 
 //! `instanceof` and `Function.prototype[Symbol.hasInstance]`.
 
+use alloc::format;
+
 use crate::builtins::to_bool;
 use super::*;
 

@@ -2,6 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::compare;
 use crate::counters::{Event, total};
 use crate::{Engine, eval_fresh};

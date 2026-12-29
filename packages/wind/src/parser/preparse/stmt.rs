@@ -5,6 +5,9 @@
 //! Statement-side zero-AST preparser for deferred function bodies.
 //! Unsupported statement forms bail out so the caller can fall back to a full parse.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::super::ast::AstArena;

@@ -4,9 +4,10 @@
 
 //! Buffers and views whose bytes live in the host.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
-use rustc_hash::FxHashSet;
+use crate::collections::FxHashSet;
 
 use crate::compiler::bytecode::{SourceText, WeakSourceText};
 use crate::host::HostHandle;

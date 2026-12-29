@@ -4,6 +4,8 @@
 
 //! BigInt constructor, width functions, and prototype methods wired to `bigint_ops`.
 
+use alloc::format;
+
 use crate::bigint::BigInt;
 
 use super::convert::to_primitive;
@@ -235,6 +237,7 @@ pub fn install_bigint_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))

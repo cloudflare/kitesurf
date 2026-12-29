@@ -4,6 +4,8 @@
 
 //! Statement and control-flow codegen.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind};

@@ -4,6 +4,8 @@
 
 //! Template literal and tagged-template lowering.
 
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;

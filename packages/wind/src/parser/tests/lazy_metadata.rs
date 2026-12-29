@@ -4,6 +4,11 @@
 
 //! Parser metadata recorded for lazy function compilation.
 
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::parse_program;
 use crate::atom::AtomTable;
 use crate::parser::ast::{FunctionAst, LazyBits, Program};

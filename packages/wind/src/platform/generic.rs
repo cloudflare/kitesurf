@@ -9,6 +9,8 @@ use core::hash::BuildHasher;
 use core::sync::atomic::Ordering;
 use std::collections::hash_map::RandomState;
 use std::sync::{Mutex, OnceLock};
+use alloc::vec::Vec;
+use std::println;
 
 use crate::value::Value;
 

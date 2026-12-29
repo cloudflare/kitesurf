@@ -5,6 +5,8 @@
 //! Young collections between the steps of code that waits: promises, queued jobs, suspended
 //! frames, bindings that instructions remember, and functions that are not compiled yet.
 
+use alloc::format;
+
 use super::young_tests::{ZEAL, engine, run, young_from_outside};
 use crate::{DefaultHost, Engine};
 use crate::builtins::promise::{Job, drain_microtasks, run_job};

@@ -11,6 +11,8 @@ pub(crate) mod bytes;
 mod construct;
 mod external;
 mod methods;
+use alloc::vec::Vec;
+
 use buffer::*;
 use methods::*;
 
@@ -582,6 +584,8 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use crate::error::ErrorKind;
 
     fn check(src: &str, expected: &str) {

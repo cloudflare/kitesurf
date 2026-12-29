@@ -257,6 +257,9 @@ impl Lexer<'_> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+
     use super::super::super::ast::LazyBits;
     use super::super::super::{parse_script, parse_script_with_lazy};
     use super::super::{Kw, Lexer, Punct, TokenKind};

@@ -5,7 +5,9 @@
 //! Per-instance cache of parsed RegExp literal IR closures, keyed by the instance seed
 //! and bounded by entry count and UTF-16 unit length.
 
-use std::cell::RefCell;
+use core::cell::RefCell;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::hash::{SeededBuildHasher, SeededHashMap, hash_u16s, seed};
 use crate::parser::RegExpFlags;

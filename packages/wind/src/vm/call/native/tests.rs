@@ -6,6 +6,9 @@
 //! most tests compare the two on every kind of operand.
 
 use std::cell::{Cell, RefCell};
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use super::{MARKS, Native, Shortcut};
 use crate::builtins::typed_array::view;

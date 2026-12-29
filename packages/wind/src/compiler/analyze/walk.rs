@@ -5,7 +5,9 @@
 //! Single traversal over statements and expressions for scope and local analysis, plus the
 //! shared callback walker used by the argument and rest-parameter scans.
 
-use rustc_hash::FxHashMap;
+use alloc::vec::Vec;
+
+use crate::collections::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use crate::atom::Atom;

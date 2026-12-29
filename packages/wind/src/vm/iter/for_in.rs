@@ -4,6 +4,8 @@
 
 //! Loops over the enumerable names of an object and its prototypes.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::*;
@@ -108,7 +110,7 @@ fn start_for_in(vm: &mut Vm, host: Host<'_>, source: Value, dst: usize) -> Resul
 #[optimize(size)]
 fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, JsError> {
     let mut keys = Vec::new();
-    let mut seen = rustc_hash::FxHashSet::<Atom>::default();
+    let mut seen = crate::collections::FxHashSet::<Atom>::default();
     let mut current = source;
     for _ in 0..256 {
         let Some(id) = current.as_object() else {

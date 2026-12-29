@@ -4,9 +4,12 @@
 
 //! Immutable scope snapshots, shared restored views, and snapshot build accounting.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::boxed::Box;
+#[cfg(test)]
+use std::thread_local;
 
-use rustc_hash::FxHashMap;
+use crate::collections::FxHashMap;
 
 use crate::atom::Atom;
 use super::{Binding, SCOPE_INDEX_THRESHOLD, ScopeFrame, retains_binding};

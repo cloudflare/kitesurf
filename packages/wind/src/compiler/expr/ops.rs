@@ -4,6 +4,8 @@
 
 //! Shared expression operand and operator helpers.
 
+use alloc::boxed::Box;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ElemIndex, ExtOp, Opcode};
 use crate::compiler::emit::Compiler;

@@ -4,6 +4,8 @@
 
 //! `Temporal.Now` builtin.
 
+use alloc::format;
+
 use temporal_rs::host::{HostClock, HostHooks as TemporalHostHooks, HostTimeZone};
 use temporal_rs::now::Now;
 use temporal_rs::provider::TimeZoneProvider;

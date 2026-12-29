@@ -5,6 +5,8 @@
 //! Properties of an object without a shape, in the order they were added. Objects used as maps
 //! end up here, so adding and removing names has to stay cheap at any size.
 
+use alloc::vec::Vec;
+
 use super::PropertyFlags;
 use crate::atom::Atom;
 use crate::small_map::{CompactIndex, TOMBSTONE_SLOT, TOMB_U32};
@@ -541,6 +543,7 @@ impl crate::heap::arena::BufferBytes for DictObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use crate::heap::arena::BufferBytes;
     use crate::small_map::COMPACT_POS_MAX;
 

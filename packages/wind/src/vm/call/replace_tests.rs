@@ -5,6 +5,9 @@
 //! Tests for in-loop global RegExp replacer callbacks and their fallbacks.
 //! Covers fast and slow return values, reentrancy, GC, and fuel parity.
 
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+
 use crate::vm::FUEL_EXHAUSTED_MESSAGE;
 use crate::Engine;
 

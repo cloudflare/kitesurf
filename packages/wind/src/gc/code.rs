@@ -5,6 +5,8 @@
 //! Which code a full collection reaches. What only dead code refers to is dead as well, and a
 //! script that ran once often leaves large strings behind.
 
+use alloc::vec::Vec;
+
 use super::mark::Work;
 use super::weak;
 use crate::builtins::error::stack::source_offset_at;

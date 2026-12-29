@@ -244,6 +244,8 @@ pub(super) fn write_upval_slow(vm: &mut Vm, index: usize, value: Value, pc: u32)
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+
     use crate::eval_fresh;
     use crate::string::StringArena;
     use crate::value::StringId;

@@ -5,6 +5,8 @@
 //! The single-pass direct JSON serializer, its primitive and string writers, and entrypoints.
 //! Object member enumeration lives in `json_members.rs`.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::buf::{JsonBuf, is_plain_ordinary};

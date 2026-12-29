@@ -4,6 +4,10 @@
 
 //! Edge-case, prototype-mutation, host-object, and GC tests for the plain `Object` fast paths.
 //! Each test warms a cache before mutating prototypes or collecting garbage to exercise guards.
+use alloc::vec;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::host::{HostHandle, HostHooks, PropDesc};

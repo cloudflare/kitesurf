@@ -5,6 +5,8 @@
 //! Creates generators. Recursive ones create an object for every few values, so finding the
 //! prototype by name or reading the code of the function each time would show.
 
+use alloc::vec::Vec;
+
 use super::gen_impl::*;
 use super::*;
 use crate::builtins::function::FLAG_BOUND;

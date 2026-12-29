@@ -5,6 +5,8 @@
 //! Inline Float32Array elements must match the property protocol bit for bit, because a caller
 //! cannot tell which of the two served an access.
 
+use alloc::vec;
+
 use crate::DefaultHost;
 use crate::compiler::bytecode::{Opcode, VerifiedChunkBody, encode_abx};
 use crate::realm::Realm;

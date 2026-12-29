@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{

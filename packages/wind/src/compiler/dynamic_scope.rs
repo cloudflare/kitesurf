@@ -4,6 +4,11 @@
 
 //! Direct emission for names that resolve through dynamic `with` scopes.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FuncCtx};

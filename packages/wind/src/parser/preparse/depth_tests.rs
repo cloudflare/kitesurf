@@ -6,6 +6,8 @@
 //! Every test runs on a 4 MiB thread stack so native frames match the compiler limits suite.
 
 use std::thread;
+use alloc::format;
+use alloc::string::String;
 
 use crate::atom::AtomTable;
 use crate::error::ErrorKind;

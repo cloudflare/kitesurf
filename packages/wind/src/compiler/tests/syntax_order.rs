@@ -5,6 +5,9 @@
 //! Line terminators, evaluation order and property flags that only the removed single-pass
 //! compiler's tests checked.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::{Engine, ErrorKind};
 
 fn eval(source: &str) -> String {

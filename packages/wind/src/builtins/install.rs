@@ -4,6 +4,8 @@
 
 //! Central installer invoking all extended ECMA-262 builtin modules.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
@@ -252,6 +254,9 @@ pub fn install_all(
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     use crate::error::ErrorKind;
     use crate::{Engine, eval_fresh};
 
@@ -355,7 +360,7 @@ mod tests {
         use crate::value::{ObjectId, ShapeId, Value};
         use crate::vm::NativeFnPtr;
         use crate::vm::property::read_own_slot;
-        use rustc_hash::FxHashSet;
+        use crate::collections::FxHashSet;
 
         let engine = Engine::new().expect("engine");
         let vm = &engine.realm().vm;

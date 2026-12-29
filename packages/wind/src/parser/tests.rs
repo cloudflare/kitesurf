@@ -14,6 +14,9 @@ mod lexer_cases;
 mod slice_boundaries;
 
 use super::*;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::AtomTable;
 
 pub(crate) fn parse_program(source: &str, strict: bool) -> Result<(Program, AtomTable), JsError> {

@@ -5,6 +5,9 @@
 //! Cold bytecode tables kept behind one optional pointer on `ChunkBody`.
 //! Most functions have none of these tables and avoid their header cost completely.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::Span;
 use crate::value::ChunkId;

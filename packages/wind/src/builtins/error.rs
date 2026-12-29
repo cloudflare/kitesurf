@@ -33,6 +33,9 @@ pub(crate) fn gc_native(
 #[rustfmt::skip]
 mod imp {
 use super::*;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const NONE: PropertyFlags = PropertyFlags::NONE;
@@ -374,6 +377,10 @@ pub(crate) use imp::is_error_object;
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests {
+    use alloc::format;
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+
     use crate::Engine;
     use crate::error::{ErrorKind, JsError};
     use crate::host::HostHooks;

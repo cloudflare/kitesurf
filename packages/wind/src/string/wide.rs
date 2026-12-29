@@ -1,8 +1,11 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-use std::borrow::Cow;
-use std::cmp::Ordering;
+use alloc::borrow::Cow;
+use core::cmp::Ordering;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use memchr::{memchr, memrchr};
 use super::{JsStringData, MAX_STRING_UNITS, StringArena, invalid_string_length};
 use crate::error::JsError;

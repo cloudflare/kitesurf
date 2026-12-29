@@ -5,6 +5,8 @@
 //! TypedArray constructors, conversions, and prototype method implementations.
 
 use core::cmp::Ordering;
+use alloc::borrow::ToOwned;
+use alloc::vec::Vec;
 use smallvec::SmallVec;
 
 pub(super) use super::construct::{make_typed_array, make_typed_array_proto};

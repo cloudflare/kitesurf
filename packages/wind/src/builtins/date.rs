@@ -4,6 +4,10 @@
 
 //! ECMA-262 `Date` constructor, statics, and full prototype surface.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use super::date_math as dm;
 use super::meta::{self, MethodSpec};
 use super::{

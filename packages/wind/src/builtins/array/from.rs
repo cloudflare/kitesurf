@@ -5,6 +5,8 @@
 //! `Array.from` and `Array.of` constructors over iterables and array-likes.
 
 use super::*;
+use alloc::vec::Vec;
+
 use crate::builtins::array_with_len;
 use crate::vm::{NATIVE_WORK_PER_STEP, advance_builtin, construct_value_inner, value_is_constructor};
 
@@ -447,6 +449,9 @@ fn store_mapped(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::ToString;
+
     use crate::error::ErrorKind;
 
     #[test]

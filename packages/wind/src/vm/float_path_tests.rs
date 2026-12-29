@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::string::String;
+
 use super::{compare_fast, fast_add, fast_add_imm, fast_div, fast_mul, fast_mul_imm, fast_sub};
 use crate::compiler::bytecode::Opcode;
 use crate::value::{CANON_NAN, SymbolId, Value};

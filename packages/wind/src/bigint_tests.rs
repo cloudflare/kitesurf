@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use std::hash::{Hash, Hasher};
+use alloc::vec;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 
 use super::*;
 use crate::builtins::bigint_div::{self, DivisionScratch};
