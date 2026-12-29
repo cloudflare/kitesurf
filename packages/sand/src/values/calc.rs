@@ -475,7 +475,16 @@ impl CalcNode {
             Self::NonNegative(child) => child.resolve_raw(basis_px, size_px).max(0.0),
             Self::Abs(child) => child.resolve_raw(basis_px, size_px).abs(),
             Self::Size => size_px,
-            Self::CalcSize { expr, .. } => expr.resolve_raw(basis_px, size_px),
+            Self::CalcSize { basis, expr } => {
+                let size = match basis {
+                    CalcSizeBasis::Keyword(_) => size_px,
+                    CalcSizeBasis::Node(node) if matches!(node.as_ref(), Self::CalcSize { .. }) => {
+                        size_px
+                    }
+                    CalcSizeBasis::Node(node) => node.resolve_raw(basis_px, size_px),
+                };
+                expr.resolve_raw(basis_px, size)
+            }
             Self::Anchor(a) => a
                 .fallback
                 .as_ref()
@@ -2789,7 +2798,10 @@ impl Parser<'_> {
                 Quantity::Len { px, pct, prov } => {
                     ParsedBasis::Foldable(Quantity::Len { px, pct, prov })
                 }
-                Quantity::Expr(node) => ParsedBasis::Foldable(Quantity::Expr(node)),
+                Quantity::Expr(node) => ParsedBasis::Stored(
+                    CalcSizeBasis::Node(node),
+                    Some(Quantity::Expr(Box::new(CalcNode::Size))),
+                ),
                 _ => return None,
             },
         };
@@ -2797,7 +2809,6 @@ impl Parser<'_> {
         let limit = self.max_depth * 4;
         let basis_height = match &basis {
             ParsedBasis::Stored(CalcSizeBasis::Node(node), _) => node.height(),
-            ParsedBasis::Foldable(Quantity::Expr(node)) => node.height(),
             _ => 0,
         };
         if basis_height >= limit {
@@ -3052,6 +3063,20 @@ mod tests {
         let node = parse_calc_size_keyword("calc-size(auto, size / 0)", &c, &l).expect("inf");
         assert_eq!(node.resolve(0.0, 1.0), MAX_LENGTH_PX);
         assert_eq!(eval_calc("calc-size(auto, size)", &c, &l), None);
+    }
+
+    #[test]
+    fn calc_size_expression_basis_stays_shared() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        let node = parse_calc_size_keyword("calc-size(min(50%, 10px), max(size, 5px))", &c, &l)
+            .expect("expr basis");
+        assert!(matches!(
+            &node,
+            CalcNode::CalcSize { basis: CalcSizeBasis::Node(basis), expr }
+                if matches!(basis.as_ref(), CalcNode::Min(_))
+                    && matches!(expr.as_ref(), CalcNode::Max(items) if items.iter().any(|item| matches!(item, CalcNode::Size)))
+        ));
+        assert_eq!(node.resolve(100.0, 0.0), 10.0);
     }
 
     #[test]
