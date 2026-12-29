@@ -8,6 +8,7 @@ use crate::box_builder::parse_table_span;
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace, KeyHasher, OuterHeights};
 use crate::fc::block::{cell_block_sizing, ratio_border_box, solve_auto_margins};
+use crate::fc::probe::Trial;
 use crate::fc::replaced_oof::{attach_in_tree_order, place_oof_candidates, PlacedOof};
 use crate::fc::{
     border_box_size, box_border_size, content_box_size, rect, relative_offset, union_rect,
@@ -31,11 +32,20 @@ use wave_dom::{Document, NodeId};
 
 mod columns;
 #[cfg(test)]
+mod kept_trials;
+#[cfg(test)]
 mod large_collapsed;
 pub(crate) use columns::Columns;
 type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
 const MAX_SPAN: usize = 1000;
+#[cfg(test)]
+thread_local! {
+    /// Give up every trial, so each cell is laid out again. A page has to look the same.
+    pub(crate) static GIVE_UP_TRIALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Trials that became the layout of their cell.
+    pub(crate) static KEPT_TRIALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cell {
     pub(crate) box_id: BoxId,
@@ -432,6 +442,10 @@ pub(crate) struct CellPlan<'a> {
     pub(crate) border: E4,
     pub(crate) width: f32,
     pub(crate) frag: Option<FragmentId>,
+    /// A trial layout at the probed width, which can be the cell's layout once its height is set.
+    trial: Option<Trial>,
+    /// The absolute block position that the trial was laid out at.
+    trial_y: f32,
 }
 impl CellPlan<'_> {
     /// The first baseline, or the end of the content without one. An empty cell has none.
@@ -740,14 +754,14 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
     }
     /// The height of a cell, the height of its content with its edges, and its first baseline.
-    pub(crate) fn probe_leaf(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, has_table_height: bool) -> (f32, f32, Option<f32>) {
+    pub(crate) fn probe_leaf(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, has_table_height: bool) -> (f32, f32, Option<f32>, Option<Trial>) {
         let mut child = self.leaf_space(id, width, p, b);
         child.abs_block_y = abs_y;
         child.empties_scrollers = has_table_height;
         let style = style_of(self.boxes, id).filter(|s| !s.writing_mode.is_vertical());
         let Some((style, own)) = style.and_then(|s| Some((s, specified_px(s.height)?.max(0.0)))) else {
-            let probed = self.ctx.probe(id, &child);
-            return (probed.size.height, probed.size.height, probed.first_baseline);
+            let (probed, trial) = self.ctx.try_out(id, &child);
+            return (probed.size.height, probed.size.height, probed.first_baseline, trial);
         };
         // Percentages in the cell wait for its used height. Only images refer to its own one.
         let inset = p[0] + p[2] + b[0] + b[2];
@@ -756,7 +770,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.set_replaced_block(Some(own - inset));
         child.empties_scrollers = true;
         let probed = self.ctx.probe(id, &child);
-        (probed.size.height.max(own), probed.size.height, probed.first_baseline)
+        (probed.size.height.max(own), probed.size.height, probed.first_baseline, None)
     }
     /// Make each row high enough for its cells once their baselines are at the same height. A cell
     /// over several rows moves the others down, but what it has below its baseline is not all here.
@@ -943,7 +957,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             let width = spanned_size(widths, &st.collapsed_cols, cell.col, cell.col_span, sx);
             let b = cell_border(style, col, cell);
             let p = padding_edges(style, self.percent_basis);
-            laid.push(CellPlan { cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, frag: None });
+            laid.push(CellPlan { cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, frag: None, trial: None, trial_y: 0.0 });
         }
         laid
     }
@@ -1577,7 +1591,10 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let width = run.probe_cell_width(cell.box_id, &child);
                 (width, width, None)
             } else {
-                run.probe_leaf(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, !style.height.is_auto() && explicit_border_h.is_some())
+                let (raw, content, line, trial) = run.probe_leaf(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, !style.height.is_auto() && explicit_border_h.is_some());
+                laid[idx].trial = trial;
+                laid[idx].trial_y = abs_y;
+                (raw, content, line)
             };
             let natural = raw.max(0.0);
             laid[idx].natural = natural;
@@ -1714,6 +1731,34 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         cell_base_y[idx] = physical.y;
         cell_rects[idx] = physical;
     }
+    // A trial stays the layout of its cell only while the trials before it stay too: giving one up
+    // frees what was laid out since its mark, which is the ones after it. Nothing is placed yet.
+    let mut staying = true;
+    #[cfg(test)]
+    if GIVE_UP_TRIALS.with(|flag| flag.get()) { staying = false; }
+    let mut dropped: Vec<usize> = Vec::new();
+    for cells in &row_cells {
+        for &idx in cells {
+            let Some(trial) = laid[idx].trial else { continue };
+            let cell = laid[idx].cell;
+            let own_block = style_of(boxes, cell.box_id).map_or(LengthPctAuto::Auto, |s| if vertical { s.width } else { s.height });
+            let definite = own_block.resolve(block_basis).is_some() || !style.height.is_auto() && explicit_border_h.is_some();
+            let h = cell_heights[idx];
+            // Which lines a cell keeps depends on where it is, unless it is far from the viewport.
+            let final_y = space.abs_block_y + cell_base_y[idx];
+            let same_lines = (laid[idx].trial_y - final_y).abs() < 0.01
+                || !space.keeps_inline_block(laid[idx].trial_y, h) && !space.keeps_inline_block(final_y, h);
+            staying = staying && !vertical && !definite && !space.pct_block_from_cell && !run.needs_normalize(cell.box_id)
+                && trial.left == 0 && same_lines && run.ctx.can_settle(trial, true);
+            if !staying { dropped.push(idx); }
+        }
+    }
+    if let Some(&first) = dropped.first() {
+        if let Some(trial) = laid[first].trial.take() { run.ctx.give_up(trial); }
+        for &idx in &dropped[1..] {
+            if laid[idx].trial.take().is_some() { run.ctx.fragments.release(); }
+        }
+    }
     let mut b_ink = rect(0.0, 0.0, grid_rect.width, 0.0);
     let (mut b_max_x, mut b_max_y) = (grid_rect.width, 0.0);
     let grid_frag = if has_captions {
@@ -1813,7 +1858,16 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     child.pct_block_from_cell = definite;
                 }
                 let cell_oof_mark = run.ctx.oof_candidates.len();
-                let frag = run.layout_cell(cell.box_id, &child);
+                let frag = match laid[idx].trial.take() {
+                    // Only the final space says whether a far cell can lay its children out again.
+                    Some(trial) => {
+                        #[cfg(test)]
+                        KEPT_TRIALS.with(|count| count.set(count.get() + 1));
+                        run.ctx.free_far_block_children(cell.box_id, trial.fragment, &child, cell_oof_mark);
+                        trial.fragment
+                    }
+                    None => run.layout_cell(cell.box_id, &child),
+                };
                 if !visible {
                     run.ctx.fragments.set_visibility_hidden(frag, true);
                 }
