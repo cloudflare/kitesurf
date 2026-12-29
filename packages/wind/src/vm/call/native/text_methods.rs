@@ -331,7 +331,7 @@ fn from_code_point(vm: &mut Vm, argc: u8, first: Value) -> Value {
         (0xD800 + (low >> 10)) as u16,
         (0xDC00 + (low & 0x3FF)) as u16,
     ];
-    Value::from_string(vm.heap.strings.intern_utf16(&pair))
+    Value::from_string(vm.heap.strings.intern_surrogate_pair(pair))
 }
 
 fn array_at(vm: &Vm, argc: u8, this: Value, first: Value) -> Value {

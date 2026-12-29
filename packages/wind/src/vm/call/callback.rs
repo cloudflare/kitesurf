@@ -467,6 +467,11 @@ fn call_reaction_slow(
     handler: ObjectId,
     arg0: Value,
 ) -> Result<Value, Value> {
+    if !vm.is_terminated()
+        && let Some(outcome) = crate::builtins::promise::try_outcome(vm, handler)
+    {
+        return outcome;
+    }
     vm.call_value(Value::from_object(handler), Value::UNDEFINED, &[arg0], host)
         .map_err(|error| crate::vm::caught_value(vm, &error))
 }

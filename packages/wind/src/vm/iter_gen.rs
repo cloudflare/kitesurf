@@ -154,7 +154,7 @@ static EMPTY_ELEMENTS: ElementsKind = ElementsKind::Empty;
 /// array without a shape can have some of them as properties.
 fn complete_elements(vm: &mut Vm, id: ObjectId) -> Option<&ElementsKind> {
     let header = vm.heap.header(id);
-    if header.shape == ShapeId::DICT || !builtin::is_plain_array(vm, id) {
+    if header.shape == ShapeId::DICT || !builtin::is_plain_array_header(vm, id, header) {
         return None;
     }
     let Some(elements) = header.elements else {
@@ -163,6 +163,7 @@ fn complete_elements(vm: &mut Vm, id: ObjectId) -> Option<&ElementsKind> {
     let kind = vm.heap.elements.get(elements)?;
     match kind {
         ElementsKind::Sparse(_) => None,
+        _ if kind.len() > i32::MAX as u32 => None,
         ElementsKind::PackedValues(data) if data.iter().any(|item| item.is_empty()) => None,
         _ => Some(kind),
     }

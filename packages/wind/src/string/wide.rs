@@ -754,31 +754,51 @@ fn mostly_wide(text: &str) -> bool {
 }
 impl StringArena {
     pub fn intern_utf16(&mut self, units: &[u16]) -> StringId {
-        self.try_intern_utf16(units).unwrap_or(StringId::EMPTY)
+        if units.len() >= WIDE_MIN_LEN {
+            return self
+                .try_intern_long_utf16(Cow::Borrowed(units))
+                .unwrap_or(StringId::EMPTY);
+        }
+        self.intern_short_utf16(units)
+    }
+    /// Interns a two-unit surrogate pair directly because both units exceed Latin-1
+    /// and two units are always below `WIDE_MIN_LEN` and `MAX_STRING_UNITS`.
+    #[inline]
+    pub(crate) fn intern_surrogate_pair(&mut self, pair: [u16; 2]) -> StringId {
+        self.alloc_data(JsStringData::utf16(Box::new(pair)))
     }
     pub fn try_intern_utf16(&mut self, units: &[u16]) -> Result<StringId, JsError> {
-        self.try_intern_utf16_cow(Cow::Borrowed(units))
+        if units.len() >= WIDE_MIN_LEN {
+            return self.try_intern_long_utf16(Cow::Borrowed(units));
+        }
+        Ok(self.intern_short_utf16(units))
     }
     pub fn try_adopt_utf16(&mut self, units: Vec<u16>) -> Result<StringId, JsError> {
-        self.try_intern_utf16_cow(Cow::Owned(units))
-    }
-    fn try_intern_utf16_cow(&mut self, units: Cow<'_, [u16]>) -> Result<StringId, JsError> {
+        if units.len() >= WIDE_MIN_LEN {
+            return self.try_intern_long_utf16(Cow::Owned(units));
+        }
         if units.is_empty() {
             return Ok(StringId::EMPTY);
-        }
-        if units.len() > MAX_STRING_UNITS as usize {
-            return Err(invalid_string_length());
         }
         if units.len() == 1 && units[0] < 128 {
             return Ok(StringId(u32::from(units[0]) + 1));
         }
-        if units.len() >= WIDE_MIN_LEN {
-            return self.try_intern_long_utf16(units);
+        if units.iter().all(|&unit| unit <= 0xFF) {
+            return Ok(self.alloc_latin1(units.iter().map(|&unit| unit as u8).collect()));
+        }
+        Ok(self.alloc_data(JsStringData::utf16(units.into_boxed_slice())))
+    }
+    fn intern_short_utf16(&mut self, units: &[u16]) -> StringId {
+        if units.is_empty() {
+            return StringId::EMPTY;
+        }
+        if units.len() == 1 && units[0] < 128 {
+            return StringId(u32::from(units[0]) + 1);
         }
         if units.iter().all(|&unit| unit <= 0xFF) {
-            return Ok(self.alloc_latin1(try_narrow_latin1(&units)?));
+            return self.alloc_latin1(units.iter().map(|&unit| unit as u8).collect());
         }
-        Ok(self.alloc_data(JsStringData::utf16(try_into_boxed_u16(units)?)))
+        self.alloc_data(JsStringData::utf16(units.to_vec().into_boxed_slice()))
     }
     #[cold]
     #[inline(never)]

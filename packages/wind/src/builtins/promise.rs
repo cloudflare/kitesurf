@@ -15,7 +15,7 @@ mod statics;
 
 pub(crate) use functions::{
     alloc_resolving_inline, call as call_stateful_function, call_resolving_shortcut,
-    module_url_resolver,
+    module_url_resolver, try_outcome,
 };
 pub use jobs::{Job, MicrotaskQueue, drain_microtasks, run_job};
 pub(crate) use protocol::{is_plain as is_plain_promise, protocol_is_intact};

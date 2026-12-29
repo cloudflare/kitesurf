@@ -49,6 +49,9 @@ pub fn sort_default_lex(elements: &mut ElementsKind, vm: &mut Vm) -> Result<bool
             Ok(true)
         }
         ElementsKind::PackedValues(data) => {
+            if lex_sort::try_sort_short_strings(data, &vm.heap.strings) {
+                return Ok(true);
+            }
             let mut keys = Vec::with_capacity(data.len());
             for &value in data.iter() {
                 let Some(key) = lex_key(value, vm)? else {

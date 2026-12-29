@@ -739,7 +739,7 @@ fn view_pic_get(
         }
         slot_idx
     };
-    view_pic_rest(vm, view.cells, table_index, atom, recv, id, start_idx)
+    view_pic_rest(vm, view.cells, table_index, atom, recv, start_idx)
 }
 
 /// Scans PIC slots starting at `start_idx` for non-own cache kinds or slots beyond the first two.
@@ -751,9 +751,11 @@ fn view_pic_rest(
     table_index: u32,
     atom: Atom,
     recv: Value,
-    id: ObjectId,
     start_idx: usize,
 ) -> Value {
+    let Some(id) = recv.as_object() else {
+        return Value::EMPTY;
+    };
     let Some(table) = super::dispatch_cold::active_chunk_body(vm)
         .pics
         .get(table_index as usize)
@@ -882,7 +884,7 @@ fn fast_get_object_rest(
         k if k == IcKind::OwnAccessor as u32
             || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
         {
-            eval_accessor_fast(vm, view.cells, ic_index, slot_aux, recv, id)
+            eval_accessor_fast(vm, view.cells, ic_index, slot_aux, recv)
         }
         k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
             view_elsewhere(vm, view.cells, ic_index, slot_aux as u32, id)

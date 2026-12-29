@@ -298,7 +298,8 @@ fn internalize(
     internalize_value(vm, host, holder, name, reviver, sources, needs_context)
 }
 
-/// Same as `internalize`, for a value the caller already read from the holder.
+/// Same as `internalize`, for a value the caller already read and rooted; primitives
+/// cannot recurse here and enter `NativeCallGuard(1)` inside `call_reviver`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn internalize_known(
     vm: &mut Vm,
@@ -310,6 +311,18 @@ pub(super) fn internalize_known(
     sources: &JsonSources,
     needs_context: bool,
 ) -> R<Value> {
+    if !value.is_object() {
+        return call_reviver(
+            vm,
+            host,
+            holder,
+            name,
+            value,
+            reviver,
+            sources,
+            needs_context,
+        );
+    }
     let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
         return Err(err(
             ErrorKind::RangeError,

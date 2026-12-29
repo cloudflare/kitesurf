@@ -21,8 +21,16 @@ const CHUNK_BYTES: usize = 512 * 1024;
 const INLINE_COPY_MAX: usize = 8;
 const NO_BULK_COPY_MAX: usize = 64;
 
+#[cold]
+#[inline(never)]
 pub(super) fn json_output_limit_error() -> crate::error::JsError {
     invalid_string_length()
+}
+
+#[cold]
+#[inline(never)]
+fn fast_output_limit_error() -> FastError {
+    FastError::Error(invalid_string_length())
 }
 pub(crate) struct JsonBuf {
     cur: Vec<u8>,
@@ -43,7 +51,10 @@ impl Default for JsonBuf {
 }
 
 impl JsonBuf {
-    pub(super) fn from_scratch(cur: Vec<u8>) -> Self {
+    pub(super) fn from_scratch(mut cur: Vec<u8>) -> Self {
+        if cur.len() > CHUNK_BYTES {
+            cur.truncate(CHUNK_BYTES);
+        }
         Self {
             cur,
             pos: 0,
@@ -56,23 +67,30 @@ impl JsonBuf {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn with_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
-        if self.cur.len() > limit {
-            self.cur.truncate(limit);
+        let cap = limit.min(CHUNK_BYTES);
+        if self.cur.len() > cap {
+            self.cur.truncate(cap);
         }
         self
     }
 
+    #[inline(always)]
     pub(crate) fn check_js(&self) -> Result<(), crate::error::JsError> {
-        if self.failed {
-            return Err(json_output_limit_error());
+        if !self.failed {
+            return Ok(());
         }
-        Ok(())
+        Err(json_output_limit_error())
     }
 
+    #[inline(always)]
     pub(super) fn check(&self) -> Result<(), super::stringify::FastError> {
-        self.check_js().map_err(super::stringify::FastError::Error)
+        if !self.failed {
+            return Ok(());
+        }
+        Err(fast_output_limit_error())
     }
 
     #[inline(always)]
@@ -137,12 +155,22 @@ impl JsonBuf {
         self.pos = pos;
     }
 
-    #[inline]
+    /// Returns the active ASCII slice when `need` fits in `cur`, whose length is capped
+    /// at `(limit - flushed).min(CHUNK_BYTES)` and cleared on failure or wide mode.
+    #[inline(always)]
     pub(super) fn ensure_ascii_room(&mut self, need: usize) -> Option<(&mut [u8], usize)> {
+        if need > 0 && self.ascii_room() >= need {
+            return Some((&mut self.cur, self.pos));
+        }
+        self.ensure_ascii_room_slow(need)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_ascii_room_slow(&mut self, need: usize) -> Option<(&mut [u8], usize)> {
         if self.failed || self.is_wide() || need > CHUNK_BYTES {
             return None;
         }
-        // A budgeted fast-path request that cannot fit returns None so the slow path writes.
         let remaining = self.limit.saturating_sub(self.flushed);
         if self.pos.saturating_add(need) > remaining {
             return None;

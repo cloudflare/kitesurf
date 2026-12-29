@@ -518,8 +518,10 @@ pub(super) fn eval_accessor_fast(
     ic_index: u8,
     slot_aux: u64,
     recv: Value,
-    id: ObjectId,
 ) -> Value {
+    let Some(id) = recv.as_object() else {
+        return Value::EMPTY;
+    };
     let (shape, atom) = {
         let ic = crate::vm::dispatch_cold::active_ic(vm, ic_index);
         (ic.shape, ic.atom)

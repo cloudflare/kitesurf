@@ -188,7 +188,26 @@ pub(crate) fn call_resolving_shortcut(
     }
 }
 
+/// Resolves a `finally` pass-through wrapper without `call_value`, because `Outcome`
+/// runs no script, allocates nothing, and cannot recurse.
+#[inline]
+pub(crate) fn try_outcome(vm: &Vm, handler: ObjectId) -> Option<Result<Value, Value>> {
+    let &[payload, word] = vm.heap.cells.get(handler.raw() as usize + 1)?;
+    if (word >> 16) & 0xFF != ObjectKind::NativeFn as u64 || (word as u16) & FLAG_EXOTIC == 0 {
+        return None;
+    }
+    match vm.heap.native_slots.get_raw(payload as u32)? {
+        NativeSlots::Outcome { value, throws } => {
+            Some(if *throws { Err(*value) } else { Ok(*value) })
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Value]) -> R<Value> {
+    if let Some(Ok(value)) = try_outcome(vm, function) {
+        return Ok(value);
+    }
     let resolving = resolving_slots(vm, function);
     let value = arg(args, 0);
     with_roots(vm, |vm| {

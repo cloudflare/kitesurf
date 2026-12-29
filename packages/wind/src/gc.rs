@@ -117,6 +117,15 @@ impl RootStack {
         self.values.truncate(len);
     }
 
+    /// Overwrites a pre-reserved root slot so a lazy heap buffer stays rooted across
+    /// inner loop root truncations without pushing a new slot on the root stack.
+    #[inline]
+    pub(crate) fn set(&mut self, index: usize, value: Value) {
+        if let Some(slot) = self.values.get_mut(index) {
+            *slot = value;
+        }
+    }
+
     /// A built-in can root every element of a large array for a moment.
     /// That is no reason to keep the room for them.
     pub(crate) fn trim(&mut self) {

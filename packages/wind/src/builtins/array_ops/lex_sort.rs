@@ -179,8 +179,47 @@ fn string_len(strings: &StringArena, id: StringId) -> u32 {
     string_view(strings, id).map_or_else(|| strings.len(id), view_len)
 }
 
+/// Sorts flat strings of at most 256 code units in one buffer without building `SortKey`s,
+/// falling back whenever any element is non-string, longer, or needs rope flattening.
+pub(super) fn try_sort_short_strings(values: &mut [Value], strings: &StringArena) -> bool {
+    const FREE_LEN: u32 = 256;
+    if values.is_empty() {
+        return true;
+    }
+    if values.len() == 1 {
+        return false;
+    }
+    let mut entries: Vec<(StrView<'_>, usize, Value)> = Vec::with_capacity(values.len());
+    for (index, &value) in values.iter().enumerate() {
+        let Some(id) = value.as_string() else {
+            return false;
+        };
+        let Some(view) = string_view(strings, id) else {
+            return false;
+        };
+        if view_len(view) > FREE_LEN {
+            return false;
+        }
+        entries.push((view, index, value));
+    }
+    entries.sort_unstable_by(|a, b| compare_views(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+    for (slot, (_, _, value)) in values.iter_mut().zip(entries) {
+        *slot = value;
+    }
+    true
+}
+
 /// Flattens a string used as a sort key, charging the work a rope of its length costs.
 pub(crate) fn flatten_sort_string(vm: &mut Vm, id: StringId) -> Result<u32, JsError> {
+    if let Some(view) = string_view(&vm.heap.strings, id) {
+        return Ok(view_len(view));
+    }
+    flatten_rope_sort_string(vm, id)
+}
+
+#[cold]
+#[inline(never)]
+fn flatten_rope_sort_string(vm: &mut Vm, id: StringId) -> Result<u32, JsError> {
     if vm
         .heap
         .strings

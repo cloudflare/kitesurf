@@ -59,24 +59,35 @@ pub(super) fn plain_generator_next_header(vm: &mut Vm, header: &ObjHeader) -> Op
     Some(Value::from_object(vm.intrinsics.generator.next?))
 }
 
+/// Checks whether `header` belongs to a plain array with an intact iterator protocol,
+/// letting callers check length from their already-loaded `ElementsKind`.
+#[inline]
+pub(in crate::vm::iter) fn is_plain_array_header(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+) -> bool {
+    header.kind == ObjectKind::Array
+        && header.proto == vm.intrinsics.array_proto
+        && (header.shape == ShapeId::DENSE_ARRAY || own_entry(vm, id, iterator_atom()).is_none())
+        && (is_intact(vm) || creates_iterators(vm))
+}
+
 /// Whether nothing has changed how `id` iterates: a page may replace the method that creates
 /// the iterator, on the array or its prototype, or the `next` method of all array iterators.
 pub(in crate::vm::iter) fn is_plain_array(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array {
-        return false;
-    }
-    if header.proto != vm.intrinsics.array_proto
-        || (header.shape != ShapeId::DENSE_ARRAY && own_entry(vm, id, iterator_atom()).is_some())
-        || !(is_intact(vm) || creates_iterators(vm))
-    {
+    if !is_plain_array_header(vm, id, header) {
         return false;
     }
     if header.shape == ShapeId::DICT {
         let len = property::current_array_length(vm, id, header, Atom::LENGTH);
         return len.as_f64().is_some_and(|len| len <= f64::from(i32::MAX));
     }
-    crate::builtins::array_len(vm, id) <= i32::MAX as u32
+    header
+        .elements
+        .map_or(0, |elements| vm.heap.elements.len(elements))
+        <= i32::MAX as u32
 }
 
 /// Whether leaving a loop over an array early calls nothing. Array iterators inherit no

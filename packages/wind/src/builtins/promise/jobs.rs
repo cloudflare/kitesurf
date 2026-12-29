@@ -256,9 +256,6 @@ fn call_then_job(
         && vm.intrinsics.promise.then == Some(then);
     if !matches {
         call_then_cold(vm, host, promise, thenable, then, root_base);
-        if let Some(error) = vm.terminated_error() {
-            return Err(error);
-        }
         return Ok(());
     }
     if (word >> 32) as u32 == PROMISE_INLINE_FULFILLED {
@@ -372,10 +369,17 @@ fn run_react(
             run_element_job(vm, host, combinator, index, rejected, result, root_base);
         }
     }
-    if let Some(error) = vm.terminated_error() {
-        return Err(error);
-    }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn drain_failure_cold(vm: &mut Vm) -> crate::error::JsError {
+    if let Some(error) = vm.take_pending_error() {
+        return error;
+    }
+    vm.terminated_error()
+        .unwrap_or_else(|| err(ErrorKind::InternalError, "missing drain failure"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -413,9 +417,9 @@ fn run_handlers_fast(
     };
     vm.root_temp(Value::from_object(derived));
     let outcome = crate::vm::call_reaction_handler_slot(vm, host, handler, value);
-    if let Some(error) = vm.terminated_error() {
+    if vm.is_terminated() {
         vm.heap.roots.truncate(root_base);
-        return Err(error);
+        return Err(drain_failure_cold(vm));
     }
     settle_handler_outcome(vm, host, derived, outcome);
     vm.heap.roots.truncate(root_base);
@@ -556,12 +560,18 @@ fn run_cold_job(vm: &mut Vm, host: Host<'_>, job: Job, root_base: usize) -> R<()
 fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
     let root_base = vm.heap.roots.len();
     let mut count = 0usize;
+    if max_steps > 0 {
+        if vm.pending_error.is_some() {
+            return Err(drain_failure_cold(vm));
+        }
+        if !vm.microtasks.is_empty() {
+            vm.check_runnable()?;
+        }
+    }
     while count < max_steps {
-        vm.take_pending_error().map_or(Ok(()), Err)?;
         if vm.microtasks.is_empty() {
             break;
         }
-        vm.check_runnable()?;
         vm.safe_point(host);
         let Some(front) = vm.microtasks.front() else {
             break;
@@ -591,7 +601,9 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
                 run_cold_job(vm, host, job, root_base)?;
             }
         }
-        vm.take_pending_error().map_or(Ok(()), Err)?;
+        if vm.is_terminated() || vm.pending_error.is_some() {
+            return Err(drain_failure_cold(vm));
+        }
         count += 1;
     }
     if vm.microtasks.is_empty() && vm.microtasks.capacity() > 1024 {

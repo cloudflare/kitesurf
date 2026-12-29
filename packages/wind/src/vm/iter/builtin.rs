@@ -47,7 +47,7 @@ pub(super) use intact::{
     ARRAY_ITER_SELF_INTACT, ARRAY_METHODS_INTACT, ASYNC_GENERATOR_INTACT, GENERATOR_RETURN_INTACT,
     MAP_ITER_SELF_INTACT, MAP_METHODS_INTACT, REGEXP_ITER_SELF_INTACT, SET_ITER_SELF_INTACT,
     SET_METHODS_INTACT, TYPED_ARRAY_INTACT, array_iter_self_intact, is_plain_array,
-    map_iter_self_intact, plain_generator_next, set_iter_self_intact,
+    is_plain_array_header, map_iter_self_intact, plain_generator_next, set_iter_self_intact,
 };
 #[cfg(test)]
 pub(super) use intact::{ARRAY_INTACT, GENERATOR_INTACT, MAP_INTACT, SET_INTACT, STRING_INTACT};

@@ -130,17 +130,22 @@ impl TextBuilder {
     }
 
     #[inline(always)]
-    fn check_total(&self, more: usize) -> Result<usize, JsError> {
+    fn exceeds_limit(&self, more: usize) -> bool {
         if self.is_failed() {
+            return true;
+        }
+        match self.len().checked_add(more) {
+            Some(total) => total > super::MAX_STRING_UNITS as usize,
+            None => true,
+        }
+    }
+
+    #[inline(always)]
+    fn check_total(&self, more: usize) -> Result<usize, JsError> {
+        if self.exceeds_limit(more) {
             return Err(invalid_string_length());
         }
-        let Some(total) = self.len().checked_add(more) else {
-            return Err(invalid_string_length());
-        };
-        if total > super::MAX_STRING_UNITS as usize {
-            return Err(invalid_string_length());
-        }
-        Ok(total)
+        Ok(self.len() + more)
     }
 
     pub(crate) fn from_pooled(bytes: Vec<u8>) -> Self {
@@ -224,7 +229,7 @@ impl TextBuilder {
                 if self.buf_len < FAILED_SENTINEL {
                     self.widen_to_utf16(text.len());
                 }
-                if self.is_failed() || self.check_total(text.len()).is_err() {
+                if self.exceeds_limit(text.len()) {
                     self.mark_failed();
                     return;
                 }
@@ -253,7 +258,7 @@ impl TextBuilder {
         if self.is_failed() || self.buf_len == UTF16_SENTINEL {
             return;
         }
-        if self.check_total(extra).is_err() {
+        if self.exceeds_limit(extra) {
             self.mark_failed();
             return;
         }
@@ -300,7 +305,7 @@ impl TextBuilder {
         if self.is_failed() {
             return;
         }
-        if self.check_total(1).is_err() {
+        if self.exceeds_limit(1) {
             self.mark_failed();
             return;
         }
@@ -338,11 +343,11 @@ impl TextBuilder {
         if self.is_failed() {
             return;
         }
-        if self.check_total(bytes.len()).is_err() {
+        if self.exceeds_limit(bytes.len()) {
             self.mark_failed();
             return;
         }
-        self.flush_latin1_body(bytes, true);
+        self.flush_latin1_body::<true>(bytes);
     }
 
     #[inline(always)]
@@ -367,14 +372,14 @@ impl TextBuilder {
         if self.is_failed() {
             return;
         }
-        if self.check_total(bytes.len()).is_err() {
+        if self.exceeds_limit(bytes.len()) {
             self.mark_failed();
             return;
         }
-        self.flush_latin1_body(bytes, false);
+        self.flush_latin1_body::<false>(bytes);
     }
 
-    fn flush_latin1_body(&mut self, bytes: &[u8], check_ascii: bool) {
+    fn flush_latin1_body<const CHECK_ASCII: bool>(&mut self, bytes: &[u8]) {
         let Units::Latin1(out) = &mut self.units else {
             if let Units::Utf16(out) = &mut self.units {
                 out.extend(bytes.iter().map(|&byte| u16::from(byte)));
@@ -382,34 +387,33 @@ impl TextBuilder {
             return;
         };
         let start = usize::from(self.buf_len);
-        if !check_ascii && start == 0 && bytes.len() > 256 {
+        if !CHECK_ASCII && start == 0 && bytes.len() > 256 {
             chunks::push_latin1_grow(&mut self.chunks, out, bytes);
             return;
         }
         let room = STAGING - start;
-        let mut block = self.buf;
-        let block_ascii = chunks::copy_slice_no_bulk(&mut block[start..STAGING], &bytes[..room]);
-        chunks::flush_block_64(&mut self.chunks, out, &block);
-        if check_ascii && !block_ascii {
+        let block_ascii = chunks::copy_slice_no_bulk(&mut self.buf[start..STAGING], &bytes[..room]);
+        chunks::flush_block_64(&mut self.chunks, out, &self.buf);
+        if CHECK_ASCII && !block_ascii {
             self.ascii = false;
         }
         self.buf_len = 0;
         let mut rest = &bytes[room..];
         if rest.len() > 256 {
             chunks::push_latin1_grow(&mut self.chunks, out, rest);
-            if check_ascii && self.ascii && !rest.is_ascii() {
+            if CHECK_ASCII && self.ascii && !rest.is_ascii() {
                 self.ascii = false;
             }
             return;
         }
         while let Some((chunk, tail)) = rest.split_first_chunk::<STAGING>() {
             chunks::flush_block_64(&mut self.chunks, out, chunk);
-            if check_ascii && !chunks::is_ascii_64(chunk) {
+            if CHECK_ASCII && !chunks::is_ascii_64(chunk) {
                 self.ascii = false;
             }
             rest = tail;
         }
-        if !chunks::copy_slice_no_bulk(&mut self.buf[..rest.len()], rest) && check_ascii {
+        if !chunks::copy_slice_no_bulk(&mut self.buf[..rest.len()], rest) && CHECK_ASCII {
             self.ascii = false;
         }
         self.buf_len = rest.len() as u8;
@@ -532,6 +536,14 @@ impl TextBuilder {
         self.check_ok()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_rope_or_fail(&mut self, strings: &StringArena, id: StringId) {
+        if self.push_rope(strings, id).is_err() {
+            self.mark_failed();
+        }
+    }
+
     pub(crate) fn push_string(&mut self, strings: &StringArena, id: StringId) {
         if let Some(data) = strings.get(id)
             && let Some(bytes) = data.ascii_bytes()
@@ -541,9 +553,7 @@ impl TextBuilder {
         if let Some(text) = strings.text(id) {
             return self.push_text(text);
         }
-        if self.push_rope(strings, id).is_err() {
-            self.mark_failed();
-        }
+        self.push_rope_or_fail(strings, id);
     }
     pub(crate) fn push_range(&mut self, strings: &StringArena, id: StringId, from: u32, len: u32) {
         match strings.text(id) {
@@ -602,17 +612,24 @@ impl TextBuilder {
         }
     }
 
-    /// Like `try_finish`, but copies the result into the arena and returns the emptied buffer.
+    #[cold]
+    #[inline(never)]
+    fn finish_unpooled_if_ok(self, strings: &mut StringArena) -> Option<(StringId, Vec<u8>)> {
+        self.try_finish(strings).ok().map(|id| (id, Vec::new()))
+    }
+
+    /// Copies the short Latin-1 result into the arena and returns the pooled buffer, or
+    /// `None` if the arena string limit was exceeded so shortcuts skip `JsError` construction.
     #[optimize(size)]
-    pub(crate) fn try_finish_pooled(
+    pub(crate) fn finish_pooled_if_ok(
         mut self,
         strings: &mut StringArena,
-    ) -> Result<(StringId, Vec<u8>), JsError> {
+    ) -> Option<(StringId, Vec<u8>)> {
         if self.is_failed() || self.len() > strings.max_string_units() as usize {
-            return Err(invalid_string_length());
+            return None;
         }
         if self.chunks.is_some() || !matches!(self.units, Units::Latin1(_)) {
-            return Ok((self.try_finish(strings)?, Vec::new()));
+            return self.finish_unpooled_if_ok(strings);
         }
         let Units::Latin1(mut out) = core::mem::replace(&mut self.units, Units::Latin1(Vec::new()))
         else {
@@ -625,7 +642,7 @@ impl TextBuilder {
         if out.len() > 4096 {
             self.units = Units::Latin1(out);
             self.buf_len = 0;
-            return Ok((self.try_finish(strings)?, Vec::new()));
+            return self.finish_unpooled_if_ok(strings);
         }
         let id = if self.ascii {
             strings.intern_known_ascii(&out)
@@ -633,7 +650,18 @@ impl TextBuilder {
             strings.intern_latin1(&out)
         };
         out.clear();
-        Ok((id, out))
+        Some((id, out))
+    }
+
+    /// Like `try_finish`, but copies the result into the arena and returns the emptied
+    /// buffer, reporting `RangeError` when the arena string limit is exceeded.
+    #[inline]
+    pub(crate) fn try_finish_pooled(
+        self,
+        strings: &mut StringArena,
+    ) -> Result<(StringId, Vec<u8>), JsError> {
+        self.finish_pooled_if_ok(strings)
+            .ok_or_else(invalid_string_length)
     }
 
     /// Fallibly finalizes the builder, enforcing `MAX_STRING_UNITS` and fallible tail flushes.

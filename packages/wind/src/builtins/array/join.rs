@@ -285,7 +285,7 @@ fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> 
     if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
         return Value::EMPTY;
     }
-    let Ok((id, buf)) = out.try_finish_pooled(&mut vm.heap.strings) else {
+    let Some((id, buf)) = out.finish_pooled_if_ok(&mut vm.heap.strings) else {
         return Value::EMPTY;
     };
     vm.scratch.put_bytes(buf);

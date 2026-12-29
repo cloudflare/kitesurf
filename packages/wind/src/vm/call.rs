@@ -981,7 +981,9 @@ fn invoke_closure_frame(
     push_invoke_frame(vm, callee, chunk, this, args)?;
     vm.run_to_completion_guarded(host)
 }
-pub(crate) fn call_value_inner(
+/// Dispatches a Rust-initiated call; sole caller `Vm::call_value_weighted` keeps
+/// `callee`, `this`, and `args` rooted across the entire call.
+pub(super) fn call_value_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: Value,
@@ -1003,8 +1005,8 @@ pub(crate) fn call_value_inner(
     }
 }
 
-/// Calls a native, host or proxy callee with its values rooted. Kept out of line so the
-/// closure path's frame stays small.
+/// Calls a native, host, or proxy callee out of line so the closure path's frame stays
+/// small; `Vm::call_value_weighted` already roots `callee`, `this`, and `args`.
 #[inline(never)]
 fn call_non_closure(
     vm: &mut Vm,
@@ -1020,37 +1022,14 @@ fn call_non_closure(
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 return Err(JsError::new(ErrorKind::InternalError, ERR_NATIVE_MISSING));
             };
-            let base = root_call(vm, callee, this, args);
-            let result = native.call(vm, host, id, this, args);
-            vm.exit_roots(base);
-            result
+            native.call(vm, host, id, this, args)
         }
         ObjectKind::Host if is_host_callable(&header) => {
-            let base = root_call(vm, callee, this, args);
-            let result = host.host_call(vm, header.host_handle(), this, args);
-            vm.exit_roots(base);
-            result
+            host.host_call(vm, header.host_handle(), this, args)
         }
-        ObjectKind::Proxy => {
-            let base = root_call(vm, callee, this, args);
-            let result = crate::builtins::proxy::proxy_apply(vm, host, id, this, args);
-            vm.exit_roots(base);
-            result
-        }
+        ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, id, this, args),
         _ => Err(call_text::value_not_a_function(vm, callee)),
     }
-}
-
-/// Roots a call from Rust that gets no frame. A call from bytecode has its values in registers.
-#[inline]
-fn root_call(vm: &mut Vm, callee: Value, this: Value, args: &[Value]) -> usize {
-    let base = vm.enter_roots();
-    vm.root_temp(callee);
-    vm.root_temp(this);
-    for &arg in args {
-        vm.root_temp(arg);
-    }
-    base
 }
 #[cfg(test)]
 mod tests;
