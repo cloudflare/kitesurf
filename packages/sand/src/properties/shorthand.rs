@@ -1956,16 +1956,18 @@ fn expand_nine_piece(
     }
     let slice_s = if slice.is_empty() {
         slice_default.to_owned()
-    } else if force_fill {
+    } else {
         let mut parts = slice
             .iter()
             .copied()
             .filter(|token| !crate::ascii::eq_ci(token, "fill"))
             .collect::<Vec<_>>();
-        parts.push("fill");
+        shorten_slice_sides(&mut parts);
+        let has_fill = slice.iter().any(|token| crate::ascii::eq_ci(token, "fill"));
+        if force_fill || has_fill {
+            parts.push("fill");
+        }
         parts.join(" ")
-    } else {
-        slice.join(" ")
     };
     let width_s = if width.is_empty() {
         width_default.to_owned()
@@ -2001,6 +2003,19 @@ fn expand_nine_piece(
         ],
     );
     Some(())
+}
+
+/// Collapse repeated rect sides as a one-to-four value shorthand.
+fn shorten_slice_sides(parts: &mut Vec<&str>) {
+    let eq = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let n = parts.len();
+    if n == 2 && eq(parts[0], parts[1]) {
+        parts.truncate(1);
+    } else if n == 4 && eq(parts[0], parts[2]) && eq(parts[1], parts[3]) {
+        parts.truncate(if eq(parts[0], parts[1]) { 1 } else { 2 });
+    } else if n == 3 && eq(parts[0], parts[2]) {
+        parts.truncate(2);
+    }
 }
 
 #[inline(never)]
