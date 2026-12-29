@@ -38,12 +38,11 @@ impl<'a> SandDom<'a> {
     }
 
     fn element(&self, node: NodeId) -> Option<&'a ElementData> {
-        self.doc.element(self.wave(node)?)
+        self.doc.element_at_slot(node.0)
     }
 
     fn attached_shadow(&self, node: NodeId) -> Option<NodeId> {
-        let wave = self.wave(node)?;
-        self.id(self.doc.element(wave)?.shadow_root())
+        self.id(self.element(node)?.shadow_root())
     }
 
     fn is_shadow_root(&self, node: NodeId) -> bool {
@@ -52,12 +51,14 @@ impl<'a> SandDom<'a> {
             .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
     }
 
-    /// No-namespace attribute lookup, ASCII case-insensitive like the Sand contract.
+    /// No-namespace attribute lookup: ASCII case-insensitive on HTML, exact elsewhere.
     fn element_attr<'b>(&'b self, el: &ElementData, name: &str) -> Option<&'b str> {
         let pool = self.doc.attr_pool();
+        let is_html = !self.doc.is_xml() && el.ns().is_html();
         pool.attrs(el).iter().find_map(|attr| {
             let local: &str = pool.names.name(attr.name);
-            (attr.name.ns() == crate::NamespaceId::None && local.eq_ignore_ascii_case(name))
+            let is_same = local == name || (is_html && local.eq_ignore_ascii_case(name));
+            (is_same && attr.name.ns() == crate::NamespaceId::None)
                 .then(|| self.doc.strings().get(attr.value))
         })
     }

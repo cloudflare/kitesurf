@@ -266,6 +266,11 @@ impl Document {
         self.rare_doc_mut().keeps_replaced_styles = true;
     }
 
+    /// Free rule nodes whose last user dropped them, once enough have piled up.
+    pub fn maybe_gc_rule_tree(&self) {
+        self.stylist.rule_tree().maybe_gc();
+    }
+
     /// The elements that got new styles since the last call, each with the styles it had before.
     /// An element can be in it more than once, and its first entry is then the oldest. The second
     /// value says that every element had no style before the last pass, which lists none of them.

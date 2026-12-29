@@ -1167,41 +1167,39 @@ fn is_class_attr(local: &LocalName, ns: NamespaceId) -> bool {
 }
 
 /// Whether `local`/`ns` can produce presentational hints.
+/// `bordercolor`, `leftmargin` and `topmargin` are not in web_atoms, so they compare as text.
 pub(crate) fn is_presentational_hint_attr(local: &LocalName, ns: NamespaceId) -> bool {
-    ns == NamespaceId::None
-        && matches!(
-            &**local,
-            "display"
-                | "width"
-                | "height"
-                | "bgcolor"
-                | "align"
-                | "valign"
-                | "dir"
-                | "border"
-                | "nowrap"
-                | "color"
-                | "size"
-                | "face"
-                | "cellpadding"
-                | "cellspacing"
-                | "background"
-                | "bordercolor"
-                | "clear"
-                | "frame"
-                | "frameborder"
-                | "hspace"
-                | "leftmargin"
-                | "marginheight"
-                | "marginwidth"
-                | "noshade"
-                | "rules"
-                | "text"
-                | "topmargin"
-                | "type"
-                | "vspace"
-                | "wrap"
-        )
+    if ns != NamespaceId::None {
+        return false;
+    }
+    local == &local_name!("display")
+        || local == &local_name!("width")
+        || local == &local_name!("height")
+        || local == &local_name!("bgcolor")
+        || local == &local_name!("align")
+        || local == &local_name!("valign")
+        || local == &local_name!("dir")
+        || local == &local_name!("border")
+        || local == &local_name!("nowrap")
+        || local == &local_name!("color")
+        || local == &local_name!("size")
+        || local == &local_name!("face")
+        || local == &local_name!("cellpadding")
+        || local == &local_name!("cellspacing")
+        || local == &local_name!("background")
+        || local == &local_name!("clear")
+        || local == &local_name!("frame")
+        || local == &local_name!("frameborder")
+        || local == &local_name!("hspace")
+        || local == &local_name!("marginheight")
+        || local == &local_name!("marginwidth")
+        || local == &local_name!("noshade")
+        || local == &local_name!("rules")
+        || local == &local_name!("text")
+        || local == &local_name!("type")
+        || local == &local_name!("vspace")
+        || local == &local_name!("wrap")
+        || matches!(&**local, "bordercolor" | "leftmargin" | "topmargin")
 }
 
 fn attr_flag(local: &LocalName, ns: NamespaceId) -> u8 {

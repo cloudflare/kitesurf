@@ -284,7 +284,10 @@ pub(super) fn is_valid_shadow_host(pool: &AttrPool, el: &ElementData) -> bool {
 
 /// HTML tags whose state depends on the children they get.
 pub(super) fn has_state_from_children(name: &LocalName) -> bool {
-    matches!(&**name, "select" | "textarea" | "optgroup" | "datalist")
+    *name == local_name!("select")
+        || *name == local_name!("textarea")
+        || *name == local_name!("optgroup")
+        || *name == local_name!("datalist")
 }
 
 pub(super) fn is_form_control_element(pool: &AttrPool, el: &ElementData) -> bool {
@@ -304,61 +307,25 @@ pub(super) fn tag_has_state_work(pool: &AttrPool, el: &ElementData) -> bool {
     !is_plain_state_tag(pool.tag_name(el))
 }
 
+#[rustfmt::skip]
 pub(super) fn is_plain_state_tag(name: &LocalName) -> bool {
-    let name: &str = name;
     matches!(
-        name,
-        "div"
-            | "span"
-            | "a"
-            | "p"
-            | "td"
-            | "th"
-            | "tr"
-            | "li"
-            | "ul"
-            | "ol"
-            | "table"
-            | "tbody"
-            | "thead"
-            | "img"
-            | "br"
-            | "b"
-            | "i"
-            | "em"
-            | "strong"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "section"
-            | "article"
-            | "header"
-            | "footer"
-            | "nav"
-            | "main"
-            | "aside"
-            | "label"
-            | "script"
-            | "meta"
-            | "link"
-            | "head"
-            | "body"
-            | "html"
-            | "pre"
-            | "code"
-            | "blockquote"
-            | "figure"
-            | "figcaption"
-            | "source"
-            | "picture"
-            | "iframe"
-            | "canvas"
-            | "video"
-            | "audio"
-            | "noscript"
+        *name,
+        local_name!("div") | local_name!("span") | local_name!("a") | local_name!("p")
+            | local_name!("td") | local_name!("th") | local_name!("tr") | local_name!("li")
+            | local_name!("ul") | local_name!("ol") | local_name!("table") | local_name!("tbody")
+            | local_name!("thead") | local_name!("img") | local_name!("br") | local_name!("b")
+            | local_name!("i") | local_name!("em") | local_name!("strong") | local_name!("h1")
+            | local_name!("h2") | local_name!("h3") | local_name!("h4") | local_name!("h5")
+            | local_name!("h6") | local_name!("section") | local_name!("article")
+            | local_name!("header") | local_name!("footer") | local_name!("nav")
+            | local_name!("main") | local_name!("aside") | local_name!("label")
+            | local_name!("script") | local_name!("meta") | local_name!("link")
+            | local_name!("head") | local_name!("body") | local_name!("html")
+            | local_name!("pre") | local_name!("code") | local_name!("blockquote")
+            | local_name!("figure") | local_name!("figcaption") | local_name!("source")
+            | local_name!("picture") | local_name!("iframe") | local_name!("canvas")
+            | local_name!("video") | local_name!("audio") | local_name!("noscript")
     )
 }
 

@@ -29,6 +29,8 @@ fn tree_order_text_comment_and_case_rules() {
     assert_eq!(dom.attr_value(div, "DATA-X"), Some("1"));
     assert_eq!(dom.namespace(svg), NamespaceId::Svg);
     assert_eq!(dom.attr_value(svg, "viewBox"), Some("0 0 1 1"));
+    assert_eq!(dom.attr_value(svg, "viewbox"), None);
+    assert_eq!(dom.attr_value(div, "data-X"), Some("1"));
     assert!(dom.is_quirks_mode() && dom.is_html_document());
     let strict = Document::from_html("<!DOCTYPE html>");
     assert!(!SandDom::new(&strict).is_quirks_mode());

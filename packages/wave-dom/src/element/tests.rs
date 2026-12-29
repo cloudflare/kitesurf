@@ -373,6 +373,7 @@ fn expanded_presentational_hint_attrs_set_flag() {
     let mut pool = super::AttrPool::new();
     let mut interner = StringInterner::new();
     for name in [
+        "display",
         "width",
         "height",
         "bgcolor",
@@ -386,6 +387,22 @@ fn expanded_presentational_hint_attrs_set_flag() {
         "face",
         "cellpadding",
         "cellspacing",
+        "background",
+        "bordercolor",
+        "clear",
+        "frame",
+        "frameborder",
+        "hspace",
+        "leftmargin",
+        "marginheight",
+        "marginwidth",
+        "noshade",
+        "rules",
+        "text",
+        "topmargin",
+        "type",
+        "vspace",
+        "wrap",
     ] {
         let mut element = make_element(&mut pool, "div", NamespaceId::Html);
         element.set_attr(
@@ -400,6 +417,22 @@ fn expanded_presentational_hint_attrs_set_flag() {
             element.flags & EL_HAS_PRES_HINTS,
             0,
             "{name} should set pres hint flag"
+        );
+    }
+    for (ns, name) in [(NamespaceId::Xml, "width"), (NamespaceId::None, "WIDTH")] {
+        let mut element = make_element(&mut pool, "div", NamespaceId::Html);
+        element.set_attr(
+            &mut pool,
+            &mut interner,
+            LocalName::from(name),
+            ns,
+            None,
+            "1",
+        );
+        assert_eq!(
+            element.flags & EL_HAS_PRES_HINTS,
+            0,
+            "{name} must not set pres hint flag"
         );
     }
 }

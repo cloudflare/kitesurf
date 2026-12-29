@@ -1193,7 +1193,15 @@ impl Document {
     /// Borrow an element's data by `NodeId` in O(1) via shift+mask arena indexing.
     #[inline]
     pub fn element(&self, node: NodeId) -> Option<&ElementData> {
-        self.elements.get(self.element_payload_idx(node)?)
+        let links = self.links(node)?;
+        self.elements.get(Self::element_payload_of(links)?)
+    }
+
+    /// Borrow the element at arena slot `index`, or `None` when it is not an element.
+    #[inline]
+    pub fn element_at_slot(&self, index: u32) -> Option<&ElementData> {
+        let links = self.nodes.get(index)?;
+        self.elements.get(Self::element_payload_of(links)?)
     }
 
     /// Return the tag name of `el` from this document's name table.
@@ -1227,11 +1235,13 @@ impl Document {
 
     #[inline]
     fn element_payload_idx(&self, node: NodeId) -> Option<u32> {
-        let links = self.links(node)?;
-        if links.kind != NodeKind::Element || links.payload_idx() == NO_PAYLOAD {
-            return None;
-        }
-        Some(links.payload_idx())
+        Self::element_payload_of(self.links(node)?)
+    }
+
+    #[inline]
+    fn element_payload_of(links: &TreeLinks) -> Option<u32> {
+        let idx = links.payload_idx();
+        (links.kind == NodeKind::Element && idx != NO_PAYLOAD).then_some(idx)
     }
 
     #[inline]

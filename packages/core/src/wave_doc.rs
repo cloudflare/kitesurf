@@ -1424,6 +1424,9 @@ impl WaveDoc {
         if refined | Damage::PAINT == Damage::PAINT {
             self.note_moved_ink(&ink_nodes, &restyled);
         }
+        drop(redrawn);
+        drop(restyled);
+        self.dom.maybe_gc_rule_tree();
         let construct = refined.contains(Damage::CONSTRUCT_BOX);
         let root = self.dom.root();
         let layout_dirty = refined.contains(Damage::LAYOUT)
