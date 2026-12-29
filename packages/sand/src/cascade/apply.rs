@@ -2461,10 +2461,21 @@ pub(crate) fn registered_value<'a>(
     let matched = match syntax {
         PropertySyntax::Universal => return CustomValue::Borrowed(value),
         PropertySyntax::Simple(kind) => {
-            if !matches!(kind, SyntaxType::Length | SyntaxType::LengthPercentage) {
+            let computed_kind = matches!(
+                kind,
+                SyntaxType::Length
+                    | SyntaxType::LengthPercentage
+                    | SyntaxType::Number
+                    | SyntaxType::Integer
+                    | SyntaxType::Percentage
+                    | SyntaxType::Angle
+            );
+            if !computed_kind {
                 return CustomValue::Borrowed(value);
             }
-            if zero_length_text(value) {
+            if matches!(kind, SyntaxType::Length | SyntaxType::LengthPercentage)
+                && zero_length_text(value)
+            {
                 return CustomValue::Borrowed("0px");
             }
             return match compute_item(ComponentRef::Type(*kind), value, limits, ctx) {
@@ -2500,9 +2511,31 @@ fn compute_item(
     limits: &StyleLimits,
     ctx: Option<&EvalContext>,
 ) -> Option<String> {
-    let ComponentRef::Type(SyntaxType::Length | SyntaxType::LengthPercentage) = item else {
+    let ComponentRef::Type(kind) = item else {
         return None;
     };
+    match kind {
+        SyntaxType::Length | SyntaxType::LengthPercentage => {
+            compute_length_item(value, limits, ctx)
+        }
+        SyntaxType::Number | SyntaxType::Integer | SyntaxType::Percentage | SyntaxType::Angle => {
+            let trimmed = value.trim_ascii();
+            if !crate::values::calc::is_math_function(trimmed) {
+                return None;
+            }
+            let default_ctx = EvalContext::default();
+            let ctx = ctx.unwrap_or(&default_ctx);
+            compute_math_item(kind, trimmed, ctx, limits)
+        }
+        _ => None,
+    }
+}
+
+fn compute_length_item(
+    value: &str,
+    limits: &StyleLimits,
+    ctx: Option<&EvalContext>,
+) -> Option<String> {
     let trimmed = value.trim_ascii();
     if zero_length_text(trimmed) {
         return Some("0px".to_owned());
@@ -2515,6 +2548,39 @@ fn compute_item(
     let mut out = String::new();
     crate::values::color::serialize::write_f32(&mut out, px);
     out.push_str("px");
+    Some(out)
+}
+
+fn compute_math_item(
+    kind: SyntaxType,
+    value: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<String> {
+    let mut out = String::new();
+    match kind {
+        SyntaxType::Number | SyntaxType::Integer => {
+            let number = crate::values::calc::eval_number(value, ctx, limits)?;
+            if kind == SyntaxType::Integer && number.fract() != 0.0 {
+                return None;
+            }
+            crate::values::color::serialize::write_f32(&mut out, number as f32);
+        }
+        SyntaxType::Percentage => {
+            if !value.contains('%') {
+                return None;
+            }
+            let fraction = crate::values::calc::eval_number_or_percentage(value, ctx, limits)?;
+            crate::values::color::serialize::write_f32(&mut out, (fraction * 100.0) as f32);
+            out.push('%');
+        }
+        SyntaxType::Angle => {
+            let degrees = crate::values::calc::eval_angle(value, ctx, limits)?;
+            crate::values::color::serialize::write_f32(&mut out, degrees as f32);
+            out.push_str("deg");
+        }
+        _ => return None,
+    }
     Some(out)
 }
 

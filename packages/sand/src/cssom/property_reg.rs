@@ -18,7 +18,10 @@ use crate::properties::ext::syntax::{is_reserved_ident, parse_string_text};
 use crate::properties::parse_css_wide;
 use crate::syntax::tokenizer::{unescape_css, with_tokens};
 use crate::syntax::{parse_stylesheet, AtRule, Rule, Stylesheet, TokenKind};
-use crate::values::calc::{eval_time, parse_length_or_pct, EvalContext, ResolvedLengthPct};
+use crate::values::calc::{
+    eval_angle, eval_number, eval_number_or_percentage, eval_time, is_math_function,
+    parse_length_or_pct, EvalContext, ResolvedLengthPct,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -652,6 +655,23 @@ fn valid_item(item: ComponentRef<'_>, value: &str, limits: &StyleLimits) -> bool
 
 fn valid_type(kind: SyntaxType, value: &str, limits: &StyleLimits) -> bool {
     let ctx = EvalContext::default();
+    if is_math_function(value) {
+        match kind {
+            SyntaxType::Number => {
+                return eval_number(value, &ctx, limits).is_some();
+            }
+            SyntaxType::Integer => {
+                return eval_number(value, &ctx, limits)
+                    .is_some_and(|number| number.fract() == 0.0);
+            }
+            SyntaxType::Percentage => {
+                return value.contains('%')
+                    && eval_number_or_percentage(value, &ctx, limits).is_some();
+            }
+            SyntaxType::Angle => return eval_angle(value, &ctx, limits).is_some(),
+            _ => {}
+        }
+    }
     match kind {
         SyntaxType::Length => valid_length(value, limits, false),
         SyntaxType::Number => parse_number(value).is_some(),
@@ -883,6 +903,14 @@ mod tests {
         assert!(!ok(SyntaxType::Integer, "+"));
         assert!(ok(SyntaxType::Number, "-2.5"));
         assert!(ok(SyntaxType::Percentage, "25%"));
+        assert!(ok(SyntaxType::Number, "calc(1/2)"));
+        assert!(ok(SyntaxType::Integer, "calc(2 + 1)"));
+        assert!(ok(SyntaxType::Percentage, "calc(25% + 25%)"));
+        assert!(ok(SyntaxType::Angle, "calc(45deg * 2)"));
+        assert!(!ok(SyntaxType::Number, "calc(1px)"));
+        assert!(!ok(SyntaxType::Integer, "calc(1/2)"));
+        assert!(!ok(SyntaxType::Percentage, "calc(1/2)"));
+        assert!(!ok(SyntaxType::Angle, "calc(2)"));
         assert!(ok(SyntaxType::LengthPercentage, "calc(10px + 5%)"));
         let mut custom = PropertyRegistry::default();
         custom.register(PropertyRegistration {
@@ -1268,6 +1296,17 @@ mod tests {
             initial("<color>#", "red, blue").as_deref(),
             Some("rgb(255, 0, 0), rgb(0, 0, 255)")
         );
+        assert_eq!(initial("<number>", "calc(1/2)").as_deref(), Some("0.5"));
+        assert_eq!(
+            initial("<angle>", "calc(45deg * 2)").as_deref(),
+            Some("90deg")
+        );
+        assert_eq!(
+            initial("<percentage>", "calc(25% + 25%)").as_deref(),
+            Some("50%")
+        );
+        assert_eq!(initial("<integer>", "calc(2 + 1)").as_deref(), Some("3"));
+        assert_eq!(initial("<number>", "calc(1px)"), None);
         assert_eq!(initial("<color>", "1px"), None);
         assert_eq!(initial("<color>", "rgb(calc(1em / 1px) 0 0)"), None);
         for keep in ["currentcolor", "color-mix(in srgb, currentcolor, red)"] {
