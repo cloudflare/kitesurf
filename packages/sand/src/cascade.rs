@@ -17,7 +17,7 @@ use crate::inline_vec::InlineVec;
 
 use crate::ascii::{fnv_bytes, fnv_bytes_lower, FNV_OFFSET};
 use crate::atom::{AtomId, AtomTable};
-use crate::cascade::apply::parse::CONTAINER_TYPE_SCROLL_STATE;
+use crate::cascade::apply::parse::{CONTAINER_TYPE_ANCHORED, CONTAINER_TYPE_SCROLL_STATE};
 use crate::cascade::apply::{
     apply_declarations_with_scratch, is_flex_grid, src_handle, ColdApplyState, CustomAtoms,
     ElementAttrs, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE,
@@ -739,34 +739,37 @@ const NO_CONTAINER: u32 = u32::MAX;
 /// Nearest stack indices of an active container name for each requirement bit mask.
 #[derive(Clone, Copy)]
 struct ContainerName {
-    nearest: [u32; 8],
+    nearest: [u32; 16],
 }
 
 impl ContainerName {
     const EMPTY: Self = Self {
-        nearest: [NO_CONTAINER; 8],
+        nearest: [NO_CONTAINER; 16],
     };
 }
 
 #[derive(Clone, Copy)]
 struct ContainerEntry {
     node: NodeId,
-    nearest: [u32; 8],
+    nearest: [u32; 16],
     style: StyleId,
     name_undo: u32,
 }
 
-/// Query capability bits of a container type: inline size, size (with inline), scroll-state.
+/// Query capability bits of a container type: inline size, size, scroll-state and anchored.
 fn container_caps(kind: u8) -> u8 {
     let mut caps = 0;
     if kind & CONTAINER_TYPE_INLINE_SIZE != 0 {
-        caps |= ContainerRequirement::InlineSize.bits();
+        caps |= ContainerRequirement::INLINE_SIZE.bits();
     }
     if kind & CONTAINER_TYPE_SIZE != 0 {
-        caps |= ContainerRequirement::Size.bits();
+        caps |= ContainerRequirement::SIZE.bits();
     }
     if kind & CONTAINER_TYPE_SCROLL_STATE != 0 {
-        caps |= ContainerRequirement::ScrollState.bits();
+        caps |= ContainerRequirement::SCROLL_STATE.bits();
+    }
+    if kind & CONTAINER_TYPE_ANCHORED != 0 {
+        caps |= ContainerRequirement::ANCHORED.bits();
     }
     caps
 }
@@ -1234,7 +1237,7 @@ fn select_container(
         }
         return stack.get(index as usize).copied().map(Some);
     }
-    if requirement == ContainerRequirement::StyleOnly {
+    if requirement == ContainerRequirement::STYLE_ONLY {
         return Some(None);
     }
     let last = stack.last()?;
@@ -1390,8 +1393,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         // Width units need an inline-size container, height units one that also contains height.
         let stack = &self.cache.container_stack;
         let last = stack.last();
-        let inline_bits = ContainerRequirement::InlineSize.bits() as usize;
-        let size_bits = ContainerRequirement::Size.bits() as usize;
+        let inline_bits = ContainerRequirement::INLINE_SIZE.bits() as usize;
+        let size_bits = ContainerRequirement::SIZE.bits() as usize;
         let inline = last.and_then(|entry| stack.get(entry.nearest[inline_bits] as usize));
         let size = last.and_then(|entry| stack.get(entry.nearest[size_bits] as usize));
         env.container_width = inline
@@ -1413,7 +1416,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let caps = container_caps(kind);
         let mut nearest = stack
             .last()
-            .map_or([NO_CONTAINER; 8], |entry| entry.nearest);
+            .map_or([NO_CONTAINER; 16], |entry| entry.nearest);
         for (mask, slot) in nearest.iter_mut().enumerate() {
             let bit = mask as u8;
             if caps & bit == bit {

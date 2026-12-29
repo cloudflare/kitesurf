@@ -41,6 +41,7 @@ pub enum ContainerCondition {
         value: Option<Box<str>>,
     },
     StateFeature(bool),
+    AnchoredFeature(bool),
 }
 
 /// A pre-parsed container query prelude.
@@ -52,39 +53,23 @@ pub struct CompiledContainerQuery {
     pub parent: Option<u32>,
 }
 
-/// Smallest container type a query's features need.
+/// Smallest container type a query's features need, as capability bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContainerRequirement {
-    StyleOnly,
-    InlineSize,
-    Size,
-    ScrollState,
-    InlineSizeScrollState,
-    SizeScrollState,
-}
+pub struct ContainerRequirement(u8);
 
 impl ContainerRequirement {
-    /// Capability bits: inline size, size (implies inline) and scroll-state.
+    pub const STYLE_ONLY: Self = Self(0);
+    pub const INLINE_SIZE: Self = Self(1);
+    pub const SIZE: Self = Self(3);
+    pub const SCROLL_STATE: Self = Self(4);
+    pub const ANCHORED: Self = Self(8);
+
     pub fn bits(self) -> u8 {
-        match self {
-            Self::StyleOnly => 0,
-            Self::InlineSize => 1,
-            Self::Size => 3,
-            Self::ScrollState => 4,
-            Self::InlineSizeScrollState => 5,
-            Self::SizeScrollState => 7,
-        }
+        self.0
     }
 
     pub fn union(self, other: Self) -> Self {
-        match self.bits() | other.bits() {
-            0 => Self::StyleOnly,
-            1 => Self::InlineSize,
-            4 => Self::ScrollState,
-            5 => Self::InlineSizeScrollState,
-            7 => Self::SizeScrollState,
-            _ => Self::Size,
-        }
+        Self(self.0 | other.0)
     }
 }
 
@@ -104,13 +89,14 @@ fn condition_requirement(condition: &ContainerCondition) -> ContainerRequirement
         ContainerCondition::And(items) | ContainerCondition::Or(items) => items
             .iter()
             .map(condition_requirement)
-            .fold(ContainerRequirement::StyleOnly, |a, b| a.union(b)),
+            .fold(ContainerRequirement::STYLE_ONLY, |a, b| a.union(b)),
         ContainerCondition::Not(inner) => condition_requirement(inner),
-        ContainerCondition::StyleQuery { .. } => ContainerRequirement::StyleOnly,
-        ContainerCondition::StateFeature(_) => ContainerRequirement::ScrollState,
+        ContainerCondition::StyleQuery { .. } => ContainerRequirement::STYLE_ONLY,
+        ContainerCondition::StateFeature(_) => ContainerRequirement::SCROLL_STATE,
+        ContainerCondition::AnchoredFeature(_) => ContainerRequirement::ANCHORED,
         ContainerCondition::SizeFeature { axis, .. } => match *axis {
-            "width" | "inline-size" => ContainerRequirement::InlineSize,
-            _ => ContainerRequirement::Size,
+            "width" | "inline-size" => ContainerRequirement::INLINE_SIZE,
+            _ => ContainerRequirement::SIZE,
         },
     }
 }
@@ -122,7 +108,9 @@ fn condition_has_style(condition: &ContainerCondition) -> bool {
         }
         ContainerCondition::Not(inner) => condition_has_style(inner),
         ContainerCondition::StyleQuery { .. } => true,
-        ContainerCondition::SizeFeature { .. } | ContainerCondition::StateFeature(_) => false,
+        ContainerCondition::SizeFeature { .. }
+        | ContainerCondition::StateFeature(_)
+        | ContainerCondition::AnchoredFeature(_) => false,
     }
 }
 
@@ -241,6 +229,11 @@ fn compile_condition(
     if let Some(args) = state {
         return compile_state_feature(args);
     }
+    let anchored = anchored_args(trimmed, here.max_nesting_depth)
+        .or_else(|| inner.and_then(|text| anchored_args(text.trim(), here.max_nesting_depth)));
+    if let Some(args) = anchored {
+        return compile_anchored_feature(args);
+    }
     let inner = inner?.trim();
     if is_grouped_condition(inner) {
         return compile_condition(inner, limits, depth + 1, mode);
@@ -321,7 +314,8 @@ fn eval_compiled_condition<'a>(
         ContainerCondition::SizeFeature { axis, op, target } => {
             axis_actual(container, axis).map(|actual| cmp_op(actual, op, *target))
         }
-        ContainerCondition::StateFeature(matched) => Some(*matched),
+        ContainerCondition::StateFeature(matched)
+        | ContainerCondition::AnchoredFeature(matched) => Some(*matched),
         ContainerCondition::StyleQuery { name, value } => Some(match value {
             Some(expected) => {
                 if crate::cascade::rule_index::contains_substitution(expected) {
@@ -446,6 +440,10 @@ fn scroll_state_args(s: &str, max_depth: u16) -> Option<&str> {
     function_args(s, "scroll-state", max_depth)
 }
 
+fn anchored_args(s: &str, max_depth: u16) -> Option<&str> {
+    function_args(s, "anchored", max_depth)
+}
+
 fn function_args<'a>(s: &'a str, name: &str, max_depth: u16) -> Option<&'a str> {
     let (head, rest) = s.split_at_checked(name.len())?;
     if !crate::ascii::eq_ci(head, name) {
@@ -469,6 +467,25 @@ fn compile_state_feature(args: &str) -> Option<ContainerCondition> {
         None => false,
     };
     Some(ContainerCondition::StateFeature(matched))
+}
+
+#[inline(never)]
+fn compile_anchored_feature(args: &str) -> Option<ContainerCondition> {
+    let (name, value) = args.split_once(':')?;
+    if !crate::ascii::eq_ci(name.trim(), "fallback") {
+        return None;
+    }
+    let value = value.trim();
+    const FALLBACKS: &[&str] = &["none", "flip-block", "flip-inline", "flip-start"];
+    if !FALLBACKS
+        .iter()
+        .any(|item| crate::ascii::eq_ci(item, value))
+    {
+        return None;
+    }
+    Some(ContainerCondition::AnchoredFeature(crate::ascii::eq_ci(
+        value, "none",
+    )))
 }
 
 fn state_feature_values(name: &str) -> Option<&'static [&'static str]> {
@@ -698,6 +715,32 @@ mod tests {
         assert!(!eval("scroll-state(stuck)", &containers, &none));
         assert!(!eval("scroll-state(stuck: bogus)", &containers, &none));
         assert!(!eval("not scroll-state(stuck: bogus)", &containers, &none));
+        assert!(eval("anchored(fallback: none)", &containers, &none));
+        assert!(!eval("anchored(fallback: flip-block)", &containers, &none));
+        assert!(!eval("anchored(fallback: flip-inline)", &containers, &none));
+        assert!(eval(
+            "not anchored(fallback: flip-block)",
+            &containers,
+            &none
+        ));
+        assert!(!eval("anchored(fallback: bogus)", &containers, &none));
+        assert!(!eval("not anchored(fallback: bogus)", &containers, &none));
+        assert!(!eval("anchored()", &containers, &none));
+        assert_eq!(
+            compile_container_query("anchored(fallback: flip-block)", &limits)
+                .type_requirement()
+                .bits(),
+            8
+        );
+        assert_eq!(
+            compile_container_query(
+                "(min-width: 1px) and anchored(fallback: flip-block)",
+                &limits
+            )
+            .type_requirement()
+            .bits(),
+            9
+        );
         assert!(!eval(
             "not scroll-state(overflowing: top)",
             &containers,
