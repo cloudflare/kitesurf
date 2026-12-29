@@ -903,6 +903,26 @@ impl<'a> Parser<'a> {
             self.push_op(out, SelectorOp::Part(part.into()), Specificity::ZERO)?;
             return Ok(());
         }
+        if crate::ascii::eq_ci(name, "slotted") {
+            let list = self.parse_nested(false)?;
+            let Some(selector) = list.first() else {
+                return Err(UnexpectedToken);
+            };
+            if list.len() != 1
+                || selector.pseudo_element.is_some()
+                || selector
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, SelectorOp::Combinator(_)))
+            {
+                return Err(UnexpectedToken);
+            }
+            let spec = selector.specificity;
+            note_pseudo_element(out, PseudoElement::Slotted)?;
+            let list = Arc::new(IsList::new(list.into_boxed_slice()));
+            self.push_op(out, SelectorOp::Is(list), spec)?;
+            return Ok(());
+        }
         if crate::ascii::eq_ci(name, "cue") {
             if self.peek() == Some(b'(') && self.take_paren()?.trim_ascii().is_empty() {
                 return Err(UnexpectedToken);
@@ -1589,7 +1609,12 @@ pub(super) fn is_supported_pseudo_element(name: &str) -> bool {
     matches!(
         find_pseudo_element(name),
         Some((
-            PseudoElement::Before | PseudoElement::After | PseudoElement::Marker,
+            PseudoElement::Before
+                | PseudoElement::After
+                | PseudoElement::Marker
+                | PseudoElement::FirstLine
+                | PseudoElement::FirstLetter
+                | PseudoElement::Slotted,
             _
         ))
     )

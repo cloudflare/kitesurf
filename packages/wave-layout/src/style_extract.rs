@@ -120,7 +120,7 @@ simple_enums! {
 }
 
 impl IndentedLines {
-    fn new(hanging: bool, each_line: bool) -> Self {
+    pub(crate) fn new(hanging: bool, each_line: bool) -> Self {
         match (hanging, each_line) {
             (false, false) => Self::First,
             (false, true) => Self::EachFirst,
@@ -289,7 +289,7 @@ impl Default for LengthPct {
 /// Largest finite used length; infinite `calc()` results clamp to it.
 const MAX_USED_LENGTH: f32 = 33_554_432.0;
 
-fn clamp_used_length(value: f32) -> f32 {
+pub(crate) fn clamp_used_length(value: f32) -> f32 {
     if value.is_nan() {
         0.0
     } else {
@@ -588,7 +588,7 @@ impl LengthPctAuto {
         }
     }
 
-    fn from_lp(lp: &LengthPercentage) -> Self {
+    pub(crate) fn from_lp(lp: &LengthPercentage) -> Self {
         match length_pct(lp) {
             LengthPct::Px(px) => Self::Px(px),
             LengthPct::Percent(pct) => Self::Percent(pct),
@@ -1042,7 +1042,7 @@ macro_rules! rare_style_fields {
         pub struct RareBoxStyle {
             $( $(#[$meta])* pub $name: $ty, )*
             /// Transform waiting on the used box size, owned and reclaimed with this style.
-            deferred_transform: DeferredSlot,
+            pub deferred_transform: DeferredSlot,
         }
         impl Default for RareBoxStyle {
             fn default() -> Self {
@@ -1209,7 +1209,7 @@ fn has_deferred_transform(rare: &Arc<RareBoxStyle>) -> bool {
 
 impl RareBoxStyle {
     #[inline(never)]
-    fn into_shared(self) -> Option<Arc<Self>> {
+    pub(crate) fn into_shared(self) -> Option<Arc<Self>> {
         if self == Self::default() {
             None
         } else {
@@ -1217,7 +1217,7 @@ impl RareBoxStyle {
         }
     }
 
-    fn normalize_cold(&mut self) {
+    pub(crate) fn normalize_cold(&mut self) {
         if self
             .cold
             .as_deref()
@@ -1243,19 +1243,29 @@ impl DerefMut for RareBoxStyle {
     }
 }
 
-/// Transform operations kept until the used border-box size is known.
+/// One Wave-owned transform operation, with whether it uses the 3D space.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TransformOps {
-    transform: style::values::computed::Transform,
-    translate: Translate,
-    rotate: Rotate,
-    scale: Scale,
+pub(crate) struct TransformOp {
+    pub(crate) kind: TransformOpKind,
+    pub(crate) is_3d: bool,
+}
+
+/// The function of one deferred transform operation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TransformOpKind {
+    Matrix([f32; 6]),
+    Matrix3D([f32; 16]),
+    Translate(LengthPct, LengthPct, f32),
+    Scale(f32, f32, f32),
+    Rotate(f32, f32, f32, f32),
+    Skew(f32, f32),
+    Perspective(f32),
 }
 
 /// Deferred transform operations and origin, sampled once for hashing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeferredTransform {
-    ops: TransformOps,
+    ops: Box<[TransformOp]>,
     sample: [f32; 16],
     origin_pct: [f32; 2],
     origin_px: [f32; 2],
@@ -1272,7 +1282,7 @@ struct TransformState {
 
 /// Owned deferred transform state; equality ignores the resolved cache like the old map.
 #[derive(Clone, Debug)]
-struct DeferredSlot(Option<Box<TransformState>>);
+pub struct DeferredSlot(Option<Box<TransformState>>);
 
 impl DeferredSlot {
     fn deferred(&self) -> Option<&DeferredTransform> {
@@ -1284,6 +1294,48 @@ impl PartialEq for DeferredSlot {
     fn eq(&self, other: &Self) -> bool {
         self.deferred() == other.deferred()
     }
+}
+
+/// Compose a transform list and origin, deferring it when the used size is needed.
+fn split_transform(
+    ops: Box<[TransformOp]>,
+    origin_pct: [f32; 2],
+    origin_px: [f32; 2],
+) -> Option<(Option<[f32; 6]>, Option<Box<TransformState>>)> {
+    let static_matrix = compose_transform_mat4(&ops, (None, None))
+        .filter(|(matrix, is_3d)| !*is_3d && matrix[3] == 0.0 && matrix[7] == 0.0);
+    if let Some((matrix, _)) = static_matrix {
+        let transform =
+            project_mat4(&matrix).map(|projected| conjugate_origin_px(projected, origin_px));
+        return Some((transform, None));
+    }
+    let (matrix, _) = compose_transform_mat4(&ops, (Some(100.0), Some(50.0)))?;
+    let state = TransformState {
+        deferred: DeferredTransform {
+            ops,
+            sample: matrix,
+            origin_pct,
+            origin_px,
+        },
+        resolved: Cell::new(None),
+        resolved_perspective: Cell::new(None),
+        origin_pct: Cell::new(origin_pct),
+    };
+    Some((None, Some(Box::new(state))))
+}
+
+/// Set the transform of a rare style from Wave-owned operations and origin.
+pub(crate) fn apply_transform(
+    rare: &mut RareBoxStyle,
+    ops: Option<Box<[TransformOp]>>,
+    origin_pct: [f32; 2],
+    origin_px: [f32; 2],
+) {
+    let (transform, deferred) = ops
+        .and_then(|ops| split_transform(ops, origin_pct, origin_px))
+        .unwrap_or((None, None));
+    rare.transform = transform;
+    rare.deferred_transform = DeferredSlot(deferred);
 }
 
 macro_rules! box_style_fields {
@@ -1794,13 +1846,9 @@ impl BoxStyle {
         };
         {
             let deferred = &state.deferred;
-            let Some((matrix, is_3d)) = compose_transform_mat4(
-                &deferred.ops.transform,
-                &deferred.ops.translate,
-                &deferred.ops.rotate,
-                &deferred.ops.scale,
-                (Some(width), Some(height)),
-            ) else {
+            let Some((matrix, is_3d)) =
+                compose_transform_mat4(&deferred.ops, (Some(width), Some(height)))
+            else {
                 state.resolved.set(None);
                 state.resolved_perspective.set(None);
                 return;
@@ -2717,48 +2765,17 @@ fn extract_box_style_uncached(cv: &ComputedValues) -> BoxStyle {
     let (origin_px_y, origin_pct_y) = origin_parts(&transform_origin.vertical);
     let transform_origin_px = [origin_px_x, origin_px_y];
     let transform_origin_pct = [origin_pct_x, origin_pct_y];
-    let mut transform_state: Option<TransformState> = None;
-    let transform = if transform_list_has {
-        let static_matrix = compose_transform_mat4(
+    let (transform, deferred_transform) = if transform_list_has {
+        stylo_transform_ops(
             &box_style.transform,
             &box_style.translate,
             &box_style.rotate,
             &box_style.scale,
-            (None, None),
         )
-        .filter(|(matrix, is_3d)| !*is_3d && matrix[3] == 0.0 && matrix[7] == 0.0);
-        if let Some((matrix, _)) = static_matrix {
-            project_mat4(&matrix)
-                .map(|projected| conjugate_origin_px(projected, transform_origin_px))
-        } else if let Some((matrix, _)) = compose_transform_mat4(
-            &box_style.transform,
-            &box_style.translate,
-            &box_style.rotate,
-            &box_style.scale,
-            (Some(100.0), Some(50.0)),
-        ) {
-            transform_state = Some(TransformState {
-                deferred: DeferredTransform {
-                    ops: TransformOps {
-                        transform: box_style.transform.clone(),
-                        translate: box_style.translate.clone(),
-                        rotate: box_style.rotate.clone(),
-                        scale: box_style.scale.clone(),
-                    },
-                    sample: matrix,
-                    origin_pct: transform_origin_pct,
-                    origin_px: transform_origin_px,
-                },
-                resolved: Cell::new(None),
-                resolved_perspective: Cell::new(None),
-                origin_pct: Cell::new(transform_origin_pct),
-            });
-            None
-        } else {
-            None
-        }
+        .and_then(|ops| split_transform(ops, transform_origin_pct, transform_origin_px))
+        .unwrap_or((None, None))
     } else {
-        None
+        (None, None)
     };
     let content = cv.get_content();
     let content_none = matches!(content, Content::None);
@@ -2921,7 +2938,7 @@ fn extract_box_style_uncached(cv: &ComputedValues) -> BoxStyle {
             break_before: break_before_value,
             break_after: break_after_value,
             break_inside: break_inside_value,
-            deferred_transform: DeferredSlot(transform_state.map(Box::new)),
+            deferred_transform: DeferredSlot(deferred_transform),
         };
         if rare.deferred_transform.0.is_some() {
             Some(Arc::new(rare))
@@ -3148,7 +3165,7 @@ fn content_has_image(value: &Content) -> bool {
 /// The concatenated string content, stored only when one string piece does not already hold it.
 #[cold]
 #[inline(never)]
-fn content_join_text(pieces: &[ContentPiece]) -> Option<String> {
+pub(crate) fn content_join_text(pieces: &[ContentPiece]) -> Option<String> {
     match pieces {
         [ContentPiece::String(_)] => None,
         [] => Some(String::new()),
@@ -3225,7 +3242,9 @@ fn origin_parts(lp: &LengthPercentage) -> (f32, f32) {
     match lp.unpack() {
         Unpacked::Length(length) => (length.px(), 0.0),
         Unpacked::Percentage(percentage) => (0.0, percentage.0),
-        Unpacked::Calc(calc) => calc_parts(calc),
+        Unpacked::Calc(calc) => {
+            sample_parts(&|basis| clamp_used_length(calc.resolve(Length::new(basis)).px()))
+        }
     }
 }
 
@@ -3344,36 +3363,39 @@ fn rotation_mat4(x: f32, y: f32, z: f32, radians: f32) -> Mat4 {
     ]
 }
 
-fn resolve_lp(lp: &LengthPercentage, basis: Option<f32>) -> Option<f32> {
+fn resolve_lp(lp: LengthPct, basis: Option<f32>) -> Option<f32> {
     match basis {
-        Some(basis) => Some(lp.resolve(Length::new(basis)).px()),
-        None => lp.to_length().map(|length| length.px()),
+        Some(basis) => Some(lp.resolve(basis)),
+        None => match lp {
+            LengthPct::Px(px) => Some(px),
+            LengthPct::Calc { px, pct }
+            | LengthPct::MinConstPct { px, pct }
+            | LengthPct::MaxConstPct { px, pct }
+                if pct == 0.0 =>
+            {
+                Some(px)
+            }
+            _ => None,
+        },
     }
 }
 
-fn absolute_length(length: &Length) -> f32 {
-    length.px()
-}
-
-fn transform_op(
-    op: &TransformOperation,
+fn transform_op_matrix(
+    op: &TransformOpKind,
     reference: (Option<f32>, Option<f32>),
-) -> Option<(Mat4, bool)> {
+) -> Option<Mat4> {
     let (width, height) = reference;
-    let matrix = match op {
-        TransformOperation::Matrix(m) => [
-            m.a, m.b, 0.0, 0.0, m.c, m.d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m.e, m.f, 0.0, 1.0,
+    Some(match op {
+        TransformOpKind::Matrix(m) => [
+            m[0], m[1], 0.0, 0.0, m[2], m[3], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m[4], m[5], 0.0, 1.0,
         ],
-        TransformOperation::Matrix3D(m) => [
-            m.m11, m.m12, m.m13, m.m14, m.m21, m.m22, m.m23, m.m24, m.m31, m.m32, m.m33, m.m34,
-            m.m41, m.m42, m.m43, m.m44,
-        ],
-        TransformOperation::Skew(ax, ay) => [
+        TransformOpKind::Matrix3D(m) => *m,
+        TransformOpKind::Skew(ax, ay) => [
             1.0,
-            ay.radians().tan(),
+            ay.tan(),
             0.0,
             0.0,
-            ax.radians().tan(),
+            ax.tan(),
             1.0,
             0.0,
             0.0,
@@ -3386,66 +3408,13 @@ fn transform_op(
             0.0,
             1.0,
         ],
-        TransformOperation::SkewX(ax) => [
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            ax.radians().tan(),
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-        ],
-        TransformOperation::SkewY(ay) => [
-            1.0,
-            ay.radians().tan(),
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-        ],
-        TransformOperation::Translate(x, y) => {
-            translate_mat4(resolve_lp(x, width)?, resolve_lp(y, height)?, 0.0)
+        TransformOpKind::Translate(x, y, z) => {
+            translate_mat4(resolve_lp(*x, width)?, resolve_lp(*y, height)?, *z)
         }
-        TransformOperation::TranslateX(x) => translate_mat4(resolve_lp(x, width)?, 0.0, 0.0),
-        TransformOperation::TranslateY(y) => translate_mat4(0.0, resolve_lp(y, height)?, 0.0),
-        TransformOperation::TranslateZ(z) => translate_mat4(0.0, 0.0, absolute_length(z)),
-        TransformOperation::Translate3D(x, y, z) => translate_mat4(
-            resolve_lp(x, width)?,
-            resolve_lp(y, height)?,
-            absolute_length(z),
-        ),
-        TransformOperation::Scale(x, y) => scale_mat4(*x, *y, 1.0),
-        TransformOperation::ScaleX(x) => scale_mat4(*x, 1.0, 1.0),
-        TransformOperation::ScaleY(y) => scale_mat4(1.0, *y, 1.0),
-        TransformOperation::ScaleZ(z) => scale_mat4(1.0, 1.0, *z),
-        TransformOperation::Scale3D(x, y, z) => scale_mat4(*x, *y, *z),
-        TransformOperation::Rotate(angle) => rotation_mat4(0.0, 0.0, 1.0, angle.radians()),
-        TransformOperation::RotateZ(angle) => rotation_mat4(0.0, 0.0, 1.0, angle.radians()),
-        TransformOperation::Rotate3D(x, y, z, angle) => rotation_mat4(*x, *y, *z, angle.radians()),
-        TransformOperation::RotateX(angle) => rotation_mat4(1.0, 0.0, 0.0, angle.radians()),
-        TransformOperation::RotateY(angle) => rotation_mat4(0.0, 1.0, 0.0, angle.radians()),
-        TransformOperation::Perspective(p) => {
-            let distance = p.infinity_or(absolute_length);
-            if distance.is_finite() && distance > 0.0 {
+        TransformOpKind::Scale(x, y, z) => scale_mat4(*x, *y, *z),
+        TransformOpKind::Rotate(x, y, z, radians) => rotation_mat4(*x, *y, *z, *radians),
+        TransformOpKind::Perspective(distance) => {
+            if distance.is_finite() && *distance > 0.0 {
                 let mut matrix = IDENTITY4;
                 matrix[11] = -1.0 / distance;
                 matrix
@@ -3453,81 +3422,137 @@ fn transform_op(
                 IDENTITY4
             }
         }
-        _ => return None,
-    };
-    Some((matrix, transform_op_is_3d(op)))
-}
-
-fn transform_op_is_3d(op: &TransformOperation) -> bool {
-    matches!(
-        op,
-        TransformOperation::Matrix3D(_)
-            | TransformOperation::TranslateZ(_)
-            | TransformOperation::Translate3D(..)
-            | TransformOperation::ScaleZ(_)
-            | TransformOperation::Scale3D(..)
-            | TransformOperation::Rotate3D(..)
-            | TransformOperation::RotateX(_)
-            | TransformOperation::RotateY(_)
-            | TransformOperation::RotateZ(_)
-            | TransformOperation::Perspective(_)
-    )
-}
-
-fn translate_op(value: &Translate, reference: (Option<f32>, Option<f32>)) -> Option<(Mat4, bool)> {
-    match value {
-        Translate::None => Some((IDENTITY4, false)),
-        Translate::Translate(x, y, z) => {
-            let z = absolute_length(z);
-            Some((
-                translate_mat4(resolve_lp(x, reference.0)?, resolve_lp(y, reference.1)?, z),
-                z != 0.0,
-            ))
-        }
-    }
-}
-
-fn rotate_op(value: &Rotate) -> Option<(Mat4, bool)> {
-    match value {
-        Rotate::None => Some((IDENTITY4, false)),
-        Rotate::Rotate(angle) => Some((rotation_mat4(0.0, 0.0, 1.0, angle.radians()), false)),
-        Rotate::Rotate3D(x, y, z, angle) => {
-            Some((rotation_mat4(*x, *y, *z, angle.radians()), true))
-        }
-    }
-}
-
-fn scale_op(value: &Scale) -> Option<(Mat4, bool)> {
-    match value {
-        Scale::None => Some((IDENTITY4, false)),
-        Scale::Scale(x, y, z) => Some((scale_mat4(*x, *y, *z), *z != 1.0)),
-    }
+    })
 }
 
 #[inline(never)]
 fn compose_transform_mat4(
-    transform: &style::values::computed::Transform,
-    translate: &Translate,
-    rotate: &Rotate,
-    scale: &Scale,
+    ops: &[TransformOp],
     reference: (Option<f32>, Option<f32>),
 ) -> Option<(Mat4, bool)> {
-    let (mut matrix, mut is_3d) = translate_op(translate, reference)?;
-    let (rotation, rotate_3d) = rotate_op(rotate)?;
-    matrix = mul_mat4(&matrix, &rotation);
-    is_3d |= rotate_3d;
-    let (scale, scale_3d) = scale_op(scale)?;
-    matrix = mul_mat4(&matrix, &scale);
-    is_3d |= scale_3d;
-    for op in transform.0.iter() {
-        let (next, op_3d) = transform_op(op, reference)?;
+    let mut matrix = IDENTITY4;
+    let mut is_3d = false;
+    for op in ops {
+        let next = transform_op_matrix(&op.kind, reference)?;
         matrix = mul_mat4(&matrix, &next);
-        is_3d |= op_3d;
+        is_3d |= op.is_3d;
     }
     Some((matrix, is_3d))
 }
 
-fn length_pct_nonzero(value: LengthPct) -> bool {
+fn stylo_op(op: &TransformOperation) -> Option<TransformOp> {
+    let (kind, is_3d) = match op {
+        TransformOperation::Matrix(m) => (
+            TransformOpKind::Matrix([m.a, m.b, m.c, m.d, m.e, m.f]),
+            false,
+        ),
+        TransformOperation::Matrix3D(m) => (
+            TransformOpKind::Matrix3D([
+                m.m11, m.m12, m.m13, m.m14, m.m21, m.m22, m.m23, m.m24, m.m31, m.m32, m.m33, m.m34,
+                m.m41, m.m42, m.m43, m.m44,
+            ]),
+            true,
+        ),
+        TransformOperation::Skew(ax, ay) => {
+            (TransformOpKind::Skew(ax.radians(), ay.radians()), false)
+        }
+        TransformOperation::SkewX(ax) => (TransformOpKind::Skew(ax.radians(), 0.0), false),
+        TransformOperation::SkewY(ay) => (TransformOpKind::Skew(0.0, ay.radians()), false),
+        TransformOperation::Translate(x, y) => (
+            TransformOpKind::Translate(length_pct(x), length_pct(y), 0.0),
+            false,
+        ),
+        TransformOperation::TranslateX(x) => (
+            TransformOpKind::Translate(length_pct(x), LengthPct::Px(0.0), 0.0),
+            false,
+        ),
+        TransformOperation::TranslateY(y) => (
+            TransformOpKind::Translate(LengthPct::Px(0.0), length_pct(y), 0.0),
+            false,
+        ),
+        TransformOperation::TranslateZ(z) => (
+            TransformOpKind::Translate(LengthPct::Px(0.0), LengthPct::Px(0.0), z.px()),
+            true,
+        ),
+        TransformOperation::Translate3D(x, y, z) => (
+            TransformOpKind::Translate(length_pct(x), length_pct(y), z.px()),
+            true,
+        ),
+        TransformOperation::Scale(x, y) => (TransformOpKind::Scale(*x, *y, 1.0), false),
+        TransformOperation::ScaleX(x) => (TransformOpKind::Scale(*x, 1.0, 1.0), false),
+        TransformOperation::ScaleY(y) => (TransformOpKind::Scale(1.0, *y, 1.0), false),
+        TransformOperation::ScaleZ(z) => (TransformOpKind::Scale(1.0, 1.0, *z), true),
+        TransformOperation::Scale3D(x, y, z) => (TransformOpKind::Scale(*x, *y, *z), true),
+        TransformOperation::Rotate(angle) => (
+            TransformOpKind::Rotate(0.0, 0.0, 1.0, angle.radians()),
+            false,
+        ),
+        TransformOperation::RotateZ(angle) => (
+            TransformOpKind::Rotate(0.0, 0.0, 1.0, angle.radians()),
+            true,
+        ),
+        TransformOperation::RotateX(angle) => (
+            TransformOpKind::Rotate(1.0, 0.0, 0.0, angle.radians()),
+            true,
+        ),
+        TransformOperation::RotateY(angle) => (
+            TransformOpKind::Rotate(0.0, 1.0, 0.0, angle.radians()),
+            true,
+        ),
+        TransformOperation::Rotate3D(x, y, z, angle) => {
+            (TransformOpKind::Rotate(*x, *y, *z, angle.radians()), true)
+        }
+        TransformOperation::Perspective(p) => (
+            TransformOpKind::Perspective(p.infinity_or(|length| length.px())),
+            true,
+        ),
+        _ => return None,
+    };
+    Some(TransformOp { kind, is_3d })
+}
+
+fn stylo_transform_ops(
+    transform: &style::values::computed::Transform,
+    translate: &Translate,
+    rotate: &Rotate,
+    scale: &Scale,
+) -> Option<Box<[TransformOp]>> {
+    let mut ops: SmallVec<[TransformOp; 8]> = SmallVec::new();
+    match translate {
+        Translate::None => {}
+        Translate::Translate(x, y, z) => {
+            let z = z.px();
+            ops.push(TransformOp {
+                kind: TransformOpKind::Translate(length_pct(x), length_pct(y), z),
+                is_3d: z != 0.0,
+            });
+        }
+    }
+    match rotate {
+        Rotate::None => {}
+        Rotate::Rotate(angle) => ops.push(TransformOp {
+            kind: TransformOpKind::Rotate(0.0, 0.0, 1.0, angle.radians()),
+            is_3d: false,
+        }),
+        Rotate::Rotate3D(x, y, z, angle) => ops.push(TransformOp {
+            kind: TransformOpKind::Rotate(*x, *y, *z, angle.radians()),
+            is_3d: true,
+        }),
+    }
+    match scale {
+        Scale::None => {}
+        Scale::Scale(x, y, z) => ops.push(TransformOp {
+            kind: TransformOpKind::Scale(*x, *y, *z),
+            is_3d: *z != 1.0,
+        }),
+    }
+    for op in transform.0.iter() {
+        ops.push(stylo_op(op)?);
+    }
+    Some(ops.into_vec().into_boxed_slice())
+}
+
+pub(crate) fn length_pct_nonzero(value: LengthPct) -> bool {
     match value {
         LengthPct::Px(px) => px != 0.0,
         LengthPct::Percent(pct) => pct != 0.0,
@@ -3543,7 +3568,7 @@ fn length_pct_nonzero(value: LengthPct) -> bool {
 }
 
 #[inline]
-fn margin_nonzero(value: LengthPctAuto) -> bool {
+pub(crate) fn margin_nonzero(value: LengthPctAuto) -> bool {
     match value {
         LengthPctAuto::Px(px) => px != 0.0,
         LengthPctAuto::Percent(pct) => pct != 0.0,
@@ -3556,7 +3581,7 @@ fn margin_nonzero(value: LengthPctAuto) -> bool {
     }
 }
 
-fn length_pct(lp: &LengthPercentage) -> LengthPct {
+pub(crate) fn length_pct(lp: &LengthPercentage) -> LengthPct {
     match lp.unpack() {
         Unpacked::Length(length) => LengthPct::Px(layout_length(length.px())),
         Unpacked::Percentage(percentage) => LengthPct::Percent(percentage.0),
@@ -3636,7 +3661,7 @@ fn read_calcs<R>(f: impl FnOnce(&CalcTables) -> R) -> Option<R> {
     Some(f(&tables))
 }
 
-/// The bucket of an interned `calc()`: its `(px, pct)` line, which `calc_parts` derives from it.
+/// The bucket of an interned `calc()`: its `(px, pct)` line, which `sample_parts` derives from it.
 fn calc_fingerprint(px: f32, pct: f32) -> u64 {
     (u64::from(hash_f32_bits(px)) << 32) | u64::from(hash_f32_bits(pct))
 }
@@ -3774,22 +3799,37 @@ fn calc_fits_minmax(sample: &impl Fn(f32) -> f32, const_px: f32, pct: f32, min: 
 #[cold]
 fn calc_length_pct(calc: &CalcLengthPercentage) -> LengthPct {
     let sample = |basis: f32| calc.resolve(Length::new(basis)).px();
+    let parts = sample_parts(&|basis| clamp_used_length(sample(basis)));
+    fit_length_pct(&sample, parts, || intern_calc(calc, parts.0, parts.1))
+}
+
+/// Fit a resolved length-percentage sample to a Wave length without an interned fallback.
+#[cold]
+pub(crate) fn fitted_length_pct(sample: impl Fn(f32) -> f32) -> LengthPct {
+    let parts = sample_parts(&sample);
+    fit_length_pct(&sample, parts, || None)
+}
+
+#[cold]
+fn fit_length_pct(
+    sample: &impl Fn(f32) -> f32,
+    (px, pct): (f32, f32),
+    intern: impl FnOnce() -> Option<u32>,
+) -> LengthPct {
     if [0.0, 1.0, 100.0, 1000.0, 1.0e6]
         .into_iter()
         .any(|basis| !sample(basis).is_finite())
     {
-        let (px, pct) = calc_parts(calc);
-        return intern_calc(calc, px, pct).map_or(LengthPct::Calc { px, pct }, LengthPct::CalcExpr);
+        return intern().map_or(LengthPct::Calc { px, pct }, LengthPct::CalcExpr);
     }
-    let (px, pct) = calc_parts(calc);
     if [0.0, 1.0, 100.0, 1000.0, 1.0e6]
         .into_iter()
-        .all(|basis| calc_matches_line(&sample, px, pct, basis))
+        .all(|basis| calc_matches_line(sample, px, pct, basis))
     {
         return LengthPct::Calc { px, pct };
     }
-    if let Some((const_px, pct, min)) = calc_fit_minmax(&sample) {
-        if calc_fits_minmax(&sample, const_px, pct, min) {
+    if let Some((const_px, pct, min)) = calc_fit_minmax(sample) {
+        if calc_fits_minmax(sample, const_px, pct, min) {
             return if min {
                 LengthPct::MinConstPct { px: const_px, pct }
             } else {
@@ -3797,12 +3837,11 @@ fn calc_length_pct(calc: &CalcLengthPercentage) -> LengthPct {
             };
         }
     }
-    intern_calc(calc, px, pct).map_or(LengthPct::Calc { px, pct }, LengthPct::CalcExpr)
+    intern().map_or(LengthPct::Calc { px, pct }, LengthPct::CalcExpr)
 }
 
 #[cold]
-fn calc_parts(calc: &CalcLengthPercentage) -> (f32, f32) {
-    let sample = |basis: f32| clamp_used_length(calc.resolve(Length::new(basis)).px());
+fn sample_parts(sample: &impl Fn(f32) -> f32) -> (f32, f32) {
     let start = sample(0.0);
     let unit = sample(1.0);
     if start != 0.0 && unit != 0.0 {
@@ -3894,25 +3933,18 @@ map_fn!(writing_mode(value: WritingModeProperty) -> WritingMode; WritingModeProp
 map_fn!(text_orientation(value: StyloTextOrientation) -> TextOrientation; StyloTextOrientation::Mixed => TextOrientation::Mixed, StyloTextOrientation::Upright => TextOrientation::Upright, StyloTextOrientation::Sideways => TextOrientation::Sideways);
 map_fn!(direction(value: DirectionProperty) -> Direction; DirectionProperty::Ltr => Direction::Ltr, DirectionProperty::Rtl => Direction::Rtl);
 
-fn calc_size_value(
-    value: &style::values::generics::length::GenericCalcSize<
-        style::values::computed::NonNegativeLengthPercentage,
-    >,
+/// Builds a `calc-size()` value from its basis and linear size sum.
+pub(crate) fn calc_size_from_parts(
+    basis: CalcSizeBasis,
+    size_coeff: f32,
+    px: f32,
+    pct: f32,
 ) -> LengthPctAuto {
-    use style::values::generics::length::GenericCalcSizeBasis as StyloCalcSizeBasis;
-    let basis = match &value.basis {
-        StyloCalcSizeBasis::Auto => CalcSizeBasis::Auto,
-        StyloCalcSizeBasis::MinContent => CalcSizeBasis::MinContent,
-        StyloCalcSizeBasis::MaxContent => CalcSizeBasis::MaxContent,
-        StyloCalcSizeBasis::FitContent => CalcSizeBasis::FitContent,
-        StyloCalcSizeBasis::Stretch => CalcSizeBasis::Stretch,
-        StyloCalcSizeBasis::LengthPercentage(lp) => CalcSizeBasis::LengthPct(length_pct(&lp.0)),
-    };
     let data = CalcSizeData {
         basis,
-        size_coeff: value.sum.size_coeff,
-        px: value.sum.px,
-        pct: value.sum.pct,
+        size_coeff,
+        px,
+        pct,
     };
     // `calc-size(<keyword>, size)` is that keyword.
     if (data.size_coeff, data.px, data.pct) == (1.0, 0.0, 0.0) {
@@ -3931,6 +3963,23 @@ fn calc_size_value(
     intern_calc_size(data).map_or(LengthPctAuto::Auto, |index| LengthPctAuto::CalcSize {
         index,
     })
+}
+
+fn calc_size_value(
+    value: &style::values::generics::length::GenericCalcSize<
+        style::values::computed::NonNegativeLengthPercentage,
+    >,
+) -> LengthPctAuto {
+    use style::values::generics::length::GenericCalcSizeBasis as StyloCalcSizeBasis;
+    let basis = match &value.basis {
+        StyloCalcSizeBasis::Auto => CalcSizeBasis::Auto,
+        StyloCalcSizeBasis::MinContent => CalcSizeBasis::MinContent,
+        StyloCalcSizeBasis::MaxContent => CalcSizeBasis::MaxContent,
+        StyloCalcSizeBasis::FitContent => CalcSizeBasis::FitContent,
+        StyloCalcSizeBasis::Stretch => CalcSizeBasis::Stretch,
+        StyloCalcSizeBasis::LengthPercentage(lp) => CalcSizeBasis::LengthPct(length_pct(&lp.0)),
+    };
+    calc_size_from_parts(basis, value.sum.size_coeff, value.sum.px, value.sum.pct)
 }
 
 map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent => LengthPctAuto::FitContent, Size::CalcSizeFunction(f) => calc_size_value(f), Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::FitContentFunction(_) | Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
@@ -4259,7 +4308,7 @@ fn aspect_ratio(value: AspectRatio) -> Option<f32> {
     }
 }
 
-fn containment_applies_to_display(display: DisplayMode) -> bool {
+pub(crate) fn containment_applies_to_display(display: DisplayMode) -> bool {
     !matches!(
         display,
         DisplayMode::Inline

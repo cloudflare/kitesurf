@@ -36,6 +36,7 @@ mod freed_blocks_tests;
 mod reshape_tests;
 pub mod restyle;
 pub mod round_grid;
+pub mod sand_style;
 #[cfg(test)]
 mod sibling_visits;
 pub mod sort;

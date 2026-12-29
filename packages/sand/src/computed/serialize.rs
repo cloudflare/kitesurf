@@ -194,14 +194,7 @@ impl StylePool {
             "caption-side" => rare.caption_side.as_str().to_owned(),
             "clip-path" => write_clip_path(self, effects.clip_path.as_ref()),
             "color-scheme" => fmt_color_scheme(self, style.flags, rare.color_scheme),
-            "content" => {
-                let text = self.atom_text(rare.content);
-                if text.is_empty() {
-                    "normal".to_owned()
-                } else {
-                    text.to_owned()
-                }
-            }
+            "content" => self.content(rare.content).to_css(),
             "column-count" => {
                 if rare.column_count == 0 {
                     "auto".to_owned()
@@ -995,7 +988,13 @@ fn fmt_track_items(items: &[TrackListItem], names: &[String], pool: &StylePool) 
 pub(crate) fn fmt_grid_tracks(pool: &StylePool, list: &GridTrackList, names: &[String]) -> String {
     match list {
         GridTrackList::None => "none".to_owned(),
-        GridTrackList::Subgrid => "subgrid".to_owned(),
+        GridTrackList::Subgrid => names.iter().fold("subgrid".to_owned(), |text, group| {
+            if group.starts_with("repeat(") {
+                format!("{text} {group}")
+            } else {
+                format!("{text} [{group}]")
+            }
+        }),
         GridTrackList::Tracks(items) => fmt_track_items(items, names, pool),
     }
 }

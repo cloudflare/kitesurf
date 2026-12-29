@@ -211,15 +211,9 @@ fn sand_for(st: &DocumentStyles, sid: sand::computed::StyleId) -> Sand<'_> {
     Sand(b, r, p, g, e, pool, pool.effective_zoom(sid))
 }
 
-/// Sand keeps `content` as the declared atom; an absent declaration means `normal`.
 fn sand_content(pool: &StylePool, sid: sand::computed::StyleId) -> String {
-    let box_style = pool.get(sid);
-    let text = pool.atom_text(pool.rare_layout(box_style.rare_layout).content);
-    if text.is_empty() {
-        "normal".to_owned()
-    } else {
-        text.to_owned()
-    }
+    pool.content(pool.rare_layout(pool.get(sid).rare_layout).content)
+        .to_css()
 }
 
 fn stylo_content(cv: &ComputedValues) -> String {

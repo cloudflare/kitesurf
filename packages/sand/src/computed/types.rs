@@ -235,7 +235,8 @@ id_type!(
     FontFamilyId,
     GridStyleId,
     EffectsStyleId,
-    ColorId
+    ColorId,
+    ContentId
 );
 
 impl StyleId {
@@ -930,7 +931,8 @@ identity_ops!(
     ExtId,
     FontFamilyId,
     GridStyleId,
-    EffectsStyleId
+    EffectsStyleId,
+    ContentId
 );
 
 impl FloatSide {
@@ -1119,6 +1121,9 @@ pub const FLAG_RESOLVED: u32 = 1 << 30;
 pub const FLAG_WEBKIT_BOX: u32 = 1 << 6;
 /// Set when the font-family list is exactly one generic entry.
 pub const FLAG_LONE_GENERIC: u32 = 1 << 7;
+/// Set on an absolute or fixed box, other than a flex or grid item, whose display was
+/// inline-level before it became a block.
+pub const FLAG_ORIGINAL_INLINE_LEVEL: u32 = 1 << 31;
 
 /// Remembered font-size keyword index, or None for an explicit size.
 pub fn font_size_keyword(flags: u32) -> Option<u8> {
@@ -1364,7 +1369,7 @@ style_struct! {
         column_width: Option<f32> = None, grid: GridStyleId = GridStyleId(0),
         container_name: FontFamilyId = FontFamilyId(0), color_scheme: FontFamilyId = FontFamilyId(0),
         line_clamp: u32 = 0,
-        content: AtomId = AtomId::EMPTY, column_count: i32 = 0,
+        content: ContentId = ContentId(0), column_count: i32 = 0,
         flex_direction: FlexDirection = FlexDirection::Row, flex_wrap: FlexWrap = FlexWrap::NoWrap,
         align_items: AlignValue = AlignValue::Normal, align_self: AlignValue = AlignValue::Auto,
         align_content: AlignValue = AlignValue::Normal,

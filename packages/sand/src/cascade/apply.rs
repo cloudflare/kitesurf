@@ -30,16 +30,17 @@ use crate::computed::grid::{self, GridStyle, TrackSize};
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::types::{clamp_length_px, clamp_zoom, finite, MAX_FONT_SIZE_PX};
 use crate::computed::{
-    AlignValue, BorderStyle, ComputedBox, CornerRadius, CustomPropsId, DisplayMode, EffectsStyle,
-    INITIAL_ROOT_LINE_HEIGHT, EffectsStyleId, ExtId, ExtStyle, FlexDirection, FloatSide,
-    FontFamilyId, GenericFamily, GapValue, GridStyleId, LengthPct, LengthPctAuto, LineHeightValue,
-    OutlineStyle as OutlineStyleValue, only_transforms, ColorRef, OverflowMode, PaintStyle,
-    PositionKind, RareLayout, StyleId, StylePool, TabSize as TabSizeValue,
-    TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
+    AlignValue, BorderStyle, ComputedBox, Content as ContentValue, CornerRadius, CustomPropsId,
+    DisplayMode, EffectsStyle, INITIAL_ROOT_LINE_HEIGHT, EffectsStyleId, ExtId, ExtStyle,
+    FlexDirection, FloatSide, FontFamilyId, GenericFamily, GapValue, GridStyleId, LengthPct,
+    LengthPctAuto, LineHeightValue, OutlineStyle as OutlineStyleValue, only_transforms, ColorRef,
+    OverflowMode, PaintStyle, PositionKind, RareLayout, StyleId, StylePool,
+    TabSize as TabSizeValue, TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
     WhiteSpaceCollapse as WhiteSpaceCollapseValue, WhiteSpaceMode, COLOR_SCHEME_DARK,
     COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK, FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK,
-    FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC, FLAG_RESOLVED, FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK,
-    FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword, set_font_size_keyword,
+    FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_RESOLVED,
+    FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED,
+    font_size_keyword, set_font_size_keyword,
 };
 use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, Multiplier, SyntaxType};
 use crate::cssom::{PropertyRegistration, PropertyRegistry, PropertySyntax};
@@ -722,6 +723,10 @@ impl<'s> ApplyState<'s> {
             self.box_style.float = FloatSide::None;
         }
         let abs_or_float = out_of_flow || self.box_style.float != FloatSide::None;
+        // A flex or grid item has no inline position to keep.
+        if out_of_flow && !self.parent_flex_grid && is_inline_level(self.box_style.display) {
+            self.box_style.flags |= FLAG_ORIGINAL_INLINE_LEVEL;
+        }
         let blockified = blockify_display(self.box_style.display);
         if blockified != self.box_style.display && (abs_or_float || self.parent_flex_grid) {
             self.box_style.display = blockified;
@@ -2303,8 +2308,23 @@ fn blockify_display(display: DisplayMode) -> DisplayMode {
         DisplayMode::InlineFlex => DisplayMode::Flex,
         DisplayMode::InlineGrid => DisplayMode::Grid,
         DisplayMode::InlineTable => DisplayMode::Table,
+        DisplayMode::InlineListItem | DisplayMode::InlineFlowRootListItem => DisplayMode::ListItem,
         other => other,
     }
+}
+
+fn is_inline_level(display: DisplayMode) -> bool {
+    matches!(
+        display,
+        DisplayMode::Inline
+            | DisplayMode::InlineBlock
+            | DisplayMode::InlineFlex
+            | DisplayMode::InlineGrid
+            | DisplayMode::InlineTable
+            | DisplayMode::InlineListItem
+            | DisplayMode::InlineFlowRootListItem
+            | DisplayMode::Ruby
+    )
 }
 
 /// Custom properties an element must set before indexing the inherited ones pays off.
@@ -3659,7 +3679,9 @@ fn apply_compiled<const ZOOMED: bool>(
     match value {
         Raw | RawNoVar | Wide(_) => false,
         None => apply_compiled_none(s, prop, pool),
-        EmptyContent => prop == PropertyId::Content && apply_compiled_content(s, "\"\"", pool),
+        EmptyContent => {
+            prop == PropertyId::Content && apply_compiled_content(s, ContentValue::text(""), pool)
+        }
         Color(rgba) => apply_compiled_color(s, prop, ColorRef::from_rgba8(rgba), pool),
         CurrentColor => apply_compiled_color(s, prop, ColorRef::CURRENT, pool),
         Px(_) | Pct(_) | Em(_) | Rem(_) | Vw(_) | Vh(_) => {
@@ -3747,7 +3769,7 @@ fn apply_compiled_rare(s: &mut ApplyState, value: CompiledValue, pool: &StylePoo
 fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &mut StylePool) -> bool {
     use PropertyId::*;
     match prop {
-        Content => apply_compiled_content(s, "normal", pool),
+        Content => apply_compiled_content(s, ContentValue::None, pool),
         TextDecorationLine => set_paint!(s, pool, text_decoration_line, 0),
         BoxShadow => clear_effects(
             s,
@@ -3800,9 +3822,9 @@ fn clear_effects(
 }
 
 #[inline(never)]
-fn apply_compiled_content(s: &mut ApplyState, text: &str, pool: &mut StylePool) -> bool {
-    let atom = pool.intern_atom(text);
-    set_rare!(s, pool, content, atom)
+fn apply_compiled_content(s: &mut ApplyState, content: ContentValue, pool: &mut StylePool) -> bool {
+    let id = pool.intern_content(content);
+    set_rare!(s, pool, content, id)
 }
 
 /// Generate a compare-then-write setter that clones the cold struct only on change.
@@ -3995,7 +4017,7 @@ fn apply_compiled_keyword(
             LineHeight => set(&mut s.box_style.line_height, LineHeightValue::Normal),
             LetterSpacing => set_rare!(s, pool, letter_spacing, LengthPct::Px(0.0)),
             WordSpacing => set_rare!(s, pool, word_spacing, LengthPct::Px(0.0)),
-            Content => apply_compiled_content(s, "normal", pool),
+            Content => apply_compiled_content(s, ContentValue::Normal, pool),
             _ => false,
         },
         Auto => match prop {
@@ -4996,12 +5018,10 @@ fn apply_extras(
     match prop {
         Content => {
             let text = v.trim_ascii();
-            if !parse::is_valid_content(text, ctx, limits, pool) {
+            let Some(content) = parse::parse_content(text, ctx, limits, pool) else {
                 return false;
-            }
-            let normalized = parse::serialize_content(text);
-            let computed = parse::content_computed(&normalized, ctx, limits, pool);
-            apply_compiled_content(s, &computed, pool)
+            };
+            apply_compiled_content(s, content, pool)
         }
         GridTemplateColumns | GridTemplateRows => match grid::parse_track_named(v, ctx, limits) {
             Some((tracks, names)) => {
@@ -6660,7 +6680,7 @@ mod tests {
             ),
             ("url(a.png)", "url(\"a.png\")"),
             ("'a' / 'alt'", "\"a\" / \"alt\""),
-            ("counters(x, '.')", "counters(x, '.')"),
+            ("counters(x, '.')", "counters(x, \".\")"),
             ("counter(name, decimal)", "counter(name)"),
             (
                 "counter(name, symbols(symbolic \"a\"))",
@@ -6680,7 +6700,11 @@ mod tests {
             let css = format!("div {{ content: {value} }}");
             let (styles, _, boxed) = style(&css);
             let rare = styles.pool.rare_layout(boxed.rare_layout);
-            assert_eq!(styles.pool.atom_text(rare.content), expected, "{value}");
+            assert_eq!(
+                styles.pool.content(rare.content).to_css(),
+                expected,
+                "{value}"
+            );
         }
     }
 

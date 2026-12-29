@@ -4,13 +4,12 @@
 
 //! Randomized tests of each parser and of the whole cascade, run from fixed seeds.
 
-use crate::atom::AtomId;
 use crate::cascade::apply::ResolveEnv;
 use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::{resolve_document, restyle_subtree, DocumentStyles};
 use crate::computed::{
-    ComputedBox, CustomPropsId, EffectsStyleId, ExtId, FontFamilyId, GridStyleId, PaintStyle,
-    PaintStyleId, RareLayout, RareLayoutId, StyleId, StylePool,
+    ContentId, ComputedBox, CustomPropsId, EffectsStyleId, ExtId, FontFamilyId, GridStyleId,
+    PaintStyle, PaintStyleId, RareLayout, RareLayoutId, StyleId, StylePool,
 };
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, ElementState, NodeId, TestDom};
 use crate::limits::{SandConfig, StyleLimits};
@@ -458,7 +457,7 @@ fn strip_pool_ids(mut boxed: ComputedBox) -> ComputedBox {
 fn strip_rare_ids(mut rare: RareLayout) -> RareLayout {
     rare.grid = GridStyleId(0);
     rare.container_name = FontFamilyId(0);
-    rare.content = AtomId(0);
+    rare.content = ContentId(0);
     rare
 }
 
@@ -517,8 +516,8 @@ fn assert_style_equal(
         "{context} ext values differ"
     );
     assert_eq!(
-        left.atom_text(left_rare.content),
-        right.atom_text(right_rare.content),
+        left.content(left_rare.content),
+        right.content(right_rare.content),
         "{context} content differs"
     );
     for name in custom_names {

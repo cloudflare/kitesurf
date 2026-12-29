@@ -8,6 +8,7 @@ exports_files(
 )
 
 _DEPS = [
+    "//packages/sand",
     "//packages/wave-dom:wave_dom",
     "//packages/wave-text:wave_text",
     "@crates//:app_units",

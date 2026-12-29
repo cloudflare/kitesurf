@@ -286,12 +286,13 @@ fn matches_selector_ready<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> MatchResult {
-    // `::slotted(arg)` and unhandled pseudo-elements match nothing.
-    let unmatchable = matches!(
-        sel.pseudo_element,
-        Some(PseudoElement::Slotted | PseudoElement::Never)
-    );
-    if unmatchable || !dom.is_element(node) {
+    // Unhandled pseudo-elements match nothing.
+    if sel.pseudo_element == Some(PseudoElement::Never) || !dom.is_element(node) {
+        return MatchResult::Failed;
+    }
+    if sel.pseudo_element == Some(PseudoElement::Slotted)
+        && (ctx.document_sheet || !dom.has_shadow_roots() || dom.assigned_slot(node).is_none())
+    {
         return MatchResult::Failed;
     }
     match_complex(dom, node, &sel.ops, ctx, cache)

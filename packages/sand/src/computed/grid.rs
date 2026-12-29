@@ -650,10 +650,12 @@ fn parse_subgrid_names(
     value: &mut Value<'_>,
     ctx: &EvalContext,
     limits: &StyleLimits,
-) -> Option<()> {
+) -> Option<Vec<String>> {
+    let mut names = Vec::new();
     let mut auto_fill = false;
     loop {
-        if value.skip_line_names()? {
+        if value.at_line_names() {
+            names.push(value.parse_line_names(&["span", "auto"])?);
             continue;
         }
         let Some(mut inner) = value.take_keyword_function("repeat") else {
@@ -665,12 +667,33 @@ fn parse_subgrid_names(
         ok.then_some(())?;
         auto_fill |= auto_fill_now;
         inner.expect_comma()?;
-        inner.skip_ws();
-        matches!(inner.kind_at(inner.pos), Some(TokenKind::LBracket)).then_some(())?;
-        while inner.skip_line_names()? {}
-        inner.done().then_some(())?;
+        let mut entry = String::from("repeat(");
+        match count {
+            TrackRepeatCount::Count(n) => entry.push_str(&n.to_string()),
+            TrackRepeatCount::AutoFill => entry.push_str("auto-fill"),
+            TrackRepeatCount::AutoFit => return None,
+        }
+        entry.push_str(", ");
+        let mut groups = 0;
+        loop {
+            if inner.done() {
+                break;
+            }
+            matches!(inner.kind_at(inner.pos), Some(TokenKind::LBracket)).then_some(())?;
+            let group = inner.parse_line_names(&["span", "auto"])?;
+            if groups > 0 {
+                entry.push(' ');
+            }
+            entry.push('[');
+            entry.push_str(&group);
+            entry.push(']');
+            groups += 1;
+        }
+        (groups > 0).then_some(())?;
+        entry.push(')');
+        names.push(entry);
     }
-    Some(())
+    Some(names)
 }
 
 #[cold]
@@ -709,8 +732,8 @@ pub(crate) fn parse_track_run(
         return Some((GridTrackList::None, Vec::new()));
     }
     if value.eat_keyword("subgrid") {
-        parse_subgrid_names(value, ctx, limits)?;
-        return Some((GridTrackList::Subgrid, Vec::new()));
+        let names = parse_subgrid_names(value, ctx, limits)?;
+        return Some((GridTrackList::Subgrid, names));
     }
     let list = parse_track_items(value, ctx, limits, &mut sink)?;
     Some((list, sink.names))
@@ -1071,6 +1094,20 @@ mod tests {
             parse_track_list("subgrid repeat(auto-fit, [c])", &c, &l),
             None
         );
+    }
+
+    #[test]
+    fn subgrid_keeps_line_names_and_repeat_counts() {
+        let (c, l) = eval();
+        let (list, names) = parse_track_named("subgrid [a] [] [b]", &c, &l).unwrap();
+        assert_eq!(list, GridTrackList::Subgrid);
+        assert_eq!(names, ["a", "", "b"].map(str::to_owned));
+        let (list, names) = parse_track_named("subgrid repeat(3, [x])", &c, &l).unwrap();
+        assert_eq!(list, GridTrackList::Subgrid);
+        assert_eq!(names, ["repeat(3, [x])"].map(str::to_owned));
+        let (list, names) = parse_track_named("subgrid repeat(auto-fill, [x])", &c, &l).unwrap();
+        assert_eq!(list, GridTrackList::Subgrid);
+        assert_eq!(names, ["repeat(auto-fill, [x])"].map(str::to_owned));
     }
 
     #[test]

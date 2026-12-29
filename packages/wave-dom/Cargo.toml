@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+sand = { path = "../sand" }
 app_units = "0.7"
 atomic_refcell = "0.1"
 cssparser = "0.38"

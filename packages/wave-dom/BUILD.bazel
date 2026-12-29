@@ -8,6 +8,7 @@ exports_files(
 )
 
 _DEPS = [
+    "//packages/sand",
     "@crates//:app_units",
     "@crates//:atomic_refcell",
     "@crates//:cssparser",

@@ -14,7 +14,7 @@ pub mod coverage;
 pub mod diff;
 pub mod dom_adapter;
 mod serialized;
-pub mod wave_bridge;
+pub mod layout_diff;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

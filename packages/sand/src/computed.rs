@@ -19,6 +19,7 @@ use crate::values::calc::CalcNode;
 use crate::values::color::Color;
 
 pub mod bg_filters;
+pub mod content;
 pub mod grid;
 pub(crate) mod legacy_gradients;
 pub(crate) mod serialize;
@@ -29,6 +30,7 @@ pub mod shapes;
 mod svg_path;
 pub(crate) mod types;
 
+pub use content::{Content, ContentItem};
 pub use types::*;
 
 /// Chain steps walked before a lookup may build a checkpoint for its start id.
@@ -77,6 +79,7 @@ pool_index!(
     GridStyleId,
     EffectsStyleId,
     ColorId,
+    ContentId,
     CalcExprId
 );
 
@@ -458,6 +461,7 @@ const _: () = assert!(std::mem::size_of::<Interner<ComputedBox, StyleId>>() == 6
 static INITIAL_EXT: OnceLock<ExtStyle> = OnceLock::new();
 static INITIAL_GRID: OnceLock<grid::GridStyle> = OnceLock::new();
 static INITIAL_EFFECTS: OnceLock<EffectsStyle> = OnceLock::new();
+static INITIAL_CONTENT: Content = Content::Normal;
 const INITIAL_FONT_FAMILY: &[String] = &[];
 static INITIAL_FONT_FAMILY_NAMES: Vec<String> = Vec::new();
 static INITIAL_CALC: CalcNode = CalcNode::Linear { px: 0.0, pct: 0.0 };
@@ -496,6 +500,10 @@ fn initial_effects() -> &'static EffectsStyle {
     INITIAL_EFFECTS.get_or_init(EffectsStyle::default)
 }
 
+fn initial_content() -> &'static Content {
+    &INITIAL_CONTENT
+}
+
 /// Rarely used interners, allocated on first non-initial value.
 #[derive(Clone, Debug)]
 struct ColdPools {
@@ -503,6 +511,7 @@ struct ColdPools {
     font_families: Interner<Vec<String>, FontFamilyId>,
     grids: Interner<grid::GridStyle, GridStyleId>,
     effects: Interner<EffectsStyle, EffectsStyleId>,
+    contents: Interner<Content, ContentId>,
     calc_exprs: Interner<CalcNode, CalcExprId>,
     colors: Interner<Color, ColorId>,
 }
@@ -514,6 +523,7 @@ impl ColdPools {
             font_families: Interner::with_initial_lazy(&INITIAL_FONT_FAMILY_NAMES),
             grids: Interner::with_initial_lazy(initial_grid()),
             effects: Interner::with_initial_lazy(initial_effects()),
+            contents: Interner::with_initial_lazy(initial_content()),
             calc_exprs: Interner::with_initial_lazy(&INITIAL_CALC),
             colors: Interner::with_initial_lazy(&INITIAL_COLOR),
         }
@@ -524,6 +534,7 @@ impl ColdPools {
             + self.font_families.retained_bytes()
             + self.grids.retained_bytes()
             + self.effects.retained_bytes()
+            + self.contents.retained_bytes()
             + self.calc_exprs.retained_bytes()
             + self.colors.retained_bytes()
     }
@@ -698,6 +709,7 @@ impl StylePool {
         pub fn font_families(FontFamilyId) -> [String] = font_families, INITIAL_FONT_FAMILY;
         pub fn grid(GridStyleId) -> grid::GridStyle = grids, initial_grid();
         pub fn effects(EffectsStyleId) -> EffectsStyle = effects, initial_effects();
+        pub fn content(ContentId) -> Content = contents, initial_content();
     }
 
     pub fn intern_box(&mut self, style: ComputedBox) -> StyleId {
@@ -746,6 +758,13 @@ impl StylePool {
         self.cold_pools().effects.intern_ref(&value)
     }
 
+    pub fn intern_content(&mut self, value: Content) -> ContentId {
+        if self.cold.is_none() && value == INITIAL_CONTENT {
+            return ContentId(0);
+        }
+        self.cold_pools().contents.intern_ref(&value)
+    }
+
     pub fn intern_effects_transforms(
         &mut self,
         ops: &[shadows_transforms::TransformOp],
@@ -780,7 +799,7 @@ impl StylePool {
     }
 
     cold_getter! {
-        pub(crate) fn calc_expr(CalcExprId) -> CalcNode = calc_exprs, &INITIAL_CALC;
+        pub fn calc_expr(CalcExprId) -> CalcNode = calc_exprs, &INITIAL_CALC;
     }
 
     /// Intern a color: pack its 8-bit value when that serializes the same, else store it.
@@ -912,6 +931,7 @@ impl StylePool {
             cold.font_families.release_lookup();
             cold.grids.release_lookup();
             cold.effects.release_lookup();
+            cold.contents.release_lookup();
             cold.calc_exprs.release_lookup();
             cold.colors.release_lookup();
         }

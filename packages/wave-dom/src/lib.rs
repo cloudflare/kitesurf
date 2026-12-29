@@ -15,6 +15,7 @@ pub mod element;
 pub mod flat_tree;
 mod fragment_index;
 mod inline_style;
+pub mod sand_dom;
 pub mod parse;
 mod linked_rules;
 mod media_flips;

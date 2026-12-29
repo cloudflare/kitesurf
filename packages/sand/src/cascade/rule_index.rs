@@ -68,7 +68,7 @@ pub enum Origin {
     Inline = 3,
 }
 
-/// Packed cascade sort key: band | layer | specificity | scope | order.
+/// Packed cascade sort key: band | context | layer | specificity | scope | order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CascadeKey(u128);
 
@@ -91,46 +91,61 @@ impl CascadeKey {
             (true, Origin::PresentationalHint) => 6,
             (true, Origin::UserAgent) => 7,
         };
+        // Document-tree rules are the outermost context: they win normal declarations.
+        let context_key: u128 = if important { 0 } else { 255 };
         let layer_key = (if important { !layer_rank } else { layer_rank }) as u128;
         let scope_proximity = (u16::MAX - scope_hops) as u128;
         let specificity = (specificity.0 & 0x3fff_ffff) as u128;
         Self(
-            (origin_band << 125)
-                | (layer_key << 109)
-                | (specificity << 79)
-                | (scope_proximity << 63)
-                | source_order as u128,
+            (origin_band << 118)
+                | (context_key << 110)
+                | (layer_key << 94)
+                | (specificity << 64)
+                | (scope_proximity << 48)
+                | (source_order as u128),
         )
+    }
+
+    /// Places the rule in the shadow tree at `depth`, for css-cascade-5 context order.
+    #[inline]
+    pub const fn with_tree_context(self, depth: u8) -> Self {
+        let depth = (if depth > 254 { 254 } else { depth }) as u128;
+        let context_key = if self.origin_band() >= 4 {
+            depth
+        } else {
+            255 - depth
+        };
+        Self((self.0 & !(0xff << 110)) | (context_key << 110))
     }
 
     #[inline]
     pub const fn with_sheet_rank(self, sheet_rank: u32) -> Self {
-        Self(self.0 | ((sheet_rank & 0x7fff_ffff) as u128) << 32)
+        Self(self.0 | ((sheet_rank & 0xffff) as u128) << 32)
     }
 
     #[inline]
     pub const fn origin_band(self) -> u8 {
-        ((self.0 >> 125) & 0x7) as u8
+        ((self.0 >> 118) & 0x7) as u8
     }
 
     #[inline]
     pub const fn layer_key(self) -> u16 {
-        ((self.0 >> 109) & 0xffff) as u16
+        ((self.0 >> 94) & 0xffff) as u16
     }
 
     #[inline]
     pub const fn scope_proximity(self) -> u16 {
-        ((self.0 >> 63) & 0xffff) as u16
+        ((self.0 >> 48) & 0xffff) as u16
     }
 
     #[inline]
     pub const fn specificity(self) -> u32 {
-        ((self.0 >> 79) & 0x3fff_ffff) as u32
+        ((self.0 >> 64) & 0x3fff_ffff) as u32
     }
 
     #[inline]
     pub const fn sheet_rank(self) -> u32 {
-        ((self.0 >> 32) & 0x7fff_ffff) as u32
+        ((self.0 >> 32) & 0xffff) as u32
     }
 
     #[inline]
@@ -785,6 +800,8 @@ pub struct RuleIndex {
     /// Side table of `@container` conditions referenced by `RuleMeta::container_query_id`.
     pub(crate) container_queries: Vec<CompiledContainerQuery>,
     sheets: Vec<SheetState>,
+    /// Whether any sheet carries an owner, so a shadow tree may own rules.
+    has_owned_sheets: bool,
     sheet_order: Vec<u16>,
     sheet_ranks: Vec<u32>,
     runs: Vec<compact::Run>,
@@ -934,6 +951,9 @@ impl RuleIndex {
     }
 
     fn new_sheet(&mut self, origin: Origin, owner: Option<NodeId>) -> Option<u16> {
+        if owner.is_some() {
+            self.has_owned_sheets = true;
+        }
         let state = SheetState {
             origin,
             owner,
@@ -1126,6 +1146,30 @@ impl RuleIndex {
             .copied()
             .filter(|&rank| rank != u32::MAX)
             .unwrap_or(0)
+    }
+
+    /// Whether any sheet has an owner, which a shadow tree needs for its rules.
+    pub(crate) fn has_owned_sheets(&self) -> bool {
+        self.has_owned_sheets
+    }
+
+    /// Whether the index holds any author rule, which a shadow tree must exclude.
+    pub(crate) fn has_author_rules(&self) -> bool {
+        self.author_rule_count != 0
+    }
+
+    /// The tree root of every sheet and its shadow depth, from each sheet's owner.
+    pub(crate) fn sheet_tree_roots<D: DomView>(&self, dom: &D) -> Vec<(NodeId, u8)> {
+        let doc = dom.root();
+        self.sheets
+            .iter()
+            .map(|sheet| {
+                let tree = sheet
+                    .owner
+                    .map_or(doc, |owner| super::tree_root(dom, owner));
+                (tree, super::tree_depth(dom, tree))
+            })
+            .collect()
     }
 
     #[inline]
@@ -4506,6 +4550,7 @@ fn keep_supported_pseudo(selector: &CompiledSelector) -> bool {
                 | PseudoElement::FirstLine
                 | PseudoElement::FirstLetter
                 | PseudoElement::Part
+                | PseudoElement::Slotted
         )
     )
 }

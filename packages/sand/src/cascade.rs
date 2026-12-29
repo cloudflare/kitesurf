@@ -50,9 +50,9 @@ use crate::selectors::matcher::{
 use crate::selectors::directionality::{auto_direction_root, is_rtl};
 use crate::selectors::{matches_selector_list_with_cache, MatchCache};
 use crate::selectors::{
-    scan_doc_presence, AncestorFilter, Combinator, CompiledSelector, DocPresence,
-    InvalidationScope, MatchContext, PseudoClass, PseudoElement, SelectorList, SelectorOp,
-    Specificity,
+    nested_selector_list, scan_doc_presence, AncestorFilter, Combinator, CompiledSelector,
+    DocPresence, InvalidationScope, MatchContext, PseudoClass, PseudoElement, SelectorList,
+    SelectorOp, Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -815,6 +815,96 @@ fn container_caps(kind: u8) -> u8 {
 const POS_SHADOW_BIT: u8 = 1 << 5; // Bit 5 of `pos_bits` marks a shadow-tree node.
 const POS_RTL_BIT: u8 = 1 << 6; // Bit 6 is the `:dir()` answer, set only for sheets that ask.
 
+/// The root node of the tree `node` sits in: the document root or a shadow root.
+pub(crate) fn tree_root<D: DomView>(dom: &D, node: NodeId) -> NodeId {
+    if !dom.is_element(node) && dom.parent(node).is_some_and(|p| dom.is_element(p)) {
+        return node;
+    }
+    let mut current = node;
+    loop {
+        match dom.parent(current) {
+            Some(parent) if dom.is_element(parent) => current = parent,
+            Some(parent) => return parent,
+            None => return current,
+        }
+    }
+}
+
+/// How many shadow boundaries separate the tree rooted at `tree` from the document.
+pub(crate) fn tree_depth<D: DomView>(dom: &D, tree: NodeId) -> u8 {
+    let mut depth = 0u8;
+    let mut current = tree;
+    while !dom.is_element(current) && dom.parent(current).is_some_and(|host| dom.is_element(host)) {
+        depth = depth.saturating_add(1).min(254);
+        let Some(host) = dom.parent(current) else {
+            break;
+        };
+        current = tree_root(dom, host);
+    }
+    depth
+}
+
+/// Whether `ops` contains a `:host()` or `:host-context()` pseudo-class.
+fn has_host_pseudo(ops: &[SelectorOp]) -> bool {
+    ops.iter().any(|op| match op {
+        SelectorOp::Pseudo(PseudoClass::Host(_) | PseudoClass::HostContext(_)) => true,
+        _ => nested_selector_list(op)
+            .is_some_and(|list| list.iter().any(|sel| has_host_pseudo(&sel.ops))),
+    })
+}
+
+/// Whether `ops` contains a `::part()` op, so a rule reaches into a shadow tree.
+fn has_part_op(ops: &[SelectorOp]) -> bool {
+    ops.iter().any(|op| match op {
+        SelectorOp::Part(_) => true,
+        _ => nested_selector_list(op)
+            .is_some_and(|list| list.iter().any(|sel| has_part_op(&sel.ops))),
+    })
+}
+
+/// The host of the shadow tree `node` sits in directly.
+fn direct_shadow_host<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
+    if !dom.has_shadow_roots() {
+        return None;
+    }
+    let mut current = node;
+    let host = loop {
+        match dom.parent(current) {
+            Some(parent) if dom.is_element(parent) => current = parent,
+            Some(parent) if parent != dom.root() => break dom.parent(parent)?,
+            Some(_) => return None,
+            None if current == dom.root() => return None,
+            None => break dom.flat_parent(current)?,
+        }
+    };
+    dom.is_element(host).then_some(host)
+}
+
+/// Whether `node` is exposed as a part to the rules of the tree rooted at `tree`.
+fn part_visible_in_tree<D: DomView>(dom: &D, node: NodeId, tree: NodeId) -> bool {
+    if !dom.has_shadow_roots() || dom.attr_value(node, "part").is_none() {
+        return false;
+    }
+    let Some(mut host) = direct_shadow_host(dom, node) else {
+        return false;
+    };
+    loop {
+        if tree_root(dom, host) == tree {
+            return true;
+        }
+        let Some(value) = dom.attr_value(host, "exportparts") else {
+            return false;
+        };
+        if value.trim_ascii().is_empty() {
+            return false;
+        }
+        let Some(next) = direct_shadow_host(dom, host) else {
+            return false;
+        };
+        host = next;
+    }
+}
+
 /// Key fields shared by the share and equivalence caches.
 #[derive(Clone, Copy)]
 struct ContextKey {
@@ -954,7 +1044,12 @@ const MATCH_FLAG_SHADOW: u8 = 1 << 4;
 const MATCH_FLAG_EMPTY: u8 = 1 << 7;
 
 /// Entry flags for a match-cache key: flex or grid parent, node comparison and pseudo slot.
-fn match_flags(parent_flex_grid: bool, compare_node: bool, pseudo_slot: u8, shadow: bool) -> u8 {
+fn match_flags(
+    parent_flex_grid: bool,
+    compare_node: bool,
+    pseudo_slot: u8,
+    shadow_depth: u8,
+) -> u8 {
     let mut flags = pseudo_slot << MATCH_FLAG_PSEUDO_SHIFT;
     if parent_flex_grid {
         flags |= MATCH_FLAG_FLEX_GRID;
@@ -962,8 +1057,8 @@ fn match_flags(parent_flex_grid: bool, compare_node: bool, pseudo_slot: u8, shad
     if compare_node {
         flags |= MATCH_FLAG_COMPARE_NODE;
     }
-    if shadow {
-        flags |= MATCH_FLAG_SHADOW;
+    if shadow_depth != 0 {
+        flags |= MATCH_FLAG_SHADOW | (shadow_depth.min(3) << 5);
     }
     flags
 }
@@ -1362,6 +1457,8 @@ struct Resolver<'a, D: DomView> {
     has_scopes: bool,
     has_lazy_rules: bool,
     track_ancestor_filter: bool,
+    /// Tree root and shadow depth of each sheet, empty without shadow sheets.
+    sheet_trees: Vec<(NodeId, u8)>,
     /// A declaration seen in this pass calls sibling-index() or sibling-count().
     saw_sibling_value: bool,
     /// A rule with attr() matched the current element or its pseudo-elements, so its style
@@ -1425,6 +1522,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut cache = cache.unwrap_or_default();
         cache.prepare(index, &caps);
         let saw_sibling_value = cache.index_sibling_values;
+        let has_author_rules = index.has_owned_sheets() || index.has_author_rules();
+        let sheet_trees = if dom.has_shadow_roots() && has_author_rules {
+            index.sheet_tree_roots(dom)
+        } else {
+            Vec::new()
+        };
         Self {
             dom,
             index,
@@ -1446,9 +1549,48 @@ impl<'a, D: DomView> Resolver<'a, D> {
             has_scopes: !index.scopes.is_empty(),
             has_lazy_rules: index.has_lazy_rules,
             track_ancestor_filter: index.track_ancestor_filter,
+            sheet_trees,
             saw_sibling_value,
             saw_attr: false,
         }
+    }
+
+    /// Shadow depth of `node`'s tree for the match cache flags.
+    fn node_shadow_depth(&self, node: NodeId, in_shadow_tree: bool) -> u8 {
+        if self.sheet_trees.is_empty() {
+            u8::from(in_shadow_tree)
+        } else {
+            tree_depth(self.dom, tree_root(self.dom, node))
+        }
+    }
+
+    /// Whether an author rule of `rule_tree` may match `node` in `node_tree`.
+    fn shadow_rule_matches(
+        &self,
+        node: NodeId,
+        node_tree: NodeId,
+        rule: &IndexedRule,
+        rule_tree: NodeId,
+    ) -> bool {
+        let dom = self.dom;
+        let doc_root = dom.root();
+        if rule.selector.pseudo_element == Some(PseudoElement::Slotted) {
+            return rule_tree != doc_root
+                && dom
+                    .assigned_slot(node)
+                    .is_some_and(|slot| tree_root(dom, slot) == rule_tree);
+        }
+        let has_part = has_part_op(&rule.selector.ops);
+        if rule_tree == doc_root {
+            return node_tree == doc_root || has_part;
+        }
+        if node_tree == rule_tree {
+            return true;
+        }
+        if has_host_pseudo(&rule.selector.ops) {
+            return dom.parent(rule_tree) == Some(node);
+        }
+        has_part && part_visible_in_tree(dom, node, rule_tree)
     }
 
     fn into_restyle_cache(self) -> RestyleCache {
@@ -1573,6 +1715,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let specificity = meta.specificity;
         let layer_rank = index.layer_rank(meta.layer);
         let sheet_rank = index.sheet_rank(meta.sheet_slot());
+        let context_depth = self
+            .sheet_trees
+            .get(meta.sheet_slot() as usize)
+            .map_or(0, |&(_, depth)| depth);
         let normal = CascadeKey::new(
             meta.origin,
             false,
@@ -1581,7 +1727,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             specificity,
             meta.source_order,
         )
-        .with_sheet_rank(sheet_rank);
+        .with_sheet_rank(sheet_rank)
+        .with_tree_context(context_depth);
         let important = CascadeKey::new(
             meta.origin,
             true,
@@ -1590,7 +1737,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             specificity,
             meta.source_order,
         )
-        .with_sheet_rank(sheet_rank);
+        .with_sheet_rank(sheet_rank)
+        .with_tree_context(context_depth);
         self.cache.winners.reserve(decls.len());
         let mut src = base;
         for decl in decls {
@@ -2062,7 +2210,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.saw_sibling_value = true;
         }
         let sibling_values = self.saw_sibling_value;
-        let base_shareable = !scoped
+        let shadow_isolated = !self.sheet_trees.is_empty()
+            && (in_shadow_tree || self.dom.assigned_slot(node).is_some());
+        let base_shareable = !shadow_isolated
+            && !scoped
             && !sibling_values
             && !attr_scan.inline_attr
             && !self.index.has_unscoped_nth_or_sib
@@ -2079,7 +2230,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         let shareable = base_shareable && (!attr_scan.has_hints || hint_hash != 0);
         let equiv_shareable = base_shareable
-            || (!scoped
+            || (!shadow_isolated
+                && !scoped
                 && !self.index.has_non_rightmost_structural
                 && attr_scan.attr_key.is_some()
                 && !has_referenced_id
@@ -2953,7 +3105,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
             pool,
             false,
             in_shadow_tree,
-            None,
         );
         let reads_attr = self.matched_reads_attr();
         self.saw_attr |= reads_attr;
@@ -2978,7 +3129,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             parent_flex_grid,
             inline_hash != 0 || hint_hash != 0,
             0,
-            in_shadow_tree,
+            self.node_shadow_depth(node, in_shadow_tree),
         );
         if post_cacheable {
             let key = MatchKey {
@@ -3108,9 +3259,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         pool: &mut StylePool,
         require_content: bool,
         in_shadow_tree: bool,
-        pseudo: Option<PseudoElement>,
     ) {
         let index = self.index;
+        let dom = self.dom;
         let rules = &index.rules;
         let rule_meta = index.rule_meta.as_slice();
         let rule_filters = index.rule_filters.as_slice();
@@ -3118,13 +3269,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let doc_state_mask = self.doc_state_mask;
         let doc_bloom = self.doc_bloom;
         let quirks = self.quirks;
+        let has_shadow = !self.sheet_trees.is_empty();
+        let doc_root = dom.root();
+        let node_tree = if has_shadow {
+            tree_root(dom, node)
+        } else {
+            doc_root
+        };
         // Part rules carry their host's ancestor keys, so skip the prefilter in a shadow tree.
         let filter = if in_shadow_tree {
             AncestorFilter::saturated()
         } else {
             filter
         };
-        let ctx = MatchContext {
+        let mut ctx = MatchContext {
             scope_root: None,
             ancestor_filter: Some(filter),
             doc_state_mask: Some(doc_state_mask),
@@ -3133,26 +3291,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         self.cache.matched.clear();
         let mut candidates = core::mem::take(&mut self.cache.candidates);
-        if in_shadow_tree {
-            candidates.retain(|&idx| {
-                rule_meta
+        if !PSEUDO
+            && in_shadow_tree
+            && self.cache.part_pseudo_bits & (1u32 << (PseudoElement::Part as u32)) != 0
+        {
+            for &idx in &self.cache.part_rules {
+                if rules
                     .get(idx as usize)
-                    .is_none_or(|m| m.origin != Origin::Author)
-            });
-            let want = if PSEUDO {
-                pseudo
-            } else {
-                Some(PseudoElement::Part)
-            };
-            let bits = want.map_or(0, |pseudo| 1u32 << (pseudo as u32));
-            if self.cache.part_pseudo_bits & bits != 0 {
-                for &idx in &self.cache.part_rules {
-                    if rules
-                        .get(idx as usize)
-                        .is_some_and(|rule| rule.selector.pseudo_element == want)
-                    {
-                        candidates.push(idx);
-                    }
+                    .is_some_and(|rule| rule.selector.pseudo_element == Some(PseudoElement::Part))
+                {
+                    candidates.push(idx);
                 }
             }
         }
@@ -3161,19 +3309,39 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let Some(rule_filter) = rule_filters.get(rule_idx) else {
                 continue;
             };
+            let Some(meta) = rule_meta.get(rule_idx) else {
+                continue;
+            };
             if (node_state.0 & rule_filter.requires_state.0) != rule_filter.requires_state.0 {
                 continue;
             }
+            let mut rule_tree = node_tree;
+            let mut loaded = None;
+            ctx.document_sheet = true;
+            if has_shadow && meta.origin == Origin::Author {
+                let Some(rule) = rules.get(rule_idx) else {
+                    continue;
+                };
+                rule_tree = self
+                    .sheet_trees
+                    .get(meta.sheet_slot() as usize)
+                    .map_or(doc_root, |&(tree, _)| tree);
+                if !self.shadow_rule_matches(node, node_tree, rule, rule_tree) {
+                    continue;
+                }
+                ctx.document_sheet = rule_tree == doc_root;
+                loaded = Some(rule);
+            }
             if rule_filter.flags & RuleFilter::ANCESTOR != 0
+                && !(in_shadow_tree || (has_shadow && rule_tree != node_tree))
                 && !filter.matches_mask(rule_filter.ancestor_mask)
             {
                 continue;
             }
             let flags = if PSEUDO { 0 } else { rule_filter.flags };
             // Trivial rules of a filtered index never load the rule.
-            let mut loaded = None;
             if PSEUDO || !doc_filtered {
-                let Some(rule) = rules.get(rule_idx) else {
+                let Some(rule) = loaded.or_else(|| rules.get(rule_idx)) else {
                     continue;
                 };
                 if !rule_passes_presence_with(rule, doc_state_mask, doc_bloom) {
@@ -3186,29 +3354,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 continue;
             }
             if PSEUDO {
-                let Some(meta) = rule_meta.get(rule_idx) else {
-                    continue;
-                };
                 if meta.container_query_id().is_some()
                     && !self.container_matches(meta, parent_style, pool)
                 {
                     continue;
                 }
-            } else if flags & RuleFilter::CONTAINER != 0 {
-                let Some(meta) = rule_meta.get(rule_idx) else {
-                    continue;
-                };
-                if !self.container_matches(meta, parent_style, pool) {
-                    continue;
-                }
+            } else if flags & RuleFilter::CONTAINER != 0
+                && !self.container_matches(meta, parent_style, pool)
+            {
+                continue;
             }
             let Some(rule) = loaded.or_else(|| rules.get(rule_idx)) else {
                 continue;
             };
             let hops = if PSEUDO || flags & RuleFilter::SCOPED != 0 {
-                let Some(meta) = rule_meta.get(rule_idx) else {
-                    continue;
-                };
                 match self.match_rule_selector(node, rule, meta, &ctx) {
                     Some(hops) => hops,
                     None => continue,
@@ -3744,7 +3903,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
             pool,
             require_content,
             in_shadow_tree,
-            Some(pseudo),
         );
         if self.cache.matched.is_empty() {
             return None;
@@ -3756,7 +3914,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
             ^ u64::from(container_chain).rotate_left(19)
             ^ (u64::from(parent_flex_grid) << 40);
         let pseudo_hash = matched_hash(seed, &self.cache.matched);
-        let flags = match_flags(parent_flex_grid, false, pseudo_slot, in_shadow_tree);
+        let flags = match_flags(
+            parent_flex_grid,
+            false,
+            pseudo_slot,
+            self.node_shadow_depth(node, in_shadow_tree),
+        );
         let reads_attr = self.matched_reads_attr();
         self.saw_attr |= reads_attr;
         let cacheable = !self.saw_sibling_value && !reads_attr;
@@ -6180,7 +6343,7 @@ mod tests {
             .color_rgba8(styles.pool.paint(boxed.paint).color);
         assert_eq!(color, Rgba8::rgba(255, 0, 0, 255));
         let rare = styles.pool.rare_layout(boxed.rare_layout);
-        assert_eq!(styles.pool.atom_text(rare.content), "\"hi\"");
+        assert_eq!(styles.pool.content(rare.content).to_css(), "\"hi\"");
         assert_ne!(styles.style_for(btn.as_usize()), before);
         assert!(styles
             .pseudo_style_for(btn.as_usize(), PseudoElement::After)
@@ -6298,13 +6461,13 @@ mod tests {
             container_chain: 0,
             parent_style: StyleId::INITIAL,
             node,
-            flags: match_flags(false, false, 0, false),
+            flags: match_flags(false, false, 0, 0),
             matched: &matched,
         };
         post.store(post_key, StyleId(7));
         assert_eq!(pseudo.lookup(&dom, &post_key), None);
         let pseudo_key = MatchKey {
-            flags: match_flags(false, false, 1, false),
+            flags: match_flags(false, false, 1, 0),
             ..post_key
         };
         pseudo.store(pseudo_key, StyleId(8));
@@ -6360,7 +6523,7 @@ mod tests {
             container_chain: 0,
             parent_style: StyleId::INITIAL,
             node,
-            flags: match_flags(false, false, 0, false),
+            flags: match_flags(false, false, 0, 0),
             matched,
         };
         for mut table in [MatchTable::default(), MatchTable::default()] {
@@ -7095,7 +7258,7 @@ mod tests {
             .color_rgba8(styles.pool.paint(boxed.paint).color);
         assert_eq!(color, Rgba8::rgba(0, 255, 0, 255));
         let rare = styles.pool.rare_layout(boxed.rare_layout);
-        assert_eq!(styles.pool.atom_text(rare.content), "\"b\"");
+        assert_eq!(styles.pool.content(rare.content).to_css(), "\"b\"");
     }
 
     #[test]
@@ -7614,7 +7777,7 @@ mod tests {
             .expect("pseudo style");
         let boxed = *styles.pool.get(id);
         let rare = styles.pool.rare_layout(boxed.rare_layout);
-        styles.pool.atom_text(rare.content).to_owned()
+        styles.pool.content(rare.content).to_css()
     }
 
     fn custom_of(styles: &DocumentStyles, node: NodeId, name: &str) -> Option<String> {
@@ -8561,7 +8724,7 @@ mod tests {
             assert_eq!(!effects.filters.is_empty(), valid, "filter");
             assert_eq!(effects.clip_path.is_some(), valid, "clip-path");
         }
-        assert_eq!(content_of(&styles, bad, PseudoElement::Before), "");
+        assert_eq!(content_of(&styles, bad, PseudoElement::Before), "normal");
         assert!(content_of(&styles, good, PseudoElement::Before).contains("a.png"));
     }
 
@@ -9512,6 +9675,19 @@ mod tests {
         fn has_part(&self, n: NodeId, part: &str) -> bool {
             self.inner.has_part(n, part)
         }
+        fn assigned_slot(&self, n: NodeId) -> Option<NodeId> {
+            if self.inner.parent(n) != Some(self.host) || !self.is_element(n) {
+                return None;
+            }
+            let mut slot = self.inner.first_child(self.shadow_root);
+            while let Some(node) = slot {
+                if self.inner.tag_name(node) == Some("slot") {
+                    return Some(node);
+                }
+                slot = self.inner.next_sibling(node);
+            }
+            None
+        }
     }
 
     fn shadow_view(shadow_first: bool) -> ShadowDom {
@@ -9556,6 +9732,16 @@ mod tests {
         )
     }
 
+    fn resolve_shadow_owned(view: &ShadowDom, sheets: &[AuthorSheet<'_>]) -> DocumentStyles {
+        resolve_document_with_owners(
+            view,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &SandConfig::default(),
+            sheets,
+        )
+    }
+
     fn assert_same_styles(left: &DocumentStyles, right: &DocumentStyles, dom: &ShadowDom) {
         for index in 0..dom.node_count() {
             let node = NodeId(index as u32);
@@ -9594,6 +9780,251 @@ mod tests {
             .pseudo_style_for(shadow.as_usize(), PseudoElement::Before)
             .is_none());
         assert_eq!(computed(&styles, view.host).width, LengthPctAuto::Auto);
+    }
+
+    #[test]
+    fn shadow_sheet_rules_style_only_their_tree() {
+        let view = shadow_view(true);
+        let doc = ".secret { color: rgb(0, 0, 255) }";
+        let shadow = "span { color: rgb(255, 0, 0); width: 200px }";
+        let sheets = [
+            AuthorSheet {
+                css: doc,
+                owner: None,
+            },
+            AuthorSheet {
+                css: shadow,
+                owner: Some(view.shadow_root),
+            },
+        ];
+        let styles = resolve_shadow_owned(&view, &sheets);
+        assert_eq!(
+            color_of(&styles, view.shadow_child),
+            Rgba8::rgba(255, 0, 0, 255)
+        );
+        assert_eq!(
+            computed(&styles, view.shadow_child).width,
+            LengthPctAuto::Px(200.0)
+        );
+        assert_eq!(
+            color_of(&styles, view.light_child),
+            Rgba8::rgba(0, 0, 255, 255)
+        );
+        assert_eq!(
+            computed(&styles, view.light_child).width,
+            LengthPctAuto::Auto
+        );
+    }
+
+    #[test]
+    fn host_rules_follow_tree_context_order() {
+        let view = shadow_view(true);
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let blue = Rgba8::rgba(0, 0, 255, 255);
+        let host = AuthorSheet {
+            css: ":host(.host) { color: rgb(255, 0, 0) }",
+            owner: Some(view.shadow_root),
+        };
+        let styles = resolve_shadow_owned(&view, &[host]);
+        assert_eq!(color_of(&styles, view.host), red);
+        let sheets = [
+            AuthorSheet {
+                css: ".host { color: rgb(0, 0, 255) }",
+                owner: None,
+            },
+            host,
+        ];
+        let styles = resolve_shadow_owned(&view, &sheets);
+        assert_eq!(color_of(&styles, view.host), blue);
+        let sheets = [
+            AuthorSheet {
+                css: "x-host.host { color: rgb(0, 0, 255) !important }",
+                owner: None,
+            },
+            AuthorSheet {
+                css: ":host { color: rgb(255, 0, 0) !important }",
+                owner: Some(view.shadow_root),
+            },
+        ];
+        let styles = resolve_shadow_owned(&view, &sheets);
+        assert_eq!(color_of(&styles, view.host), red);
+    }
+
+    #[test]
+    fn host_class_argument_limits_the_host() {
+        let mut view = shadow_view(true);
+        let sheets = [AuthorSheet {
+            css: ":host(.a) { width: 50px }",
+            owner: Some(view.shadow_root),
+        }];
+        let styles = resolve_shadow_owned(&view, &sheets);
+        assert_eq!(computed(&styles, view.host).width, LengthPctAuto::Auto);
+        view.inner.set_attr(view.host, "class", "host a");
+        let styles = resolve_shadow_owned(&view, &sheets);
+        assert_eq!(computed(&styles, view.host).width, LengthPctAuto::Px(50.0));
+    }
+
+    #[test]
+    fn slotted_rules_style_only_slotted_elements() {
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let host = element(&mut inner, root, "x-host", &[]);
+        let shadow_root = inner.create_element("shadow-root");
+        inner.append_child(host, shadow_root);
+        let _slot = inner.create_element("slot");
+        inner.append_child(shadow_root, _slot);
+        let shadow_p = inner.create_element("p");
+        inner.append_child(shadow_root, shadow_p);
+        let slotted = inner.create_element("p");
+        inner.set_attr(slotted, "class", "s");
+        inner.append_child(host, slotted);
+        let other = inner.create_element("p");
+        inner.set_attr(other, "class", "s");
+        inner.append_child(root, other);
+        let view = ShadowDom {
+            inner,
+            host,
+            shadow_root,
+            shadow_child: shadow_p,
+            light_child: other,
+        };
+        let sheets = [AuthorSheet {
+            css: "::slotted(p) { color: rgb(255, 0, 0) }",
+            owner: Some(shadow_root),
+        }];
+        let styles = resolve_shadow_owned(&view, &sheets);
+        assert_eq!(color_of(&styles, slotted), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(color_of(&styles, shadow_p), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, other), Rgba8::BLACK);
+    }
+
+    #[test]
+    fn slotted_argument_filters_and_wins_by_specificity() {
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let host = element(&mut inner, root, "x-host", &[]);
+        let shadow_root = inner.create_element("shadow-root");
+        inner.append_child(host, shadow_root);
+        let _slot = inner.create_element("slot");
+        inner.append_child(shadow_root, _slot);
+        let span = inner.create_element("span");
+        inner.set_attr(span, "class", "a");
+        inner.append_child(host, span);
+        let p = inner.create_element("p");
+        inner.set_attr(p, "class", "a");
+        inner.append_child(host, p);
+        let bare = inner.create_element("p");
+        inner.append_child(host, bare);
+        let view = ShadowDom {
+            inner,
+            host,
+            shadow_root,
+            shadow_child: span,
+            light_child: p,
+        };
+        let sheets = [
+            AuthorSheet {
+                css: "::slotted(p) { color: rgb(255, 0, 0); height: 5px } \
+                      ::slotted(*) { height: 9px }",
+                owner: Some(shadow_root),
+            },
+            AuthorSheet {
+                css: "::slotted(.a) { width: 40px }",
+                owner: Some(shadow_root),
+            },
+        ];
+        let styles = resolve_shadow_owned(&view, &sheets);
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        assert_eq!(color_of(&styles, p), red);
+        assert_eq!(color_of(&styles, span), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, bare), red);
+        assert_eq!(computed(&styles, p).width, LengthPctAuto::Px(40.0));
+        assert_eq!(computed(&styles, span).width, LengthPctAuto::Px(40.0));
+        assert_eq!(computed(&styles, bare).width, LengthPctAuto::Auto);
+        assert_eq!(computed(&styles, p).height, LengthPctAuto::Px(5.0));
+        assert_eq!(computed(&styles, bare).height, LengthPctAuto::Px(5.0));
+        assert_eq!(computed(&styles, span).height, LengthPctAuto::Px(9.0));
+    }
+
+    #[test]
+    fn equal_elements_in_different_shadow_trees_get_different_styles() {
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let host_a = element(&mut inner, root, "x-a", &[]);
+        let root_a = inner.create_element("shadow-root");
+        inner.append_child(host_a, root_a);
+        let a = inner.create_element("span");
+        inner.set_attr(a, "class", "s");
+        inner.append_child(root_a, a);
+        let host_b = element(&mut inner, root, "x-b", &[]);
+        let root_b = inner.create_element("shadow-root");
+        inner.append_child(host_b, root_b);
+        let b = inner.create_element("span");
+        inner.set_attr(b, "class", "s");
+        inner.append_child(root_b, b);
+        let view = ShadowDom {
+            inner,
+            host: host_a,
+            shadow_root: root_a,
+            shadow_child: a,
+            light_child: b,
+        };
+        let sheets = [
+            AuthorSheet {
+                css: ".s { color: rgb(255, 0, 0) }",
+                owner: Some(root_a),
+            },
+            AuthorSheet {
+                css: ".s { color: rgb(0, 0, 255) }",
+                owner: Some(root_b),
+            },
+        ];
+        let styles = resolve_shadow_owned(&view, &sheets);
+        assert_eq!(color_of(&styles, a), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(color_of(&styles, b), Rgba8::rgba(0, 0, 255, 255));
+        assert_ne!(
+            styles.style_for(a.as_usize()),
+            styles.style_for(b.as_usize())
+        );
+    }
+
+    #[test]
+    fn adding_a_shadow_sheet_later_matches_a_full_resolve() {
+        let mut view = shadow_view(true);
+        let root = view.inner.root();
+        let outside = element(&mut view.inner, root, "div", &[("class", "outside")]);
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let doc = ".outside { width: 10px } .secret { color: rgb(0, 0, 255) }";
+        let mut index = build_rule_index(&config.ua_stylesheet, &[doc], &media, &config.limits);
+        let mut styles =
+            resolve_document_with_index(&view, &index, &media, &DefaultFontMetrics, &config);
+        let outside_before = styles.style_for(outside.as_usize());
+        index.append_sheet(
+            "span { width: 200px }",
+            Origin::Author,
+            Some(view.shadow_root),
+            &media,
+            &config.limits,
+        );
+        index.publish();
+        restyle_subtree(
+            &view,
+            view.host,
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index,
+            &config,
+        );
+        let fresh =
+            resolve_document_with_index(&view, &index, &media, &DefaultFontMetrics, &config);
+        assert_eq!(
+            computed(&styles, view.shadow_child).width,
+            LengthPctAuto::Px(200.0)
+        );
+        assert_same_styles(&styles, &fresh, &view);
+        assert_eq!(styles.style_for(outside.as_usize()), outside_before);
     }
 
     #[test]

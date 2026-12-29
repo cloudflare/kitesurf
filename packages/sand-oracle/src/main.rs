@@ -100,6 +100,7 @@ impl MemHooks for GlobalMemHooks {
 
 struct Options {
     dual_check: bool,
+    layout: bool,
     top: usize,
     baseline: Option<String>,
     write_baseline: Option<String>,
@@ -157,6 +158,16 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        if options.layout {
+            let report = sand_oracle::layout_diff::compare_layout_styles(&html);
+            println!("{path} | elements {}", report.elements);
+            print!(
+                "{}",
+                sand_oracle::layout_diff::format_layout_report(&report)
+            );
+            mismatched |= report.total_differences() > 0;
+            continue;
+        }
         let style = sand_oracle::style_memory(&html, &hooks);
         println!(
             "{path} | style memory | stylo page {:.0}K | sand rules {:.0}K (ua {:.0}K) + styles {:.0}K",
@@ -202,6 +213,12 @@ fn main() -> ExitCode {
         }
         mismatched |= report.total_mismatches > 0;
         merged.merge(report);
+    }
+    if options.layout {
+        if options.dual_check && mismatched {
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
     }
     println!(
         "== totals == time {:.2}/{:.2}ms ({:.2}x) | peak {:.1}M/{:.1}M ({:.2}x) | live {:.1}M/{:.1}M ({:.2}x) | allocs {}/{} ({:.2}x)",
@@ -258,13 +275,14 @@ fn page_stem(path: &str) -> String {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: sand_oracle_cli [--dual-check] [--top <N>] [--baseline <file>] [--write-baseline <file>] <file>...");
+    eprintln!("usage: sand_oracle_cli [--dual-check] [--layout] [--top <N>] [--baseline <file>] [--write-baseline <file>] <file>...");
     ExitCode::from(2)
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         dual_check: false,
+        layout: false,
         top: DEFAULT_TOP,
         baseline: None,
         write_baseline: None,
@@ -274,6 +292,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--dual-check" => options.dual_check = true,
+            "--layout" => options.layout = true,
             "--top" => {
                 let raw = flag_value(&mut iter, "--top")?;
                 options.top = raw

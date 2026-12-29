@@ -85,7 +85,7 @@ fn leaks(styles: &DocumentStyles, id: StyleId, p: Prop) -> Vec<String> {
         .filter_map(|name| {
             let value = if name == "content" {
                 let rare = styles.pool.rare_layout(styles.pool.get(id).rare_layout);
-                styles.pool.atom_text(rare.content).to_owned()
+                styles.pool.content(rare.content).to_css()
             } else {
                 styles.pool.serialize_property(id, name)?
             };

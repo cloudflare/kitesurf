@@ -4,11 +4,10 @@
 
 //! Style damage: what a change between two computed styles needs.
 
-use crate::atom::AtomId;
 use crate::computed::{
-    BlendMode, BorderStyle, ComputedBox, CustomPropsId, DisplayMode, EffectsStyleId, ExtId,
-    FloatSide, FontFamilyId, PaintStyle, PaintStyleId, PositionKind, RareLayout, RareLayoutId,
-    StyleId, StylePool, Visibility, FLAG_COLOR_SCHEME_MASK, FLAG_FONT_KEYWORD_MASK,
+    BlendMode, BorderStyle, ComputedBox, ContentId, CustomPropsId, DisplayMode, EffectsStyleId,
+    ExtId, FloatSide, FontFamilyId, PaintStyle, PaintStyleId, PositionKind, RareLayout,
+    RareLayoutId, StyleId, StylePool, Visibility, FLAG_COLOR_SCHEME_MASK, FLAG_FONT_KEYWORD_MASK,
     FLAG_LONE_GENERIC, FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK, FLAG_WS_NOWRAP, FLAG_ZOOMED,
 };
 use crate::properties::ext::ExtValue;
@@ -105,12 +104,12 @@ fn rare_damage(old: &RareLayout, new: &RareLayout) -> StyleDamage {
         damage = damage.max(StyleDamage::Repaint);
     }
     let old_rest = RareLayout {
-        content: AtomId::EMPTY,
+        content: ContentId(0),
         color_scheme: FontFamilyId(0),
         ..*old
     };
     let new_rest = RareLayout {
-        content: AtomId::EMPTY,
+        content: ContentId(0),
         color_scheme: FontFamilyId(0),
         ..*new
     };

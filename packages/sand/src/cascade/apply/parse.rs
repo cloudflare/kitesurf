@@ -10,12 +10,12 @@ use std::borrow::Cow;
 
 use crate::computed::{
     AlignValue, AspectRatio, BlendMode, BorderCollapse, BorderStyle, BoxSizing, CaptionSide,
-    ClearSide, CornerRadius, Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle,
-    GapValue, GenericFamily, LengthPct, LengthPctAuto, LineBreakMode, LineHeightValue,
-    ListStyleType, OutlineStyle, OverflowMode, OverflowWrap, PositionKind, ColorRef, StylePool,
-    TabSize, TableLayoutMode, TextAlign, TextOrientation, TextWrapMode, TextWrapStyle, Visibility,
-    WhiteSpaceCollapse, WordBreak, WritingMode, COLOR_SCHEME_DARK, COLOR_SCHEME_LIGHT,
-    COLOR_SCHEME_NONE, COLOR_SCHEME_ONLY,
+    ClearSide, Content, ContentItem, CornerRadius, Direction, DisplayMode, FlexDirection, FlexWrap,
+    FloatSide, FontStyle, GapValue, GenericFamily, LengthPct, LengthPctAuto, LineBreakMode,
+    LineHeightValue, ListStyleType, OutlineStyle, OverflowMode, OverflowWrap, PositionKind,
+    ColorRef, StylePool, TabSize, TableLayoutMode, TextAlign, TextOrientation, TextWrapMode,
+    TextWrapStyle, Visibility, WhiteSpaceCollapse, WordBreak, WritingMode, COLOR_SCHEME_DARK,
+    COLOR_SCHEME_LIGHT, COLOR_SCHEME_NONE, COLOR_SCHEME_ONLY,
 };
 use crate::conditional::strip_comments;
 use crate::computed::shapes::{split_tokens, Sep};
@@ -365,98 +365,136 @@ fn is_valid_counter_fn(tok: &str, multi: bool, limits: &StyleLimits) -> bool {
 }
 
 #[inline(never)]
-pub(super) fn is_valid_content(
+pub(super) fn parse_content(
     v: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
     pool: &mut StylePool,
-) -> bool {
+) -> Option<Content> {
     let trimmed = v.trim_ascii();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
-    if crate::ascii::eq_ci_any(trimmed, &["normal", "none"]) {
-        return true;
+    if crate::ascii::eq_ci(trimmed, "normal") {
+        return Some(Content::Normal);
     }
-    let Some(mut input) = Input::new(trimmed, limits) else {
-        return false;
-    };
-    let (mut before, mut after, mut seen_slash) = (0usize, 0usize, false);
+    if crate::ascii::eq_ci(trimmed, "none") {
+        return Some(Content::None);
+    }
+    let mut input = Input::new(trimmed, limits)?;
+    let (mut items, mut alt) = (Vec::new(), Vec::new());
+    let mut seen_slash = false;
     while let Some(component) = input.next_component() {
         if !component.is_closed() {
-            return false;
+            return None;
         }
         let tok = component.text();
         if tok == "/" {
-            if seen_slash || before == 0 {
-                return false;
+            if seen_slash || items.is_empty() {
+                return None;
             }
             seen_slash = true;
             continue;
         }
         if seen_slash {
             if !is_quoted_css_string(tok) {
-                return false;
+                return None;
             }
-            after += 1;
+            alt.push(crate::syntax::unescape_css(&tok[1..tok.len() - 1]).into_owned());
             continue;
         }
-        let ok = is_quoted_css_string(tok)
-            || crate::ascii::eq_ci_any(
-                tok,
-                &[
-                    "open-quote",
-                    "close-quote",
-                    "no-open-quote",
-                    "no-close-quote",
-                ],
-            )
-            || (tok.len() > 8
-                && tok.as_bytes()[..8].eq_ignore_ascii_case(b"counter(")
-                && is_valid_counter_fn(tok, false, limits))
-            || (tok.len() > 9
-                && tok.as_bytes()[..9].eq_ignore_ascii_case(b"counters(")
-                && is_valid_counter_fn(tok, true, limits))
-            || (!crate::ascii::eq_ci(tok, "none")
-                && crate::computed::bg_filters::parse_background_images(
-                    tok, ctx, false, limits, pool,
-                )
-                .is_some_and(|v| v.len() == 1));
-        if !ok {
-            return false;
-        }
-        before += 1;
+        items.push(parse_content_item(tok, ctx, limits, pool)?);
     }
-    before > 0 && (!seen_slash || after > 0)
+    if items.is_empty() || (seen_slash && alt.is_empty()) {
+        return None;
+    }
+    Some(Content::Items { items, alt })
 }
 
-fn has_content_control(text: &str) -> bool {
-    text.bytes().any(|b| b.is_ascii_control())
+fn parse_content_item(
+    tok: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> Option<ContentItem> {
+    if is_quoted_css_string(tok) {
+        let text = crate::syntax::unescape_css(&tok[1..tok.len() - 1]).into_owned();
+        return Some(ContentItem::Text(text));
+    }
+    for (keyword, item) in [
+        ("open-quote", ContentItem::OpenQuote),
+        ("close-quote", ContentItem::CloseQuote),
+        ("no-open-quote", ContentItem::NoOpenQuote),
+        ("no-close-quote", ContentItem::NoCloseQuote),
+    ] {
+        if crate::ascii::eq_ci(tok, keyword) {
+            return Some(item);
+        }
+    }
+    if tok.len() > 8 && tok.as_bytes()[..8].eq_ignore_ascii_case(b"counter(") {
+        return parse_counter_item(tok, false, limits);
+    }
+    if tok.len() > 9 && tok.as_bytes()[..9].eq_ignore_ascii_case(b"counters(") {
+        return parse_counter_item(tok, true, limits);
+    }
+    if crate::ascii::eq_ci(tok, "none") {
+        return None;
+    }
+    let mut images =
+        crate::computed::bg_filters::parse_background_images(tok, ctx, false, limits, pool)?;
+    if images.len() != 1 {
+        return None;
+    }
+    Some(match images.remove(0) {
+        crate::computed::bg_filters::BgImage::Url(url) => ContentItem::Url(url),
+        image => ContentItem::Image(crate::computed::serialize::fmt_bg_image(
+            &image,
+            ctx.current_color,
+            pool,
+        )),
+    })
 }
 
-fn counter_token_parts(tok: &str) -> Option<(bool, Vec<String>)> {
-    let (multi, prefix_len) =
-        if tok.len() > 9 && tok.as_bytes()[..9].eq_ignore_ascii_case(b"counters(") {
-            (true, 9)
-        } else if tok.len() > 8 && tok.as_bytes()[..8].eq_ignore_ascii_case(b"counter(") {
-            (false, 8)
-        } else {
-            return None;
-        };
+fn parse_counter_item(tok: &str, multi: bool, limits: &StyleLimits) -> Option<ContentItem> {
+    if !is_valid_counter_fn(tok, multi, limits) {
+        return None;
+    }
+    let prefix_len = if multi { 9 } else { 8 };
     let inner = tok
         .strip_suffix(')')
         .and_then(|rest| rest.get(prefix_len..))?;
     let cleaned = strip_comments(inner);
-    let limits = StyleLimits::default();
-    let parts = split_tokens(&cleaned, Sep::Comma, &limits, true)?;
-    if parts.iter().any(|part| part.trim_ascii().is_empty()) {
+    let parts = split_tokens(&cleaned, Sep::Comma, limits, true)?;
+    let name = crate::syntax::unescape_css(parts.first()?.trim_ascii()).into_owned();
+    let style_index = if multi { 2 } else { 1 };
+    let style = parts
+        .get(style_index)
+        .map_or_else(|| "decimal".to_owned(), |part| parse_counter_style(part));
+    if !multi {
+        return Some(ContentItem::Counter { name, style });
+    }
+    let separator_token = parts.get(1)?.trim_ascii();
+    if !is_quoted_css_string(separator_token) {
         return None;
     }
-    let parts = parts
-        .iter()
-        .map(|part| without_symbolic(part.trim_ascii()))
-        .collect();
-    Some((multi, parts))
+    let separator =
+        crate::syntax::unescape_css(&separator_token[1..separator_token.len() - 1]).into_owned();
+    Some(ContentItem::Counters {
+        name,
+        separator,
+        style,
+    })
+}
+
+fn parse_counter_style(part: &str) -> String {
+    let trimmed = part.trim_ascii();
+    if strip_prefix_ci(trimmed, "symbols(").is_some() && trimmed.ends_with(')') {
+        let normalized = without_symbolic(trimmed);
+        let mut out = String::with_capacity(normalized.len());
+        write_token_strings(&normalized, &mut out);
+        return out;
+    }
+    crate::syntax::unescape_css(trimmed).into_owned()
 }
 
 /// Drops the default `symbolic` type from a symbols() counter style.
@@ -467,65 +505,6 @@ fn without_symbolic(part: &str) -> String {
             || part.to_owned(),
             |rest| format!("symbols({}", rest.trim_ascii_start()),
         )
-}
-
-fn write_counter_token(tok: &str, out: &mut String) -> bool {
-    let Some((multi, parts)) = counter_token_parts(tok) else {
-        return false;
-    };
-    let style_index = if multi { 2 } else { 1 };
-    out.push_str(if multi { "counters(" } else { "counter(" });
-    let mut written = 0usize;
-    for (index, part) in parts.iter().enumerate() {
-        if index == style_index && crate::ascii::eq_ci(part, "decimal") {
-            continue;
-        }
-        if written > 0 {
-            out.push_str(", ");
-        }
-        written += 1;
-        if is_quoted_css_string(part) {
-            let decoded = crate::syntax::unescape_css(&part[1..part.len() - 1]);
-            serialize_string(&decoded, out);
-        } else if strip_prefix_ci(part, "symbols(").is_some() && part.ends_with(')') {
-            write_token_strings(part, out);
-        } else {
-            let decoded = crate::syntax::unescape_css(part);
-            serialize_identifier(&decoded, out);
-        }
-    }
-    out.push(')');
-    true
-}
-
-fn write_computed_counter(multi: bool, parts: &[String], out: &mut String) {
-    let style_index = if multi { 2 } else { 1 };
-    out.push_str(if multi { "counters(" } else { "counter(" });
-    let mut written = 0usize;
-    for (index, part) in parts.iter().enumerate() {
-        if index == style_index && crate::ascii::eq_ci(part, "decimal") {
-            continue;
-        }
-        if written > 0 {
-            out.push_str(", ");
-        }
-        written += 1;
-        out.push_str(part);
-    }
-    out.push(')');
-}
-
-fn write_controlled_token(tok: &str, out: &mut String) {
-    if write_counter_token(tok, out) {
-        return;
-    }
-    if let Some(url) = crate::computed::shapes::parse_url(tok) {
-        out.push_str("url(");
-        serialize_string(&url, out);
-        out.push(')');
-        return;
-    }
-    write_token_strings(tok, out);
 }
 
 /// Copy token text as written, escaping controls only inside its quoted strings.
@@ -550,89 +529,6 @@ fn write_token_strings(tok: &str, out: &mut String) {
         }
         out.push_str(&tok[pos..]);
     });
-}
-
-/// Rewrite single-quoted and escaped CSS strings in a `content` list per CSSOM.
-pub(super) fn serialize_content(input: &str) -> Cow<'_, str> {
-    // Runs per generated box, so one byte loop also finds repeated spaces.
-    let mut last = 0u8;
-    let needs_rewrite = input.bytes().any(|byte| {
-        let repeated = byte == b' ' && last == b' ';
-        last = byte;
-        repeated || matches!(byte, b'\'' | b'\\') || byte.is_ascii_control()
-    });
-    if !needs_rewrite {
-        return Cow::Borrowed(input);
-    }
-    let limits = StyleLimits::default();
-    let Some(mut cursor) = Input::new(input, &limits) else {
-        return Cow::Borrowed(input);
-    };
-    let mut out = String::with_capacity(input.len() + 2);
-    let mut first = true;
-    while let Some(component) = cursor.next_component() {
-        if !first {
-            out.push(' ');
-        }
-        first = false;
-        let tok = component.text();
-        if is_quoted_css_string(tok) {
-            let decoded = crate::syntax::unescape_css(&tok[1..tok.len() - 1]);
-            serialize_string(&decoded, &mut out);
-        } else if has_content_control(tok) {
-            write_controlled_token(tok, &mut out);
-        } else {
-            out.push_str(tok);
-        }
-    }
-    if out.as_str() == input {
-        Cow::Borrowed(input)
-    } else {
-        Cow::Owned(out)
-    }
-}
-
-/// Computed `content` text: `none` prints as `normal` and images resolve.
-pub(super) fn content_computed(
-    input: &str,
-    ctx: &EvalContext,
-    limits: &StyleLimits,
-    pool: &mut StylePool,
-) -> String {
-    if crate::ascii::eq_ci_any(input, &["normal", "none"]) {
-        return "normal".to_owned();
-    }
-    let Some(mut cursor) = Input::new(input, limits) else {
-        return input.to_owned();
-    };
-    let mut out = String::with_capacity(input.len());
-    let mut first = true;
-    while let Some(component) = cursor.next_component() {
-        if !first {
-            out.push(' ');
-        }
-        first = false;
-        let tok = component.text();
-        if let Some((multi, parts)) = counter_token_parts(tok) {
-            write_computed_counter(multi, &parts, &mut out);
-            continue;
-        }
-        let image = if crate::ascii::eq_ci(tok, "none") {
-            None
-        } else {
-            crate::computed::bg_filters::parse_background_images(tok, ctx, false, limits, pool)
-                .and_then(|mut images| (images.len() == 1).then(|| images.remove(0)))
-        };
-        match image {
-            Some(image) => out.push_str(&crate::computed::serialize::fmt_bg_image(
-                &image,
-                ctx.current_color,
-                pool,
-            )),
-            None => out.push_str(tok),
-        }
-    }
-    out
 }
 
 /// True for `inline-start`, false for `inline-end`, None for other keywords.
@@ -2804,27 +2700,91 @@ mod tests {
     }
 
     #[test]
-    fn serialize_content_rewrites_strings_and_keeps_tokens() {
-        let cases = [
+    fn content_parses_typed_items_and_serializes() {
+        let c = ctx();
+        let l = limits();
+        let mut pool = StylePool::new();
+        let parse = |value: &str, pool: &mut StylePool| parse_content(value, &c, &l, pool);
+        let Content::Items { items, alt } = parse("\"a\" counter(x) \"b\"", &mut pool).unwrap()
+        else {
+            panic!("expected items");
+        };
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0], ContentItem::Text("a".to_owned()));
+        assert_eq!(
+            items[1],
+            ContentItem::Counter {
+                name: "x".to_owned(),
+                style: "decimal".to_owned(),
+            }
+        );
+        assert_eq!(items[2], ContentItem::Text("b".to_owned()));
+        assert!(alt.is_empty());
+        let Content::Items { items, .. } =
+            parse("counters(x, \".\", upper-roman)", &mut pool).unwrap()
+        else {
+            panic!("expected counters");
+        };
+        assert_eq!(
+            items,
+            [ContentItem::Counters {
+                name: "x".to_owned(),
+                separator: ".".to_owned(),
+                style: "upper-roman".to_owned(),
+            }]
+        );
+        assert_eq!(parse("none", &mut pool), Some(Content::None));
+        assert_eq!(parse("normal", &mut pool), Some(Content::Normal));
+        let Content::Items { alt, .. } = parse("\"x\" / \"alt\"", &mut pool).unwrap() else {
+            panic!("expected alt");
+        };
+        assert_eq!(alt, ["alt".to_owned()]);
+        let Content::Items { items, .. } = parse("open-quote", &mut pool).unwrap() else {
+            panic!("expected quote");
+        };
+        assert_eq!(items, [ContentItem::OpenQuote]);
+        let Content::Items { items, .. } = parse("'a\\'b'", &mut pool).unwrap() else {
+            panic!("expected escaped text");
+        };
+        assert_eq!(items, [ContentItem::Text("a'b".to_owned())]);
+        assert_eq!(
+            Content::Items {
+                items,
+                alt: Vec::new()
+            }
+            .to_css(),
+            "\"a'b\""
+        );
+        for (input, expected) in [
             ("''", "\"\""),
             ("'a\"b'", "\"a\\\"b\""),
-            ("'a\\'b'", "\"a'b\""),
             ("\"a\\\\b\"", "\"a\\\\b\""),
+            ("'\\201C'", "\"\u{201c}\""),
             ("'\\a'", "\"\\a \""),
-            ("attr(data-x)", "attr(data-x)"),
-            ("'a' attr(data-x)", "\"a\" attr(data-x)"),
-            ("counter(x)", "counter(x)"),
-            ("counters(x, '.')", "counters(x, '.')"),
-            ("url(a.png)", "url(a.png)"),
+            (
+                "'a' counter(x) url(a.png)",
+                "\"a\" counter(x) url(\"a.png\")",
+            ),
+            (
+                "linear-gradient(red, blue)",
+                "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))",
+            ),
+            ("url(a.png)", "url(\"a.png\")"),
+            ("'a' / 'alt'", "\"a\" / \"alt\""),
+            ("counter(name, decimal)", "counter(name)"),
+            (
+                "counter(name, symbols(symbolic \"a\"))",
+                "counter(name, symbols(\"a\"))",
+            ),
+            ("counters(name, \".\", DECIMAL)", "counters(name, \".\")"),
+            ("counter(name, lower-roman)", "counter(name, lower-roman)"),
             (
                 "open-quote close-quote no-open-quote no-close-quote",
                 "open-quote close-quote no-open-quote no-close-quote",
             ),
-            ("'a' / 'alt'", "\"a\" / \"alt\""),
-            ("\"a\" / \"alt\"", "\"a\" / \"alt\""),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(serialize_content(input).as_ref(), expected, "{input}");
+        ] {
+            let content = parse(input, &mut pool).unwrap_or_else(|| panic!("{input}"));
+            assert_eq!(content.to_css(), expected, "{input}");
         }
     }
 
@@ -2920,9 +2880,9 @@ mod tests {
             ),
             None
         );
-        assert!(is_valid_content("\"a\"/* , */\"b\"", &c, &l, &mut pool));
-        assert!(is_valid_content("counter(a/*x*/)", &c, &l, &mut pool));
-        assert!(!is_valid_content("counter(a/**/b)", &c, &l, &mut pool));
+        assert!(parse_content("\"a\"/* , */\"b\"", &c, &l, &mut pool).is_some());
+        assert!(parse_content("counter(a/*x*/)", &c, &l, &mut pool).is_some());
+        assert!(parse_content("counter(a/**/b)", &c, &l, &mut pool).is_none());
         let (families, generic, _) = parse_font_family("\"a,b\" /* , */, serif").unwrap();
         assert_eq!(families, vec!["\"a,b\"", "serif"]);
         assert_eq!(generic, GenericFamily::Serif);
@@ -2937,19 +2897,21 @@ mod tests {
         let c = ctx();
         let l = limits();
         let mut pool = StylePool::new();
-        assert!(!is_valid_content("\"a\x0cb\"", &c, &l, &mut pool));
-        assert!(!is_valid_content("\"a\nb\"", &c, &l, &mut pool));
-        assert!(!is_valid_content("counter(a/*)", &c, &l, &mut pool));
-        assert_eq!(serialize_content("\"a\0b\"").as_ref(), "\"a\u{FFFD}b\"");
+        let css = |value: &str, pool: &mut StylePool| {
+            parse_content(value, &c, &l, pool).map(|content| content.to_css())
+        };
+        assert!(parse_content("\"a\x0cb\"", &c, &l, &mut pool).is_none());
+        assert!(parse_content("\"a\nb\"", &c, &l, &mut pool).is_none());
+        assert!(parse_content("counter(a/*)", &c, &l, &mut pool).is_none());
         assert_eq!(
-            serialize_content("counters(x, \"a\0b\")").as_ref(),
-            "counters(x, \"a\u{FFFD}b\")"
+            css("\"a\0b\"", &mut pool).as_deref(),
+            Some("\"a\u{FFFD}b\"")
         );
-        assert!(is_valid_content("\"a'b\"", &c, &l, &mut pool));
         assert_eq!(
-            serialize_content("counters(x, '.')").as_ref(),
-            "counters(x, '.')"
+            css("counters(x, \"a\0b\")", &mut pool).as_deref(),
+            Some("counters(x, \"a\u{FFFD}b\")")
         );
+        assert!(parse_content("\"a'b\"", &c, &l, &mut pool).is_some());
     }
 
     #[test]
@@ -2957,11 +2919,11 @@ mod tests {
         let c = ctx();
         let l = limits();
         let mut pool = StylePool::new();
-        assert!(!is_valid_content("你好世界", &c, &l, &mut pool));
-        assert!(!is_valid_content("🦀🦀🦀", &c, &l, &mut pool));
-        assert!(is_valid_content("counter(x)", &c, &l, &mut pool));
-        assert!(is_valid_content("counters(x, '.')", &c, &l, &mut pool));
-        assert!(!is_valid_content("counter(x", &c, &l, &mut pool));
+        assert!(parse_content("你好世界", &c, &l, &mut pool).is_none());
+        assert!(parse_content("🦀🦀🦀", &c, &l, &mut pool).is_none());
+        assert!(parse_content("counter(x)", &c, &l, &mut pool).is_some());
+        assert!(parse_content("counters(x, '.')", &c, &l, &mut pool).is_some());
+        assert!(parse_content("counter(x", &c, &l, &mut pool).is_none());
     }
 
     #[test]
@@ -2975,9 +2937,9 @@ mod tests {
             "counter(\\}) / \"alt text\"",
             "counters(\\}, \".\") / \"alt text\"",
         ] {
-            assert!(is_valid_content(value, &c, &l, &mut pool), "{value}");
+            assert!(parse_content(value, &c, &l, &mut pool).is_some(), "{value}");
         }
-        assert!(!is_valid_content("counter(1st)", &c, &l, &mut pool));
+        assert!(parse_content("counter(1st)", &c, &l, &mut pool).is_none());
     }
 
     #[test]
@@ -2995,7 +2957,7 @@ mod tests {
         ];
         for (value, expected) in cases {
             assert_eq!(
-                is_valid_content(value, &c, &l, &mut pool),
+                parse_content(value, &c, &l, &mut pool).is_some(),
                 expected,
                 "{value}"
             );
