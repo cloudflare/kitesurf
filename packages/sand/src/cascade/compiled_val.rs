@@ -376,7 +376,7 @@ fn parse_finite_f32(text: &str) -> Option<f32> {
 fn compile_length(prop: PropertyId, text: &str, grammar: ValueGrammar) -> CompiledValue {
     let auto_keyword = grammar == ValueGrammar::LengthPctAuto || prop == PropertyId::ColumnWidth;
     if auto_keyword {
-        if crate::ascii::eq_ci(text, "auto") {
+        if crate::ascii::eq_ci(text, "auto") && !allows_none_length_auto(prop) {
             return CompiledValue::Auto;
         }
         if is_sizing_prop(prop) {
@@ -584,6 +584,8 @@ mod tests {
         );
         assert_eq!(compile_value(P::Width, "none"), CompiledValue::RawNoVar);
         assert_eq!(compile_value(P::MaxWidth, "none"), CompiledValue::Auto);
+        assert_eq!(compile_value(P::MaxWidth, "auto"), CompiledValue::RawNoVar);
+        assert_eq!(compile_value(P::MinWidth, "auto"), CompiledValue::Auto);
         assert_eq!(
             compile_value(P::ColumnWidth, "none"),
             CompiledValue::RawNoVar

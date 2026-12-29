@@ -7101,6 +7101,14 @@ mod tests {
         ));
         assert!(longhand_accepts(PropertyId::RowGap, "normal", &limits));
         assert!(longhand_accepts(PropertyId::OutlineStyle, "auto", &limits));
+        assert!(!longhand_accepts(PropertyId::MaxWidth, "auto", &limits));
+        assert!(longhand_accepts(PropertyId::MaxWidth, "none", &limits));
+        assert!(!longhand_accepts(
+            PropertyId::MaxInlineSize,
+            "auto",
+            &limits
+        ));
+        assert!(longhand_accepts(PropertyId::MinWidth, "auto", &limits));
         assert!(!longhand_accepts(
             PropertyId::TextAlign,
             "match-parent",

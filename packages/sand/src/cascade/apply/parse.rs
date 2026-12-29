@@ -1615,7 +1615,7 @@ pub(super) fn parse_length_pct_auto(
     let trimmed = v.trim_ascii();
     let sizing = is_sizing_prop(prop);
     let mut keyword = None;
-    if crate::ascii::eq_ci(trimmed, "auto")
+    if (crate::ascii::eq_ci(trimmed, "auto") && !allows_none_length_auto(prop))
         || (crate::ascii::eq_ci(trimmed, "none") && allows_none_length_auto(prop))
     {
         keyword = Some(LengthPctAuto::Auto);
