@@ -43,7 +43,7 @@ pub trait CoreTokenHandler {
         &self,
         name_bytes: &[u8],
         tag_has_upper: bool,
-        buf: &[u8],
+        buf: &str,
         attr_spans: &[(u32, u32, u32, u32, bool, bool)],
         all_vals_ascii: bool,
         self_closing: bool,
@@ -65,7 +65,7 @@ impl<T: TokenSink<Handle = WaveHandle>> CoreTokenHandler for T {
         &self,
         name_bytes: &[u8],
         tag_has_upper: bool,
-        buf: &[u8],
+        buf: &str,
         attr_spans: &[(u32, u32, u32, u32, bool, bool)],
         all_vals_ascii: bool,
         self_closing: bool,
@@ -140,10 +140,6 @@ fn intern_fast_name(bytes: &[u8], has_upper: bool) -> Option<LocalName> {
     Some(LocalName::from(lower))
 }
 
-fn tokenizer_buf_str(buf: &[u8]) -> Option<&str> {
-    std::str::from_utf8(buf).ok()
-}
-
 impl TokenSink for SharedSink {
     type Handle = WaveHandle;
 
@@ -180,7 +176,7 @@ impl TokenSink for SharedSink {
         &self,
         name_bytes: &[u8],
         tag_has_upper: bool,
-        buf: &[u8],
+        buf: &str,
         attr_spans: &[(u32, u32, u32, u32, bool, bool)],
         all_vals_ascii: bool,
         self_closing: bool,
@@ -192,7 +188,7 @@ impl TokenSink for SharedSink {
                 };
                 let mut attrs = SmallVec::<[(LocalName, u32, u32); 8]>::new();
                 for &(ns, ne, vs, ve, has_upper, _) in attr_spans {
-                    let Some(bytes) = buf.get(ns as usize..ne as usize) else {
+                    let Some(bytes) = buf.as_bytes().get(ns as usize..ne as usize) else {
                         return false;
                     };
                     let Some(local) = intern_fast_name(bytes, has_upper) else {
@@ -200,13 +196,10 @@ impl TokenSink for SharedSink {
                     };
                     attrs.push((local, vs, ve));
                 }
-                let Some(buf_str) = tokenizer_buf_str(buf) else {
-                    return false;
-                };
                 TokenSink::try_process_fast_start_tag(
                     tb.as_ref(),
                     &name,
-                    buf_str,
+                    buf,
                     &mut attrs,
                     self_closing,
                 )

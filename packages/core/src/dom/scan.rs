@@ -1217,7 +1217,7 @@ impl TokenSink for ScanSink {
         &self,
         name_bytes: &[u8],
         tag_has_upper: bool,
-        buf: &[u8],
+        buf: &str,
         attr_spans: &[(u32, u32, u32, u32, bool, bool)],
         all_vals_ascii: bool,
         self_closing: bool,
@@ -1225,6 +1225,8 @@ impl TokenSink for ScanSink {
         if tag_has_upper {
             return false;
         }
+        let buf = buf.as_bytes();
+
         let mut s = self.state.borrow_mut();
         if s.capture.is_some() {
             return false;

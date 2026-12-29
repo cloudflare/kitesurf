@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 29 Dec 2026 01:07:31 +0000
+Subject: [PATCH] Pass the start tag's buffer to the raw fast path as str
+
+The buffer is already UTF-8. As bytes, a sink that needs text has to check all remaining input again at every start tag.
+---
+ src/tokenizer/interface.rs | 2 +-
+ src/tokenizer/mod.rs       | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
+index 8c329c6..8fff3dd 100644
+--- a/src/tokenizer/interface.rs
++++ b/src/tokenizer/interface.rs
+@@ -191,7 +191,7 @@ pub trait TokenSink {
+         &self,
+         _name_bytes: &[u8],
+         _tag_has_upper: bool,
+-        _buf: &[u8],
++        _buf: &str,
+         _attr_spans: &[(u32, u32, u32, u32, bool, bool)],
+         _all_vals_ascii: bool,
+         _self_closing: bool,
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index b82da3b..06939a7 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -4155,7 +4155,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             && self.sink.try_process_fast_start_tag_raw(
+                 name_bytes,
+                 tag_has_upper,
+-                bytes,
++                buf,
+                 &[],
+                 true,
+                 self_closing,
+@@ -4288,7 +4288,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             && self.sink.try_process_fast_start_tag_raw(
+                 name_bytes,
+                 tag_has_upper,
+-                bytes,
++                buf,
+                 attr_spans,
+                 scan.all_vals_ascii,
+                 scan.self_closing,
