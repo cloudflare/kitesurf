@@ -920,7 +920,7 @@ impl StylePool {
         self.transform_scratch.shrink_to_fit();
     }
 
-    pub fn set_custom_prop(
+    pub(crate) fn set_custom_prop(
         &mut self,
         parent: CustomPropsId,
         name: AtomId,
@@ -1063,6 +1063,13 @@ impl StylePool {
         value: Option<AtomId>,
         taint: bool,
     ) -> CustomPropsId {
+        // A parent from another pool must stay an older link of this pool, or the chain
+        // walk never ends.
+        let parent = if parent.index() >= self.custom_props.items.len() {
+            CustomPropsId(0)
+        } else {
+            parent
+        };
         let bit = if taint { types::CUSTOM_TAINT } else { 0 };
         let encoded = value.map(|atom| AtomId(atom.0 | bit));
         if taint {
@@ -1578,6 +1585,17 @@ mod tests {
         pool.release_lookup_tables();
         assert_eq!(pool.cached_inherited_custom_props(CustomPropsId(3)), None);
         assert_eq!(pool.deferred_custom_reset(CustomPropsId(5)), None);
+    }
+
+    #[test]
+    fn custom_prop_parent_outside_the_pool_is_ignored() {
+        let mut a = StylePool::new();
+        let mut b = StylePool::new();
+        let (x, y) = (a.intern_atom("--x"), b.intern_atom("--y"));
+        let bad = a.set_custom_prop(CustomPropsId(0), x, "1");
+        let head = b.set_custom_prop(bad, y, "2");
+        assert_eq!(b.get_custom_prop(head, y), Some("2"));
+        assert_eq!(b.get_custom_prop(head, x), None);
     }
 
     #[test]
