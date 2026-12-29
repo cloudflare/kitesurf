@@ -35,6 +35,9 @@ pub fn assign_slots(doc: &mut Document, shadow_root: NodeId) {
 
 /// Reassign every dirty shadow root in the document.
 pub fn assign_all_dirty_slots(doc: &mut Document) {
+    if !std::mem::take(&mut doc.slots_dirty) {
+        return;
+    }
     let shadows = (0..doc.shadows.len() as u32).filter_map(|index| doc.shadows.get(index));
     let dirty = shadows.filter(|data| data.slot_assignment_dirty);
     let roots = dirty.filter_map(|data| doc.element(data.host)?.shadow_root());

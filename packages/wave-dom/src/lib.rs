@@ -797,6 +797,8 @@ pub struct Document {
     pub(crate) attr_pool: Box<AttrPool>,
     pub(crate) text_buf: TextBuffer,
     pub(crate) strings: StringInterner,
+    /// Whether any shadow root has a dirty slot assignment, so a clean page looks at none.
+    pub(crate) slots_dirty: bool,
     pub(crate) slot_assignments: FxHashMap<NodeId, Vec<NodeId>>,
     pub(crate) slotted_handles: FxHashMap<NodeId, Vec<stylo_bridge::WaveNode<'static>>>,
     pub(crate) assigned_slot: FxHashMap<NodeId, NodeId>,
@@ -947,6 +949,7 @@ impl Document {
             attr_pool: Box::new(AttrPool::new()),
             text_buf: TextBuffer::new(),
             strings: StringInterner::new(),
+            slots_dirty: false,
             slot_assignments: FxHashMap::default(),
             slotted_handles: FxHashMap::default(),
             assigned_slot: FxHashMap::default(),
@@ -2166,6 +2169,7 @@ impl Document {
             return None;
         }
         let shadow_idx = self.shadows.alloc(ShadowRootData::new(host, mode));
+        self.slots_dirty = true;
         let mut links = TreeLinks::new(NodeKind::ShadowRoot);
         links.parent = Some(host);
         links.set_payload_idx(shadow_idx);
@@ -9072,6 +9076,7 @@ impl Document {
         if let Some(payload) = self.shadow_payload_idx(shadow) {
             if let Some(data) = self.shadows.get_mut(payload) {
                 data.slot_assignment_dirty = true;
+                self.slots_dirty = true;
             }
         }
     }
