@@ -169,6 +169,18 @@ impl DeclarationBlock {
         self.entries.len() != before
     }
 
+    /// Whether a longhand, custom property or any longhand of a shorthand is present.
+    pub fn contains(&self, name: &str) -> bool {
+        match resolve(name) {
+            Some(Target::Property(property)) => self.find_property(property).is_some(),
+            Some(Target::Custom(custom)) => self.find_custom(custom).is_some(),
+            Some(Target::Shorthand(shorthand)) => longhands_for(shorthand)
+                .iter()
+                .any(|&property| self.find_property(property).is_some()),
+            None => false,
+        }
+    }
+
     /// Serialize the block as CSS declaration-list text.
     pub fn css_text(&self) -> String {
         let mut out = String::new();
