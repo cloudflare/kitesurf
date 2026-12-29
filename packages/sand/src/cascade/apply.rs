@@ -8954,4 +8954,28 @@ mod tests {
         let (styles, id, _) = style("div {}");
         assert_eq!(serialized(&styles, id, "app-region"), "none");
     }
+
+    #[test]
+    fn webkit_background_size_duplicates_single_value() {
+        let cases = [
+            ("-webkit-background-size: 10px", "10px 10px"),
+            ("-webkit-background-size: 5%", "5% 5%"),
+            (
+                "-webkit-background-size: calc(1px + 5%)",
+                "calc(5% + 1px) calc(5% + 1px)",
+            ),
+            ("-webkit-background-size: auto", "auto"),
+            ("-webkit-background-size: 10px auto", "10px auto"),
+            ("-webkit-background-size: 10px, 5%", "10px auto, 5% 5%"),
+            ("background-size: 10px", "10px auto"),
+        ];
+        for (decl, expected) in cases {
+            let (styles, id, _) = style(&format!("div {{ {decl} }}"));
+            assert_eq!(
+                serialized(&styles, id, "background-size"),
+                expected,
+                "{decl}"
+            );
+        }
+    }
 }

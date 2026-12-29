@@ -880,6 +880,7 @@ pub(crate) const ALIAS_WEBKIT_WRITING_MODE: u32 = 1;
 pub(crate) const ALIAS_WEBKIT_BACKGROUND_CLIP: u32 = 2;
 pub(crate) const ALIAS_WEBKIT_BACKGROUND_ORIGIN: u32 = 3;
 pub(crate) const ALIAS_WEBKIT_MASK_COMPOSITE: u32 = 4;
+pub(crate) const ALIAS_WEBKIT_BACKGROUND_SIZE: u32 = 6;
 
 /// The `d` attribute holds bare path data, which the CSS property takes as a string.
 pub(crate) const ALIAS_PATH_ATTR: u32 = 5;
@@ -902,6 +903,8 @@ pub(crate) fn alias_kind(name: &str) -> u32 {
         ALIAS_WEBKIT_BACKGROUND_ORIGIN
     } else if crate::ascii::eq_ci(name, "-webkit-mask-composite") {
         ALIAS_WEBKIT_MASK_COMPOSITE
+    } else if crate::ascii::eq_ci(name, "-webkit-background-size") {
+        ALIAS_WEBKIT_BACKGROUND_SIZE
     } else {
         ALIAS_NONE
     }
@@ -920,6 +923,9 @@ pub(crate) fn ext_syntax_for(
         }
         (PropertyId::MaskComposite, ALIAS_WEBKIT_MASK_COMPOSITE) => {
             Some(&crate::properties::ext::backgrounds::WEBKIT_MASK_COMPOSITE)
+        }
+        (PropertyId::BackgroundSize, ALIAS_WEBKIT_BACKGROUND_SIZE) => {
+            Some(&crate::properties::ext::backgrounds::WEBKIT_BACKGROUND_SIZE)
         }
         _ => None,
     }
