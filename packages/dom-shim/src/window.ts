@@ -184,6 +184,13 @@ export function __ks_documentImpl_location_set(v: unknown): void {
   location.href = String(v);
 }
 
+function requireUrl(method: "assign" | "replace", present: number): void {
+  if (present > 0) return;
+  throw new TypeError(
+    `Failed to execute '${method}' on 'Location': 1 argument required, but only 0 present.`,
+  );
+}
+
 Object.defineProperties(location, {
   href: {
     get: () => getCurrentUrl(),
@@ -231,13 +238,19 @@ Object.defineProperties(location, {
     configurable: false,
   },
   assign: {
-    value: (url: unknown) => locationMutate("href", String(url)),
+    value(url: unknown) {
+      requireUrl("assign", arguments.length);
+      locationMutate("href", String(url));
+    },
     writable: false,
     enumerable: true,
     configurable: false,
   },
   replace: {
-    value: (url: unknown) => locationMutate("href", String(url), true),
+    value(url: unknown) {
+      requireUrl("replace", arguments.length);
+      locationMutate("href", String(url), true);
+    },
     writable: false,
     enumerable: true,
     configurable: false,

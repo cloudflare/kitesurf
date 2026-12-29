@@ -528,3 +528,11 @@ it("the engine moves the page only to an entry it holds, named by distance and U
     ["hashchange", route, `${PAGE}#a`],
   ]);
 });
+
+it.each(["assign", "replace"] as const)("location.%s without a URL throws and stays", (method) => {
+  expect(location[method]).toHaveLength(1);
+  expect(() => Reflect.apply(location[method], location, [])).toThrow(TypeError);
+  expect(current.changes).toEqual([]);
+  Reflect.apply(location[method], location, [undefined]);
+  expect(current.url).toBe("https://app.example/undefined");
+});
