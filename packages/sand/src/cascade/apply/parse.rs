@@ -78,6 +78,20 @@ macro_rules! enum_parsers {
 }
 
 /// `sideways-right` is a legacy alias that computes to `sideways`.
+pub(crate) fn parse_webkit_line_break(v: &str) -> Option<LineBreakMode> {
+    let trimmed = v.trim_ascii();
+    if crate::ascii::eq_ci(trimmed, "after-white-space") {
+        return Some(LineBreakMode::AfterWhiteSpace);
+    }
+    let table: &[LineBreakMode] = &[
+        LineBreakMode::Auto,
+        LineBreakMode::Loose,
+        LineBreakMode::Normal,
+        LineBreakMode::Strict,
+    ];
+    find_ci(table, LineBreakMode::as_str, trimmed)
+}
+
 pub(crate) fn parse_text_orientation(v: &str) -> Option<TextOrientation> {
     let trimmed = v.trim_ascii();
     if crate::ascii::eq_ci(trimmed, "sideways-right") {
@@ -881,6 +895,7 @@ pub(crate) const ALIAS_WEBKIT_MASK_COMPOSITE: u32 = 4;
 
 /// The `d` attribute holds bare path data, which the CSS property takes as a string.
 pub(crate) const ALIAS_PATH_ATTR: u32 = 5;
+pub(crate) const ALIAS_WEBKIT_LINE_BREAK: u32 = 6;
 
 /// The grammar of a presentational hint; like `alias_kind`, for attribute values.
 pub(crate) fn hint_alias(prop: PropertyId) -> u32 {
@@ -900,6 +915,8 @@ pub(crate) fn alias_kind(name: &str) -> u32 {
         ALIAS_WEBKIT_BACKGROUND_ORIGIN
     } else if crate::ascii::eq_ci(name, "-webkit-mask-composite") {
         ALIAS_WEBKIT_MASK_COMPOSITE
+    } else if crate::ascii::eq_ci(name, "-webkit-line-break") {
+        ALIAS_WEBKIT_LINE_BREAK
     } else {
         ALIAS_NONE
     }
@@ -2218,6 +2235,16 @@ mod tests {
             alias_kind("-webkit-mask-composite"),
             ALIAS_WEBKIT_MASK_COMPOSITE
         );
+        assert_eq!(alias_kind("-webkit-line-break"), ALIAS_WEBKIT_LINE_BREAK);
+        assert_eq!(
+            parse_webkit_line_break("after-white-space"),
+            Some(LineBreakMode::AfterWhiteSpace)
+        );
+        assert_eq!(
+            parse_webkit_line_break("strict"),
+            Some(LineBreakMode::Strict)
+        );
+        assert_eq!(parse_webkit_line_break("anywhere"), None);
     }
 
     #[test]

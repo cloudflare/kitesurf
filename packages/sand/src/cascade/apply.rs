@@ -4593,6 +4593,12 @@ fn apply_one(
         s.set_ext(prop, value, pool);
         return true;
     }
+    if alias == parse::ALIAS_WEBKIT_LINE_BREAK {
+        return parse::parse_webkit_line_break(v).is_some_and(|value| {
+            s.box_style.line_break = value;
+            true
+        });
+    }
     if let Some(applied) = apply_keyword_via_compiled(s, prop, v, env, limits, pool) {
         return applied;
     }
@@ -5279,6 +5285,9 @@ pub(crate) fn longhand_accepts_alias(
     if alias == parse::ALIAS_WEBKIT_WRITING_MODE {
         return parse::parse_webkit_writing_mode(trimmed).is_some();
     }
+    if alias == parse::ALIAS_WEBKIT_LINE_BREAK {
+        return parse::parse_webkit_line_break(trimmed).is_some();
+    }
     let Some(syntax) = parse::ext_syntax_for(prop, alias) else {
         return false;
     };
@@ -5383,6 +5392,20 @@ mod tests {
                 .serialize_property(id, "-webkit-ruby-position")
                 .as_deref(),
             Some("after")
+        );
+    }
+
+    #[test]
+    fn webkit_line_break_accepts_after_white_space() {
+        let (styles, id, _) = style("div { -webkit-line-break: after-white-space }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "line-break").as_deref(),
+            Some("after-white-space")
+        );
+        let (styles, id, _) = style("div { line-break: after-white-space }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "line-break").as_deref(),
+            Some("auto")
         );
     }
 
