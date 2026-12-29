@@ -970,7 +970,7 @@ fn cell_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
 
 const CELLPADDING_WALK_STEPS: usize = 8;
 
-fn table_cellpadding<D: DomView>(dom: &D, node: NodeId) -> Option<&str> {
+pub(crate) fn table_cellpadding<D: DomView>(dom: &D, node: NodeId) -> Option<&str> {
     let mut current = dom.parent_in_tree(node);
     for _ in 0..CELLPADDING_WALK_STEPS {
         let id = current?;
