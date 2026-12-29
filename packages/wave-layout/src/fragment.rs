@@ -807,13 +807,34 @@ const NODE_CHUNK_SHIFT: u32 = 10;
 const NODE_CHUNK_LEN: usize = 1 << NODE_CHUNK_SHIFT;
 const NODE_CHUNK_MASK: usize = NODE_CHUNK_LEN - 1;
 
-type NodeSlot = Option<(NodeId, FragmentId)>;
+/// One chunk of nodes: the fragment in each slot and the generation it was registered for.
+/// The arrays are built on the heap so growing never copies a chunk on the stack.
+#[derive(Debug)]
+struct NodeChunk {
+    fragments: Box<[Option<FragmentId>; NODE_CHUNK_LEN]>,
+    generations: Box<[u8; NODE_CHUNK_LEN]>,
+}
+
+impl NodeChunk {
+    fn new() -> Box<Self> {
+        let fragments: Box<[Option<FragmentId>; NODE_CHUNK_LEN]> = vec![None; NODE_CHUNK_LEN]
+            .try_into()
+            .expect("fragment chunk length");
+        let generations: Box<[u8; NODE_CHUNK_LEN]> = vec![0; NODE_CHUNK_LEN]
+            .try_into()
+            .expect("generation chunk length");
+        Box::new(Self {
+            fragments,
+            generations,
+        })
+    }
+}
 
 /// One fragment per node, indexed by `NodeId::index()` with a sparse fallback for `OVERFLOW`.
-/// Each slot keeps the full id, so a stale generation misses.
+/// Each slot keeps its generation, so a stale id misses.
 #[derive(Debug, Default)]
 struct DenseNodeFragments {
-    chunks: Vec<Option<Box<[NodeSlot]>>>,
+    chunks: Vec<Option<Box<NodeChunk>>>,
     overflow: FxHashMap<NodeId, FragmentId>,
     count: usize,
 }
@@ -825,10 +846,11 @@ impl DenseNodeFragments {
         }
         let index = node.index() as usize;
         let chunk = self.chunks.get(index >> NODE_CHUNK_SHIFT)?.as_deref()?;
-        match &chunk[index & NODE_CHUNK_MASK] {
-            Some((key, id)) if key == node => Some(id),
-            _ => None,
+        let slot = index & NODE_CHUNK_MASK;
+        if chunk.generations[slot] != node.generation() {
+            return None;
         }
+        chunk.fragments[slot].as_ref()
     }
 
     fn insert(&mut self, node: NodeId, id: FragmentId) -> Option<FragmentId> {
@@ -844,17 +866,23 @@ impl DenseNodeFragments {
         if self.chunks.len() <= chunk_index {
             self.chunks.resize_with(chunk_index + 1, || None);
         }
-        let chunk = self.chunks[chunk_index]
-            .get_or_insert_with(|| vec![None; NODE_CHUNK_LEN].into_boxed_slice());
-        let previous = chunk[index & NODE_CHUNK_MASK].replace((node, id));
-        match previous {
-            Some((key, old)) if key == node => Some(old),
-            Some(_) => None,
-            None => {
+        let chunk = self.chunks[chunk_index].get_or_insert_with(NodeChunk::new);
+        let slot = index & NODE_CHUNK_MASK;
+        let generation = node.generation();
+        if chunk.generations[slot] != generation {
+            // Another generation held this slot: it is dropped without a previous value.
+            if chunk.fragments[slot].is_none() {
                 self.count += 1;
-                None
             }
+            chunk.generations[slot] = generation;
+            chunk.fragments[slot] = Some(id);
+            return None;
         }
+        let previous = chunk.fragments[slot].replace(id);
+        if previous.is_none() {
+            self.count += 1;
+        }
+        previous
     }
 
     fn remove(&mut self, node: &NodeId) -> Option<FragmentId> {
@@ -870,14 +898,14 @@ impl DenseNodeFragments {
             .chunks
             .get_mut(index >> NODE_CHUNK_SHIFT)?
             .as_deref_mut()?;
-        let slot = &mut chunk[index & NODE_CHUNK_MASK];
-        let matches = matches!(slot, Some((key, _)) if *key == *node);
-        if !matches {
+        let slot = index & NODE_CHUNK_MASK;
+        if chunk.generations[slot] != node.generation() {
             return None;
         }
-        let (_, id) = slot.take()?;
+        let removed = chunk.fragments[slot].take()?;
+        chunk.generations[slot] = 0;
         self.count -= 1;
-        Some(id)
+        Some(removed)
     }
 
     fn clear(&mut self) {
@@ -909,15 +937,16 @@ impl DenseNodeFragments {
                 continue;
             };
             let mut live = 0usize;
-            for slot in chunk.iter_mut() {
-                let Some((_, id)) = slot else {
+            for slot in 0..NODE_CHUNK_LEN {
+                let Some(id) = chunk.fragments[slot].as_mut() else {
                     continue;
                 };
                 if keep(id) {
                     live += 1;
-                } else {
-                    *slot = None;
+                    continue;
                 }
+                chunk.fragments[slot] = None;
+                chunk.generations[slot] = 0;
             }
             if live == 0 {
                 *entry = None;
@@ -928,17 +957,29 @@ impl DenseNodeFragments {
         self.count = count + self.overflow.len();
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&NodeId, &FragmentId)> + '_ {
+    fn iter(&self) -> impl Iterator<Item = (NodeId, FragmentId)> + '_ {
         let dense = self
             .chunks
             .iter()
-            .filter_map(|chunk| chunk.as_deref())
-            .flat_map(|chunk| chunk.iter())
-            .filter_map(|slot| match slot {
-                Some((node, id)) => Some((node, id)),
-                None => None,
+            .enumerate()
+            .filter_map(|(chunk_index, chunk)| {
+                let chunk = chunk.as_deref()?;
+                Some((chunk_index * NODE_CHUNK_LEN, chunk))
+            })
+            .flat_map(|(base, chunk)| {
+                chunk
+                    .fragments
+                    .iter()
+                    .zip(chunk.generations.iter())
+                    .enumerate()
+                    .filter_map(move |(offset, (fragment, &generation))| {
+                        let id = (*fragment)?;
+                        let index = (base + offset) as u32;
+                        let node = NodeId::from_parts(index, generation)?;
+                        Some((node, id))
+                    })
             });
-        dense.chain(self.overflow.iter())
+        dense.chain(self.overflow.iter().map(|(&node, &id)| (node, id)))
     }
 }
 
@@ -2064,7 +2105,6 @@ impl FragmentTree {
             }
         }
         let nodes = self.inline_node_fragment.iter();
-        let nodes = nodes.map(|(&node, &id)| (node, id));
         let parts = self.split_parts.iter();
         let parts = parts.flat_map(|(&node, parts)| parts.iter().map(move |&id| (node, id)));
         for (node, id) in nodes.chain(parts) {
@@ -3044,6 +3084,41 @@ mod tests {
         assert_eq!(tree.fragments_for_node(root_node), &[root]);
         let missing = NodeId::from_index(99).expect("node id");
         assert!(tree.fragments_for_node(missing).is_empty());
+    }
+    #[test]
+    fn dense_node_fragments_keep_generation_and_order() {
+        let node = |index, generation| NodeId::from_parts(index, generation).expect("node id");
+        let frag = |index| FragmentId::from_index(index).expect("fragment id");
+        let mut table = super::DenseNodeFragments::default();
+        let first = node(3, 1);
+        assert_eq!(table.insert(first, frag(0)), None);
+        assert_eq!(table.get(&first), Some(&frag(0)));
+        let second = node(3, 2);
+        assert_eq!(table.insert(second, frag(1)), None);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.get(&second), Some(&frag(1)));
+        assert_eq!(table.get(&first), None);
+        assert_eq!(table.remove(&first), None);
+        assert_eq!(table.get(&second), Some(&frag(1)));
+        let far_index = 5 * super::NODE_CHUNK_LEN as u32 + 7;
+        let far = node(far_index, 3);
+        assert_eq!(table.insert(far, frag(2)), None);
+        assert!(table.chunks[1..5].iter().all(|chunk| chunk.is_none()));
+        let tail = node(7 * super::NODE_CHUNK_LEN as u32 + 1, 1);
+        assert_eq!(table.insert(tail, frag(3)), None);
+        let order: Vec<_> = table.iter().collect();
+        assert_eq!(
+            order,
+            vec![(second, frag(1)), (far, frag(2)), (tail, frag(3))]
+        );
+        table.retain(|id| *id == frag(2));
+        assert_eq!(table.len(), 1);
+        assert!(table.chunks[0].is_none());
+        assert!(table.chunks[7].is_none());
+        assert_eq!(table.get(&second), None);
+        assert_eq!(table.get(&far), Some(&frag(2)));
+        table.shrink_to_fit();
+        assert_eq!(table.chunks.len(), 6);
     }
     #[test]
     fn fragment_rects_apply_edges() {
