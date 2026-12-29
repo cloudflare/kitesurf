@@ -132,10 +132,9 @@ impl PreludeSpec {
             vm.root_temp(value);
             args.push(value);
         }
-        let atom = vm.atoms.intern(self.captured);
         let captured = vm
-            .global_binding(atom)
-            .map_or(Value::UNDEFINED, |binding| binding.value);
+            .hidden_global_named(self.captured)
+            .unwrap_or(Value::UNDEFINED);
         vm.root_temp(captured);
         match self.capture {
             CaptureMode::Paths { .. } => push_captured(vm, captured, &mut args)?,
@@ -243,18 +242,17 @@ fn global_value(vm: &mut Vm, name: &str) -> Value {
 }
 
 #[optimize(size)]
-fn cached(vm: &mut Vm, name: &str) -> Option<Value> {
+fn cached(vm: &Vm, name: &str) -> Option<Value> {
     if name.is_empty() {
         return None;
     }
-    let atom = vm.atoms.intern(name);
-    vm.global_binding(atom).map(|binding| binding.value)
+    vm.hidden_global_named(name)
 }
 
 #[optimize(size)]
 fn store_output(vm: &mut Vm, name: &str, value: Value, hidden: bool) {
     let atom = vm.atoms.intern(name);
-    if hidden {
+    if hidden || vm.is_hidden_global_atom(atom) {
         vm.declare_hidden(atom, value);
     } else {
         vm.declare_global(atom, value, true);

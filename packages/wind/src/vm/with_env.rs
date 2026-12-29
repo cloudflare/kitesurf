@@ -467,7 +467,7 @@ fn global_delete_op(
         }
         deleted
     } else {
-        vm.global_binding(atom).is_none()
+        vm.ordinary_global_binding(atom).is_none()
     };
     set_dest(vm, base + usize::from(dst), super::bool_value(deleted));
     Ok(())

@@ -234,7 +234,7 @@ fn to_f64(value: Value) -> f64 {
 fn install_native(vm: &mut Vm, name: &str, func: NativeFnPtr) {
     let atom = vm.atoms.intern(name);
     let value = vm.register_native(atom, func);
-    vm.declare_global(atom, value, true);
+    vm.declare_hidden(atom, value);
 }
 
 /// Registers host natives and evaluates the `$262.agent` setup for one VM.

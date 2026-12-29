@@ -153,3 +153,138 @@ fn a_declaration_hides_a_property_of_the_global_object() {
     let early = engine.eval_script("Z; let Z = 2").expect_err("early");
     assert_eq!(early.kind, crate::ErrorKind::ReferenceError);
 }
+
+#[test]
+fn page_ks_bindings_behave_like_ordinary_variables() {
+    let cases = [
+        (
+            "[typeof __ks_string_iter_proto, '__ks_string_iter_proto' in globalThis].join()",
+            "undefined,false",
+        ),
+        (
+            "let __ks_probe = 111; [__ks_probe, typeof __ks_probe, \
+             '__ks_probe' in globalThis].join()",
+            "111,number,false",
+        ),
+        (
+            "const __ks_probe = 222; let err = ''; \
+             try { __ks_probe = 1; } catch (e) { err = e.name; } [__ks_probe, err].join()",
+            "222,TypeError",
+        ),
+        (
+            "class __ks_probe {} [typeof __ks_probe, \
+             new __ks_probe().constructor.name].join()",
+            "function,__ks_probe",
+        ),
+        (
+            "var __ks_probe = 5; [__ks_probe, globalThis.__ks_probe, \
+             Object.keys(globalThis).includes('__ks_probe')].join()",
+            "5,5,true",
+        ),
+        (
+            "function __ks_probe() { return 7; } \
+             [__ks_probe(), typeof globalThis.__ks_probe].join()",
+            "7,function",
+        ),
+        (
+            "__ks_probe = 8; [__ks_probe, globalThis.__ks_probe, \
+             delete globalThis.__ks_probe, typeof __ks_probe].join()",
+            "8,8,true,undefined",
+        ),
+        (
+            "globalThis.__ks_probe = 9; [__ks_probe, globalThis.__ks_probe, \
+             delete globalThis.__ks_probe, typeof __ks_probe].join()",
+            "9,9,true,undefined",
+        ),
+        (
+            "eval('var __ks_probe = 10;'); [__ks_probe, globalThis.__ks_probe, \
+             delete __ks_probe, typeof __ks_probe].join()",
+            "10,10,true,undefined",
+        ),
+        (
+            "const r = (0, eval)('let __ks_probe = 11; __ks_probe'); \
+             (0, eval)('var __ks_probe = 12;'); [r, __ks_probe, globalThis.__ks_probe].join()",
+            "11,12,12",
+        ),
+    ];
+    for (source, expected) in cases {
+        let got = crate::eval_fresh(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(got, expected, "{source}");
+    }
+}
+
+#[test]
+fn page_ks_bindings_do_not_hijack_engine_lookups() {
+    let cases = [
+        (
+            "let __ks_string_iter_proto = 42; \
+             [typeof ''[Symbol.iterator]().next, __ks_string_iter_proto].join()",
+            "function,42",
+        ),
+        (
+            "let __ks_async_gen_proto = 42, __ks_generator_func_proto = 42; \
+             async function* a() {} function* g() { yield 1; } \
+             [typeof a().next, Object.prototype.toString.call(a()), \
+              [...g()].join(), Object.prototype.toString.call(g)].join()",
+            "function,[object AsyncGenerator],1,[object GeneratorFunction]",
+        ),
+        (
+            "let __ks_iter_impl_map = 42; \
+             [Iterator.from([1, 2]).map(x => x * 2).toArray().join(':'), \
+              __ks_iter_impl_map].join()",
+            "2:4,42",
+        ),
+        (
+            "let __ks_proxy_revoke_factory = 42; \
+             [typeof Proxy.revocable({}, {}).revoke, __ks_proxy_revoke_factory].join()",
+            "function,42",
+        ),
+        (
+            "globalThis['\\0ks_array_cold_impl'] = () => 'page'; \
+             Object.defineProperty(globalThis, '\\0ks_promise_all', \
+               { value: () => 'page', configurable: true, writable: true }); \
+             [Array.of(10, 20).join(':'), \
+              Object.prototype.toString.call(Promise.all([1]))].join()",
+            "10:20,[object Promise]",
+        ),
+        (
+            "globalThis['\\0ks_set_ops_captured'] = [1, 2, 3]; \
+             globalThis['\\0ks_iterator_ctor'] = 42; \
+             globalThis['\\0ks_iterator_proto'] = 42; \
+             globalThis['\\0ks_iterator_shared'] = 42; \
+             [[...new Set([1]).union(new Set([2]))].join(':'), \
+              [...[1, 2].values().map(x => x)].join(':'), \
+              Iterator.from([1]).constructor.name].join()",
+            "1:2,1:2,Iterator",
+        ),
+        (
+            "const src = '__ks_proxy_revoke_factory = ' + ' '.repeat(4200) + '{\"a\":1};'; \
+             Iterator.from([src]).forEach(eval); \
+             [typeof Proxy.revocable({}, {}).revoke, __ks_proxy_revoke_factory.a].join()",
+            "function,1",
+        ),
+        (
+            "Iterator.from(['__ks_proxy_revoke_factory']).reduce(Reflect.set, globalThis); \
+             [typeof Proxy.revocable({}, {}).revoke, \
+              globalThis.__ks_proxy_revoke_factory].join()",
+            "function,0",
+        ),
+    ];
+    for (source, expected) in cases {
+        let got = crate::eval_fresh(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(got, expected, "{source}");
+    }
+    let mut engine = Engine::new().expect("engine");
+    let async_src = "var out = ''; globalThis['\\0ks_async_from_sync_create'] = () => 'page'; \
+        class __ks_async_from_sync_proto {} \
+        (async () => { for await (const x of [1, 2]) out += x; })(); 0";
+    assert_eq!(engine.eval_script(async_src).expect("async setup"), "0");
+    assert_eq!(engine.eval_script("out").expect("async out"), "12");
+    #[cfg(feature = "intl")]
+    {
+        let intl_src = "let __ks_intl_number_format = 42, __ks_intl_collator = 42; \
+            [(1234.5).toLocaleString('en'), 'a'.localeCompare('b', 'en')].join('|')";
+        let got = crate::eval_fresh(intl_src).expect("intl");
+        assert_eq!(got, "1,234.5|-1");
+    }
+}

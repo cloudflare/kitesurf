@@ -539,11 +539,11 @@ fn new_target_prototype_getter(
 }
 fn new_target_prototype_getter_value(vm: &mut Vm) -> Value {
     let atom = vm.atoms.intern(PROTOTYPE_GETTER_ATOM);
-    if let Some(binding) = vm.global_binding(atom) {
-        return binding.value;
+    if let Some(getter) = vm.hidden_global(atom) {
+        return getter;
     }
     let getter = vm.register_native(atom, new_target_prototype_getter);
-    vm.declare_global(atom, getter, true);
+    vm.declare_hidden(atom, getter);
     getter
 }
 /// Builds the constructor receiver a native constructor reads `prototype` from.

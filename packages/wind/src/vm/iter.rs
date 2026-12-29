@@ -182,7 +182,7 @@ pub(super) enum StepResult { Done(Value), Yield(Value), Raw(Value) }
 pub(super) enum GenRun { Return(Value), Throw(Value), Error(JsError) }
 pub(super) enum Ran { Suspended, Returned(Value), Thrown(Value) }
 
-pub(super) fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.lookup(name)?; vm.global_binding(atom).map(|b| b.value) }
+pub(super) fn hidden_global(vm: &Vm, name: &str) -> Option<Value> { vm.hidden_global_named(name) }
 pub(super) fn chunk_is_async(vm: &Vm, chunk: ChunkId) -> bool { vm.chunks.get(chunk).and_then(|e| e.flags()).is_some_and(|f| f.has(ChunkFlags::ASYNC)) }
 pub(super) fn chunk_max_regs(vm: &Vm, chunk: ChunkId) -> usize { vm.chunks.get(chunk).and_then(|e| e.as_resident()).map_or(1, |b| usize::from(b.max_regs).max(1)) }
 pub(super) fn bool_value(value: bool) -> Value { if value { Value::TRUE } else { Value::FALSE } }
@@ -226,7 +226,7 @@ fn generator_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId,
         }
         return Ok(own.or(shared));
     }
-    let shared = { let a = vm.atoms.intern(GENERATOR_PROTO_GLOBAL); vm.global_binding(a).and_then(|b| b.value.as_object()) };
+    let shared = hidden_global(vm, GENERATOR_PROTO_GLOBAL).and_then(Value::as_object);
     let value = property::get_property(vm, host, Value::from_object(closure), vm.atom_prototype)?;
     Ok(value.as_object().or(shared))
 }

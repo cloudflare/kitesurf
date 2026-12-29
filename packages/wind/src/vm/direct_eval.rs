@@ -16,6 +16,7 @@ use crate::string::EvalSource;
 use crate::value::{ChunkId, StringId, SymbolId, Value};
 
 use crate::compiler::lazy_store::{EvalLazy, MIN_LAZY_EVAL_SOURCE};
+use crate::module::namespace::is_module_slot;
 use crate::parser::ast::Program;
 use crate::vm::eval_scope::{EvalScope, parse_eval_scope};
 use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
@@ -82,16 +83,31 @@ pub(crate) fn lookup_global(
     host: &mut dyn HostHooks<Vm>,
     atom: Atom,
 ) -> Result<GlobalLookup, JsError> {
+    if vm.uses_hidden_global(atom) {
+        return match vm.hidden_global(atom) {
+            Some(value) => Ok(GlobalLookup::Value(value)),
+            None => Ok(GlobalLookup::Missing),
+        };
+    }
+    lookup_page_global(vm, host, atom)
+}
+
+/// Resolves a global name against page bindings and `globalThis`, ignoring `hidden_globals`.
+/// Indirect data scripts call this so builtin callback frames cannot read internal values.
+#[optimize(size)]
+pub(crate) fn lookup_page_global(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    atom: Atom,
+) -> Result<GlobalLookup, JsError> {
     if let Some(&(ns_atom, prop_atom)) = vm.live_globals.get(&atom) {
-        let Some(namespace) = vm.global_binding(ns_atom).map(|binding| binding.value) else {
+        let Some(namespace) = vm.ordinary_global_binding(ns_atom).map(|b| b.value) else {
             return Ok(GlobalLookup::Missing);
         };
         let value = property::get_property(vm, host, namespace, prop_atom)?;
         return Ok(GlobalLookup::Value(value));
     }
-    if (!vm.is_hidden_global_atom(atom) || vm.hidden_globals_allowed())
-        && let Some(binding) = vm.global_binding(atom)
-    {
+    if let Some(binding) = vm.ordinary_global_binding(atom) {
         return Ok(if binding.defined {
             GlobalLookup::Value(binding.value)
         } else {
@@ -127,10 +143,10 @@ pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
 /// any other, so only the ones after it can be told to be wrong.
 #[optimize(size)]
 pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
-    let marker = vm.global_binding(lexical_marker(atom));
+    let marker = vm.ordinary_global_binding(lexical_marker(atom));
     marker.is_some_and(|marker| marker.value == Value::TRUE)
         && vm
-            .global_binding(atom)
+            .ordinary_global_binding(atom)
             .is_some_and(|binding| binding.defined)
 }
 
@@ -139,19 +155,15 @@ pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
 #[optimize(size)]
 pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
     let marker = lexical_marker(atom);
-    let new = vm.global_binding(marker).is_none();
+    let new = vm.ordinary_global_binding(marker).is_none();
     if new {
-        vm.declare_global(marker, super::bool_value(constant), true);
+        vm.declare_ordinary_global(marker, super::bool_value(constant), true);
     }
     // The name can already be a property of the global object, which the declaration hides. The
     // slot of an import has its value before the module declares it.
-    let hides = new
-        && !vm
-            .atoms
-            .resolve(atom)
-            .is_some_and(crate::module::namespace::is_module_slot);
-    if hides || !vm.global_binding(atom).is_some_and(|b| b.defined) {
-        vm.declare_global(atom, Value::EMPTY, false);
+    let hides = new && !vm.atoms.resolve(atom).is_some_and(is_module_slot);
+    if hides || !vm.ordinary_global_binding(atom).is_some_and(|b| b.defined) {
+        vm.declare_ordinary_global(atom, Value::EMPTY, false);
     }
 }
 
@@ -164,7 +176,7 @@ pub(crate) fn declare_global_var(
     function: bool,
 ) -> Result<(), JsError> {
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
-        if vm.global_binding(atom).is_none_or(|b| !b.defined) {
+        if vm.hidden_global(atom).is_none() {
             vm.declare_hidden(atom, Value::UNDEFINED);
         }
         return Ok(());
@@ -185,7 +197,7 @@ pub(crate) fn declare_global_var(
     if function && let Some(global) = vm.global_object {
         global_declarations::define_function(vm, host, global, atom, flags)?;
     }
-    if vm.global_binding(atom).is_some_and(|b| b.defined) {
+    if vm.ordinary_global_binding(atom).is_some_and(|b| b.defined) {
         return Ok(());
     }
     let mut value = Value::UNDEFINED;
@@ -202,7 +214,7 @@ pub(crate) fn declare_global_var(
             return Err(property::type_error("cannot define global property"));
         }
     }
-    vm.declare_global(atom, value, true);
+    vm.declare_ordinary_global(atom, value, true);
     Ok(())
 }
 /// Stores in a global `let`, `const` or class. Other scripts can name it as well, and only here
@@ -210,7 +222,7 @@ pub(crate) fn declare_global_var(
 #[optimize(size)]
 fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError> {
     if vm
-        .global_binding(atom)
+        .ordinary_global_binding(atom)
         .is_some_and(|binding| binding.defined)
     {
         if is_constant_global(vm, atom) {
@@ -221,39 +233,62 @@ fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError
     }) {
         return Err(tdz_error(vm, atom));
     }
-    vm.declare_global(atom, value, true);
+    vm.declare_ordinary_global(atom, value, true);
     Ok(true)
 }
-#[rustfmt::skip]
 #[optimize(size)]
-pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
-    if is_lexical_global(vm, atom) { return assign_lexical(vm, atom, value); }
+pub(crate) fn assign_global_identifier(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    atom: Atom,
+    value: Value,
+    strict: bool,
+) -> Result<bool, JsError> {
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
         vm.declare_hidden(atom, value);
         return Ok(true);
     }
-    if vm.atoms.resolve(atom).is_some_and(crate::module::namespace::is_module_slot) {
-        vm.declare_global(atom, value, true);
+    assign_page_global_identifier(vm, host, atom, value, strict)
+}
+/// Assigns to a page global binding or `globalThis`, ignoring `hidden_globals`.
+/// Indirect data scripts call this so builtin callback frames cannot overwrite internals.
+#[optimize(size)]
+pub(crate) fn assign_page_global_identifier(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    atom: Atom,
+    value: Value,
+    strict: bool,
+) -> Result<bool, JsError> {
+    if is_lexical_global(vm, atom) {
+        return assign_lexical(vm, atom, value);
+    }
+    if vm.atoms.resolve(atom).is_some_and(is_module_slot) {
+        vm.declare_ordinary_global(atom, value, true);
         return Ok(true);
     }
-    let page_hidden = vm.is_hidden_global_atom(atom);
-    let has_binding = vm.global_binding(atom).is_some() && !page_hidden;
+    let has_binding = vm.ordinary_global_binding(atom).is_some();
     let Some(global) = vm.global_object else {
-        if strict && !has_binding { return Err(not_defined_error(vm, atom)); }
-        if !page_hidden { vm.declare_global(atom, value, true); }
+        if strict && !has_binding {
+            return Err(not_defined_error(vm, atom));
+        }
+        vm.declare_ordinary_global(atom, value, true);
         return Ok(true);
     };
     let target = Value::from_object(global);
     let has_property = property_cold::has_property_full(vm, host, target, atom)?;
-    if strict && !has_binding && !has_property { return Err(not_defined_error(vm, atom)); }
+    if strict && !has_binding && !has_property {
+        return Err(not_defined_error(vm, atom));
+    }
     let written = property::set_property(vm, host, target, atom, value, strict)?;
-    if written && !page_hidden { cache_global_write(vm, atom, value); }
+    if written {
+        cache_global_write(vm, atom, value);
+    }
     Ok(written)
 }
 #[rustfmt::skip]
 #[optimize(size)]
 pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
-    if vm.is_hidden_global_atom(atom) && !vm.hidden_globals_allowed() { return; }
     if !is_lexical_global(vm, atom) { cache_global_write(vm, atom, value); }
 }
 /// Follows a `defineProperty` on the global object. A plain write reports its value, but this can
@@ -262,11 +297,13 @@ pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
 pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom) {
     // A proxy decides for itself what a definition does, and it has no properties to read back.
     let global = vm.global_object == Some(id) && vm.heap.kind_of(id) != ObjectKind::Proxy;
-    if !global || vm.is_hidden_global_atom(atom) || is_lexical_global(vm, atom) {
+    if !global || is_lexical_global(vm, atom) {
         return;
     }
     match property::own_private(vm, id, atom) {
-        Some((flags, value, _)) if !flags.is_accessor() => vm.declare_global(atom, value, true),
+        Some((flags, value, _)) if !flags.is_accessor() => {
+            vm.declare_ordinary_global(atom, value, true);
+        }
         _ => clear_global_identifier(vm, atom),
     }
 }
@@ -284,7 +321,7 @@ fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     if clear {
         clear_global_identifier(vm, atom);
     } else {
-        vm.declare_global(atom, value, true);
+        vm.declare_ordinary_global(atom, value, true);
     }
 }
 #[rustfmt::skip]

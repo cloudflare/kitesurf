@@ -128,11 +128,11 @@ fn assign_global(
 ) -> Result<Value, JsError> {
     let atom = vm.atoms.intern(ident);
     if direct_eval::is_lexical_global(vm, atom)
-        && !vm.global_binding(atom).is_some_and(|b| b.defined)
+        && !vm.ordinary_global_binding(atom).is_some_and(|b| b.defined)
     {
         return Err(direct_eval::tdz_error(vm, atom));
     }
-    direct_eval::assign_global_identifier(vm, host, atom, value, false)?;
+    direct_eval::assign_page_global_identifier(vm, host, atom, value, false)?;
     Ok(value)
 }
 
@@ -144,7 +144,7 @@ fn assign_member(
     value: Value,
 ) -> Result<Value, JsError> {
     let base_atom = vm.atoms.intern(base);
-    let base_val = match direct_eval::lookup_global(vm, host, base_atom)? {
+    let base_val = match direct_eval::lookup_page_global(vm, host, base_atom)? {
         GlobalLookup::Value(found) => found,
         GlobalLookup::Tdz => return Err(direct_eval::tdz_error(vm, base_atom)),
         GlobalLookup::Missing => {
@@ -177,12 +177,12 @@ fn bind_global(
         DeclKind::Var => {
             direct_eval::declare_global_var(vm, host, atom, false)?;
             vm.forget_place(atom);
-            direct_eval::assign_global_identifier(vm, host, atom, value, false)?;
+            direct_eval::assign_page_global_identifier(vm, host, atom, value, false)?;
         }
         DeclKind::Let | DeclKind::Const => {
             direct_eval::declare_global_lexical(vm, atom, kind == DeclKind::Const);
             vm.forget_place(atom);
-            vm.declare_global(atom, value, true);
+            vm.declare_ordinary_global(atom, value, true);
         }
     }
     Ok(())

@@ -143,10 +143,16 @@ pub(crate) struct GlobalCache {
 impl Vm {
     /// Creates or updates a global binding.
     pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
-        if self.is_hidden_global_atom(atom) {
+        if self.is_hidden_global_atom(atom) && self.hidden_globals_allowed() {
             self.hidden_globals.insert(atom, value);
             return;
         }
+        self.declare_ordinary_global(atom, value, defined);
+    }
+
+    /// Writes only to page-visible bindings so property sync and data scripts cannot touch
+    /// `hidden_globals` even when a builtin frame sits on the call stack.
+    pub(crate) fn declare_ordinary_global(&mut self, atom: Atom, value: Value, defined: bool) {
         let fresh = GlobalBinding::new(atom, value, defined);
         if let Some(slot) = self.global_index.get(atom) {
             let binding = &mut self.globals[slot as usize];
@@ -171,6 +177,34 @@ impl Vm {
         self.global_index.insert(atom, slot);
     }
 
+    /// Reads only page-visible bindings so page lookups and declarations never observe
+    /// engine-internal entries stored in `hidden_globals`.
+    pub(crate) fn ordinary_global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
+        let slot = self.global_index.get(atom)?;
+        self.globals.get(slot as usize).copied()
+    }
+
+    /// Reads only `hidden_globals` so page variables of the same name cannot spoof or
+    /// shadow engine-internal values.
+    pub(crate) fn hidden_global(&self, atom: Atom) -> Option<Value> {
+        self.hidden_globals.get(&atom).copied()
+    }
+
+    /// Resolves a hidden global by name without interning a new atom when absent.
+    /// Keeps engine lookups read-only and isolated from page globals of the same name.
+    pub(crate) fn hidden_global_named(&self, name: &str) -> Option<Value> {
+        let atom = self.atoms.lookup(name)?;
+        self.hidden_global(atom)
+    }
+
+    /// Reports whether a bytecode global access resolves against `hidden_globals`.
+    /// `\0ks` is invalid in JS syntax and compiler-only; `__ks` is hidden only in engine code.
+    pub(crate) fn uses_hidden_global(&self, atom: Atom) -> bool {
+        self.atoms.resolve(atom).is_some_and(|name| {
+            name.starts_with("\0ks") || (name.starts_with("__ks") && self.hidden_globals_allowed())
+        })
+    }
+
     /// Removes the binding of `atom`. Other bindings stay where they are, because the code
     /// that has resolved their names would read the wrong ones.
     pub fn remove_binding(&mut self, atom: Atom) {
@@ -193,7 +227,9 @@ impl Vm {
 
     /// Removes a temporary bootstrap global binding.
     pub(crate) fn remove_global(&mut self, atom: Atom) {
-        self.hidden_globals.remove(&atom);
+        if self.hidden_globals_allowed() {
+            self.hidden_globals.remove(&atom);
+        }
         self.remove_binding(atom);
     }
 
@@ -264,7 +300,7 @@ impl Vm {
     /// uninitialized has none yet.
     pub(super) fn slot_to_hold(&self, atom: Atom) -> Option<u16> {
         let cache = &self.global_cache;
-        if cache.by_name || cache.shadowed.contains(&atom) {
+        if cache.by_name || cache.shadowed.contains(&atom) || self.uses_hidden_global(atom) {
             return None;
         }
         let slot = u16::try_from(self.global_index.get(atom)?).ok()?;
@@ -341,7 +377,7 @@ impl Vm {
         };
         self.remove_binding(atom);
         self.global_cache.vacated.remove(&atom);
-        self.declare_global(atom, value, defined);
+        self.declare_ordinary_global(atom, value, defined);
     }
 
     /// Switches global lookups to name resolution for embedders that swap realm tables.
@@ -833,5 +869,19 @@ mod tests {
         let id = text.as_string().expect("string value");
         let result = realm.vm.heap.strings.to_rust_string_lossy(id);
         assert_eq!(result, "6,110,15");
+    }
+
+    #[test]
+    fn page_declarations_do_not_overwrite_hidden_globals() {
+        let mut engine = Engine::new().expect("engine");
+        let atom = engine.realm_mut().vm.intern("__ks_slot_get");
+        let hidden = Value::from_i32(7);
+        engine.realm_mut().vm.declare_hidden(atom, hidden);
+        assert!(!engine.realm().vm.installing_builtins);
+        assert_eq!(
+            run(&mut engine, "let __ks_slot_get = 42; __ks_slot_get"),
+            "42"
+        );
+        assert_eq!(engine.realm().vm.hidden_global(atom), Some(hidden));
     }
 }

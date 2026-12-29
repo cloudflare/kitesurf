@@ -137,15 +137,14 @@ pub(super) fn hidden_value(vm: &Vm, id: ObjectId, slot: &str) -> Option<Value> {
 #[rustfmt::skip] const FALLBACK_SYMBOL_KEY: &str = "\u{0}ks_intl_fallback_symbol";
 #[rustfmt::skip] fn ensure_fallback_symbol(vm: &mut Vm) -> R<SymbolId> {
     let atom = vm.atoms.intern(FALLBACK_SYMBOL_KEY);
-    if let Some(binding) = vm.global_binding(atom) && let Some(symbol) = binding.value.as_symbol() { return Ok(symbol) }
+    if let Some(symbol) = vm.hidden_global(atom).and_then(Value::as_symbol) { return Ok(symbol) }
     let description = sval(vm, "IntlLegacyConstructedSymbol"); vm.root_temp(description);
     let string_id = description.as_string().ok_or_else(|| err(ErrorKind::InternalError, "missing symbol description"))?;
     let symbol = vm.heap.alloc_symbol(Some(string_id), false);
-    vm.declare_global(atom, Value::from_symbol(symbol), true); Ok(symbol)
+    vm.declare_hidden(atom, Value::from_symbol(symbol)); Ok(symbol)
 }
-#[rustfmt::skip] fn legacy_fallback_symbol(vm: &mut Vm) -> Option<SymbolId> {
-    let atom = vm.atoms.intern(FALLBACK_SYMBOL_KEY);
-    vm.global_binding(atom).and_then(|binding| binding.value.as_symbol())
+#[rustfmt::skip] fn legacy_fallback_symbol(vm: &Vm) -> Option<SymbolId> {
+    vm.hidden_global_named(FALLBACK_SYMBOL_KEY).and_then(Value::as_symbol)
 }
 #[rustfmt::skip] pub(super) fn finish_instance(vm: &mut Vm, receiver: Receiver, brand: i32, state: &str) -> R<Value> {
     match receiver {

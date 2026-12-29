@@ -85,7 +85,7 @@ pub(super) fn install(
     {
         let atom = vm.atoms.intern("__ks_intl_number_format");
         let format = v8_to_wind(vm, shared, &format);
-        vm.declare_global(atom, format, true);
+        vm.declare_hidden(atom, format);
     }
     for (class, methods) in LOCALE_METHODS {
         let from = v8_get(&v8_global, class).and_then(|ctor| v8_get(&ctor, "prototype"));

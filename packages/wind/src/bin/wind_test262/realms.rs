@@ -379,7 +379,7 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
         if let Some(binding) = vm.global_binding(thrower) {
             let wrapped = wrap_value(vm, host, id, binding.value, true)?;
             vm.intrinsics.throw_type_error = wrapped.as_object();
-            vm.declare_global(thrower, wrapped, true);
+            vm.declare_hidden(thrower, wrapped);
         }
         install_realm_262(vm, host)
     })();
@@ -654,7 +654,7 @@ fn install_html_dda(vm: &mut Vm) {
     let mut header = vm.heap.header(id);
     header.flags = (header.flags & !FLAG_CTOR) | NON_CONSTRUCTIBLE;
     vm.heap.set_header(id, &header);
-    vm.declare_global(atom, Value::undetectable_object(id), true);
+    vm.declare_hidden(atom, Value::undetectable_object(id));
 }
 #[rustfmt::skip]
 fn detach_array_buffer_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -688,7 +688,7 @@ fn kind_name(kind: ErrorKind) -> &'static str {
 fn install_native(vm: &mut Vm, name: &str, func: NativeFnPtr) {
     let atom = vm.atoms.intern(name);
     let value = vm.register_native(atom, func);
-    vm.declare_global(atom, value, true);
+    vm.declare_hidden(atom, value);
 }
 
 /// Installs `$262` natives and runs the setup script for one test.

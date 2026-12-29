@@ -916,20 +916,19 @@ impl Vm {
 
     /// Looks up a global binding by atom.
     pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
-        if let Some(slot) = self.global_index.get(atom)
-            && let Some(binding) = self.globals.get(slot as usize)
-        {
-            return Some(*binding);
+        if self.is_hidden_global_atom(atom) {
+            return self
+                .hidden_globals
+                .get(&atom)
+                .map(|&value| GlobalBinding::new(atom, value, true));
         }
-        self.hidden_globals
-            .get(&atom)
-            .map(|&value| GlobalBinding::new(atom, value, true))
+        self.ordinary_global_binding(atom)
     }
 
     pub(crate) fn is_hidden_global_atom(&self, atom: Atom) -> bool {
         self.atoms
             .resolve(atom)
-            .is_some_and(|name| name.starts_with("__ks"))
+            .is_some_and(|name| name.starts_with("__ks") || name.starts_with("\0ks"))
     }
 
     pub(crate) fn hidden_globals_allowed(&self) -> bool {
@@ -940,7 +939,7 @@ impl Vm {
                 .is_some_and(|frame| self.chunks.is_builtin(frame.chunk()))
     }
 
-    pub(crate) fn declare_hidden(&mut self, atom: Atom, value: Value) {
+    pub fn declare_hidden(&mut self, atom: Atom, value: Value) {
         self.hidden_globals.insert(atom, value);
     }
 
