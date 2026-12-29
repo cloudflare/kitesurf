@@ -54,6 +54,7 @@ filegroup(
         "//packages/core:__pkg__",
         "//packages/wave-layout:__pkg__",
         "//packages/wave-text:__pkg__",
+        "//tests/pages:__pkg__",
     ],
 )
 

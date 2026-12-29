@@ -79,3 +79,4 @@ packages/engine/test/e2e/.fixtures-dist/
 
 # Triage skill scratch space (.agents/skills/triage).
 /triage/
+tests/pages/archives/

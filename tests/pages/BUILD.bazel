@@ -1,0 +1,22 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library")
+load(":defs.bzl", "page_shards")
+
+js_library(
+    name = "capture",
+    srcs = glob(["lib/*.mjs"]) + ["capture.mjs"],
+)
+
+js_binary(
+    name = "shard",
+    data = [
+        ":capture",
+        "//packages/engine-server:pkg",
+    ],
+    entry_point = "shard.mjs",
+)
+
+# Recordings are other people's pages, so they stay out of git: link the recorder's output here.
+page_shards(
+    name = "pages",
+    archives = glob(["archives/*.page.gz"], allow_empty = True),
+)

@@ -744,3 +744,18 @@ bazelflare_profiles.profile(
         "slots": "1",
     },
 )
+
+chrome_libs = use_repo_rule("//bazel:chrome_libs.bzl", "chrome_libs")
+chrome_libs(name = "chrome_libs", lock = "//tests/pages:chrome-debs.json")
+
+# The Chrome that //tests/pages compares with, fetched only when one of its targets is built.
+http_archive(
+    name = "chrome_headless_shell",
+    build_file_content = """
+filegroup(name = "files", srcs = glob(["**"]), visibility = ["//visibility:public"])
+exports_files(["chrome-headless-shell"])
+""",
+    sha256 = "081f031b2de28ce887e798df58c5fd09d7145ddf36e6a6894b473b5005e59067",
+    strip_prefix = "chrome-headless-shell-linux64",
+    url = "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.113/linux64/chrome-headless-shell-linux64.zip",
+)
