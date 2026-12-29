@@ -4,12 +4,15 @@
 
 //! Interface, overflow, overscroll and scrollbar longhands.
 
-use super::syntax::{comma_repeat, rows, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input};
+use super::syntax::{
+    comma_repeat, parse_part, rows, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input,
+};
 use super::{
-    ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, LENGTH_NON_NEGATIVE, NUMBER_ANY, URL,
+    ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, LENGTH_NON_NEGATIVE, NUMBER_ANY,
+    PERCENT_ANY, URL,
 };
 use crate::computed::bg_filters::{parse_background_images, BgImage};
-use crate::computed::shapes::{split_tokens, Sep as ListSep};
+use crate::computed::shapes::{clip_tokens, function, split_tokens, Sep as ListSep};
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::values::calc::strip_prefix_ci;
@@ -224,6 +227,130 @@ fn margin_trim_block(value: ExtValue) -> Option<ExtValue> {
     }
 }
 
+static DYNAMIC_RANGE_LIMIT_KEYWORDS: Syntax =
+    Syntax::Keywords(&["standard", "no-limit", "constrained"]);
+static DYNAMIC_RANGE_LIMIT: Syntax = Syntax::OneOf(&[
+    DYNAMIC_RANGE_LIMIT_KEYWORDS,
+    Syntax::Custom(parse_range_limit_mix),
+]);
+static OVERLAY: Syntax = Syntax::Keywords(&["none", "auto"]);
+
+/// `dynamic-range-limit-mix()` weights: standard and constrained shares.
+fn parse_mix_weights(
+    text: &str,
+    ctx: &ExtCtx<'_>,
+    pool: &mut StylePool,
+    depth: u16,
+) -> Option<(f32, f32)> {
+    if depth >= ctx.limits.max_nesting_depth {
+        return None;
+    }
+    let (name, args) = function(text)?;
+    if !crate::ascii::eq_ci(name, "dynamic-range-limit-mix") {
+        return None;
+    }
+    let entries = split_tokens(args, ListSep::Comma, ctx.limits, false)?;
+    if entries.is_empty() {
+        return None;
+    }
+    let (mut standard, mut constrained, mut total) = (0.0f32, 0.0f32, 0.0f32);
+    let mut all_zero = true;
+    for entry in entries {
+        let tokens = clip_tokens(entry.trim_ascii(), ctx.limits)?;
+        let [limit, percent] = tokens.as_slice() else {
+            return None;
+        };
+        let (limit, percent) = (*limit, *percent);
+        let (ls, lc) = if crate::ascii::eq_ci(limit, "standard") {
+            (1.0, 0.0)
+        } else if crate::ascii::eq_ci(limit, "constrained") {
+            (0.0, 1.0)
+        } else if crate::ascii::eq_ci(limit, "no-limit") {
+            (0.0, 0.0)
+        } else {
+            parse_mix_weights(limit, ctx, pool, depth + 1)?
+        };
+        let pct = mix_percent(percent, ctx, pool)?;
+        if percent.contains('(') {
+            all_zero = false;
+        } else {
+            if pct < 0.0 || pct > 100.0 {
+                return None;
+            }
+            all_zero &= pct == 0.0;
+        }
+        let fraction = 0.01f32 * pct.clamp(0.0, 100.0);
+        total += fraction;
+        standard += fraction * ls;
+        constrained += fraction * lc;
+    }
+    if all_zero {
+        return None;
+    }
+    if total == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    Some((standard / total, constrained / total))
+}
+
+/// One `<percentage>` argument of the mix, as a computed percentage.
+fn mix_percent(text: &str, ctx: &ExtCtx<'_>, pool: &mut StylePool) -> Option<f32> {
+    let mut input = Input::new(text, ctx.limits)?;
+    let ExtValue::Percent(pct) = parse_part(&PERCENT_ANY, &mut input, pool, ctx)? else {
+        return None;
+    };
+    input.peek().is_none().then_some(pct)
+}
+
+fn parse_range_limit_mix(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let component = input.peek()?;
+    if component.kind() != ComponentKind::Function {
+        return None;
+    }
+    let (standard, constrained) = parse_mix_weights(component.text(), ctx, pool, 0)?;
+    input.next_component()?;
+    Some(range_limit_value(standard, constrained))
+}
+
+/// Chrome serializes the normalized mix as a keyword or its non-zero shares.
+fn range_limit_value(standard: f32, constrained: f32) -> ExtValue {
+    let high = 1.0 - standard - constrained;
+    if standard == 1.0 {
+        return ExtValue::Keyword("standard");
+    }
+    if constrained == 1.0 {
+        return ExtValue::Keyword("constrained");
+    }
+    if high == 1.0 {
+        return ExtValue::Keyword("no-limit");
+    }
+    let shares = [
+        ("standard", standard),
+        ("constrained", constrained),
+        ("no-limit", high),
+    ];
+    let items: Vec<ExtValue> = shares
+        .into_iter()
+        .filter(|(_, weight)| *weight != 0.0)
+        .map(|(name, weight)| ExtValue::List {
+            sep: Sep::Space,
+            items: vec![ExtValue::Keyword(name), ExtValue::Percent(weight * 100.0)]
+                .into_boxed_slice(),
+        })
+        .collect();
+    ExtValue::Func {
+        name: "dynamic-range-limit-mix",
+        args: Box::new(ExtValue::List {
+            sep: Sep::Comma,
+            items: items.into_boxed_slice(),
+        }),
+    }
+}
+
 pub static ROWS: &[ExtRow] = rows! {
     AccentColor => "auto", AUTO_OR_COLOR;
     Appearance => "none", APPEARANCE;
@@ -231,7 +358,7 @@ pub static ROWS: &[ExtRow] = rows! {
     CaretColor => "auto", AUTO_OR_COLOR;
     CaretShape => "auto", Syntax::Keywords(&["auto", "bar", "block", "underscore"]);
     Cursor => "auto", CURSOR;
-    DynamicRangeLimit => "no-limit", Syntax::Keywords(&["standard", "no-limit", "constrained"]);
+    DynamicRangeLimit => "no-limit", DYNAMIC_RANGE_LIMIT;
     FieldSizing => "fixed", Syntax::Keywords(&["fixed", "content"]);
     ForcedColorAdjust => "auto", AUTO_NONE;
     FrameSizing => "auto", Syntax::Keywords(&[
@@ -242,7 +369,7 @@ pub static ROWS: &[ExtRow] = rows! {
     MarginTrim => "none", MARGIN_TRIM;
     MathShift => "normal", Syntax::Keywords(&["normal", "compact"]);
     OverflowClipMargin => "0px", OVERFLOW_CLIP_MARGIN;
-    Overlay => "none", Syntax::Keywords(&["none", "auto"]);
+    Overlay => "none", OVERLAY;
     OverscrollBehaviorX => "auto", OVERSCROLL_BEHAVIOR;
     OverscrollBehaviorY => "auto", OVERSCROLL_BEHAVIOR;
     PageMarginSafety => "none", Syntax::Keywords(&["none", "clamp", "add"]);
@@ -516,6 +643,67 @@ mod tests {
                 Some("constrained"),
             ),
             (PropertyId::DynamicRangeLimit, "constrained-high", None),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard 100%)",
+                Some("standard"),
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(no-limit 50%, standard 50%)",
+                Some("dynamic-range-limit-mix(standard 50%, no-limit 50%)"),
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard 1%, no-limit 2%)",
+                Some("dynamic-range-limit-mix(standard 33.3333%, no-limit 66.6667%)"),
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard 30%, no-limit 20%)",
+                Some("dynamic-range-limit-mix(standard 60%, no-limit 40%)"),
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard 50%, constrained 50%)",
+                Some("dynamic-range-limit-mix(standard 50%, constrained 50%)"),
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard 50%, \
+                 dynamic-range-limit-mix(no-limit 50%, constrained 50%) 50%)",
+                Some("dynamic-range-limit-mix(standard 50%, constrained 25%, no-limit 25%)"),
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard calc(150%), no-limit 0%)",
+                Some("standard"),
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard 0%, no-limit 0%)",
+                None,
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard 150%)",
+                None,
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard -10%)",
+                None,
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix(standard 50% no-limit 50%)",
+                None,
+            ),
+            (
+                PropertyId::DynamicRangeLimit,
+                "dynamic-range-limit-mix()",
+                None,
+            ),
             (PropertyId::FrameSizing, "auto", Some("auto")),
             (
                 PropertyId::FrameSizing,
