@@ -176,7 +176,7 @@ fn failed_image_in_quirks_mode_is_a_square_of_its_one_size() {
 #[test]
 fn failed_load_after_first_layout_becomes_16px() {
     let dom = laid_out("<img id=i src=\"/x.png\">");
-    assert_size(&dom, "#i", [300.0, 150.0], "while loading");
+    assert_size(&dom, "#i", [0.0, 0.0], "while loading");
     assert!(dom.deliver_resource_error(1));
     dom.resolve_layout();
     assert_size(&dom, "#i", [16.0, 16.0], "after failed load");
@@ -289,6 +289,27 @@ fn unfetched_lazy_image_reserves_attribute_box_and_zero_without_sizes() {
     );
     assert_size(&dom, "#d16", [192.0, 108.0], "still unfetched");
     assert_size(&dom, "#d17", [300.0, 0.0], "still unfetched");
+}
+
+#[test]
+fn pending_image_without_both_sizes_has_zero_height() {
+    let dom = laid_out(concat!(
+        "<img id=w src='/slow.png' width=120 alt='some words here'>",
+        "<img id=wh src='/slow2.png' width=120 height=60 alt='some words here'>",
+        "<svg id=icon></svg>",
+        "<canvas id=cv></canvas>",
+    ));
+    assert_size(&dom, "#w", [120.0, 0.0], "pending width only");
+    assert_size(&dom, "#wh", [120.0, 60.0], "pending width and height");
+    assert_size(&dom, "#icon", [300.0, 150.0], "inline svg default");
+    assert_size(&dom, "#cv", [300.0, 150.0], "canvas default");
+    assert!(dom.deliver_resource_error(1));
+    dom.resolve_layout();
+    let failed = rect(&dom, "#w");
+    assert!(
+        (failed[3] - 20.0).abs() < 0.1 && failed[2] > 0.0 && failed[2] < 120.0,
+        "failed image box {failed:?}, want alt text line"
+    );
 }
 
 #[test]
