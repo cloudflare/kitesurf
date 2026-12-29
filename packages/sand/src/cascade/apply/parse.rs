@@ -1332,13 +1332,14 @@ fn lighter_weight(parent: f32) -> f32 {
 }
 
 pub fn generic_family(name: &str) -> Option<GenericFamily> {
-    const GENERICS: [GenericFamily; 6] = [
+    const GENERICS: [GenericFamily; 7] = [
         GenericFamily::Serif,
         GenericFamily::SansSerif,
         GenericFamily::Monospace,
         GenericFamily::Cursive,
         GenericFamily::Fantasy,
         GenericFamily::SystemUi,
+        GenericFamily::Math,
     ];
     find_ci(&GENERICS, GenericFamily::as_str, name)
 }
@@ -1383,8 +1384,9 @@ fn push_family(families: &mut Vec<String>, name: String) {
 /// Canonical CSS text of one named family: bare identifiers, or else a quoted string.
 fn canonical_family_name(name: &str) -> String {
     let reserved = is_forbidden_family_keyword(name)
+        || name.starts_with("--")
         || name.split(' ').all(|word| generic_family(word).is_some());
-    if !reserved && name.split(' ').all(is_valid_family_ident) {
+    if !reserved && is_valid_family_ident(name) {
         return name.to_owned();
     }
     let mut out = String::with_capacity(name.len() + 2);
@@ -1455,7 +1457,7 @@ pub(super) fn parse_font_family(v: &str) -> Option<(Vec<String>, GenericFamily, 
                 continue;
             }
         }
-        if words.iter().all(|w| generic_family(w).is_some()) {
+        if words.is_empty() || (words.len() > 1 && generic_family(&words[0]).is_some()) {
             return None;
         }
         push_family(&mut families, canonical_family_name(&words.join(" ")));
@@ -1982,20 +1984,31 @@ mod tests {
     #[test]
     fn font_family_names_serialize_as_identifiers_or_strings() {
         for (input, expected) in [
-            ("a  b", "a b"),
-            ("inherit x", "inherit x"),
+            ("a  b", "\"a b\""),
+            ("inherit x", "\"inherit x\""),
             ("\"a  b\"", "\"a  b\""),
             ("\"serif serif\"", "\"serif serif\""),
             ("a\\,b", "\"a,b\""),
             ("\\31 a", "\"1a\""),
-            ("\"Foo Bar\"", "Foo Bar"),
+            ("\"Foo Bar\"", "\"Foo Bar\""),
             ("\"Arial\"", "Arial"),
             ("\"serif\"", "\"serif\""),
+            ("math", "math"),
+            ("\"math\"", "\"math\""),
+            ("--foo", "\"--foo\""),
         ] {
             let (names, _, _) = parse_font_family(input).expect(input);
             assert_eq!(names, [expected], "{input}");
         }
-        for input in ["inherit", "1a", "a 1b", "a\\,b 1"] {
+        for input in [
+            "inherit",
+            "1a",
+            "a 1b",
+            "a\\,b 1",
+            "serif foo",
+            "math normal",
+            "default",
+        ] {
             assert!(parse_font_family(input).is_none(), "{input}");
         }
         assert!(!is_valid_counter_ident("revert-rule"));

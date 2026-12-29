@@ -6308,9 +6308,9 @@ mod tests {
     #[test]
     fn font_family_serializes_by_canonical_name_form() {
         let cases = [
-            ("\"Times New Roman\"", "Times New Roman"),
+            ("\"Times New Roman\"", "\"Times New Roman\""),
             ("'Veronica'", "Veronica"),
-            ("Twisty Tie", "Twisty Tie"),
+            ("Twisty Tie", "\"Twisty Tie\""),
             ("'34J'", "\"34J\""),
             ("'1'", "\"1\""),
             ("'21st Century'", "\"21st Century\""),
@@ -6335,17 +6335,17 @@ mod tests {
             ("serif", "serif"),
             (
                 "\"New Century Schoolbook\", serif",
-                "New Century Schoolbook, serif",
+                "\"New Century Schoolbook\", serif",
             ),
             ("'21st Century', fantasy", "\"21st Century\", fantasy"),
             ("\"inherit\", \"serif\"", "\"inherit\", \"serif\""),
             (
                 "Twisty Tie, '34J', \"serif\", Veronica, sans-serif",
-                "Twisty Tie, \"34J\", \"serif\", Veronica, sans-serif",
+                "\"Twisty Tie\", \"34J\", \"serif\", Veronica, sans-serif",
             ),
             (
                 "Arial, sans-serif, \"Apple Color Emoji\"",
-                "Arial, sans-serif, Apple Color Emoji",
+                "Arial, sans-serif, \"Apple Color Emoji\"",
             ),
             ("monospace, monospace", "monospace, monospace"),
             ("\"serif\", serif", "\"serif\", serif"),

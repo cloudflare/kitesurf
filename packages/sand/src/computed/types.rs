@@ -908,7 +908,7 @@ keyword_enum! {
     WordBreak default Normal { Normal => "normal", BreakAll => "break-all", KeepAll => "keep-all", BreakWord => "break-word", AutoPhrase => "auto-phrase", Manual => "manual" };
     OverflowWrap default Normal { Normal => "normal", BreakWord => "break-word", Anywhere => "anywhere" };
     LineBreakMode default Auto { Auto => "auto", Loose => "loose", Normal => "normal", Strict => "strict", Anywhere => "anywhere" };
-    GenericFamily default Serif { Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace", Cursive => "cursive", Fantasy => "fantasy", SystemUi => "system-ui" };
+    GenericFamily default Serif { Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace", Cursive => "cursive", Fantasy => "fantasy", SystemUi => "system-ui", Math => "math" };
     BorderStyle default None { None => "none", Hidden => "hidden", Dotted => "dotted", Dashed => "dashed", Solid => "solid", Double => "double", Groove => "groove", Ridge => "ridge", Inset => "inset", Outset => "outset" };
     Visibility default Visible { Visible => "visible", Hidden => "hidden", Collapse => "collapse" };
     FlexDirection default Row { Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse" };
