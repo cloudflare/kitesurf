@@ -147,7 +147,6 @@ fn longhands_accept(out: &[ExpandedDecl], limits: &StyleLimits) -> bool {
         parse_css_wide(&d.value).is_some() || longhand_accepts(d.property, &d.value, limits)
     })
 }
-/// Receives each longhand of a borrowed shorthand expansion.
 pub(crate) trait BorrowedSink<'a> {
     fn emit(&mut self, property: PropertyId, value: Cow<'a, str>);
 }
@@ -1326,6 +1325,7 @@ const ANIMATION_RANGE_NAMES: &[&str] = &[
     "exit",
     "entry-crossing",
     "exit-crossing",
+    "scroll",
 ];
 
 fn animation_range_end_default(start: &str, allow_auto: bool) -> &str {
@@ -4855,6 +4855,15 @@ mod tests {
         assert_eq!(
             values(AnimationRange, "entry calc(10% + 10px) exit 20px"),
             ["entry calc(10% + 10px)", "exit 20px"]
+        );
+        assert_eq!(values(AnimationRange, "scroll"), ["scroll", "scroll"]);
+        assert_eq!(
+            values(AnimationRange, "contain scroll"),
+            ["contain", "scroll"]
+        );
+        assert_eq!(
+            values(AnimationRange, "scroll 50%"),
+            ["scroll 50%", "scroll"]
         );
         assert!(expanded(AnimationRange, "thing").is_empty());
         assert!(expanded(AnimationRange, "entry 10% extra").is_empty());
