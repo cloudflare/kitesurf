@@ -890,7 +890,14 @@ fn scan_decl_run(
                 let scan_from = skip_plain_css_bytes(bytes, i + 1, limit, &DECL_SPECIAL);
                 let rest = bytes.get(scan_from..limit).unwrap_or(&[]);
                 unit_end = match rest.iter().position(|&c| is_decl_special(c)) {
-                    Some(off) => scan_from + off,
+                    Some(off) => {
+                        let stop = scan_from + off;
+                        if bytes.get(stop) == Some(&b'\\') && is_valid_escape(bytes, stop, hi) {
+                            scan_ident(bytes, stop, hi)
+                        } else {
+                            stop
+                        }
+                    }
                     None => hi,
                 };
             }
@@ -1453,5 +1460,7 @@ mod tests {
         let scan = |src: &[u8]| scan_declaration(src, 0, src.len(), false);
         assert!(!scan(b"--x: (!important").important);
         assert!(scan(b"--x: !important").important);
+        assert!(scan(b"color: red!imp\\6frtant").important);
+        assert!(!scan(b"color: red!imp\\6frtantx").important);
     }
 }
