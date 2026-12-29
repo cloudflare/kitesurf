@@ -71,7 +71,6 @@ import {
   SVG_NS,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
-  MAX_NODE_ANCESTOR_HOPS,
   DOCUMENT_POSITION_PRECEDING,
   DOCUMENT_POSITION_FOLLOWING,
   DOCUMENT_POSITION_CONTAINS,
@@ -2598,8 +2597,7 @@ class DetachedDocument implements Idl.Document {
     try {
       if (otherId === this._hostId) return true;
       let cur = otherId;
-      let safety = 0;
-      while (safety < MAX_NODE_ANCESTOR_HOPS) {
+      while (true) {
         let p;
         try {
           p = dom.parentId(cur);
@@ -2609,7 +2607,6 @@ class DetachedDocument implements Idl.Document {
         if (p < 0 || p === cur) return false;
         if (p === this._hostId) return true;
         cur = p;
-        safety++;
       }
     } catch {}
     return false;

@@ -26,7 +26,6 @@ import {
   DOCUMENT_FRAGMENT_NODE,
   DOCUMENT_NODE,
   ELEMENT_NODE,
-  MAX_NODE_ANCESTOR_HOPS,
   PROCESSING_INSTRUCTION_NODE,
   TEXT_NODE,
 } from "./constants.js";
@@ -244,7 +243,7 @@ export function inScriptlessDocument(node: { _id: number }): boolean {
 export function hostDocument(node: { _id: number }): NodeOwnerDocument | null {
   if (hostIdToDoc.size === 0) return null;
   let id = node._id;
-  for (let hops = 0; hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
+  while (true) {
     const host = hostIdToDoc.get(id);
     if (host) return host;
     let parent: number;
@@ -256,7 +255,6 @@ export function hostDocument(node: { _id: number }): NodeOwnerDocument | null {
     if (parent < 0 || parent === id) return null;
     id = parent;
   }
-  return null;
 }
 export let pageUrl: string = "";
 export let initialCookieString: string = "";

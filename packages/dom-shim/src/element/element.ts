@@ -106,7 +106,6 @@ import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
   MAX_SCROLL_CHAIN_HOPS,
-  MAX_NODE_ANCESTOR_HOPS,
   GET_COMPUTED_STYLE_INTERNAL,
 } from "../constants.js";
 import { asciiLowercase, cssEscape, escapeHtmlText, camelToDash } from "../util/strings.js";
@@ -926,7 +925,7 @@ function resolveXmlFragmentNamespaces(root: NodeBase, includeRoot = false): void
   const undo: Array<[string, string | undefined]> = [];
   const ancestors: Element[] = [];
   let cur: NodeBase | DetachedDocument | null = includeRoot ? root.parentNode : root;
-  for (let hops = 0; cur && hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
+  while (cur) {
     if (isElementNode(cur)) {
       ancestors.push(cur);
       cur = cur.parentNode;

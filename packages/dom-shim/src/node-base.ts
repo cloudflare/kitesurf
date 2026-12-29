@@ -130,7 +130,6 @@ import {
   DOCUMENT_POSITION_CONTAINED_BY,
   DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,
   HTML_NS,
-  MAX_NODE_ANCESTOR_HOPS,
   notSupported,
 } from "./constants.js";
 import { XML_NS, XMLNS_NS } from "./util/validation.js";
@@ -170,7 +169,6 @@ import {
   syncNamedGlobals,
 } from "./window.js";
 
-const MAX_CONNECTED_NODE_ANCESTOR_HOPS = 8192;
 const INSERT_FLAG_WAS_MOVED = 4;
 const INSERT_FLAG_IN_DETACHED_PARENT = 8;
 const REPLACE_NO_PARENT = -2;
@@ -2093,8 +2091,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const otherId: unknown = Reflect.get(Object(other), "_id");
     if (typeof otherId !== "number" || nodeHandle(other) !== dom) return false;
     let cur = otherId;
-    let safety = 0;
-    while (safety < MAX_NODE_ANCESTOR_HOPS) {
+    for (;;) {
       if (cur === this._id) return true;
       let p;
       try {
@@ -2104,9 +2101,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
       if (p < 0 || p === cur) return false;
       cur = p;
-      safety++;
     }
-    return false;
   }
   normalize() {
     const visit = (parent: NodeBase | null) => {
@@ -2943,14 +2938,13 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (isPageNode && dom.isInclusiveAncestor(DOCUMENT_ID, this._id)) return true;
     let n: TreeParent | null = this;
     const seen = new Set<TreeParent>();
-    for (let i = 0; i < MAX_CONNECTED_NODE_ANCESTOR_HOPS; i++) {
+    for (;;) {
       if (!n) return false;
       if (n.nodeType === DOCUMENT_NODE) return true;
       if (seen.has(n)) return false;
       seen.add(n);
       n = n.parentNode || (isShadowRootNode(n) && n.host ? n.host : null);
     }
-    return false;
   }
 }
 const NODE_CONSTANTS = {

@@ -31,8 +31,6 @@ export const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
 export const DEFAULT_VIEWPORT_WIDTH_CSS_PX = 1280;
 export const DEFAULT_VIEWPORT_HEIGHT_CSS_PX = 720;
 
-export const MAX_NODE_ANCESTOR_HOPS = 4096;
-export const MAX_SHADOW_ROOT_HOPS = 64;
 export const MAX_SCROLL_CHAIN_HOPS = 64;
 // The engine's list behind Page.getNavigationHistory has the same limit (cdp/page.ts). Change both
 // together, or the engine drops an entry that the page can still go back to.

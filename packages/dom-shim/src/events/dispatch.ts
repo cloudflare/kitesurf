@@ -45,12 +45,11 @@ import {
 } from "./event.js";
 import { noteListenerRemoved, noteListenerType } from "../transitions.js";
 import { __ks_setEventTrusted, __ks_trustedFlags } from "../trust.js";
-import { HTML_NS, MAX_SHADOW_ROOT_HOPS } from "../constants.js";
+import { HTML_NS } from "../constants.js";
 
 let contentAttrHydrator: ((target: Idl.EventTarget, type: string) => void) | null = null;
 let eventListenerGate: (() => boolean) | null = null;
 const eventsInFlight = new WeakSet<object>();
-const MAX_EVENT_PATH_HOPS = 1024;
 
 let inErrorReportingMode = false;
 
@@ -557,15 +556,13 @@ function isShadowNodeKey(key: EventTargetKey | null): boolean {
 
 function retargetId(aId: number, bKey: EventTargetKey): number {
   let a = aId;
-  let safety = 0;
-  while (safety++ < MAX_SHADOW_ROOT_HOPS) {
+  while (true) {
     const rootA = shadowRootOf(a);
     if (rootA < 0) return a;
     let contains = false;
     if (typeof bKey === "number") {
       let b = bKey;
-      let s2 = 0;
-      while (s2++ < MAX_SHADOW_ROOT_HOPS) {
+      while (true) {
         const rootB = shadowRootOf(b);
         if (rootB < 0) break;
         if (rootB === rootA) {
@@ -588,7 +585,6 @@ function retargetId(aId: number, bKey: EventTargetKey): number {
     if (host < 0) return a;
     a = host;
   }
-  return a;
 }
 
 function nonNodeEntry(key: EventTargetKey, origRelatedId: number): PropagationEntry {
@@ -606,7 +602,7 @@ function nonNodeEntry(key: EventTargetKey, origRelatedId: number): PropagationEn
 function parsedPath(target: Idl.EventTarget, origRelatedId: number): PropagationEntry[] {
   const path: PropagationEntry[] = [];
   let node: unknown = target;
-  while (isObjectKey(node) && path.length < MAX_EVENT_PATH_HOPS) {
+  while (isObjectKey(node)) {
     path.push({ ...nonNodeEntry(node, origRelatedId), target });
     node = Reflect.get(node, "parentNode");
   }
@@ -644,8 +640,7 @@ export function propagationPath(
   ];
   if (targetKey !== stopAtRoot) {
     let cur = flatParentId(targetKey);
-    let safety = 0;
-    while (cur != null && cur >= 0 && safety < MAX_EVENT_PATH_HOPS) {
+    while (cur != null && cur >= 0) {
       // A form's submit/reset event stops before an ancestor form: Chrome leaves the ancestor
       // form and everything above it out of the path, so a nested form's activation cannot run
       // the outer form's handlers. The target form itself is not in this loop.
@@ -666,7 +661,6 @@ export function propagationPath(
       });
       if (cur === stopAtRoot) break;
       cur = flatParentId(cur);
-      safety++;
     }
   }
   // Window is only in the path of a tree that reaches the page document.

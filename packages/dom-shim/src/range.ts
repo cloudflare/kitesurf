@@ -72,9 +72,6 @@ type LiveRangeEntry = RangeBounds<BoundaryNode | null> & {
 // touching ordinary Range objects, which follow their own rescoping rules.
 let selectionRangeEntry: LiveRangeEntry | null = null;
 
-const MAX_COMPOSED_ANCESTOR_HOPS = 4096;
-const MAX_SELECTION_ANCESTOR_HOPS = 1024;
-
 // Weak references let mutation hooks adjust live endpoints without retaining unused ranges.
 const liveRangeRefs = new Set<WeakRef<LiveRangeEntry>>();
 const rangeFinalizer =
@@ -145,8 +142,7 @@ function rootOf(node: BoundaryNode | null | undefined): BoundaryNode | null | un
 // shadow root nested deeper than its own tree root.
 function flatTreeRootOf(node: BoundaryNode | null | undefined): BoundaryNode | null | undefined {
   let cur: BoundaryNode | null | undefined = node;
-  let hops = 0;
-  while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
+  while (cur) {
     const id = "_id" in cur ? cur._id : undefined;
     if (typeof id !== "number" || id < 0) break;
     let slot: NodeBase | null = null;
@@ -1045,8 +1041,7 @@ function isShadowIncludingInclusiveAncestor(
   of: BoundaryNode | null,
 ): boolean {
   let cur: BoundaryNode | null = of;
-  let hops = 0;
-  while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
+  while (cur) {
     if (cur === anc) return true;
     const p = cur.parentNode;
     if (!p && isHostedShadowRoot(cur)) {
@@ -1060,8 +1055,7 @@ function isShadowIncludingInclusiveAncestor(
 
 function selComposedRootIsDocument(node: BoundaryNode | null): boolean {
   let cur: BoundaryNode | null = node;
-  let hops = 0;
-  while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
+  while (cur) {
     if (cur === document) return true;
     const p = cur.parentNode;
     if (!p && isHostedShadowRoot(cur)) {
@@ -1102,8 +1096,7 @@ export function selRescope(
 ): [BoundaryNode, number] | null {
   let cur = node;
   let off = offset;
-  let hops = 0;
-  while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
+  while (cur) {
     const root = composedRootOf(cur);
     if (!isHostedShadowRoot(root)) break;
     let opted = false;
@@ -1184,9 +1177,8 @@ let selectionchangeScheduled = false;
 
 function selEditingHostOf(node: BoundaryNode | null): Element | null {
   let cur = node && !isElementNode(node) ? node.parentNode : node;
-  let hops = 0;
   let host: Element | null = null;
-  while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
+  while (cur) {
     if (isElementNode(cur) && typeof cur.getAttribute === "function") {
       const ce = cur.getAttribute("contenteditable");
       if (ce === "" || ce === "true") host = cur;

@@ -11,10 +11,6 @@ const CAP = 1024;
 const EXTRA = 6;
 
 test("inserted external scripts all load and run", async ({ page }) => {
-  const skipped: string[] = [];
-  page.on("console", (m) => {
-    if (m.text().includes("[ks-inserted-script] budget: skipping")) skipped.push(m.text());
-  });
   await setContent(
     page,
     `<!doctype html><title>t</title><script>
@@ -33,6 +29,5 @@ test("inserted external scripts all load and run", async ({ page }) => {
     { timeout: 90_000 },
     CAP + EXTRA,
   );
-  await expect.poll(() => skipped.length, { timeout: 10_000 }).toBe(0);
   expect(await page.evaluate(() => Reflect.get(globalThis, "__ran"))).toBe(CAP + EXTRA);
 }, 120_000);

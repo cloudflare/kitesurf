@@ -8,7 +8,6 @@ import type * as Idl from "../idl/types.generated.js";
 import { __ks_trustedFlags, __ks_isTrustedGetter } from "../trust.js";
 import { finalizeInterface, idlInterfaceMeta, type IdlInterfaceName } from "../webidl.js";
 import { dom, shadowRootModes } from "../state.js";
-import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
 
 export const EMPTY_ROOT_CHAIN: ReadonlySet<number> = new Set<number>();
 
@@ -17,8 +16,7 @@ export function rootChainOf(nodeId: number): Set<number> {
   const chain = new Set<number>();
   if (nodeId == null || nodeId < 0) return chain;
   let cur = nodeId;
-  let safety = 0;
-  while (safety++ < MAX_SHADOW_ROOT_HOPS) {
+  for (;;) {
     let rootId = -1;
     try {
       rootId = dom.shadowHostId(cur) >= 0 ? cur : dom.containingShadowRootId(cur);

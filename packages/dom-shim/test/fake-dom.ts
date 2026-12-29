@@ -276,7 +276,13 @@ export class FakeDom {
   }
   descendantsOf(id: number): number[] {
     if (this.droppedNodes.has(id)) return [];
-    return this.childIds(id).flatMap((child) => [child, ...this.descendantsOf(child)]);
+    const found: number[] = [];
+    const pending = [...this.childIds(id)].reverse();
+    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+      found.push(next);
+      if (!this.droppedNodes.has(next)) pending.push(...[...this.childIds(next)].reverse());
+    }
+    return found;
   }
   private withShadowTrees(id: number): number[] {
     const below = this.childIds(id);

@@ -15,7 +15,6 @@ import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
 const REL_LOADABLE = /(?:^|\s)(?:stylesheet|preload|modulepreload)(?:\s|$)/i;
-const OBSERVER_ANCESTOR_HOP_LIMIT = 4096;
 
 // Observer delivery is the engine's microtask, not the page's: a queueMicrotask polyfill built on a
 // MutationObserver would otherwise wait on this delivery, which waits on the polyfill.
@@ -350,8 +349,7 @@ function forEachMatchingTransientSource(
 ): void {
   if (transientSourcesByTarget.size === 0) return;
   let cur = targetId;
-  let safety = 0;
-  while (safety <= OBSERVER_ANCESTOR_HOP_LIMIT) {
+  for (;;) {
     const sources = transientSourcesByTarget.get(cur);
     if (sources) for (const source of sources) visit(source);
     let parent;
@@ -362,7 +360,6 @@ function forEachMatchingTransientSource(
     }
     if (parent < 0 || parent === cur) return;
     cur = parent;
-    safety++;
   }
 }
 
