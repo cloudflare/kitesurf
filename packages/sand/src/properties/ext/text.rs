@@ -46,7 +46,6 @@ static TEXT_UNDERLINE_POSITION: FlagSpec = FlagSpec::new(
 .groups(&[0b0011, 0b1100]);
 // Stylo NumberOrAuto<Integer>: integer first, then the auto keyword.
 static HYPHENATE_LIMIT: Syntax = Syntax::OneOf(&[AUTO, INTEGER_ANY]);
-static OVERFLOW_SIDE: Syntax = Syntax::OneOf(&[STR, Syntax::Keywords(&["clip", "ellipsis"])]);
 // Stylo ToCss for GenericHyphenateLimitChars: drop pre and post when they
 // are auto, and drop post when it equals pre.
 fn hyphenate_limit_chars(value: ExtValue) -> Option<ExtValue> {
@@ -107,8 +106,8 @@ static RUBY_POSITION: Syntax = Syntax::Map(
 // The percentage pref is off in the servo build, so endpoints are lengths only.
 static TEXT_DECORATION_INSET: Syntax = Syntax::OneOf(&[AUTO, Syntax::PairDedup(&LENGTH_ANY)]);
 
-// Stylo TextOverflow ToCss: one side is logical and prints as one keyword.
-static TEXT_OVERFLOW: Syntax = Syntax::Pair(&OVERFLOW_SIDE);
+// TextOverflow takes one side: clip, ellipsis or a string.
+static TEXT_OVERFLOW: Syntax = Syntax::OneOf(&[STR, Syntax::Keywords(&["clip", "ellipsis"])]);
 
 // Stylo TextTransform bitflags; none and math-auto are the single keywords.
 static TEXT_TRANSFORM: FlagSpec = FlagSpec::new(
@@ -597,16 +596,8 @@ mod tests {
                 "\"marker string\"",
                 Some("\"marker string\""),
             ),
-            (
-                PropertyId::TextOverflow,
-                "clip ellipsis",
-                Some("clip ellipsis"),
-            ),
-            (
-                PropertyId::TextOverflow,
-                "ellipsis clip",
-                Some("ellipsis clip"),
-            ),
+            (PropertyId::TextOverflow, "clip ellipsis", None),
+            (PropertyId::TextOverflow, "ellipsis clip", None),
             (PropertyId::TextOverflow, "auto", None),
             (PropertyId::TextOverflow, "none", None),
             (PropertyId::TextRendering, "auto", Some("auto")),
