@@ -998,11 +998,11 @@ fn write_head(head: &mut String, interp: &InterpMethod, stops: &[GradientStop]) 
     }
 }
 
-fn fmt_stop_pos(position: StopPos) -> String {
+fn fmt_stop_pos(position: StopPos, pool: &StylePool) -> String {
     match position {
         StopPos::Lp(lp) => {
             let mut out = String::new();
-            write_lp(lp, &mut out);
+            write_length(pool, lp, &mut out);
             out
         }
         StopPos::Angle(deg) => fmt_num_suffix(deg, "deg"),
@@ -1015,12 +1015,12 @@ fn fmt_stops(stops: &[GradientStop], current: ColorRef, pool: &StylePool) -> Str
         .map(|stop| {
             let mut out = String::new();
             match stop {
-                GradientStop::Hint(position) => out.push_str(&fmt_stop_pos(*position)),
+                GradientStop::Hint(position) => out.push_str(&fmt_stop_pos(*position, pool)),
                 GradientStop::Stop { color, position } => {
                     write_stop_color(*color, Some(current), pool, &mut out);
                     if let Some(position) = position {
                         out.push(' ');
-                        out.push_str(&fmt_stop_pos(*position));
+                        out.push_str(&fmt_stop_pos(*position, pool));
                     }
                 }
             }

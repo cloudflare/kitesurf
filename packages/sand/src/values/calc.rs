@@ -669,6 +669,16 @@ pub fn parse_length_or_pct_tree_with(
     parse_length_or_pct_tree_at_depth(input, ctx, limits, anchors, 0)
 }
 
+/// Parse a length or percentage at a caller depth, keeping undecided trees.
+pub(crate) fn parse_length_or_pct_tree_depth(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    depth: usize,
+) -> Option<CalcLength> {
+    parse_length_or_pct_tree_at_depth(input, ctx, limits, AnchorFunctions::default(), depth)
+}
+
 fn parse_length_or_pct_tree_at_depth(
     input: &str,
     ctx: &EvalContext,

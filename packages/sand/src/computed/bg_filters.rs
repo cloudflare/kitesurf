@@ -4,7 +4,7 @@
 
 //! Parsers and writers for CSS filter lists and background images.
 
-use super::serialize::write_lp;
+use super::serialize::write_length;
 use super::shapes::{
     function, parse_angle_deg, parse_angle_deg_at_depth, parse_px_length, parse_px_nonneg,
     parse_px_nonneg_at_depth, parse_url, single_arg, split_tokens, RaySize, Sep,
@@ -17,8 +17,8 @@ use crate::properties::ext::syntax::{closer_delim, opener_closer};
 use crate::properties::ext::value::serialize_string;
 use crate::syntax::TokenKind;
 use crate::values::calc::{
-    eval_number_or_percentage, parse_length_or_pct_at_depth, strip_prefix_ci, EvalContext,
-    ResolvedLengthPct,
+    calc_length_to_length_pct, eval_number_or_percentage, parse_length_or_pct_tree_depth,
+    strip_prefix_ci, CalcNode, EvalContext,
 };
 use crate::values::color::serialize::push_f32_css;
 use crate::values::color::{
@@ -381,17 +381,20 @@ fn drop_shadow(args: &str, env: &Env, pool: &mut StylePool) -> Option<FilterOp> 
         color,
     })
 }
-fn length(token: &str, env: &Env) -> Option<LengthPct> {
+fn length(token: &str, env: &Env, pool: &mut StylePool) -> Option<LengthPct> {
     let s = token.trim_ascii();
     if s == "0" || s == "-0" {
         return Some(LengthPct::Px(0.0));
     }
-    Some(LengthPct::from(parse_length_or_pct_at_depth(
-        s,
-        env.0,
-        env.2,
-        usize::from(env.3),
-    )?))
+    let value = parse_length_or_pct_tree_depth(s, env.0, env.2, usize::from(env.3))?;
+    calc_length_to_length_pct(value, pool, false)
+}
+
+fn is_length_token(token: &str, env: &Env) -> bool {
+    let s = token.trim_ascii();
+    s == "0"
+        || s == "-0"
+        || parse_length_or_pct_tree_depth(s, env.0, env.2, usize::from(env.3)).is_some()
 }
 #[cold]
 #[inline(never)]
@@ -712,7 +715,7 @@ struct GradientHead {
     from_deg: f32,
     prelude: String,
 }
-type PrefixFn = fn(&str, &Env) -> Option<(GradientHead, Option<InterpMethod>)>;
+type PrefixFn = fn(&str, &Env, &mut StylePool) -> Option<(GradientHead, Option<InterpMethod>)>;
 struct GradientSpec {
     name: &'static str,
     kind: GradientKind,
@@ -753,7 +756,7 @@ fn gradient(
         .find(|spec| crate::ascii::eq_ci(kind, spec.name))?;
     let parts = split_tokens(args, Sep::Comma, env.2, true)?;
     let first = *parts.first()?;
-    let (head, interp, rest) = match (spec.prefix)(first, env) {
+    let (head, interp, rest) = match (spec.prefix)(first, env, pool) {
         Some((head, interp)) => (head, interp, parts.get(1..)?),
         None => (
             GradientHead {
@@ -813,7 +816,7 @@ fn gradient_items(
         let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
         let first = *tokens.first()?;
         if seen_stop && tokens.len() == 1 {
-            if let Some(position) = stop_position(first, conic, env) {
+            if let Some(position) = stop_position(first, conic, env, pool) {
                 items.push(GradientStop::Hint(position));
                 seen_stop = false;
                 continue;
@@ -822,10 +825,10 @@ fn gradient_items(
         let color = stop_color(first, env, pool)?;
         let position = match tokens.len() {
             1 => None,
-            2 => Some(stop_position(tokens.get(1).copied()?, conic, env)?),
+            2 => Some(stop_position(tokens.get(1).copied()?, conic, env, pool)?),
             3 => {
-                let first = stop_position(tokens.get(1).copied()?, conic, env)?;
-                let second = stop_position(tokens.get(2).copied()?, conic, env)?;
+                let first = stop_position(tokens.get(1).copied()?, conic, env, pool)?;
+                let second = stop_position(tokens.get(2).copied()?, conic, env, pool)?;
                 items.push(GradientStop::Stop {
                     color,
                     position: Some(first),
@@ -855,14 +858,14 @@ fn stop_color(token: &str, env: &Env, pool: &mut StylePool) -> Option<Option<Col
         },
     )
 }
-fn stop_position(token: &str, conic: bool, env: &Env) -> Option<StopPos> {
+fn stop_position(token: &str, conic: bool, env: &Env, pool: &mut StylePool) -> Option<StopPos> {
     if !conic {
-        return length(token, env).map(StopPos::Lp);
+        return length(token, env, pool).map(StopPos::Lp);
     }
     if let Some(deg) = parse_angle_deg_at_depth(token, env.0, env.2, usize::from(env.3)) {
         return Some(StopPos::Angle(deg));
     }
-    match length(token, env)? {
+    match length(token, env, pool)? {
         LengthPct::Pct(pct) => Some(StopPos::Lp(LengthPct::Pct(pct))),
         _ => None,
     }
@@ -907,14 +910,20 @@ fn finish_prefix(
     }
     (!tokens.is_empty() && idx == tokens.len()).then_some((head, interp))
 }
-fn append_at_position(tokens: &[&str], idx: &mut usize, env: &Env, prelude: &mut String) -> bool {
+fn append_at_position(
+    tokens: &[&str],
+    idx: &mut usize,
+    env: &Env,
+    prelude: &mut String,
+    pool: &mut StylePool,
+) -> bool {
     let Some(next) = at_position_end(tokens, *idx, env) else {
         return false;
     };
     let Some(slice) = tokens.get(*idx + 1..next) else {
         return false;
     };
-    let Some(pos) = format_at_position(slice, env) else {
+    let Some(pos) = format_at_position(slice, env, pool) else {
         return false;
     };
     if !pos.is_empty() {
@@ -928,7 +937,11 @@ fn append_at_position(tokens: &[&str], idx: &mut usize, env: &Env, prelude: &mut
 }
 #[cold]
 #[inline(never)]
-fn linear_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMethod>)> {
+fn linear_prefix(
+    part: &str,
+    env: &Env,
+    _pool: &mut StylePool,
+) -> Option<(GradientHead, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     let mut idx = 0usize;
     let interp = interp_at(&tokens, &mut idx);
@@ -1001,18 +1014,22 @@ fn corner_dir(a: &str, b: &str) -> Option<SideDir> {
 }
 #[cold]
 #[inline(never)]
-fn radial_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMethod>)> {
+fn radial_prefix(
+    part: &str,
+    env: &Env,
+    pool: &mut StylePool,
+) -> Option<(GradientHead, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     let mut idx = 0usize;
     let interp = interp_at(&tokens, &mut idx);
     let mut has = false;
     let mut prelude = String::new();
-    if let Some(next) = ending_shape_end(&tokens, idx, env) {
-        prelude = format_ending_shape(tokens.get(idx..next)?, env);
+    if let Some(next) = ending_shape_end(&tokens, idx, env, pool) {
+        prelude = format_ending_shape(tokens.get(idx..next)?, env, pool);
         idx = next;
         has = true;
     }
-    has |= append_at_position(&tokens, &mut idx, env, &mut prelude);
+    has |= append_at_position(&tokens, &mut idx, env, &mut prelude, pool);
     let head = GradientHead {
         dir: LineDir::Angle(0.0),
         from_deg: 0.0,
@@ -1022,7 +1039,11 @@ fn radial_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMe
 }
 #[cold]
 #[inline(never)]
-fn conic_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMethod>)> {
+fn conic_prefix(
+    part: &str,
+    env: &Env,
+    pool: &mut StylePool,
+) -> Option<(GradientHead, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     let mut idx = 0usize;
     let interp = interp_at(&tokens, &mut idx);
@@ -1036,7 +1057,7 @@ fn conic_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMet
         idx += 2;
         has = true;
     }
-    has |= append_at_position(&tokens, &mut idx, env, &mut pos);
+    has |= append_at_position(&tokens, &mut idx, env, &mut pos, pool);
     let head = GradientHead {
         dir: LineDir::Angle(0.0),
         from_deg: from,
@@ -1059,37 +1080,28 @@ fn push_url(out: &mut String, url: &str) {
     serialize_string(url, out);
     out.push(')');
 }
-fn push_resolved_lp(out: &mut String, lp: ResolvedLengthPct, clamp_nonneg: bool) {
-    match lp {
-        ResolvedLengthPct::Px(px) => {
-            let v = if clamp_nonneg { px.max(0.0) } else { px };
-            push_num(out, v);
-            out.push_str("px");
+fn push_radial_lp(out: &mut String, lp: LengthPct, pool: &mut StylePool) {
+    let lp = match lp {
+        LengthPct::Px(v) => LengthPct::Px(v.max(0.0)),
+        LengthPct::Pct(v) => LengthPct::Pct(v.max(0.0)),
+        LengthPct::Expr(id) => {
+            let node = pool.calc_expr(id).clone().non_negative();
+            LengthPct::Expr(pool.intern_calc_expr(node))
         }
-        ResolvedLengthPct::Pct(pct) => {
-            let v = if clamp_nonneg { pct.max(0.0) } else { pct };
-            push_num(out, v);
-            out.push('%');
-        }
-        ResolvedLengthPct::Calc { px, pct } => {
-            out.push_str("calc(");
-            push_num(out, pct);
-            out.push_str("% + ");
-            push_num(out, px);
-            out.push_str("px)");
-        }
-    }
+        other => other,
+    };
+    write_length(pool, lp, out);
 }
 #[cold]
 #[inline(never)]
-fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
+fn format_ending_shape(tokens: &[&str], env: &Env, pool: &mut StylePool) -> String {
     let (mut circle, mut extent, mut sizes) = (false, None, Vec::new());
     for &t in tokens {
         if is_shape(t) {
             circle = crate::ascii::eq_ci(t, "circle");
         } else if is_extent(t) {
             extent = Some(t);
-        } else if let Some(lp) = parse_length_or_pct_at_depth(t, env.0, env.2, usize::from(env.3)) {
+        } else if let Some(lp) = length(t, env, pool) {
             sizes.push(lp);
         }
     }
@@ -1099,7 +1111,7 @@ fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
             if index > 0 {
                 out.push(' ');
             }
-            push_resolved_lp(&mut out, *lp, true);
+            push_radial_lp(&mut out, *lp, pool);
         }
         return out;
     }
@@ -1132,29 +1144,41 @@ fn side_end(token: &str, horizontal: bool) -> Option<bool> {
         _ => None,
     }
 }
-fn take_lp(tokens: &[&str], i: &mut usize, env: &Env) -> Option<LengthPct> {
-    let value = length(tokens.get(*i)?, env)?;
+fn take_lp(tokens: &[&str], i: &mut usize, env: &Env, pool: &mut StylePool) -> Option<LengthPct> {
+    let value = length(tokens.get(*i)?, env, pool)?;
     *i += 1;
     Some(value)
 }
-fn parse_side_val(tokens: &[&str], i: &mut usize, env: &Env, horizontal: bool) -> Option<PosVal> {
+fn parse_side_val(
+    tokens: &[&str],
+    i: &mut usize,
+    env: &Env,
+    horizontal: bool,
+    pool: &mut StylePool,
+) -> Option<PosVal> {
     let end = side_end(tokens.get(*i)?, horizontal)?;
     *i += 1;
-    Some(PosVal::Side(end, take_lp(tokens, i, env)))
+    Some(PosVal::Side(end, take_lp(tokens, i, env, pool)))
 }
-fn parse_pos_val(tokens: &[&str], i: &mut usize, env: &Env, horizontal: bool) -> Option<PosVal> {
+fn parse_pos_val(
+    tokens: &[&str],
+    i: &mut usize,
+    env: &Env,
+    horizontal: bool,
+    pool: &mut StylePool,
+) -> Option<PosVal> {
     let token = *tokens.get(*i)?;
     if crate::ascii::eq_ci(token, "center") {
         *i += 1;
         return Some(PosVal::Center);
     }
-    if let Some(value) = length(token, env) {
+    if let Some(value) = length(token, env, pool) {
         *i += 1;
         return Some(PosVal::Len(value));
     }
-    parse_side_val(tokens, i, env, horizontal)
+    parse_side_val(tokens, i, env, horizontal, pool)
 }
-fn hundred_minus(value: LengthPct) -> LengthPct {
+fn hundred_minus(value: LengthPct, pool: &mut StylePool) -> LengthPct {
     match value {
         LengthPct::Px(px) => LengthPct::Calc {
             px: -px,
@@ -1171,33 +1195,50 @@ fn hundred_minus(value: LengthPct) -> LengthPct {
                 LengthPct::Calc { px, pct }
             }
         }
-        LengthPct::Expr(_) => value,
+        LengthPct::Expr(id) => {
+            let child = pool.calc_expr(id).clone();
+            let node = CalcNode::Sum(vec![
+                CalcNode::Linear {
+                    px: 0.0,
+                    pct: 100.0,
+                },
+                CalcNode::Scale {
+                    factor: -1.0,
+                    child: Box::new(child),
+                },
+            ]);
+            LengthPct::Expr(pool.intern_calc_expr(node))
+        }
     }
 }
-fn pos_val_axis(value: PosVal) -> LengthPct {
+fn pos_val_axis(value: PosVal, pool: &mut StylePool) -> LengthPct {
     match value {
         PosVal::Center => LengthPct::Pct(50.0),
         PosVal::Len(v) => v,
         PosVal::Side(false, None) => LengthPct::Pct(0.0),
         PosVal::Side(true, None) => LengthPct::Pct(100.0),
         PosVal::Side(false, Some(v)) => v,
-        PosVal::Side(true, Some(v)) => hundred_minus(v),
+        PosVal::Side(true, Some(v)) => hundred_minus(v, pool),
     }
 }
 /// One computed axis pair of a gradient `at` position, as `background-position` computes it.
 #[cold]
 #[inline(never)]
-fn position_pair(tokens: &[&str], env: &Env) -> Option<(LengthPct, LengthPct)> {
+fn position_pair(
+    tokens: &[&str],
+    env: &Env,
+    pool: &mut StylePool,
+) -> Option<(LengthPct, LengthPct)> {
     let mut i = 0usize;
-    let (x, y) = match parse_pos_val(tokens, &mut i, env, true) {
+    let (x, y) = match parse_pos_val(tokens, &mut i, env, true, pool) {
         Some(PosVal::Center) => {
             let save = i;
-            if let Some(second) = parse_pos_val(tokens, &mut i, env, false) {
+            if let Some(second) = parse_pos_val(tokens, &mut i, env, false, pool) {
                 (PosVal::Center, second)
             } else {
                 i = save;
                 (
-                    parse_pos_val(tokens, &mut i, env, true).unwrap_or(PosVal::Center),
+                    parse_pos_val(tokens, &mut i, env, true, pool).unwrap_or(PosVal::Center),
                     PosVal::Center,
                 )
             }
@@ -1207,7 +1248,7 @@ fn position_pair(tokens: &[&str], env: &Env) -> Option<(LengthPct, LengthPct)> {
             if tok_is(tokens, i, "center") {
                 i += 1;
                 (PosVal::Side(end, offset), PosVal::Center)
-            } else if let Some(y_side) = parse_side_val(tokens, &mut i, env, false) {
+            } else if let Some(y_side) = parse_side_val(tokens, &mut i, env, false, pool) {
                 (PosVal::Side(end, offset), y_side)
             } else {
                 i = save;
@@ -1219,11 +1260,11 @@ fn position_pair(tokens: &[&str], env: &Env) -> Option<(LengthPct, LengthPct)> {
         }
         Some(PosVal::Len(value)) => {
             let save = i;
-            if let Some(y_side) = parse_side_val(tokens, &mut i, env, false) {
+            if let Some(y_side) = parse_side_val(tokens, &mut i, env, false, pool) {
                 (PosVal::Len(value), y_side)
             } else {
                 i = save;
-                if let Some(y) = take_lp(tokens, &mut i, env) {
+                if let Some(y) = take_lp(tokens, &mut i, env, pool) {
                     (PosVal::Len(value), PosVal::Len(y))
                 } else {
                     if tok_is(tokens, i, "center") {
@@ -1238,11 +1279,11 @@ fn position_pair(tokens: &[&str], env: &Env) -> Option<(LengthPct, LengthPct)> {
             let y_end = side_end(tokens.first()?, false)?;
             i += 1;
             let save = i;
-            let y_lp = take_lp(tokens, &mut i, env);
+            let y_lp = take_lp(tokens, &mut i, env, pool);
             if let Some(x_end) = tokens.get(i).and_then(|t| side_end(t, true)) {
                 i += 1;
                 (
-                    PosVal::Side(x_end, take_lp(tokens, &mut i, env)),
+                    PosVal::Side(x_end, take_lp(tokens, &mut i, env, pool)),
                     PosVal::Side(y_end, y_lp),
                 )
             } else if tok_is(tokens, i, "center") {
@@ -1254,20 +1295,20 @@ fn position_pair(tokens: &[&str], env: &Env) -> Option<(LengthPct, LengthPct)> {
             }
         }
     };
-    (i == tokens.len()).then_some((pos_val_axis(x), pos_val_axis(y)))
+    (i == tokens.len()).then_some((pos_val_axis(x, pool), pos_val_axis(y, pool)))
 }
 #[cold]
 #[inline(never)]
-fn format_at_position(tokens: &[&str], env: &Env) -> Option<String> {
-    let (x, y) = position_pair(tokens, env)?;
+fn format_at_position(tokens: &[&str], env: &Env, pool: &mut StylePool) -> Option<String> {
+    let (x, y) = position_pair(tokens, env, pool)?;
     if x == LengthPct::Pct(50.0) && y == LengthPct::Pct(50.0) {
         return Some(String::new());
     }
     let mut out = String::with_capacity(24);
     out.push_str("at ");
-    write_lp(x, &mut out);
+    write_length(pool, x, &mut out);
     out.push(' ');
-    write_lp(y, &mut out);
+    write_length(pool, y, &mut out);
     Some(out)
 }
 fn is_extent(token: &str) -> bool {
@@ -1281,8 +1322,8 @@ fn is_extent(token: &str) -> bool {
         )
     )
 }
-fn nonneg_lp(token: &str, env: &Env) -> Option<LengthPct> {
-    let value = length(token, env)?;
+fn nonneg_lp(token: &str, env: &Env, pool: &mut StylePool) -> Option<LengthPct> {
+    let value = length(token, env, pool)?;
     let negative = matches!(value, LengthPct::Px(v) | LengthPct::Pct(v) if v < 0.0);
     (!negative || token.contains('(')).then_some(value)
 }
@@ -1294,7 +1335,12 @@ fn is_shape(token: &str) -> bool {
 }
 #[cold]
 #[inline(never)]
-fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
+fn ending_shape_end(
+    tokens: &[&str],
+    start: usize,
+    env: &Env,
+    pool: &mut StylePool,
+) -> Option<usize> {
     let tok = *tokens.get(start)?;
     let mut i = start;
     if is_extent(tok) {
@@ -1315,8 +1361,8 @@ fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
             );
         }
         if i + 1 < tokens.len()
-            && nonneg_lp(next, env).is_some()
-            && nonneg_lp(tok_at(tokens, i + 1), env).is_some()
+            && nonneg_lp(next, env, pool).is_some()
+            && nonneg_lp(tok_at(tokens, i + 1), env, pool).is_some()
         {
             return Some(i + 2);
         }
@@ -1325,30 +1371,30 @@ fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
     if parse_px_nonneg_at_depth(tok, env.0, env.2, usize::from(env.3)).is_some() {
         i += 1;
         let next = tok_at(tokens, i);
-        if nonneg_lp(next, env).is_some() {
+        if nonneg_lp(next, env, pool).is_some() {
             i += 1;
             return Some(i + usize::from(crate::ascii::eq_ci(tok_at(tokens, i), "ellipse")));
         }
         if crate::ascii::eq_ci(next, "ellipse")
             && tokens
                 .get(i + 1)
-                .is_some_and(|t| nonneg_lp(t, env).is_some())
+                .is_some_and(|t| nonneg_lp(t, env, pool).is_some())
         {
             return Some(i + 2);
         }
         return Some(i + usize::from(crate::ascii::eq_ci(next, "circle")));
     }
-    if !matches!(nonneg_lp(tok, env), Some(LengthPct::Pct(_))) {
+    if !matches!(nonneg_lp(tok, env, pool), Some(LengthPct::Pct(_))) {
         return None;
     }
     i += 1;
     let y = *tokens.get(i)?;
-    if nonneg_lp(y, env).is_some() {
+    if nonneg_lp(y, env, pool).is_some() {
         i += 1;
         return Some(i + usize::from(crate::ascii::eq_ci(tok_at(tokens, i), "ellipse")));
     }
     if crate::ascii::eq_ci(y, "ellipse") {
-        nonneg_lp(tokens.get(i + 1)?, env)?;
+        nonneg_lp(tokens.get(i + 1)?, env, pool)?;
         return Some(i + 2);
     }
     None
@@ -1366,7 +1412,7 @@ fn pos_kind(token: &str, env: &Env) -> PosKind {
     if crate::ascii::eq_ci(token, "center") {
         return PosKind::Center;
     }
-    if length(token, env).is_some() {
+    if is_length_token(token, env) {
         return PosKind::Len;
     }
     if is_horiz(token) {
@@ -1541,6 +1587,8 @@ mod tests {
     fn gradients_reject_conic_lengths_and_keep_one_stop() {
         assert_eq!(images("conic-gradient(red 10px, blue 20px)"), None);
         assert!(images("linear-gradient(red)").is_some());
+        assert!(images("linear-gradient(red min(10px, 50%), blue)").is_some());
+        assert!(images("radial-gradient(circle at min(10px, 50%) 20px, red, blue)").is_some());
     }
 
     #[test]
