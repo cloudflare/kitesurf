@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use super::SelectorFeatureFlags as Flags;
 use crate::dom::{DomView, ElementState, TestDom};
 use crate::limits::StyleLimits;
 
@@ -325,11 +326,11 @@ fn features_and_limits() {
     assert!(features.states.contains(ElementState::HOVER));
     assert!(features.uses_structural);
     assert!(!features.uses_has);
-    assert!(selector.flags.has_attrs);
-    assert!(selector.flags.states.contains(ElementState::HOVER));
-    assert!(selector.flags.uses_structural);
-    assert!(!selector.flags.uses_has);
-    assert!(compile("div:has(.x)").flags.uses_has);
+    assert!(selector.flags.contains(Flags::HAS_ATTRS));
+    assert!(selector.required_states.contains(ElementState::HOVER));
+    assert!(selector.flags.contains(Flags::USES_STRUCTURAL));
+    assert!(!selector.flags.contains(Flags::USES_HAS));
+    assert!(compile("div:has(.x)").flags.contains(Flags::USES_HAS));
     let deep = format!("{}div{}", ":is(".repeat(140), ")".repeat(140));
     assert_eq!(
         parse_selector_list(&deep, &StyleLimits::default()).unwrap_err(),
@@ -373,9 +374,9 @@ fn selector_name_walkers_reach_nested_lists() {
     assert_eq!(features.ids, ids);
     assert!(features.uses_has);
     assert!(features.uses_structural);
-    assert!(selector.flags.has_attrs);
-    assert!(selector.flags.uses_has);
-    assert!(selector.flags.uses_structural);
+    assert!(selector.flags.contains(Flags::HAS_ATTRS));
+    assert!(selector.flags.contains(Flags::USES_HAS));
+    assert!(selector.flags.contains(Flags::USES_STRUCTURAL));
 }
 
 #[test]

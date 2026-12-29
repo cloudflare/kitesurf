@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::*;
+use super::{*, SelectorFeatureFlags as Flags};
 use crate::limits::StyleLimits;
 use super::matcher::ops_refer_to_scope;
 use crate::properties::{packed_find_ci, packed_names, packed_values};
@@ -351,9 +351,10 @@ fn finish_selector(parsed: ParsedSelector, nesting: Option<&NestingParent>) -> C
     walk.want_ancestor = false;
     let summary = analyze(&ops, &mut walk);
     if walk.chains >= 2 {
-        walk.flags.needs_memo = true;
+        walk.flags.set(SelectorFeatureFlags::NEEDS_MEMO);
     }
-    walk.flags.refers_to_scope = ops_refer_to_scope(&ops);
+    walk.flags
+        .set_if(Flags::REFERS_TO_SCOPE, ops_refer_to_scope(&ops));
     let ops = ops.into_boxed_slice();
     CompiledSelector {
         rightmost_op: summary.rightmost_index,
@@ -1881,13 +1882,7 @@ impl Walk {
     }
 
     fn merge_nesting(&mut self) {
-        let flags = self.nesting_flags;
-        self.flags.states = self.flags.states.union(flags.states);
-        self.flags.has_attrs |= flags.has_attrs;
-        self.flags.uses_structural |= flags.uses_structural;
-        self.flags.uses_has |= flags.uses_has;
-        self.flags.needs_memo |= flags.needs_memo;
-        self.flags.has_branch_masks |= flags.has_branch_masks;
+        self.flags.set(self.nesting_flags);
         self.chains = self.chains.saturating_add(self.nesting_chains).min(2);
     }
 
@@ -1951,13 +1946,7 @@ impl NestingParent {
                 summary.bloom[0] &= sum.bloom[0];
                 summary.bloom[1] &= sum.bloom[1];
             }
-            let inner = walk.flags;
-            flags.states = flags.states.union(inner.states);
-            flags.has_attrs |= inner.has_attrs;
-            flags.uses_structural |= inner.uses_structural;
-            flags.uses_has |= inner.uses_has;
-            flags.needs_memo |= inner.needs_memo;
-            flags.has_branch_masks |= inner.has_branch_masks;
+            flags.set(walk.flags);
             chains = chains.saturating_add(walk.chains).min(2);
         }
         Self {
@@ -2063,7 +2052,7 @@ fn analyze(ops: &[SelectorOp], walk: &mut Walk) -> Summary {
                 update_rightmost(&mut sum, op, index, subject);
             }
             SelectorOp::Attr(attr) => {
-                walk.flags.has_attrs = true;
+                walk.flags.set(SelectorFeatureFlags::HAS_ATTRS);
                 set_mask_bit(&mut sum.bloom, doc_bloom_hash(&attr.name));
                 update_rightmost(&mut sum, op, index, subject);
             }
@@ -2074,17 +2063,12 @@ fn analyze(ops: &[SelectorOp], walk: &mut Walk) -> Summary {
             }
             SelectorOp::Pseudo(PseudoClass::State(state)) => {
                 sum.states = sum.states.union(*state);
-                walk.flags.states = walk.flags.states.union(*state);
-            }
-            SelectorOp::Pseudo(PseudoClass::AnyLink) => {
-                let link = ElementState::LINK.union(ElementState::VISITED);
-                walk.flags.states = walk.flags.states.union(link);
             }
             SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
-                walk.flags.uses_structural = true;
+                walk.flags.set(SelectorFeatureFlags::USES_STRUCTURAL);
                 if let Some(list) = &nth.of {
                     if walk.in_nth_of {
-                        walk.flags.needs_memo = true;
+                        walk.flags.set(SelectorFeatureFlags::NEEDS_MEMO);
                     }
                     let outer = walk.in_nth_of;
                     walk.in_nth_of = true;
@@ -2095,7 +2079,7 @@ fn analyze(ops: &[SelectorOp], walk: &mut Walk) -> Summary {
                 }
             }
             SelectorOp::Pseudo(pseudo) if is_structural_pseudo(pseudo) => {
-                walk.flags.uses_structural = true;
+                walk.flags.set(SelectorFeatureFlags::USES_STRUCTURAL);
             }
             SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
             | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
@@ -2104,7 +2088,8 @@ fn analyze(ops: &[SelectorOp], walk: &mut Walk) -> Summary {
                 }
             }
             SelectorOp::Is(list) => {
-                walk.flags.has_branch_masks |= !list.branch_masks.is_empty();
+                walk.flags
+                    .set_if(Flags::HAS_BRANCH_MASKS, !list.branch_masks.is_empty());
                 let inner = if walk.is_nesting_list(list) {
                     walk.merge_nesting();
                     walk.nesting
@@ -2119,7 +2104,7 @@ fn analyze(ops: &[SelectorOp], walk: &mut Walk) -> Summary {
                 sum.bloom[1] |= inner.bloom[1];
             }
             SelectorOp::Has(list) => {
-                walk.flags.uses_has = true;
+                walk.flags.set(SelectorFeatureFlags::USES_HAS);
                 let inner = intersect_branches(list, walk);
                 sum.states = sum.states.union(inner.states);
                 sum.bloom[0] |= inner.bloom[0];

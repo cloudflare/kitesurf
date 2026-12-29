@@ -59,7 +59,7 @@ use crate::selectors::{matches_selector_list_with_cache, MatchCache};
 use crate::selectors::{
     nested_selector_list, scan_doc_presence, AncestorFilter, Combinator, CompiledSelector,
     DocPresence, InvalidationScope, MatchContext, PseudoClass, PseudoElement, SelectorList,
-    SelectorOp, Specificity,
+    SelectorFeatureFlags as Flags, SelectorOp, Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -3603,7 +3603,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
             if rule_filter.flags & RuleFilter::ANCESTOR != 0
                 && !(in_shadow_tree || (has_shadow && rule_tree != node_tree))
-                && !filter.matches_mask(rule_filter.ancestor_mask)
+                && !filter.matches_mask(rule_filter.ancestor_mask(&index.ancestor_masks))
             {
                 continue;
             }
@@ -5250,7 +5250,7 @@ fn matches_scope_list<D: DomView>(
     let plain = list
         .selectors
         .iter()
-        .all(|selector| !selector.flags.has_attrs);
+        .all(|selector| !selector.flags.contains(Flags::HAS_ATTRS));
     let ctx = MatchContext {
         scope_root,
         ancestor_filter: plain.then_some(filter),
@@ -5263,7 +5263,7 @@ fn matches_scope_list<D: DomView>(
 fn selectors_use_scope(selectors: &[CompiledSelector]) -> bool {
     selectors
         .iter()
-        .any(|selector| selector.flags.refers_to_scope)
+        .any(|selector| selector.flags.contains(Flags::REFERS_TO_SCOPE))
 }
 
 fn push_ancestor_keys<D: DomView>(

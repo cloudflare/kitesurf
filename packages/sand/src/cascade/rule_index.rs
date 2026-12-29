@@ -38,7 +38,7 @@ use crate::selectors::{
     AttrOp, AttrSelector, Combinator, CommaSplitter, CompiledSelector, DocPresence,
     FilteredSelector, InvalidationScope, MatchCache, MatchContext, NamespaceMap, NamespaceMatch,
     NestingParent, NthKind, PseudoClass, PseudoElement, RightmostKeyRef, RuleFeatureSet,
-    SelectorList, SelectorOp, Specificity,
+    SelectorFeatureFlags as Flags, SelectorList, SelectorOp, Specificity,
 };
 use crate::selectors::dependencies::{visit_op_dependencies, Dependency};
 use crate::syntax::fast_scan::{is_valid_decl_name, skip_opaque};
@@ -309,10 +309,10 @@ pub struct IndexedRule {
     pub selector: CompiledSelector,
 }
 
-// On wasm32 the selector is 56 bytes: ops 8, bloom 16, flags 12, specificity and
+// On wasm32 the selector is 40 bytes: ops 8, bloom 16, flags 1, specificity and
 // rightmost 8, states 4 and pseudo-element 1, padded to the 8-byte mask alignment.
 #[cfg(target_arch = "wasm32")]
-const _: () = assert!(std::mem::size_of::<IndexedRule>() == 56);
+const _: () = assert!(std::mem::size_of::<IndexedRule>() == 40);
 
 /// Cold per-rule metadata kept parallel to `RuleIndex::rules`.
 #[derive(Clone, Debug)]
@@ -394,11 +394,12 @@ impl RuleMeta {
     }
 }
 
+type MaskVec = Vec<[u64; 2]>;
 /// Compact per-rule presence data tested before touching the larger rule record.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuleFilter {
-    pub ancestor_mask: [u64; 2],
     pub requires_state: ElementState,
+    mask_index: u32,
     pub flags: u8,
 }
 
@@ -454,7 +455,7 @@ impl RuleFilter {
     pub const ANCESTOR: u8 = 1 << 2;
     pub const SCOPED: u8 = 1 << 3;
 
-    fn new(ancestor_mask: [u64; 2], requires_state: ElementState, meta: &RuleMeta) -> Self {
+    fn new(mask: [u64; 2], state: ElementState, meta: &RuleMeta, masks: &mut MaskVec) -> Self {
         let mut flags = 0u8;
         if meta.is_trivial_single() {
             flags |= Self::TRIVIAL;
@@ -462,17 +463,27 @@ impl RuleFilter {
         if meta.container_query_id().is_some() {
             flags |= Self::CONTAINER;
         }
-        if ancestor_mask != [0, 0] {
+        let mut mask_index = u32::MAX;
+        if mask != [0, 0] {
             flags |= Self::ANCESTOR;
+            mask_index = masks.len() as u32;
+            masks.push(mask);
         }
         if meta.scope_id().is_some() {
             flags |= Self::SCOPED;
         }
         Self {
-            ancestor_mask,
-            requires_state,
+            requires_state: state,
+            mask_index,
             flags,
         }
+    }
+    pub(crate) fn ancestor_mask(&self, masks: &[[u64; 2]]) -> [u64; 2] {
+        if self.flags & Self::ANCESTOR == 0 {
+            return [0, 0];
+        }
+        let index = self.mask_index as usize;
+        masks.get(index).copied().unwrap_or([0, 0])
     }
 }
 
@@ -785,6 +796,7 @@ pub struct RuleIndex {
     pub rules: Chunked<IndexedRule>,
     pub(crate) rule_meta: Vec<RuleMeta>,
     pub(crate) rule_filters: Vec<RuleFilter>,
+    pub(crate) ancestor_masks: Vec<[u64; 2]>,
     pub(crate) doc_presence_filtered: bool,
     pub decls: Vec<IndexedDecl>,
     /// Shared text arena for eager declaration values and custom names.
@@ -868,6 +880,7 @@ impl RuleIndex {
         self.rules.shrink_to_fit();
         self.rule_meta.shrink_to_fit();
         self.rule_filters.shrink_to_fit();
+        self.ancestor_masks.shrink_to_fit();
         self.decls.shrink_to_fit();
         self.decl_arena.shrink_to_fit();
         self.lazy_decl_arena.shrink_to_fit();
@@ -1024,10 +1037,23 @@ impl RuleIndex {
         self.end_run(slot);
     }
 
+    fn compact_ancestor_masks(&mut self) {
+        let old = std::mem::take(&mut self.ancestor_masks);
+        for filter in &mut self.rule_filters {
+            let index = filter.mask_index as usize;
+            if filter.flags & RuleFilter::ANCESTOR != 0 {
+                filter.mask_index = self.ancestor_masks.len() as u32;
+                let mask = old.get(index).copied().unwrap_or([0, 0]);
+                self.ancestor_masks.push(mask);
+            }
+        }
+    }
+
     fn publish_with(&mut self, presence: Option<&DocPresence>) {
         self.assign_sheet_ranks();
         if !self.removed_slots.is_empty() {
             self.compact_removed();
+            self.compact_ancestor_masks();
         }
         self.rebuild_layers();
         self.rebuild_properties();
@@ -3833,9 +3859,9 @@ impl Builder<'_, '_> {
             if may_call {
                 meta.mark_may_call();
             }
-            self.index
-                .rule_filters
-                .push(RuleFilter::new(ancestor_mask, requires_state, &meta));
+            let masks = &mut self.index.ancestor_masks;
+            let filter = RuleFilter::new(ancestor_mask, requires_state, &meta, masks);
+            self.index.rule_filters.push(filter);
             self.index.rules.push(rule);
             self.index.rule_meta.push(meta);
         }
@@ -3877,18 +3903,18 @@ impl Builder<'_, '_> {
         let Some(filter) = self.index.rule_filters.get(idx as usize).copied() else {
             return;
         };
-        self.index.has_has_rules |= rule.selector.flags.uses_has;
+        self.index.has_has_rules |= rule.selector.flags.contains(Flags::USES_HAS);
         self.index.has_scope_rules |= meta.scope_id().is_some();
         self.index.has_container_rules |= meta.container_query_id().is_some();
+        let ancestor_mask = filter.ancestor_mask(&self.index.ancestor_masks);
         self.index.track_ancestor_filter |=
-            filter.ancestor_mask != [0, 0] || rule.selector.flags.has_branch_masks;
+            ancestor_mask != [0, 0] || rule.selector.flags.contains(Flags::HAS_BRANCH_MASKS);
         self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
         let mut seen = FxHashSet::default();
         self.record_ancestor_keys(&rule.selector.ops, false, &mut seen);
         self.classify_attr_sharing(&rule.selector.ops);
         let pseudo_slot = pseudo_slot_for(rule.selector.pseudo_element);
-        let ancestor_mask = filter.ancestor_mask;
         let root_only = is_root_or_host_only(&rule.selector);
         if pseudo_slot.is_some() || root_only || is_unconditional_universal(rule, meta, &filter) {
             self.bucket_special(idx, rule, meta, pseudo_slot, filter, root_only);
@@ -3906,7 +3932,7 @@ impl Builder<'_, '_> {
     #[inline(never)]
     fn record_referenced_names(&mut self, selector: &CompiledSelector) {
         let Self { index, atoms, .. } = self;
-        if selector.flags.has_attrs {
+        if selector.flags.contains(Flags::HAS_ATTRS) {
             selector.for_each_attr_name(&mut |attr| {
                 with_ascii_lower(attr, |lower| {
                     if !index.referenced_attrs.contains(lower) {
@@ -3944,7 +3970,7 @@ impl Builder<'_, '_> {
             }
         }
         let presence = self.presence;
-        let ancestor_mask = filter.ancestor_mask;
+        let ancestor_mask = filter.ancestor_mask(&self.index.ancestor_masks);
         let unconditional_universal = is_unconditional_universal(rule, meta, &filter);
         let Self {
             atoms,
@@ -4380,11 +4406,14 @@ impl Builder<'_, '_> {
                 ScopeRoot::Selectors(list) => &list.selectors,
                 ScopeRoot::Node(_) => &[],
             };
-            let has_has = root_selectors.iter().any(|s| s.flags.uses_has)
-                || scope
-                    .limit
-                    .as_ref()
-                    .is_some_and(|l| l.selectors.iter().any(|s| s.flags.uses_has));
+            let has_has = root_selectors
+                .iter()
+                .any(|s| s.flags.contains(Flags::USES_HAS))
+                || scope.limit.as_ref().is_some_and(|l| {
+                    l.selectors
+                        .iter()
+                        .any(|s| s.flags.contains(Flags::USES_HAS))
+                });
             self.index.has_has_rules |= has_has;
             let limits = scope.limit.iter().flat_map(|l| &l.selectors);
             for selector in root_selectors.iter().chain(limits) {

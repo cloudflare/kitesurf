@@ -1,4 +1,4 @@
-use super::*;
+use super::{*, SelectorFeatureFlags as F};
 
 const TOP: ListFlags = ListFlags {
     forgiving: false,
@@ -453,8 +453,9 @@ fn escaped_idents_and_attr_names_keep_their_values() {
 
 #[test]
 fn nested_is_combinator_chains_enable_memoization() {
-    assert!(parse_one(":is(:is(.a .b) .c) .d").flags.needs_memo);
-    assert!(!parse_one(":is(.a .b)").flags.needs_memo);
+    let sel = parse_one(":is(:is(.a .b) .c) .d");
+    assert!(sel.flags.contains(F::NEEDS_MEMO));
+    assert!(!parse_one(":is(.a .b)").flags.contains(F::NEEDS_MEMO));
 }
 
 // Legacy walks, kept until the comparison test below has passed.
@@ -594,7 +595,7 @@ fn legacy_collect_feature_flags(ops: &[SelectorOp], flags: &mut SelectorFeatureF
     let mut chains = 0u32;
     legacy_collect_feature_flags_in(ops, flags, false, &mut chains);
     if chains >= 2 {
-        flags.needs_memo = true;
+        flags.set(SelectorFeatureFlags::NEEDS_MEMO);
     }
 }
 
@@ -609,19 +610,12 @@ fn legacy_collect_feature_flags_in(
             SelectorOp::Combinator(
                 Combinator::Descendant | Combinator::NextSibling | Combinator::SubsequentSibling,
             ) => *chains = chains.saturating_add(1),
-            SelectorOp::Attr(_) => flags.has_attrs = true,
-            SelectorOp::Pseudo(PseudoClass::State(state)) => {
-                flags.states = flags.states.union(*state);
-            }
-            SelectorOp::Pseudo(PseudoClass::AnyLink) => {
-                let link = ElementState::LINK.union(ElementState::VISITED);
-                flags.states = flags.states.union(link);
-            }
+            SelectorOp::Attr(_) => flags.set(SelectorFeatureFlags::HAS_ATTRS),
             SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
-                flags.uses_structural = true;
+                flags.set(SelectorFeatureFlags::USES_STRUCTURAL);
                 if let Some(list) = &nth.of {
                     if in_nth_of {
-                        flags.needs_memo = true;
+                        flags.set(SelectorFeatureFlags::NEEDS_MEMO);
                     }
                     for selector in list.iter() {
                         legacy_collect_feature_flags_in(&selector.ops, flags, true, chains);
@@ -629,7 +623,7 @@ fn legacy_collect_feature_flags_in(
                 }
             }
             SelectorOp::Pseudo(pseudo) if is_structural_pseudo(pseudo) => {
-                flags.uses_structural = true;
+                flags.set(SelectorFeatureFlags::USES_STRUCTURAL);
             }
             SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
             | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
@@ -639,7 +633,8 @@ fn legacy_collect_feature_flags_in(
             }
             SelectorOp::Is(list) => {
                 for selector in list.iter() {
-                    flags.has_branch_masks |= legacy_ancestor_hash_mask(&selector.ops) != [0, 0];
+                    let mask = legacy_ancestor_hash_mask(&selector.ops);
+                    flags.set_if(SelectorFeatureFlags::HAS_BRANCH_MASKS, mask != [0, 0]);
                     legacy_collect_feature_flags_in(&selector.ops, flags, in_nth_of, chains);
                 }
             }
@@ -649,7 +644,7 @@ fn legacy_collect_feature_flags_in(
                 }
             }
             SelectorOp::Has(list) => {
-                flags.uses_has = true;
+                flags.set(SelectorFeatureFlags::USES_HAS);
                 for selector in list.iter() {
                     legacy_collect_feature_flags_in(&selector.ops, flags, in_nth_of, chains);
                 }
@@ -675,7 +670,7 @@ fn check_against_legacy(selector: &CompiledSelector, input: &str) {
     assert_eq!(selector.doc_bloom_mask, bloom, "bloom {input}");
     let mut flags = SelectorFeatureFlags::default();
     legacy_collect_feature_flags(&selector.ops, &mut flags);
-    flags.refers_to_scope = ops_refer_to_scope(&selector.ops);
+    flags.set_if(F::REFERS_TO_SCOPE, ops_refer_to_scope(&selector.ops));
     assert_eq!(selector.flags, flags, "flags {input}");
     for op in selector.ops.iter() {
         if let Some(list) = nested_selector_list(op) {

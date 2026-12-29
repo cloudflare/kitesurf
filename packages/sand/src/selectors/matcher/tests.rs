@@ -219,7 +219,7 @@ fn short_searches_do_not_allocate_the_attempt_table() {
     let ctx = Ctx::default();
     let mut cache = MatchCache::default();
     let short = parse("p div div");
-    assert!(short.flags.needs_memo);
+    assert!(short.flags.contains(SelectorFeatureFlags::NEEDS_MEMO));
     assert!(!matches_selector_with_has_cache(
         &dom,
         dom.root(),
@@ -391,7 +391,7 @@ fn nested_is_combinator_chains_match_deep_dom() {
     dom.append_child(miss_parent, miss);
 
     let selector = parse(":is(:is(.a .b) .c) .d");
-    assert!(selector.flags.needs_memo);
+    assert!(selector.flags.contains(SelectorFeatureFlags::NEEDS_MEMO));
     let ctx = Ctx::default();
     let mut cache = MatchCache::default();
     let hit_match = matches_selector_with_has_cache(&dom, hit, &selector, &ctx, &mut cache);

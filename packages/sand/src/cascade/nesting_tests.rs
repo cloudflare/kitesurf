@@ -221,7 +221,7 @@ fn deep_two_branch_nesting_builds_and_keeps_the_outer_ancestor_mask() {
         let filter = index.rule_filters.last().expect("filter");
         assert!(
             filter
-                .ancestor_mask
+                .ancestor_mask(&index.ancestor_masks)
                 .iter()
                 .zip(expected)
                 .all(|(mask, need)| *mask & need == need),
