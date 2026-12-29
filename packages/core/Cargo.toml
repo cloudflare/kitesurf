@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 unicode-width = "0.2"
 # UAX #29 grapheme clusters for terminal cell layout.
 unicode-segmentation = "1"
+# Sand, the style engine the Wave path reads instead of Stylo.
+sand = { path = "../sand" }
 # Stylo (Servo/Firefox CSS engine). Used directly by `style/cssom.rs` for
 # stylesheet parsing exposed to JS, and indirectly by `wave-dom` for cascade
 # and computed styles. Pinned to 0.25 to match the workspace crates.
