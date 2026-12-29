@@ -7,7 +7,10 @@
 use crate::cssom::property_reg::{parse_syntax_text, PropertyRegistry, PropertySyntax};
 use crate::inline_vec::InlineVec;
 use crate::limits::StyleLimits;
-use crate::values::var::{is_func_at, push_separated, trim_trivia, Cursor, OutputLimit, VarError};
+use crate::values::var::{
+    escaped_call_at, is_func_at, push_separated, trim_trivia, CallKind, Cursor, OutputLimit,
+    VarError,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -124,6 +127,7 @@ fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
         return true;
     }
     let bytes = text.as_bytes();
+    let escaped = crate::cascade::has_either_byte(bytes, b'\\', 0);
     let mut cursor = Cursor::new(bytes, 0);
     // One entry per open paren: the attr() head slot it belongs to, if any.
     let mut stack: InlineVec<(usize, Option<usize>), 8> = InlineVec::new();
@@ -133,7 +137,10 @@ fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
         #[cfg(test)]
         SCAN_STEPS.with(|steps| steps.set(steps.get() + 1));
         if c == b'(' {
-            let is_attr = index >= 4 && is_func_at(bytes, index - 4, b"attr(");
+            let is_attr = (index >= 4 && is_func_at(bytes, index - 4, b"attr("))
+                || (escaped
+                    && escaped_call_at(bytes, index)
+                        .is_some_and(|(kind, _)| matches!(kind, CallKind::Attr)));
             let slot = if is_attr {
                 heads.push((index + 1, usize::MAX, None));
                 Some(heads.len() - 1)
@@ -199,8 +206,14 @@ pub(crate) fn append_names(text: &str, out: &mut Vec<String>) {
 pub fn contains_call(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut from = 0;
+    let mut escaped = None;
     while let Some(open) = crate::cascade::find_byte(bytes, b'(', from) {
         if open >= 4 && is_func_at(bytes, open - 4, b"attr(") {
+            return true;
+        }
+        if *escaped.get_or_insert_with(|| crate::cascade::has_either_byte(bytes, b'\\', 0))
+            && escaped_call_at(bytes, open).is_some_and(|(kind, _)| matches!(kind, CallKind::Attr))
+        {
             return true;
         }
         from = open + 1;
@@ -322,6 +335,10 @@ mod tests {
         for hit in ["attr(x)", "ATTR(x)", "calc(1px + attr(x))", "a,attr(x)"] {
             assert!(contains_call(hit), "{hit}");
         }
+        assert!(contains_call("a\\74 tr(x)"));
+        assert!(validate_calls("a\\74 tr(x)"));
+        collect_names("a\\74 tr(data-q)", &mut names);
+        assert!(names.iter().any(|name| name == "data-q"));
         for miss in ["xattr(x)", "-attr(x)", "attr (x)", "(", "", "var(--x)"] {
             assert!(!contains_call(miss), "{miss}");
         }

@@ -123,13 +123,18 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<(&'a str, Option
         return;
     }
     let bytes = input.as_bytes();
+    let escaped = crate::cascade::has_either_byte(bytes, b'\\', 0);
     let mut cursor = Cursor::new(bytes, 0);
     let mut stack: InlineVec<(usize, Option<usize>, Option<usize>), 8> = InlineVec::new();
     let mut found: InlineVec<(Option<&'a str>, Option<usize>), 8> = InlineVec::new();
     while let Some((index, c)) = cursor.step() {
         if c == b'(' {
             let guard = stack.last().and_then(|frame| frame.2);
-            let slot = if index >= 3 && is_func_at(bytes, index - 3, b"var(") {
+            let is_var = (index >= 3 && is_func_at(bytes, index - 3, b"var("))
+                || (escaped
+                    && escaped_call_at(bytes, index)
+                        .is_some_and(|(kind, _)| matches!(kind, CallKind::Var)));
+            let slot = if is_var {
                 found.push((None, guard));
                 Some(found.len() - 1)
             } else {
@@ -161,7 +166,14 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<(&'a str, Option
 /// Zero-alloc ASCII byte scan for a `var(`, `env(` or `attr(` call window. Inputs
 /// without one pass through unchanged, so the tokenizer and Expander are skipped.
 fn contains_call(s: &str) -> bool {
-    let bytes = s.as_bytes();
+    if scan_call_window(s.as_bytes()) {
+        return true;
+    }
+    crate::cascade::has_either_byte(s.as_bytes(), b'\\', 0)
+        && scan_call_window(unescape_css(s).as_bytes())
+}
+
+fn scan_call_window(bytes: &[u8]) -> bool {
     let len = bytes.len();
     if len < 4 {
         return false;
@@ -403,7 +415,7 @@ fn expand_into<'a, 'c, 'o>(
 }
 
 #[derive(Clone, Copy)]
-enum CallKind {
+pub(crate) enum CallKind {
     Var,
     Env,
     Attr,
@@ -419,6 +431,48 @@ fn call_kind_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
     } else {
         None
     }
+}
+
+/// Decoded function name ending at `open` when its raw bytes contain an escape.
+pub(crate) fn escaped_func(bytes: &[u8], open: usize) -> Option<(String, usize)> {
+    let mut start = open;
+    while start > 0 {
+        let b = bytes[start - 1];
+        let mut at = start - 1;
+        let mut hex = 0;
+        if b.is_ascii_whitespace() {
+            while at > 0 && hex < 6 && bytes[at - 1].is_ascii_hexdigit() {
+                at -= 1;
+                hex += 1;
+            }
+        }
+        let space = hex > 0 && at > 0 && bytes[at - 1] == b'\\';
+        let ident =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'\\') || b >= 0x80 || space;
+        if !ident {
+            break;
+        }
+        start -= 1;
+    }
+    let prev = bytes.get(start.wrapping_sub(1)).copied().unwrap_or(0);
+    let ident = prev.is_ascii_alphanumeric() || matches!(prev, b'-' | b'_') || prev >= 0x80;
+    if start == open || ident || escaped_before(bytes, start) {
+        return None;
+    }
+    let raw = std::str::from_utf8(bytes.get(start..open)?).ok()?;
+    raw.contains('\\')
+        .then(|| (unescape_css(raw).into_owned(), open - start))
+}
+
+pub(crate) fn escaped_call_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
+    let (name, len) = escaped_func(bytes, open)?;
+    let kind = match name.to_ascii_lowercase().as_str() {
+        "var" => CallKind::Var,
+        "env" => CallKind::Env,
+        "attr" => CallKind::Attr,
+        _ => return None,
+    };
+    Some((kind, len))
 }
 
 fn call_reference(text: &str) -> &str {
@@ -523,13 +577,24 @@ where
         let mut cursor = Cursor::new(bytes, start);
         let mut chunk = start;
         let mut depth = 0usize;
+        let mut escaped = None;
         while let Some((index, c)) = cursor.step() {
             if index >= end {
                 break;
             }
             match c {
                 b'(' => {
-                    let Some((kind, len)) = call_kind_at(bytes, index) else {
+                    let kind = call_kind_at(bytes, index).or_else(|| {
+                        let has = *escaped.get_or_insert_with(|| {
+                            crate::cascade::has_either_byte(bytes, b'\\', 0)
+                        });
+                        if has {
+                            escaped_call_at(bytes, index)
+                        } else {
+                            None
+                        }
+                    });
+                    let Some((kind, len)) = kind else {
                         depth += 1;
                         continue;
                     };
@@ -1357,6 +1422,21 @@ mod tests {
         assert_eq!(
             try_borrow_simple_var("var(--missing, {red})", lookup),
             Some("{red}")
+        );
+    }
+
+    #[test]
+    fn decodes_escaped_function_names() {
+        let map = lookup_of(&[("--x", "10px")]);
+        let lookup = |name: &str| map.get(name).copied();
+        let limits = StyleLimits::default();
+        assert_eq!(
+            substitute_vars("v\\61 r(--x)", &lookup, &limits),
+            Ok("10px".to_owned())
+        );
+        assert_eq!(
+            substitute_vars("x\\76 ar(--x)", &lookup, &limits),
+            Ok("x\\76 ar(--x)".to_owned())
         );
     }
 

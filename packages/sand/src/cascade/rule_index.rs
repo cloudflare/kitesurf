@@ -1725,7 +1725,10 @@ pub(crate) fn contains_substitution(value: &str) -> bool {
             return true;
         }
     }
-    false
+    crate::cascade::has_either_byte(bytes, b'\\', 0)
+        && bytes.iter().enumerate().any(|(open, &byte)| {
+            byte == b'(' && crate::values::var::escaped_call_at(bytes, open).is_some()
+        })
 }
 
 const NO_LAYER: u16 = u16::MAX;
@@ -4686,6 +4689,13 @@ mod tests {
                 assert_eq!(contains_substitution(&buf), reference(&buf), "len: {len}");
             }
         }
+    }
+
+    #[test]
+    fn contains_substitution_handles_escaped_names() {
+        assert!(contains_substitution("v\\61 r(--x)"));
+        assert!(contains_substitution("a\\74 tr(x)"));
+        assert!(!contains_substitution("c\\61 lc(1px)"));
     }
 
     #[test]

@@ -3759,6 +3759,16 @@ fn scan_decl_funcs(text: &str) -> DeclFuncs {
             _ => {}
         }
     }
+    if crate::cascade::has_either_byte(bytes, b'\\', 0)
+        && bytes.iter().enumerate().any(|(open, &byte)| {
+            byte == b'(' && crate::values::var::escaped_func(bytes, open).is_some()
+        })
+    {
+        return DeclFuncs {
+            sibling: true,
+            attr: true,
+        };
+    }
     found
 }
 
@@ -6612,6 +6622,7 @@ mod tests {
         assert!(contains_sibling_func("calc(10px * sibling-index())"));
         assert!(contains_sibling_func("calc(10px * SIBLING-COUNT())"));
         assert!(contains_sibling_func("sibling-index("));
+        assert!(contains_sibling_func("a\\74 tr(x)"));
         assert!(!contains_sibling_func("sibling-index"));
         assert!(!contains_sibling_func(""));
         assert!(!contains_sibling_func("color: red"));
