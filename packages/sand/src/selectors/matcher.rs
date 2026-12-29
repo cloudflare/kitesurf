@@ -621,7 +621,7 @@ fn match_op<D: DomView>(
         SelectorOp::Attr(attr) => match_attr(dom, node, attr),
         SelectorOp::Pseudo(PseudoClass::State(state)) => state_matches(dom, node, *state),
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx, cache),
-        SelectorOp::Part(part) => part_host(dom, node, part).is_some(),
+        SelectorOp::Part(part) => match_part(dom, node, part),
         SelectorOp::Is(list) => return match_is(dom, node, list, ctx, cache),
         SelectorOp::Not(list) => match_not(dom, node, list, ctx, cache),
         SelectorOp::Has(list) => match_has(dom, node, list, ctx, cache),
@@ -764,10 +764,14 @@ fn match_part_complex<D: DomView>(
     match_complex(dom, host, rest, ctx, cache)
 }
 
-/// The host in the document tree through which `node` is visible as `part`.
 /// Cold: `::part()` selectors are rare, so the part scan stays out of `match_op`.
 #[cold]
 #[inline(never)]
+fn match_part<D: DomView>(dom: &D, node: NodeId, part: &str) -> bool {
+    part_host(dom, node, part).is_some()
+}
+
+/// The host in the document tree through which `node` is visible as `part`.
 fn part_host<D: DomView>(dom: &D, node: NodeId, part: &str) -> Option<NodeId> {
     let Some(host) = shadow_part_host(dom, node) else {
         return nested_part_host(dom, node, part);
