@@ -5039,6 +5039,17 @@ mod tests {
     }
 
     #[test]
+    fn svg_presentation_attributes_substitute_vars() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let host = element(&mut dom, root, "div", &[("style", "--c: red")]);
+        let rect = element(&mut dom, host, "rect", &[("fill", "var(--c)")]);
+        dom.set_namespace(rect, NamespaceId::Svg);
+        let styles = resolve(&dom, "", &[]);
+        assert_eq!(ext_text(&styles, rect, "fill").as_deref(), Some("red"));
+    }
+
+    #[test]
     fn equal_html_hint_attributes_share_a_style() {
         let mut dom = TestDom::new();
         let root = dom.root();

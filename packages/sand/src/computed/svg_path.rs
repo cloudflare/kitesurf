@@ -176,7 +176,63 @@ fn command(bytes: &[u8], pos: &mut usize, letter: u8) -> Option<ShapeCommand> {
 pub(crate) fn parse_svg_path(input: &str) -> Option<Vec<ShapeCommand>> {
     let mut commands = Vec::new();
     read_commands(input.as_bytes(), &mut commands)?;
+    to_absolute(&mut commands);
     Some(commands)
+}
+
+fn relative_end(
+    x: f32,
+    y: f32,
+    abs: &mut bool,
+    cx: &mut LengthPct,
+    cy: &mut LengthPct,
+) -> (f32, f32) {
+    if !*abs {
+        *cx = px(x + coord_text(*cx));
+        *cy = px(y + coord_text(*cy));
+    }
+    *abs = true;
+    (coord_text(*cx), coord_text(*cy))
+}
+
+fn absolutize_control(control: &mut ShapeControl, x: f32, y: f32) {
+    if let ShapeControl::Relative(cx, cy, reference) = *control {
+        let (ax, ay) = (px(x + coord_text(cx)), px(y + coord_text(cy)));
+        *control = ShapeControl::Absolute(ax, ay, reference);
+    }
+}
+fn to_absolute(commands: &mut [ShapeCommand]) {
+    let (mut x, mut y, mut sx, mut sy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for command in commands {
+        let (nx, ny) = match command {
+            ShapeCommand::Close => (sx, sy),
+            ShapeCommand::Move(abs, cx, cy) => {
+                let end = relative_end(x, y, abs, cx, cy);
+                sx = end.0;
+                sy = end.1;
+                end
+            }
+            ShapeCommand::Line(abs, cx, cy) => relative_end(x, y, abs, cx, cy),
+            ShapeCommand::HLine(abs, cx) => (relative_end(x, y, abs, cx, &mut px(y)).0, y),
+            ShapeCommand::VLine(abs, cy) => relative_end(x, y, abs, &mut px(x), cy),
+            ShapeCommand::CubicCurve(abs, cx, cy, c1, c2) => {
+                let end = relative_end(x, y, abs, cx, cy);
+                absolutize_control(c1, x, y);
+                absolutize_control(c2, x, y);
+                end
+            }
+            ShapeCommand::QuadCurve(abs, cx, cy, c) | ShapeCommand::SmoothCubic(abs, cx, cy, c) => {
+                let end = relative_end(x, y, abs, cx, cy);
+                absolutize_control(c, x, y);
+                end
+            }
+            ShapeCommand::SmoothQuad(abs, cx, cy) | ShapeCommand::Arc(abs, cx, cy, ..) => {
+                relative_end(x, y, abs, cx, cy)
+            }
+        };
+        x = nx;
+        y = ny;
+    }
 }
 
 /// The commands of a `d` attribute, which keeps those before the first error.
