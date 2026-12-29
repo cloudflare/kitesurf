@@ -233,6 +233,119 @@ impl<T> Default for ChunkedArena<T> {
     }
 }
 
+/// Arena whose vacant slots hold `T::default()`, so a slot is exactly `size_of::<T>()` bytes.
+#[derive(Debug)]
+pub struct ElementArena<T> {
+    chunks: Vec<Box<[T]>>,
+    occupied: Vec<u64>,
+    free_list: Vec<u32>,
+    slots_allocated: u32,
+    live_count: u32,
+}
+
+impl<T: Default> ElementArena<T> {
+    pub fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            occupied: Vec::new(),
+            free_list: Vec::new(),
+            slots_allocated: 0,
+            live_count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn bit(index: u32) -> (usize, u64) {
+        (index as usize >> 6, 1u64 << (index & 63))
+    }
+
+    #[inline(always)]
+    fn is_occupied(&self, index: u32) -> bool {
+        let (word, bit) = Self::bit(index);
+        self.occupied.get(word).is_some_and(|bits| bits & bit != 0)
+    }
+
+    fn set_occupied(&mut self, index: u32) {
+        let (word, bit) = Self::bit(index);
+        if word == self.occupied.len() {
+            self.occupied.push(0);
+        }
+        self.occupied[word] |= bit;
+    }
+
+    pub fn alloc(&mut self, value: T) -> u32 {
+        if let Some(index) = self.free_list.pop() {
+            let (chunk_index, offset) = ChunkStore::<T>::locate(index);
+            self.chunks[chunk_index][offset] = value;
+            self.set_occupied(index);
+            self.live_count += 1;
+            return index;
+        }
+        self.push_fresh(value)
+    }
+
+    pub fn free(&mut self, index: u32) -> Option<T> {
+        if !self.is_occupied(index) {
+            return None;
+        }
+        let (chunk_index, offset) = ChunkStore::<T>::locate(index);
+        let (word, bit) = Self::bit(index);
+        self.occupied[word] &= !bit;
+        self.free_list.push(index);
+        self.live_count -= 1;
+        Some(std::mem::take(&mut self.chunks[chunk_index][offset]))
+    }
+
+    #[inline(always)]
+    pub fn get(&self, index: u32) -> Option<&T> {
+        if !self.is_occupied(index) {
+            return None;
+        }
+        let (chunk_index, offset) = ChunkStore::<T>::locate(index);
+        self.chunks.get(chunk_index)?.get(offset)
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
+        if !self.is_occupied(index) {
+            return None;
+        }
+        let (chunk_index, offset) = ChunkStore::<T>::locate(index);
+        self.chunks.get_mut(chunk_index)?.get_mut(offset)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots_allocated == 0
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.live_count as usize
+    }
+
+    fn push_fresh(&mut self, value: T) -> u32 {
+        let index = self.slots_allocated;
+        if index == u32::MAX {
+            ChunkStore::<T>::exhausted();
+        }
+        let (chunk_index, offset) = ChunkStore::<T>::locate(index);
+        if offset == 0 {
+            let chunk = std::iter::repeat_with(T::default).take(ChunkStore::<T>::CHUNK_LEN);
+            self.chunks.push(chunk.collect());
+        }
+        self.chunks[chunk_index][offset] = value;
+        self.set_occupied(index);
+        self.slots_allocated = index + 1;
+        self.live_count += 1;
+        index
+    }
+}
+
+impl<T: Default> Default for ElementArena<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Arena for node links. The generation lives in each `TreeLinks`, so a slot costs 24 bytes.
 #[derive(Debug)]
 pub struct NodeArena {
@@ -366,7 +479,7 @@ impl Default for NodeArena {
 
 #[cfg(test)]
 mod tests {
-    use super::ChunkedArena;
+    use super::{ChunkStore, ChunkedArena, ElementArena, CHUNK_TARGET_BYTES};
 
     #[test]
     fn first_chunk_starts_small_for_small_arenas() {
@@ -458,6 +571,92 @@ mod tests {
         assert_eq!(arena.live_count(), 0);
         assert_eq!(arena.chunk_count(), 0);
         assert!(arena.is_empty());
+        assert_eq!(arena.get(index), None);
+    }
+
+    const _: () = {
+        assert!(
+            std::mem::size_of::<[u32; ChunkStore::<u32>::CHUNK_LEN]>()
+                == ChunkStore::<u32>::CHUNK_LEN * std::mem::size_of::<u32>()
+        );
+        assert!(
+            std::mem::size_of::<
+                [style::data::ElementDataWrapper;
+                    ChunkStore::<style::data::ElementDataWrapper>::CHUNK_LEN],
+            >() == ChunkStore::<style::data::ElementDataWrapper>::CHUNK_LEN
+                * std::mem::size_of::<style::data::ElementDataWrapper>()
+        );
+        assert!(
+            ChunkStore::<style::data::ElementDataWrapper>::CHUNK_LEN
+                * std::mem::size_of::<style::data::ElementDataWrapper>()
+                <= CHUNK_TARGET_BYTES
+        );
+    };
+
+    #[test]
+    fn element_arena_allocates_and_frees() {
+        let mut arena = ElementArena::<u32>::new();
+        let first = arena.alloc(10);
+        let second = arena.alloc(20);
+        assert_eq!((first, second), (0, 1));
+        assert_eq!(arena.get(first), Some(&10));
+        assert_eq!(arena.free(first), Some(10));
+        assert_eq!(arena.get(first), None);
+        assert_eq!(arena.free(first), None);
+        let reused = arena.alloc(30);
+        assert_eq!(reused, first);
+        assert_eq!(arena.get(reused), Some(&30));
+        assert!(!arena.is_empty());
+        assert_eq!(arena.live_count(), 2);
+    }
+
+    #[test]
+    fn element_arena_vacant_and_out_of_range_get_none() {
+        let mut arena = ElementArena::<u32>::new();
+        let index = arena.alloc(4);
+        assert_eq!(arena.free(index), Some(4));
+        assert_eq!(arena.get(index), None);
+        assert_eq!(arena.get_mut(index), None);
+        assert_eq!(arena.get(index + 1), None);
+        assert_eq!(arena.get(u32::MAX), None);
+        assert_eq!(arena.free(index + 1), None);
+    }
+
+    #[test]
+    fn element_arena_reuse_order_matches_chunked_arena() {
+        let mut arena = ElementArena::<u32>::new();
+        let mut reference = ChunkedArena::<u32>::new();
+        let mut live = Vec::new();
+        let mut state = 0x1234_5678u32;
+        for step in 0..2000u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if state % 3 == 0 && !live.is_empty() {
+                let pick = (state >> 8) as usize % live.len();
+                let index = live.swap_remove(pick);
+                assert_eq!(arena.free(index), reference.free(index));
+            } else {
+                let index = arena.alloc(step);
+                assert_eq!(index, reference.alloc(step));
+                live.push(index);
+            }
+            for index in [live.first().copied().unwrap_or(0), step % 7] {
+                assert_eq!(arena.get(index), reference.get(index));
+            }
+            assert_eq!(arena.live_count(), reference.live_count());
+        }
+    }
+
+    #[test]
+    fn element_arena_free_releases_value() {
+        use std::rc::Rc;
+        let mut arena = ElementArena::<Option<Rc<u32>>>::new();
+        let value = Rc::new(7);
+        let index = arena.alloc(Some(Rc::clone(&value)));
+        assert_eq!(Rc::strong_count(&value), 2);
+        let freed = arena.free(index);
+        assert_eq!(Rc::strong_count(&value), 2);
+        drop(freed);
+        assert_eq!(Rc::strong_count(&value), 1);
         assert_eq!(arena.get(index), None);
     }
 }

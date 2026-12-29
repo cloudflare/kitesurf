@@ -46,7 +46,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use arena::{ChunkedArena, NodeArena};
+use arena::{ChunkedArena, ElementArena, NodeArena};
 use child_changes::RemovedChild;
 use cssparser::Parser as CssParser;
 pub use element::{
@@ -797,7 +797,7 @@ pub struct Document {
     // whose generation `links()` checks, and iterators skip vacant slots.
     pub(crate) elements: ChunkedArena<ElementData>,
     // Stylo's per-element data lives beside `elements`, at the same payload index.
-    pub(crate) element_styles: Box<ChunkedArena<ElementDataWrapper>>,
+    pub(crate) element_styles: Box<ElementArena<ElementDataWrapper>>,
     pub(crate) shadows: ChunkedArena<ShadowRootData>,
     pub(crate) attr_pool: Box<AttrPool>,
     pub(crate) text_buf: TextBuffer,
@@ -949,7 +949,7 @@ impl Document {
         Self {
             nodes,
             elements: ChunkedArena::new(),
-            element_styles: Box::new(ChunkedArena::new()),
+            element_styles: Box::new(ElementArena::new()),
             shadows: ChunkedArena::new(),
             attr_pool: Box::new(AttrPool::new()),
             text_buf: TextBuffer::new(),
