@@ -153,6 +153,8 @@ struct RestyleReport {
     layout_changed: bool,
     construct_changed: bool,
     first_styled: bool,
+    /// Every element got its first style in this pass, and the lists hold none of them.
+    all_new: bool,
     counters_changed: bool,
     paint_changed: bool,
     background_attachment_changed: bool,
@@ -168,6 +170,7 @@ impl RestyleReport {
         self.layout_changed = false;
         self.construct_changed = false;
         self.first_styled = false;
+        self.all_new = false;
         self.counters_changed = false;
         self.paint_changed = false;
         self.background_attachment_changed = false;
@@ -2363,8 +2366,26 @@ fn marker_damage(old: &ServoArc<ComputedValues>, new: &ServoArc<ComputedValues>)
 /// Store the `::marker` styles of the restyled list items and report which ones changed. Stylo
 /// cascades them on demand, so it does not notice a change that leaves the item itself alone.
 fn restyle_markers(doc: &mut Document) -> Vec<(NodeId, Damage)> {
-    let items =
-        RESTYLE_REPORT.with(|report| std::mem::take(&mut report.borrow_mut().restyled_items));
+    let (items, all_new) = RESTYLE_REPORT.with(|report| {
+        let mut report = report.borrow_mut();
+        let items = std::mem::take(&mut report.restyled_items);
+        (items, report.all_new)
+    });
+    let tracks = doc.has_marker_styles() || doc.may_have_pseudo_rules(&PseudoElement::Marker);
+    let items: Vec<(NodeId, Option<ServoArc<ComputedValues>>)> = if all_new && tracks {
+        // Every list item got its first style in this pass, and the list holds none of them.
+        let dom: &Document = doc;
+        dom.iter_nodes()
+            .filter_map(|(id, links)| (links.kind == NodeKind::Element).then_some(id))
+            .filter(|&id| {
+                with_computed_style(dom, id, |style| style.get_box().display.is_list_item())
+                    == Some(true)
+            })
+            .map(|id| (id, None))
+            .collect()
+    } else {
+        items
+    };
     let mut changed = Vec::new();
     for (item, old_parent) in items {
         let Some(new_parent) = computed_style(doc, item) else {
@@ -2411,6 +2432,8 @@ struct RecalcStyle<'a> {
     tracks_markers: bool,
     has_last_indexes: bool,
     may_change_fixed_cb: std::sync::atomic::AtomicBool,
+    /// No element had a style before this pass, so its new ones tell a consumer nothing.
+    first_styles: bool,
 }
 
 impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
@@ -2591,11 +2614,11 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             if fixed_bg_changed {
                 report.background_attachment_changed = true;
             }
-            if is_restyled_item {
+            if is_restyled_item && !self.first_styles {
                 let old_primary = old_styles.get_primary().cloned();
                 report.restyled_items.push((node_id, old_primary));
             }
-            if is_restyled {
+            if is_restyled && !(self.first_styles && !had_style) {
                 report.replaced_styles.push((node_id, old_styles));
             }
         });
@@ -3002,6 +3025,11 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
     };
     let empty_snapshots = SnapshotMap::new();
     let shared_snapshots = style_snapshots.as_deref().unwrap_or(&empty_snapshots);
+    let first_styles = should_traverse && !doc.styled_once();
+    if first_styles {
+        doc.set_styled_once();
+        RESTYLE_REPORT.with(|report| report.borrow_mut().all_new = true);
+    }
     let mut may_change_fixed_cb = false;
     if should_traverse {
         let root_id = root_id.expect("root id checked above");
@@ -3042,6 +3070,7 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
                     .as_deref()
                     .is_some_and(|rare| !rare.last_indexes.is_empty()),
                 may_change_fixed_cb: std::sync::atomic::AtomicBool::new(false),
+                first_styles,
             };
             let token =
                 <RecalcStyle<'_> as DomTraversal<WaveNode<'_>>>::pre_traverse(root, &recalc.shared);
@@ -3070,14 +3099,19 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
         }
     });
     doc.note_restyled_markers(markers);
-    let replaced =
-        RESTYLE_REPORT.with(|report| std::mem::take(&mut report.borrow_mut().replaced_styles));
+    let (replaced, all_new) = RESTYLE_REPORT.with(|report| {
+        let mut report = report.borrow_mut();
+        (
+            std::mem::take(&mut report.replaced_styles),
+            std::mem::take(&mut report.all_new),
+        )
+    });
     let fixed_cbs = if may_change_fixed_cb {
         changed_fixed_cbs(doc, &replaced)
     } else {
         Vec::new()
     };
-    doc.note_replaced_styles(replaced);
+    doc.note_replaced_styles(replaced, all_new);
     let restyled =
         RESTYLE_REPORT.with(|report| std::mem::take(&mut report.borrow_mut().layout_dirty));
     let had_restyled = !restyled.is_empty();
@@ -5100,6 +5134,31 @@ mod tests {
             let flags = doc.links(node).expect("live node").flags();
             assert_eq!(flags & bits, 0, "{node:?}");
         }
+    }
+
+    #[test]
+    fn a_first_pass_lists_no_replaced_styles() {
+        let (mut doc, body, items) = list_doc("li{color:red} li.on{color:lime}");
+        doc.keep_replaced_styles();
+        doc.resolve_styles();
+        let (first, all_new) = doc.take_replaced_styles();
+        assert!(first.is_empty(), "the first pass lists no element");
+        assert!(all_new, "every element is new");
+        set_class(&mut doc, items[0], "on");
+        doc.resolve_styles();
+        let (changed, all_new) = doc.take_replaced_styles();
+        assert!(!all_new);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, items[0]);
+        assert!(changed[0].1.get_primary().is_some(), "with its old style");
+        let fresh = create(&mut doc, "li", &[]);
+        doc.append_child(body, fresh);
+        doc.resolve_styles();
+        let (inserted, all_new) = doc.take_replaced_styles();
+        assert!(!all_new);
+        let entry = inserted.iter().find(|(node, _)| *node == fresh);
+        let (_, old) = entry.expect("the insert is listed");
+        assert!(old.get_primary().is_none(), "an insert has none");
     }
 
     #[test]

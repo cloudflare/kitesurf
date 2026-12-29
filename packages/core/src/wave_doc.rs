@@ -1088,8 +1088,12 @@ impl WaveDoc {
             self.dom.request_full_restyle();
         }
         self.dom.resolve_styles_at(now);
-        let restyled = self.dom.take_replaced_styles();
-        count_visits(restyled.len());
+        let (restyled, all_new) = self.dom.take_replaced_styles();
+        count_visits(if all_new {
+            self.dom.node_count()
+        } else {
+            restyled.len()
+        });
         self.stylo_font_metrics_used |= crate::resources::fonts::take_stylo_font_metrics_used();
         self.stylo_font_metrics_generation = font_generation;
         if replaced_dirty {
@@ -1106,14 +1110,15 @@ impl WaveDoc {
         self.font_needs = needs.filter(|needs| !needs.has_outdated_markers(&self.dom));
         if let Some(needs) = &mut self.font_needs {
             let pending = &self.pending_font_faces;
-            needs.read_changes(&self.dom, pending, &restyled, &layout_dirty_nodes);
+            needs.read_changes(&self.dom, pending, &restyled, all_new, &layout_dirty_nodes);
         }
         let redrawn = match had_font_invalidation {
             true => self.redrawn_in_svgs(&restyled).into(),
             false => Cow::Borrowed(&*restyled),
         };
-        let svgs = self.refresh_changed_svgs(&redrawn, &layout_dirty_nodes, &style_dirty, update);
-        let marker_images_changed = self.discover_css_images(&restyled);
+        let svgs =
+            self.refresh_changed_svgs(&redrawn, all_new, &layout_dirty_nodes, &style_dirty, update);
+        let marker_images_changed = self.discover_css_images(&restyled, all_new);
         let mut damage = self.dom.damage();
         if replaced_dirty {
             damage.insert(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
@@ -1129,6 +1134,39 @@ impl WaveDoc {
         let shows_selection =
             self.dom.text_selection().is_some() || self.dom.get_focussed_node_id().is_some();
         let mut has_new_highlight = false;
+        if all_new {
+            // Every element got its first style in this pass, and the list holds none of them.
+            has_untracked_mutation = true;
+            for (id, links) in self.dom.iter_nodes() {
+                if links.kind != NodeKind::Element {
+                    continue;
+                }
+                let in_svg = self.dom.element(id).is_some_and(|el| {
+                    el.ns.is_svg() && inline_svg_root(&self.dom, id).is_some_and(|root| root != id)
+                });
+                if in_svg {
+                    continue;
+                }
+                let Some(wrapper) = self.dom.stylo_data(id) else {
+                    continue;
+                };
+                let data = wrapper.borrow();
+                let new_all = &data.styles;
+                if new_all.get_primary().is_none() {
+                    continue;
+                }
+                if shows_selection && !new_all.pseudos.is_empty() {
+                    has_new_highlight |= highlight_changed(&ElementStyles::default(), new_all);
+                }
+                let reach = filter_reach(new_all);
+                if reach > 0.0 {
+                    self.filter_reaches.insert(id, reach);
+                    self.resource_nodes.insert(id);
+                } else if !self.filter_reaches.is_empty() {
+                    self.filter_reaches.remove(&id);
+                }
+            }
+        }
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
         let mut compared = FxHashSet::with_capacity_and_hasher(restyled.len(), Default::default());
@@ -2536,6 +2574,7 @@ impl WaveDoc {
     fn refresh_changed_svgs(
         &mut self,
         restyled: &[(NodeId, ElementStyles)],
+        all_new: bool,
         mutated: &[NodeId],
         style_dirty: &[NodeId],
         update: SvgUpdate,
@@ -2551,6 +2590,17 @@ impl WaveDoc {
                     self.svg_changes.insert(node);
                 }
             }
+            if all_new {
+                // Every element got its first style in this pass, and the list holds none.
+                for (node, links) in self.dom.iter_nodes() {
+                    if links.kind == NodeKind::Element
+                        && self.dom.element(node).is_some_and(|el| el.ns.is_svg())
+                        && inline_svg_root(&self.dom, node).is_some()
+                    {
+                        self.svg_changes.insert(node);
+                    }
+                }
+            }
             let in_svg = |node: &NodeId| inline_svg_root(&self.dom, *node).is_some();
             self.svg_changes
                 .extend(style_dirty.iter().copied().filter(in_svg));
@@ -2561,10 +2611,11 @@ impl WaveDoc {
         let mutated: Vec<NodeId> = mutated.iter().copied().chain(noted).collect();
         let viewport = self.dom.viewport();
         let viewport = (viewport.width, viewport.height);
-        let roots = if self.svg_viewport.replace(viewport) == Some(viewport) {
-            self.changed_svg_roots(restyled, &mutated, style_dirty)
-        } else {
+        let same_viewport = self.svg_viewport.replace(viewport) == Some(viewport);
+        let roots = if all_new || !same_viewport {
             self.all_svg_roots()
+        } else {
+            self.changed_svg_roots(restyled, &mutated, style_dirty)
         };
         let needs_layout = update == SvgUpdate::Size && self.resize_svgs(&roots);
         self.svgs.outdate(roots);
@@ -3362,15 +3413,15 @@ impl WaveDoc {
     /// image gained its size: that changes boxes, so it has to happen here, between the cascade
     /// and layout.
     #[allow(clippy::drop_non_drop)]
-    fn discover_css_images(&mut self, restyled: &[(NodeId, ElementStyles)]) -> bool {
+    fn discover_css_images(&mut self, restyled: &[(NodeId, ElementStyles)], all_new: bool) -> bool {
         let mut urls = Vec::new();
         let mut content_urls = Vec::new();
         // Elements that share a style share its images, and most styles name none. One look per
         // style says so, instead of walking the images of every element that has it.
         let mut bare: FxHashSet<*const ComputedValues> = FxHashSet::default();
-        for (id, old_all) in restyled {
-            let Some(wrapper) = self.dom.stylo_data(*id) else {
-                continue;
+        let mut visit = |id: NodeId, old_all: &ElementStyles| {
+            let Some(wrapper) = self.dom.stylo_data(id) else {
+                return;
             };
             let data = wrapper.borrow();
             let styles = &data.styles;
@@ -3390,7 +3441,7 @@ impl WaveDoc {
                     });
             if same_images {
                 drop(data);
-                continue;
+                return;
             }
             if let Some(primary) = styles.get_primary() {
                 let key: *const ComputedValues = &**primary;
@@ -3414,7 +3465,21 @@ impl WaveDoc {
                 }
             }
             drop(data);
+        };
+        if all_new {
+            // Every element got its first style in this pass, and the list holds none of them.
+            let empty = ElementStyles::default();
+            for (id, links) in self.dom.iter_nodes() {
+                if links.kind == NodeKind::Element {
+                    visit(id, &empty);
+                }
+            }
+        } else {
+            for (id, old_all) in restyled {
+                visit(*id, old_all);
+            }
         }
+        drop(visit);
         for url in content_urls {
             self.request_image_url(&url);
             self.content_image_urls.insert(url);

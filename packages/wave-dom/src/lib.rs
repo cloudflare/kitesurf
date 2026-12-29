@@ -631,6 +631,10 @@ pub(crate) struct RareDocumentData {
     pub restyled_markers: Vec<(NodeId, Damage)>,
     pub replaced_styles: Vec<(NodeId, style::data::ElementStyles)>,
     pub keeps_replaced_styles: bool,
+    /// Every element got its first style in the last pass, which listed none of them.
+    pub replaced_all_new: bool,
+    /// Whether any style pass has run, so no element has a style before the first one.
+    pub styled_once: bool,
     /// The elements whose style attribute was set since the last style resolution, which parses it.
     /// Any other element with the attribute has its declarations.
     pub unparsed_styles: FxHashSet<NodeId>,
@@ -8288,11 +8292,29 @@ impl Document {
     pub(crate) fn note_replaced_styles(
         &mut self,
         styles: Vec<(NodeId, style::data::ElementStyles)>,
+        all_new: bool,
     ) {
         let rare = self.rare_doc_mut();
-        if rare.keeps_replaced_styles {
+        if !rare.keeps_replaced_styles {
+            return;
+        }
+        rare.replaced_all_new = all_new;
+        if rare.replaced_styles.is_empty() {
+            rare.replaced_styles = styles;
+        } else {
             rare.replaced_styles.extend(styles);
         }
+    }
+
+    /// Whether a style pass has run, which the first one is not.
+    pub(crate) fn styled_once(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| rare.styled_once)
+    }
+
+    pub(crate) fn set_styled_once(&mut self) {
+        self.rare_doc_mut().styled_once = true;
     }
 
     /// Keep replaced styles for `take_replaced_styles`, which the caller then has to call after
@@ -8302,10 +8324,15 @@ impl Document {
     }
 
     /// The elements that got new styles since the last call, each with the styles it had before.
-    /// An element can be in it more than once, and its first entry is then the oldest.
-    pub fn take_replaced_styles(&mut self) -> Vec<(NodeId, style::data::ElementStyles)> {
-        let rare = self.rare_doc.as_deref_mut();
-        rare.map_or_else(Vec::new, |rare| std::mem::take(&mut rare.replaced_styles))
+    /// An element can be in it more than once, and its first entry is then the oldest. The second
+    /// value says that every element had no style before the last pass, which lists none of them.
+    pub fn take_replaced_styles(&mut self) -> (Vec<(NodeId, style::data::ElementStyles)>, bool) {
+        let Some(rare) = self.rare_doc.as_deref_mut() else {
+            return (Vec::new(), false);
+        };
+        let styles = std::mem::take(&mut rare.replaced_styles);
+        let all_new = std::mem::take(&mut rare.replaced_all_new);
+        (styles, all_new)
     }
 
     /// Like `probe_pseudo_style`, for an eager pseudo-element whose box is not directly inside

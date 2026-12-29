@@ -57,11 +57,22 @@ impl FontNeeds {
         dom: &Document,
         pending: &[PendingFontFace],
         restyled: &[(NodeId, ElementStyles)],
+        all_new: bool,
         marked: &[NodeId],
     ) {
         let mut reader = Reader::new(dom, pending, self);
-        for (id, old) in restyled {
-            reader.read_element(*id, Some(old));
+        if all_new {
+            // Every element got its first style in this pass, and the list holds none of them.
+            let empty = ElementStyles::default();
+            for (id, links) in dom.iter_nodes() {
+                if links.kind == NodeKind::Element {
+                    reader.read_element(id, Some(&empty));
+                }
+            }
+        } else {
+            for (id, old) in restyled {
+                reader.read_element(*id, Some(old));
+            }
         }
         for &(id, _) in dom.restyled_markers() {
             reader.read_marker(id);
