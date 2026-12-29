@@ -2,13 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Typed descriptors of a `@page` rule, as Wave reads them.
+//! Typed descriptors of a `@page` rule.
 
 use crate::conditional::strip_comments;
 use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::{ComponentKind, Input};
+use crate::properties::ext::value::serialize_identifier;
 use crate::syntax::fast_scan::{scan_ident, starts_ident};
-use crate::syntax::{parse_declaration_list, unescape_css};
+use crate::syntax::{parse_declaration_list, tokenize, unescape_css, Token, TokenKind};
 use crate::values::calc::parse_length_no_pct;
 use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
 
@@ -48,6 +49,110 @@ pub struct PagePseudo {
 pub struct PageSelector {
     pub name: Option<String>,
     pub pseudo: PagePseudo,
+}
+
+impl PageSelector {
+    /// Canonical CSS text of one page selector.
+    pub fn css_text(&self) -> String {
+        let mut out = String::new();
+        if let Some(name) = &self.name {
+            serialize_identifier(name, &mut out);
+        }
+        let pseudo = [
+            (self.pseudo.first, "first"),
+            (self.pseudo.left, "left"),
+            (self.pseudo.right, "right"),
+            (self.pseudo.blank, "blank"),
+        ];
+        for (set, keyword) in pseudo {
+            if set {
+                out.push(':');
+                out.push_str(keyword);
+            }
+        }
+        out
+    }
+}
+
+/// A comma-separated list of page selectors.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageSelectorList {
+    pub selectors: Vec<PageSelector>,
+}
+
+impl PageSelectorList {
+    /// Parse a page selector list with the rejections of Chrome's page parser.
+    pub fn parse(prelude: &str) -> Option<PageSelectorList> {
+        let text = prelude.trim_ascii();
+        if text.is_empty() {
+            return Some(PageSelectorList::default());
+        }
+        let tokens = tokenize(text, &StyleLimits::default());
+        let mut selectors = Vec::new();
+        let mut part: Vec<Token> = Vec::new();
+        for token in tokens {
+            match token.kind {
+                TokenKind::Whitespace | TokenKind::Eof => {}
+                TokenKind::Comma => {
+                    selectors.push(parse_selector_tokens(&part, text)?);
+                    part.clear();
+                }
+                _ => part.push(token),
+            }
+        }
+        selectors.push(parse_selector_tokens(&part, text)?);
+        Some(PageSelectorList { selectors })
+    }
+
+    /// Canonical CSS text of the list.
+    pub fn css_text(&self) -> String {
+        let parts: Vec<String> = self.selectors.iter().map(PageSelector::css_text).collect();
+        parts.join(", ")
+    }
+}
+
+/// Canonical CSS text of a page selector list, as CSSOM exposes it.
+pub fn canonicalize_selectors(prelude: &str) -> Option<String> {
+    Some(PageSelectorList::parse(prelude)?.css_text())
+}
+
+fn parse_selector_tokens(tokens: &[Token], src: &str) -> Option<PageSelector> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut selector = PageSelector::default();
+    let mut index = 0;
+    let mut prev_end = None;
+    if tokens[0].kind == TokenKind::Ident {
+        selector.name = Some(unescape_css(tokens[0].span.slice(src)).into_owned());
+        prev_end = Some(tokens[0].span.end);
+        index = 1;
+    }
+    while let Some(colon) = tokens.get(index) {
+        if colon.kind != TokenKind::Colon {
+            return None;
+        }
+        if prev_end.is_some_and(|end| end != colon.span.start) {
+            return None;
+        }
+        let pseudo = tokens.get(index + 1)?;
+        if pseudo.kind != TokenKind::Ident || pseudo.span.start != colon.span.end {
+            return None;
+        }
+        match unescape_css(pseudo.span.slice(src))
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "first" => selector.pseudo.first = true,
+            "left" => selector.pseudo.left = true,
+            "right" => selector.pseudo.right = true,
+            "blank" => selector.pseudo.blank = true,
+            _ => return None,
+        }
+        prev_end = Some(pseudo.span.end);
+        index += 2;
+    }
+    (index == tokens.len()).then_some(selector)
 }
 
 /// The `size` descriptor: a width and height in px, a named size, or an orientation.
@@ -470,5 +575,22 @@ mod tests {
         assert_eq!(rule.margins.right, px(2.0, true));
         assert_eq!(rule.margins.bottom, px(1.0, true));
         assert_eq!(rule.margins.left, px(2.0, true));
+    }
+
+    #[test]
+    fn canonicalizes_selector_lists_and_rejects_invalid_ones() {
+        let canonical = |text: &str| canonicalize_selectors(text);
+        assert_eq!(canonical("").as_deref(), Some(""));
+        assert_eq!(canonical("  A , b:FIRST ").as_deref(), Some("A, b:first"));
+        assert_eq!(canonical(":left").as_deref(), Some(":left"));
+        assert_eq!(
+            canonical("name1\\{\\}name2, Foo:first:LEFT").as_deref(),
+            Some("name1\\{\\}name2, Foo:first:left")
+        );
+        assert_eq!(canonical("a:first:left").as_deref(), Some("a:first:left"));
+        assert_eq!(canonical("--dashed").as_deref(), Some("--dashed"));
+        for bad in ["bogus:visited", "a,", ",", "a,,b", "a :first"] {
+            assert_eq!(canonical(bad), None, "{bad}");
+        }
     }
 }

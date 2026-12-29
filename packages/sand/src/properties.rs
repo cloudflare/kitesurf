@@ -1130,7 +1130,7 @@ macro_rules! shorthands {
             [$(&[$(PropertyId::$longhand),*],)*];
 
         /// Longhands a shorthand expands to; `all` resets every supported physical longhand.
-        pub(crate) fn longhands_for(shorthand: ShorthandId) -> &'static [PropertyId] {
+        pub fn longhands_for(shorthand: ShorthandId) -> &'static [PropertyId] {
             if matches!(shorthand, ShorthandId::All) {
                 all_reset_props()
             } else {

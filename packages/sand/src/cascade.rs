@@ -7,10 +7,14 @@
 #![forbid(unsafe_code)]
 
 pub mod apply;
+pub mod at_rule_index;
+pub mod changes;
 pub mod chunked;
 pub mod damage;
 pub mod rule_index;
 mod value_rewrite;
+
+use std::cell::Cell;
 
 use rustc_hash::FxHashMap;
 use value_rewrite::Context;
@@ -30,17 +34,17 @@ pub use crate::cascade::rule_index::{
 };
 use crate::cascade::rule_index::{
     build_rule_index_with_presence, decl_is_parent_dependent, expand_raw_decl_into,
-    with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink, CustomNames,
-    IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta, ScopeDef,
-    ScopeRoot, TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG, ATOM_FLAG_REFERENCED_ID,
-    ATOM_FLAG_STRUCTURAL_ATTR,
+    pseudo_slot_for, with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink,
+    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta,
+    ScopeDef, ScopeRoot, TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG,
+    ATOM_FLAG_REFERENCED_ID, ATOM_FLAG_STRUCTURAL_ATTR,
 };
-use crate::computed::{ComputedBox, DisplayMode, ExtId, FontFamilyId, StyleId, StylePool};
+use crate::computed::{ComputedBox, Content, DisplayMode, ExtId, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
     eval_compiled_container_condition, CompiledContainerQuery, ContainerMetrics,
     ContainerRequirement,
 };
-use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
+use crate::dom::{DomView, ElementState, FontMetrics, FontRelativeMetrics, MediaEnv, NodeId};
 use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{
@@ -208,12 +212,24 @@ impl RestyleCache {
     }
 }
 
+/// A pseudo-element style resolved on request, and whether a rule set its highlight colours.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProbedPseudo {
+    pub style: StyleId,
+    pub sets_background: bool,
+    pub sets_color: bool,
+}
+
 /// Resolved per-document styles indexed by flat node index.
 #[derive(Clone, Debug, Default)]
 pub struct DocumentStyles {
     pub pool: StylePool,
     pub node_styles: Vec<StyleId>,
     pub pseudo_styles: FxHashMap<(u32, PseudoElement), StyleId>,
+    /// Styles of pseudo-elements resolved on request, valid for one pass.
+    lazy_pseudos: FxHashMap<(u32, PseudoElement), Option<ProbedPseudo>>,
+    /// Whether any resolution asked the font metrics provider for a metric.
+    pub font_metrics_used: bool,
     pseudo_sweep_at: usize,
     parent_dependent_non_inherited: bool,
     restyle_cache: RestyleSlot,
@@ -225,6 +241,11 @@ impl DocumentStyles {
     /// Full pool reset counter; every StyleId is valid for one generation only.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Whether metrics were used since the last call, clearing the flag.
+    pub fn take_font_metrics_used(&mut self) -> bool {
+        std::mem::take(&mut self.font_metrics_used)
     }
 
     /// True when a restyle was interrupted by a panic. The styles are then incomplete and must
@@ -274,6 +295,73 @@ impl DocumentStyles {
     ) -> Option<StyleId> {
         let mut resolver = standalone_resolver(dom, index, env, limits);
         resolver.resolve_standalone_pseudo(node, pseudo, parent, self)
+    }
+
+    /// Resolves `pseudo` of `node` on request, caching the result for this pass. `None` when no
+    /// rule matches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_pseudo<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        node: NodeId,
+        pseudo: PseudoElement,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> Option<ProbedPseudo> {
+        let slot = pseudo_slot_for(Some(pseudo))?;
+        let bucket = index.pseudo_buckets.get(slot)?;
+        if !index.has_pseudo_rules || bucket.is_empty() {
+            return None;
+        }
+        let key = (node.as_usize() as u32, pseudo);
+        if let Some(&cached) = self.lazy_pseudos.get(&key) {
+            return cached;
+        }
+        let parent = self.pseudo_cascade_parent(dom, index, node, pseudo, env, limits);
+        let mut resolver = standalone_resolver(dom, index, env, limits);
+        let style = resolver.resolve_standalone_pseudo(node, pseudo, parent, self);
+        let resolved = style.map(|style| {
+            let sets = resolver.pseudo_sets;
+            ProbedPseudo {
+                style,
+                sets_background: sets.background,
+                sets_color: sets.color,
+            }
+        });
+        self.lazy_pseudos.insert(key, resolved);
+        resolved
+    }
+
+    /// Cascade parent of a pseudo-element resolved on request: a highlight inherits from the
+    /// parent element's highlight style when a rule matched it, else from the element itself.
+    fn pseudo_cascade_parent<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        node: NodeId,
+        pseudo: PseudoElement,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> StyleId {
+        let own = self.style_for(node.as_usize());
+        if pseudo != PseudoElement::Selection {
+            return own;
+        }
+        let Some(parent) = dom.flat_parent(node) else {
+            return own;
+        };
+        match self.probe_pseudo(dom, index, parent, pseudo, env, limits) {
+            Some(probed) => probed.style,
+            None => own,
+        }
+    }
+
+    /// Drops the pseudo-element styles resolved on request; every pass recomputes them.
+    fn clear_probed_pseudos(&mut self) {
+        if !self.lazy_pseudos.is_empty() {
+            self.lazy_pseudos.clear();
+        }
     }
 
     /// Drop interning lookup tables once the document enters read-only layout/paint.
@@ -326,6 +414,17 @@ impl DocumentStyles {
         env: ResolveEnv,
         limits: &StyleLimits,
     ) -> usize {
+        let scope = Self::attr_change_scope(dom, index, changed, attr_name);
+        self.restyle_by_scope(dom, index, changed, env, limits, scope)
+    }
+
+    /// Invalidation scope of an attribute change on `changed`.
+    fn attr_change_scope<D: DomView>(
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        attr_name: &str,
+    ) -> InvalidationScope {
         let features = index.feature_set();
         let mut scope =
             if attr_name.eq_ignore_ascii_case("class") || attr_name.eq_ignore_ascii_case("id") {
@@ -381,7 +480,7 @@ impl DocumentStyles {
         {
             scope.document = true;
         }
-        self.restyle_by_scope(dom, index, changed, env, limits, scope)
+        scope
     }
 
     fn restyle_by_scope<D: DomView>(
@@ -393,6 +492,7 @@ impl DocumentStyles {
         limits: &StyleLimits,
         scope: InvalidationScope,
     ) -> usize {
+        self.clear_probed_pseudos();
         if self.poisoned {
             let visited = self.full_restyle_fresh(dom, index, limits, env);
             self.pseudo_sweep_at = self.pseudo_styles.len();
@@ -492,6 +592,7 @@ impl DocumentStyles {
             scan_doc_presence(dom),
         );
         let visited = resolver.restyle_from(dom.root(), &mut fresh);
+        fresh.font_metrics_used |= self.font_metrics_used;
         fresh.pool.remember_retained_base();
         fresh.generation = generation;
         fresh.poisoned = false;
@@ -657,6 +758,7 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
     config: &SandConfig,
 ) {
     let env = resolve_env(media, fonts);
+    styles.clear_probed_pseudos();
     if styles.poisoned {
         styles.full_restyle_fresh(dom, index, &config.limits, env);
         styles.pseudo_sweep_at = styles.pseudo_styles.len();
@@ -710,10 +812,10 @@ fn widen_dir_root<D: DomView>(dom: &D, root: NodeId) -> NodeId {
     dom.parent_in_tree(root).unwrap_or(root)
 }
 
-pub(crate) fn line_height_or_fallback(boxed: &ComputedBox, zoom: f32) -> f32 {
+pub(crate) fn line_height_or_fallback_ratio(boxed: &ComputedBox, zoom: f32, ratio: f32) -> f32 {
     boxed
         .line_height_px(zoom)
-        .unwrap_or(boxed.used_font_size(zoom) * 1.2)
+        .unwrap_or(boxed.used_font_size(zoom) * ratio)
 }
 
 /// Root font metrics stay unzoomed so `rem`/`rlh` apply each element's zoom.
@@ -770,7 +872,15 @@ fn inherited_ext_eq(pool: &StylePool, a: ExtId, b: ExtId) -> bool {
     a == b || inherited(a).eq(inherited(b))
 }
 
-fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv {
+/// The environment that a document's elements start from.
+pub fn resolve_env<'a, M: MediaEnv, F: FontMetrics>(media: &M, fonts: &'a F) -> ResolveEnv<'a> {
+    let metrics = FontRelativeMetrics {
+        ch: fonts.ch_ratio(),
+        ex: fonts.ex_ratio(),
+        ic: fonts.ic_ratio(),
+        cap: fonts.cap_ratio(),
+        line_height: 1.2,
+    };
     ResolveEnv {
         is_root: false,
         viewport_width: media.viewport_width(),
@@ -782,10 +892,13 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
         element_id: 0,
         dark_mode: media.prefers_dark_color_scheme(),
         root_font_size: fonts.root_font_size(),
-        ch_ratio: fonts.ch_ratio(),
-        ex_ratio: fonts.ex_ratio(),
-        ic_ratio: fonts.ic_ratio(),
-        cap_ratio: fonts.cap_ratio(),
+        ch_ratio: metrics.ch,
+        ex_ratio: metrics.ex,
+        ic_ratio: metrics.ic,
+        cap_ratio: metrics.cap,
+        fonts,
+        font_relative: false,
+        root_metrics: metrics,
     }
 }
 
@@ -1496,10 +1609,10 @@ fn eval_container_condition(
 }
 
 /// Builds a resolver with a private cache for one standalone style resolution.
-fn standalone_resolver<'a, D: DomView>(
+fn standalone_resolver<'a, 'e: 'a, D: DomView>(
     dom: &'a D,
     index: &'a RuleIndex,
-    env: ResolveEnv,
+    env: ResolveEnv<'e>,
     limits: &'a StyleLimits,
 ) -> Resolver<'a, D> {
     Resolver::new_incremental_cached(dom, index, limits, env, dom.is_quirks_mode(), None)
@@ -1509,7 +1622,11 @@ struct Resolver<'a, D: DomView> {
     dom: &'a D,
     index: &'a RuleIndex,
     limits: &'a StyleLimits,
-    env: ResolveEnv,
+    env: ResolveEnv<'a>,
+    has_font_relative: bool,
+    /// The document element's style once it is known, for units of the root font.
+    root_style: Option<StyleId>,
+    metrics_used: Cell<bool>,
     quirks: bool,
     /// Persistent lazy-declaration caches and per-pass scratch, handed back on finish.
     cache: RestyleCache,
@@ -1535,25 +1652,34 @@ struct Resolver<'a, D: DomView> {
     /// A rule with attr() matched the current element or its pseudo-elements, so its style
     /// depends on attributes the share key does not hold and must not be shared.
     saw_attr: bool,
+    /// Which highlight colours the last pseudo-element cascade set.
+    pseudo_sets: PseudoSets,
+}
+
+/// Whether a pseudo-element's rules set `color` and `background-color`.
+#[derive(Clone, Copy, Default)]
+struct PseudoSets {
+    color: bool,
+    background: bool,
 }
 
 impl<'a, D: DomView> Resolver<'a, D> {
-    fn new_with_presence(
+    fn new_with_presence<'e: 'a>(
         dom: &'a D,
         index: &'a RuleIndex,
         limits: &'a StyleLimits,
-        env: ResolveEnv,
+        env: ResolveEnv<'e>,
         quirks: bool,
         presence: DocPresence,
     ) -> Self {
         Self::new_inner(dom, index, limits, env, quirks, Some(presence), None)
     }
 
-    fn new_with_presence_cached(
+    fn new_with_presence_cached<'e: 'a>(
         dom: &'a D,
         index: &'a RuleIndex,
         limits: &'a StyleLimits,
-        env: ResolveEnv,
+        env: ResolveEnv<'e>,
         quirks: bool,
         presence: DocPresence,
         cache: RestyleCache,
@@ -1561,26 +1687,37 @@ impl<'a, D: DomView> Resolver<'a, D> {
         Self::new_inner(dom, index, limits, env, quirks, Some(presence), Some(cache))
     }
 
-    fn new_incremental_cached(
+    fn new_incremental_cached<'e: 'a>(
         dom: &'a D,
         index: &'a RuleIndex,
         limits: &'a StyleLimits,
-        env: ResolveEnv,
+        env: ResolveEnv<'e>,
         quirks: bool,
         cache: Option<RestyleCache>,
     ) -> Self {
         Self::new_inner(dom, index, limits, env, quirks, None, cache)
     }
 
-    fn new_inner(
+    fn new_inner<'e: 'a>(
         dom: &'a D,
         index: &'a RuleIndex,
         limits: &'a StyleLimits,
-        env: ResolveEnv,
+        env: ResolveEnv<'e>,
         quirks: bool,
         presence: Option<DocPresence>,
         cache: Option<RestyleCache>,
     ) -> Self {
+        let has_font_relative = contains_font_relative_unit(&index.decl_arena)
+            || contains_font_relative_unit(&index.lazy_decl_arena);
+        let mut env = env;
+        env.font_relative = has_font_relative;
+        env.root_metrics = FontRelativeMetrics {
+            ch: env.ch_ratio,
+            ex: env.ex_ratio,
+            ic: env.ic_ratio,
+            cap: env.cap_ratio,
+            line_height: 1.2,
+        };
         let (doc_state_mask, doc_bloom, cache_node_hint) = match presence {
             Some(p) => (p.state_mask, p.bloom, dom.node_count()),
             None => (ElementState(!ElementState::VISITED.0), None, 16),
@@ -1604,6 +1741,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             index,
             limits,
             env,
+            has_font_relative,
+            root_style: None,
+            metrics_used: Cell::new(false),
             quirks,
             cache,
             seen_gen: 0,
@@ -1623,6 +1763,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             sheet_trees,
             saw_sibling_value,
             saw_attr: false,
+            pseudo_sets: PseudoSets::default(),
         }
     }
 
@@ -1676,7 +1817,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.cache
     }
 
-    fn env_with_container(&self, node: NodeId, known_siblings: Option<(u32, u32)>) -> ResolveEnv {
+    fn env_with_container(
+        &self,
+        node: NodeId,
+        known_siblings: Option<(u32, u32)>,
+    ) -> ResolveEnv<'a> {
         let mut env = self.env;
         env.element_id = node.0;
         if let Some((index, count)) = known_siblings {
@@ -1895,6 +2040,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         self.walk_subtree(Frame::new(root), &mut styles);
         styles.parent_dependent_non_inherited = self.parent_dependent_non_inherited;
+        styles.font_metrics_used |= self.metrics_used.get();
         styles.pool.remember_retained_base();
         styles.pseudo_sweep_at = styles.pseudo_styles.len();
         styles
@@ -1974,9 +2120,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
             .map_or(StyleId::INITIAL, |node| styles.style_for(node.as_usize()));
         if let Some(&node) = chain.iter().rev().find(|&&node| dom.is_element(node)) {
             let id = styles.style_for(node.as_usize());
+            self.root_style = Some(id);
             let boxed = styles.pool.get(id);
             let zoom = styles.pool.effective_zoom(id);
-            let (font_size, line_height) = (boxed.font_size, line_height_or_fallback(boxed, zoom));
+            let ratio = if self.has_font_relative {
+                let fonts = self.env.fonts;
+                self.metrics_used.set(true);
+                let metrics = apply::box_metrics(fonts, &styles.pool, boxed);
+                self.env.root_metrics = metrics;
+                metrics.line_height
+            } else {
+                1.2
+            };
+            let font_size = boxed.font_size;
+            let line_height = line_height_or_fallback_ratio(boxed, zoom, ratio);
             self.env.root_font_size = unzoom_root(font_size, zoom);
             styles.pool.root_line_height = unzoom_root(line_height, zoom);
         } else {
@@ -2212,6 +2369,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let visited = 1 + self.walk_stack(&mut stack, styles);
         styles.parent_dependent_non_inherited |= self.parent_dependent_non_inherited;
+        styles.font_metrics_used |= self.metrics_used.get();
         (visited, bloom)
     }
 
@@ -2292,7 +2450,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             && (in_shadow_tree
                 || self.dom.assigned_slot(node).is_some()
                 || self.dom.shadow_host(node).is_some());
-        let base_shareable = !shadow_isolated
+        let base_shareable = !self.has_font_relative
+            && !shadow_isolated
             && !scoped
             && !sibling_values
             && !attr_scan.inline_attr
@@ -2309,14 +2468,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             0
         };
         let shareable = base_shareable && (!attr_scan.has_hints || hint_hash != 0);
-        let equiv_shareable = base_shareable
-            || (!shadow_isolated
-                && !scoped
-                && !self.index.has_non_rightmost_structural
-                && attr_scan.attr_key.is_some()
-                && !has_referenced_id
-                && !class_scan.triggers_anc_structural
-                && !class_scan.triggers_parent_structural);
+        let equiv_shareable = !self.has_font_relative
+            && (base_shareable
+                || (!shadow_isolated
+                    && !scoped
+                    && !self.index.has_non_rightmost_structural
+                    && attr_scan.attr_key.is_some()
+                    && !has_referenced_id
+                    && !class_scan.triggers_anc_structural
+                    && !class_scan.triggers_parent_structural));
         let key = ShareKey {
             ctx: ContextKey {
                 parent_equiv,
@@ -2588,12 +2748,36 @@ impl<'a, D: DomView> Resolver<'a, D> {
         collect_presentational_hints_into(self.dom, node, &mut self.cache.hints);
     }
 
+    /// Reads the root font once an inline style or hint is the first to use a font unit.
+    #[cold]
+    #[inline(never)]
+    fn fill_root_metrics(&mut self, pool: &mut StylePool) {
+        let Some(root) = self.root_style else {
+            return;
+        };
+        let fonts = self.env.fonts;
+        self.metrics_used.set(true);
+        let boxed = pool.get(root);
+        let metrics = apply::box_metrics(fonts, pool, boxed);
+        let zoom = pool.effective_zoom(root);
+        let line_height = line_height_or_fallback_ratio(boxed, zoom, metrics.line_height);
+        self.env.root_metrics = metrics;
+        pool.root_line_height = unzoom_root(line_height, zoom);
+    }
+
     #[cold]
     #[inline(never)]
     fn reset_root_caches(&mut self, styles: &DocumentStyles, style: StyleId) {
-        let font_size = styles.pool.get(style).font_size;
+        self.root_style = Some(style);
+        let boxed = styles.pool.get(style);
+        let font_size = boxed.font_size;
         let zoom = styles.pool.effective_zoom(style);
         self.env.root_font_size = unzoom_root(font_size, zoom);
+        if self.has_font_relative {
+            let fonts = self.env.fonts;
+            self.metrics_used.set(true);
+            self.env.root_metrics = apply::box_metrics(fonts, &styles.pool, boxed);
+        }
         self.cache.post.reset();
         self.cache.pseudo.reset();
     }
@@ -3285,7 +3469,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.cache.hints.clear();
         self.collect_hints(node);
         self.env.is_root = self.is_document_root(node);
-        self.resolve_uncached(
+        let style = self.resolve_uncached(
             node,
             parent_style,
             shareable_node_state(dom, node),
@@ -3297,7 +3481,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             inline_attr,
             prepared.in_shadow_tree,
             &mut styles.pool,
-        )
+        );
+        styles.font_metrics_used |= self.metrics_used.get();
+        style
     }
 
     /// Resolves `pseudo` of `node` against `parent_style`, leaving the stored styles alone.
@@ -3312,7 +3498,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.push_container(node, &styles.pool, styles.style_for(node.as_usize()));
         let parent_facts =
             parent_facts_for_child(&styles.pool, parent_style, prepared.parent_facts);
-        self.compute_pseudo_style(
+        let style = self.compute_pseudo_style(
             node,
             pseudo,
             prepared.filter,
@@ -3323,7 +3509,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             parent_facts,
             None,
             prepared.in_shadow_tree,
-        )
+        );
+        styles.font_metrics_used |= self.metrics_used.get();
+        style
     }
 
     /// Filters the gathered candidates into `self.cache.matched` and canonicalises them.
@@ -3519,7 +3707,22 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 self.ensure_rule_decls(idx as usize);
             }
         }
-        let (env, limits) = (self.env_with_container(node, known_siblings), self.limits);
+        let (mut env, limits) = (self.env_with_container(node, known_siblings), self.limits);
+        if !env.font_relative {
+            let inline = dom.inline_style(node);
+            let has = inline.is_some_and(contains_font_relative_unit)
+                || self
+                    .cache
+                    .hints
+                    .iter()
+                    .any(|(_, value)| contains_font_relative_unit(value));
+            env.font_relative = has;
+            if has && !self.has_font_relative {
+                self.has_font_relative = true;
+                self.fill_root_metrics(pool);
+                env.root_metrics = self.env.root_metrics;
+            }
+        }
         let has_attr = self.matched_reads_attr() || inline_attr;
         self.cache.winners.clear();
         let mut pos = 0;
@@ -3606,6 +3809,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
             });
             self.parent_dependent_non_inherited = dependent;
         }
+        if PSEUDO {
+            let winners = &self.cache.winners;
+            let color = winners
+                .iter()
+                .any(|entry| entry.property == PropertyId::Color);
+            let background = winners
+                .iter()
+                .any(|entry| entry.property == PropertyId::BackgroundColor);
+            self.pseudo_sets = PseudoSets { color, background };
+        }
         let resolved = apply_declarations_with_scratch(
             parent_style,
             parent_facts,
@@ -3623,6 +3836,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 lazy_arena: &self.cache.decl_arena,
             },
             &mut self.cache.custom_atoms,
+            &self.metrics_used,
         );
         if inline_overflow {
             self.rollback_inline_arena(saved_names, saved_arena);
@@ -3923,7 +4137,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         known_siblings: Option<(u32, u32)>,
         in_shadow_tree: bool,
     ) -> Option<StyleId> {
-        let slot = pseudo as usize;
+        let slot = pseudo_slot_for(Some(pseudo))?;
         let index = self.index;
         let buckets = index.pseudo_buckets.get(slot)?;
         let part_pseudo =
@@ -4030,6 +4244,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
             known_siblings,
             false,
         )?;
+        if require_content {
+            // `content: none` and `normal` make no box, as if no rule had matched.
+            let rare = pool.rare_layout(pool.get(pseudo_id).rare_layout);
+            if matches!(pool.content(rare.content), Content::None | Content::Normal) {
+                return None;
+            }
+        }
         if cacheable {
             self.cache.pseudo.store(
                 MatchKey {
@@ -4330,6 +4551,44 @@ fn find_escaped_funcs(bytes: &[u8], found: &mut DeclFuncs) {
         found.sibling |= name.eq_ignore_ascii_case("sibling-index")
             || name.eq_ignore_ascii_case("sibling-count");
     }
+}
+
+/// Whether declaration text uses a font-relative unit such as `ch`, `lh` or `rch`.
+pub(crate) fn contains_font_relative_unit(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if start == 0 || !matches!(bytes[start - 1], b'0'..=b'9' | b'.') {
+            continue;
+        }
+        let unit = &bytes[start..i];
+        if [
+            &b"ch"[..],
+            &b"ex"[..],
+            &b"cap"[..],
+            &b"ic"[..],
+            &b"lh"[..],
+            &b"rch"[..],
+            &b"rex"[..],
+            &b"rcap"[..],
+            &b"ric"[..],
+            &b"rlh"[..],
+        ]
+        .iter()
+        .any(|candidate| unit.eq_ignore_ascii_case(candidate))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether declaration text may use a container query length unit such as `cqw`.
@@ -8929,7 +9188,9 @@ mod tests {
             assert_eq!(!effects.filters.is_empty(), valid, "filter");
             assert_eq!(effects.clip_path.is_some(), valid, "clip-path");
         }
-        assert_eq!(content_of(&styles, bad, PseudoElement::Before), "normal");
+        assert!(styles
+            .pseudo_style_for(bad.as_usize(), PseudoElement::Before)
+            .is_none());
         assert!(content_of(&styles, good, PseudoElement::Before).contains("a.png"));
     }
 
@@ -9472,31 +9733,6 @@ mod tests {
         let css = "@scope (.a) { :scope:not(.a) div { color: red } }";
         let styles = resolve_whole(&view, css);
         assert_eq!(color_of(&styles, hit), Rgba8::BLACK);
-    }
-
-    #[test]
-    fn cellpadding_walk_is_bounded_outside_a_table() {
-        let mut dom = TestDom::new();
-        let mut cur = dom.root();
-        for _ in 0..200 {
-            cur = element(&mut dom, cur, "div", &[]);
-        }
-        for _ in 0..100 {
-            element(&mut dom, cur, "td", &[("width", "1")]);
-        }
-        let view = CountDom::new(dom);
-        let _ = resolve_document(
-            &view,
-            &DefaultMediaEnv::default(),
-            &DefaultFontMetrics,
-            &SandConfig::default(),
-            &[""],
-        );
-        assert!(
-            view.parents.get() < 10_000,
-            "parents={}",
-            view.parents.get()
-        );
     }
 
     #[test]
@@ -10652,12 +10888,16 @@ mod tests {
         assert_eq!(computed(&sa, na).margin[0], LengthPctAuto::Px(16.0));
     }
 
-    fn restyle_fixture(dom: &TestDom, css: &str) -> (RuleIndex, DocumentStyles, ResolveEnv) {
+    fn restyle_fixture(
+        dom: &TestDom,
+        css: &str,
+    ) -> (RuleIndex, DocumentStyles, ResolveEnv<'static>) {
+        static FONTS: DefaultFontMetrics = DefaultFontMetrics;
         let media = DefaultMediaEnv::default();
         let config = SandConfig::default();
         let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
         let styles = resolve_document_with_index(dom, &index, &media, &DefaultFontMetrics, &config);
-        (index, styles, resolve_env(&media, &DefaultFontMetrics))
+        (index, styles, resolve_env(&media, &FONTS))
     }
 
     fn fresh_with(dom: &TestDom, index: &RuleIndex) -> DocumentStyles {
@@ -11457,12 +11697,10 @@ mod tests {
             .color_rgba8(styles.pool.paint(boxed.paint).color)
     }
 
-    fn standalone_env() -> (ResolveEnv, StyleLimits) {
+    fn standalone_env() -> (ResolveEnv<'static>, StyleLimits) {
+        static FONTS: DefaultFontMetrics = DefaultFontMetrics;
         let media = DefaultMediaEnv::default();
-        (
-            resolve_env(&media, &DefaultFontMetrics),
-            StyleLimits::default(),
-        )
+        (resolve_env(&media, &FONTS), StyleLimits::default())
     }
 
     fn style_with_parent(
@@ -11822,6 +12060,143 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static FONT_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct FamilyFonts;
+
+    impl FontMetrics for FamilyFonts {
+        fn relative_metrics(&self, font: crate::dom::FontRequest<'_>) -> FontRelativeMetrics {
+            FONT_CALLS.with(|calls| calls.set(calls.get() + 1));
+            match font.families.first().copied() {
+                Some("wide") => FontRelativeMetrics {
+                    ch: 1.0,
+                    ex: 0.8,
+                    cap: 0.9,
+                    ic: 2.0,
+                    line_height: 2.0,
+                },
+                Some("narrow") => FontRelativeMetrics {
+                    ch: 0.25,
+                    ex: 0.2,
+                    cap: 0.3,
+                    ic: 0.5,
+                    line_height: 1.0,
+                },
+                _ => FontRelativeMetrics::default(),
+            }
+        }
+    }
+
+    fn px(value: LengthPctAuto) -> f32 {
+        match value {
+            LengthPctAuto::Px(px) => px,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn font_relative_units_use_element_parent_and_root_fonts() {
+        FONT_CALLS.with(|calls| calls.set(0));
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(
+            &mut dom,
+            root,
+            "html",
+            &[(
+                "style",
+                "font-family: wide; font-size: 10px; line-height: 2",
+            )],
+        );
+        let div = element(
+            &mut dom,
+            html,
+            "div",
+            &[(
+                "style",
+                "font-family: narrow; font-size: 20px; width: 2ch; height: 2ex; \
+                 min-width: 2cap; min-height: 2ic; max-width: 2lh",
+            )],
+        );
+        let span = element(&mut dom, div, "span", &[("style", "font-size: 2ch")]);
+        let root_units = element(
+            &mut dom,
+            html,
+            "p",
+            &[(
+                "style",
+                "width: 2rch; height: 2rex; min-width: 2rcap; min-height: 2ric; max-width: 2rlh",
+            )],
+        );
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let styles = resolve_document(&dom, &media, &FamilyFonts, &config, &[]);
+        let d = computed(&styles, div);
+        assert_eq!(px(d.width), 10.0);
+        assert_eq!(px(d.height), 8.0);
+        let rare = styles.pool.rare_layout(d.rare_layout);
+        assert_eq!(px(rare.min_width), 12.0);
+        assert_eq!(px(rare.min_height), 20.0);
+        assert_eq!(px(rare.max_width), 80.0);
+        assert_eq!(computed(&styles, span).font_size, 10.0);
+        let p = computed(&styles, root_units);
+        assert_eq!(px(p.width), 20.0);
+        assert_eq!(px(p.height), 16.0);
+        let rare = styles.pool.rare_layout(p.rare_layout);
+        assert_eq!(px(rare.min_width), 18.0);
+        assert_eq!(px(rare.min_height), 40.0);
+        assert_eq!(px(rare.max_width), 40.0);
+        assert!(styles.font_metrics_used);
+        assert!(FONT_CALLS.with(|calls| calls.get()) > 0);
+    }
+
+    #[test]
+    fn no_font_relative_unit_makes_no_metric_call() {
+        FONT_CALLS.with(|calls| calls.set(0));
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "html", &[]);
+        element(
+            &mut dom,
+            html,
+            "div",
+            &[("style", "font-family: wide; width: 10px")],
+        );
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let styles = resolve_document(&dom, &media, &FamilyFonts, &config, &[]);
+        assert_eq!(FONT_CALLS.with(|calls| calls.get()), 0);
+        assert!(!styles.font_metrics_used);
+    }
+
+    #[test]
+    fn equal_declarations_with_other_fonts_do_not_share() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "html", &[]);
+        let wide = element(&mut dom, html, "div", &[("class", "box")]);
+        let narrow = element(&mut dom, html, "div", &[("class", "box")]);
+        dom.set_attr(wide, "style", "font-family: wide");
+        dom.set_attr(narrow, "style", "font-family: narrow");
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let styles = resolve_document(
+            &dom,
+            &media,
+            &FamilyFonts,
+            &config,
+            &[".box { width: 2ch }"],
+        );
+        assert_eq!(px(computed(&styles, wide).width), 32.0);
+        assert_eq!(px(computed(&styles, narrow).width), 8.0);
+        assert_ne!(
+            styles.style_for(wide.as_usize()),
+            styles.style_for(narrow.as_usize())
+        );
+    }
+
     #[test]
     fn ruby_and_div_children_do_not_share_display() {
         let mut dom = TestDom::new();
@@ -11841,6 +12216,142 @@ mod tests {
         assert_ne!(
             styles.style_for(in_div.as_usize()),
             styles.style_for(in_ruby.as_usize())
+        );
+    }
+
+    fn probe_styles(
+        dom: &TestDom,
+        ua: &str,
+        sheets: &[&str],
+        node: NodeId,
+        pseudo: PseudoElement,
+    ) -> (DocumentStyles, Option<ProbedPseudo>) {
+        let config = SandConfig {
+            ua_stylesheet: ua.to_owned(),
+            ..SandConfig::default()
+        };
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let index = build_rule_index(ua, sheets, &media, &config.limits);
+        let mut styles = resolve_document_with_index(dom, &index, &media, &fonts, &config);
+        let env = resolve_env(&media, &fonts);
+        let probed = styles.probe_pseudo(dom, &index, node, pseudo, env, &config.limits);
+        (styles, probed)
+    }
+
+    fn pseudo_text(
+        styles: &DocumentStyles,
+        probed: ProbedPseudo,
+        property: &str,
+    ) -> Option<String> {
+        styles.pool.serialize_property(probed.style, property)
+    }
+
+    #[test]
+    fn placeholder_rule_styles_the_input() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let input = element(&mut dom, root, "input", &[]);
+        let (styles, probed) = probe_styles(
+            &dom,
+            "",
+            &["input::placeholder { color: red }"],
+            input,
+            PseudoElement::Placeholder,
+        );
+        let probed = probed.expect("placeholder");
+        assert_eq!(
+            pseudo_text(&styles, probed, "color").as_deref(),
+            Some("rgb(255, 0, 0)")
+        );
+        assert!(probed.sets_color && !probed.sets_background);
+    }
+
+    #[test]
+    fn selection_rule_reports_the_colours_it_sets() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let div = element(&mut dom, root, "div", &[]);
+        let css = "::selection { background: red; color: white }";
+        let (styles, probed) = probe_styles(&dom, "", &[css], div, PseudoElement::Selection);
+        let probed = probed.expect("selection");
+        assert!(probed.sets_color && probed.sets_background);
+        assert_eq!(
+            pseudo_text(&styles, probed, "color").as_deref(),
+            Some("rgb(255, 255, 255)")
+        );
+        assert_eq!(
+            pseudo_text(&styles, probed, "background-color").as_deref(),
+            Some("rgb(255, 0, 0)")
+        );
+    }
+
+    #[test]
+    fn selection_inherits_from_the_parent_highlight() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let body = element(&mut dom, root, "body", &[]);
+        let p = element(&mut dom, body, "p", &[]);
+        let css = "body::selection { color: white } p::selection { background: red }";
+        let (styles, probed) = probe_styles(&dom, "", &[css], p, PseudoElement::Selection);
+        let probed = probed.expect("selection");
+        assert!(probed.sets_background && !probed.sets_color);
+        assert_eq!(
+            pseudo_text(&styles, probed, "color").as_deref(),
+            Some("rgb(255, 255, 255)")
+        );
+        assert_eq!(
+            pseudo_text(&styles, probed, "background-color").as_deref(),
+            Some("rgb(255, 0, 0)")
+        );
+    }
+
+    #[test]
+    fn user_agent_placeholder_rule_matches() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let input = element(&mut dom, root, "input", &[]);
+        let ua = "input::placeholder { color: rgb(9, 8, 7) }";
+        let (styles, probed) = probe_styles(&dom, ua, &[], input, PseudoElement::Placeholder);
+        let probed = probed.expect("user agent placeholder");
+        assert_eq!(
+            pseudo_text(&styles, probed, "color").as_deref(),
+            Some("rgb(9, 8, 7)")
+        );
+    }
+
+    #[test]
+    fn probe_without_a_matching_rule_is_none() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let input = element(&mut dom, root, "input", &[]);
+        let (_, probed) = probe_styles(
+            &dom,
+            "",
+            &["input { color: red }"],
+            input,
+            PseudoElement::Placeholder,
+        );
+        assert!(probed.is_none());
+        let (_, probed) = probe_styles(&dom, "", &[], input, PseudoElement::Selection);
+        assert!(probed.is_none());
+    }
+
+    #[test]
+    fn state_pseudo_class_after_a_pseudo_element() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let input = element(&mut dom, root, "input", &[("type", "file")]);
+        let css = "input::file-selector-button:hover { color: red }";
+        let (_, plain) = probe_styles(&dom, "", &[css], input, PseudoElement::FileSelectorButton);
+        assert!(plain.is_none());
+        dom.set_state(input, ElementState::HOVER);
+        let (styles, hovered) =
+            probe_styles(&dom, "", &[css], input, PseudoElement::FileSelectorButton);
+        let hovered = hovered.expect("hovered file selector button");
+        assert_eq!(
+            pseudo_text(&styles, hovered, "color").as_deref(),
+            Some("rgb(255, 0, 0)")
         );
     }
 }

@@ -1397,7 +1397,7 @@ pub(crate) fn unzoom_style(
     }
 }
 
-pub(crate) fn fmt_px(value: f32) -> String {
+pub fn fmt_px(value: f32) -> String {
     fmt_num_suffix(value, "px")
 }
 

@@ -628,7 +628,7 @@ fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
     }
 }
 
-fn identity4() -> [f32; 16] {
+pub(crate) fn identity4() -> [f32; 16] {
     [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]
@@ -726,7 +726,7 @@ fn op_matrix4(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 16] {
     }
 }
 
-fn multiply_4x4(lhs: &[f32; 16], rhs: &[f32; 16]) -> [f32; 16] {
+pub(crate) fn multiply_4x4(lhs: &[f32; 16], rhs: &[f32; 16]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for (row, out_row) in out.chunks_exact_mut(4).enumerate() {
         for (col, slot) in out_row.iter_mut().enumerate() {
@@ -739,7 +739,7 @@ fn multiply_4x4(lhs: &[f32; 16], rhs: &[f32; 16]) -> [f32; 16] {
     out
 }
 
-fn compose_4d_matrix(ops: &[TransformOp], box_w: f32, box_h: f32) -> [f32; 16] {
+pub(crate) fn compose_4d_matrix(ops: &[TransformOp], box_w: f32, box_h: f32) -> [f32; 16] {
     let mut result = identity4();
     for op in ops {
         result = multiply_4x4(&op_matrix4(op, box_w, box_h), &result);

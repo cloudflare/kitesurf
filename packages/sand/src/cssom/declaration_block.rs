@@ -21,6 +21,7 @@ use crate::syntax::tokenizer::{normalize_value, unescape_css};
 use crate::values::attr::validate_calls;
 
 use super::shorthand_text::{shorthand_text, SUPPORTED_SHORTHANDS};
+use super::specified_text::specified_text;
 
 /// Canonical longhand id or a case-sensitive custom property name.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,11 +142,10 @@ impl DeclarationBlock {
         }
     }
 
-    /// Set one property or shorthand; false when the name or value is invalid.
+    /// Set one property or shorthand; true only when the block changed.
     /// An empty value removes the property, as in `setProperty`.
     pub fn set(&mut self, name: &str, value: &str, important: bool, limits: &StyleLimits) -> bool {
-        let is_blank = value.trim_ascii().is_empty();
-        if value.is_empty() || (is_blank && !name.starts_with("--")) {
+        if value.is_empty() {
             return self.remove(name);
         }
         self.apply_text(name, value, important, limits, false)
@@ -267,20 +267,14 @@ impl DeclarationBlock {
                     return false;
                 };
                 let name = Name::Custom(custom.to_string());
-                self.store(name, text.into_owned(), important, from_parse);
-                true
+                self.store(name, text.into_owned(), important, from_parse)
             }
             Target::Property(property) => {
                 if !valid_longhand(property, value, limits) {
                     return false;
                 }
-                self.store(
-                    Name::Property(property),
-                    value.to_string(),
-                    important,
-                    from_parse,
-                );
-                true
+                let text = specified_text(property, value, limits);
+                self.store(Name::Property(property), text, important, from_parse)
             }
             Target::Shorthand(shorthand) => {
                 self.apply_shorthand(shorthand, value, important, limits, from_parse)
@@ -313,26 +307,31 @@ impl DeclarationBlock {
                 .position(|&property| property == decl.property)
                 .unwrap_or(usize::MAX)
         });
+        let mut changed = false;
         for decl in expanded {
             let name = Name::Property(decl.property);
-            self.store(name, decl.value, important, from_parse);
+            let text = specified_text(decl.property, &decl.value, limits);
+            changed |= self.store(name, text, important, from_parse);
         }
-        true
+        changed
     }
 
     /// Chrome moves a repeated declaration to the end while it parses. A set keeps the place of
-    /// the old value, unless that one was important.
-    fn store(&mut self, name: Name, value: String, important: bool, from_parse: bool) {
+    /// the old value, unless that one was important. Returns whether the block changed.
+    fn store(&mut self, name: Name, value: String, important: bool, from_parse: bool) -> bool {
         let mut decl = Declaration {
             name,
             value,
             important,
         };
         if let Some(at) = self.entries.iter().position(|old| old.name == decl.name) {
-            let old = &mut self.entries[at];
+            let old = &self.entries[at];
+            if !from_parse && old.value == decl.value && old.important == decl.important {
+                return false;
+            }
             if !from_parse && !old.important {
-                *old = decl;
-                return;
+                self.entries[at] = decl;
+                return true;
             }
             let old = self.entries.remove(at);
             if from_parse && old.important && !decl.important {
@@ -340,6 +339,7 @@ impl DeclarationBlock {
             }
         }
         self.entries.push(decl);
+        true
     }
 }
 
@@ -380,6 +380,11 @@ mod tests {
         assert_eq!(block.len(), 1);
         assert!(block.set("COLOR", "green", false, &limits));
         assert_eq!(block.value("color").as_deref(), Some("green"));
+        assert!(!block.set("color", "green", false, &limits));
+        assert!(!block.set("color", "GREEN", false, &limits));
+        assert!(block.set("color", "", false, &limits));
+        assert!(!block.set("color", "", false, &limits));
+        assert_eq!(block.value("color"), None);
         assert!(!block.set("not-a-property", "1px", false, &limits));
     }
 
@@ -574,6 +579,36 @@ mod tests {
             "border-block: 1px solid red;",
         ),
     ];
+
+    #[test]
+    fn serializes_specified_values_as_chrome_does() {
+        let limits = limits();
+        let cases: &[(&str, &str, &str)] = &[
+            ("left", "0", "0px"),
+            ("margin-top", "0", "0px"),
+            ("color", "#F00", "rgb(255, 0, 0)"),
+            ("width", "010.50PX", "10.5px"),
+            ("margin-left", "var( --X )", "var( --X )"),
+            ("gap", "0", "0px"),
+            ("grid-gap", "1px 2px", "1px 2px"),
+            ("grid-column", "3", "3"),
+            ("grid-row", "span 2 / 3", "span 2 / 3"),
+            ("grid-area", "1 / 2", "1 / 2"),
+            (
+                "grid-template",
+                "\"a\" 10px \"b\" / 1fr",
+                "\"a\" 10px \"b\" / 1fr",
+            ),
+            ("grid", "auto-flow 50px / 1fr", "auto-flow 50px / 1fr"),
+            ("grid", "none", "none"),
+        ];
+        for &(property, input, expected) in cases {
+            let css = format!("{property}: {input}");
+            let block = DeclarationBlock::parse(&css, &limits);
+            let actual = block.value(property).unwrap_or_default();
+            assert_eq!(actual, expected, "{property} in {css}");
+        }
+    }
 
     #[test]
     fn matches_chrome_159_shorthand_serialization() {

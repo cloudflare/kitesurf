@@ -4,7 +4,7 @@
 
 //! Randomized tests of each parser and of the whole cascade, run from fixed seeds.
 
-use crate::cascade::apply::ResolveEnv;
+use crate::cascade::resolve_env;
 use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::{resolve_document, restyle_subtree, DocumentStyles};
 use crate::computed::{
@@ -640,22 +640,7 @@ pub fn structured_css_fuzz(seed: u64) {
                 &fixture.media,
                 &fixture.config.limits,
             );
-            let env = ResolveEnv {
-                is_root: false,
-                viewport_width: 1280.0,
-                viewport_height: 720.0,
-                container_width: 1280.0,
-                container_height: 720.0,
-                sibling_index: 1,
-                sibling_count: 1,
-                element_id: 0,
-                dark_mode: false,
-                root_font_size: 16.0,
-                ch_ratio: 0.5,
-                ex_ratio: 0.5,
-                ic_ratio: 1.0,
-                cap_ratio: 0.7,
-            };
+            let env = resolve_env(&fixture.media, &DefaultFontMetrics);
             let limits = &fixture.config.limits;
             let count = styles.restyle_for_class_change(dom, &index, changed, "open", env, limits);
             assert!(count <= dom.node_count(), "restyle count out of bounds");

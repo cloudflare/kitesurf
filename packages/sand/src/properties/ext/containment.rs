@@ -90,21 +90,13 @@ static CONTAIN_INTRINSIC: Syntax = Syntax::OneOf(&[
     LENGTH_NON_NEGATIVE,
 ]);
 
-/// Counter parts: none, <custom-ident> <integer>?, reversed(<custom-ident>).
+/// Counter parts: none, <custom-ident> <integer>?. Chrome has no `reversed()`.
 static COUNTER_NAME: Syntax = Syntax::Ident { not: &["none"] };
-static COUNTER_REVERSED: Syntax = Syntax::Func("reversed", &COUNTER_NAME);
 static COUNTER_NAME_PAIR: Syntax =
     Syntax::Seq(Sep::Space, &[COUNTER_NAME, Syntax::Opt(&INTEGER_ANY)]);
-static COUNTER_REVERSED_PAIR: Syntax = Syntax::Seq(
-    Sep::Space,
-    &[
-        Syntax::OneOf(&[COUNTER_REVERSED, COUNTER_NAME]),
-        Syntax::Opt(&INTEGER_ANY),
-    ],
-);
 static COUNTER_INCREMENT_PAIR: Syntax = Syntax::Map(&COUNTER_NAME_PAIR, counter_increment_pair);
-static COUNTER_SET_PAIR: Syntax = Syntax::Map(&COUNTER_NAME_PAIR, counter_set_pair);
-static COUNTER_RESET_PAIR: Syntax = Syntax::Map(&COUNTER_REVERSED_PAIR, counter_reset_pair);
+static COUNTER_SET_PAIR: Syntax = Syntax::Map(&COUNTER_NAME_PAIR, counter_zero_pair);
+static COUNTER_RESET_PAIR: Syntax = Syntax::Map(&COUNTER_NAME_PAIR, counter_zero_pair);
 static COUNTER_INCREMENT_LIST: Syntax = space_repeat(&COUNTER_INCREMENT_PAIR, usize::MAX);
 static COUNTER_RESET_LIST: Syntax = space_repeat(&COUNTER_RESET_PAIR, usize::MAX);
 static COUNTER_SET_LIST: Syntax = space_repeat(&COUNTER_SET_PAIR, usize::MAX);
@@ -198,21 +190,7 @@ fn counter_increment_pair(value: ExtValue) -> Option<ExtValue> {
     counter_pair(value, 1)
 }
 
-fn counter_set_pair(value: ExtValue) -> Option<ExtValue> {
-    counter_pair(value, 0)
-}
-
-/// `reversed(<custom-ident>)` without a value keeps no integer.
-fn counter_reset_pair(value: ExtValue) -> Option<ExtValue> {
-    let reversed_alone = match &value {
-        ExtValue::List { items, .. } => {
-            items.len() == 1 && matches!(items.first(), Some(ExtValue::Func { .. }))
-        }
-        _ => false,
-    };
-    if reversed_alone {
-        return Some(value);
-    }
+fn counter_zero_pair(value: ExtValue) -> Option<ExtValue> {
     counter_pair(value, 0)
 }
 
@@ -382,18 +360,10 @@ mod tests {
                 "chapter chapter 9",
                 Some("chapter 0 chapter 9"),
             ),
-            ("counter-reset", "reversed(a)", Some("reversed(a)")),
-            ("counter-reset", "reversed(a) 5", Some("reversed(a) 5")),
-            ("counter-reset", "reversed(a) 0", Some("reversed(a) 0")),
-            (
-                "counter-reset",
-                "reversed(a) -2147483648",
-                Some("reversed(a) -2147483647"),
-            ),
-            ("counter-reset", "reversed(a) b", Some("reversed(a) b 0")),
+            ("counter-reset", "reversed(a)", None),
+            ("counter-reset", "reversed(a) 5", None),
             ("counter-reset", "none", Some("none")),
             ("counter-reset", "5", None),
-            ("counter-reset", "reversed(none)", None),
             ("counter-reset", "a 1, b", None),
             ("counter-set", "myCounter", Some("myCounter 0")),
             (

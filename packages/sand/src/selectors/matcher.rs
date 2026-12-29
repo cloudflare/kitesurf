@@ -1207,12 +1207,12 @@ fn match_host<D: DomView>(
         && list.is_none_or(|l| cache.isolated(|cache| matches_any(dom, node, l, &[], ctx, cache)))
 }
 
+/// The root element of the document. The top element of a shadow tree or of a detached tree is
+/// not one.
 #[inline(never)]
-/// The document root element. A shadow tree's top element is not one: its shadow root has a host.
 pub(crate) fn is_root<D: DomView>(dom: &D, node: NodeId) -> bool {
-    dom.parent(node).is_none_or(|parent| {
-        !dom.is_element(parent) && !dom.parent(parent).is_some_and(|host| dom.is_element(host))
-    })
+    let root = dom.root();
+    node == root || (dom.parent(node) == Some(root) && !dom.is_element(root))
 }
 
 #[inline(always)]

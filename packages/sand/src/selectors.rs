@@ -14,6 +14,7 @@ pub(crate) mod directionality;
 pub(crate) mod matcher;
 mod parser;
 mod prefilter;
+pub mod serialize;
 #[cfg(test)]
 mod tests;
 
@@ -22,11 +23,10 @@ pub use matcher::{
     matches_selector, matches_selector_list, matches_selector_with_has_cache, MatchCache,
 };
 pub(crate) use matcher::matches_selector_list_with_cache;
-pub use parser::parse_selector_list;
+pub use parser::{parse_selector_list, parse_selector_list_with_namespaces, NamespaceMap};
 pub(crate) use parser::{
     ancestor_mask, parse_selector_list_nesting_into, parse_selector_list_strict,
-    parse_selector_list_with_namespaces, parse_selector_list_with_namespaces_into, CommaSplitter,
-    NamespaceMap, NestingParent,
+    parse_selector_list_with_namespaces_into, CommaSplitter, NestingParent,
 };
 pub use prefilter::{filter_selector_list_text, filter_selector_list_text_limits, FilteredSelector};
 

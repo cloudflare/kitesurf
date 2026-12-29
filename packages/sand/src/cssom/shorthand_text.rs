@@ -4,7 +4,12 @@
 
 //! Canonical shorthand text from longhand value texts.
 
+use crate::computed::grid::{parse_grid_line_with, GridLine};
+use crate::computed::serialize::fmt_grid_line;
+use crate::limits::StyleLimits;
+use crate::properties::ext::syntax::Input;
 use crate::properties::{longhands_for, parse_css_wide, CssWideKeyword, ShorthandId};
+use crate::values::calc::EvalContext;
 use ShorthandId::*;
 
 #[derive(Clone, Copy)]
@@ -21,13 +26,17 @@ enum Kind {
     ListStyle,
     Columns,
     TextDecoration,
+    Grid,
+    GridTemplate,
+    GridLine,
+    GridArea,
 }
 
 fn kind(shorthand: ShorthandId) -> Option<Kind> {
     Some(match shorthand {
         Margin | Padding | Inset | BorderWidth | BorderStyle | BorderColor | ScrollMargin
         | ScrollPadding => Kind::Sides,
-        Overflow | Gap | MarginInline | MarginBlock | PaddingInline | PaddingBlock
+        Overflow | Gap | GridGap | MarginInline | MarginBlock | PaddingInline | PaddingBlock
         | InsetInline | InsetBlock | PlaceContent | PlaceItems | PlaceSelf => Kind::Pair,
         BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | ColumnRule => Kind::Line,
         BorderBlock | BorderInline => Kind::LinePair,
@@ -39,6 +48,10 @@ fn kind(shorthand: ShorthandId) -> Option<Kind> {
         ListStyle => Kind::ListStyle,
         Columns => Kind::Columns,
         TextDecoration => Kind::TextDecoration,
+        Grid => Kind::Grid,
+        GridTemplate => Kind::GridTemplate,
+        GridColumn | GridRow => Kind::GridLine,
+        GridArea => Kind::GridArea,
         _ => return None,
     })
 }
@@ -48,6 +61,7 @@ pub(crate) const SUPPORTED_SHORTHANDS: &[ShorthandId] = &[
     Border,
     BorderBlock,
     BorderInline,
+    Grid,
     BorderImage,
     BorderWidth,
     BorderStyle,
@@ -60,6 +74,7 @@ pub(crate) const SUPPORTED_SHORTHANDS: &[ShorthandId] = &[
     ScrollPadding,
     TextDecoration,
     Columns,
+    GridArea,
     BorderTop,
     BorderRight,
     BorderBottom,
@@ -68,8 +83,11 @@ pub(crate) const SUPPORTED_SHORTHANDS: &[ShorthandId] = &[
     ColumnRule,
     Flex,
     ListStyle,
+    GridTemplate,
     Overflow,
     Gap,
+    GridColumn,
+    GridRow,
     MarginInline,
     MarginBlock,
     PaddingInline,
@@ -127,7 +145,7 @@ fn common_wide(values: &[&str]) -> Option<&'static str> {
 fn uses_initial_placeholder(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Line | Kind::LinePair | Kind::Border | Kind::BorderImage
+        Kind::Line | Kind::LinePair | Kind::Border | Kind::BorderImage | Kind::Grid
     ) || matches!(kind, Kind::ListStyle | Kind::TextDecoration)
 }
 
@@ -145,6 +163,10 @@ fn serialize(kind: Kind, values: &[&str]) -> Option<String> {
         Kind::ListStyle => list_style(values),
         Kind::Columns => columns(values),
         Kind::TextDecoration => text_decoration(values),
+        Kind::Grid => grid(values),
+        Kind::GridTemplate => grid_template(values),
+        Kind::GridLine => grid_line(values),
+        Kind::GridArea => grid_area(values),
     }
 }
 
@@ -339,6 +361,176 @@ fn text_decoration(values: &[&str]) -> Option<String> {
         .filter(|value| *value != "initial")
         .collect();
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn top_tokens(text: &str) -> Vec<String> {
+    let limits = StyleLimits::default();
+    let Some(mut input) = Input::new(text, &limits) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while let Some(component) = input.next_component() {
+        out.push(component.text().to_owned());
+    }
+    out
+}
+
+fn starts_repeat(token: &str) -> bool {
+    token
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("repeat("))
+}
+
+fn initial_or<'a>(value: &'a str, default: &'a str) -> &'a str {
+    if value == "initial" {
+        default
+    } else {
+        value
+    }
+}
+
+fn grid_line_parts(value: &str) -> (String, bool) {
+    let eval = EvalContext::default();
+    let Some(line) = parse_grid_line_with(value, &eval, &StyleLimits::default()) else {
+        return (value.to_owned(), false);
+    };
+    (
+        fmt_grid_line(&line),
+        matches!(&line, GridLine::Named(_, None)),
+    )
+}
+
+fn can_omit(start: &(String, bool), end: &(String, bool)) -> bool {
+    (start.1 && start.0 == end.0) || (!start.1 && end.0 == "auto")
+}
+
+fn grid_line(values: &[&str]) -> Option<String> {
+    let (start, end) = (grid_line_parts(values[0]), grid_line_parts(values[1]));
+    if can_omit(&start, &end) {
+        return Some(start.0);
+    }
+    Some(format!("{} / {}", start.0, end.0))
+}
+
+fn grid_area(values: &[&str]) -> Option<String> {
+    let rs = grid_line_parts(values[0]);
+    let cs = grid_line_parts(values[1]);
+    let re = grid_line_parts(values[2]);
+    let ce = grid_line_parts(values[3]);
+    let (c, r, i) = (can_omit(&cs, &ce), can_omit(&rs, &re), can_omit(&rs, &cs));
+    let trailing = 3 - usize::from(c) - usize::from(c && r) - usize::from(c && r && i);
+    let mut out = rs.0;
+    for value in [&cs, &re, &ce].into_iter().take(trailing) {
+        out.push_str(" / ");
+        out.push_str(&value.0);
+    }
+    Some(out)
+}
+
+fn track_groups(rows: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let mut names = vec![String::new()];
+    let mut tracks = Vec::new();
+    for token in top_tokens(rows) {
+        if token.starts_with('[') {
+            let last = names.last_mut()?;
+            if !token.ends_with(']') || !last.is_empty() {
+                return None;
+            }
+            *last = token;
+        } else if starts_repeat(&token) {
+            return None;
+        } else {
+            tracks.push(token);
+            names.push(String::new());
+        }
+    }
+    (!tracks.is_empty()).then_some((names, tracks))
+}
+
+fn grid_template(values: &[&str]) -> Option<String> {
+    let [rows, cols, areas] = values else {
+        return None;
+    };
+    let rows = initial_or(rows, "none");
+    let cols = initial_or(cols, "none");
+    let areas = initial_or(areas, "none");
+    if areas == "none" {
+        if matches!(rows, "none" | "initial") && matches!(cols, "none" | "initial") {
+            return Some("none".to_owned());
+        }
+        return Some(format!("{rows} / {cols}"));
+    }
+    let strings = top_tokens(areas);
+    let (names, tracks) = track_groups(rows)?;
+    if strings.len() != tracks.len() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for (index, string) in strings.iter().enumerate() {
+        if !names[index].is_empty() {
+            parts.push(&names[index]);
+        }
+        parts.push(string);
+        if tracks[index] != "auto" {
+            parts.push(&tracks[index]);
+        }
+    }
+    if !names[tracks.len()].is_empty() {
+        parts.push(&names[tracks.len()]);
+    }
+    let mut out = parts.join(" ");
+    if !matches!(cols, "none" | "initial") {
+        if top_tokens(cols).iter().any(|token| starts_repeat(token)) {
+            return None;
+        }
+        out.push_str(" / ");
+        out.push_str(cols);
+    }
+    Some(out)
+}
+
+fn flow_has(flow: &str, word: &str) -> bool {
+    flow.split_ascii_whitespace()
+        .any(|p| p.eq_ignore_ascii_case(word))
+}
+
+fn auto_part(value: &str) -> String {
+    if value != "auto" {
+        return format!(" {value}");
+    }
+    String::new()
+}
+
+fn grid(values: &[&str]) -> Option<String> {
+    let [rows, cols, areas, flow, auto_cols, auto_rows] = values else {
+        return None;
+    };
+    let rows = initial_or(rows, "none");
+    let cols = initial_or(cols, "none");
+    let areas = initial_or(areas, "none");
+    let flow = initial_or(flow, "row");
+    let auto_cols = initial_or(auto_cols, "auto");
+    let auto_rows = initial_or(auto_rows, "auto");
+    if flow == "row" && auto_cols == "auto" && auto_rows == "auto" {
+        return grid_template(&[rows, cols, areas]);
+    }
+    if areas != "none" {
+        return None;
+    }
+    let has_dense = flow_has(flow, "dense");
+    let dense = if has_dense { " dense" } else { "" };
+    if flow_has(flow, "column") {
+        if auto_rows != "auto" || cols != "none" {
+            return None;
+        }
+        let auto = auto_part(auto_cols);
+        return Some(format!("{rows} / auto-flow{dense}{auto}"));
+    }
+    if auto_cols != "auto" || rows != "none" {
+        return None;
+    }
+    let auto = auto_part(auto_rows);
+    Some(format!("auto-flow{dense}{auto} / {cols}"))
 }
 
 #[cfg(test)]

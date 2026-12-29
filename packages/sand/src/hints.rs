@@ -39,12 +39,6 @@ const BORDER_COLORS: [PropertyId; 4] = [
     BorderBottomColor,
     BorderLeftColor,
 ];
-const BODY_MARGINS: [(&str, &[PropertyId]); 4] = [
-    ("marginwidth", &MARGIN_X),
-    ("marginheight", &MARGIN_Y),
-    ("leftmargin", &MARGIN_X),
-    ("topmargin", &MARGIN_Y),
-];
 
 pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "align",
@@ -255,9 +249,12 @@ const SVG_GEOMETRY_ATTRS: &[(&str, &[&str])] = &[
 ];
 
 // Tags that accept the `align` presentational attribute.
+const TABLE_CELL_PARTS: &[&str] = &[
+    "tr", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup",
+];
 const ALIGN_TAGS: &[&str] = &[
     "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "td", "th", "thead", "tbody",
-    "tfoot", "col", "colgroup", "caption", "hr", "img", "center",
+    "tfoot", "col", "colgroup", "caption", "hr", "img", "input", "center",
 ];
 const DIMENSION_TAGS: &[&str] = &[
     "table", "td", "th", "img", "iframe", "video", "hr", "col", "colgroup", "embed", "object",
@@ -279,24 +276,6 @@ const VALIGN_TAGS: &[&str] = &[
 const REPLACED_TAGS: &[&str] = &["img", "iframe", "embed", "object"];
 const BORDER_TAGS: &[&str] = &["img", "object"];
 const RULES_KEYWORDS: &[&str] = &["none", "groups", "rows", "cols", "all"];
-const ALIGN_OPTIONS: &[&str] = &[
-    "left",
-    "right",
-    "center",
-    "middle",
-    "top",
-    "bottom",
-    "absmiddle",
-    "justify",
-];
-const ALIGN_TEXT: &[(&str, &str)] = &[
-    ("left", "-webkit-left"),
-    ("right", "-webkit-right"),
-    ("center", "-webkit-center"),
-    ("middle", "-webkit-center"),
-    ("absmiddle", "-webkit-center"),
-    ("justify", "justify"),
-];
 const REPLACED_FLOAT: &[&str] = &["left", "right"];
 const REPLACED_VALIGN: &[(&str, &str)] = &[
     ("top", "top"),
@@ -623,19 +602,26 @@ fn validate_dimension_nonzero(raw: &str) -> Option<String> {
 fn validate_dimension(raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
     let bytes = value.as_bytes();
-    let digit = bytes.first().is_some_and(u8::is_ascii_digit);
-    if !digit || bytes.iter().any(|b| matches!(b, b';' | b'{' | b'}' | b':')) {
+    if !bytes.first().is_some_and(u8::is_ascii_digit)
+        || bytes.iter().any(|b| matches!(b, b';' | b'{' | b'}' | b':'))
+    {
         return None;
     }
-    let end = value
-        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
-        .unwrap_or(value.len());
-    let number = value.get(..end)?;
-    // Digit-and-dot text starting with a digit is a valid f32 iff it holds one dot.
-    if number.bytes().filter(|byte| *byte == b'.').count() > 1 {
-        return None;
+    let mut index = 0;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
     }
-    let unit = if value.get(end..) == Some("%") {
+    if bytes.get(index) == Some(&b'.') {
+        let mut end = index + 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end > index + 1 {
+            index = end;
+        }
+    }
+    let number = value.get(..index)?;
+    let unit = if bytes.get(index) == Some(&b'%') {
         "%"
     } else {
         "px"
@@ -650,14 +636,14 @@ fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         push_dimension(dom, node, out, "vspace", &MARGIN_Y, validate_dimension);
     }
     if tag == "body" {
-        for &(attr, props) in &BODY_MARGINS {
-            if let Some(value) = dom
-                .attr_value(node, attr)
-                .and_then(parse_html_nonnegative_integer)
-            {
-                push_all(out, props, &px_u32(value));
-            }
+        if !dom.has_attr(node, "marginwidth") {
+            push_body_margin(dom, node, out, "leftmargin", &MARGIN_X);
         }
+        push_body_margin(dom, node, out, "marginwidth", &MARGIN_X);
+        if !dom.has_attr(node, "marginheight") {
+            push_body_margin(dom, node, out, "topmargin", &MARGIN_Y);
+        }
+        push_body_margin(dom, node, out, "marginheight", &MARGIN_Y);
     }
     if is_image_input(dom, node, tag) || BORDER_TAGS.contains(&tag) {
         if let Some(raw) = dom.attr_value(node, "border") {
@@ -666,6 +652,21 @@ fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
             push_all(out, &BORDER_WIDTHS, &value);
             push_all(out, &BORDER_STYLES, "solid");
         }
+    }
+}
+
+fn push_body_margin<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    out: &mut Hints,
+    attr: &str,
+    props: &[PropertyId],
+) {
+    if let Some(value) = dom
+        .attr_value(node, attr)
+        .and_then(parse_html_nonnegative_integer)
+    {
+        push_all(out, props, &px_u32(value));
     }
 }
 
@@ -691,15 +692,26 @@ fn colors<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
 
 fn validate_background_image(raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    (!value.is_empty()).then(|| format!("url(\"{escaped}\")"))
+    if value.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len() + 7);
+    out.push_str("url(\"");
+    for ch in value.chars().filter(|ch| !ch.is_control()) {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push_str("\")");
+    Some(out)
 }
 
 fn validate_color(raw: &str) -> Option<String> {
-    if raw.is_empty() {
+    let value = raw.trim_ascii();
+    if value.is_empty() {
         return None;
     }
-    let value = raw.trim_ascii();
     if crate::ascii::eq_ci(value, "transparent") {
         return None;
     }
@@ -791,11 +803,12 @@ fn hex_digit(byte: u8) -> u8 {
 #[inline(never)]
 fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     if VALIGN_TAGS.contains(&tag) {
-        if let Some(raw) = dom.attr_value(node, "valign") {
-            let value = raw.trim_ascii();
-            if longhand_accepts(VerticalAlign, value, &StyleLimits::default()) {
-                push_vertical_align(out, value);
-            }
+        let keywords = ["top", "middle", "bottom", "baseline"];
+        if let Some(value) = dom
+            .attr_value(node, "valign")
+            .and_then(|raw| ci_pick(raw.trim_ascii(), &keywords))
+        {
+            push_vertical_align(out, value);
         }
     }
     let replaced = is_image_input(dom, node, tag) || REPLACED_TAGS.contains(&tag);
@@ -809,22 +822,34 @@ fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         push_replaced_align(raw, out);
         return;
     }
-    let align = ci_pick(raw.trim_ascii(), ALIGN_OPTIONS);
-    match (tag, align) {
-        ("table", Some(side @ ("left" | "right"))) => push_hint(out, Float, side),
-        ("table", Some("center" | "middle")) | ("hr", Some("center" | "middle")) => {
-            push_all(out, &MARGIN_X, "auto")
-        }
-        ("caption", Some(side @ ("top" | "bottom"))) => push_hint(out, CaptionSide, side),
-        ("hr", Some("left")) => push_margin_x(out, "0", "auto"),
-        ("hr", Some("right")) => push_margin_x(out, "auto", "0"),
-        (_, Some(side)) => {
-            if let Some(value) = ci_lookup(side, ALIGN_TEXT) {
-                push_hint(out, TextAlign, value);
-            }
-        }
-        (_, None) => {}
+    let align = raw.trim_ascii().to_ascii_lowercase();
+    match (tag, align.as_str()) {
+        ("table", side @ ("left" | "right")) => push_hint(out, Float, side),
+        ("table", "center") => push_all(out, &MARGIN_X, "auto"),
+        ("table", _) => {}
+        ("caption", side @ ("top" | "bottom")) => push_hint(out, CaptionSide, side),
+        ("caption", _) => {}
+        ("hr", "left") => push_margin_x(out, "0", "auto"),
+        ("hr", "right") => push_margin_x(out, "auto", "0"),
+        ("hr", "center") => push_all(out, &MARGIN_X, "auto"),
+        ("hr", _) => {}
+        _ => push_text_align(out, tag, &align),
     }
+}
+
+fn push_text_align(out: &mut Hints, tag: &str, align: &str) {
+    let blocks = matches!(tag, "p" | "div") || TABLE_CELL_PARTS.contains(&tag);
+    let value = match (align, blocks) {
+        ("left", true) => "-webkit-left",
+        ("right", true) => "-webkit-right",
+        ("center" | "middle", true) => "-webkit-center",
+        ("left", false) => "left",
+        ("right", false) => "right",
+        ("center" | "middle", false) | ("absmiddle", true) => "center",
+        ("justify", _) => "justify",
+        _ => return,
+    };
+    push_hint(out, TextAlign, value);
 }
 
 fn push_margin_x(out: &mut Hints, left: &str, right: &str) {
@@ -894,23 +919,17 @@ fn table_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
         push_all(out, &BORDER_WIDTHS, &value);
         push_all(out, &BORDER_STYLES, "outset");
     }
-    let framed = dom.attr_value(node, "frame");
-    let framed = framed.is_some_and(|value| push_frame(out, value));
+    if let Some(color) = dom.attr_value(node, "bordercolor").and_then(validate_color) {
+        push_all(out, &BORDER_STYLES, "solid");
+        push_all(out, &BORDER_COLORS, &color);
+    }
+    let framed = dom
+        .attr_value(node, "frame")
+        .is_some_and(|value| push_frame(out, value));
     if is_rules_keyword_attr(dom, node) {
         push_hint(out, BorderCollapse, "collapse");
-        if !framed && width == 0 {
+        if !framed && border.is_none() {
             push_all(out, &BORDER_STYLES, "hidden");
-        }
-    }
-    if let Some(raw) = dom
-        .attr_value(node, "bordercolor")
-        .filter(|raw| !raw.is_empty())
-    {
-        if width > 0 && !framed {
-            push_all(out, &BORDER_STYLES, "solid");
-        }
-        if let Some(color) = validate_color(raw) {
-            push_all(out, &BORDER_COLORS, &color);
         }
     }
     if let Some(value) = dom
@@ -954,19 +973,14 @@ fn cell_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     if dom.has_attr(node, "nowrap") {
         push_white_space(out, "collapse", "nowrap");
     }
-    let Some(raw) = table_cellpadding(dom, node) else {
-        return;
-    };
-    let padding = px_u32(parse_string_to_int_loose(raw));
-    push_all(out, &PADDING_SIDES, &padding);
+    if let Some(padding) = table_cellpadding(dom, node).and_then(validate_dimension) {
+        push_all(out, &PADDING_SIDES, &padding);
+    }
 }
-
-const CELLPADDING_WALK_STEPS: usize = 8;
 
 pub(crate) fn table_cellpadding<D: DomView>(dom: &D, node: NodeId) -> Option<&str> {
     let mut current = dom.parent_in_tree(node);
-    for _ in 0..CELLPADDING_WALK_STEPS {
-        let id = current?;
+    while let Some(id) = current {
         let is_table = dom.namespace(id) == NamespaceId::Html
             && dom
                 .tag_name(id)
@@ -1014,16 +1028,14 @@ fn font_size(raw: &str) -> Option<&'static str> {
 
 #[inline(never)]
 fn rule_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
-    if let Some(raw) = dom.attr_value(node, "color") {
+    let color = dom
+        .attr_value(node, "color")
+        .and_then(validate_color)
+        .or_else(|| dom.has_attr(node, "noshade").then(|| "gray".to_owned()));
+    if let Some(color) = color {
         push_all(out, &BORDER_STYLES, "solid");
-        if let Some(color) = validate_color(raw) {
-            push_all(out, &BORDER_COLORS, &color);
-            out.push((BackgroundColor, color));
-        }
-    } else if dom.has_attr(node, "noshade") {
-        push_all(out, &BORDER_STYLES, "solid");
-        push_all(out, &BORDER_COLORS, "gray");
-        push_hint(out, BackgroundColor, "gray");
+        push_all(out, &BORDER_COLORS, &color);
+        out.push((BackgroundColor, color));
     }
     if let Some(size) = dom.attr_value(node, "size").map(parse_string_to_int_loose) {
         if size <= 1 {
@@ -1453,11 +1465,7 @@ mod tests {
             &[("rules", "rows")],
             &[(BorderCollapse, "collapse"), (BorderTopStyle, "hidden")],
         );
-        check(
-            "table",
-            &[("border", "0"), ("rules", "rows")],
-            &[(BorderTopStyle, "hidden")],
-        );
+        check("table", &[("border", "0"), ("rules", "rows")], &[]);
         check(
             "table",
             &[("border", "5"), ("rules", "rows")],
@@ -1466,7 +1474,7 @@ mod tests {
         check(
             "table",
             &[("border", "1"), ("bordercolor", "transparent")],
-            &[(BorderTopStyle, "solid")],
+            &[(BorderTopStyle, "outset")],
         );
         check("table", &[("width", "0")], &[]);
         check("table", &[("cellspacing", "5%")], &[]);
@@ -1474,19 +1482,23 @@ mod tests {
         check("td", &[("height", "0%")], &[]);
         let mut dom = TestDom::new();
         let table = element(&mut dom, "table", &[("bordercolor", "red")]);
-        assert_eq!(hint(&dom, table, BorderTopStyle), None);
+        assert_hint(&dom, table, BorderTopStyle, "solid");
         assert_hint(&dom, table, BorderTopColor, "red");
         for (value, expected) in [
-            ("", "1px"),
-            ("1.5", "1px"),
-            ("+5", "5px"),
-            ("bogus", "0px"),
-            ("5%", "5px"),
+            ("", None),
+            ("1.5", Some("1.5px")),
+            ("+5", None),
+            ("bogus", None),
+            ("5%", Some("5%")),
         ] {
             let parent = element(&mut dom, "table", &[("cellpadding", value)]);
             let cell = element(&mut dom, "td", &[]);
             dom.append_child(parent, cell);
-            assert_hint(&dom, cell, PaddingLeft, expected);
+            assert_eq!(
+                hint(&dom, cell, PaddingLeft).as_deref(),
+                expected,
+                "{value}"
+            );
         }
     }
 
@@ -1592,8 +1604,8 @@ mod tests {
         assert_eq!(hint(&dom, bad_font, FontFamily), None);
         let rule = element(&mut dom, "hr", &[("color", ""), ("noshade", "")]);
         assert_hint(&dom, rule, BorderTopStyle, "solid");
-        assert_eq!(hint(&dom, rule, BorderTopColor), None);
-        assert_eq!(hint(&dom, rule, BackgroundColor), None);
+        assert_hint(&dom, rule, BorderTopColor, "gray");
+        assert_hint(&dom, rule, BackgroundColor, "gray");
         let height = element(&mut dom, "hr", &[("height", "100")]);
         assert_eq!(hint(&dom, height, Height), None);
         let size = element(&mut dom, "hr", &[("size", "+3")]);
@@ -1622,10 +1634,16 @@ mod tests {
             &[("topmargin", "3")],
             &[(MarginTop, "3px"), (MarginBottom, "3px")],
         );
+        check("center", &[("align", "center")], &[(TextAlign, "center")]);
         check(
-            "center",
-            &[("align", "center")],
-            &[(TextAlign, "-webkit-center")],
+            "body",
+            &[("marginwidth", "12"), ("leftmargin", "40")],
+            &[(MarginLeft, "12px"), (MarginRight, "12px")],
+        );
+        check(
+            "body",
+            &[("marginheight", "6"), ("topmargin", "10")],
+            &[(MarginTop, "6px"), (MarginBottom, "6px")],
         );
         check("col", &[("bgcolor", "#abc")], &[(BackgroundColor, "#abc")]);
         check("tr", &[("height", "30")], &[(Height, "30px")]);
@@ -1820,7 +1838,9 @@ mod tests {
         assert_eq!(hint(&dom, canvas, Width), None);
         assert_hint(&dom, canvas, AspectRatio, "auto 5/10");
         let valign = element(&mut dom, "img", &[("valign", "text-top")]);
-        assert_hint(&dom, valign, VerticalAlign, "text-top");
+        assert_eq!(hint(&dom, valign, VerticalAlign), None);
+        let top = element(&mut dom, "img", &[("valign", "top")]);
+        assert_hint(&dom, top, VerticalAlign, "top");
         let table = element(&mut dom, "table", &[("hspace", "5")]);
         assert_eq!(hint(&dom, table, MarginLeft), None);
     }

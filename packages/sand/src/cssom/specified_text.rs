@@ -22,10 +22,11 @@ monospace cursive fantasy system-ui ui-serif ui-sans-serif ui-monospace ui-round
 fangsong infinite linear ease ease-in ease-out ease-in-out step-start step-end running paused \
 forwards backwards both alternate alternate-reverse repeat no-repeat repeat-x repeat-y space \
 round scroll fixed local visible hidden clip collapse solid dashed dotted double groove ridge \
-inset outset left right top bottom center start end justify stretch baseline nowrap wrap row \
+inset outset inside outside left right top bottom center start end justify stretch baseline nowrap wrap row \
 column row-reverse column-reverse flex grid block inline contents pointer move text all ltr rtl \
 cover contain fill stroke evenodd nonzero border-box padding-box content-box to at from circle \
-ellipse closest-side closest-corner farthest-side farthest-corner";
+ellipse closest-side closest-corner farthest-side farthest-corner span auto-flow dense \
+min-content max-content fit-content subgrid";
 
 /// Canonical CSSOM text of one valid longhand value.
 pub fn specified_text(property: PropertyId, value: &str, limits: &StyleLimits) -> String {

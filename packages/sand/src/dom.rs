@@ -288,6 +288,7 @@ pub trait DomView {
     }
     fn has_class(&self, node: NodeId, class_name: &str, ascii_case_insensitive: bool) -> bool;
     fn for_each_class(&self, node: NodeId, f: &mut dyn FnMut(&str));
+    /// Atom ids are cached between restyles, so an id must keep its name for the DOM's lifetime.
     fn for_each_class_atom(&self, _node: NodeId, _f: &mut dyn FnMut(AtomId, &str)) -> bool {
         false
     }

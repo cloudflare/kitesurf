@@ -11,12 +11,17 @@ pub mod easing;
 pub mod interpolate;
 pub mod property_reg;
 pub mod rule_list;
-mod shorthand_text;
+pub mod shorthand_text;
 pub mod specified_text;
 pub mod timing;
+pub mod typed_om;
 
 pub use animation::{parse_keyframes, KeyframeStop, KeyframesRule};
 pub use container::{eval_container_query, ContainerMetrics};
 pub use declaration_block::DeclarationBlock;
 pub use easing::{Easing, StepPosition};
 pub use property_reg::{PropertyRegistration, PropertyRegistry, PropertySyntax, SyntaxType};
+pub use typed_om::{
+    parse_typed_math_function, parse_typed_numeric_value, parse_typed_style_value,
+    TransformComponent, TypedStyleValueList, TypedValue, UnparsedSegment,
+};

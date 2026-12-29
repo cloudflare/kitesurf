@@ -4,6 +4,9 @@
 
 //! Computed-value interpolation for CSS animations and transitions.
 
+mod lists;
+mod transform;
+
 use crate::computed::serialize::write_lp;
 use crate::computed::LengthPct;
 use crate::limits::StyleLimits;
@@ -24,10 +27,36 @@ pub fn interpolate(
     if name.starts_with("animation-") || name.starts_with("transition-") {
         return None;
     }
-    Some(
-        interpolate_list(name, meta.grammar, from, to, progress, limits)
-            .unwrap_or_else(|| discrete(from, to, progress)),
-    )
+    let mixed = interpolate_structured(name, from, to, progress, limits)
+        .unwrap_or_else(|| interpolate_list(name, meta.grammar, from, to, progress, limits));
+    Some(mixed.unwrap_or_else(|| discrete(from, to, progress)))
+}
+
+/// The value of a property whose parts have to be paired by meaning. `None` for any other
+/// property, and `Some(None)` for a pair that cannot be mixed.
+fn interpolate_structured(
+    name: &str,
+    from: &str,
+    to: &str,
+    progress: f64,
+    limits: &StyleLimits,
+) -> Option<Option<String>> {
+    Some(match name {
+        "transform" => transform::interpolate_transform(from, to, progress, limits),
+        "translate" => transform::interpolate_translate(from, to, progress, limits),
+        "scale" => transform::interpolate_scale(from, to, progress, limits),
+        "rotate" => transform::interpolate_rotate(from, to, progress, limits),
+        "box-shadow" | "text-shadow" => lists::interpolate_shadows(from, to, progress, limits),
+        "filter" | "backdrop-filter" => lists::interpolate_filters(from, to, progress, limits),
+        "background-position"
+        | "background-position-x"
+        | "background-position-y"
+        | "background-size"
+        | "mask-position"
+        | "mask-size" => lists::interpolate_background(from, to, progress, limits),
+        "clip-path" => lists::interpolate_clip_path(from, to, progress, limits),
+        _ => return None,
+    })
 }
 
 fn interpolate_list(

@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod animation_set;
 pub(crate) mod ascii;
 pub mod at_rules;
 pub mod atom;

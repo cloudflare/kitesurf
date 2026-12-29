@@ -22,7 +22,7 @@ pub(crate) const C1_NONE: u8 = 2;
 pub(crate) const C2_NONE: u8 = 4;
 pub(crate) const ALPHA_NONE: u8 = 8;
 pub(crate) const NONE_FLAGS: u8 = 15;
-pub(crate) const IS_LEGACY_SRGB: u8 = 16;
+pub const IS_LEGACY_SRGB: u8 = 16;
 pub(crate) const MAX_COLOR_DEPTH: u8 = 128;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -457,7 +457,7 @@ impl SpecifiedColor {
             Self::Expr(expr) => expr.resolve(current, system, eval, limits),
         }
     }
-    pub(crate) fn resolve_with_palette(
+    pub fn resolve_with_palette(
         &self,
         current: Color,
         dark_mode: bool,

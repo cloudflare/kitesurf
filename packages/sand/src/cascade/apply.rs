@@ -7,7 +7,11 @@
 pub mod parse;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+use crate::dom::{FontMetrics, FontRelativeMetrics, FontRequest};
+use crate::syntax::tokenizer::with_tokens;
+use crate::syntax::TokenKind;
 
 use rustc_hash::FxHashMap;
 
@@ -39,8 +43,9 @@ use crate::computed::{
     TextWrapMode as TextWrapModeValue, WhiteSpaceCollapse as WhiteSpaceCollapseValue,
     WhiteSpaceMode, WritingMode, COLOR_SCHEME_DARK, COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK,
     FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK, FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC,
-    FLAG_ORIGINAL_INLINE_LEVEL, FLAG_RESOLVED, FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK,
-    FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword, set_font_size_keyword,
+    FLAG_IN_RUBY, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_RESOLVED, FLAG_WEBKIT_BOX,
+    FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword,
+    set_font_size_keyword,
 };
 use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, Multiplier, SyntaxType};
 use crate::cssom::{PropertyRegistration, PropertyRegistry, PropertySyntax};
@@ -110,8 +115,8 @@ pub trait ElementAttrs {
     /// Value of the lowercase attribute `name`, when the element carries it.
     fn get(&self, name: &str) -> Option<&str>;
 }
-#[derive(Clone, Copy, Debug)]
-pub struct ResolveEnv {
+#[derive(Clone, Copy)]
+pub struct ResolveEnv<'a> {
     /// The element is the document root, so its `rlh` starts from the initial line height.
     pub is_root: bool,
     pub viewport_width: f32,
@@ -127,23 +132,26 @@ pub struct ResolveEnv {
     pub ex_ratio: f32,
     pub ic_ratio: f32,
     pub cap_ratio: f32,
+    pub fonts: &'a dyn FontMetrics,
+    /// Some declaration in this document or element uses a font-relative unit.
+    pub font_relative: bool,
+    /// Ratios of the root element's font, filled once when the root is resolved.
+    pub root_metrics: FontRelativeMetrics,
 }
 
 /// Resolution inputs that travel together for one value.
 #[derive(Clone, Copy)]
 pub(crate) struct ValueCtx<'a> {
     pub eval: EvalContext,
-    pub env: ResolveEnv,
+    pub env: ResolveEnv<'a>,
     pub limits: &'a StyleLimits,
 }
 
 impl<'a> ValueCtx<'a> {
     /// Syntax checks accept every valid value regardless of element metrics.
     fn syntax(limits: &'a StyleLimits) -> Self {
-        let env = super::resolve_env(
-            &crate::dom::DefaultMediaEnv::default(),
-            &crate::dom::DefaultFontMetrics,
-        );
+        static FONTS: crate::dom::DefaultFontMetrics = crate::dom::DefaultFontMetrics;
+        let env = super::resolve_env(&crate::dom::DefaultMediaEnv::default(), &FONTS);
         Self {
             eval: EvalContext::default(),
             env,
@@ -309,11 +317,99 @@ impl ColdApplyState {
     }
 }
 
+/// Font-relative units used by one declaration value.
+#[derive(Clone, Copy, Default)]
+struct FontUnits {
+    element: bool,
+    root: bool,
+    lh: bool,
+}
+
+impl FontUnits {
+    fn merge(&mut self, other: Self) {
+        self.element |= other.element;
+        self.root |= other.root;
+        self.lh |= other.lh;
+    }
+}
+
+fn is_font_unit(unit: &str, units: &mut FontUnits) {
+    if unit.eq_ignore_ascii_case("lh") {
+        units.element = true;
+        units.lh = true;
+    } else if unit.eq_ignore_ascii_case("ch")
+        || unit.eq_ignore_ascii_case("ex")
+        || unit.eq_ignore_ascii_case("cap")
+        || unit.eq_ignore_ascii_case("ic")
+    {
+        units.element = true;
+    } else if unit.eq_ignore_ascii_case("rch")
+        || unit.eq_ignore_ascii_case("rex")
+        || unit.eq_ignore_ascii_case("rcap")
+        || unit.eq_ignore_ascii_case("ric")
+        || unit.eq_ignore_ascii_case("rlh")
+    {
+        units.root = true;
+    }
+}
+
+/// Finds the font-relative units a declaration value uses.
+fn scan_font_units(text: &str, limits: &StyleLimits) -> FontUnits {
+    let mut units = FontUnits::default();
+    if !crate::cascade::contains_font_relative_unit(text) {
+        return units;
+    }
+    with_tokens(text, limits, |tokens| {
+        for token in tokens {
+            if let TokenKind::Dimension {
+                unit_start,
+                unit_end,
+                ..
+            } = token.kind
+            {
+                if let Some(unit) = text.get(unit_start as usize..unit_end as usize) {
+                    is_font_unit(unit, &mut units);
+                }
+            }
+        }
+    });
+    units
+}
+
+/// Metrics of one computed box's first available font.
+pub(crate) fn box_metrics(
+    fonts: &dyn FontMetrics,
+    pool: &StylePool,
+    boxed: &ComputedBox,
+) -> FontRelativeMetrics {
+    let stored = pool.font_families(boxed.font_family);
+    let mut families: Vec<&str> = stored.iter().map(String::as_str).collect();
+    if families.is_empty() {
+        families.push(boxed.generic_family.as_str());
+    }
+    fonts.relative_metrics(FontRequest {
+        families: &families,
+        size: boxed.font_size,
+        weight: boxed.font_weight,
+        stretch: 100.0,
+        style: boxed.font_style,
+        writing_mode: boxed.writing_mode,
+    })
+}
+
+/// Provider and root metrics shared by every declaration of one element.
+#[derive(Clone, Copy)]
+struct MetricsCtx<'s> {
+    fonts: &'s dyn FontMetrics,
+    used: &'s Cell<bool>,
+}
+
 struct ApplyState<'s> {
     parent: StyleId,
     parent_facts: ParentFacts,
     box_style: ComputedBox,
     cold: &'s mut ColdApplyState,
+    metrics: Option<MetricsCtx<'s>>,
     specified_border_w: [f32; 4],
     specified_outline_w: f32,
     bg_is_current: bool,
@@ -360,6 +456,7 @@ impl<'s> ApplyState<'s> {
             parent_facts,
             box_style,
             cold,
+            metrics: None,
             specified_border_w: [3.0 * effective_zoom; 4],
             specified_outline_w: 3.0 * effective_zoom,
             bg_is_current: false,
@@ -413,6 +510,49 @@ impl<'s> ApplyState<'s> {
     fn cold_mut(&mut self) -> &mut ColdApplyState {
         self.cold.touched = true;
         self.cold
+    }
+
+    fn with_metrics(mut self, metrics: MetricsCtx<'s>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// Metrics of one box's first available font, marking the provider as called.
+    fn metrics_for(&self, pool: &StylePool, boxed: &ComputedBox) -> FontRelativeMetrics {
+        let Some(metrics) = self.metrics else {
+            return FontRelativeMetrics::default();
+        };
+        metrics.used.set(true);
+        box_metrics(metrics.fonts, pool, boxed)
+    }
+
+    /// Fills `env` unit ratios from the declaration's units and returns its line ratio.
+    fn fill_metrics(
+        &self,
+        env: &mut ResolveEnv<'_>,
+        pool: &StylePool,
+        units: FontUnits,
+        parent_font: bool,
+    ) -> f32 {
+        if !units.element && !units.root {
+            return 1.2;
+        }
+        let m = if units.root {
+            env.root_metrics
+        } else if parent_font {
+            self.metrics_for(pool, self.parent_box(pool))
+        } else {
+            self.metrics_for(pool, &self.box_style)
+        };
+        env.ch_ratio = m.ch;
+        env.ex_ratio = m.ex;
+        env.ic_ratio = m.ic;
+        env.cap_ratio = m.cap;
+        if units.lh {
+            m.line_height
+        } else {
+            1.2
+        }
     }
 
     fn parent_box<'a>(&self, pool: &'a StylePool) -> &'a ComputedBox {
@@ -583,7 +723,7 @@ impl<'s> ApplyState<'s> {
         }
     }
 
-    fn effective_env(&self, mut env: ResolveEnv) -> ResolveEnv {
+    fn effective_env<'e>(&self, mut env: ResolveEnv<'e>) -> ResolveEnv<'e> {
         let bits = (self.box_style.flags & FLAG_COLOR_SCHEME_MASK) >> FLAG_COLOR_SCHEME_SHIFT;
         let light = bits & u32::from(COLOR_SCHEME_LIGHT) != 0;
         let dark = bits & u32::from(COLOR_SCHEME_DARK) != 0;
@@ -599,16 +739,17 @@ impl<'s> ApplyState<'s> {
     fn value_ctx<'a>(
         &self,
         font_size: f32,
-        env: ResolveEnv,
+        env: ResolveEnv<'a>,
         limits: &'a StyleLimits,
         prop: PropertyId,
+        line_ratio: f32,
     ) -> ValueCtx<'a> {
-        let mut eval = self.eval_ctx(font_size, env);
+        let mut eval = self.eval_ctx(font_size, env, line_ratio);
         eval.random_property = prop as u32;
         ValueCtx { eval, env, limits }
     }
 
-    fn eval_ctx(&self, font_size: f32, env: ResolveEnv) -> EvalContext {
+    fn eval_ctx(&self, font_size: f32, env: ResolveEnv<'_>, line_ratio: f32) -> EvalContext {
         EvalContext {
             font_size,
             root_font_size: env.root_font_size,
@@ -625,7 +766,7 @@ impl<'s> ApplyState<'s> {
             line_height: self
                 .box_style
                 .line_height_px(self.effective_zoom)
-                .unwrap_or(self.box_style.used_font_size(self.effective_zoom) * 1.2),
+                .unwrap_or(self.box_style.used_font_size(self.effective_zoom) * line_ratio),
             ch_ratio: env.ch_ratio,
             ex_ratio: env.ex_ratio,
             ic_ratio: env.ic_ratio,
@@ -638,18 +779,19 @@ impl<'s> ApplyState<'s> {
     fn eval_ctx_parent_line(
         &self,
         font_size: f32,
-        env: ResolveEnv,
+        env: ResolveEnv<'_>,
         pool: &StylePool,
+        line_ratio: f32,
     ) -> EvalContext {
         let parent = self.parent_box(pool);
         let parent_zoom = pool.effective_zoom(self.parent);
         let line_height = zoomed(
             parent
                 .line_height_px(parent_zoom)
-                .unwrap_or(parent.used_font_size(parent_zoom) * 1.2),
+                .unwrap_or(parent.used_font_size(parent_zoom) * line_ratio),
             self.specified_zoom,
         );
-        let mut ctx = self.eval_ctx(font_size, env);
+        let mut ctx = self.eval_ctx(font_size, env, line_ratio);
         ctx.line_height = line_height;
         ctx
     }
@@ -737,6 +879,7 @@ impl<'s> ApplyState<'s> {
             self.box_style.display = blockified;
         }
         if self.parent_facts.is_ruby() && !out_of_flow {
+            self.box_style.flags |= FLAG_IN_RUBY;
             self.box_style.float = FloatSide::None;
             self.box_style.display = ruby_child_display(self.box_style.display);
         }
@@ -808,7 +951,7 @@ impl<'s> ApplyState<'s> {
             self.intern_cold_tail(pool);
         }
         if self.is_root {
-            self.sync_root_line_height();
+            self.sync_root_line_height(pool);
             pool.root_line_height = self.root_line_height;
         }
         pool.intern_box_ref(&self.box_style)
@@ -820,9 +963,17 @@ impl<'s> ApplyState<'s> {
     }
 
     /// Refreshes the root line-height basis after the root's own early properties apply.
-    fn sync_root_line_height(&mut self) {
-        let line_height =
-            crate::cascade::line_height_or_fallback(&self.box_style, self.effective_zoom);
+    fn sync_root_line_height(&mut self, pool: &StylePool) {
+        let ratio =
+            if self.metrics.is_some() && self.box_style.line_height == LineHeightValue::Normal {
+                self.metrics_for(pool, &self.box_style).line_height
+            } else {
+                1.2
+            };
+        let line_height = self
+            .box_style
+            .line_height_px(self.effective_zoom)
+            .unwrap_or(self.box_style.used_font_size(self.effective_zoom) * ratio);
         self.root_line_height = if self.effective_zoom == 1.0 {
             line_height
         } else {
@@ -859,24 +1010,31 @@ struct ApplyScratch<'a> {
 /// Apply declarations reusing one caller-owned cold buffer across elements.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_declarations_with_scratch<'a>(
+pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
     parent: StyleId,
     parent_facts: ParentFacts,
     winners: &mut [WinnerEntry],
     sources: &WinnerSources<'a>,
-    env: ResolveEnv,
+    env: ResolveEnv<'e>,
     limits: &StyleLimits,
     registry: &PropertyRegistry,
     pool: &mut StylePool,
-    cold_scratch: &mut ColdApplyState,
+    cold_scratch: &'a mut ColdApplyState,
     names: CustomNames<'a>,
     atoms: &mut CustomAtoms,
+    used: &'a Cell<bool>,
 ) -> StyleId {
     let mut scratch: ApplyScratch<'a> = ApplyScratch {
         cache: None,
         buf: std::mem::take(&mut cold_scratch.var_buf),
     };
     let mut state = ApplyState::new(parent, parent_facts, pool, cold_scratch);
+    if env.font_relative {
+        state = state.with_metrics(MetricsCtx {
+            fonts: env.fonts,
+            used,
+        });
+    }
     if env.is_root {
         state.is_root = true;
         state.root_line_height = INITIAL_ROOT_LINE_HEIGHT;
@@ -955,7 +1113,7 @@ fn apply_with_state<'a>(
     }
     let mut env = state.effective_env(env);
     if state.is_root {
-        state.sync_root_line_height();
+        state.sync_root_line_height(pool);
         env.root_font_size = state.own_root_font_size();
     }
     if state.effective_zoom != 1.0 {
@@ -1449,7 +1607,7 @@ fn scale_image(image: &mut BgImage, zoom: f32) {
 struct MainPass<'x, 's, 'w, 'a> {
     state: &'x mut ApplyState<'s>,
     set: WinnerSet<'w, 'a>,
-    env: ResolveEnv,
+    env: ResolveEnv<'x>,
     limits: &'x StyleLimits,
     pool: &'x mut StylePool,
     scratch: &'x mut ApplyScratch<'a>,
@@ -1937,7 +2095,14 @@ fn decide_main_raw<'a>(
         }
         return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
-    let ctx = state.value_ctx(state.box_style.font_size, env, limits, physical);
+    let mut env = env;
+    let line_ratio = if env.font_relative {
+        let units = scan_font_units(trimmed, limits);
+        state.fill_metrics(&mut env, pool, units, false)
+    } else {
+        1.2
+    };
+    let ctx = state.value_ctx(state.box_style.font_size, env, limits, physical, line_ratio);
     if apply_one(state, physical, trimmed, alias, &ctx, pool) {
         return true;
     }
@@ -1989,12 +2154,24 @@ fn decide_early_entry<'a>(
         drop(resolved);
         return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
-    let mut eval = if physical == PropertyId::LineHeight {
-        state.eval_ctx_parent_line(state.box_style.font_size, env, pool)
-    } else if physical == PropertyId::FontSize {
-        state.eval_ctx(state.parent_font_size(pool) * state.specified_zoom, env)
+    let mut env = env;
+    let line_ratio = if env.font_relative {
+        let units = scan_font_units(trimmed, limits);
+        let parent_font = physical == PropertyId::FontSize;
+        state.fill_metrics(&mut env, pool, units, parent_font)
     } else {
-        state.eval_ctx(state.parent_font_size(pool), env)
+        1.2
+    };
+    let mut eval = if physical == PropertyId::LineHeight {
+        state.eval_ctx_parent_line(state.box_style.font_size, env, pool, line_ratio)
+    } else if physical == PropertyId::FontSize {
+        state.eval_ctx(
+            state.parent_font_size(pool) * state.specified_zoom,
+            env,
+            line_ratio,
+        )
+    } else {
+        state.eval_ctx(state.parent_font_size(pool), env, line_ratio)
     };
     eval.random_property = physical as u32;
     let ctx = ValueCtx { eval, env, limits };
@@ -3095,7 +3272,21 @@ fn apply_custom_pass<'a>(
             .reg
             .is_some_and(|reg| reg.syntax.needs_length_context())
     });
-    let ctx = needs_ctx.then(|| state.eval_ctx(state.box_style.font_size, env));
+    let mut env = env;
+    let mut line_ratio = 1.2;
+    if needs_ctx && env.font_relative {
+        let mut units = FontUnits::default();
+        for choice in &chosen {
+            if choice
+                .reg
+                .is_some_and(|reg| reg.syntax.needs_length_context())
+            {
+                units.merge(scan_font_units(choice.raw, limits));
+            }
+        }
+        line_ratio = state.fill_metrics(&mut env, pool, units, false);
+    }
+    let ctx = needs_ctx.then(|| state.eval_ctx(state.box_style.font_size, env, line_ratio));
     let base_custom = state.box_style.custom_props;
     let has_substitution = chosen.iter().any(|choice| choice.has_substitution);
     let current = if has_substitution {
@@ -8915,7 +9106,8 @@ mod tests {
             &DefaultFontMetrics,
             &config,
         );
-        let env = crate::cascade::resolve_env(&media, &DefaultFontMetrics);
+        let fonts = DefaultFontMetrics;
+        let env = crate::cascade::resolve_env(&media, &fonts);
         styles.restyle_for_attr_change(&dom, &index, node, "style", env, &config.limits);
         let id = styles.style_for(node.as_usize());
         assert_eq!(
@@ -9174,7 +9366,8 @@ mod tests {
     fn large_content_and_ext_values_keep_their_result() {
         let limits = StyleLimits::default();
         let eval = EvalContext::default();
-        let env = crate::cascade::resolve_env(&DefaultMediaEnv::default(), &DefaultFontMetrics);
+        let fonts = DefaultFontMetrics;
+        let env = crate::cascade::resolve_env(&DefaultMediaEnv::default(), &fonts);
         let ctx = ValueCtx {
             eval,
             env,

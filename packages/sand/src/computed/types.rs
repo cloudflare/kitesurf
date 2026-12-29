@@ -1128,6 +1128,8 @@ pub const FLAG_LONE_GENERIC: u32 = 1 << 7;
 /// Set on an absolute or fixed box, other than a flex or grid item, whose display was
 /// inline-level before it became a block.
 pub const FLAG_ORIGINAL_INLINE_LEVEL: u32 = 1 << 31;
+/// Set on an in-flow box that is inline-level because it is in a ruby.
+pub const FLAG_IN_RUBY: u32 = 1 << 28;
 
 /// Remembered font-size keyword index, or None for an explicit size.
 pub fn font_size_keyword(flags: u32) -> Option<u8> {
@@ -1167,10 +1169,9 @@ pub(crate) const INHERITED_FLAGS: u32 = FLAG_FONT_KEYWORD_MASK
     | (1 << 25)
     | (1 << 26);
 
-/// Medium keyword, lone generic serif, normal gaps, kerning and ligatures.
+/// Medium keyword, lone generic serif, kerning and ligatures.
 const FONT_INITIAL_FLAGS: u32 = FLAG_FONT_SIZE_KEYWORD | (3 << 10) | FLAG_LONE_GENERIC;
-pub(crate) const INITIAL_FLAGS: u32 =
-    FONT_INITIAL_FLAGS | (1 << 17) | (1 << 18) | (1 << 28) | (1 << 29);
+pub(crate) const INITIAL_FLAGS: u32 = FONT_INITIAL_FLAGS | (1 << 17) | (1 << 18);
 
 macro_rules! style_struct {
     (

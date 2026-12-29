@@ -2,11 +2,12 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Typed descriptors of a `@font-face` rule, as Wave reads them.
+//! Typed descriptors of a `@font-face` rule.
 
 use crate::cascade::apply::parse::{font_weight_keyword, generic_family};
 use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::{parse_string_text, Component, ComponentKind, Input};
+use crate::properties::ext::value::serialize_string;
 use crate::properties::parse_css_wide;
 use crate::syntax::{normalize_value, parse_declaration_list, unescape_css};
 use crate::values::calc::{eval_angle, eval_number};
@@ -20,6 +21,7 @@ pub struct FontFace {
     pub weight: Range,
     pub style: FontStyle,
     pub stretch: Range,
+    pub font_display: FontDisplay,
     /// `None` when the rule has no `unicode-range` descriptor.
     pub unicode_range: Option<Vec<UnicodeRange>>,
 }
@@ -49,6 +51,28 @@ pub enum FontStyle {
     Italic,
     /// Oblique angle range in degrees, minimum then maximum.
     Oblique(f32, f32),
+}
+
+/// The `font-display` descriptor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FontDisplay {
+    Auto,
+    Block,
+    Swap,
+    Fallback,
+    Optional,
+}
+
+impl FontDisplay {
+    fn css(self) -> &'static str {
+        match self {
+            FontDisplay::Auto => "auto",
+            FontDisplay::Block => "block",
+            FontDisplay::Swap => "swap",
+            FontDisplay::Fallback => "fallback",
+            FontDisplay::Optional => "optional",
+        }
+    }
 }
 
 /// One inclusive range of the `unicode-range` descriptor.
@@ -109,6 +133,7 @@ impl FontFace {
         let mut weight = Range::new(400.0, 400.0);
         let mut style = FontStyle::Normal;
         let mut stretch = Range::new(100.0, 100.0);
+        let mut font_display = FontDisplay::Auto;
         let mut unicode_range = None;
         for decl in parse_declaration_list(block, &limits) {
             if decl.important {
@@ -122,6 +147,9 @@ impl FontFace {
                 "font-weight" => weight = parse_weight(value).unwrap_or(weight),
                 "font-style" => style = parse_style(value).unwrap_or(style),
                 "font-stretch" | "font-width" => stretch = parse_stretch(value).unwrap_or(stretch),
+                "font-display" => {
+                    font_display = parse_font_display(value).unwrap_or(font_display);
+                }
                 "unicode-range" => unicode_range = parse_unicode_ranges(value).or(unicode_range),
                 _ => {}
             }
@@ -132,6 +160,7 @@ impl FontFace {
             weight,
             style,
             stretch,
+            font_display,
             unicode_range,
         })
     }
@@ -464,6 +493,124 @@ fn parse_hex(text: &str) -> Option<u32> {
         return Some(0);
     }
     u32::from_str_radix(text, 16).ok()
+}
+
+fn string_css(text: &str) -> String {
+    let mut out = String::new();
+    serialize_string(text, &mut out);
+    out
+}
+
+fn number_css(value: f32) -> String {
+    format!("{value}")
+}
+
+fn range_css(range: Range) -> String {
+    if range.min == range.max {
+        number_css(range.min)
+    } else {
+        format!("{} {}", number_css(range.min), number_css(range.max))
+    }
+}
+
+fn style_css(style: FontStyle) -> String {
+    match style {
+        FontStyle::Normal => "normal".to_owned(),
+        FontStyle::Italic => "italic".to_owned(),
+        FontStyle::Oblique(min, max) if min == max => format!("oblique {}deg", number_css(min)),
+        FontStyle::Oblique(min, max) => {
+            format!("oblique {}deg {}deg", number_css(min), number_css(max))
+        }
+    }
+}
+
+fn stretch_css(range: Range) -> String {
+    if range.min == range.max {
+        format!("{}%", number_css(range.min))
+    } else {
+        format!("{}% {}%", number_css(range.min), number_css(range.max))
+    }
+}
+
+fn unicode_css(ranges: &[UnicodeRange]) -> String {
+    let parts: Vec<String> = ranges
+        .iter()
+        .map(|range| {
+            if range.start == range.end {
+                format!("U+{:X}", range.start)
+            } else {
+                format!("U+{:X}-{:X}", range.start, range.end)
+            }
+        })
+        .collect();
+    parts.join(", ")
+}
+
+fn source_css(source: &FontSource) -> String {
+    match source {
+        FontSource::Local(name) => format!("local({})", string_css(name)),
+        FontSource::Url { url, format } => {
+            let mut out = format!("url({})", string_css(url));
+            if let Some(format) = format {
+                out.push_str(&format!(" format({})", string_css(format)));
+            }
+            out
+        }
+    }
+}
+
+fn keyword(value: &str) -> Option<String> {
+    let limits = StyleLimits::default();
+    let mut input = Input::new(value, &limits)?;
+    let component = input.next_component()?;
+    if component.kind() != ComponentKind::Ident || !input.is_empty() {
+        return None;
+    }
+    Some(unescape_css(component.text()).to_ascii_lowercase())
+}
+
+fn parse_font_display(value: &str) -> Option<FontDisplay> {
+    match keyword(value)?.as_str() {
+        "auto" => Some(FontDisplay::Auto),
+        "block" => Some(FontDisplay::Block),
+        "swap" => Some(FontDisplay::Swap),
+        "fallback" => Some(FontDisplay::Fallback),
+        "optional" => Some(FontDisplay::Optional),
+        _ => None,
+    }
+}
+
+/// The canonical descriptor name, or `None` for an unknown one.
+pub fn descriptor_name(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        "font-family" => Some("font-family"),
+        "src" => Some("src"),
+        "font-weight" => Some("font-weight"),
+        "font-style" => Some("font-style"),
+        "font-stretch" | "font-width" => Some("font-stretch"),
+        "unicode-range" => Some("unicode-range"),
+        "font-display" => Some("font-display"),
+        _ => None,
+    }
+}
+
+/// Parse and canonicalize one descriptor value.
+pub fn descriptor_css(name: &str, value: &str) -> Option<String> {
+    match descriptor_name(name)? {
+        "font-family" => parse_family(value).map(|family| string_css(&family)),
+        "src" => {
+            let sources = parse_src(value)?;
+            let parts: Vec<String> = sources.iter().map(source_css).collect();
+            Some(parts.join(", "))
+        }
+        "font-weight" => parse_weight(value).map(range_css),
+        "font-style" => parse_style(value).map(style_css),
+        "font-stretch" => parse_stretch(value).map(stretch_css),
+        "unicode-range" => parse_unicode_ranges(value).map(|ranges| unicode_css(&ranges)),
+        "font-display" => parse_font_display(value).map(|display| display.css().to_owned()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

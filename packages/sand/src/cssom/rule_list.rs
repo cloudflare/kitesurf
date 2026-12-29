@@ -67,6 +67,8 @@ pub enum CssRule {
         selector: String,
         declarations: String,
         nested: RuleList,
+        source_line: u32,
+        source_column: u32,
     },
     At {
         kind: AtRuleKind,
@@ -163,6 +165,7 @@ impl CssRule {
                 selector,
                 declarations,
                 nested,
+                ..
             } => block_text(selector, declarations, nested),
             Self::At {
                 kind,
@@ -278,6 +281,19 @@ fn convert_list(
     out
 }
 
+fn line_column(src: &str, offset: usize) -> (u32, u32) {
+    let offset = offset.min(src.len());
+    let before = src.get(..offset).unwrap_or("");
+    let line = before.bytes().filter(|&byte| byte == b'\n').count() as u32;
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let column = 1 + src
+        .get(line_start..offset)
+        .unwrap_or("")
+        .encode_utf16()
+        .count() as u32;
+    (line, column)
+}
+
 fn convert_style(
     style: &StyleRule,
     sheet: &Stylesheet,
@@ -312,10 +328,13 @@ fn convert_style(
             }
         }
     }
+    let (source_line, source_column) = line_column(src, style.selector_span.start as usize);
     Some(CssRule::Style {
         selector,
         declarations,
         nested,
+        source_line,
+        source_column,
     })
 }
 

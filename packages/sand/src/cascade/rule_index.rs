@@ -49,6 +49,7 @@ use crate::syntax::{
     Stylesheet, Token, TokenKind,
 };
 
+use super::at_rule_index::{parse_at_rule, AtRuleValue, CollectedAtRule};
 use super::value_rewrite::{rewrite_block, rewrite_decl, Context};
 use super::{fold_bytes, scan_decl_funcs, FNV_START};
 
@@ -792,18 +793,18 @@ pub struct RuleIndex {
     pub custom_names: Vec<TextSpan>,
     pub atoms: AtomTable,
     pub normal: RuleBuckets,
-    /// Rules per pseudo-element, indexed by `PseudoElement` up to `FirstLetter`.
-    pub pseudo_buckets: [RuleBuckets; 5],
+    /// Rules per pseudo-element, in `pseudo_slot_for` order.
+    pub pseudo_buckets: [RuleBuckets; PSEUDO_BUCKET_COUNT],
     pub lazy_decl_arena: String,
     pub scopes: Vec<ScopeDef>,
     /// Scopes bucketed by their root selector's rightmost tag, class or id.
     pub scope_buckets: RuleBuckets,
     /// Side table of `@container` conditions referenced by `RuleMeta::container_query_id`.
     pub(crate) container_queries: Vec<CompiledContainerQuery>,
-    sheets: Vec<SheetState>,
+    pub(crate) sheets: Vec<SheetState>,
     /// Whether any sheet carries an owner, so a shadow tree may own rules.
     has_owned_sheets: bool,
-    sheet_order: Vec<u16>,
+    pub(crate) sheet_order: Vec<u16>,
     sheet_ranks: Vec<u32>,
     runs: Vec<compact::Run>,
     /// Slots of removed sheets, whose rules stay until the next `publish`.
@@ -816,6 +817,7 @@ pub struct RuleIndex {
     limits: StyleLimits,
     feature_set: OnceCell<RuleFeatureSet>,
     feature_set_enabled: bool,
+    state_scopes: OnceCell<FxHashMap<ElementState, InvalidationScope>>,
     /// Token scratch reused while lazily compiling declaration blocks.
     decl_tokens: RefCell<Vec<Token>>,
     pub properties: PropertyRegistry,
@@ -846,6 +848,7 @@ pub struct RuleIndex {
     pub has_universal_pos_pseudo: bool,
     pub has_scope_rules: bool,
     pub has_has_rules: bool,
+    pub has_empty_rules: bool,
     pub has_lang_rules: bool,
     pub has_dir_rules: bool,
     pub has_namespace_rules: bool,
@@ -1114,12 +1117,17 @@ impl RuleIndex {
             ($($field:ident),* $(,)?) => { $(self.$field = Default::default();)* };
         }
         reset!(normal, pseudo_buckets, scope_buckets);
-        reset!(feature_set, referenced_attrs, atom_flags);
+        reset!(feature_set, state_scopes, referenced_attrs, atom_flags);
         reset!(atom_flag_mask, attr_predicates, attr_tests);
         reset!(attr_key_hashed, structural_tags, structural_classes);
         reset!(structural_ancestor_masks, structural_sibling_masks);
         reset!(has_sibling_cond, has_unscoped_nth_or_sib);
-        reset!(has_universal_pos_pseudo, has_scope_rules, has_has_rules);
+        reset!(
+            has_universal_pos_pseudo,
+            has_scope_rules,
+            has_has_rules,
+            has_empty_rules
+        );
         reset!(has_lang_rules, has_dir_rules, has_namespace_rules);
         reset!(has_container_rules, pseudo_has_content);
         reset!(has_ancestor_attr_or_state, has_structural_parent_exact);
@@ -1421,6 +1429,50 @@ impl RuleIndex {
 
     pub fn release_invalidation(&mut self) {
         self.feature_set = OnceCell::from(RuleFeatureSet::default());
+        self.state_scopes = OnceCell::new();
+    }
+
+    /// Invalidation scope for a change of the `states` bits, collected lazily.
+    pub fn state_scope(&self, states: ElementState) -> InvalidationScope {
+        if states.is_empty() {
+            return InvalidationScope::default();
+        }
+        if !self.feature_set_enabled {
+            return state_full_scope();
+        }
+        let scopes = self
+            .state_scopes
+            .get_or_init(|| self.collect_state_scopes());
+        let mut out = InvalidationScope::default();
+        let mut bits = states.0;
+        while bits != 0 {
+            let low = bits & bits.wrapping_neg();
+            if let Some(&scope) = scopes.get(&ElementState(low)) {
+                out.merge(scope);
+            }
+            bits &= bits - 1;
+        }
+        out
+    }
+
+    fn collect_state_scopes(&self) -> FxHashMap<ElementState, InvalidationScope> {
+        let mut map = FxHashMap::default();
+        for rule in &self.rules {
+            collect_state_ops(&rule.selector.ops, StateRelation::SelfNode, None, &mut map);
+        }
+        for scope in &self.scopes {
+            if let ScopeRoot::Selectors(list) = &scope.root {
+                for selector in &list.selectors {
+                    collect_state_ops(&selector.ops, StateRelation::SelfNode, None, &mut map);
+                }
+            }
+            if let Some(limit) = &scope.limit {
+                for selector in &limit.selectors {
+                    collect_state_ops(&selector.ops, StateRelation::SelfNode, None, &mut map);
+                }
+            }
+        }
+        map
     }
 
     pub fn compile_lazy_decls(
@@ -1445,6 +1497,132 @@ impl RuleIndex {
             custom,
             Context::default(),
         );
+    }
+}
+
+fn document_scope() -> InvalidationScope {
+    InvalidationScope {
+        document: true,
+        ..InvalidationScope::default()
+    }
+}
+
+const fn state_full_scope() -> InvalidationScope {
+    InvalidationScope {
+        self_dirty: true,
+        descendants: true,
+        next_siblings: u16::MAX,
+        siblings: true,
+        parent_children: true,
+        document: true,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StateRelation {
+    SelfNode,
+    Descendant,
+    NextSibling(u16),
+    Siblings,
+}
+
+impl StateRelation {
+    fn from_combinator(self, comb: Combinator) -> Self {
+        match comb {
+            Combinator::Descendant | Combinator::Child => Self::Descendant,
+            Combinator::SubsequentSibling => Self::Siblings,
+            Combinator::NextSibling => match self {
+                Self::NextSibling(count) => count
+                    .checked_add(1)
+                    .map_or(Self::Siblings, Self::NextSibling),
+                Self::Siblings => Self::Siblings,
+                Self::SelfNode | Self::Descendant => Self::NextSibling(1),
+            },
+        }
+    }
+
+    fn scope(self) -> InvalidationScope {
+        match self {
+            Self::SelfNode => InvalidationScope {
+                self_dirty: true,
+                ..InvalidationScope::default()
+            },
+            Self::Descendant => InvalidationScope {
+                descendants: true,
+                ..InvalidationScope::default()
+            },
+            Self::NextSibling(count) => InvalidationScope {
+                next_siblings: count,
+                ..InvalidationScope::default()
+            },
+            Self::Siblings => InvalidationScope {
+                siblings: true,
+                ..InvalidationScope::default()
+            },
+        }
+    }
+}
+
+fn record_state_scope(
+    map: &mut FxHashMap<ElementState, InvalidationScope>,
+    state: ElementState,
+    scope: InvalidationScope,
+) {
+    let mut bits = state.0;
+    while bits != 0 {
+        let low = bits & bits.wrapping_neg();
+        map.entry(ElementState(low)).or_default().merge(scope);
+        bits &= bits - 1;
+    }
+}
+
+fn collect_state_list(
+    list: &[CompiledSelector],
+    relation: StateRelation,
+    forced: Option<InvalidationScope>,
+    map: &mut FxHashMap<ElementState, InvalidationScope>,
+) {
+    for selector in list {
+        collect_state_ops(&selector.ops, relation, forced, map);
+    }
+}
+
+fn collect_state_ops(
+    ops: &[SelectorOp],
+    mut relation: StateRelation,
+    forced: Option<InvalidationScope>,
+    map: &mut FxHashMap<ElementState, InvalidationScope>,
+) {
+    for op in ops {
+        let scope = forced.unwrap_or_else(|| relation.scope());
+        match op {
+            SelectorOp::Combinator(comb) => relation = relation.from_combinator(*comb),
+            SelectorOp::Pseudo(PseudoClass::State(state)) => record_state_scope(map, *state, scope),
+            SelectorOp::Pseudo(PseudoClass::AnyLink) => {
+                record_state_scope(map, ElementState::LINK.union(ElementState::VISITED), scope)
+            }
+            SelectorOp::Is(list) => collect_state_list(list, relation, forced, map),
+            SelectorOp::Not(list) => collect_state_list(list, relation, forced, map),
+            SelectorOp::Has(list) => {
+                collect_state_list(list, StateRelation::SelfNode, Some(document_scope()), map)
+            }
+            SelectorOp::Pseudo(PseudoClass::Host(Some(list))) => {
+                collect_state_list(list.as_slice(), relation, forced, map)
+            }
+            SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+                collect_state_list(list.as_slice(), relation, forced, map)
+            }
+            SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
+                if let Some(of) = &nth.of {
+                    let scope = InvalidationScope {
+                        parent_children: true,
+                        ..InvalidationScope::default()
+                    };
+                    collect_state_list(of.as_slice(), relation, Some(scope), map);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2301,12 +2479,13 @@ struct LayerEvent {
 }
 
 #[derive(Clone, Debug, Default)]
-struct SheetState {
+pub(crate) struct SheetState {
     origin: Origin,
     owner: Option<NodeId>,
     namespace_decls: Vec<String>,
     layer_events: Vec<LayerEvent>,
     pending_properties: Vec<(u16, PropertyRegistration)>,
+    pub(crate) at_rules: Vec<CollectedAtRule>,
     decl_attr_names: Vec<String>,
     has_sibling_func: bool,
     active: bool,
@@ -2380,7 +2559,7 @@ struct Builder<'a, 'c> {
     index: &'a mut RuleIndex,
     atoms: AtomTable,
     normal_buckets: BucketBuilder,
-    pseudo_buckets: [BucketBuilder; 5],
+    pseudo_buckets: [BucketBuilder; PSEUDO_BUCKET_COUNT],
     layers: Vec<LayerNode>,
     layer_index: FxHashMap<(Origin, Option<u16>, AtomId), u32>,
     layer_roots: Vec<u32>,
@@ -2588,9 +2767,18 @@ fn keep_at_rule(name: &str, prelude: &str, media: &dyn MediaEnv, limits: &StyleL
     if name.eq_ignore_ascii_case("supports") {
         return eval_supports_condition(prelude, limits);
     }
-    ["layer", "container", "scope", "property"]
-        .iter()
-        .any(|kept| name.eq_ignore_ascii_case(kept))
+    [
+        "layer",
+        "container",
+        "scope",
+        "property",
+        "page",
+        "font-face",
+        "counter-style",
+        "keyframes",
+    ]
+    .iter()
+    .any(|kept| name.eq_ignore_ascii_case(kept))
 }
 
 fn lower_at_name(raw: &str) -> String {
@@ -2859,6 +3047,11 @@ impl Builder<'_, '_> {
         if name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("supports") {
             return self.add_fast_children(nested, src, ctx, depth);
         }
+        let limits = self.limits_here();
+        if let Some(value) = parse_at_rule(name, prelude, block, src, &limits) {
+            self.push_at_rule(ctx, value);
+            return;
+        }
         let child = if name.eq_ignore_ascii_case("layer") {
             let child = self.enter_layer(prelude, block.is_some(), ctx);
             if child.is_none() && block.is_some() {
@@ -2880,6 +3073,21 @@ impl Builder<'_, '_> {
         };
         let ctx = child.as_ref().unwrap_or(ctx);
         self.add_fast_children(nested, src, ctx, depth);
+    }
+
+    fn push_at_rule(&mut self, ctx: &RuleCtx<'_>, value: AtRuleValue) {
+        let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) else {
+            return;
+        };
+        let order = sheet.at_rules.len() as u32;
+        sheet.at_rules.push(CollectedAtRule {
+            sheet_slot: self.sheet_slot,
+            owner: ctx.owner,
+            origin: ctx.origin,
+            layer: ctx.layer,
+            order,
+            value,
+        });
     }
 
     fn add_fast_children(
@@ -3190,6 +3398,13 @@ impl Builder<'_, '_> {
             }
             "media" if eval_media_query_list(prelude, &self.media, &self.limits_here()) => {}
             "supports" if eval_supports_condition(prelude, &self.limits_here()) => {}
+            "page" | "font-face" | "counter-style" | "keyframes" if ctx.parent.is_none() => {
+                let limits = self.limits_here();
+                if let Some(value) = parse_at_rule(&name, prelude, at.block_span, src, &limits) {
+                    self.push_at_rule(ctx, value);
+                }
+                return;
+            }
             "layer" => return self.add_layer(at, src, decls, ctx),
             "container" => return self.add_container(at, src, decls, ctx),
             "scope" => {
@@ -4056,6 +4271,7 @@ impl Builder<'_, '_> {
                 }
                 Dependency::Lang => self.index.has_lang_rules = true,
                 Dependency::Dir => self.index.has_dir_rules = true,
+                Dependency::Empty => self.index.has_empty_rules = true,
                 _ => {}
             });
         });
@@ -4469,13 +4685,22 @@ fn rightmost_compound(ops: &[SelectorOp]) -> &[SelectorOp] {
     ops.get(..end).unwrap_or(&[])
 }
 
-fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
+/// Pseudo-elements with a bucket: the five that generate boxes and the five resolved on
+/// request.
+pub(crate) const PSEUDO_BUCKET_COUNT: usize = 10;
+
+pub(crate) fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
     match pseudo {
         Some(PseudoElement::Before) => Some(0),
         Some(PseudoElement::After) => Some(1),
         Some(PseudoElement::Marker) => Some(2),
         Some(PseudoElement::FirstLine) => Some(3),
         Some(PseudoElement::FirstLetter) => Some(4),
+        Some(PseudoElement::Placeholder) => Some(5),
+        Some(PseudoElement::Selection) => Some(6),
+        Some(PseudoElement::Backdrop) => Some(7),
+        Some(PseudoElement::FileSelectorButton) => Some(8),
+        Some(PseudoElement::PickerIcon) => Some(9),
         _ => None,
     }
 }
@@ -4653,6 +4878,11 @@ fn keep_supported_pseudo(selector: &CompiledSelector) -> bool {
                 | PseudoElement::Marker
                 | PseudoElement::FirstLine
                 | PseudoElement::FirstLetter
+                | PseudoElement::Placeholder
+                | PseudoElement::Selection
+                | PseudoElement::Backdrop
+                | PseudoElement::FileSelectorButton
+                | PseudoElement::PickerIcon
                 | PseudoElement::Part
                 | PseudoElement::Slotted
         )

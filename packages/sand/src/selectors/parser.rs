@@ -114,7 +114,7 @@ pub(crate) fn parse_selector_list_strict(input: &str, limits: &StyleLimits) -> R
     Ok(SelectorList { selectors })
 }
 
-pub(crate) fn parse_selector_list_with_namespaces(
+pub fn parse_selector_list_with_namespaces(
     input: &str,
     limits: &StyleLimits,
     namespaces: &NamespaceMap,
@@ -1754,13 +1754,24 @@ fn parse_nth_content(src: &str) -> R<(AnPlusB, Option<&str>)> {
     Ok((AnPlusB { a, b }, Some(rest)))
 }
 
+/// The namespaces that a sheet or a caller declared for the prefixes in its selectors.
 #[derive(Default)]
-pub(crate) struct NamespaceMap {
+pub struct NamespaceMap {
     default: Option<NamespaceId>,
     prefixes: std::collections::HashMap<String, NamespaceId>,
 }
 
 impl NamespaceMap {
+    pub fn from_declarations(default: Option<&str>, prefixes: &[(String, String)]) -> Self {
+        let named = prefixes
+            .iter()
+            .map(|(prefix, url)| (prefix.clone(), namespace_id_for_url(url)));
+        Self {
+            default: default.map(namespace_id_for_url),
+            prefixes: named.collect(),
+        }
+    }
+
     pub(crate) fn declare(&mut self, prelude: &str) {
         let (prefix, url) = split_namespace_decl(prelude);
         let ns = namespace_id_for_url(url);
