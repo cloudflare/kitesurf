@@ -5,7 +5,8 @@
 //! CSSOM-style computed value serialization for StylePool entries.
 
 use crate::computed::bg_filters::{
-    write_filter_list, write_stop_color, BgImage, FilterOp, GradientStop, InterpMethod, StopPos,
+    write_filter_list, write_gradient_position, write_radial_shape, write_stop_color, BgImage,
+    FilterOp, GradientStop, InterpMethod, StopPos,
 };
 use crate::computed::legacy_gradients;
 use crate::computed::grid::{
@@ -1127,7 +1128,8 @@ pub(crate) fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool)
             out
         }
         BgImage::RadialGradient {
-            prelude,
+            shape,
+            position,
             stops,
             repeating,
             interp,
@@ -1137,7 +1139,9 @@ pub(crate) fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool)
                 return legacy_gradients::write_legacy(legacy, stops, Some(current), pool);
             }
             let prefix = pick_str(*repeating, "repeating-radial-gradient", "radial-gradient");
-            let mut head = prelude.clone();
+            let mut head = String::new();
+            write_radial_shape(*shape, pool, &mut head);
+            write_gradient_position(*position, pool, &mut head);
             write_head(&mut head, interp, stops);
             let mut out = String::from(prefix);
             out.push('(');
@@ -1148,7 +1152,7 @@ pub(crate) fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool)
         }
         BgImage::ConicGradient {
             from_deg,
-            pos,
+            position,
             stops,
             repeating,
             interp,
@@ -1159,12 +1163,7 @@ pub(crate) fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool)
                 head.push_str("from ");
                 push_num_suffix(&mut head, *from_deg, "deg");
             }
-            if !pos.is_empty() {
-                if !head.is_empty() {
-                    head.push(' ');
-                }
-                head.push_str(pos);
-            }
+            write_gradient_position(*position, pool, &mut head);
             write_head(&mut head, interp, stops);
             let mut out = String::from(prefix);
             out.push('(');

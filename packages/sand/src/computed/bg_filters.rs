@@ -8,7 +8,7 @@ use super::legacy_gradients::Legacy;
 use super::serialize::{fmt_num, write_length};
 use super::shapes::{
     function, parse_angle_deg, parse_angle_deg_at_depth, parse_px_length, parse_px_nonneg,
-    parse_px_nonneg_at_depth, parse_url, single_arg, split_tokens, RaySize, Sep,
+    parse_px_nonneg_at_depth, parse_url, single_arg, split_tokens, write_position, RaySize, Sep,
 };
 use crate::cascade::apply::parse::resolve_color_ref;
 use crate::computed::types::{canon_f32, keyword_enum, ColorRef, LengthPct};
@@ -193,6 +193,27 @@ pub struct ImageSetItem {
     pub resolution: Option<String>,
     pub type_fn: Option<String>,
 }
+keyword_enum! {
+    RadialExtent {
+        ClosestSide => "closest-side", ClosestCorner => "closest-corner",
+        FarthestSide => "farthest-side", FarthestCorner => "farthest-corner",
+    }
+}
+/// Radial gradient ending shape: a radius, two radii, or a keyword extent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RadialShape {
+    Circle(LengthPct),
+    Ellipse(LengthPct, LengthPct),
+    Extent { circle: bool, extent: RadialExtent },
+}
+impl Default for RadialShape {
+    fn default() -> Self {
+        Self::Extent {
+            circle: false,
+            extent: RadialExtent::FarthestCorner,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
     None,
@@ -208,7 +229,8 @@ pub enum BgImage {
         legacy: Option<Legacy>,
     },
     RadialGradient {
-        prelude: String,
+        shape: RadialShape,
+        position: Option<(LengthPct, LengthPct)>,
         stops: Vec<GradientStop>,
         repeating: bool,
         interp: InterpMethod,
@@ -216,7 +238,7 @@ pub enum BgImage {
     },
     ConicGradient {
         from_deg: f32,
-        pos: String,
+        position: Option<(LengthPct, LengthPct)>,
         stops: Vec<GradientStop>,
         repeating: bool,
         interp: InterpMethod,
@@ -760,7 +782,8 @@ enum GradientKind {
 struct GradientHead {
     dir: LineDir,
     from_deg: f32,
-    prelude: String,
+    shape: RadialShape,
+    position: Option<(LengthPct, LengthPct)>,
 }
 type PrefixFn = fn(&str, &Env, &mut StylePool) -> Option<(GradientHead, Option<InterpMethod>)>;
 struct GradientSpec {
@@ -809,7 +832,8 @@ pub(crate) fn gradient(
             GradientHead {
                 dir: spec.default_dir,
                 from_deg: 0.0,
-                prelude: String::new(),
+                shape: RadialShape::default(),
+                position: None,
             },
             None,
             parts.as_slice(),
@@ -824,7 +848,8 @@ pub(crate) fn gradient(
     let GradientHead {
         dir,
         from_deg,
-        prelude,
+        shape,
+        position,
     } = head;
     Some(match spec.kind {
         GradientKind::Linear => BgImage::LinearGradient {
@@ -835,7 +860,8 @@ pub(crate) fn gradient(
             legacy: None,
         },
         GradientKind::Radial => BgImage::RadialGradient {
-            prelude,
+            shape,
+            position,
             stops,
             repeating,
             interp,
@@ -843,7 +869,7 @@ pub(crate) fn gradient(
         },
         GradientKind::Conic => BgImage::ConicGradient {
             from_deg,
-            pos: prelude,
+            position,
             stops,
             repeating,
             interp,
@@ -959,30 +985,18 @@ fn finish_prefix(
     }
     (!tokens.is_empty() && idx == tokens.len()).then_some((head, interp))
 }
-fn append_at_position(
+fn parse_at_position(
     tokens: &[&str],
     idx: &mut usize,
     env: &Env,
-    prelude: &mut String,
     pool: &mut StylePool,
-) -> bool {
-    let Some(next) = at_position_end(tokens, *idx, env) else {
-        return false;
-    };
-    let Some(slice) = tokens.get(*idx + 1..next) else {
-        return false;
-    };
-    let Some(pos) = format_at_position(slice, env, pool) else {
-        return false;
-    };
-    if !pos.is_empty() {
-        if !prelude.is_empty() {
-            prelude.push(' ');
-        }
-        prelude.push_str(&pos);
-    }
+) -> Option<Option<(LengthPct, LengthPct)>> {
+    let next = at_position_end(tokens, *idx, env)?;
+    let slice = tokens.get(*idx + 1..next)?;
+    let (x, y) = position_pair(slice, env, pool)?;
     *idx = next;
-    true
+    let center = x == LengthPct::Pct(50.0) && y == LengthPct::Pct(50.0);
+    Some((!center).then_some((x, y)))
 }
 #[cold]
 #[inline(never)]
@@ -1004,7 +1018,8 @@ fn linear_prefix(
     let head = GradientHead {
         dir: dir.unwrap_or(LineDir::Angle(180.0)),
         from_deg: 0.0,
-        prelude: String::new(),
+        shape: RadialShape::default(),
+        position: None,
     };
     finish_prefix(&tokens, idx, interp, dir.is_some(), head)
 }
@@ -1072,17 +1087,22 @@ fn radial_prefix(
     let mut idx = 0usize;
     let interp = interp_at(&tokens, &mut idx);
     let mut has = false;
-    let mut prelude = String::new();
+    let mut shape = RadialShape::default();
     if let Some(next) = ending_shape_end(&tokens, idx, env, pool) {
-        prelude = format_ending_shape(tokens.get(idx..next)?, env, pool);
+        shape = parse_radial_shape(tokens.get(idx..next)?, env, pool);
         idx = next;
         has = true;
     }
-    has |= append_at_position(&tokens, &mut idx, env, &mut prelude, pool);
+    let mut position = None;
+    if let Some(pos) = parse_at_position(&tokens, &mut idx, env, pool) {
+        position = pos;
+        has = true;
+    }
     let head = GradientHead {
         dir: LineDir::Angle(0.0),
         from_deg: 0.0,
-        prelude,
+        shape,
+        position,
     };
     finish_prefix(&tokens, idx, interp, has, head)
 }
@@ -1097,7 +1117,7 @@ fn conic_prefix(
     let mut idx = 0usize;
     let interp = interp_at(&tokens, &mut idx);
     let mut has = false;
-    let (mut from, mut pos) = (0.0, String::new());
+    let (mut from, mut position) = (0.0, None);
     if tokens
         .get(idx)
         .is_some_and(|t| crate::ascii::eq_ci(t, "from"))
@@ -1106,11 +1126,15 @@ fn conic_prefix(
         idx += 2;
         has = true;
     }
-    has |= append_at_position(&tokens, &mut idx, env, &mut pos, pool);
+    if let Some(pos) = parse_at_position(&tokens, &mut idx, env, pool) {
+        position = pos;
+        has = true;
+    }
     let head = GradientHead {
         dir: LineDir::Angle(0.0),
         from_deg: from,
-        prelude: pos,
+        shape: RadialShape::default(),
+        position,
     };
     finish_prefix(&tokens, idx, interp, has, head)
 }
@@ -1129,8 +1153,8 @@ fn push_url(out: &mut String, url: &str) {
     serialize_string(url, out);
     out.push(')');
 }
-fn push_radial_lp(out: &mut String, lp: LengthPct, pool: &mut StylePool) {
-    let lp = match lp {
+fn clamp_radial_lp(lp: LengthPct, pool: &mut StylePool) -> LengthPct {
+    match lp {
         LengthPct::Px(v) => LengthPct::Px(v.max(0.0)),
         LengthPct::Pct(v) => LengthPct::Pct(v.max(0.0)),
         LengthPct::Expr(id) => {
@@ -1138,12 +1162,20 @@ fn push_radial_lp(out: &mut String, lp: LengthPct, pool: &mut StylePool) {
             LengthPct::Expr(pool.intern_calc_expr(node))
         }
         other => other,
-    };
-    write_length(pool, lp, out);
+    }
+}
+fn radial_extent(token: &str) -> Option<RadialExtent> {
+    Some(match RaySize::parse(token)? {
+        RaySize::ClosestSide => RadialExtent::ClosestSide,
+        RaySize::ClosestCorner => RadialExtent::ClosestCorner,
+        RaySize::FarthestSide => RadialExtent::FarthestSide,
+        RaySize::FarthestCorner => RadialExtent::FarthestCorner,
+        RaySize::Sides => return None,
+    })
 }
 #[cold]
 #[inline(never)]
-pub(crate) fn format_ending_shape(tokens: &[&str], env: &Env, pool: &mut StylePool) -> String {
+pub(crate) fn parse_radial_shape(tokens: &[&str], env: &Env, pool: &mut StylePool) -> RadialShape {
     let (mut circle, mut extent, mut sizes) = (false, None, Vec::new());
     for &t in tokens {
         if is_shape(t) {
@@ -1151,32 +1183,48 @@ pub(crate) fn format_ending_shape(tokens: &[&str], env: &Env, pool: &mut StylePo
         } else if is_extent(t) {
             extent = Some(t);
         } else if let Some(lp) = length(t, env, pool) {
-            sizes.push(lp);
+            sizes.push(clamp_radial_lp(lp, pool));
         }
     }
-    if (1..=2).contains(&sizes.len()) {
-        let mut out = String::with_capacity(sizes.len() * 8);
-        for (index, lp) in sizes.iter().enumerate() {
-            if index > 0 {
-                out.push(' ');
+    match sizes.as_slice() {
+        [radius] => RadialShape::Circle(*radius),
+        [rx, ry] => RadialShape::Ellipse(*rx, *ry),
+        _ => RadialShape::Extent {
+            circle,
+            extent: extent
+                .and_then(radial_extent)
+                .unwrap_or(RadialExtent::FarthestCorner),
+        },
+    }
+}
+pub(crate) fn write_radial_shape(shape: RadialShape, pool: &StylePool, out: &mut String) {
+    match shape {
+        RadialShape::Circle(radius) => write_length(pool, radius, out),
+        RadialShape::Ellipse(rx, ry) => {
+            write_length(pool, rx, out);
+            out.push(' ');
+            write_length(pool, ry, out);
+        }
+        RadialShape::Extent { circle, extent } => {
+            if circle {
+                out.push_str("circle");
             }
-            push_radial_lp(&mut out, *lp, pool);
+            if extent != RadialExtent::FarthestCorner {
+                if circle {
+                    out.push(' ');
+                }
+                out.push_str(extent.as_str());
+            }
         }
-        return out;
     }
-    let ext = extent.and_then(|e| {
-        if crate::ascii::eq_ci(e, "farthest-corner") {
-            None
-        } else {
-            Some(e.to_ascii_lowercase())
-        }
-    });
-    match (circle, ext) {
-        (true, Some(e)) => wrapped("circle ", &e, ""),
-        (true, None) => "circle".to_owned(),
-        (false, Some(e)) => e,
-        (false, None) => String::new(),
-    }
+}
+#[cold]
+#[inline(never)]
+pub(crate) fn format_ending_shape(tokens: &[&str], env: &Env, pool: &mut StylePool) -> String {
+    let shape = parse_radial_shape(tokens, env, pool);
+    let mut out = String::new();
+    write_radial_shape(shape, pool, &mut out);
+    out
 }
 #[derive(Clone, Copy)]
 enum PosVal {
@@ -1346,19 +1394,19 @@ pub(crate) fn position_pair(
     };
     (i == tokens.len()).then_some((pos_val_axis(x, pool), pos_val_axis(y, pool)))
 }
-#[cold]
-#[inline(never)]
-fn format_at_position(tokens: &[&str], env: &Env, pool: &mut StylePool) -> Option<String> {
-    let (x, y) = position_pair(tokens, env, pool)?;
-    if x == LengthPct::Pct(50.0) && y == LengthPct::Pct(50.0) {
-        return Some(String::new());
+pub(crate) fn write_gradient_position(
+    position: Option<(LengthPct, LengthPct)>,
+    pool: &StylePool,
+    out: &mut String,
+) {
+    let Some(position) = position else {
+        return;
+    };
+    if !out.is_empty() {
+        out.push(' ');
     }
-    let mut out = String::with_capacity(24);
     out.push_str("at ");
-    write_length(pool, x, &mut out);
-    out.push(' ');
-    write_length(pool, y, &mut out);
-    Some(out)
+    write_position(pool, position, out);
 }
 fn is_extent(token: &str) -> bool {
     matches!(
@@ -1940,24 +1988,48 @@ mod tests {
 
     #[test]
     fn gradient_at_position_keeps_one_component_per_axis() {
+        let pool = StylePool::new();
         let radial = images("radial-gradient(at left 10px top 20px, red, blue)").unwrap();
-        let BgImage::RadialGradient { prelude, .. } = &radial[0] else {
+        let BgImage::RadialGradient {
+            shape, position, ..
+        } = &radial[0]
+        else {
             panic!("expected radial gradient");
         };
+        assert_eq!(*shape, RadialShape::default());
+        assert_eq!(*position, Some((LengthPct::Px(10.0), LengthPct::Px(20.0))));
+        let mut prelude = String::new();
+        write_radial_shape(*shape, &pool, &mut prelude);
+        write_gradient_position(*position, &pool, &mut prelude);
         assert_eq!(prelude, "at 10px 20px");
         let again = images(&format!("radial-gradient({prelude}, red, blue)")).unwrap();
         assert_eq!(again[0], radial[0]);
         let conic =
             images("conic-gradient(from 45deg at right 30% bottom 10px, red, blue)").unwrap();
-        let BgImage::ConicGradient { pos, .. } = &conic[0] else {
+        let BgImage::ConicGradient { position, .. } = &conic[0] else {
             panic!("expected conic gradient");
         };
+        assert_eq!(
+            *position,
+            Some((
+                LengthPct::Pct(70.0),
+                LengthPct::Calc {
+                    px: -10.0,
+                    pct: 100.0
+                }
+            ))
+        );
+        let mut pos = String::new();
+        write_gradient_position(*position, &pool, &mut pos);
         assert_eq!(pos, "at 70% calc(100% - 10px)");
         let centered = images("radial-gradient(at center, red, blue)").unwrap();
-        let BgImage::RadialGradient { prelude, .. } = &centered[0] else {
+        let BgImage::RadialGradient { position, .. } = &centered[0] else {
             panic!("expected radial gradient");
         };
-        assert_eq!(prelude, "");
+        assert_eq!(*position, None);
+        let mut centered_head = String::new();
+        write_gradient_position(*position, &pool, &mut centered_head);
+        assert_eq!(centered_head, "");
     }
 
     #[test]

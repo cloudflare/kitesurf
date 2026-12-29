@@ -14,7 +14,7 @@ use crate::values::color::{Color, ColorSpace};
 
 use super::bg_filters::{
     BgImage, CrossFadeProgress, FilterOp, GradientStop, ImageSetItem, InterpMethod, LineDir,
-    SideDir, StopPos,
+    RadialShape, SideDir, StopPos,
 };
 use super::legacy_gradients::Legacy;
 use super::shapes::{BorderRadius, ClipPathSpec, ShapeCommand, ShapeControl, ShapeRadius};
@@ -794,11 +794,15 @@ field_hash!(BgImage;
     BgImage::CrossFade(images, progress) => [images, progress],
     BgImage::LinearGradient { dir, stops, repeating, interp, legacy } =>
         [dir, stops, repeating, interp, legacy],
-    BgImage::ConicGradient { from_deg, pos, stops, repeating, interp } =>
-        [from_deg, pos, stops, repeating, interp],
-    BgImage::RadialGradient { prelude, stops, repeating, interp, legacy } =>
-        [prelude, stops, repeating, interp, legacy],
+    BgImage::ConicGradient { from_deg, position, stops, repeating, interp } =>
+        [from_deg, position, stops, repeating, interp],
+    BgImage::RadialGradient { shape, position, stops, repeating, interp, legacy } =>
+        [shape, position, stops, repeating, interp, legacy],
 );
+field_hash!(RadialShape;
+    RadialShape::Circle(radius) => [radius],
+    RadialShape::Ellipse(rx, ry) => [rx, ry],
+    RadialShape::Extent { circle, extent } => [circle, extent]);
 field_hash!(ShapeRadius;
     ShapeRadius::ClosestSide | ShapeRadius::FarthestSide | ShapeRadius::ClosestCorner
         | ShapeRadius::FarthestCorner => [],

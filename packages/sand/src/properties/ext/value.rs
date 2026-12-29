@@ -6,7 +6,10 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::computed::bg_filters::{write_stop_color, BgImage, GradientStop, InterpMethod, StopPos};
+use crate::computed::bg_filters::{
+    write_gradient_position, write_radial_shape, write_stop_color, BgImage, GradientStop,
+    InterpMethod, StopPos,
+};
 use crate::computed::legacy_gradients;
 use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
 use crate::computed::shapes::{self, ClipPathSpec, OffsetPathValue, ShapeCommand, ShapeOutsideShape};
@@ -367,7 +370,8 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
             out.push(')');
         }
         BgImage::RadialGradient {
-            prelude,
+            shape,
+            position,
             stops,
             repeating,
             interp,
@@ -380,7 +384,9 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
                 return;
             }
             write_gradient_prefix("radial", *repeating, out);
-            let mut head = prelude.clone();
+            let mut head = String::new();
+            write_radial_shape(*shape, pool, &mut head);
+            write_gradient_position(*position, pool, &mut head);
             write_head(&mut head, interp, stops);
             out.push_str(&head);
             write_stops(stops, pool, current, out);
@@ -388,7 +394,7 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
         }
         BgImage::ConicGradient {
             from_deg,
-            pos,
+            position,
             stops,
             repeating,
             interp,
@@ -400,12 +406,7 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
                 head.push_str(&fmt_num(*from_deg));
                 head.push_str("deg");
             }
-            if !pos.is_empty() {
-                if !head.is_empty() {
-                    head.push(' ');
-                }
-                head.push_str(pos);
-            }
+            write_gradient_position(*position, pool, &mut head);
             write_head(&mut head, interp, stops);
             out.push_str(&head);
             write_stops(stops, pool, current, out);

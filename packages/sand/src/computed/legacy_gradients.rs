@@ -6,7 +6,8 @@
 
 use super::bg_filters::{
     corner_dir, format_ending_shape, gradient, position_pair, side_dir, stop_color,
-    write_stop_color, BgImage, Env, GradientStop, InterpMethod, LineDir, SideDir, StopPos,
+    write_stop_color, BgImage, Env, GradientStop, InterpMethod, LineDir, RadialShape, SideDir,
+    StopPos,
 };
 use super::serialize::{fmt_lp, fmt_num, fmt_stops};
 use super::shapes::{function, parse_angle_deg_at_depth, split_tokens, Sep};
@@ -285,7 +286,8 @@ fn webkit_gradient(args: &str, env: &Env, pool: &mut StylePool) -> Option<BgImag
             radii: Some([r1, r2]),
         };
         return Some(BgImage::RadialGradient {
-            prelude: String::new(),
+            shape: RadialShape::default(),
+            position: None,
             stops,
             repeating: false,
             interp,
@@ -515,12 +517,13 @@ mod tests {
                 ..
             } => (format!("{dir:?}"), stops, repeating, interp),
             BgImage::RadialGradient {
-                prelude,
+                shape,
+                position,
                 stops,
                 repeating,
                 interp,
                 ..
-            } => (prelude, stops, repeating, interp),
+            } => (format!("{shape:?} {position:?}"), stops, repeating, interp),
             other => panic!("unexpected {other:?}"),
         };
         (head, stops, repeating, interp)
