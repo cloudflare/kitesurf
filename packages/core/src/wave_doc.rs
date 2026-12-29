@@ -23,6 +23,7 @@ use style::font_face::{
 };
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::properties::ComputedValues;
+use style::values::computed::font::SingleFontFamily;
 use crate::style_change::{classify_style_change, compare_styles, StyleChange};
 use style::selector_parser::PseudoElement;
 use url::Url;
@@ -31,7 +32,7 @@ use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PS
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
-use wave_layout::style_extract::{BoxStyle, FontFamilyEntry};
+use wave_layout::style_extract::{extract_box_style, BoxStyle, FontFamilyEntry};
 use wave_layout::view::{LayoutView, Rounded};
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};
@@ -2362,6 +2363,90 @@ impl WaveDoc {
         self.svgs.outdate_text();
     }
 
+    /// Lay out again only the text whose computed font-family names one of `names`.
+    pub fn font_family_arrived(&mut self, names: &[String]) {
+        self.pending_font_invalidation = true;
+        self.recheck_font_needs();
+        self.svg_measurements.clear();
+        self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
+        self.text.release_scratch();
+        self.layout.release_scratch();
+        self.svgs.outdate_text();
+        if self.generated_text_falls_back_to(names) {
+            self.dom.mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX);
+        }
+        self.mark_font_family_dirty(names);
+        self.dom.mark_damage(Damage::LAYOUT | Damage::PAINT);
+    }
+
+    /// Whether generated text without a font of its own would use a face of `names`. Such text
+    /// has no node to mark, so the whole page is laid out again then.
+    fn generated_text_falls_back_to(&self, names: &[String]) -> bool {
+        let text: String = self.layout.boxes().synthetic_non_ascii().collect();
+        style_resolves_to_any(&self.text.fonts, &BoxStyle::default(), &text, names)
+    }
+
+    /// Whether a pseudo-element of `id` names one of the families.
+    fn pseudo_names_family(&self, id: NodeId, names: &[String]) -> bool {
+        let others = [PseudoElement::FirstLine, PseudoElement::Marker];
+        wave_dom::BOX_PSEUDOS
+            .into_iter()
+            .chain(others)
+            .any(|pseudo| {
+                let style = self.dom.probe_pseudo_style(id, pseudo);
+                style.is_some_and(|cv| computed_names_family(&cv, names))
+            })
+    }
+
+    fn mark_font_family_dirty(&mut self, names: &[String]) {
+        let mut marked = Vec::new();
+        for (id, links) in self.dom.iter_nodes() {
+            if links.kind != NodeKind::Element {
+                continue;
+            }
+            let Some(el) = self.dom.element(id) else {
+                continue;
+            };
+            if !font_demand::shows_text_element(&self.dom, el) {
+                continue;
+            }
+            let mut texts = Vec::new();
+            let mut child = self.dom.links(id).and_then(|links| links.first_child());
+            while let Some(cid) = child {
+                child = self.dom.links(cid).and_then(|links| links.next_sibling);
+                if self.dom.is_text_node(cid) {
+                    texts.push(cid);
+                }
+            }
+            let mut style = None;
+            let matched = self.dom.with_computed_style(id, |cv| {
+                if computed_names_family(cv, names) {
+                    return true;
+                }
+                if !texts.is_empty() {
+                    style = Some(extract_box_style(cv));
+                }
+                false
+            }) == Some(true);
+            if matched || self.pseudo_names_family(id, names) {
+                marked.push(id);
+                marked.extend(texts);
+            } else if let Some(style) = style {
+                for text in texts {
+                    let Some(value) = self.dom.text(text) else {
+                        continue;
+                    };
+                    if style_resolves_to_any(&self.text.fonts, &style, value, names) {
+                        marked.push(text);
+                    }
+                }
+            }
+        }
+        for node in marked {
+            self.dom.mark_layout_dirty(node);
+        }
+    }
+
     /// Count of non-Latin text writes observed so far.
     pub fn non_latin_text_writes(&self) -> u32 {
         self.non_latin_text_writes
@@ -2951,24 +3036,7 @@ impl WaveDoc {
     /// Deliver and register a font face for `family`.
     #[cfg(test)]
     pub fn deliver_font(&mut self, family: &str, bytes: Vec<u8>) {
-        if family.is_empty() {
-            return;
-        }
-        if bytes.is_empty() {
-            if self.family_registered(family) {
-                self.pending_font_invalidation = true;
-            }
-            return;
-        }
-        let ok = crate::resources::fonts::register_delivered_font(
-            &mut self.text.fonts,
-            family,
-            bytes,
-            None,
-        );
-        if ok {
-            self.fonts_upgraded();
-        }
+        self.deliver_font_face(family, "", "normal", 400.0, bytes, None);
     }
 
     fn deliver_font_face(
@@ -2993,6 +3061,8 @@ impl WaveDoc {
             }
             return;
         }
+        let before = self.text.fonts.generation();
+        let count_before = self.text.fonts.len();
         let ok = crate::resources::fonts::register_delivered_font(
             &mut self.text.fonts,
             family,
@@ -3001,7 +3071,16 @@ impl WaveDoc {
         );
         if ok {
             crate::resources::fonts::note_delivered_author_face(url, family, weight, style_name);
-            self.fonts_upgraded();
+            let named = crate::resources::fonts::with_wave_font_registry(|registry| {
+                registry.named_families_since(before)
+            });
+            if self.stylo_font_metrics_used || count_before < 2 {
+                self.fonts_upgraded();
+            } else if let Some(names) = named.filter(|names| !names.is_empty()) {
+                self.font_family_arrived(&names);
+            } else {
+                self.fonts_upgraded();
+            }
         }
     }
 
@@ -4059,6 +4138,40 @@ fn collect_image_urls(images: &[style::values::computed::Image], urls: &mut Vec<
             urls.push(parsed.as_str().to_string());
         }
     }
+}
+
+fn computed_names_family(cv: &ComputedValues, names: &[String]) -> bool {
+    let font = cv.get_font();
+    font.font_family.families.iter().any(|single| match single {
+        SingleFontFamily::FamilyName(name) => names
+            .iter()
+            .any(|family| family.eq_ignore_ascii_case(&*name.name)),
+        SingleFontFamily::Generic(_) => false,
+    })
+}
+
+fn style_resolves_to_any(
+    fonts: &FontRegistry,
+    style: &BoxStyle,
+    text: &str,
+    names: &[String],
+) -> bool {
+    let mut seen = font_demand::CharSet::default();
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() || !seen.insert(ch) {
+            continue;
+        }
+        let Some(id) = wave_layout::resolve_style_font(fonts, style, ch) else {
+            continue;
+        };
+        let matches = fonts
+            .font_family(id)
+            .is_some_and(|family| names.iter().any(|name| name.eq_ignore_ascii_case(family)));
+        if matches {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_generic(style: &BoxStyle) -> bool {
