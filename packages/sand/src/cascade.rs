@@ -17,6 +17,7 @@ use crate::inline_vec::InlineVec;
 
 use crate::ascii::{fnv_bytes, fnv_bytes_lower, FNV_OFFSET};
 use crate::atom::{AtomId, AtomTable};
+use crate::cascade::apply::parse::CONTAINER_TYPE_SCROLL_STATE;
 use crate::cascade::apply::{
     apply_declarations_with_scratch, is_flex_grid, src_handle, ColdApplyState, CustomAtoms,
     ElementAttrs, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE,
@@ -39,7 +40,8 @@ use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{
-    property_meta, ExpandedDecl, PropertyId, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE,
+    property_meta, ExpandedDecl, PropertyId, CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_NORMAL,
+    CONTAINER_TYPE_SIZE,
 };
 use crate::selectors::matcher::{
     matches_selector_presence_checked, ops_refer_to_scope, subject_can_match,
@@ -711,29 +713,39 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
 
 const NO_CONTAINER: u32 = u32::MAX;
 
-/// Nearest stack indices of an active container name for each query requirement.
+/// Nearest stack indices of an active container name for each requirement bit mask.
 #[derive(Clone, Copy)]
 struct ContainerName {
-    any: u32,
-    inline: u32,
-    size: u32,
+    nearest: [u32; 8],
 }
 
 impl ContainerName {
     const EMPTY: Self = Self {
-        any: NO_CONTAINER,
-        inline: NO_CONTAINER,
-        size: NO_CONTAINER,
+        nearest: [NO_CONTAINER; 8],
     };
 }
 
 #[derive(Clone, Copy)]
 struct ContainerEntry {
     node: NodeId,
-    nearest_inline: u32,
-    nearest_size: u32,
+    nearest: [u32; 8],
     style: StyleId,
     name_undo: u32,
+}
+
+/// Query capability bits of a container type: inline size, size (with inline), scroll-state.
+fn container_caps(kind: u8) -> u8 {
+    let mut caps = 0;
+    if kind & CONTAINER_TYPE_INLINE_SIZE != 0 {
+        caps |= ContainerRequirement::InlineSize.bits();
+    }
+    if kind & CONTAINER_TYPE_SIZE != 0 {
+        caps |= ContainerRequirement::Size.bits();
+    }
+    if kind & CONTAINER_TYPE_SCROLL_STATE != 0 {
+        caps |= ContainerRequirement::ScrollState.bits();
+    }
+    caps
 }
 
 const POS_SHADOW_BIT: u8 = 1 << 5; // Bit 5 of `pos_bits` marks a shadow-tree node.
@@ -1190,23 +1202,20 @@ fn select_container(
     requirement: ContainerRequirement,
     query_name: Option<&str>,
 ) -> Option<Option<ContainerEntry>> {
+    let bits = requirement.bits() as usize;
     if let Some(name) = query_name {
         let entry = names.get(name)?;
-        let index = match requirement {
-            ContainerRequirement::StyleOnly => entry.any,
-            ContainerRequirement::InlineSize => entry.inline,
-            ContainerRequirement::Size => entry.size,
-        };
+        let index = entry.nearest[bits];
+        if index == NO_CONTAINER {
+            return None;
+        }
         return stack.get(index as usize).copied().map(Some);
     }
     if requirement == ContainerRequirement::StyleOnly {
         return Some(None);
     }
     let last = stack.last()?;
-    let index = match requirement {
-        ContainerRequirement::Size => last.nearest_size,
-        _ => last.nearest_inline,
-    };
+    let index = last.nearest[bits];
     if index == NO_CONTAINER {
         return None;
     }
@@ -1358,8 +1367,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         // Width units need an inline-size container, height units one that also contains height.
         let stack = &self.cache.container_stack;
         let last = stack.last();
-        let inline = last.and_then(|entry| stack.get(entry.nearest_inline as usize));
-        let size = last.and_then(|entry| stack.get(entry.nearest_size as usize));
+        let inline_bits = ContainerRequirement::InlineSize.bits() as usize;
+        let size_bits = ContainerRequirement::Size.bits() as usize;
+        let inline = last.and_then(|entry| stack.get(entry.nearest[inline_bits] as usize));
+        let size = last.and_then(|entry| stack.get(entry.nearest[size_bits] as usize));
         env.container_width = inline
             .and_then(|entry| self.dom.container_size(entry.node))
             .map_or(env.viewport_width, |(width, _)| width);
@@ -1376,35 +1387,32 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.container_chain_id = node.0.saturating_add(1);
         let stack = &mut self.cache.container_stack;
         let index = stack.len() as u32;
-        let previous = stack.last();
-        let nearest_inline = if kind != CONTAINER_TYPE_NORMAL {
-            index
-        } else {
-            previous.map_or(NO_CONTAINER, |entry| entry.nearest_inline)
-        };
-        let nearest_size = if kind == CONTAINER_TYPE_SIZE {
-            index
-        } else {
-            previous.map_or(NO_CONTAINER, |entry| entry.nearest_size)
-        };
+        let caps = container_caps(kind);
+        let mut nearest = stack
+            .last()
+            .map_or([NO_CONTAINER; 8], |entry| entry.nearest);
+        for (mask, slot) in nearest.iter_mut().enumerate() {
+            let bit = mask as u8;
+            if caps & bit == bit {
+                *slot = index;
+            }
+        }
         let name_undo = self.cache.container_name_undo.len() as u32;
         for name in pool.font_families(names) {
             let old = self.cache.container_names.get(name).copied();
             let mut next = old.unwrap_or(ContainerName::EMPTY);
-            next.any = index;
-            if kind != CONTAINER_TYPE_NORMAL {
-                next.inline = index;
-            }
-            if kind == CONTAINER_TYPE_SIZE {
-                next.size = index;
+            for (mask, slot) in next.nearest.iter_mut().enumerate() {
+                let bit = mask as u8;
+                if caps & bit == bit {
+                    *slot = index;
+                }
             }
             self.cache.container_names.insert(name.clone(), next);
             self.cache.container_name_undo.push((name.clone(), old));
         }
         stack.push(ContainerEntry {
             node,
-            nearest_inline,
-            nearest_size,
+            nearest,
             style,
             name_undo,
         });
@@ -5997,6 +6005,33 @@ mod tests {
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(color_of(&styles, hit), Rgba8::rgba(255, 0, 0, 255));
         assert_eq!(color_of(&styles, cold), Rgba8::BLACK);
+    }
+
+    #[test]
+    fn scroll_state_query_selects_scroll_state_ancestor() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let scroll = element(
+            &mut dom,
+            root,
+            "div",
+            &[("style", "container-type: scroll-state")],
+        );
+        let size = element(
+            &mut dom,
+            scroll,
+            "div",
+            &[("style", "container-type: size")],
+        );
+        let hit = element(&mut dom, size, "span", &[]);
+        let css = "@container scroll-state(stuck: top) { span { color: rgb(255, 0, 0); } } \
+                   @container not scroll-state(stuck: top) { span { background-color: rgb(0, 0, 255); } }";
+        let styles = resolve(&dom, "", &[css]);
+        let boxed = computed(&styles, hit);
+        let background = styles
+            .pool
+            .color_rgba8(styles.pool.paint(boxed.paint).background_color);
+        assert_eq!(background, Rgba8::rgba(0, 0, 255, 255));
     }
 
     #[test]

@@ -21,7 +21,9 @@ use crate::limits::StyleLimits;
 use crate::properties::ext::value::{serialize_identifier, serialize_string};
 use crate::properties::{
     lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
+    CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_SIZE,
 };
+use crate::cascade::apply::parse::{CONTAINER_TYPE_ANCHORED, CONTAINER_TYPE_SCROLL_STATE};
 use crate::values::calc::{AnchorSide, CalcNode};
 use crate::values::color::serialize::push_i32;
 
@@ -168,11 +170,7 @@ impl StylePool {
             }
             "column-width" => rare.column_width.map_or_else(|| "auto".to_owned(), fmt_px),
             "container-name" => fmt_container_name(self, rare.container_name),
-            "container-type" => match rare.container_type {
-                1 => "inline-size".to_owned(),
-                2 => "size".to_owned(),
-                _ => "normal".to_owned(),
-            },
+            "container-type" => fmt_container_type(rare.container_type),
             "filter" => write_filter_list(&effects.filters, paint.color, self),
             "font-family" => fmt_font_family(self, style),
             "grid-auto-columns" => fmt_auto_tracks(self, &grid.auto_columns),
@@ -687,6 +685,31 @@ fn fmt_color_scheme(flags: u32) -> String {
     }
     let set = WORDS.iter().filter(|(bit, _)| bits & u32::from(*bit) != 0);
     set.map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
+}
+
+fn fmt_container_type(kind: u8) -> String {
+    if kind == 0 {
+        return "normal".to_owned();
+    }
+    let mut out = String::new();
+    if kind & CONTAINER_TYPE_INLINE_SIZE != 0 {
+        out.push_str("inline-size");
+    } else if kind & CONTAINER_TYPE_SIZE != 0 {
+        out.push_str("size");
+    }
+    if kind & CONTAINER_TYPE_SCROLL_STATE != 0 {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("scroll-state");
+    }
+    if kind & CONTAINER_TYPE_ANCHORED != 0 {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("anchored");
+    }
+    out
 }
 
 fn fmt_container_name(pool: &StylePool, id: FontFamilyId) -> String {

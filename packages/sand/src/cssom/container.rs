@@ -40,6 +40,7 @@ pub enum ContainerCondition {
         name: Box<str>,
         value: Option<Box<str>>,
     },
+    StateFeature(bool),
 }
 
 /// A pre-parsed container query prelude.
@@ -51,12 +52,40 @@ pub struct CompiledContainerQuery {
     pub parent: Option<u32>,
 }
 
-/// Smallest container type a query's size features need.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// Smallest container type a query's features need.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContainerRequirement {
     StyleOnly,
     InlineSize,
     Size,
+    ScrollState,
+    InlineSizeScrollState,
+    SizeScrollState,
+}
+
+impl ContainerRequirement {
+    /// Capability bits: inline size, size (implies inline) and scroll-state.
+    pub fn bits(self) -> u8 {
+        match self {
+            Self::StyleOnly => 0,
+            Self::InlineSize => 1,
+            Self::Size => 3,
+            Self::ScrollState => 4,
+            Self::InlineSizeScrollState => 5,
+            Self::SizeScrollState => 7,
+        }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        match self.bits() | other.bits() {
+            0 => Self::StyleOnly,
+            1 => Self::InlineSize,
+            4 => Self::ScrollState,
+            5 => Self::InlineSizeScrollState,
+            7 => Self::SizeScrollState,
+            _ => Self::Size,
+        }
+    }
 }
 
 impl CompiledContainerQuery {
@@ -75,10 +104,10 @@ fn condition_requirement(condition: &ContainerCondition) -> ContainerRequirement
         ContainerCondition::And(items) | ContainerCondition::Or(items) => items
             .iter()
             .map(condition_requirement)
-            .max()
-            .unwrap_or(ContainerRequirement::StyleOnly),
+            .fold(ContainerRequirement::StyleOnly, |a, b| a.union(b)),
         ContainerCondition::Not(inner) => condition_requirement(inner),
         ContainerCondition::StyleQuery { .. } => ContainerRequirement::StyleOnly,
+        ContainerCondition::StateFeature(_) => ContainerRequirement::ScrollState,
         ContainerCondition::SizeFeature { axis, .. } => match *axis {
             "width" | "inline-size" => ContainerRequirement::InlineSize,
             _ => ContainerRequirement::Size,
@@ -93,7 +122,7 @@ fn condition_has_style(condition: &ContainerCondition) -> bool {
         }
         ContainerCondition::Not(inner) => condition_has_style(inner),
         ContainerCondition::StyleQuery { .. } => true,
-        ContainerCondition::SizeFeature { .. } => false,
+        ContainerCondition::SizeFeature { .. } | ContainerCondition::StateFeature(_) => false,
     }
 }
 
@@ -207,6 +236,11 @@ fn compile_condition(
     if let Some(args) = style {
         return compile_condition(args, limits, depth + 1, ConditionMode::Style);
     }
+    let state = scroll_state_args(trimmed, here.max_nesting_depth)
+        .or_else(|| inner.and_then(|text| scroll_state_args(text.trim(), here.max_nesting_depth)));
+    if let Some(args) = state {
+        return compile_state_feature(args);
+    }
     let inner = inner?.trim();
     if is_grouped_condition(inner) {
         return compile_condition(inner, limits, depth + 1, mode);
@@ -287,6 +321,7 @@ fn eval_compiled_condition<'a>(
         ContainerCondition::SizeFeature { axis, op, target } => {
             axis_actual(container, axis).map(|actual| cmp_op(actual, op, *target))
         }
+        ContainerCondition::StateFeature(matched) => Some(*matched),
         ContainerCondition::StyleQuery { name, value } => Some(match value {
             Some(expected) => {
                 if crate::cascade::rule_index::contains_substitution(expected) {
@@ -404,11 +439,75 @@ fn split_name(s: &str) -> (Option<Cow<'_, str>>, &str) {
 }
 
 fn style_args(s: &str, max_depth: u16) -> Option<&str> {
-    let (head, rest) = s.split_at_checked("style".len())?;
-    if !crate::ascii::eq_ci(head, "style") {
+    function_args(s, "style", max_depth)
+}
+
+fn scroll_state_args(s: &str, max_depth: u16) -> Option<&str> {
+    function_args(s, "scroll-state", max_depth)
+}
+
+fn function_args<'a>(s: &'a str, name: &str, max_depth: u16) -> Option<&'a str> {
+    let (head, rest) = s.split_at_checked(name.len())?;
+    if !crate::ascii::eq_ci(head, name) {
         return None;
     }
     strip_outer_parens(rest, max_depth)
+}
+
+#[inline(never)]
+fn compile_state_feature(args: &str) -> Option<ContainerCondition> {
+    let (name, value) = match args.split_once(':') {
+        Some((name, value)) => (name.trim(), Some(value.trim())),
+        None => (args.trim(), None),
+    };
+    let values = state_feature_values(name)?;
+    let matched = match value {
+        Some(value) if values.iter().any(|item| crate::ascii::eq_ci(item, value)) => {
+            crate::ascii::eq_ci(value, "none")
+        }
+        Some(_) => return None,
+        None => false,
+    };
+    Some(ContainerCondition::StateFeature(matched))
+}
+
+fn state_feature_values(name: &str) -> Option<&'static [&'static str]> {
+    const SIDES: &[&str] = &[
+        "none",
+        "top",
+        "right",
+        "bottom",
+        "left",
+        "block-start",
+        "inline-start",
+        "block-end",
+        "inline-end",
+    ];
+    const AXES: &[&str] = &[
+        "none",
+        "top",
+        "right",
+        "bottom",
+        "left",
+        "block-start",
+        "inline-start",
+        "block-end",
+        "inline-end",
+        "x",
+        "y",
+        "block",
+        "inline",
+    ];
+    if crate::ascii::eq_ci(name, "stuck") {
+        return Some(SIDES);
+    }
+    if crate::ascii::eq_ci(name, "snapped") {
+        return Some(&["none", "x", "y", "block", "inline"]);
+    }
+    if crate::ascii::eq_ci(name, "scrollable") || crate::ascii::eq_ci(name, "scrolled") {
+        return Some(AXES);
+    }
+    None
 }
 
 #[inline(never)]
@@ -590,6 +689,32 @@ mod tests {
         assert!(!eval("(aspect-ratio > 2)", &containers, &none));
         assert!(eval("(orientation: landscape)", &containers, &none));
         assert!(eval("(height) and (inline-size)", &containers, &none));
+        assert!(!eval("scroll-state(stuck: top)", &containers, &none));
+        assert!(eval("not scroll-state(stuck: top)", &containers, &none));
+        assert!(eval("scroll-state(stuck: none)", &containers, &none));
+        assert!(eval("scroll-state(snapped: none)", &containers, &none));
+        assert!(eval("scroll-state(scrollable: none)", &containers, &none));
+        assert!(eval("(scroll-state(stuck: none))", &containers, &none));
+        assert!(!eval("scroll-state(stuck)", &containers, &none));
+        assert!(!eval("scroll-state(stuck: bogus)", &containers, &none));
+        assert!(!eval("not scroll-state(stuck: bogus)", &containers, &none));
+        assert!(!eval(
+            "not scroll-state(overflowing: top)",
+            &containers,
+            &none
+        ));
+        assert_eq!(
+            compile_container_query("(min-width: 1px) and scroll-state(stuck: top)", &limits)
+                .type_requirement()
+                .bits(),
+            5
+        );
+        assert_eq!(
+            compile_container_query("(height > 1px) and scroll-state(stuck: top)", &limits)
+                .type_requirement()
+                .bits(),
+            7
+        );
     }
 
     #[test]

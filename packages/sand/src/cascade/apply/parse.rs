@@ -759,13 +759,39 @@ pub(super) fn parse_color_scheme(v: &str) -> Option<u8> {
     Some(bits)
 }
 
+pub(crate) const CONTAINER_TYPE_SCROLL_STATE: u8 = 4;
+pub(crate) const CONTAINER_TYPE_ANCHORED: u8 = 8;
+
 pub(super) fn parse_container_type(v: &str) -> Option<u8> {
-    const TYPES: &[(&str, u8)] = &[
-        ("inline-size", CONTAINER_TYPE_INLINE_SIZE),
-        ("size", CONTAINER_TYPE_SIZE),
-        ("normal", CONTAINER_TYPE_NORMAL),
-    ];
-    find_str(TYPES, v.trim_ascii())
+    let trimmed = v.trim_ascii();
+    if crate::ascii::eq_ci(trimmed, "normal") {
+        return Some(CONTAINER_TYPE_NORMAL);
+    }
+    let mut kind = 0u8;
+    for word in trimmed.split_ascii_whitespace() {
+        let bit = if crate::ascii::eq_ci(word, "inline-size") {
+            if kind & (CONTAINER_TYPE_INLINE_SIZE | CONTAINER_TYPE_SIZE) != 0 {
+                return None;
+            }
+            CONTAINER_TYPE_INLINE_SIZE
+        } else if crate::ascii::eq_ci(word, "size") {
+            if kind & (CONTAINER_TYPE_INLINE_SIZE | CONTAINER_TYPE_SIZE) != 0 {
+                return None;
+            }
+            CONTAINER_TYPE_SIZE
+        } else if crate::ascii::eq_ci(word, "scroll-state") {
+            CONTAINER_TYPE_SCROLL_STATE
+        } else if crate::ascii::eq_ci(word, "anchored") {
+            CONTAINER_TYPE_ANCHORED
+        } else {
+            return None;
+        };
+        if kind & bit != 0 {
+            return None;
+        }
+        kind |= bit;
+    }
+    (kind != CONTAINER_TYPE_NORMAL).then_some(kind)
 }
 
 #[inline(never)]
@@ -1928,6 +1954,22 @@ mod tests {
             let style = styles.pool.get(styles.style_for(b.as_usize()));
             assert_eq!(style.display, DisplayMode::Flex, "{name} / {query}");
         }
+    }
+
+    #[test]
+    fn container_type_accepts_scroll_state_and_rejects_conflicts() {
+        assert_eq!(parse_container_type("normal"), Some(0));
+        assert_eq!(parse_container_type("size"), Some(2));
+        assert_eq!(parse_container_type("inline-size"), Some(1));
+        assert_eq!(parse_container_type("scroll-state"), Some(4));
+        assert_eq!(parse_container_type("size scroll-state"), Some(6));
+        assert_eq!(parse_container_type("scroll-state size"), Some(6));
+        assert_eq!(parse_container_type("inline-size scroll-state"), Some(5));
+        assert_eq!(parse_container_type("scroll-state inline-size"), Some(5));
+        assert_eq!(parse_container_type("size inline-size"), None);
+        assert_eq!(parse_container_type("scroll-state scroll-state"), None);
+        assert_eq!(parse_container_type("normal size"), None);
+        assert_eq!(parse_container_type(""), None);
     }
 
     #[test]
