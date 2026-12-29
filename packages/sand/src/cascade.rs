@@ -3759,11 +3759,7 @@ fn scan_decl_funcs(text: &str) -> DeclFuncs {
             _ => {}
         }
     }
-    if crate::cascade::has_either_byte(bytes, b'\\', 0)
-        && bytes.iter().enumerate().any(|(open, &byte)| {
-            byte == b'(' && crate::values::var::escaped_func(bytes, open).is_some()
-        })
-    {
+    if crate::cascade::has_either_byte(bytes, b'\\', 0) {
         return DeclFuncs {
             sibling: true,
             attr: true,

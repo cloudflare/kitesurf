@@ -433,8 +433,8 @@ fn call_kind_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
     }
 }
 
-/// Decoded function name ending at `open` when its raw bytes contain an escape.
-pub(crate) fn escaped_func(bytes: &[u8], open: usize) -> Option<(String, usize)> {
+/// Kind and raw length of an escaped var(), env() or attr() name ending at `open`.
+pub(crate) fn escaped_call_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
     let mut start = open;
     while start > 0 {
         let b = bytes[start - 1];
@@ -460,19 +460,16 @@ pub(crate) fn escaped_func(bytes: &[u8], open: usize) -> Option<(String, usize)>
         return None;
     }
     let raw = std::str::from_utf8(bytes.get(start..open)?).ok()?;
-    raw.contains('\\')
-        .then(|| (unescape_css(raw).into_owned(), open - start))
-}
-
-pub(crate) fn escaped_call_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
-    let (name, len) = escaped_func(bytes, open)?;
-    let kind = match name.to_ascii_lowercase().as_str() {
+    if !raw.contains('\\') {
+        return None;
+    }
+    let kind = match unescape_css(raw).to_ascii_lowercase().as_str() {
         "var" => CallKind::Var,
         "env" => CallKind::Env,
         "attr" => CallKind::Attr,
         _ => return None,
     };
-    Some((kind, len))
+    Some((kind, open - start))
 }
 
 fn call_reference(text: &str) -> &str {
@@ -588,11 +585,7 @@ where
                         let has = *escaped.get_or_insert_with(|| {
                             crate::cascade::has_either_byte(bytes, b'\\', 0)
                         });
-                        if has {
-                            escaped_call_at(bytes, index)
-                        } else {
-                            None
-                        }
+                        has.then(|| escaped_call_at(bytes, index)).flatten()
                     });
                     let Some((kind, len)) = kind else {
                         depth += 1;
