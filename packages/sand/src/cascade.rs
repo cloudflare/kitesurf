@@ -3160,21 +3160,27 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.cache.custom_atoms = CustomAtoms::default();
     }
 
-    fn scope_parents_active(&self, sid: u32) -> bool {
+    /// A scope root stays live only while each enclosing scope holds a root at or above it.
+    fn scope_parents_active(&self, sid: u32, root_depth: u32) -> bool {
+        let mut child = root_depth;
         let mut parent = self
             .index
             .scopes
             .get(sid as usize)
             .and_then(|scope| scope.parent);
         while let Some(pid) = parent {
-            if self
+            let Some(root) = self
                 .cache
                 .scope_stacks
                 .get(pid as usize)
-                .is_none_or(|stack| stack.is_empty())
-            {
+                .and_then(|stack| stack.last().copied())
+            else {
+                return false;
+            };
+            if root > child {
                 return false;
             }
+            child = root;
             parent = self
                 .index
                 .scopes
@@ -3194,14 +3200,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
         ctx: &MatchContext,
     ) -> Option<u16> {
         if let Some(sid) = meta.scope_id() {
-            if !self.scope_parents_active(sid) {
-                return None;
-            }
             let stack = self
                 .cache
                 .scope_stacks
                 .get(sid as usize)
                 .map_or(&[][..], |stack| stack.as_slice());
+            let live = stack
+                .iter()
+                .position(|&entry| self.scope_parents_active(sid, entry))
+                .unwrap_or(stack.len());
+            let stack = stack.get(live..).unwrap_or(&[]);
             let mut scoped = ctx.clone();
             if !meta.uses_scope() {
                 let entry = *stack.last()?;
@@ -6119,6 +6127,20 @@ mod tests {
         let p2 = element(&mut dom, inner2, "p", &[]);
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(color_of(&styles, p2), Rgba8::rgba(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn nested_scope_ends_when_its_enclosing_scope_is_limited() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "outer")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "inner")]);
+        let stop = element(&mut dom, inner, "div", &[("class", "stop")]);
+        let outer2 = element(&mut dom, stop, "div", &[("class", "outer")]);
+        let p = element(&mut dom, outer2, "p", &[]);
+        let css = "@scope (.outer) to (.stop) { @scope (.inner) { p { color: rgb(255, 0, 0); } } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, p), Rgba8::BLACK);
     }
 
     #[test]
