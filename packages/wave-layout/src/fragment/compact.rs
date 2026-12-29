@@ -439,20 +439,11 @@ impl FragmentTree {
         }
     }
 
-    /// The maps must not keep anything for the id, because another fragment gets it next.
-    /// Reshaping already took the fragment out of the others.
     fn free_replaced(&mut self, id: FragmentId) {
         if let Some(fragment) = self.get(id) {
             self.freed_boxes.push(fragment.box_id);
         }
-        self.drop_extras(id);
-        self.pending_oofs.remove(&id);
-        self.left_floats.remove(&id);
-        self.flows.remove(id);
-        self.evicted_shifts.remove(&id);
-        self.freed_blocks.remove(&id);
-        self.thawed_blocks.remove(&id);
-        self.fragments.free(id.index());
+        self.free_fragment(id);
     }
 
     /// All fragments of the page have their cold fields in one list, so these move within it. A

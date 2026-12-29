@@ -136,13 +136,6 @@ impl FragmentTree {
             child_count: freed.len(),
             inline_sizes,
         };
-        let has_transforms = !self.transforms.is_empty();
-        let has_split_blocks = !self.split_blocks.is_empty();
-        let has_oofs = !self.pending_oofs.is_empty();
-        let has_floats = !self.left_floats.is_empty();
-        let has_gaps = !self.inline_bottom_gaps.is_empty();
-        let has_margins = !self.collapsed_margins.is_empty();
-        let has_extras = !self.extras.is_empty();
         let has_letters = !self.letter_fragments.is_empty();
         let has_extra = !self.inline_node_extra.is_empty();
         let has_parts = !self.split_parts.is_empty();
@@ -153,54 +146,13 @@ impl FragmentTree {
             };
             let node_id = fragment.node_id;
             let box_id = fragment.box_id;
-            let payload = fragment.payload();
-            let is_freed_block = fragment.is_freed_block();
             self.unregister_node(node_id, id);
-            if matches!(
-                payload,
-                FragmentPayload::LineRange { .. }
-                    | FragmentPayload::EvictedInline { .. }
-                    | FragmentPayload::Sticky(_)
-                    | FragmentPayload::Columns(_)
-            ) {
-                self.evicted_layouts.remove(id);
-                if !self.evicted_shifts.is_empty() {
-                    self.evicted_shifts.remove(&id);
-                }
-                if !self.partial_lines.is_empty() {
-                    self.partial_lines.remove(&id);
-                }
-                if !self.evicted_lines.is_empty() {
-                    self.evicted_lines.remove(&id);
-                }
-            }
-            if matches!(payload, FragmentPayload::None) {
-                self.flows.remove(id);
-            }
-            if is_freed_block {
-                self.freed_blocks.remove(&id);
-            }
-            if has_transforms {
-                self.transforms.remove(&id);
-            }
-            if has_split_blocks {
-                self.split_blocks.remove(&id);
-            }
-            if has_oofs {
-                self.pending_oofs.remove(&id);
-            }
-            if has_floats {
-                self.left_floats.remove(&id);
-            }
-            if has_gaps || has_margins || has_extras {
-                self.drop_extras(id);
-            }
             if last_box != Some(box_id) {
                 cache.drop_box_answers(box_id);
                 cache.forget_current(box_id);
                 last_box = Some(box_id);
             }
-            self.fragments.free(id.index());
+            self.free_fragment(id);
         }
         for &node in &nodes {
             self.remove_freed_entries_of(node, has_letters, has_extra);

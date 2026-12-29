@@ -1876,6 +1876,36 @@ impl FragmentTree {
         self.prune_extras(id);
     }
 
+    /// Free the slot of a fragment. Another fragment gets the same id next, so every table with
+    /// the id as its key must forget it here. Lookups by node are the work of the caller.
+    fn free_fragment(&mut self, id: FragmentId) {
+        fn forget<V>(map: &mut FxHashMap<FragmentId, V>, id: FragmentId) {
+            if !map.is_empty() {
+                map.remove(&id);
+            }
+        }
+        self.drop_extras(id);
+        forget(&mut self.transforms, id);
+        forget(&mut self.split_blocks, id);
+        forget(&mut self.replaced, id);
+        forget(&mut self.evicted_text, id);
+        forget(&mut self.slices, id);
+        forget(&mut self.evicted_shifts, id);
+        forget(&mut self.partial_lines, id);
+        forget(&mut self.evicted_lines, id);
+        forget(&mut self.freed_blocks, id);
+        forget(&mut self.thawed_blocks, id);
+        forget(&mut self.pending_oofs, id);
+        forget(&mut self.left_floats, id);
+        if !self.evicted_layouts.is_empty() {
+            self.evicted_layouts.remove(id);
+        }
+        if !self.flows.is_empty() {
+            self.flows.remove(id);
+        }
+        self.fragments.free(id.index());
+    }
+
     /// Drop the whole cold record of a fragment that left the tree, and its perspective flag.
     fn drop_extras(&mut self, id: FragmentId) {
         if !self.inline_bottom_gaps.is_empty() {
@@ -2480,18 +2510,7 @@ impl FragmentTree {
                     let node = fragment.node_id;
                     self.unregister_node(node, id);
                 }
-                self.transforms.remove(&id);
-                self.drop_extras(id);
-                self.split_blocks.remove(&id);
-                self.evicted_layouts.remove(id);
-                self.evicted_shifts.remove(&id);
-                self.partial_lines.remove(&id);
-                self.evicted_lines.remove(&id);
-                self.freed_blocks.remove(&id);
-                self.flows.remove(id);
-                self.pending_oofs.remove(&id);
-                self.left_floats.remove(&id);
-                self.fragments.free(id.index());
+                self.free_fragment(id);
             }
         }
         // Trials are undone often, so this looks only at the records that go. An entry that stays
@@ -4098,6 +4117,22 @@ mod tests {
         assert_eq!(tree.inline_fragments_for_node(node(8)).count(), 0);
         let left: Vec<FragmentId> = tree.inline_fragments_for_node(node(7)).collect();
         assert_eq!(left, [kept]);
+    }
+
+    #[test]
+    fn a_new_fragment_inherits_nothing_from_the_freed_one_with_its_id() {
+        let mut tree = FragmentTree::new();
+        tree.alloc_fragment(empty_fragment(0, None));
+        let mark = tree.mark();
+        let probe = tree.alloc_fragment(empty_fragment(1, None));
+        tree.drop_subtree(probe);
+        assert!(tree.is_detached(probe));
+        tree.rollback(mark);
+        let next = tree.alloc_fragment(empty_fragment(2, None));
+        assert_eq!(next, probe, "the slot is used again");
+        assert!(!tree.is_detached(next));
+        tree.compact(&mut crate::round_grid::RoundBackup::default());
+        assert!(tree.get(next).is_some());
     }
 
     #[test]
