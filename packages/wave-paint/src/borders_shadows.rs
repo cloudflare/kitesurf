@@ -348,6 +348,7 @@ fn build_shaped_contour_into(
         return;
     }
     let (width, height) = (f64::from(rect.width), f64::from(rect.height));
+    let radii = clamp_radii_elliptical(width, height, radii);
     let (x0, y0) = (
         f64::from(rect.x) + f64::from(insets.left),
         f64::from(rect.y) + f64::from(insets.top),
@@ -3115,6 +3116,21 @@ mod tests {
         let path = build_contour_path(rect(0.0, 0.0, 100.0, 100.0), [80.0, 80.0, 0.0, 0.0], CornerShape::Round);
         assert_eq!(path.elements()[0], PathEl::MoveTo(Point::new(0.0, 50.0)));
         assert!(matches!(path.elements()[1], PathEl::CurveTo(_, _, end) if (end - Point::new(50.0, 0.0)).hypot() < 1e-4));
+    }
+    #[test]
+    fn shaped_contour_scales_overlapping_radii() {
+        let path = build_contour_path(rect(0.0, 0.0, 100.0, 100.0), [100.0; 4], CornerShape::Bevel);
+        assert!(!path.contains(Point::new(5.0, 5.0)));
+        for point in [Point::new(30.0, 30.0), Point::new(50.0, 50.0), Point::new(70.0, 30.0)] { assert!(path.contains(point), "{point:?}"); }
+        for radius in [f32::MAX, f32::INFINITY] {
+            let path = build_contour_path(rect(0.0, 0.0, 100.0, 100.0), [radius; 4], CornerShape::Bevel);
+            assert!(path.elements().iter().all(|el| match el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => p.x.is_finite() && p.y.is_finite(),
+                PathEl::CurveTo(a, b, p) => [a, b, p].iter().all(|p| p.x.is_finite() && p.y.is_finite()),
+                PathEl::QuadTo(a, p) => [a, p].iter().all(|p| p.x.is_finite() && p.y.is_finite()),
+                PathEl::ClosePath => true,
+            }), "{radius}");
+        }
     }
     #[test]
     fn elliptical_radii_clamp_independently() {
