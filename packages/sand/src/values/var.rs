@@ -379,6 +379,9 @@ fn expand_into<'a, 'c, 'o>(
         tainted: false,
         tainted_spans: InlineVec::new(),
         local_buffer: 0,
+        attr_cache: Vec::new(),
+        cycle_serial: 0,
+        taint_serial: 0,
     };
     expander.expand(input, out)?;
     if expander.tainted && spans_hit_url(out.as_str(), &expander.tainted_spans, limits) {
@@ -441,6 +444,17 @@ struct Expander<'l, 'a, 's> {
     tainted_spans: InlineVec<(usize, usize), 4>,
     /// Nonzero while expanding attr() text into a scratch buffer.
     local_buffer: u32,
+    /// Finished expansions of attribute text for one value, keyed by attribute name.
+    attr_cache: Vec<(&'s str, AttrExpansion)>,
+    /// Bumped whenever a cycle is detected, so cycle-dependent results are not cached.
+    cycle_serial: u32,
+    /// Bumped whenever tainted text is inserted, to tell whether an expansion was tainted.
+    taint_serial: u32,
+}
+
+enum AttrExpansion {
+    Text { text: String, tainted: bool },
+    Missing,
 }
 
 impl<'l, 'a, 's> Expander<'l, 'a, 's>
@@ -455,6 +469,7 @@ where
     /// Record tainted text inserted at `start`; URLs are rejected on the final value.
     fn check_taint(&mut self, out: &str, start: usize) {
         self.tainted = true;
+        self.taint_serial = self.taint_serial.wrapping_add(1);
         if self.local_buffer == 0 {
             while self
                 .tainted_spans
@@ -589,6 +604,7 @@ where
     {
         if let Some(position) = self.stack.iter().position(|entry| *entry == key) {
             self.cycle_entry = Some(position);
+            self.cycle_serial = self.cycle_serial.wrapping_add(1);
             return Err(VarError::Cycle);
         }
         if self.depth >= usize::from(self.limits.max_var_depth) {
@@ -706,16 +722,81 @@ where
             return self.attr_fallback(fallback, src, out);
         };
         let nested = !matches!(head.ty, AttrType::String) && contains_call(raw);
-        let mut expanded = String::new();
         let value = if nested {
+            if let Some(pos) = self
+                .attr_cache
+                .iter()
+                .position(|(name, _)| *name == head.name)
+            {
+                let cached = match &self.attr_cache[pos].1 {
+                    AttrExpansion::Missing => None,
+                    AttrExpansion::Text { tainted, .. } => Some(*tainted),
+                };
+                let Some(tainted) = cached else {
+                    return self.attr_fallback(fallback, src, out);
+                };
+                let start = out.len();
+                let here = self
+                    .limits
+                    .reduced_by(u16::try_from(self.depth).unwrap_or(u16::MAX));
+                let pushed = {
+                    let text = match self.attr_cache.get(pos).map(|(_, entry)| entry) {
+                        Some(AttrExpansion::Text { text, .. }) => text.as_str(),
+                        _ => "",
+                    };
+                    crate::values::attr::push_value(&head.ty, text, &here, self.limit, out)?
+                };
+                if !pushed {
+                    self.rollback(out, start);
+                    return self.attr_fallback(fallback, src, out);
+                }
+                if tainted {
+                    self.tainted = true;
+                }
+                self.check_taint(out.as_str(), start);
+                return self.skip_fallback(src, fallback, after);
+            }
+            let mut expanded = String::new();
             self.stack.push(head.name);
             self.local_buffer += 1;
+            let cycle_before = self.cycle_serial;
+            let taint_before = self.taint_serial;
             let result = self.expand(raw, &mut expanded);
             self.local_buffer -= 1;
             self.stack.pop();
+            let cacheable = self.cycle_serial == cycle_before;
             match result {
-                Ok(()) => expanded.as_str(),
-                Err(VarError::Missing) => return self.attr_fallback(fallback, src, out),
+                Ok(()) => {
+                    let tainted = self.taint_serial != taint_before;
+                    let start = out.len();
+                    let here = self
+                        .limits
+                        .reduced_by(u16::try_from(self.depth).unwrap_or(u16::MAX));
+                    let pushed = crate::values::attr::push_value(
+                        &head.ty, &expanded, &here, self.limit, out,
+                    )?;
+                    if cacheable {
+                        self.attr_cache.push((
+                            head.name,
+                            AttrExpansion::Text {
+                                text: expanded,
+                                tainted,
+                            },
+                        ));
+                    }
+                    if !pushed {
+                        self.rollback(out, start);
+                        return self.attr_fallback(fallback, src, out);
+                    }
+                    self.check_taint(out.as_str(), start);
+                    return self.skip_fallback(src, fallback, after);
+                }
+                Err(VarError::Missing) => {
+                    if cacheable {
+                        self.attr_cache.push((head.name, AttrExpansion::Missing));
+                    }
+                    return self.attr_fallback(fallback, src, out);
+                }
                 Err(other) => return Err(other),
             }
         } else {
@@ -1444,6 +1525,22 @@ mod tests {
         let input = "attr(data-16 type(<custom-ident>+))";
         let got = substitute_with_limit(input, &sources, &limits);
         assert_eq!(got, Err(VarError::LimitExceeded));
+    }
+
+    #[test]
+    fn memoizes_typed_attr_expansions_per_value() {
+        let mut attrs: FxHashMap<String, String> = FxHashMap::default();
+        attrs.insert("a0".to_owned(), "x".to_owned());
+        for level in 1..=60 {
+            let call = format!("attr(a{} type(<number>), 1)", level - 1);
+            attrs.insert(format!("a{level}"), format!("{call} {call}"));
+        }
+        let no_custom = |_: &str| None;
+        let attr = |name: &str| attrs.get(name).map(String::as_str);
+        let sources = sources(&no_custom, &attr);
+        let limits = StyleLimits::default();
+        let got = substitute_with_limit("attr(a60 type(<number>), 10px)", &sources, &limits);
+        assert_eq!(got.map(|(text, _)| text), Ok("10px".to_owned()));
     }
 
     #[test]
