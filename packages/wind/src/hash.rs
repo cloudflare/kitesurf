@@ -1,0 +1,332 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Keyed hashing primitives backed by one per-instance seed.
+
+use core::hash::{BuildHasher, Hasher};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const SECRET0: u64 = 0x2d35_8dcc_aa6c_78a5;
+const SECRET1: u64 = 0x8bb8_4b93_962e_acc9;
+const SECRET2: u64 = 0x4b33_a62e_d433_d4a3;
+const ODD_HALVES: u64 = 0x0000_0001_0000_0001;
+
+static SEED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static SEED_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Installs the embedder's one-shot entropy source for this Wasm instance.
+pub fn set_seed_source(source: fn() -> u64) {
+    let _ = SEED_SOURCE.set(source);
+}
+
+#[cold]
+#[inline(never)]
+fn init_seed() -> u64 {
+    let raw = if let Some(&source) = SEED_SOURCE.get() {
+        splitmix64(source() ^ SECRET0)
+    } else {
+    };
+    let non_zero = if raw == 0 { SECRET1 } else { raw };
+    match SEED.compare_exchange(0, non_zero, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => non_zero,
+        Err(existing) => existing,
+    }
+}
+
+/// Returns the immutable per-instance hash seed, lazily initializing it on first use.
+#[inline(always)]
+pub(crate) fn seed() -> u64 {
+    #[cfg(test)]
+    SEED_READS.with(|reads| reads.set(reads.get() + 1));
+    let value = SEED.load(Ordering::Relaxed);
+    if value != 0 { value } else { init_seed() }
+}
+
+#[cfg(test)]
+pub(crate) fn raw_seed_for_test() -> u64 {
+    SEED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn seed_reads_for_test() -> usize {
+    SEED_READS.with(core::cell::Cell::get)
+}
+
+#[inline(always)]
+pub(crate) const fn mum_wide(a: u64, b: u64) -> u64 {
+    let prod = (a as u128).wrapping_mul(b as u128);
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+/// Wasm32-friendly fold using two 64-bit multiplies of swapped 32-bit halves (no `__multi3`).
+#[inline(always)]
+pub(crate) const fn mum_32(a: u64, b: u64) -> u64 {
+    let (lx, hx, ly, hy) = (a as u32 as u64, a >> 32, b as u32 as u64, b >> 32);
+    lx.wrapping_mul(hy) ^ hx.wrapping_mul(ly).rotate_right(32)
+}
+
+#[inline(always)]
+pub(crate) const fn mum(a: u64, b: u64) -> u64 {
+}
+
+/// Stafford variant 13 SplitMix64 finalizer for key derivation and PRNG seeding.
+#[inline(always)]
+pub(crate) const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Keyed 64-bit avalanche hash of a `u64` value (handles full IEEE-754 floats and tags).
+#[inline(always)]
+pub(crate) const fn hash_u64(seed: u64, value: u64) -> u64 {
+    let (k0, k1) = (seed ^ SECRET0, seed.wrapping_add(SECRET1) | ODD_HALVES);
+    mum(mum(value ^ k0, k1) ^ SECRET2, k0 | ODD_HALVES)
+}
+
+#[inline(always)]
+pub(crate) const fn hash_u32(seed: u64, value: u32) -> u32 {
+}
+
+#[inline(always)]
+}
+
+}
+
+#[inline]
+pub(crate) fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let (k0, k1) = (seed ^ SECRET0, seed.wrapping_add(SECRET1) | ODD_HALVES);
+    if len <= 8 {
+    }
+        return mum(mum(a ^ k0, b ^ k1) ^ (len as u64), k0 ^ SECRET2);
+    }
+}
+
+#[inline(always)]
+fn pack_tail(iter: impl Iterator<Item = u64>, count: usize) -> (u64, u64) {
+    let (mut a, mut b) = (0u64, 0u64);
+    for (idx, unit) in iter.take(count).enumerate() {
+        if idx < 4 {
+            a |= unit << (idx * 16);
+        } else {
+            b |= unit << ((idx - 4) * 16);
+        }
+    }
+    (a, b)
+}
+
+#[inline(always)]
+}
+
+#[inline(always)]
+    match items {
+    }
+}
+
+    }
+        acc = mum(a ^ k0, b ^ acc) ^ k1;
+    }
+    mum(acc ^ (items.len() as u64), k0 ^ SECRET0)
+}
+
+/// Keyed hash over UTF-16 code units; agrees bit-for-bit with `hash_latin1_as_u16s`.
+#[inline]
+pub(crate) fn hash_u16s(seed: u64, units: &[u16]) -> u64 {
+    hash_u16_slice(seed, units)
+}
+
+/// Keyed hash over Latin-1 bytes widened to UTF-16 code units; matches `hash_u16s`.
+#[inline]
+pub(crate) fn hash_latin1_as_u16s(seed: u64, bytes: &[u8]) -> u64 {
+    hash_u16_slice(seed, bytes)
+}
+
+/// Streaming keyed hash over UTF-16 code units; agrees bit-for-bit with `hash_u16s`.
+pub(crate) fn hash_u16_iter(seed: u64, len: usize, mut iter: impl Iterator<Item = u16>) -> u64 {
+    let (k0, k1) = (seed ^ SECRET0, seed.wrapping_add(SECRET1) | ODD_HALVES);
+    let (mut acc, mut rem) = (k0 ^ SECRET2, len);
+    while rem >= 8 {
+        let (a, b) = pack_tail((&mut iter).map(u64::from), 8);
+        acc = mum(a ^ k0, b ^ acc) ^ k1;
+        rem -= 8;
+    }
+    if rem > 0 {
+        let (a, b) = pack_tail((&mut iter).map(u64::from), rem);
+        acc = mum(a ^ k0, b ^ acc) ^ k1;
+    }
+    mum(acc ^ (len as u64), k0 ^ SECRET0)
+}
+
+/// Stateful `Hasher` keyed by a 64-bit seed.
+#[derive(Clone, Debug)]
+pub(crate) struct SeededHasher {
+    state: u64,
+    k0: u64,
+    k1: u64,
+}
+
+impl SeededHasher {
+    #[inline(always)]
+    pub(crate) const fn new(seed: u64) -> Self {
+        let k0 = splitmix64(seed ^ SECRET0) | ODD_HALVES;
+        let k1 = splitmix64(seed.wrapping_add(SECRET1)) | ODD_HALVES;
+        Self {
+            state: k1 ^ SECRET2,
+            k0,
+            k1,
+        }
+    }
+
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.state = mum(word ^ self.k0, self.state ^ self.k1) ^ self.k0;
+    }
+}
+
+impl Hasher for SeededHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let hashed = hash_bytes(self.state ^ SECRET0, bytes);
+        self.mix(hashed ^ (bytes.len() as u64));
+    }
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        mum(self.state ^ SECRET0, self.k1)
+    }
+}
+
+/// `BuildHasher` backed by the instance seed for attacker-keyed tables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SeededBuildHasher(u64);
+
+impl Default for SeededBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(seed())
+    }
+}
+
+impl BuildHasher for SeededBuildHasher {
+    type Hasher = SeededHasher;
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        SeededHasher::new(self.0)
+    }
+}
+
+/// `HashMap` keyed by the instance hash seed.
+pub(crate) type SeededHashMap<K, V> = HashMap<K, V, SeededBuildHasher>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_seed_is_nonzero_and_stable() {
+        let first = seed();
+        assert_ne!(first, 0);
+        assert_eq!(seed(), first);
+    }
+
+    #[test]
+    fn different_seeds_vary_and_utf16_views_match_bit_for_bit() {
+        let (seed_a, seed_b) = (0x1111_2222_3333_4444u64, 0x9999_8888_7777_6666u64);
+        for text in ["", "a", "abc", "length", "a_longer_identifier_12345"] {
+            let b = text.as_bytes();
+            assert_eq!(hash_bytes(seed_a, b), hash_bytes(seed_a, b));
+            assert_ne!(hash_bytes(seed_a, b), hash_bytes(seed_b, b), "{text}");
+        }
+        assert_ne!(hash_u64(seed_a, 42), hash_u64(seed_b, 42));
+        assert_ne!(hash_u32(seed_a, 42), hash_u32(seed_b, 42));
+
+        let bytes: Vec<u8> = (0u8..=40)
+            .map(|i| i.wrapping_mul(37).wrapping_add(13))
+            .collect();
+        let units: Vec<u16> = bytes.iter().map(|&b| u16::from(b)).collect();
+        for len in 0..=bytes.len() {
+            let h_l1 = hash_latin1_as_u16s(seed_a, &bytes[..len]);
+            let h_u16 = hash_u16s(seed_a, &units[..len]);
+            let h_it = hash_u16_iter(seed_a, len, units[..len].iter().copied());
+            assert_eq!(h_l1, h_u16, "len={len}");
+            assert_eq!(h_u16, h_it, "len={len}");
+        }
+    }
+
+    #[test]
+    fn seeded_hasher_collisions_under_one_seed_diverge_under_another() {
+        const MASK: u64 = 0x0FFF;
+        let bh_a = SeededBuildHasher(0x1111_2222_3333_4444);
+        let bh_b = SeededBuildHasher(0x9999_8888_7777_6666);
+        let mut seen: HashMap<u64, String> = HashMap::new();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for idx in 0u32..20_000 {
+            let key = format!("key_{idx}");
+            let bucket = bh_a.hash_one(&key) & MASK;
+            if let Some(prev) = seen.insert(bucket, key.clone()) {
+                pairs.push((prev, key));
+                if pairs.len() == 64 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(pairs.len(), 64);
+        let still_colliding = pairs
+            .iter()
+            .filter(|(a, b)| (bh_b.hash_one(a) & MASK) == (bh_b.hash_one(b) & MASK))
+            .count();
+        assert!(
+            still_colliding <= 4,
+            "too many collisions carried across seeds: {still_colliding}/64"
+        );
+    }
+
+    fn hash_u32_with(fold: fn(u64, u64) -> u64, seed: u64, value: u32) -> u32 {
+        let spread = (value as u64) | ((value.rotate_right(10) as u64) << 32);
+        let mixed = fold(
+            spread ^ seed ^ SECRET0,
+            seed.wrapping_add(SECRET1) | ODD_HALVES,
+        );
+        (mixed ^ (mixed >> 32)) as u32
+    }
+
+    #[test]
+    fn wide_and_32bit_folds_spread_ints_and_multiples() {
+        const BUCKETS: usize = 1024;
+        const ITEMS: u32 = 10_240;
+        const MAX_BUCKET: u32 = 32;
+        let seed = 0x5a17_9c3d_2e4f_81b3u64;
+        for (name, fold) in [
+            ("mum_wide", mum_wide as fn(u64, u64) -> u64),
+            ("mum_32", mum_32 as fn(u64, u64) -> u64),
+        ] {
+            let mut seq = [0u32; BUCKETS];
+            let mut mult = [0u32; BUCKETS];
+            for i in 0..ITEMS {
+                seq[(hash_u32_with(fold, seed, i) as usize) & (BUCKETS - 1)] += 1;
+                mult[(hash_u32_with(fold, seed, i.wrapping_mul(1024)) as usize) & (BUCKETS - 1)] +=
+                    1;
+            }
+            assert!(seq.into_iter().max().unwrap_or(0) <= MAX_BUCKET, "{name}");
+            assert!(mult.into_iter().max().unwrap_or(0) <= MAX_BUCKET, "{name}");
+        }
+    }
+}
