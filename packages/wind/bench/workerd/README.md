@@ -54,8 +54,9 @@ bazel test --config=bazelflare //packages/wind/bench/native:octane
 ```
 
 The native binary (`//packages/wind/bench:wind_bench_native`) is built with `opt-level=3`, fat LTO,
-one codegen unit, plain x86-64 and the system allocator instead of Wasm with bounds checks and
-`SwapAlloc`.
+one codegen unit, `-Cllvm-args=-align-loops=64`, plain x86-64 and the system allocator instead of
+Wasm with bounds checks and `SwapAlloc`. Standalone native x86-64 LTO builds should pass
+`-Cllvm-args=-align-loops=64` too so the shared dispatch block stays inside one 64-byte cache line.
 
 - There is no `--warm` mode: there is no compiler to warm up, and every workload runs in a fresh
   process.

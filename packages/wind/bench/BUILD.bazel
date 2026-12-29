@@ -49,11 +49,16 @@ rust_binary(
     crate_root = "native.rs",
     edition = "2024",
     exec_properties = RUST_LTO,
+    # Fat LTO runs codegen in the binary link step, so repeat the x86-64 loop
+    # alignment flag here instead of relying on wind_standalone's flags.
     rustc_flags = select({
         ":lto_manual": [
             "-Clto=fat",
             "-Ccodegen-units=1",
         ],
+        "//conditions:default": [],
+    }) + select({
+        "@platforms//cpu:x86_64": ["-Cllvm-args=-align-loops=64"],
         "//conditions:default": [],
     }),
     tags = ["manual"],

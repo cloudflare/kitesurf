@@ -23,6 +23,13 @@ cargo_toml_env_vars(
     src = "Cargo.toml",
 )
 
+# Keep the x86-64 dispatch loop inside one 64-byte cache line without
+# changing Wasm codegen, which takes the default empty arm.
+_X86_64_RUSTC_FLAGS = select({
+    "@platforms//cpu:x86_64": ["-Cllvm-args=-align-loops=64"],
+    "//conditions:default": [],
+})
+
 rust_library(
     name = "wind",
     srcs = glob(["src/**/*.rs"]),
@@ -33,6 +40,7 @@ rust_library(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":cargo_env"],
+    rustc_flags = _X86_64_RUSTC_FLAGS,
     visibility = [
         "//packages/core:__pkg__",
         "//packages/wind/bench:__pkg__",
@@ -59,6 +67,7 @@ rust_library(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":cargo_env"],
+    rustc_flags = _X86_64_RUSTC_FLAGS,
     visibility = ["//packages/wind/bench:__pkg__"],
     deps = all_crate_deps(normal = True),
 )
@@ -84,6 +93,7 @@ rust_library(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":cargo_env"],
+    rustc_flags = _X86_64_RUSTC_FLAGS,
     deps = all_crate_deps(normal = True),
 )
 
@@ -95,6 +105,7 @@ rust_binary(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":cargo_env"],
+    rustc_flags = _X86_64_RUSTC_FLAGS,
     visibility = ["//tests/test262:__pkg__"],
     deps = all_crate_deps(normal = True) + [":wind_full"],
 )

@@ -85,3 +85,31 @@ js_test(
     exec_properties = RUST,
     tags = ["manual"],
 )
+
+# Fail if edits shift run_u32's shared dispatch block across a 64-byte cache
+# line boundary, which swings interpreter throughput by 10% or more.
+js_test(
+    name = "dispatch_align_test",
+    size = "small",
+    args = [
+        "$(rootpath //packages/wind/bench:wind_bench_native)",
+        "$(rootpath @kitesurf_clang_x86_64//:nm)",
+        "$(rootpath @kitesurf_clang_x86_64//:objdump)",
+    ],
+    data = [
+        "//packages/wind/bench:wind_bench_native",
+        "@kitesurf_clang_x86_64//:nm",
+        "@kitesurf_clang_x86_64//:objdump",
+    ],
+    entry_point = "dispatch-align.test.mjs",
+    exec_properties = RUST,
+    no_copy_to_bin = [
+        "@kitesurf_clang_x86_64//:nm",
+        "@kitesurf_clang_x86_64//:objdump",
+    ],
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+)
