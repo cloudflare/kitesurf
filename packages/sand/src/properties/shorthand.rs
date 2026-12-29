@@ -217,6 +217,7 @@ enum Spec {
     VerticalAlign,
     Slots(&'static [SlotRule], &'static [&'static str]),
     Fn(fn(&[&str], &StyleLimits, &mut Vec<ExpandedDecl>) -> Option<()>),
+    Rule,
 }
 impl Spec {
     fn borrowed(self) -> bool {
@@ -270,9 +271,14 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         | CornerInlineStartShape
         | CornerInlineEndShape => Spec::Pair,
         Overflow => Spec::PairKw(OVERFLOW_KEYWORDS),
-        BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | ColumnRule
-        | BorderBlockStart | BorderBlockEnd | BorderInlineStart | BorderInlineEnd => {
-            Spec::BorderSide
+        BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | BorderBlockStart
+        | BorderBlockEnd | BorderInlineStart | BorderInlineEnd => Spec::BorderSide,
+        ColumnRule | RowRule | Rule | RuleColor | RuleStyle | RuleWidth | RuleBreak
+        | RuleVisibilityItems | ColumnRuleInsetStart | ColumnRuleInsetEnd | RowRuleInsetStart
+        | RowRuleInsetEnd | RuleInsetStart | RuleInsetEnd | RuleInsetCap | RuleInsetJunction
+        | ColumnRuleInset | RowRuleInset | RuleInset => Spec::Rule,
+        ColumnRuleInsetCap | ColumnRuleInsetJunction | RowRuleInsetCap | RowRuleInsetJunction => {
+            Spec::Pair
         }
         Border => Spec::BorderSides(&ALL_BORDER_SIDES, &BORDER_IMAGE_RESETS),
         BorderBlock => Spec::BorderSides(&BLOCK_BORDER_SIDES, &[]),
@@ -566,9 +572,12 @@ fn expand_tokens_into<'a, S: ExpandSink<'a>>(
         Spec::Box4 | Spec::Pair | Spec::PairKw(_) | Spec::BorderSide | Spec::BorderSides(..) => {
             expand_pattern(spec, shorthand, tokens, limits, out)
         }
-        Spec::PlaceAlign | Spec::TwoCorner | Spec::GridLine | Spec::Slots(..) | Spec::Fn(_) => {
-            out.expand_owned(shorthand, spec, tokens, limits)
-        }
+        Spec::PlaceAlign
+        | Spec::TwoCorner
+        | Spec::GridLine
+        | Spec::Slots(..)
+        | Spec::Fn(_)
+        | Spec::Rule => out.expand_owned(shorthand, spec, tokens, limits),
     }
 }
 fn expand_owned_tokens(
@@ -595,6 +604,7 @@ fn expand_owned_tokens(
             expand_slots(shorthand, tokens, rules, defaults, limits, out)
         }
         Spec::Fn(f) => f(tokens, limits, out),
+        Spec::Rule => expand_rule(shorthand, tokens, limits, out),
         _ => None,
     }
 }
@@ -3437,6 +3447,126 @@ fn expand_list_style(
     Some(())
 }
 
+/// Expand one gap-decoration rule shorthand into its longhands.
+fn expand_rule(
+    shorthand: ShorthandId,
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let props = longhands_for(shorthand);
+    match shorthand {
+        ColumnRule | RowRule | Rule => expand_rule_family(tokens, limits, props, out),
+        RuleColor | RuleStyle | RuleWidth | RuleBreak | RuleVisibilityItems
+        | ColumnRuleInsetStart | ColumnRuleInsetEnd | RowRuleInsetStart | RowRuleInsetEnd
+        | RuleInsetStart | RuleInsetEnd => {
+            let joined = tokens.join(" ");
+            for &prop in props {
+                push_decl(out, prop, &joined);
+            }
+            Some(())
+        }
+        RuleInsetCap | RuleInsetJunction => {
+            let (start, end) = two_values(tokens)?;
+            for (prop, value) in props.iter().zip([start, end, start, end]) {
+                push_decl(out, *prop, value);
+            }
+            Some(())
+        }
+        ColumnRuleInset | RowRuleInset | RuleInset => expand_rule_inset(tokens, props, out),
+        _ => None,
+    }
+}
+
+/// Classify one `<gap-rule>` segment into width, style and color parts.
+fn rule_segment(segment: &str, limits: &StyleLimits, lists: &mut [Vec<String>; 3]) -> Option<()> {
+    let tokens = split_tokens(segment, Sep::Whitespace, limits, false)?;
+    let order = [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
+    let (width, style, color) = classify_border(&tokens, order, limits)?;
+    lists[0].push(width.unwrap_or("medium").to_owned());
+    lists[1].push(style.unwrap_or("none").to_owned());
+    lists[2].push(color.unwrap_or("currentcolor").to_owned());
+    Some(())
+}
+
+/// Comma-separated `<gap-rule>` and `repeat()` segments into groups of three.
+fn expand_rule_family(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    props: &[PropertyId],
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let mut lists: [Vec<String>; 3] = Default::default();
+    let mut segments = split_tokens(&joined, Sep::Comma, limits, true)?;
+    if segments.last().is_some_and(|s| s.trim_ascii().is_empty()) {
+        segments.pop();
+    }
+    for segment in segments {
+        let segment = segment.trim_ascii();
+        if segment.is_empty() {
+            return None;
+        }
+        let repeat = crate::values::calc::strip_prefix_ci(segment, "repeat(")
+            .and_then(|rest| rest.strip_suffix(')'));
+        let Some(inner) = repeat else {
+            rule_segment(segment, limits, &mut lists)?;
+            continue;
+        };
+        let mut parts = split_tokens(inner, Sep::Comma, limits, true)?;
+        if parts.last().is_some_and(|s| s.trim_ascii().is_empty()) {
+            parts.pop();
+        }
+        let (rep, segments) = parts.split_first()?;
+        if segments.is_empty() {
+            return None;
+        }
+        let mut sub: [Vec<String>; 3] = Default::default();
+        for segment in segments {
+            rule_segment(segment.trim_ascii(), limits, &mut sub)?;
+        }
+        for slot in 0..3 {
+            lists[slot].push(format!("repeat({}, {})", rep.trim(), sub[slot].join(", ")));
+        }
+    }
+    for chunk in props.chunks_exact(3) {
+        for (prop, values) in chunk.iter().zip(lists.iter()) {
+            push_joined(out, *prop, values);
+        }
+    }
+    Some(())
+}
+
+/// `<inset> <inset>? [ / <inset> <inset>? ]?` per group of four longhands.
+fn expand_rule_inset(
+    tokens: &[&str],
+    props: &[PropertyId],
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let (cap, junction) = match tokens.iter().position(|t| *t == "/") {
+        Some(index) => (&tokens[..index], Some(&tokens[index + 1..])),
+        None => (tokens, None),
+    };
+    if cap.is_empty() || cap.len() > 2 {
+        return None;
+    }
+    let cap_end = cap.get(1).copied().unwrap_or(cap[0]);
+    let (junction_start, junction_end) = match junction {
+        None => (cap[0], cap_end),
+        Some(rest) if !rest.is_empty() && rest.len() <= 2 => {
+            (rest[0], rest.get(1).copied().unwrap_or(rest[0]))
+        }
+        Some(_) => return None,
+    };
+    let values = [cap[0], cap_end, junction_start, junction_end];
+    for chunk in props.chunks_exact(4) {
+        for (prop, value) in chunk.iter().zip(values) {
+            push_decl(out, *prop, value);
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4711,5 +4841,54 @@ mod tests {
             );
         }
         assert_eq!(values(Transition, "opacity 1s, transform 2s").len(), 5);
+    }
+
+    #[test]
+    fn gap_rule_shorthands_expand_like_chromium() {
+        assert_eq!(
+            values(ColumnRule, "1px solid red, 2px dashed blue"),
+            ["1px, 2px", "solid, dashed", "red, blue"]
+        );
+        assert_eq!(
+            values(Rule, "solid red"),
+            ["medium", "solid", "red", "medium", "solid", "red"]
+        );
+        assert_eq!(
+            values(Rule, "repeat(2, 1px solid red)"),
+            [
+                "repeat(2, 1px)",
+                "repeat(2, solid)",
+                "repeat(2, red)",
+                "repeat(2, 1px)",
+                "repeat(2, solid)",
+                "repeat(2, red)"
+            ]
+        );
+        assert_eq!(
+            values(ColumnRule, "1px solid red,"),
+            ["1px", "solid", "red"]
+        );
+        assert_eq!(values(RuleColor, "red, blue"), ["red, blue", "red, blue"]);
+        assert_eq!(values(RuleBreak, "normal"), ["normal", "normal"]);
+        assert_eq!(values(RuleVisibilityItems, "around"), ["around", "around"]);
+        assert_eq!(values(ColumnRuleInsetStart, "1px"), ["1px", "1px"]);
+        assert_eq!(
+            values(RuleInsetCap, "1px 2px"),
+            ["1px", "2px", "1px", "2px"]
+        );
+        assert_eq!(
+            values(RuleInset, "1px 2px / 3px"),
+            ["1px", "2px", "3px", "3px", "1px", "2px", "3px", "3px"]
+        );
+        assert!(expanded(ColumnRule, "1px solid red 2px").is_empty());
+        assert!(expanded(ColumnRule, "solid solid").is_empty());
+        assert!(expanded(RuleBreak, "none intersection").is_empty());
+        assert!(expanded(ColumnRuleInsetStart, "1px 2px").is_empty());
+        assert!(expanded(ColumnRuleInset, "1px / 2px / 3px").is_empty());
+        assert!(expanded(RuleInset, "/ 1px").is_empty());
+        assert!(expanded(ColumnRuleInset, "1px / 2px 3px 4px").is_empty());
+        assert!(expanded(RuleInsetCap, "1px 2px 3px").is_empty());
+        assert!(expanded(ColumnRule, "repeat(auto, 1px) repeat(auto, 2px)").is_empty());
+        assert!(expanded(Rule, "repeat(0, 1px solid red)").is_empty());
     }
 }

@@ -8,7 +8,7 @@
 
 use super::syntax::{rows, space_repeat};
 use super::{
-    ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, IDENT_ANY, INTEGER_ANY, LENGTH_ANY,
+    ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, IDENT_ANY, INTEGER_ANY, LENGTH_ANY,
     LENGTH_NON_NEGATIVE, NONE, STR,
 };
 use crate::computed::types::finite;
@@ -61,7 +61,7 @@ static BORDER_WIDTH_KEYWORDS: &[(&str, ExtValue)] = &[
 ];
 
 /// BorderSideWidth: thin/medium/thick or a non-negative length.
-static COLUMN_RULE_WIDTH: Syntax = Syntax::Map(
+pub(super) static COLUMN_RULE_WIDTH: Syntax = Syntax::Map(
     &Syntax::OneOf(&[Syntax::MapTable(BORDER_WIDTH_KEYWORDS), LENGTH_NON_NEGATIVE]),
     border_width,
 );
@@ -130,11 +130,6 @@ pub static ROWS: &[ExtRow] = rows! {
     BreakBefore => "auto", BREAK_BETWEEN;
     BreakInside => "auto", BREAK_WITHIN;
     Clip => "auto", CLIP;
-    ColumnRuleColor => "currentcolor", COLOR;
-    ColumnRuleStyle => "none", Syntax::Keywords(&[
-        "hidden", "none", "inset", "groove", "outset", "ridge", "dotted", "dashed", "solid", "double",
-    ]);
-    ColumnRuleWidth => "3px", COLUMN_RULE_WIDTH;
     Contain => "none", CONTAIN;
     ContainIntrinsicBlockSize => "none", CONTAIN_INTRINSIC;
     ContainIntrinsicHeight => "none", CONTAIN_INTRINSIC;
@@ -317,29 +312,6 @@ mod tests {
             ("clip", "rect(10px, 20px)", None),
             ("clip", "rect(10px, 20%, 30px, 40px)", None),
             ("clip", "inset(10px)", None),
-            ("column-rule-color", "red", Some("rgb(255, 0, 0)")),
-            ("column-rule-color", "blue", Some("rgb(0, 0, 255)")),
-            ("column-rule-color", "rgb(1, 2, 3)", Some("rgb(1, 2, 3)")),
-            ("column-rule-color", "currentColor", Some("currentcolor")),
-            ("column-rule-color", "notacolor", None),
-            ("column-rule-color", "10px", None),
-            ("column-rule-style", "hidden", Some("hidden")),
-            ("column-rule-style", "dashed", Some("dashed")),
-            ("column-rule-style", "double", Some("double")),
-            ("column-rule-style", "inset", Some("inset")),
-            ("column-rule-style", "solid dotted", None),
-            ("column-rule-style", "bold", None),
-            ("column-rule-width", "thin", Some("1px")),
-            ("column-rule-width", "medium", Some("3px")),
-            ("column-rule-width", "thick", Some("5px")),
-            ("column-rule-width", "0", Some("0px")),
-            ("column-rule-width", "10px", Some("10px")),
-            ("column-rule-width", "2em", Some("32px")),
-            ("column-rule-width", "calc(10px - 20px)", Some("0px")),
-            ("column-rule-width", "0.5px", Some("1px")),
-            ("column-rule-width", "10.5px", Some("10px")),
-            ("column-rule-width", "-1px", None),
-            ("column-rule-width", "10", None),
             ("contain", "strict", Some("strict")),
             ("contain", "content", Some("content")),
             ("contain", "size", Some("size")),
@@ -478,20 +450,6 @@ mod tests {
             ("reading-order", "auto", None),
         ];
         check_cases(ROWS, cases);
-    }
-
-    #[test]
-    fn column_rule_width_snapping_stays_finite() {
-        use crate::properties::ext::{render_text, row};
-        use crate::properties::PropertyId;
-        let row = row(PropertyId::ColumnRuleWidth).expect("row");
-        let text = render_text(row, "1e38px").expect("finite width");
-        let value = text
-            .strip_suffix("px")
-            .and_then(crate::ascii::parse_css_f32)
-            .unwrap_or_else(|| panic!("not a px length: {text}"));
-        assert!(value.is_finite() && value > 0.0, "{text}");
-        assert_eq!(render_text(row, "3px").as_deref(), Some("3px"));
     }
 
     #[test]
