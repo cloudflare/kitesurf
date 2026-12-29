@@ -465,7 +465,7 @@ fn phantom_inline_origin(doc: &WaveDoc, node: NodeId) -> Option<PhysicalPoint> {
     }
     // An SVG element that is not drawn has no place, so its container must not lend it one.
     // Other elements without a box take theirs from the lines they would be in.
-    let is_html = |id| doc.dom.element(id).is_some_and(|el| el.ns.is_html());
+    let is_html = |id| doc.dom.element(id).is_some_and(|el| el.ns().is_html());
     let is_boxless = |id| {
         let is_inline = is_non_replaced_inline_element(&doc.dom, id);
         is_html(id) && (is_inline || is_display_contents(&doc.dom, id))
@@ -588,7 +588,7 @@ fn svg_host_of(doc: &WaveDoc, node: NodeId) -> Option<NodeId> {
     let mut cur = doc.links(node)?.parent;
     while let Some(pid) = cur {
         let element = doc.element(pid)?;
-        if !element.ns.is_svg() {
+        if !element.ns().is_svg() {
             break;
         }
         if doc.svgs.get(pid).is_some() {
@@ -618,7 +618,7 @@ fn svg_node_bbox(
     clipped: bool,
 ) -> Option<usvg::Rect> {
     let element = doc.element(node)?;
-    if !element.ns.is_svg() {
+    if !element.ns().is_svg() {
         return None;
     }
     let key = svg_lookup_key(doc, host, node);
@@ -687,7 +687,7 @@ fn svg_apply_ancestor_clips(
     let mut current = Some(node);
     while let Some(id) = current {
         let element = doc.element(id)?;
-        if !element.ns.is_svg() {
+        if !element.ns().is_svg() {
             break;
         }
         if id != host {
@@ -719,7 +719,7 @@ fn svg_descendant_rect_for_node(
     clipped: bool,
 ) -> Option<Rect> {
     let element = doc.element(node_id)?;
-    if !element.ns.is_svg() {
+    if !element.ns().is_svg() {
         return None;
     }
     let host = svg_host_of(doc, node_id)?;
@@ -742,7 +742,7 @@ fn svg_descendant_rect_for_node(
     let (border, padding) = (edges.border, edges.padding);
     let bbox = match svg_node_bbox(doc, tree, host, node_id, 0, clipped) {
         Some(bbox) => bbox,
-        None if &*element.local_name == "svg" => {
+        None if &**doc.tag_name(element) == "svg" => {
             let styles = doc.primary_styles(node_id);
             let hidden = styles
                 .as_deref()
@@ -1118,7 +1118,7 @@ fn in_rendered_flat_tree(doc: &Document, node: NodeId) -> bool {
             }
             let is_slot = doc
                 .element(parent)
-                .is_some_and(|element| &*element.local_name == "slot");
+                .is_some_and(|element| &**doc.tag_name(element) == "slot");
             if is_slot
                 && doc
                     .assigned_nodes(parent)
@@ -1199,7 +1199,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
                 }
                 need_fixed_cb = p_position == Position::Fixed;
             } else if p_is_ancestor {
-                let p_name = doc.element(pid).map_or("", |el| &*el.local_name);
+                let p_name = doc.element(pid).map_or("", |el| &**doc.tag_name(el));
                 let table_part =
                     own_position == Position::Static && matches!(p_name, "td" | "th" | "table");
                 if p_position != Position::Static || p_name == "body" || table_part || p_contained {

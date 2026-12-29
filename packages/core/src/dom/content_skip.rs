@@ -59,14 +59,14 @@ pub(crate) fn skips_own_contents(doc: &Document, node: NodeId) -> bool {
 
 fn is_closed_details(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"))
+        .is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("details"))
         && doc.attr(node, &local_name!("open")).is_none()
 }
 
 fn is_first_summary_child(doc: &Document, parent: NodeId, child: NodeId) -> bool {
     let is_summary = |node: NodeId| {
         doc.element(node)
-            .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("summary"))
+            .is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("summary"))
     };
     is_summary(child) && light_children(doc, parent).find(|&node| is_summary(node)) == Some(child)
 }

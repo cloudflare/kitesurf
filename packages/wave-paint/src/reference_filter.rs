@@ -247,7 +247,10 @@ struct DomNode<'a> {
 impl<'a> SvgNode<'a> for DomNode<'a> {
     fn svg_name(self) -> Option<&'a str> {
         let element = self.doc.element(self.node)?;
-        element.ns.is_svg().then_some(&*element.local_name)
+        element
+            .ns()
+            .is_svg()
+            .then_some(&**self.doc.tag_name(element))
     }
 
     fn attr(self, name: &str) -> Option<&'a str> {

@@ -244,7 +244,7 @@ fn dom_media_type_matters(dom: &Document) -> bool {
     let mut stack = vec![dom.root()];
     while let Some(node) = stack.pop() {
         if let Some(el) = dom.element(node) {
-            let name = &*el.local_name;
+            let name: &str = dom.tag_name(el);
             if name == "thead" || name == "tfoot" {
                 return true;
             }

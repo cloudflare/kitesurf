@@ -1121,7 +1121,7 @@ fn quirks_fill_block(
     let elem_named = |name: &str| {
         node_id
             .and_then(|id| doc.element(id))
-            .is_some_and(|el| &*el.local_name == name)
+            .is_some_and(|el| &**doc.tag_name(el) == name)
     };
     let is_html = elem_named("html");
     let body_fill = elem_named("body")
@@ -1275,9 +1275,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     } else {
         base_style
     };
-    let is_root_box = ctx.boxes.root() == Some(box_id) || root.parent.is_none() || node_id
-        .and_then(|id| ctx.doc.and_then(|d| d.element(id)))
-        .is_some_and(|el| &*el.local_name == "html");
+    let is_root_box = ctx.boxes.root() == Some(box_id)
+        || root.parent.is_none()
+        || is_element(ctx, node_id, "html");
     let cb_direction = if is_root_box { direction } else { space.direction };
     let mut local_space;
     let space = if space.writing_mode != mode || space.direction != direction {
@@ -1520,11 +1520,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let fallback = if line_central { center_baseline } else { under_margin_edge };
         let is_control = ctx.boxes.get(id).is_some_and(|node| {
             ctx.boxes.meta_of(id, node).is_form_control
-                || node.node_id.is_some_and(|n| {
-                    ctx.doc
-                        .and_then(|doc| doc.element(n))
-                        .is_some_and(|el| &*el.local_name == "button")
-                })
+                || node.node_id.is_some_and(|n| is_element(ctx, Some(n), "button"))
         });
         // Of the controls with layout containment, only buttons sit on their content box.
         let is_control = is_control && !(contained && is_image_button(ctx, id));
@@ -2148,9 +2144,8 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                 // An alt-text image is a line box: its height follows line-height.
                 let line_box_height = node.node_id.is_some_and(|nid| {
                     ctx.doc.is_some_and(|doc| {
-                        doc.element(nid).is_some_and(|el| {
-                            el.ns.is_html() && &*el.local_name == "img"
-                        })
+                        doc.element(nid)
+                            .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "img")
                     })
                 });
                 let trimmed = crate::fc::text_box::inline_box_metrics(&ctx.text.fonts, node_style);
@@ -2268,8 +2263,10 @@ fn is_br_node(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>) -> bool {
 }
 
 fn is_element(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, name: &str) -> bool {
-    let Some(element) = node_id.zip(ctx.doc).and_then(|(id, doc)| doc.element(id)) else { return false };
-    &*element.local_name == name
+    let Some(doc) = ctx.doc else { return false };
+    node_id
+        .and_then(|id| doc.element(id))
+        .is_some_and(|el| &**doc.tag_name(el) == name)
 }
 
 fn inline_cb_owner(ctx: &mut LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Option<NodeId>, fixed: bool, s: &mut InlineScratch) -> Option<NodeId> {
@@ -2479,7 +2476,7 @@ fn collect_direct_dom(
         let is_break = links.kind == NodeKind::Element
             && doc
                 .element(nid)
-                .is_some_and(|el| &*el.local_name == "br");
+                .is_some_and(|el| &**doc.tag_name(el) == "br");
         if !is_break {
             first_line_break_before(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
         }
@@ -2498,7 +2495,7 @@ fn collect_direct_dom(
             }
             NodeKind::Element => {
                 let sid = resolve_dom_style(ctx, s, nid).unwrap_or(parent_style);
-                if doc.element(nid).is_some_and(|el| &*el.local_name == "br") {
+                if doc.element(nid).is_some_and(|el| &**doc.tag_name(el) == "br") {
                     first_line_note_break(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
                     push_break(s, sid, Some(nid));
                     seen = false;
@@ -2513,7 +2510,7 @@ fn collect_direct_dom(
                 if matches!(st.position, PositionKind::Absolute | PositionKind::Fixed) {
                     continue;
                 }
-                if doc.element(nid).is_some_and(|el| &*el.local_name == "wbr") {
+                if doc.element(nid).is_some_and(|el| &**doc.tag_name(el) == "wbr") {
                     push_break_chance(s);
                     continue;
                 }
@@ -2524,7 +2521,7 @@ fn collect_direct_dom(
                     sid
                 };
                 s.size_use.basis |= uses_basis(style_by_id(boxes, &s.dom_styles, sid));
-                let is_li = doc.element(nid).is_some_and(|el| &*el.local_name == "li");
+                let is_li = doc.element(nid).is_some_and(|el| &**doc.tag_name(el) == "li");
                 let (display, direction, rx, ry, base, start, end, skip_edges) = {
                     let st = style_by_id(boxes, &s.dom_styles, sid);
                     let metrics = style_font_metrics(&ctx.text.fonts, st);
@@ -2542,7 +2539,7 @@ fn collect_direct_dom(
                     let central = s.central_baseline;
                     // An alt-text image is a line box: its height follows line-height.
                     let line_box_height = doc.element(nid).is_some_and(|el| {
-                        el.ns.is_html() && &*el.local_name == "img"
+                        el.ns().is_html() && &**doc.tag_name(el) == "img"
                     });
                     let trimmed = crate::fc::text_box::inline_box_metrics(&ctx.text.fonts, st);
                     let (edge_ascent, edge_descent) = if line_box_height {
@@ -6292,7 +6289,7 @@ fn is_button_input(doc: &wave_dom::Document, node_id: NodeId) -> bool {
     let Some(el) = doc.element(node_id) else {
         return false;
     };
-    if !el.ns.is_html() || &*el.local_name != "input" {
+    if !el.ns().is_html() || &**doc.tag_name(el) != "input" {
         return false;
     }
     let kind = doc
@@ -6303,11 +6300,10 @@ fn is_button_input(doc: &wave_dom::Document, node_id: NodeId) -> bool {
 }
 
 fn is_image_button(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
+    let Some(doc) = ctx.doc else { return false };
     let node = ctx.boxes.get(id).and_then(|node| node.node_id);
-    ctx.doc
-        .zip(node)
-        .and_then(|(doc, node)| doc.element(node))
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "input")
+    node.and_then(|node| doc.element(node))
+        .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "input")
 }
 
 /// A checkbox, radio button or range input sits on its border box. Without its native look it sits
@@ -6334,8 +6330,9 @@ pub(crate) fn control_baseline(
     content_height: f32,
     style: &BoxStyle,
 ) -> Option<f32> {
-    let el = ctx.doc?.element(ctx.boxes.get(id)?.node_id?)?;
-    if el.ns.is_html() && &*el.local_name == "textarea" && !style.writing_mode.is_vertical() {
+    let doc = ctx.doc?;
+    let el = doc.element(ctx.boxes.get(id)?.node_id?)?;
+    if el.ns().is_html() && &**doc.tag_name(el) == "textarea" && !style.writing_mode.is_vertical() {
         if style.hides_baselines() {
             return None;
         }
@@ -6357,11 +6354,11 @@ fn text_input_baseline(
     let node_id = ctx.boxes.get(id)?.node_id?;
     let doc = ctx.doc?;
     let el = doc.element(node_id)?;
-    if !el.ns.is_html() || style.writing_mode.is_vertical() {
+    if !el.ns().is_html() || style.writing_mode.is_vertical() {
         return None;
     }
     let native = has_native_look(doc, node_id);
-    if &*el.local_name == "select" {
+    if &**doc.tag_name(el) == "select" {
         let is_list = crate::box_builder::listbox_rows(doc, node_id, el).is_some();
         if is_list || style.hides_baselines() {
             return None;
@@ -6376,7 +6373,7 @@ fn text_input_baseline(
         let lead = ((content_height - line) * 0.5).max(0.0);
         return Some(content_top + lead + ((line + ascent - descent) * 0.5).floor());
     }
-    if &*el.local_name != "input" {
+    if &**doc.tag_name(el) != "input" {
         return None;
     }
     let kind = doc

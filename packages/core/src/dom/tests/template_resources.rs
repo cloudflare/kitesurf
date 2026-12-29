@@ -40,7 +40,7 @@ fn template_images_stay_inert_until_inserted_into_the_document() {
     let mut image_id = None;
     for (id, _) in doc.iter_nodes() {
         if let Some(element) = doc.element(id) {
-            match &*element.local_name {
+            match &**doc.tag_name(element) {
                 "template" => template_id = Some(id),
                 "img" => image_id = Some(id),
                 _ => {}

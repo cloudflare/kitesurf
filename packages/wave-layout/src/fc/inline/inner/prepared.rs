@@ -1270,10 +1270,12 @@ fn may_repeat(ctx: &LayoutCtx<'_>, root: BoxId) -> bool {
             return false;
         };
         let style = boxes.style_by_id(node.style_id);
-        let is_button = node
-            .node_id
-            .and_then(|n| doc.and_then(|d| d.element(n)))
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "button");
+        let is_button = node.node_id.is_some_and(|n| {
+            doc.is_some_and(|d| {
+                d.element(n)
+                    .is_some_and(|el| el.ns().is_html() && &**d.tag_name(el) == "button")
+            })
+        });
         if is_button
             || matches!(
                 node.kind,

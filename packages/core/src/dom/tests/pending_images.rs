@@ -17,7 +17,7 @@ fn a_node_that_goes_stops_waiting_and_the_others_go_on() {
     ));
     let is_image = |id: NodeId| {
         let element = doc.element(id);
-        element.is_some_and(|element| &*element.local_name == "img")
+        element.is_some_and(|element| &**doc.tag_name(element) == "img")
     };
     let nodes = doc.iter_nodes().map(|(id, _)| id);
     let mut images: Vec<NodeId> = nodes.filter(|&id| is_image(id)).collect();

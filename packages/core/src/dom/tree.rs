@@ -76,7 +76,7 @@ pub(crate) const HAS_RESOURCES: u32 = 2;
 
 fn is_html_template(doc: &Document, id: NodeId) -> bool {
     doc.element(id)
-        .is_some_and(|data| data.ns.is_html() && &*data.local_name == "template")
+        .is_some_and(|data| data.ns().is_html() && &**doc.tag_name(data) == "template")
 }
 
 /// The shim compares tag names in upper case and whatever their namespace. A selector can look into
@@ -85,7 +85,7 @@ fn node_content(doc: &Document, id: NodeId) -> u32 {
     let Some(data) = doc.element(id) else {
         return 0;
     };
-    let local = &*data.local_name;
+    let local = &**doc.tag_name(data);
     let is_resource = ["iframe", "script", "link", "track"]
         .iter()
         .any(|name| local.eq_ignore_ascii_case(name));
@@ -185,7 +185,7 @@ fn find_html_title(doc: &Document) -> Option<NodeId> {
     let mut stack = vec![doc.root()];
     while let Some(id) = stack.pop() {
         if let Some(el) = doc.element(id) {
-            if &*el.local_name == "title" && el.ns.is_html() {
+            if &**doc.tag_name(el) == "title" && el.ns().is_html() {
                 return Some(id);
             }
         }
@@ -197,7 +197,7 @@ fn find_html_title(doc: &Document) -> Option<NodeId> {
 fn find_title(doc: &Document) -> Option<NodeId> {
     let is_tag = |id: NodeId, local: &str, ns: NamespaceId| {
         doc.element(id)
-            .is_some_and(|el| &*el.local_name == local && el.ns == ns)
+            .is_some_and(|el| &**doc.tag_name(el) == local && el.ns() == ns)
     };
     let elements = |id| light_children(doc, id).filter(|&child| is_dom_element(doc, child));
     let svg_title = |svg| elements(svg).find(|&id| is_tag(id, "title", NamespaceId::Svg));
@@ -1494,7 +1494,7 @@ impl DomHandle {
                 }
                 let is_template = doc_ref
                     .element(id)
-                    .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
+                    .is_some_and(|el| el.ns().is_html() && &**doc_ref.tag_name(el) == "template");
                 let children_parent = if is_template && doc_ref.scripting() {
                     doc_ref
                         .template_contents(id)
@@ -1600,7 +1600,7 @@ impl DomHandle {
                 .unwrap_or_default()
                 .to_string(),
             el.prefix().map_or_else(String::new, |p| p.to_string()),
-            el.local_name.to_string(),
+            doc.tag_name(el).to_string(),
         ];
         drop(doc);
         Some(name)
@@ -1847,8 +1847,8 @@ impl DomHandle {
             if doc.links(id).is_none() {
                 continue;
             }
-            if let Some(data) = doc.element(id).filter(|d| d.ns.is_html()) {
-                let local = &*data.local_name;
+            if let Some(data) = doc.element(id).filter(|d| d.ns().is_html()) {
+                let local = &**doc.tag_name(data);
                 let is_value = || data.is_value().or_else(|| is_attribute(&doc, id));
                 let matches = match (local_name.is_empty(), is.is_empty()) {
                     (true, true) => local.contains('-'),
@@ -1921,8 +1921,8 @@ impl DomHandle {
             if doc.links(id).is_none() {
                 continue;
             }
-            if let Some(data) = doc.element(id).filter(|data| data.ns.is_html()) {
-                let local = &*data.local_name;
+            if let Some(data) = doc.element(id).filter(|data| data.ns().is_html()) {
+                let local = &**doc.tag_name(data);
                 let kind = match local {
                     "iframe" => 0,
                     "script" => 1,
@@ -2033,7 +2033,7 @@ fn scan_startup_element<'a>(
     if !in_template && !in_shadow && data.attr_len() > 0 {
         record_named_id(doc, id, seen_ids, out);
     }
-    let local = &*data.local_name;
+    let local = &**doc.tag_name(data);
     if local == "template" {
         if !in_shadow && has_unprefixed_attr(doc, id, data, &local_name!("shadowrootmode")) {
             entries.push(ShadowTemplateEntry::Existing(id));

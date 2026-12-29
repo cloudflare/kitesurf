@@ -14,8 +14,10 @@ use crate::{BoxId, FragmentId};
 /// Whether a box is of an HTML `<fieldset>`, which always has its own formatting context.
 pub(crate) fn is_fieldset(ctx: &LayoutCtx<'_>, box_id: BoxId) -> bool {
     let node = ctx.boxes.get(box_id).and_then(|node| node.node_id);
-    let element = node.zip(ctx.doc).and_then(|(node, doc)| doc.element(node));
-    element.is_some_and(|el| el.ns.is_html() && &*el.local_name == "fieldset")
+    let element = node
+        .zip(ctx.doc)
+        .and_then(|(node, doc)| doc.element(node).map(|el| (doc, el)));
+    element.is_some_and(|(doc, el)| el.ns().is_html() && &**doc.tag_name(el) == "fieldset")
 }
 
 /// The first in-flow, non-floated `<legend>` child of an HTML `<fieldset>`.
@@ -37,7 +39,7 @@ pub(crate) fn rendered_legend_child(ctx: &LayoutCtx<'_>, fieldset: BoxId) -> Opt
         let is_legend = node
             .node_id
             .and_then(|id| doc.element(id))
-            .is_some_and(|legend| legend.ns.is_html() && &*legend.local_name == "legend");
+            .is_some_and(|legend| legend.ns().is_html() && &**doc.tag_name(legend) == "legend");
         if is_legend {
             return Some(child);
         }

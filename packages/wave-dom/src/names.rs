@@ -34,19 +34,30 @@ impl NameKey {
 pub struct NameTable {
     names: Vec<LocalName>,
     ids: FxHashMap<LocalName, u32>,
+    /// The key `key` returned last, which saves a lookup for runs of one name.
+    last: Option<NameKey>,
 }
 
 impl NameTable {
     /// The key of `name`, which joins the table if it is new.
     pub fn key(&mut self, name: &LocalName, ns: NamespaceId) -> NameKey {
+        if let Some(last) = self.last {
+            if last.ns() == ns && self.names[last.index()] == *name {
+                return last;
+            }
+        }
         if let Some(&id) = self.ids.get(name) {
-            return NameKey::new(id, ns);
+            let key = NameKey::new(id, ns);
+            self.last = Some(key);
+            return key;
         }
         let id = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
         assert!(id <= ID_MASK, "a document has more than 2^29 names");
         self.names.push(name.clone());
         self.ids.insert(name.clone(), id);
-        NameKey::new(id, ns)
+        let key = NameKey::new(id, ns);
+        self.last = Some(key);
+        key
     }
 
     /// The key of `name` if any element or attribute of this document ever had it.

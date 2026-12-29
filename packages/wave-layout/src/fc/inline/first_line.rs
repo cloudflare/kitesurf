@@ -176,10 +176,10 @@ fn box_has_visible_content(doc: &Document, boxes: &BoxTree, id: BoxId) -> bool {
             if node.flags & BOX_FLAG_INLINE_CONTENT != 0 || style.has_inline_edges() {
                 return true;
             }
-            if node
-                .node_id
-                .is_some_and(|id| doc.element(id).is_some_and(|el| &*el.local_name == "br"))
-            {
+            if node.node_id.is_some_and(|id| {
+                doc.element(id)
+                    .is_some_and(|el| &**doc.tag_name(el) == "br")
+            }) {
                 return true;
             }
             let mut child = node.first_child;

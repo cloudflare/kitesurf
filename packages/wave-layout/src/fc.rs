@@ -905,8 +905,7 @@ impl<'a> LayoutCtx<'a> {
         apply_transform_style_flags(self.fragments, style, frag_id);
         let element_name = node_id
             .zip(self.doc)
-            .and_then(|(node_id, doc)| doc.element(node_id))
-            .map(|el| &*el.local_name);
+            .and_then(|(node_id, doc)| doc.element(node_id).map(|el| &**doc.tag_name(el)));
         let is_body = element_name == Some("body");
         let fixed = style.position == PositionKind::Fixed;
         let offset_root = fixed || is_body || element_name == Some("html");
@@ -1585,7 +1584,7 @@ pub(crate) fn body_overflow_propagates(ctx: &LayoutCtx<'_>, node: &BoxNode) -> b
     };
     if !doc
         .element(node_id)
-        .is_some_and(|el| &*el.local_name == "body")
+        .is_some_and(|el| &**doc.tag_name(el) == "body")
     {
         return false;
     }
@@ -1596,7 +1595,7 @@ pub(crate) fn body_overflow_propagates(ctx: &LayoutCtx<'_>, node: &BoxNode) -> b
         || parent_node
             .node_id
             .and_then(|id| doc.element(id))
-            .is_some_and(|el| &*el.local_name == "html");
+            .is_some_and(|el| &**doc.tag_name(el) == "html");
     if !parent_is_root {
         return false;
     }

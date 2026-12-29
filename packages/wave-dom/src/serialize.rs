@@ -132,7 +132,7 @@ pub fn serialized_children(
 ) -> Option<NodeId> {
     let is_template = doc
         .element(node)
-        .is_some_and(|data| data.local_name == local_name!("template"));
+        .is_some_and(|data| *doc.tag_name(data) == local_name!("template"));
     if !is_template {
         return Some(node);
     }
@@ -158,7 +158,7 @@ pub fn serialized_children(
 pub fn children_parent(doc: &Document, node: NodeId) -> NodeId {
     let is_template = doc
         .element(node)
-        .is_some_and(|data| data.ns.is_html() && &*data.local_name == "template");
+        .is_some_and(|data| data.ns().is_html() && &**doc.tag_name(data) == "template");
     if !is_template {
         return node;
     }
@@ -438,9 +438,9 @@ fn write_outer_html(
 pub fn write_end_tag(doc: &Document, data: &ElementData, out: &mut dyn HtmlSink) {
     out.push_str("</");
     if doc.is_xml() {
-        write_qualified_element_name(data, out);
+        write_qualified_element_name(doc, data, out);
     } else {
-        push_sanitized_name(out, &data.local_name);
+        push_sanitized_name(out, doc.tag_name(data));
     }
     out.push('>');
 }
@@ -533,7 +533,7 @@ fn write_node_open<'a>(
                 return Some(data);
             }
             write_html_element_open(cx, node, data, out);
-            return (!is_void_element(data)).then_some(data);
+            return (!is_void_element(doc, data)).then_some(data);
         }
         _ => {}
     }
@@ -548,7 +548,7 @@ fn write_html_element_open(
 ) {
     let doc = cx.doc;
     out.push('<');
-    push_sanitized_name(out, &data.local_name);
+    push_sanitized_name(out, doc.tag_name(data));
     // Markup has no other place for the value, so it reads as an attribute there.
     // An attribute that the page set itself wins.
     let is_value = data.is_value();
@@ -597,7 +597,7 @@ fn write_xml_element_open(
     scope: &mut Vec<(String, String)>,
 ) {
     out.push('<');
-    write_qualified_element_name(data, out);
+    write_qualified_element_name(doc, data, out);
     let pool = doc.attr_pool();
     if let Some((prefix, uri)) = element_ns_binding(data) {
         declare_xmlns_if_needed(out, scope, &prefix, &uri);
@@ -670,7 +670,7 @@ fn write_processing_instruction(doc: &Document, node: NodeId, out: &mut dyn Html
     out.push_str("?>");
 }
 
-fn write_qualified_element_name(el: &ElementData, out: &mut dyn HtmlSink) {
+fn write_qualified_element_name(doc: &Document, el: &ElementData, out: &mut dyn HtmlSink) {
     if let Some(prefix) = el
         .prefix()
         .map(|p| p.as_ref())
@@ -679,11 +679,11 @@ fn write_qualified_element_name(el: &ElementData, out: &mut dyn HtmlSink) {
         push_sanitized_name(out, prefix);
         out.push(':');
     }
-    push_sanitized_name(out, &el.local_name);
+    push_sanitized_name(out, doc.tag_name(el));
 }
 
 fn element_ns_binding(el: &ElementData) -> Option<(String, String)> {
-    let uri = match el.ns {
+    let uri = match el.ns() {
         NamespaceId::Html => "http://www.w3.org/1999/xhtml".to_owned(),
         NamespaceId::Svg => "http://www.w3.org/2000/svg".to_owned(),
         NamespaceId::MathMl => "http://www.w3.org/1998/Math/MathML".to_owned(),
@@ -758,8 +758,8 @@ fn push_xmlns_declaration(out: &mut dyn HtmlSink, prefix: &str, uri: &str) {
     out.push('"');
 }
 
-fn is_void_element(el: &ElementData) -> bool {
-    let name: &str = &el.local_name;
+fn is_void_element(doc: &Document, el: &ElementData) -> bool {
+    let name: &str = doc.tag_name(el);
     VOID_ELEMENTS.contains(&name)
 }
 
@@ -769,7 +769,7 @@ fn is_raw_text_element(doc: &Document, el: &ElementData, scripting: bool) -> boo
     if doc.is_xml() {
         return false;
     }
-    let name: &str = &el.local_name;
+    let name: &str = doc.tag_name(el);
     matches!(
         name,
         "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"

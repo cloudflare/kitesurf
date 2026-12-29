@@ -162,23 +162,24 @@ fn hidden_by_itself(dom: &Document, id: NodeId) -> u8 {
             .get_primary()
             .is_some_and(|style| is_display_none(style))
     });
-    let no_text = !shows_text_element(el);
+    let no_text = !shows_text_element(dom, el);
     (if no_box { NO_BOX } else { 0 }) | (if no_text { NO_TEXT } else { 0 })
 }
 
 /// The look over the page skips the text in these, even where a page displays them. To count it as
 /// asked for would hide it when it shows up elsewhere.
 #[inline]
-pub(super) fn shows_text_element(el: &ElementData) -> bool {
-    if !el.ns.is_html() {
+pub(super) fn shows_text_element(dom: &Document, el: &ElementData) -> bool {
+    if !el.ns().is_html() {
         return true;
     }
-    !(el.local_name == local_name!("script")
-        || el.local_name == local_name!("style")
-        || el.local_name == local_name!("noscript")
-        || el.local_name == local_name!("template")
-        || el.local_name == local_name!("title")
-        || el.local_name == local_name!("head"))
+    let name = dom.tag_name(el);
+    !(*name == local_name!("script")
+        || *name == local_name!("style")
+        || *name == local_name!("noscript")
+        || *name == local_name!("template")
+        || *name == local_name!("title")
+        || *name == local_name!("head"))
 }
 
 fn font_style_of(value: StyloFontStyle) -> FontStyle {
@@ -427,7 +428,7 @@ impl WaveDoc {
                         let data = dom.stylo_data(id).map(|data| data.borrow());
                         let primary = data.as_ref().and_then(|data| data.styles.get_primary());
                         let no_box = primary.is_some_and(|style| is_display_none(style));
-                        let no_text = !shows_text_element(element);
+                        let no_text = !shows_text_element(dom, element);
                         let flags = inherited
                             | (if no_box { NO_BOX } else { 0 })
                             | (if no_text { NO_TEXT } else { 0 });

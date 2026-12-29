@@ -23,7 +23,7 @@ impl Builder<'_> {
     /// The first `<legend>` child of the fieldset `node` that is in flow.
     #[inline(never)]
     pub(super) fn rendered_legend(&mut self, node: NodeId, el: &ElementData) -> Option<NodeId> {
-        if !el.ns.is_html() || &*el.local_name != "fieldset" {
+        if !el.ns().is_html() || &**self.doc.tag_name(el) != "fieldset" {
             return None;
         }
         let doc = self.doc;
@@ -31,7 +31,7 @@ impl Builder<'_> {
             let Some(el) = doc.element(child) else {
                 return false;
             };
-            if !el.ns.is_html() || &*el.local_name != "legend" {
+            if !el.ns().is_html() || &**doc.tag_name(el) != "legend" {
                 return false;
             }
             let style = self.element_style(child, el);
@@ -49,7 +49,7 @@ impl Builder<'_> {
             DisplayMode::InlineTable => DisplayMode::InlineBlock,
             _ => return base,
         };
-        if !el.ns.is_html() || &*el.local_name != "fieldset" {
+        if !el.ns().is_html() || &**self.doc.tag_name(el) != "fieldset" {
             return base;
         }
         self.with_display(base, display)
@@ -83,8 +83,8 @@ impl Builder<'_> {
             BoxKind::Flex => legend.is_some(),
             BoxKind::Grid => {
                 legend.is_some()
-                    || (el.ns.is_html()
-                        && &*el.local_name == "fieldset"
+                    || (el.ns().is_html()
+                        && &**self.doc.tag_name(el) == "fieldset"
                         && (is_subgrid(style.grid_template_columns())
                             || is_subgrid(style.grid_template_rows())))
             }

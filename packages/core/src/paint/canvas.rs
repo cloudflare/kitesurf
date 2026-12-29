@@ -22,7 +22,7 @@ pub(crate) fn raster_hash(width: u32, height: u32, rgba: &[u8]) -> u64 {
 
 fn is_canvas(doc: &crate::wave_doc::WaveDoc, node: crate::NodeId) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.local_name == local_name!("canvas"))
+        .is_some_and(|el| *doc.tag_name(el) == local_name!("canvas"))
 }
 
 fn store_canvas_pixels(
@@ -83,9 +83,9 @@ impl DomHandle {
         let Some(element) = doc.element(internal_id) else {
             return Ok(JsValue::NULL);
         };
-        let kind = if element.local_name == local_name!("canvas") {
+        let kind = if *doc.tag_name(element) == local_name!("canvas") {
             "canvas"
-        } else if element.local_name == local_name!("img") {
+        } else if *doc.tag_name(element) == local_name!("img") {
             "img"
         } else {
             return Ok(JsValue::NULL);
@@ -121,7 +121,7 @@ impl DomHandle {
             let internal_id = node_handles.borrow().resolve(id)?;
             let doc = doc_cell.try_borrow().ok()?;
             let element = doc.element(internal_id)?;
-            if element.local_name != local_name!("img") {
+            if *doc.tag_name(element) != local_name!("img") {
                 return None;
             }
             if doc

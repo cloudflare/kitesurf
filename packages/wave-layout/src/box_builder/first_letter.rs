@@ -103,7 +103,7 @@ impl Builder<'_> {
     fn enter_inline_letter_scope(&mut self, node: Option<NodeId>, start: usize) -> LetterScope {
         let is_line_break = node
             .and_then(|node| self.doc.element(node))
-            .is_some_and(|el| &*el.local_name == "br");
+            .is_some_and(|el| &**self.doc.tag_name(el) == "br");
         if is_line_break {
             self.first_letter.search = None;
         }

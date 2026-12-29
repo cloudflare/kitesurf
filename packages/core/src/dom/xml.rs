@@ -76,7 +76,7 @@ fn builtin_ns_str(ns: NamespaceId) -> &'static str {
 }
 
 fn element_ns<'a>(data: &'a ElementData) -> &'a str {
-    match data.ns {
+    match data.ns() {
         NamespaceId::Custom => data.custom_namespace().map_or("", |ns| &**ns),
         other => builtin_ns_str(other),
     }
@@ -250,7 +250,7 @@ impl<'a> XmlWriter<'a> {
             return;
         };
         let ns: &'a str = element_ns(data);
-        let local: &'a str = &data.local_name;
+        let local: &'a str = doc.tag_name(data);
         let saved = self.bindings.len();
         let id = node;
         let attrs = doc.attr_pool().attrs(data);

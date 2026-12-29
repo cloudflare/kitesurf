@@ -219,9 +219,9 @@ fn refresh_image_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
     }
     let (is_img, is_source) =
         doc.element(node)
-            .filter(|el| el.ns.is_html())
+            .filter(|el| el.ns().is_html())
             .map_or((false, false), |el| {
-                let local = &*el.local_name;
+                let local = &**doc.tag_name(el);
                 (
                     local == "img" && matches!(name, "src" | "srcset" | "sizes" | "loading"),
                     local == "source" && matches!(name, "srcset" | "sizes" | "media" | "type"),
@@ -293,13 +293,13 @@ fn set_inner_html_detaching(
             let el = doc.element(node).ok_or("setInnerHtml: not an element")?;
             // dom-shim backs a template's content with an element of this name. Its markup parses
             // in the context of the template, so that a bare `<tr>` survives.
-            let local = if &*el.local_name == "#document-fragment" {
+            let local = if &**doc.tag_name(el) == "#document-fragment" {
                 local_name!("template")
             } else {
-                el.local_name.clone()
+                doc.tag_name(el).clone()
             };
-            let ns = el.ns;
-            let target = if el.ns.is_html() && &*el.local_name == "template" {
+            let ns = el.ns();
+            let target = if el.ns().is_html() && &**doc.tag_name(el) == "template" {
                 el.template_contents().unwrap_or(node)
             } else {
                 node
@@ -314,7 +314,7 @@ fn set_inner_html_detaching(
             let el = doc
                 .element(host)
                 .ok_or("setInnerHtml: missing shadow host")?;
-            (el.local_name.clone(), el.ns, node)
+            (doc.tag_name(el).clone(), el.ns(), node)
         }
         Some(NodeKind::Document) => (
             LocalName::from("body"),
@@ -481,10 +481,10 @@ fn clone_node_flags(doc: &Document, id: NodeId) -> u32 {
             let Some(el) = doc.element(id) else {
                 return 0;
             };
-            if el.ns.is_html() && &*el.local_name == "template" {
+            if el.ns().is_html() && &**doc.tag_name(el) == "template" {
                 return CLONE_HAS_TEMPLATE;
             }
-            let local = &*el.local_name;
+            let local = &**doc.tag_name(el);
             if local.eq_ignore_ascii_case("script") {
                 CLONE_HAS_SCRIPT
             } else if local.eq_ignore_ascii_case("input") || local.eq_ignore_ascii_case("textarea")
@@ -707,7 +707,7 @@ impl DomHandle {
         let qname = attr_name_for_key(&doc, node_id, name);
         let outcome = doc.set_attribute_by_qname_outcome(node_id, &qname, value);
         if outcome == wave_dom::SetAttrOutcome::Changed {
-            if doc.element(node_id).is_some_and(|el| el.ns.is_svg()) {
+            if doc.element(node_id).is_some_and(|el| el.ns().is_svg()) {
                 doc.note_svg_change(node_id);
             }
             self.layout_dirty.set(true);
@@ -860,7 +860,7 @@ impl DomHandle {
                     let qname = QualName::new(
                         data.prefix().cloned(),
                         from.element_namespace(from_id).unwrap_or_default(),
-                        data.local_name.clone(),
+                        from.tag_name(data).clone(),
                     );
                     let id = create_element_from_qname(&mut to, qname);
                     copy_attributes(&from, &mut to, from_id, id);
@@ -1177,7 +1177,7 @@ impl DomHandle {
     pub fn template_contents_id(&self, node_id: u32) -> Option<u32> {
         let (node_id, mut doc) = self.write_node(node_id)?;
         let element = doc.element(node_id)?;
-        if !element.ns.is_html() || &*element.local_name != "template" {
+        if !element.ns().is_html() || &**doc.tag_name(element) != "template" {
             return None;
         }
         let known = element.template_contents();
@@ -1510,7 +1510,7 @@ impl DomHandle {
                 };
                 let is_plain_element = doc
                     .element(parent)
-                    .is_some_and(|el| !(el.ns.is_html() && &*el.local_name == "template"));
+                    .is_some_and(|el| !(el.ns().is_html() && &**doc.tag_name(el) == "template"));
                 let under_root =
                     doc.links(parent).and_then(|links| links.parent) == Some(doc.root());
                 if !is_plain_element || under_root {
@@ -1679,7 +1679,7 @@ impl DomHandle {
     fn detach_node_inner(&self, doc: &mut WaveDoc, node: NodeId) {
         let is_style = doc
             .element(node)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
+            .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "style");
         doc.detach_node(node);
         if is_style {
             doc.dom.release_scratch();

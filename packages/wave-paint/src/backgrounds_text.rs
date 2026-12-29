@@ -2144,9 +2144,9 @@ fn paint_inline_box<S: PaintSink>(
 
 fn is_html_table_element(doc: &Document, node: NodeId) -> bool {
     doc.element(node).is_some_and(|el| {
-        el.ns == wave_dom::NamespaceId::Html
+        el.ns() == wave_dom::NamespaceId::Html
             && matches!(
-                &*el.local_name,
+                &**doc.tag_name(el),
                 "table"
                     | "thead"
                     | "tbody"

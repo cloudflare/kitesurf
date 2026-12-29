@@ -241,7 +241,7 @@ fn snapshot(dom: &DomHandle, ids: &[String]) -> Vec<String> {
             let parent = links.and_then(|links| links.parent).map(NodeId::raw);
             let next = links.and_then(|links| links.next_sibling).map(NodeId::raw);
             let kind = links.map(|links| links.kind);
-            let tag = doc.element(node).map(|el| el.local_name.to_string());
+            let tag = doc.element(node).map(|el| doc.tag_name(el).to_string());
             let text = doc.text(node).map(str::to_owned);
             let rect = doc.layout.bounding_client_rect(node).map(|rect| {
                 (

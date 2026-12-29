@@ -581,7 +581,7 @@ mod inner {
         };
         let block_auto = block_style.is_auto_sizing()
             || (block_style == LengthPctAuto::Stretch && explicit_content.is_none());
-        let elem_named = |name: &str| node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id))).is_some_and(|el| &*el.local_name == name);
+        let elem_named = |name: &str| node_id.zip(ctx.doc).and_then(|(id, doc)| doc.element(id).map(|el| (doc, el))).is_some_and(|(doc, el)| &**doc.tag_name(el) == name);
         let is_fieldset = elem_named("fieldset");
         let rendered_legend = is_fieldset
             .then(|| crate::fc::fieldset::rendered_legend_child(ctx, box_id))
@@ -2179,7 +2179,7 @@ mod inner {
     fn is_root_element_box(ctx: &LayoutCtx<'_>, box_id: BoxId, node_id: Option<wave_dom::NodeId>) -> bool {
         if Some(box_id) == ctx.boxes.root() { return true; }
         let Some(doc) = ctx.doc else { return false };
-        node_id.and_then(|id| doc.element(id)).is_some_and(|el| &*el.local_name == "html")
+        node_id.and_then(|id| doc.element(id)).is_some_and(|el| &**doc.tag_name(el) == "html")
     }
 
     fn is_table_internal_display(display: DisplayMode) -> bool {
@@ -2201,7 +2201,7 @@ mod inner {
         let mut dir = root_style.direction;
         let Some(root_node) = ctx.boxes.get(root_box) else { return (mode, dir) };
         let (Some(root_node_id), Some(doc)) = (root_node.node_id, ctx.doc) else { return (mode, dir) };
-        if !doc.element(root_node_id).is_some_and(|el| &*el.local_name == "html") { return (mode, dir); }
+        if !doc.element(root_node_id).is_some_and(|el| &**doc.tag_name(el) == "html") { return (mode, dir); }
         let Ok(Some(body_node_id)) = doc.query_selector(doc.root(), "body") else { return (mode, dir) };
         let mut stack = vec![root_box];
         let mut body_box = None;
@@ -2359,10 +2359,12 @@ mod inner {
     /// is, and a block-level box that `justify-self` moves.
     pub(crate) fn fits_content(ctx: &LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> bool {
         let Some(node) = ctx.boxes.get(box_id).filter(|_| space.used_inline.is_none()) else { return false };
-        let is_button = node
-            .node_id
-            .and_then(|node| ctx.doc?.element(node))
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "button");
+        let is_button = node.node_id.is_some_and(|node| {
+            ctx.doc.is_some_and(|doc| {
+                doc.element(node)
+                    .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "button")
+            })
+        });
         let in_block = || node.parent.and_then(|parent| ctx.boxes.get(parent)).is_some_and(|parent| parent.kind == BoxKind::Block);
         let style = ctx.boxes.style_by_id(node.style_id);
         is_button

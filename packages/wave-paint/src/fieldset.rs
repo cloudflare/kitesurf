@@ -68,5 +68,5 @@ pub fn fieldset_paint(
 
 fn html_named(doc: &Document, node: NodeId, name: &str) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == name)
+        .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == name)
 }

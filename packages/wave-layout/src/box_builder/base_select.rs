@@ -26,7 +26,7 @@ const MIN_SIZE: f32 = 24.0;
 const ICON: &str = "\u{25BE}";
 
 pub(super) fn is_base_select(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    if el.local_name != local_name!("select") || !el.ns.is_html() {
+    if *doc.tag_name(el) != local_name!("select") || !el.ns().is_html() {
         return false;
     }
     let appearance = doc.with_computed_style(node, |style| style.get_box().appearance);
@@ -38,7 +38,7 @@ pub(super) fn is_base_select(doc: &Document, node: NodeId, el: &ElementData) -> 
 fn own_button(doc: &Document, select: NodeId) -> Option<NodeId> {
     let first = light_children(doc, select).find(|&child| doc.element(child).is_some())?;
     let el = doc.element(first)?;
-    (el.ns.is_html() && el.local_name == local_name!("button")).then_some(first)
+    (el.ns().is_html() && *doc.tag_name(el) == local_name!("button")).then_some(first)
 }
 
 fn selected_label(doc: &Document, select: NodeId) -> String {

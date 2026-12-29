@@ -99,11 +99,12 @@ impl ListOrdinals {
 /// page have to find it here, because they are built without a look at what is around them.
 pub(crate) fn list_around(doc: &Document, node: NodeId) -> Option<NodeId> {
     let parent = |&node: &NodeId| flat_parent(doc, node);
-    std::iter::successors(Some(node), parent).find(|&node| doc.element(node).is_some_and(is_list))
+    std::iter::successors(Some(node), parent)
+        .find(|&node| doc.element(node).is_some_and(|el| is_list(doc, el)))
 }
 
-pub(crate) fn is_list(el: &ElementData) -> bool {
-    el.ns.is_html() && matches!(&*el.local_name, "ol" | "ul" | "menu" | "dir")
+pub(crate) fn is_list(doc: &Document, el: &ElementData) -> bool {
+    el.ns().is_html() && matches!(&**doc.tag_name(el), "ol" | "ul" | "menu" | "dir")
 }
 
 pub(crate) fn parse_integer(raw: &str) -> Option<i32> {
@@ -184,7 +185,7 @@ pub(crate) fn count_items(doc: &Document, list: NodeId) -> i32 {
                 count = count.saturating_add(1);
             }
         }
-        if is_list(el) {
+        if is_list(doc, el) {
             continue;
         }
         stack.extend(flat_children(doc, node));

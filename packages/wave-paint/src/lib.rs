@@ -1000,8 +1000,8 @@ fn element_child(doc: &Document, parent: NodeId, name: &str) -> Option<NodeId> {
     let mut child = doc.links(parent).and_then(|links| links.first_child());
     while let Some(id) = child {
         if let Some(el) = doc.element(id) {
-            let local: &str = &el.local_name;
-            if el.ns.is_html() && local.eq_ignore_ascii_case(name) {
+            let local: &str = doc.tag_name(el);
+            if el.ns().is_html() && local.eq_ignore_ascii_case(name) {
                 return Some(id);
             }
         }
@@ -2133,7 +2133,7 @@ fn paint_replaced_content<S: PaintSink>(
     let el = doc.element(node);
     let replaced = el.and_then(|el| el.replaced());
     let resource = resources.and_then(|provider| provider.replaced(node));
-    let is_html_iframe = el.is_some_and(|el| el.ns.is_html() && &*el.local_name == "iframe");
+    let is_html_iframe = el.is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "iframe");
     if replaced.is_none() && resource.is_none() && !is_html_iframe {
         let paints_control = doc.default_form_control_state(node).is_some_and(|state| {
             !matches!(
@@ -2228,8 +2228,8 @@ fn svg_overflow_clip(
         return None;
     }
     let is_html_img = doc.element(node).is_some_and(|el| {
-        let local: &str = &el.local_name;
-        el.ns.is_html() && local.eq_ignore_ascii_case("img")
+        let local: &str = doc.tag_name(el);
+        el.ns().is_html() && local.eq_ignore_ascii_case("img")
     });
     let (clip_x, clip_y) = if is_html_img {
         (true, true)

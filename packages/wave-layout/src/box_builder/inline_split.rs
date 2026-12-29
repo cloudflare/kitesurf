@@ -159,7 +159,7 @@ impl Builder<'_> {
         let is_break = self
             .doc
             .element(node)
-            .is_some_and(|el| &*el.local_name == "br");
+            .is_some_and(|el| &**self.doc.tag_name(el) == "br");
         let has_content =
             is_break || has_edges || children.iter().any(|&child| self.has_inline_content(child));
         let mut piece = BoxNode::new(BoxKind::Inline, Some(node), style);

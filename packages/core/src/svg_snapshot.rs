@@ -522,14 +522,14 @@ fn synthetic_id(prefix: &str, index: usize) -> String {
 
 /// Whether an element gets into the source. One with a colon in its name, which the HTML parser
 /// leaves in foreign content, would need a namespace declaration, and usvg skips other namespaces.
-fn is_written(element: &ElementData, is_root: bool) -> bool {
-    !element.local_name.contains(':') && (is_root || element.ns.is_svg())
+fn is_written(doc: &Document, element: &ElementData, is_root: bool) -> bool {
+    !doc.tag_name(element).contains(':') && (is_root || element.ns().is_svg())
 }
 
 /// What only says something about an SVG.
 /// Titles differ between icons that look the same.
-fn is_description(element: &ElementData) -> bool {
-    matches!(&*element.local_name, "title" | "desc" | "metadata")
+fn is_description(doc: &Document, element: &ElementData) -> bool {
+    matches!(&**doc.tag_name(element), "title" | "desc" | "metadata")
 }
 
 /// The elements of an SVG that get into its source, in the order in which they are written there.
@@ -541,11 +541,11 @@ pub(crate) fn written_elements(doc: &Document, root: NodeId) -> impl Iterator<It
         let is_root = node == root;
         let written = doc
             .element(node)
-            .filter(|element| is_written(element, is_root));
+            .filter(|element| is_written(doc, element, is_root));
         let Some(element) = written else {
             continue;
         };
-        if is_root || !is_description(element) {
+        if is_root || !is_description(doc, element) {
             pending.extend(doc.children(node).into_iter().rev());
         }
         return Some(node);
@@ -565,13 +565,13 @@ pub(crate) fn is_inline_svg_root(doc: &Document, node: NodeId) -> bool {
     let Some(element) = doc.element(node) else {
         return false;
     };
-    if !element.ns.is_svg() || &*element.local_name != "svg" {
+    if !element.ns().is_svg() || &**doc.tag_name(element) != "svg" {
         return false;
     }
     let mut current = doc.links(node).and_then(|links| links.parent);
     while let Some(id) = current {
         if let Some(ancestor) = doc.element(id) {
-            if ancestor.ns.is_svg() {
+            if ancestor.ns().is_svg() {
                 return false;
             }
         }
@@ -639,7 +639,7 @@ pub(crate) fn natural_size(source: &str) -> Option<SvgSnapshot> {
 /// The inline `<svg>` that draws `node`, which can be a text in it. Nothing in it has a box, and
 /// what its elements look like only reaches the page through the snapshot of this root.
 pub(crate) fn inline_svg_root(doc: &Document, node: NodeId) -> Option<NodeId> {
-    let is_svg = |id: NodeId| doc.element(id).is_some_and(|el| el.ns.is_svg());
+    let is_svg = |id: NodeId| doc.element(id).is_some_and(|el| el.ns().is_svg());
     let parent = |id: NodeId| doc.links(id)?.parent;
     let is_element = doc.element(node).is_some();
     let start = if is_element { node } else { parent(node)? };
@@ -648,7 +648,7 @@ pub(crate) fn inline_svg_root(doc: &Document, node: NodeId) -> Option<NodeId> {
     }
     let ancestors = std::iter::successors(Some(start), |&id| parent(id));
     let root = ancestors.filter(|&id| is_svg(id)).last()?;
-    (&*doc.element(root)?.local_name == "svg").then_some(root)
+    (&**doc.tag_name(doc.element(root)?) == "svg").then_some(root)
 }
 
 /// What draws the tree. The page paints the CSS box of an inline `<svg>`, but nothing else paints
@@ -824,18 +824,18 @@ impl<'a> SvgWriter<'a> {
         let Some(element) = self.doc.element(node) else {
             return;
         };
-        if !is_written(element, nesting == 0) {
+        let doc = self.doc;
+        if !is_written(doc, element, nesting == 0) {
             return;
         }
-        if nesting > 0 && is_description(element) {
+        if nesting > 0 && is_description(doc, element) {
             // Selectors such as `:first-child` can tell that it is there.
             // Nothing else about it shows.
             self.written += 1;
             self.out.push_str("<title />");
             return;
         }
-        self.write_tag(node, element, nesting, &element.local_name);
-        let doc = self.doc;
+        self.write_tag(node, element, nesting, doc.tag_name(element));
         let mut children = doc.children(node);
         children.retain(|id| {
             doc.links(*id)
@@ -858,7 +858,7 @@ impl<'a> SvgWriter<'a> {
             }
         }
         self.out.push_str("</");
-        self.out.push_str(&element.local_name);
+        self.out.push_str(doc.tag_name(element));
         self.out.push('>');
     }
 
@@ -990,7 +990,7 @@ fn collect_stamps(
     style_stamp: &mut Option<String>,
     transform_stamped: &mut bool,
 ) {
-    let local: &str = &element.local_name;
+    let local: &str = doc.tag_name(element);
     let parent_style = doc
         .links(node)
         .and_then(|links| links.parent)
@@ -1059,7 +1059,7 @@ fn collect_stamps(
             stamps.push(("visibility", value.to_string()));
         }
     }
-    if nesting > 0 && element.ns.is_svg() {
+    if nesting > 0 && element.ns().is_svg() {
         if let Some(matrix) = svg_transform_attr(style) {
             stamps.push(("transform", matrix));
             *transform_stamped = true;

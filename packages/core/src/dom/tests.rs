@@ -8,6 +8,7 @@ mod accessibility;
 mod attribute_list;
 mod cdp_depth;
 mod descendants;
+mod element_names;
 mod document_base_url;
 mod inner_text;
 mod font_arrival_reshape;

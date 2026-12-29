@@ -87,8 +87,8 @@ pub(super) fn is_sized_by_text(doc: &Document, node: NodeId) -> bool {
         let is_other = ["file", "color", "hidden"]
             .iter()
             .any(|other| kind.is_some_and(|kind| kind.eq_ignore_ascii_case(other)));
-        el.ns.is_html()
-            && (&*el.local_name == "textarea" || (&*el.local_name == "input" && !is_other))
+        el.ns().is_html()
+            && (&**doc.tag_name(el) == "textarea" || (&**doc.tag_name(el) == "input" && !is_other))
     });
     is_field
         && doc

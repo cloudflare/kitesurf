@@ -29,9 +29,9 @@ pub(crate) const ATTR_SLOT_OVERFLOW: u32 = u32::MAX;
 const _: () = assert!(size_of::<NamespaceId>() == 1);
 const _: () = assert!(size_of::<AttrEntry>() == 8);
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-const _: () = assert!(size_of::<ElementData>() <= 48);
+const _: () = assert!(size_of::<ElementData>() <= 40);
 #[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
-const _: () = assert!(size_of::<ElementData>() <= 32);
+const _: () = assert!(size_of::<ElementData>() <= 24);
 
 /// Bits Wave ever sets on `ElementState`; the packed field maps exactly these into 21 bits.
 const WAVE_STATE_MASK: u64 = ElementState::ACTIVE.bits()
@@ -257,6 +257,12 @@ impl AttrPool {
             return &[];
         }
         &self.attrs[start..end]
+    }
+
+    /// Return the tag name of `el` from this pool's name table.
+    #[inline]
+    pub fn tag_name(&self, el: &ElementData) -> &LocalName {
+        self.names.name(el.name)
     }
 
     /// Return the optional XML prefix for attribute slot `slot`.
@@ -535,20 +541,19 @@ pub struct RareElementData {
 
 /// Compact element data backed by [`AttrPool`] and cold [`RareElementData`].
 pub struct ElementData {
-    pub local_name: LocalName,
+    pub name: crate::names::NameKey,
     state_flags: Cell<u32>,
     pub rare: OnceCell<Box<RareElementData>>,
     pub attr_start: u32,
     pub class_start: u32,
     attr_len: u8,
     class_len: u8,
-    pub ns: NamespaceId,
     pub flags: u8,
 }
 
 impl ElementData {
     /// Create element data with no attributes or cached state.
-    pub fn new(local_name: LocalName, ns: NamespaceId, prefix: Option<Prefix>) -> Self {
+    pub fn new(name: crate::names::NameKey, prefix: Option<Prefix>) -> Self {
         let rare = OnceCell::new();
         if let Some(p) = prefix {
             let _ = rare.set(Box::new(RareElementData {
@@ -557,16 +562,21 @@ impl ElementData {
             }));
         }
         Self {
-            local_name,
+            name,
             state_flags: Cell::new(0),
             rare,
             attr_start: 0,
             class_start: 0,
             attr_len: 0,
             class_len: 0,
-            ns,
             flags: 0,
         }
+    }
+
+    /// The namespace of this element, which its name key carries.
+    #[inline]
+    pub fn ns(&self) -> NamespaceId {
+        self.name.ns()
     }
 
     /// Element state bits Wave tracks, plus any extra bits kept in rare data.
@@ -822,7 +832,7 @@ impl ElementData {
         let affects_id = is_id_attr(&local, ns);
         let affects_class = is_class_attr(&local, ns);
         let flag = attr_flag(&local, ns);
-        let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
+        let sets_link = is_link_href(&local, ns) && is_link_element(pool.tag_name(self), self.ns());
         let key = pool.names.key(&local, ns);
         let start = self.attr_start as usize;
         let len = self.attr_len() as usize;
@@ -905,7 +915,7 @@ impl ElementData {
         let affects_id = is_id_attr(&local, ns);
         let affects_class = is_class_attr(&local, ns);
         let flag = attr_flag(&local, ns);
-        let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
+        let sets_link = is_link_href(&local, ns) && is_link_element(pool.tag_name(self), self.ns());
         let interned = pool.store_value(interner, value, affects_id);
         // Consecutive attributes often repeat the previous name, which saves the table lookup.
         let previous = pool.attrs.last().copied();
@@ -1072,7 +1082,7 @@ impl ElementData {
                 self.flags &= !single_flag;
             }
         }
-        if is_link_href(local, ns) && is_link_element(&self.local_name, self.ns) {
+        if is_link_href(local, ns) && is_link_element(pool.tag_name(self), self.ns()) {
             let still_present = pool
                 .attrs(self)
                 .iter()
@@ -1219,21 +1229,26 @@ mod tests {
     use std::mem::size_of;
     use style::values::AtomIdent;
 
+    fn make_element(pool: &mut super::AttrPool, name: &str, ns: NamespaceId) -> ElementData {
+        let key = pool.names.key(&LocalName::from(name), ns);
+        ElementData::new(key, None)
+    }
+
     #[test]
     fn element_data_fits_one_cache_line() {
         #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-        assert!(size_of::<ElementData>() <= 64);
+        assert!(size_of::<ElementData>() <= 32);
         #[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
-        assert_eq!(size_of::<ElementData>(), 40);
+        assert!(size_of::<ElementData>() <= 24);
         #[cfg(all(debug_assertions, target_pointer_width = "64"))]
-        assert!(size_of::<ElementData>() <= 72);
+        assert!(size_of::<ElementData>() <= 32);
     }
 
     #[test]
     fn empty_id_clears_flag_and_does_not_match() {
         let mut pool = super::AttrPool::new();
         let mut interner = StringInterner::new();
-        let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        let mut element = make_element(&mut pool, "div", NamespaceId::Html);
         element.set_attr(
             &mut pool,
             &mut interner,
@@ -1324,7 +1339,7 @@ mod tests {
     fn attributes_set_get_remove_and_sync_id_and_classes() {
         let mut pool = super::AttrPool::new();
         let mut interner = StringInterner::new();
-        let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        let mut element = make_element(&mut pool, "div", NamespaceId::Html);
         assert!(element.id_str(&pool, &interner).is_none());
         assert!(element.classes(&pool).is_empty());
         assert!(element.attrs(&pool).is_empty());
@@ -1473,7 +1488,7 @@ mod tests {
     fn attr_flags_track_set_and_remove_with_unindexed_id() {
         let mut pool = super::AttrPool::new();
         let mut interner = StringInterner::new();
-        let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        let mut element = make_element(&mut pool, "div", NamespaceId::Html);
         assert_eq!(element.flags, 0);
         for (name, value) in [
             ("style", "color: red"),
@@ -1523,7 +1538,7 @@ mod tests {
     fn removing_one_presentational_hint_keeps_flag_for_remaining_hint() {
         let mut pool = super::AttrPool::new();
         let mut interner = StringInterner::new();
-        let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        let mut element = make_element(&mut pool, "div", NamespaceId::Html);
         element.set_attr(
             &mut pool,
             &mut interner,
@@ -1566,7 +1581,7 @@ mod tests {
             "cellpadding",
             "cellspacing",
         ] {
-            let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+            let mut element = make_element(&mut pool, "div", NamespaceId::Html);
             element.set_attr(
                 &mut pool,
                 &mut interner,
@@ -1588,7 +1603,7 @@ mod tests {
         let mut pool = super::AttrPool::new();
         let mut interner = StringInterner::new();
         for tag in ["a", "area", "link"] {
-            let mut element = ElementData::new(LocalName::from(tag), NamespaceId::Html, None);
+            let mut element = make_element(&mut pool, tag, NamespaceId::Html);
             assert_eq!(element.flags & super::EL_IS_LINK, 0);
             element.set_attr(
                 &mut pool,
@@ -1602,7 +1617,7 @@ mod tests {
             element.remove_attr(&mut pool, &local_name!("href"), NamespaceId::None);
             assert_eq!(element.flags & super::EL_IS_LINK, 0);
         }
-        let mut div = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        let mut div = make_element(&mut pool, "div", NamespaceId::Html);
         div.set_attr(
             &mut pool,
             &mut interner,
@@ -1612,7 +1627,7 @@ mod tests {
             "https://example.test/",
         );
         assert_eq!(div.flags & super::EL_IS_LINK, 0);
-        let mut anchor = ElementData::new(local_name!("a"), NamespaceId::Html, None);
+        let mut anchor = make_element(&mut pool, "a", NamespaceId::Html);
         anchor.push_fresh_attr(
             &mut pool,
             &mut interner,

@@ -151,8 +151,8 @@ impl SvgMeasurements {
 /// The name of an SVG element, and an empty one for any other node, so that an HTML element with
 /// the name of a shape is not taken for one.
 fn svg_tag(doc: &Document, node: NodeId) -> &str {
-    let element = doc.element(node).filter(|element| element.ns.is_svg());
-    element.map_or("", |element| &*element.local_name)
+    let element = doc.element(node).filter(|element| element.ns().is_svg());
+    element.map_or("", |element| doc.tag_name(element))
 }
 
 /// Reads elements of the inline SVG at `root`, which is `None` for one that is in no SVG.

@@ -564,10 +564,10 @@ impl CloneOptions {
 }
 
 /// Whether a `<selectedcontent>` clone leaves this element out.
-fn clone_skips_element(el: &ElementData) -> bool {
-    el.ns.is_html()
+fn clone_skips_element(pool: &AttrPool, el: &ElementData) -> bool {
+    el.ns().is_html()
         && matches!(
-            &*el.local_name,
+            &**pool.tag_name(el),
             "script" | "frame" | "iframe" | "embed" | "object" | "selectedcontent"
         )
 }
@@ -1665,17 +1665,17 @@ impl Document {
                         continue;
                     };
                     if !inert
-                        && el.ns.is_html()
-                        && &*el.local_name == "base"
+                        && el.ns().is_html()
+                        && *self.tag_name(el) == local_name!("base")
                         && el.has_attr(&self.attr_pool, &local_name!("href"))
                     {
                         return Some(id);
                     }
-                    if el.ns.is_html() && &*el.local_name == "template" {
+                    if el.ns().is_html() && *self.tag_name(el) == local_name!("template") {
                         continue;
                     }
-                    if el.ns.is_svg() {
-                        let local: &str = &el.local_name;
+                    if el.ns().is_svg() {
+                        let local: &str = self.tag_name(el);
                         !local.eq_ignore_ascii_case("foreignObject")
                     } else {
                         inert
@@ -1722,8 +1722,8 @@ impl Document {
             if links.kind == NodeKind::Document {
                 return id != self.root;
             }
-            if let Some(el) = self.element(id).filter(|el| el.ns.is_svg()) {
-                let local: &str = &el.local_name;
+            if let Some(el) = self.element(id).filter(|el| el.ns().is_svg()) {
+                let local: &str = self.tag_name(el);
                 let foreign = local.eq_ignore_ascii_case("foreignObject");
                 if !foreign && !escaped_svg {
                     return true;
@@ -1737,8 +1737,8 @@ impl Document {
 
     fn has_base_href_self(&self, node: NodeId) -> bool {
         self.element(node).is_some_and(|el| {
-            el.ns.is_html()
-                && &*el.local_name == "base"
+            el.ns().is_html()
+                && *self.tag_name(el) == local_name!("base")
                 && el.has_attr(&self.attr_pool, &local_name!("href"))
         })
     }
@@ -1987,7 +1987,8 @@ impl Document {
         let is_selectedcontent = ns.is_html() && local_name == local_name!("selectedcontent");
         let is_iframe = str::eq_ignore_ascii_case(&local_name, "iframe");
         let is_plain = !ns.is_html() || is_plain_state_tag(&local_name);
-        let payload_idx = self.alloc_element_payload(ElementData::new(local_name, ns, prefix));
+        let name = self.attr_pool.names.key(&local_name, ns);
+        let payload_idx = self.alloc_element_payload(ElementData::new(name, prefix));
         let mut links = TreeLinks::new(NodeKind::Element);
         links.set_payload_idx(payload_idx);
         let id = self.alloc_node(links);
@@ -2129,10 +2130,10 @@ impl Document {
     /// Return the exact namespace atom for an element, including custom XML namespaces.
     pub fn element_namespace(&self, node: NodeId) -> Option<Namespace> {
         let el = self.element(node)?;
-        if el.ns == NamespaceId::Custom {
+        if el.ns() == NamespaceId::Custom {
             return el.custom_namespace().cloned();
         }
-        Some(el.ns.to_markup5ever())
+        Some(el.ns().to_markup5ever())
     }
 
     /// Set the exact custom XML namespace for an element created with `NamespaceId::Custom`.
@@ -2163,7 +2164,7 @@ impl Document {
             return None;
         }
         let host_el = self.elements.get(host_payload)?;
-        if !is_valid_shadow_host(host_el) || host_el.shadow_root().is_some() {
+        if !is_valid_shadow_host(&self.attr_pool, host_el) || host_el.shadow_root().is_some() {
             return None;
         }
         if !self.can_alloc_node() {
@@ -2544,12 +2545,12 @@ impl Document {
         let Some(el) = self.element(node) else {
             return false;
         };
-        if !el.ns.is_html() {
+        if !el.ns().is_html() {
             return false;
         }
         match stylo_bridge::dir_state(self, node) {
             Some(state) => state == stylo_bridge::DirState::Auto,
-            None => &*el.local_name == "bdi",
+            None => &**self.tag_name(el) == "bdi",
         }
     }
 
@@ -2929,6 +2930,12 @@ impl Document {
         self.elements.get(links.payload_idx())
     }
 
+    /// Return the tag name of `el` from this document's name table.
+    #[inline]
+    pub fn tag_name(&self, el: &ElementData) -> &LocalName {
+        self.attr_pool.names.name(el.name)
+    }
+
     /// Mutably borrow an element's data by `NodeId`.
     #[inline]
     pub fn element_mut(&mut self, node: NodeId) -> Option<&mut ElementData> {
@@ -3084,16 +3091,17 @@ impl Document {
             return true;
         }
         if matches!(local, "width" | "height") {
-            let is_svg_root =
-                |el: &ElementData| el.ns.is_svg() && el.local_name == local_name!("svg");
-            if self.element(node).is_some_and(is_svg_root) {
+            let is_svg_root = self
+                .element(node)
+                .is_some_and(|el| el.ns().is_svg() && *self.tag_name(el) == local_name!("svg"));
+            if is_svg_root {
                 return true;
             }
         }
-        let Some(el) = self.element(node).filter(|el| el.ns.is_html()) else {
+        let Some(el) = self.element(node).filter(|el| el.ns().is_html()) else {
             return false;
         };
-        match &*el.local_name {
+        match &**self.tag_name(el) {
             "details" => local == "open",
             "img" => {
                 matches!(local, "src" | "srcset" | "sizes")
@@ -4197,10 +4205,10 @@ impl Document {
     /// Synthesize the default form-control state from DOM attributes.
     pub fn default_form_control_state(&self, node: NodeId) -> Option<FormControlState> {
         let el = self.element(node)?;
-        if !el.ns.is_html() {
+        if !el.ns().is_html() {
             return None;
         }
-        let name: &str = &el.local_name;
+        let name: &str = self.tag_name(el);
         let input_type = if name == "input" {
             self.attr(node, &local_name!("type"))
         } else {
@@ -4842,12 +4850,12 @@ impl Document {
 
     #[inline]
     fn is_html_element(&self, node: NodeId) -> bool {
-        self.element(node).is_some_and(|el| el.ns.is_html())
+        self.element(node).is_some_and(|el| el.ns().is_html())
     }
 
     pub fn is_html_tag(&self, node: NodeId, tag: &LocalName) -> bool {
         self.element(node)
-            .is_some_and(|el| el.ns.is_html() && el.local_name == *tag)
+            .is_some_and(|el| el.ns().is_html() && *self.tag_name(el) == *tag)
     }
 
     fn handle_attr_descendant_state_refresh(
@@ -4868,10 +4876,10 @@ impl Document {
         let Some(el) = self.element(node) else {
             return;
         };
-        if !el.ns.is_html() {
+        if !el.ns().is_html() {
             return;
         }
-        let name: &str = &el.local_name;
+        let name: &str = self.tag_name(el);
         if local == &local_name!("contenteditable") {
             self.handle_contenteditable_attr_change(node);
             return;
@@ -4900,7 +4908,7 @@ impl Document {
 
     fn own_contenteditable_state(&self, node: NodeId) -> Option<bool> {
         let el = self.element(node)?;
-        if !el.ns.is_html() {
+        if !el.ns().is_html() {
             return None;
         }
         let value = self.attr(node, &local_name!("contenteditable"))?;
@@ -5055,8 +5063,10 @@ impl Document {
         while let Some(id) = stack.pop() {
             let is_element = self.element(id).is_some();
             if is_element {
-                let should_refresh =
-                    include_non_controls || self.element(id).is_some_and(is_form_control_element);
+                let should_refresh = include_non_controls
+                    || self
+                        .element(id)
+                        .is_some_and(|el| is_form_control_element(&self.attr_pool, el));
                 if should_refresh {
                     self.refresh_element_state(id);
                 }
@@ -5089,7 +5099,7 @@ impl Document {
 
     fn is_style_element(&self, id: NodeId) -> bool {
         self.element(id)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style")
+            .is_some_and(|el| el.ns().is_html() && &**self.tag_name(el) == "style")
     }
 
     fn subtree_style_count(&self, root: NodeId) -> u32 {
@@ -5124,7 +5134,7 @@ impl Document {
         self.push_children(root, &mut stack);
         while let Some(id) = stack.pop() {
             if let Some(el) = self.element(id) {
-                if el.ns.is_html() && &*el.local_name == "style" {
+                if el.ns().is_html() && &**self.tag_name(el) == "style" {
                     count += 1;
                 }
                 if let Some(shadow) = el.shadow_root() {
@@ -5399,8 +5409,8 @@ impl Document {
             let Some(el) = self.element(id) else {
                 continue;
             };
-            let is_html = el.ns.is_html();
-            if is_html && &*el.local_name == "option" {
+            let is_html = el.ns().is_html();
+            if is_html && &**self.tag_name(el) == "option" {
                 let disabled = self.attr(id, &local_name!("disabled")).is_some()
                     || control_disabled_by_ancestor(self, id);
                 let explicit = self.attr(id, &local_name!("selected")).is_some();
@@ -5408,10 +5418,10 @@ impl Document {
                 options.push((id, disabled, explicit, checked));
                 continue;
             }
-            if is_html && &*el.local_name == "selectedcontent" {
+            if is_html && &**self.tag_name(el) == "selectedcontent" {
                 continue;
             }
-            if is_html && &*el.local_name == "select" && id != select {
+            if is_html && &**self.tag_name(el) == "select" && id != select {
                 continue;
             }
             self.push_children_reversed(id, &mut stack);
@@ -7996,7 +8006,7 @@ impl Document {
                 el.class_start = new_start;
             }
         }
-        // Keys name entries in the table, so the table moves to the new pool unchanged.
+        // The keys of the elements stay valid only with the table that gave them out.
         new_pool.names = std::mem::take(&mut self.attr_pool.names);
         *self.attr_pool = new_pool;
         self.strings = new_strings;
@@ -8217,15 +8227,16 @@ impl Document {
     /// Whether the size of `node` follows from a pseudo-element whose style is not stored: the
     /// button of a file input or the icon of a select.
     pub fn has_unstored_part(&self, node: NodeId) -> bool {
-        let Some(el) = self.element(node).filter(|el| el.ns.is_html()) else {
+        let Some(el) = self.element(node).filter(|el| el.ns().is_html()) else {
             return false;
         };
-        if el.local_name == local_name!("select") {
+        if *self.tag_name(el) == local_name!("select") {
             use style::values::computed::Appearance;
             let appearance = self.with_computed_style(node, |cv| cv.get_box().appearance);
             return matches!(appearance, Some(Appearance::Base | Appearance::BaseSelect));
         }
-        el.local_name == local_name!("input")
+        *self.tag_name(el) == local_name!("input")
+            && input_type_matches(self.attr(node, &local_name!("type")), "file")
             && input_type_matches(self.attr(node, &local_name!("type")), "file")
     }
 
@@ -8518,7 +8529,7 @@ impl Document {
         }
         let is_slot = self
             .element(slot)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot");
+            .is_some_and(|el| el.ns().is_html() && &**self.tag_name(el) == "slot");
         is_slot.then_some(&[][..])
     }
 
@@ -8634,16 +8645,16 @@ impl Document {
 
     fn can_fast_clone_element(&self, el: &ElementData) -> bool {
         // Exclude create_element counters, form/fieldset, and stateful tags.
-        if tag_has_state_work(el)
-            || str::eq_ignore_ascii_case(&el.local_name, "iframe")
-            || (el.ns.is_html()
-                && (el.local_name == local_name!("form")
-                    || el.local_name == local_name!("fieldset")))
+        if tag_has_state_work(&self.attr_pool, el)
+            || str::eq_ignore_ascii_case(self.tag_name(el), "iframe")
+            || (el.ns().is_html()
+                && (*self.tag_name(el) == local_name!("form")
+                    || *self.tag_name(el) == local_name!("fieldset")))
             || el.flags & (EL_CONTENTEDITABLE | EL_HAS_STYLESHEET) != 0
         {
             return false;
         }
-        if el.ns.is_html()
+        if el.ns().is_html()
             && self
                 .rare_doc
                 .as_deref()
@@ -8660,7 +8671,11 @@ impl Document {
         node: NodeId,
         options: CloneOptions,
     ) -> Option<(NodeId, bool)> {
-        if options.skip_embedded && self.element(node).is_some_and(clone_skips_element) {
+        if options.skip_embedded
+            && self
+                .element(node)
+                .is_some_and(|el| clone_skips_element(&self.attr_pool, el))
+        {
             return None;
         }
         let fast = self
@@ -8727,8 +8742,7 @@ impl Document {
 
     fn clone_element_fast(&mut self, node: NodeId) -> Option<NodeId> {
         let (
-            local,
-            ns,
+            name,
             flags,
             src_attr_start,
             attr_len,
@@ -8748,7 +8762,7 @@ impl Document {
                 .then(|| el.id_str(&self.attr_pool, &self.strings).map(str::to_owned))
                 .flatten();
             let anchor_name =
-                (attr_len > 0 && el.ns.is_html() && el.local_name == local_name!("a"))
+                (attr_len > 0 && el.ns().is_html() && *self.tag_name(el) == local_name!("a"))
                     .then(|| {
                         el.attr(&self.attr_pool, &self.strings, &local_name!("name"))
                             .filter(|s| !s.is_empty())
@@ -8756,8 +8770,7 @@ impl Document {
                     })
                     .flatten();
             (
-                el.local_name.clone(),
-                el.ns,
+                el.name,
                 el.flags & CLONE_COPIED_EL_FLAGS,
                 el.attr_start as usize,
                 attr_len,
@@ -8772,9 +8785,10 @@ impl Document {
                 anchor_name,
             )
         };
+        let ns = name.ns();
         let has_style_attr = flags & EL_HAS_STYLE_ATTR != 0;
         let has_inline_style = has_style_attr && inline_style.is_some();
-        let mut el_data = ElementData::new(local, ns, prefix);
+        let mut el_data = ElementData::new(name, prefix);
         if attr_len > 0 {
             let dst_start =
                 self.copy_cloned_attrs(src_attr_start, attr_len as usize, has_inline_style);
@@ -8826,7 +8840,7 @@ impl Document {
     fn clone_element_slow(&mut self, node: NodeId, options: CloneOptions) -> Option<NodeId> {
         let (local, ns, prefix, custom_ns, attrs, inline_style, is_value) = {
             let el = self.element(node)?;
-            if options.skip_embedded && clone_skips_element(el) {
+            if options.skip_embedded && clone_skips_element(&self.attr_pool, el) {
                 return None;
             }
             let start = el.attr_start as usize;
@@ -8844,8 +8858,8 @@ impl Document {
                 ));
             }
             (
-                el.local_name.clone(),
-                el.ns,
+                self.tag_name(el).clone(),
+                el.ns(),
                 el.prefix().cloned(),
                 el.custom_namespace().cloned(),
                 attrs,
@@ -8873,17 +8887,22 @@ impl Document {
                 self.set_attr(clone, local, attr_ns, prefix, &value);
             }
         }
-        let (is_control, invalid) = if let Some(el) = self.element_mut(clone) {
+        let is_control = self.element(clone).is_some_and(|el| {
+            el.ns().is_html()
+                && matches!(
+                    &**self.tag_name(el),
+                    "input" | "select" | "textarea" | "button"
+                )
+        });
+        let invalid = if let Some(el) = self.element_mut(clone) {
             el.set_inline_style(inline_style);
             let mut state = el.state();
             state.remove(ElementState::URLTARGET);
-            let is_control = el.ns.is_html()
-                && matches!(&*el.local_name, "input" | "select" | "textarea" | "button");
             let invalid = state.contains(ElementState::INVALID);
             el.set_state(state);
-            (is_control, invalid)
+            invalid
         } else {
-            (false, false)
+            false
         };
         if is_control && self.set_control_invalid(clone, invalid) {
             self.rare_doc_mut().form_validity_dirty = true;
@@ -8960,11 +8979,12 @@ impl Document {
             let Some(el) = self.element(source) else {
                 return;
             };
-            let template_contents = if el.ns.is_html() && el.local_name == local_name!("template") {
-                el.template_contents()
-            } else {
-                None
-            };
+            let template_contents =
+                if el.ns().is_html() && *self.tag_name(el) == local_name!("template") {
+                    el.template_contents()
+                } else {
+                    None
+                };
             (template_contents, el.shadow_root())
         };
         if let Some(contents) = template_contents {
@@ -9028,9 +9048,9 @@ impl Document {
         match links.kind {
             NodeKind::Element => {
                 let el = self.element(node)?;
-                let local = el.local_name.clone();
-                let ns = el.ns;
-                let target = if el.ns.is_html() && &*el.local_name == "template" {
+                let local = self.tag_name(el).clone();
+                let ns = el.ns();
+                let target = if el.ns().is_html() && *self.tag_name(el) == local_name!("template") {
                     el.template_contents().unwrap_or(node)
                 } else {
                     node
@@ -9040,7 +9060,7 @@ impl Document {
             NodeKind::ShadowRoot => {
                 let host = self.shadow_root_data(node)?.host;
                 let el = self.element(host)?;
-                Some((el.local_name.clone(), el.ns, node))
+                Some((self.tag_name(el).clone(), el.ns(), node))
             }
             NodeKind::Document => Some((LocalName::from("body"), NamespaceId::Html, node)),
             _ => None,
@@ -9196,12 +9216,17 @@ impl Document {
 
     fn refresh_element_state(&mut self, node: NodeId) -> bool {
         let new_state = self.state_now(node);
+        let is_control = self.element(node).is_some_and(|el| {
+            el.ns().is_html()
+                && matches!(
+                    &**self.tag_name(el),
+                    "input" | "select" | "textarea" | "button"
+                )
+        });
         let Some((el, new_state)) = self.element_mut(node).zip(new_state) else {
             return false;
         };
         let old_state = el.state();
-        let is_control = el.ns.is_html()
-            && matches!(&*el.local_name, "input" | "select" | "textarea" | "button");
         let invalid = new_state.contains(ElementState::INVALID);
         el.set_state(new_state);
         if is_control && self.set_control_invalid(node, invalid) {
@@ -9323,20 +9348,21 @@ impl Document {
                     for attr in el.attrs(&self.attr_pool) {
                         self.strings.forget_deferred(attr.value);
                     }
-                    let html = el.ns.is_html();
+                    let html = el.ns().is_html();
                     let id_value = el.id_str(&self.attr_pool, &self.strings).map(str::to_owned);
-                    let anchor_name = (html && &*el.local_name == "a")
+                    let anchor_name = (html && &**self.tag_name(&el) == "a")
                         .then(|| el.attr(&self.attr_pool, &self.strings, &local_name!("name")))
                         .flatten()
                         .map(str::to_owned);
                     let had_contenteditable =
                         html && el.has_attr(&self.attr_pool, &local_name!("contenteditable"));
-                    let was_base = html && &*el.local_name == "base";
-                    let was_style = html && &*el.local_name == "style";
-                    let was_selectedcontent = html && &*el.local_name == "selectedcontent";
+                    let was_base = html && &**self.tag_name(&el) == "base";
+                    let was_style = html && &**self.tag_name(&el) == "style";
+                    let was_selectedcontent = html && &**self.tag_name(&el) == "selectedcontent";
                     let was_disabled_container = html
-                        && matches!(&*el.local_name, "fieldset" | "optgroup")
+                        && matches!(&**self.tag_name(&el), "fieldset" | "optgroup")
                         && el.has_attr(&self.attr_pool, &local_name!("disabled"));
+                    &&el.has_attr(&self.attr_pool, &local_name!("disabled"));
                     if let Some(rare) = self.rare_doc.as_mut() {
                         rare.dynamic_state.remove(&node);
                         rare.dirty_controls.remove(&node);
@@ -9463,14 +9489,14 @@ fn attr_damage(affects_slots: bool, affects_generated_content: bool) -> Damage {
 
 fn is_style_element(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style")
+        .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "style")
 }
 
-fn is_valid_shadow_host(el: &ElementData) -> bool {
-    if !el.ns.is_html() {
+fn is_valid_shadow_host(pool: &AttrPool, el: &ElementData) -> bool {
+    if !el.ns().is_html() {
         return false;
     }
-    let name: &str = &el.local_name;
+    let name: &str = pool.tag_name(el);
     if name.contains('-') {
         return true;
     }
@@ -9497,21 +9523,21 @@ fn is_valid_shadow_host(el: &ElementData) -> bool {
     )
 }
 
-fn is_form_control_element(el: &ElementData) -> bool {
-    el.ns.is_html()
+fn is_form_control_element(pool: &AttrPool, el: &ElementData) -> bool {
+    el.ns().is_html()
         && matches!(
-            &*el.local_name,
+            &**pool.tag_name(el),
             "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
         )
 }
 
 /// Whether an element's name can give it any state beyond defined, readonly and link.
 #[inline]
-fn tag_has_state_work(el: &ElementData) -> bool {
-    if !el.ns.is_html() {
+fn tag_has_state_work(pool: &AttrPool, el: &ElementData) -> bool {
+    if !el.ns().is_html() {
         return false;
     }
-    !is_plain_state_tag(&el.local_name)
+    !is_plain_state_tag(pool.tag_name(el))
 }
 
 fn is_plain_state_tag(name: &LocalName) -> bool {
@@ -9702,10 +9728,10 @@ pub(crate) fn select_ancestor(doc: &Document, node: NodeId) -> Option<NodeId> {
     let mut current = doc.links(node).and_then(|links| links.parent);
     while let Some(id) = current {
         let el = doc.element(id)?;
-        if !el.ns.is_html() {
+        if !el.ns().is_html() {
             return None;
         }
-        let name: &str = &el.local_name;
+        let name: &str = doc.tag_name(el);
         if name == "select" {
             return Some(id);
         }
@@ -9733,12 +9759,12 @@ fn option_is_selected(doc: &Document, option: NodeId) -> bool {
 pub(crate) fn control_disabled_by_ancestor(doc: &Document, node: NodeId) -> bool {
     let is_option = doc
         .element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "option");
+        .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "option");
     let mut current = doc.links(node).and_then(|links| links.parent);
     while let Some(id) = current {
         if let Some(el) = doc.element(id) {
-            if el.ns.is_html() {
-                let name: &str = &el.local_name;
+            if el.ns().is_html() {
+                let name: &str = doc.tag_name(el);
                 if is_option
                     && name == "optgroup"
                     && doc.attr(id, &local_name!("disabled")).is_some()
@@ -9756,7 +9782,7 @@ pub(crate) fn control_disabled_by_ancestor(doc: &Document, node: NodeId) -> bool
 }
 
 fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> ElementState {
-    if !tag_has_state_work(el) {
+    if !tag_has_state_work(&doc.attr_pool, el) {
         let mut state = ElementState::DEFINED | ElementState::READONLY;
         if el.flags & EL_CONTENTEDITABLE != 0 {
             state.remove(ElementState::READONLY);
@@ -9768,8 +9794,8 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
         return state;
     }
     let mut state = ElementState::empty();
-    let name: &str = &el.local_name;
-    let html = el.ns.is_html();
+    let name: &str = doc.tag_name(el);
+    let html = el.ns().is_html();
     if !html || !name.contains('-') {
         state.insert(ElementState::DEFINED);
     }
@@ -13070,7 +13096,7 @@ mod tests {
             NodeKind::ShadowRoot => return node,
         };
         let template_contents = doc.element(node).and_then(|el| {
-            (el.ns.is_html() && &*el.local_name == "template")
+            (el.ns().is_html() && &**doc.tag_name(el) == "template")
                 .then(|| el.template_contents())
                 .flatten()
         });

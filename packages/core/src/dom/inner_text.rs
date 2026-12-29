@@ -80,7 +80,7 @@ pub(crate) fn inner_text(
     if !connected {
         return None;
     }
-    if let Some(name) = doc.element(node_id).map(|e| e.local_name.clone()) {
+    if let Some(name) = doc.element(node_id).map(|e| doc.tag_name(e).clone()) {
         if is_replaced_host(&name) {
             return Some(String::new());
         }
@@ -157,7 +157,7 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>, d
     if depth >= MAX_INNER_TEXT_DEPTH || doc.links(id).is_none() {
         return;
     }
-    let own_name = doc.element(id).map(|e| e.local_name.clone());
+    let own_name = doc.element(id).map(|e| doc.tag_name(e).clone());
     let drop_text = own_name
         .as_ref()
         .map(|n| *n == local_name!("select"))
@@ -206,7 +206,7 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>, d
         let child_ctx = element_ctx(doc, cid, ctx);
         let name = doc
             .element(cid)
-            .map(|e| e.local_name.clone())
+            .map(|e| doc.tag_name(e).clone())
             .unwrap_or_else(|| local_name!("div"));
         if name == local_name!("select")
             || name == local_name!("option")

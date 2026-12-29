@@ -114,7 +114,7 @@ pub fn build_box_tree_with_skips(
             .get(only)
             .and_then(|node| node.node_id)
             .and_then(|node_id| doc.element(node_id))
-            .is_some_and(|el| &*el.local_name == "html");
+            .is_some_and(|el| &**doc.tag_name(el) == "html");
         if is_html {
             if let Some(node) = builder.tree.get_mut(only) {
                 node.parent = None;
@@ -262,7 +262,10 @@ impl Builder<'_> {
                         fixed,
                     ));
                 }
-                let is_list = self.doc.element(node).is_some_and(ordinals::is_list)
+                let is_list = self
+                    .doc
+                    .element(node)
+                    .is_some_and(|el| ordinals::is_list(self.doc, el))
                     && element_display(self.doc, node).is_some_and(|(is_none, _)| !is_none);
                 if is_list {
                     let (before_first, reversed) = list_start(self.doc, node);
@@ -272,7 +275,7 @@ impl Builder<'_> {
                     && self
                         .doc
                         .element(node)
-                        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "li")
+                        .is_some_and(|el| el.ns().is_html() && &**self.doc.tag_name(el) == "li")
                     && !state.ops.iter().any(
                         |op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"),
                     );
@@ -385,14 +388,14 @@ impl Builder<'_> {
         }
         let doc = self.doc;
         let el = doc.element(node);
-        if el.is_some_and(shows_no_children) {
+        if el.is_some_and(|el| shows_no_children(doc, el)) {
             return;
         }
-        if el.is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details")) {
+        if el.is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("details")) {
             self.build_details_children(node, style, kind);
             return;
         }
-        if el.is_some_and(|el| el.ns.is_html() && &*el.local_name == "optgroup") {
+        if el.is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "optgroup") {
             self.push_optgroup_label(node, style);
         }
         if self.push_alt_text(node, style) || self.push_base_select(node, style, kind) {
@@ -410,7 +413,7 @@ impl Builder<'_> {
         let doc = self.doc;
         let summary = light_children(doc, node).find(|&child| {
             doc.element(child)
-                .is_some_and(|c| c.ns.is_html() && c.local_name == local_name!("summary"))
+                .is_some_and(|c| c.ns().is_html() && *doc.tag_name(c) == local_name!("summary"))
         });
         if let Some(summary) = summary {
             self.build_node(summary, style, kind);
@@ -485,7 +488,7 @@ impl Builder<'_> {
             return false;
         }
         let text = image_alt_text(doc, node).map(str::to_owned);
-        if &*el.local_name == "input" {
+        if &**doc.tag_name(el) == "input" {
             self.push_image_input_label(node, text.unwrap_or_default(), style);
             return true;
         }
@@ -599,7 +602,7 @@ impl Builder<'_> {
         let Some(el) = doc.element(node) else {
             return ElementCounterState::default();
         };
-        let implicit_list = matches!(&*el.local_name, "ol" | "ul" | "menu" | "dir");
+        let implicit_list = matches!(&**doc.tag_name(el), "ol" | "ul" | "menu" | "dir");
         let hot = doc.with_computed_style(node, |computed| {
             let display = *computed.get_box().get_display();
             if matches!(display, StyloDisplay::None) {
@@ -658,7 +661,7 @@ impl Builder<'_> {
                 if name == "list-item" && (*reversed || *value != 0))
         }) || inline_resets_list_item;
         let author_replaced = !resets.is_empty() && !resets_list_item;
-        let name: &str = &el.local_name;
+        let name: &str = doc.tag_name(el);
         let reversed_list = name == "ol" && doc.attr(node, &LocalName::from("reversed")).is_some();
         if reversed_list {
             for op in &mut resets {
@@ -737,7 +740,7 @@ impl Builder<'_> {
         if display == DisplayMode::None || is_unused_embed(self.doc, node, el) {
             return;
         }
-        if &*el.local_name == "wbr" && el.ns.is_html() {
+        if &**self.doc.tag_name(el) == "wbr" && el.ns().is_html() {
             style = self.break_chance_style(style);
             display = DisplayMode::Inline;
         }
@@ -856,13 +859,13 @@ impl Builder<'_> {
         }
         let outer_legend = std::mem::replace(&mut self.legend, legend);
         // A text field shows its value, which is laid out apart from the boxes.
-        if el.local_name != local_name!("textarea") {
+        if *self.doc.tag_name(el) != local_name!("textarea") {
             self.build_children(node, style, kind);
         }
         self.legend = outer_legend;
         self.push_pseudo(node, PseudoElement::After);
         if kind.holds_placeholder_line()
-            && el.local_name != local_name!("fieldset")
+            && *self.doc.tag_name(el) != local_name!("fieldset")
             && is_editing_host(self.doc, node)
             && !self.child_stack[mark..]
                 .iter()
@@ -921,7 +924,7 @@ impl Builder<'_> {
                         ok = false;
                         return;
                     };
-                    if is_replaced_tag(el) || &*el.local_name == "br" {
+                    if is_replaced_tag(doc, el) || &**doc.tag_name(el) == "br" {
                         ok = false;
                         return;
                     }
@@ -1014,7 +1017,7 @@ impl Builder<'_> {
         }) {
             return id;
         }
-        self.default_display_style(default_display_for_element(el))
+        self.default_display_style(default_display_for_element(self.doc, el))
     }
 
     #[inline(never)]
@@ -1145,7 +1148,7 @@ impl Builder<'_> {
         let is_break = node.node_id.is_some_and(|nid| {
             self.doc
                 .element(nid)
-                .is_some_and(|el| matches!(&*el.local_name, "br" | "wbr"))
+                .is_some_and(|el| matches!(&**self.doc.tag_name(el), "br" | "wbr"))
         });
         is_break
             || self
@@ -1706,8 +1709,11 @@ impl Builder<'_> {
         let Some(el) = self.doc.element(node) else {
             return false;
         };
-        if el.ns != NamespaceId::MathMl
-            || matches!(&*el.local_name, "mi" | "mn" | "mo" | "ms" | "mtext")
+        if el.ns() != NamespaceId::MathMl
+            || matches!(
+                &**self.doc.tag_name(el),
+                "mi" | "mn" | "mo" | "ms" | "mtext"
+            )
         {
             return false;
         }
@@ -2262,12 +2268,12 @@ fn is_editing_host(doc: &Document, node: NodeId) -> bool {
 
 pub(crate) fn is_closed_details(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"))
+        .is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("details"))
         && doc.attr(node, &local_name!("open")).is_none()
 }
 
-pub(crate) fn default_display_for_element(el: &ElementData) -> DisplayMode {
-    let name: &str = &el.local_name;
+pub(crate) fn default_display_for_element(doc: &Document, el: &ElementData) -> DisplayMode {
+    let name: &str = doc.tag_name(el);
     match name {
         "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "body" | "html" | "section"
         | "article" | "header" | "footer" | "main" | "nav" | "ul" | "ol" | "form"
@@ -2288,7 +2294,7 @@ pub(crate) fn default_display_for_element(el: &ElementData) -> DisplayMode {
 }
 
 pub(crate) fn listbox_rows(doc: &Document, node: NodeId, el: &ElementData) -> Option<u32> {
-    if &*el.local_name != "select" {
+    if &**doc.tag_name(el) != "select" {
         return None;
     }
     let multiple = doc.attr(node, &LocalName::from("multiple")).is_some();
@@ -2301,8 +2307,8 @@ pub(crate) fn listbox_rows(doc: &Document, node: NodeId, el: &ElementData) -> Op
 
 /// An `<embed>` that names no content has no box, though its `display` computes as usual.
 pub(crate) fn is_unused_embed(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    el.local_name == local_name!("embed")
-        && el.ns.is_html()
+    *doc.tag_name(el) == local_name!("embed")
+        && el.ns().is_html()
         && doc.attr(node, &local_name!("src")).is_none()
         && doc.attr(node, &local_name!("type")).is_none()
 }
@@ -2314,11 +2320,11 @@ pub(crate) fn box_kind_for_element(
     display: DisplayMode,
     holds_boxes: bool,
 ) -> Option<BoxKind> {
-    if !holds_boxes && is_replaced_tag(el) {
+    if !holds_boxes && is_replaced_tag(doc, el) {
         if shows_alt_text(doc, node, el) {
             return BoxKind::from_display(display);
         }
-        if &*el.local_name == "object" && object_natural_size(doc, node).is_none() {
+        if &**doc.tag_name(el) == "object" && object_natural_size(doc, node).is_none() {
             return BoxKind::from_display(display);
         }
         return Some(BoxKind::Replaced);
@@ -2327,8 +2333,8 @@ pub(crate) fn box_kind_for_element(
 }
 
 /// The box of an element with `display: inline`. Controls and fieldsets are never cut into lines.
-fn inline_display_of(el: &ElementData) -> DisplayMode {
-    match &*el.local_name {
+fn inline_display_of(doc: &Document, el: &ElementData) -> DisplayMode {
+    match &**doc.tag_name(el) {
         "button" | "fieldset" | "meter" | "progress" => DisplayMode::InlineBlock,
         "legend" => DisplayMode::Block,
         _ => DisplayMode::Inline,
@@ -2336,13 +2342,14 @@ fn inline_display_of(el: &ElementData) -> DisplayMode {
 }
 
 /// Whether the children of an element are only for browsers that do not know it.
-fn shows_no_children(el: &ElementData) -> bool {
-    el.ns.is_html()
-        && (el.local_name == local_name!("meter") || el.local_name == local_name!("progress"))
+fn shows_no_children(doc: &Document, el: &ElementData) -> bool {
+    el.ns().is_html()
+        && (*doc.tag_name(el) == local_name!("meter")
+            || *doc.tag_name(el) == local_name!("progress"))
 }
 
-pub(crate) fn is_replaced_tag(el: &ElementData) -> bool {
-    let name: &str = &el.local_name;
+pub(crate) fn is_replaced_tag(doc: &Document, el: &ElementData) -> bool {
+    let name: &str = doc.tag_name(el);
     matches!(
         name,
         "img" | "svg" | "canvas" | "video" | "iframe" | "input" | "textarea" | "select" | "object"
@@ -2377,7 +2384,7 @@ fn object_child_shows_nothing(doc: &Document, child: NodeId) -> bool {
             .is_some_and(|text| text.chars().all(|c| c.is_ascii_whitespace())),
         NodeKind::Element => doc
             .element(child)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "param"),
+            .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "param"),
         NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => true,
         NodeKind::Document | NodeKind::ShadowRoot => false,
     }
@@ -2405,7 +2412,7 @@ enum AltBox {
 
 /// Whether an image without a picture has no text to show beside its icon.
 fn shows_no_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    &*el.local_name == "img"
+    &**doc.tag_name(el) == "img"
         && image_without_picture(doc, node, el)
         && image_alt_text(doc, node).is_none()
         && doc
@@ -2443,10 +2450,10 @@ fn is_image_input(doc: &Document, node: NodeId) -> bool {
 }
 
 fn image_without_picture(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    if !el.ns.is_html() {
+    if !el.ns().is_html() {
         return false;
     }
-    if &*el.local_name == "input" {
+    if &**doc.tag_name(el) == "input" {
         if !is_image_input(doc, node) {
             return false;
         }
@@ -2455,7 +2462,7 @@ fn image_without_picture(doc: &Document, node: NodeId, el: &ElementData) -> bool
             _ => true,
         };
     }
-    if &*el.local_name != "img" {
+    if &**doc.tag_name(el) != "img" {
         return false;
     }
     let src = doc.attr(node, &LocalName::from("src"));
@@ -2478,8 +2485,8 @@ fn image_without_picture(doc: &Document, node: NodeId, el: &ElementData) -> bool
 }
 
 fn is_lazy_image(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    el.ns.is_html()
-        && &*el.local_name == "img"
+    el.ns().is_html()
+        && &**doc.tag_name(el) == "img"
         && doc
             .attr(node, &LocalName::from("loading"))
             .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
@@ -2487,10 +2494,10 @@ fn is_lazy_image(doc: &Document, node: NodeId, el: &ElementData) -> bool {
 
 fn image_alt_text(doc: &Document, node: NodeId) -> Option<&str> {
     let el = doc.element(node)?;
-    if !el.ns.is_html() {
+    if !el.ns().is_html() {
         return None;
     }
-    if &*el.local_name == "input" {
+    if &**doc.tag_name(el) == "input" {
         if !is_image_input(doc, node) {
             return None;
         }
@@ -2505,7 +2512,7 @@ fn image_alt_text(doc: &Document, node: NodeId) -> Option<&str> {
         }
         return Some("Submit");
     }
-    if &*el.local_name != "img" {
+    if &**doc.tag_name(el) != "img" {
         return None;
     }
     if let Some(alt) = doc.attr(node, &LocalName::from("alt")) {
@@ -2666,14 +2673,14 @@ pub(crate) fn populate_replaced_metadata(
             width > 0.0 && height > 0.0
         }
         // A canvas without a context still has a natural size, which its attributes override.
-        None if &*el.local_name == "canvas" => {
+        None if &**doc.tag_name(el) == "canvas" => {
             let mut size = (Some(CANVAS_SIZE.0 as f32), Some(CANVAS_SIZE.1 as f32));
             apply_dimension_attr(doc, node, "width", &mut size.0);
             apply_dimension_attr(doc, node, "height", &mut size.1);
             set_natural_dimensions(meta, size.0.unwrap_or(0.0), size.1.unwrap_or(0.0));
             true
         }
-        None if &*el.local_name == "object" => {
+        None if &**doc.tag_name(el) == "object" => {
             if let Some((width, height)) = object_natural_size(doc, node) {
                 meta.natural_width = Some(width);
                 meta.natural_height = Some(height);
@@ -2699,11 +2706,11 @@ pub(crate) fn populate_replaced_metadata(
     };
     meta.has_natural_size = has_natural_size;
     // On other elements these attributes are presentational hints, which auto and revert undo.
-    if matches!(&*el.local_name, "canvas" | "svg") {
+    if matches!(&**doc.tag_name(el), "canvas" | "svg") {
         apply_dimension_attr(doc, node, "width", &mut meta.natural_width);
         apply_dimension_attr(doc, node, "height", &mut meta.natural_height);
     }
-    if el.ns.is_svg() {
+    if el.ns().is_svg() {
         if let Some(zoom) = doc.with_computed_style(node, |cv| cv.effective_zoom.value()) {
             if zoom != 1.0 {
                 meta.natural_width = meta.natural_width.map(|value| value * zoom);
@@ -2716,7 +2723,7 @@ pub(crate) fn populate_replaced_metadata(
     meta.is_color_input = meta.is_form_control && is_color_input(doc, node, el);
     let ratio = if meta.is_form_control {
         None
-    } else if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || image_no_picture {
+    } else if (&**doc.tag_name(el) == "object" && meta.aspect_ratio.is_none()) || image_no_picture {
         meta.aspect_ratio
     } else {
         meta.aspect_ratio.or_else(|| {
@@ -2741,7 +2748,7 @@ fn apply_default_form_control(
     if input_type == "hidden" {
         return;
     }
-    let size = match (&*el.local_name, input_type.as_str()) {
+    let size = match (&**doc.tag_name(el), input_type.as_str()) {
         ("input", "checkbox" | "radio") => checkable_size(doc, node),
         ("input", "range") => range_size(),
         ("input", "button" | "submit" | "reset" | "image") => BUTTON_SIZE,
@@ -2785,8 +2792,8 @@ fn form_control_intrinsic(
 /// Whether a percentage width can make a control narrower than its content. Buttons, check boxes
 /// and date fields keep the width of theirs.
 fn is_compressible(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    if &*el.local_name != "input" {
-        return matches!(&*el.local_name, "select" | "textarea");
+    if &**doc.tag_name(el) != "input" {
+        return matches!(&**doc.tag_name(el), "select" | "textarea");
     }
     let kind = doc.attr(node, &local_name!("type")).unwrap_or("");
     !matches!(
@@ -2806,16 +2813,16 @@ fn is_compressible(doc: &Document, node: NodeId, el: &ElementData) -> bool {
 }
 
 fn is_color_input(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    el.ns.is_html()
-        && el.local_name == local_name!("input")
+    el.ns().is_html()
+        && *doc.tag_name(el) == local_name!("input")
         && doc
             .attr(node, &local_name!("type"))
             .is_some_and(|kind| kind.eq_ignore_ascii_case("color"))
 }
 
 fn is_checkable(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    el.ns.is_html()
-        && el.local_name == local_name!("input")
+    el.ns().is_html()
+        && *doc.tag_name(el) == local_name!("input")
         && doc.attr(node, &local_name!("type")).is_some_and(|kind| {
             kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
         })
@@ -2879,7 +2886,7 @@ fn apply_dimension_attr(doc: &Document, node: NodeId, name: &str, target: &mut O
 #[cold]
 #[inline(never)]
 fn apply_svg_view_box(doc: &Document, node: NodeId, el: &ElementData, meta: &mut BoxMetadata) {
-    if meta.aspect_ratio.is_some() || &*el.local_name != "svg" {
+    if meta.aspect_ratio.is_some() || &**doc.tag_name(el) != "svg" {
         return;
     }
     let raw = doc.attr(node, &LocalName::from("viewBox"));
@@ -2962,8 +2969,13 @@ fn apply_native_control_style(style: &mut BoxStyle) {
 
 #[cold]
 #[inline(never)]
-fn apply_ruby_display(el: &ElementData, computed: &ComputedValues, style: &mut BoxStyle) {
-    let default = default_display_for_element(el);
+fn apply_ruby_display(
+    doc: &Document,
+    el: &ElementData,
+    computed: &ComputedValues,
+    style: &mut BoxStyle,
+) {
+    let default = default_display_for_element(doc, el);
     let inside_ruby = computed
         .flags
         .contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK);
@@ -3002,13 +3014,13 @@ pub(crate) fn element_box_style(
         apply_native_control_style(&mut style);
     }
     let display = *computed.get_box().get_display();
-    if is_replaced_tag(el) && is_internal_table_or_ruby(display) {
+    if is_replaced_tag(doc, el) && is_internal_table_or_ruby(display) {
         style.display = DisplayMode::InlineBlock;
     } else if matches!(
         display,
         StyloDisplay::RubyBase | StyloDisplay::RubyBaseContainer | StyloDisplay::RubyTextContainer
     ) {
-        apply_ruby_display(el, computed, &mut style);
+        apply_ruby_display(doc, el, computed, &mut style);
     }
     // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
     if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
@@ -3024,15 +3036,15 @@ pub(crate) fn element_box_style(
         };
         style.set_flex_direction(flex_direction);
     }
-    if style.display == DisplayMode::Inline && el.ns.is_html() {
-        style.display = inline_display_of(el);
+    if style.display == DisplayMode::Inline && el.ns().is_html() {
+        style.display = inline_display_of(doc, el);
     }
     // A button that is not a flex or grid container centres its content in the block axis.
     let flows = !matches!(
         style.display,
         DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
     );
-    if flows && el.ns.is_html() && el.local_name == local_name!("button") {
+    if flows && el.ns().is_html() && *doc.tag_name(el) == local_name!("button") {
         button_align_content(&mut style);
     }
     style
@@ -3157,7 +3169,7 @@ pub(crate) fn list_item_fixed(doc: &Document, node: NodeId, ops: &[CounterOp]) -
     if let Some(value) = list_item_set(ops) {
         return Some(value);
     }
-    let is_li = |el: &ElementData| el.ns.is_html() && &*el.local_name == "li";
+    let is_li = |el: &ElementData| el.ns().is_html() && &**doc.tag_name(el) == "li";
     doc.element(node)
         .filter(|el| is_li(el))
         .and_then(|_| doc.attr(node, &LocalName::from("value")))
@@ -3176,7 +3188,7 @@ fn list_attrs(doc: &Document, node: NodeId) -> (Option<i32>, bool) {
 pub(crate) fn list_start(doc: &Document, node: NodeId) -> (i32, bool) {
     let is_ol = doc
         .element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "ol");
+        .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "ol");
     let (start, reversed) = if is_ol {
         list_attrs(doc, node)
     } else {
@@ -3520,7 +3532,7 @@ fn changes_select(doc: &Document, node: NodeId, kind: BoxKind) -> bool {
     let Some(el) = doc.element(node) else {
         return false;
     };
-    let is_select = el.ns.is_html() && el.local_name == local_name!("select");
+    let is_select = el.ns().is_html() && *doc.tag_name(el) == local_name!("select");
     is_select && (kind != BoxKind::Replaced || base_select::is_base_select(doc, node, el))
 }
 

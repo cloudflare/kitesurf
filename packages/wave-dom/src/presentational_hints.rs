@@ -32,13 +32,13 @@ fn push_parsed<T: AsRef<str>>(
 
 /// The declarations `node`'s attributes map to, or `None` when there are none.
 pub(crate) fn hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option<String> {
-    if !el.ns.is_html() {
+    if !el.ns().is_html() {
         return svg_hint_css(doc, node, el);
     }
     let hints = Hints {
         doc,
         node,
-        name: &el.local_name,
+        name: &**doc.tag_name(el),
     };
     let mut css = String::new();
     hints.dimensions(&mut css);
@@ -75,11 +75,11 @@ pub(crate) fn hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option
 
 /// SVG presentation attributes that map to CSS properties.
 fn svg_hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option<String> {
-    if !el.ns.is_svg() {
+    if !el.ns().is_svg() {
         return None;
     }
     let mut css = String::new();
-    if &*el.local_name == "svg" {
+    if &**doc.tag_name(el) == "svg" {
         for name in ["width", "height"] {
             let raw = doc.attr(node, &LocalName::from(name));
             push_parsed(&mut css, name, raw, svg_length);
@@ -530,7 +530,7 @@ pub(crate) fn table_cellpadding_for(doc: &Document, node: NodeId) -> Option<&str
     let mut current = doc.links(node).and_then(|links| links.parent);
     while let Some(id) = current {
         if let Some(el) = doc.element(id) {
-            if el.ns.is_html() && &*el.local_name == "table" {
+            if el.ns().is_html() && &**doc.tag_name(el) == "table" {
                 return doc.attr(id, &local_name!("cellpadding"));
             }
         }

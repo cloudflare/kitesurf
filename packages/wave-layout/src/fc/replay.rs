@@ -360,8 +360,11 @@ impl LayoutCtx<'_> {
     /// A fieldset lays out its legend on its own, like a container that is not a block.
     /// Which child that is would take a search.
     pub(super) fn is_fieldset(&self, node: Option<wave_dom::NodeId>) -> bool {
-        let element = node.and_then(|node| self.doc?.element(node));
-        element.is_some_and(|element| &*element.local_name == "fieldset")
+        let Some((doc, node)) = self.doc.zip(node) else {
+            return false;
+        };
+        doc.element(node)
+            .is_some_and(|element| &**doc.tag_name(element) == "fieldset")
     }
 
     /// Whether the boxes that `sticky` sticks to are in `root`. `None` if only some of them are, or

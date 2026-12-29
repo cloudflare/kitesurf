@@ -94,7 +94,7 @@ impl DomHandle {
     pub fn set_input_text(&self, node_id: u32, value: &str) -> bool {
         self.edit_node(node_id, |doc, nid| {
             let is_range = doc.element(nid).is_some_and(|el| {
-                el.local_name == local_name!("input")
+                *doc.tag_name(el) == local_name!("input")
                     && doc
                         .attr(nid, &local_name!("type"))
                         .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("range"))

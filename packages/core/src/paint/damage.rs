@@ -304,7 +304,7 @@ impl<'a> InkWalk<'a> {
                 return Some(None);
             }
             let element = dom.element(id)?;
-            if matches!(&*element.local_name, "html" | "body") {
+            if matches!(&**dom.tag_name(element), "html" | "body") {
                 return None;
             }
             let has_box = self.view.first_piece(id).is_some();
@@ -634,7 +634,7 @@ impl<'a> InkWalk<'a> {
     fn is_open_svg(&self, node: NodeId) -> bool {
         let dom = &self.doc.dom;
         let element = dom.element(node);
-        let is_svg = element.is_some_and(|element| &*element.local_name == "svg");
+        let is_svg = element.is_some_and(|element| &**dom.tag_name(element) == "svg");
         is_svg && !clips_to_box(dom, node)
     }
 

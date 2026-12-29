@@ -207,7 +207,7 @@ fn is_small(doc: &Document, root: NodeId) -> bool {
 /// after the other.
 fn is_plain_parent(doc: &Document, node: NodeId) -> bool {
     doc.element(node).is_some_and(|element| {
-        let name: &str = &element.local_name;
+        let name: &str = doc.tag_name(element);
         element.shadow_root().is_none()
             && !matches!(name, "details" | "fieldset" | "optgroup" | "select")
     })

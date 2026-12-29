@@ -468,7 +468,7 @@ fn is_replaced_element(doc: &Document, node: NodeId) -> bool {
         return false;
     };
     matches!(
-        &*el.local_name,
+        &**doc.tag_name(el),
         "img" | "svg" | "canvas" | "video" | "embed" | "iframe"
     )
 }

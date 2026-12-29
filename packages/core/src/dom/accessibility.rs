@@ -678,7 +678,7 @@ struct Context<'a> {
 fn tag(doc: &Document, id: NodeId) -> Cow<'_, str> {
     match doc.links(id).map(|links| links.kind) {
         Some(NodeKind::Element) => doc.element(id).map_or(Cow::Borrowed(""), |data| {
-            let name = &*data.local_name;
+            let name = &**doc.tag_name(data);
             if !name.is_ascii() {
                 return Cow::Owned(name.to_lowercase());
             }
@@ -710,7 +710,7 @@ fn name_is(name: &str, wanted: &str) -> bool {
 /// Whether id is an element whose lowercase tag name is wanted.
 fn tag_is(doc: &Document, id: NodeId, wanted: &str) -> bool {
     doc.element(id)
-        .is_some_and(|element| name_is(&element.local_name, wanted))
+        .is_some_and(|element| name_is(doc.tag_name(element), wanted))
 }
 
 /// Whether `prefix:local` is `wanted`, a lowercase qualified name, without allocating.
@@ -756,7 +756,7 @@ fn is_buildable(doc: &Document, id: NodeId) -> bool {
         Some(NodeKind::Text) => doc.text(id).is_some_and(has_visible_text),
         Some(NodeKind::Element) => doc
             .element(id)
-            .is_some_and(|element| !is_skipped_name(&element.local_name)),
+            .is_some_and(|element| !is_skipped_name(doc.tag_name(element))),
         _ => false,
     }
 }
@@ -931,7 +931,7 @@ impl<'a> Context<'a> {
 
     fn input_label(&self, id: NodeId) -> Option<&str> {
         let element = self.doc.element(id)?;
-        if !element.ns.is_html() || &*element.local_name != "input" {
+        if !element.ns().is_html() || &**self.doc.tag_name(element) != "input" {
             return None;
         }
         let kind = attr(self.doc, id, "type")?;
@@ -1908,7 +1908,7 @@ impl<'a> Context<'a> {
                     let Some(element) = doc.element(id) else {
                         continue;
                     };
-                    let name = &*element.local_name;
+                    let name = &**doc.tag_name(element);
                     if is_skipped_name(name) || attr(doc, id, "aria-hidden") == Some("true") {
                         continue;
                     }
@@ -2722,7 +2722,7 @@ impl<'a> Context<'a> {
                 let Some(element) = self.doc.element(child) else {
                     continue;
                 };
-                let name = &*element.local_name;
+                let name = &**self.doc.tag_name(element);
                 if marks_data_table(self.doc, child, name) {
                     return false;
                 }

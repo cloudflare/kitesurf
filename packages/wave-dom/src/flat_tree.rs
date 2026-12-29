@@ -221,7 +221,7 @@ fn slot_has_assigned(doc: &Document, slot: NodeId) -> bool {
 
 fn is_slot_element(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot")
+        .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "slot")
 }
 
 fn is_shadow_slot(doc: &Document, node: NodeId) -> bool {
@@ -765,10 +765,10 @@ mod tests {
                 pi = Some(node);
             }
             if let Some(el) = doc.element(node) {
-                if &*el.local_name == "root" {
+                if &**doc.tag_name(el) == "root" {
                     root_el = Some(node);
                 }
-                if &*el.local_name == "bar" {
+                if &**doc.tag_name(el) == "bar" {
                     foo_bar = Some(node);
                 }
             }
@@ -787,7 +787,7 @@ mod tests {
 
         let foo_bar = foo_bar.expect("foo:bar element");
         assert_eq!(
-            doc.element(foo_bar).map(|el| el.ns),
+            doc.element(foo_bar).map(|el| el.ns()),
             Some(NamespaceId::Custom)
         );
         assert_eq!(

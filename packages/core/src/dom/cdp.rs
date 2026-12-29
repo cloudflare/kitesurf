@@ -145,13 +145,13 @@ impl NodeIdentity {
     }
 
     /// An element's identity. CDP uppercases the name in the HTML namespace.
-    fn element(data: &ElementData, namespace_uri: Option<String>) -> Self {
-        let local = data.local_name.to_string();
+    fn element(doc: &Document, data: &ElementData, namespace_uri: Option<String>) -> Self {
+        let local = doc.tag_name(data).to_string();
         let qualified = match data.prefix() {
             Some(prefix) => format!("{prefix}:{local}"),
             None => local.clone(),
         };
-        let node_name = if data.ns == NamespaceId::Html {
+        let node_name = if data.ns() == NamespaceId::Html {
             qualified.to_ascii_uppercase()
         } else {
             qualified
@@ -180,7 +180,7 @@ fn namespace_uri_for(ns: NamespaceId) -> Option<&'static str> {
 
 /// The namespace URI CDP reports for an element, and only for one outside the HTML namespace.
 fn element_namespace_uri(data: &ElementData) -> Option<String> {
-    match data.ns {
+    match data.ns() {
         NamespaceId::Html | NamespaceId::None => None,
         NamespaceId::Custom => data
             .custom_namespace()
@@ -227,7 +227,7 @@ pub(crate) fn describe_node_identity(doc: &Document, id: NodeId) -> Option<NodeI
         }
         NodeKind::Element => {
             let data = doc.element(id)?;
-            NodeIdentity::element(data, element_namespace_uri(data))
+            NodeIdentity::element(doc, data, element_namespace_uri(data))
         }
         NodeKind::DocumentType => {
             let name = doc.doctype_info(id).map_or("", |d| d.name.as_str());
@@ -422,12 +422,12 @@ pub(crate) fn identity_tag_table() -> String {
     format!("{}|{}", KNOWN_HTML_TAGS.join(","), KNOWN_SVG_TAGS.join(","))
 }
 
-fn element_identity_code(data: &ElementData) -> i32 {
+fn element_identity_code(doc: &Document, data: &ElementData) -> i32 {
     if data.prefix().is_some() {
         return NODE_IDENTITY_FALLBACK;
     }
-    let local: &str = &data.local_name;
-    match data.ns {
+    let local: &str = doc.tag_name(data);
+    match data.ns() {
         NamespaceId::Html => KNOWN_HTML_TAGS
             .binary_search(&local)
             .map_or(NODE_IDENTITY_FALLBACK, |idx| (idx + 1) as i32),
@@ -446,7 +446,7 @@ pub(crate) fn describe_node_identity_code(doc: &Document, id: NodeId) -> Option<
         NodeKind::Document => NODE_IDENTITY_DOCUMENT,
         NodeKind::ShadowRoot => NODE_IDENTITY_SHADOW_ROOT,
         NodeKind::Text => NODE_IDENTITY_TEXT,
-        NodeKind::Element => element_identity_code(doc.element(id)?),
+        NodeKind::Element => element_identity_code(doc, doc.element(id)?),
         NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {
             NODE_IDENTITY_FALLBACK
         }
@@ -887,7 +887,7 @@ fn element_bytes(
     data: &ElementData,
     report_namespace: bool,
 ) -> usize {
-    let local = data.local_name.as_ref();
+    let local = &**doc.tag_name(data);
     let mut bytes = string_size(&qualified_name_parts(
         data.prefix().map(|p| p.as_ref()),
         local,

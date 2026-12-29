@@ -101,8 +101,8 @@ impl SimpleQuery {
 /// An HTML element matches `html`; every other element matches `foreign`, which also folds the
 /// case of SVG and MathML names.
 fn tag_matches(doc: &Document, el: &ElementData, html: &LocalName, foreign: &LocalName) -> bool {
-    if el.ns.is_html() {
-        el.local_name == *html
+    if el.ns().is_html() {
+        *doc.tag_name(el) == *html
     } else {
         local_name_matches(doc, el, foreign)
     }
@@ -133,7 +133,7 @@ fn element_of<'a>(doc: &'a Document, links: &TreeLinks) -> Option<&'a ElementDat
 /// The contents fragment that Stylo's query traversal walks in place of a template's children,
 /// which it does only with scripting on.
 fn queried_template_contents(doc: &Document, el: &ElementData) -> Option<NodeId> {
-    if !el.ns.is_html() || el.local_name != local_name!("template") || !doc.scripting() {
+    if !el.ns().is_html() || *doc.tag_name(el) != local_name!("template") || !doc.scripting() {
         return None;
     }
     el.template_contents()

@@ -384,16 +384,16 @@ impl fmt::Debug for WaveNode<'_> {
 
 #[inline]
 pub(crate) fn local_name_matches(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
-    el.local_name == *expected || local_name_matches_slow(doc, el, expected)
+    *doc.tag_name(el) == *expected || local_name_matches_slow(doc, el, expected)
 }
 
 // An HTML document folds the names of its foreign elements, but not of its HTML elements.
 #[inline(never)]
 fn local_name_matches_slow(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
-    if doc.is_xml() || el.ns.is_html() {
+    if doc.is_xml() || el.ns().is_html() {
         return false;
     }
-    let stored: &str = &el.local_name;
+    let stored: &str = doc.tag_name(el);
     let expected: &str = expected;
     bytes_eq_ignore_ascii_case(stored.as_bytes(), expected.as_bytes())
 }
@@ -630,19 +630,19 @@ impl<'a> WaveNode<'a> {
 
     #[inline]
     fn may_have_presentational_hints_for(&self, doc: &Document, el: &ElementData) -> bool {
-        if !el.ns.is_html() {
-            return el.ns.is_svg() && el.flags & EL_HAS_PRES_HINTS != 0;
+        if !el.ns().is_html() {
+            return el.ns().is_svg() && el.flags & EL_HAS_PRES_HINTS != 0;
         }
         if el.flags & EL_HAS_PRES_HINTS != 0 {
             return true;
         }
-        if el.local_name == local_name!("bdi") {
+        if *doc.tag_name(el) == local_name!("bdi") {
             return true;
         }
-        if el.local_name == local_name!("input") {
+        if *doc.tag_name(el) == local_name!("input") {
             return is_telephone_input(doc, self.id);
         }
-        if el.local_name == local_name!("td") || el.local_name == local_name!("th") {
+        if *doc.tag_name(el) == local_name!("td") || *doc.tag_name(el) == local_name!("th") {
             return crate::presentational_hints::table_cellpadding_for(doc, self.id).is_some();
         }
         false
@@ -685,7 +685,7 @@ impl<'a> WaveNode<'a> {
     ) -> (u32, u16) {
         let fast_key = hash_sharing_key(
             parent_ptr,
-            el.local_name.get_hash() as u32,
+            doc.tag_name(el).get_hash() as u32,
             element_namespace(el).get_hash() as u32,
             el.state().bits(),
             el.flags & EL_IS_LINK != 0,
@@ -700,7 +700,7 @@ fn element_lang_interned(doc: &Document, start: NodeId) -> Option<crate::text_bu
     let mut cur = Some(start);
     let own_lang = |el: &ElementData| {
         let accepts = matches!(
-            el.ns,
+            el.ns(),
             NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
         );
         let mut plain = None;
@@ -807,13 +807,13 @@ fn should_skip_auto_descendant(doc: &Document, node: NodeId) -> bool {
     let Some(el) = doc.element(node) else {
         return false;
     };
-    if !el.ns.is_html() {
+    if !el.ns().is_html() {
         return false;
     }
     if dir_state(doc, node).is_some() {
         return true;
     }
-    let name: &str = &el.local_name;
+    let name: &str = doc.tag_name(el);
     ["bdi", "script", "style", "textarea"]
         .iter()
         .any(|tag| name.eq_ignore_ascii_case(tag))
@@ -823,7 +823,7 @@ fn init_auto_frame(doc: &Document, node: NodeId) -> AutoFrame {
     if doc.has_shadow_roots() {
         let is_slot = doc
             .element(node)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot");
+            .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "slot");
         if is_slot
             && doc
                 .slot_assignments
@@ -922,10 +922,10 @@ fn input_auto_direction_associated(raw: Option<&str>) -> bool {
 
 fn compute_input_auto_direction(doc: &Document, node: NodeId) -> Option<Option<&'static str>> {
     let el = doc.element(node)?;
-    if !el.ns.is_html() {
+    if !el.ns().is_html() {
         return None;
     }
-    let name: &str = &el.local_name;
+    let name: &str = doc.tag_name(el);
     if name == "input" {
         let input_type = doc.attr(node, &local_name!("type"));
         if !input_auto_direction_associated(input_type) {
@@ -992,7 +992,7 @@ fn is_telephone_input(doc: &Document, node: NodeId) -> bool {
 
 pub(crate) fn own_dir(doc: &Document, id: NodeId) -> Option<&'static str> {
     let el = doc.element(id)?;
-    if !el.ns.is_html() {
+    if !el.ns().is_html() {
         return None;
     }
     let auto = match dir_state(doc, id) {
@@ -1000,7 +1000,7 @@ pub(crate) fn own_dir(doc: &Document, id: NodeId) -> Option<&'static str> {
         Some(DirState::Rtl) => return Some("rtl"),
         Some(DirState::Auto) => true,
         None if is_telephone_input(doc, id) => return Some("ltr"),
-        None => &*el.local_name == "bdi",
+        None => &**doc.tag_name(el) == "bdi",
     };
     auto.then(|| auto_direction(doc, id).unwrap_or("ltr"))
 }
@@ -1018,7 +1018,7 @@ fn element_directionality(doc: &Document, node: NodeId) -> &'static str {
 
 fn slot_host_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
     let el = doc.element(node)?;
-    if !(el.ns.is_html() && &*el.local_name == "slot") {
+    if !(el.ns().is_html() && &**doc.tag_name(el) == "slot") {
         return None;
     }
     let shadow = crate::flat_tree::containing_shadow_root(doc, node)?;
@@ -1154,12 +1154,12 @@ fn namespace_atom(ns: NamespaceId) -> &'static M5Namespace {
 
 #[inline]
 fn element_namespace(el: &ElementData) -> &M5Namespace {
-    if el.ns == NamespaceId::Custom {
+    if el.ns() == NamespaceId::Custom {
         if let Some(ns) = el.custom_namespace() {
             return ns;
         }
     }
-    namespace_atom(el.ns)
+    namespace_atom(el.ns())
 }
 
 /// Clears the hint block cache around a style pass; only `&mut Document` may clear blocks.
@@ -1505,7 +1505,7 @@ impl<'a> TNode for WaveNode<'a> {
     #[inline] fn first_child(&self) -> Option<Self> {
         if QUERY_TEMPLATE_CONTENTS.with(|flag| flag.get()) && self.doc().scripting() {
             if let Some(el) = self.element() {
-                if el.ns.is_html() && &*el.local_name == "template" {
+                if el.ns().is_html() && &**self.doc().tag_name(el) == "template" {
                     if let Some(contents) = el.template_contents() {
                         return self
                             .doc()
@@ -1627,31 +1627,31 @@ impl<'a> selectors::Element for WaveNode<'a> {
     #[inline(always)]
     fn is_html_element_in_html_document(&self) -> bool {
         let doc = self.doc();
-        !doc.is_xml() && doc.element(self.id).is_some_and(|el| el.ns.is_html())
+        !doc.is_xml() && doc.element(self.id).is_some_and(|el| el.ns().is_html())
     }
     #[inline(always)] fn has_local_name(&self, local_name: &M5LocalName) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
-        el.local_name == *local_name || local_name_matches_slow(doc, el, local_name)
+        *doc.tag_name(el) == *local_name || local_name_matches_slow(doc, el, local_name)
     }
     #[inline(always)] fn has_namespace(&self, ns: &M5Namespace) -> bool {
         let Some(el) = self.doc().element(self.id) else { return false; };
-        if el.ns == NamespaceId::Custom {
+        if el.ns() == NamespaceId::Custom {
             return el.custom_namespace() == Some(ns);
         }
-        namespace_atom(el.ns) == ns
+        namespace_atom(el.ns()) == ns
     }
     #[inline(always)] fn is_html_slot_element(&self) -> bool {
-        self.doc()
-            .element(self.id)
-            .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("slot"))
+        let doc = self.doc();
+        doc.element(self.id)
+            .is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("slot"))
     }
     #[inline] fn is_same_type(&self, other: &Self) -> bool {
         let doc = self.doc();
         let (Some(a), Some(b)) = (doc.element(self.id), doc.element(other.id)) else {
             return false;
         };
-        a.ns == b.ns && a.local_name == b.local_name
+        a.name == b.name
     }
     fn attr_matches(
         &self,
@@ -1661,7 +1661,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
     ) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
-        let fold = !doc.is_xml() && !el.ns.is_html();
+        let fold = !doc.is_xml() && !el.ns().is_html();
         let pool = doc.attr_pool();
         el.attrs(pool).iter().enumerate().any(|(index, attr)| {
             if !attr_local_matches_fold(pool.names.name(attr.name), &local_name.0, fold) { return false; }
@@ -1684,7 +1684,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
     fn has_attr_in_no_namespace(&self, local_name: &style::LocalName) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
-        let fold = !doc.is_xml() && !el.ns.is_html();
+        let fold = !doc.is_xml() && !el.ns().is_html();
         let pool = doc.attr_pool();
         el.attrs(pool).iter().any(|attr| {
             attr.name.ns() == NamespaceId::None
@@ -1699,7 +1699,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
     ) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
-        let fold = !doc.is_xml() && !el.ns.is_html();
+        let fold = !doc.is_xml() && !el.ns().is_html();
         let pool = doc.attr_pool();
         el.attrs(pool).iter().any(|attr| {
             attr.name.ns() == NamespaceId::None
@@ -1839,8 +1839,8 @@ impl<'doc> TElement for WaveNode<'doc> {
         };
         if QUERY_TEMPLATE_CONTENTS.with(|flag| flag.get())
             && doc.scripting()
-            && el.ns.is_html()
-            && &*el.local_name == "template"
+            && el.ns().is_html()
+            && &**doc.tag_name(el) == "template"
         {
             if let Some(contents) = el.template_contents() {
                 let next = doc.links(contents).and_then(|links| links.first_child());
@@ -1859,7 +1859,7 @@ impl<'doc> TElement for WaveNode<'doc> {
             let next = doc.links(shadow).and_then(|links| links.first_child());
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
         }
-        if el.ns.is_html() && &*el.local_name == "slot" {
+        if el.ns().is_html() && &**doc.tag_name(el) == "slot" {
             if let Some(nodes) = doc.slot_assignments.get(&self.node_id()).filter(|n| !n.is_empty()) {
                 let assigned = Some((nodes.as_slice(), 0));
                 return LayoutIterator(TraversalChildren { doc, next: None, assigned });
@@ -1905,9 +1905,9 @@ impl<'doc> TElement for WaveNode<'doc> {
             }
         }
     }
-    #[inline(always)] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
-    #[inline(always)] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
-    #[inline(always)] fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_svg()) }
+    #[inline(always)] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns().is_html()) }
+    #[inline(always)] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns() == NamespaceId::MathMl) }
+    #[inline(always)] fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns().is_svg()) }
     fn inheritance_parent(&self) -> Option<Self> { TNode::traversal_parent(self) }
     #[inline(always)] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
         self.element()?.inline_style().map(|arc| arc.borrow_arc())
@@ -1943,7 +1943,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         let (Some(a), Some(b)) = (doc.element(self.id), doc.element(other.id)) else {
             return None;
         };
-        if a.local_name != b.local_name
+        if a.name != b.name
             || element_namespace(a) != element_namespace(b)
             || a.state() != b.state()
         {
@@ -2008,7 +2008,7 @@ impl<'doc> TElement for WaveNode<'doc> {
     fn each_relevant_bloom_hash<F: FnMut(u32)>(&self, mut f: F) {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return; };
-        f(el.local_name.get_hash32());
+        f(doc.tag_name(el).get_hash32());
         f(element_namespace(el).get_hash32());
         if let Some(id) = el.id_str(&doc.attr_pool, &doc.strings) {
             f(id_hash32(id));
@@ -2172,7 +2172,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         let ns = NamespaceId::from_markup5ever(&namespace.0);
         // On an HTML element attr() looks up the lowercased name, so it must not find an
         // attribute that setAttributeNS stored with capitals.
-        let name = if el.ns.is_html() && !doc.is_xml() {
+        let name = if el.ns().is_html() && !doc.is_xml() {
             attr.0.to_ascii_lowercase()
         } else {
             attr.0.clone()
@@ -2212,13 +2212,13 @@ impl<'doc> TElement for WaveNode<'doc> {
         let doc = self.doc();
         let id = self.id;
         let Some(el) = doc.element(id) else { return false; };
-        if el.local_name != local_name!("body") {
+        if *doc.tag_name(el) != local_name!("body") {
             return false;
         }
         doc.links(id)
             .and_then(|links| links.parent)
             .and_then(|parent| doc.element(parent))
-            .is_some_and(|parent| parent.local_name == local_name!("html"))
+            .is_some_and(|parent| *doc.tag_name(parent) == local_name!("html"))
     }
     #[inline] fn may_have_presentational_hints(&self) -> bool {
         let doc = self.doc();
@@ -2241,7 +2241,9 @@ impl<'doc> TElement for WaveNode<'doc> {
         self.doc().has_shadow_roots()
     }
     #[inline] fn local_name(&self) -> &M5LocalName {
-        &self.element().expect("local_name on non-element").local_name
+        let doc = self.doc();
+        let el = self.element().expect("local_name on non-element");
+        doc.tag_name(el)
     }
     #[inline] fn namespace(&self) -> &M5Namespace {
         let el = self.element().expect("namespace on non-element");
@@ -3596,10 +3598,10 @@ impl Document {
         let Some(el) = self.element(node) else {
             return false;
         };
-        if !el.ns.is_html() {
+        if !el.ns().is_html() {
             return false;
         }
-        let name = &*el.local_name;
+        let name = &**self.tag_name(el);
         let listed = if end {
             matches!(name, "p" | "pre" | "listing" | "xmp")
         } else {
@@ -4108,7 +4110,7 @@ mod tests {
         assert_eq!(id_query(&doc, "detached", true), None);
         assert_eq!(id_query(&doc, "dup", false), Some(first));
         assert_eq!(id_query(&doc, "ring", true), Some(ring));
-        assert!(doc.element(ring).is_some_and(|el| el.ns.is_svg()));
+        assert!(doc.element(ring).is_some_and(|el| el.ns().is_svg()));
         assert_eq!(id_query(&doc, "missing", true), None);
 
         doc.set_attr(
@@ -6491,7 +6493,7 @@ mod tests {
         while let Some(id) = stack.pop() {
             if doc
                 .element(id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "div")
+                .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "div")
             {
                 ids.push(id);
             }

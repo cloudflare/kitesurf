@@ -121,7 +121,7 @@ impl DomHandle {
             padding.bottom,
         );
         if let Some(element) = doc.element(internal_id) {
-            let _ = writeln!(out, "  tag=<{}>", element.local_name);
+            let _ = writeln!(out, "  tag=<{}>", doc.tag_name(element));
         }
         if let Some(styles) = doc.primary_styles(internal_id) {
             let position = *styles.get_box().get_position();
@@ -182,7 +182,7 @@ impl DomHandle {
             let Some(element) = doc.element(nid) else {
                 continue;
             };
-            let tag = element.local_name.to_string();
+            let tag = doc.tag_name(element).to_string();
             for &frag_id in tree.fragments_for_node(nid) {
                 let Some(fragment) = tree.get(frag_id) else {
                     continue;
@@ -256,7 +256,7 @@ impl DomHandle {
             let Some(element) = doc.element(nid) else {
                 continue;
             };
-            let tag = element.local_name.to_string();
+            let tag = doc.tag_name(element).to_string();
             for &frag_id in tree.fragments_for_node(nid) {
                 let Some(fragment) = tree.get(frag_id) else {
                     continue;
@@ -292,9 +292,10 @@ impl DomHandle {
                 );
                 for (line_index, node_id, span) in frags {
                     let style_node_id = self.external_node_id(node_id);
-                    let style_tag = doc
-                        .element(node_id)
-                        .map_or_else(|| "?".to_string(), |element| element.local_name.to_string());
+                    let style_tag = doc.element(node_id).map_or_else(
+                        || "?".to_string(),
+                        |element| doc.tag_name(element).to_string(),
+                    );
                     let _ = writeln!(
                         out,
                         "  frag: x_start={:.2}, x_end={:.2}, width={:.2}, line={}, style_node_id={} <{}>",

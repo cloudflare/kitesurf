@@ -448,5 +448,5 @@ fn is_stretched(justify: AlignValue) -> bool {
 /// way of its own.
 fn has_legend(doc: &Document, node: &BoxNode) -> bool {
     let element = node.node_id.and_then(|node| doc.element(node));
-    element.is_some_and(|element| &*element.local_name == "fieldset")
+    element.is_some_and(|element| &**doc.tag_name(element) == "fieldset")
 }

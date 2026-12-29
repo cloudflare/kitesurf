@@ -84,7 +84,7 @@ pub(super) fn create(doc: &mut Document, tag: &str, class: &str, attrs: &[(&str,
 
 pub(super) fn tag(doc: &Document, node: NodeId) -> String {
     doc.element(node)
-        .map(|el| el.local_name.to_string())
+        .map(|el| doc.tag_name(el).to_string())
         .unwrap_or_default()
 }
 

@@ -133,7 +133,7 @@ pub(crate) fn ignores(ctx: &LayoutCtx<'_>, box_id: BoxId) -> bool {
     };
     let Some(doc) = ctx.doc else { return false };
     doc.element(node).is_some_and(|el| {
-        el.ns.is_html() && matches!(&*el.local_name, "input" | "textarea" | "select")
+        el.ns().is_html() && matches!(&**doc.tag_name(el), "input" | "textarea" | "select")
     })
 }
 

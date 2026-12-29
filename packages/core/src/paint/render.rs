@@ -848,7 +848,7 @@ fn store_iframe_image(
 ) -> i32 {
     let is_iframe = doc
         .element(node)
-        .is_some_and(|el| el.local_name == local_name!("iframe"));
+        .is_some_and(|el| *doc.tag_name(el) == local_name!("iframe"));
     if !is_iframe {
         return -1;
     }
@@ -1081,7 +1081,7 @@ impl DomHandle {
         if let Ok(mut d) = self.doc.try_borrow_mut() {
             let is_iframe = d
                 .element(node_id)
-                .is_some_and(|el| el.local_name == local_name!("iframe"));
+                .is_some_and(|el| *d.tag_name(el) == local_name!("iframe"));
             if is_iframe {
                 d.clear_iframe_image(node_id);
                 d.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);

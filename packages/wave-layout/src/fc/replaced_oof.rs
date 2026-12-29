@@ -285,7 +285,7 @@ pub(crate) fn control_metadata_of(
     };
     if doc
         .element(id)
-        .is_some_and(|el| &*el.local_name == "select")
+        .is_some_and(|el| &**doc.tag_name(el) == "select")
     {
         let is_listbox = doc
             .element(id)
@@ -314,7 +314,9 @@ pub(crate) fn control_metadata_of(
         meta.aspect_ratio = None;
         return meta;
     }
-    let is_input = doc.element(id).is_some_and(|el| &*el.local_name == "input");
+    let is_input = doc
+        .element(id)
+        .is_some_and(|el| &**doc.tag_name(el) == "input");
     let kind = doc
         .attr(id, &markup5ever::local_name!("type"))
         .filter(|_| is_input)
@@ -375,10 +377,10 @@ fn select_option_labels(doc: &Document, select: NodeId, indent: bool) -> Vec<Str
         let Some(el) = doc.element(id) else {
             continue;
         };
-        if !el.ns.is_html() {
+        if !el.ns().is_html() {
             continue;
         }
-        let name: &str = &el.local_name;
+        let name: &str = doc.tag_name(el);
         if name == "option" {
             let text = doc.text_content(id);
             let is_indented = indent && in_group;

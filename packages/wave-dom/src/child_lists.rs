@@ -411,7 +411,11 @@ impl Document {
         let Some(a) = self.element(node) else {
             return 1;
         };
-        let key = (a.ns, a.local_name.clone(), a.custom_namespace().cloned());
+        let key = (
+            a.ns(),
+            self.tag_name(a).clone(),
+            a.custom_namespace().cloned(),
+        );
         let count = types.entry(key).or_insert(0);
         *count += 1;
         *count

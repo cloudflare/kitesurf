@@ -1070,7 +1070,7 @@ fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str) {
 fn finish_style(doc: &mut Document, node: NodeId) {
     let is_style = doc
         .element(node)
-        .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("style"));
+        .is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("style"));
     if !is_style {
         return;
     }
@@ -1139,7 +1139,7 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
         if links.kind == NodeKind::Element
             && doc
                 .element(id)
-                .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("template"))
+                .is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("template"))
         {
             templates.push(id);
         }
@@ -1318,9 +1318,9 @@ impl TreeSink for WaveTreeSink {
             return;
         };
         if links.kind == NodeKind::Element && !doc.is_xml() {
-            let is_template = doc
-                .element(node.id)
-                .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("template"));
+            let is_template = doc.element(node.id).is_some_and(|el| {
+                el.ns().is_html() && *doc.tag_name(el) == local_name!("template")
+            });
             if is_template
                 && self.root_override.is_none()
                 && doc.scripting()
@@ -1547,13 +1547,14 @@ fn collect_selectedcontents(doc: &Document, select: NodeId) -> Vec<NodeId> {
         let Some(el) = doc.element(id) else {
             continue;
         };
-        let is_html = el.ns.is_html();
-        if is_html && el.local_name == local_name!("selectedcontent") {
+        let is_html = el.ns().is_html();
+        if is_html && *doc.tag_name(el) == local_name!("selectedcontent") {
             targets.push(id);
             continue;
         }
         if is_html
-            && (el.local_name == local_name!("select") || el.local_name == local_name!("option"))
+            && (*doc.tag_name(el) == local_name!("select")
+                || *doc.tag_name(el) == local_name!("option"))
         {
             continue;
         }
@@ -1566,11 +1567,11 @@ pub(crate) fn subtree_contains_selectedcontent(doc: &Document, root: NodeId) -> 
     let Some(root_el) = doc.element(root) else {
         return false;
     };
-    if root_el.ns.is_html() {
-        if root_el.local_name == local_name!("selectedcontent") {
+    if root_el.ns().is_html() {
+        if *doc.tag_name(root_el) == local_name!("selectedcontent") {
             return true;
         }
-        if root_el.local_name == local_name!("select") {
+        if *doc.tag_name(root_el) == local_name!("select") {
             return false;
         }
     }
@@ -1582,11 +1583,11 @@ pub(crate) fn subtree_contains_selectedcontent(doc: &Document, root: NodeId) -> 
             let Some(el) = doc.element(child_id) else {
                 continue;
             };
-            if el.ns.is_html() {
-                if el.local_name == local_name!("selectedcontent") {
+            if el.ns().is_html() {
+                if *doc.tag_name(el) == local_name!("selectedcontent") {
                     return true;
                 }
-                if el.local_name == local_name!("select") {
+                if *doc.tag_name(el) == local_name!("select") {
                     continue;
                 }
             }
@@ -1662,7 +1663,10 @@ mod tests {
     fn find_element(doc: &Document, name: &str) -> Option<NodeId> {
         let mut stack = vec![doc.root()];
         while let Some(id) = stack.pop() {
-            if doc.element(id).is_some_and(|el| &*el.local_name == name) {
+            if doc
+                .element(id)
+                .is_some_and(|el| &**doc.tag_name(el) == name)
+            {
                 return Some(id);
             }
             let mut child = doc.links(id).and_then(|l| l.first_child());
@@ -1881,7 +1885,9 @@ mod tests {
     fn find_by_id(doc: &Document, name: &str, id: &str) -> Option<NodeId> {
         let mut stack = vec![doc.root()];
         while let Some(node) = stack.pop() {
-            if doc.element(node).is_some_and(|el| &*el.local_name == name)
+            if doc
+                .element(node)
+                .is_some_and(|el| &**doc.tag_name(el) == name)
                 && doc.attr(node, &local_name!("id")) == Some(id)
             {
                 return Some(node);
@@ -2182,7 +2188,7 @@ mod tests {
         while let Some(id) = stack.pop() {
             if doc
                 .element(id)
-                .is_some_and(|el| el.local_name == local_name!("option"))
+                .is_some_and(|el| *doc.tag_name(el) == local_name!("option"))
                 && doc
                     .element(id)
                     .is_some_and(|el| el.state().contains(stylo_dom::ElementState::CHECKED))
@@ -2413,7 +2419,7 @@ mod tests {
         while let Some(id) = current {
             if doc
                 .element(id)
-                .is_some_and(|el| el.local_name == local_name!("div"))
+                .is_some_and(|el| *doc.tag_name(el) == local_name!("div"))
             {
                 depth += 1;
             }
@@ -2541,7 +2547,7 @@ mod tests {
             while let Some(child_id) = child {
                 child = doc.prev_sibling(child_id);
                 if let Some(el) = doc.element(child_id) {
-                    tags.push(el.local_name.to_string());
+                    tags.push(doc.tag_name(el).to_string());
                     stack.push(child_id);
                 }
             }

@@ -741,7 +741,7 @@ fn compare_documents(
         if let Some(diff) = mismatch {
             let tag = doc
                 .element(left_node)
-                .map(|el| el.local_name.to_string())
+                .map(|el| doc.tag_name(el).to_string())
                 .unwrap_or_default();
             return Err(format!(
                 "seed {seed}: element {index} <{tag}> primary differs in {diff}\nsheet:\n{sheet}\nchanges:\n{}\nhtml:\n{}",
@@ -754,7 +754,7 @@ fn compare_documents(
                 let diff = first_different_struct(left_style, right_style).unwrap_or("unknown");
                 let tag = doc
                     .element(left_node)
-                    .map(|el| el.local_name.to_string())
+                    .map(|el| doc.tag_name(el).to_string())
                     .unwrap_or_default();
                 return Err(format!(
                     "seed {seed}: element {index} <{tag}> primary differs in {diff}\nsheet:\n{sheet}\nchanges:\n{}\nhtml:\n{}",
@@ -777,7 +777,7 @@ fn compare_documents(
             if let Some(diff) = mismatch {
                 let tag = doc
                     .element(left_node)
-                    .map(|el| el.local_name.to_string())
+                    .map(|el| doc.tag_name(el).to_string())
                     .unwrap_or_default();
                 return Err(format!(
                     "seed {seed}: element {index} <{tag}> {pseudo:?} differs in {diff}\nsheet:\n{sheet}\nchanges:\n{}\nhtml:\n{}",

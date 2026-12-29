@@ -25,7 +25,7 @@ pub(crate) struct NewChildren {
 pub(crate) fn number_before_first(doc: &Document, list: NodeId) -> Option<i32> {
     let is_ol = doc
         .element(list)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "ol");
+        .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "ol");
     if !is_ol {
         return Some(0);
     }

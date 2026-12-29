@@ -24,7 +24,7 @@ use crate::DomHandle;
 
 pub(crate) fn has_local_name(doc: &Document, node: NodeId, name: &str) -> bool {
     doc.element(node)
-        .is_some_and(|element| &*element.local_name == name)
+        .is_some_and(|element| &**doc.tag_name(element) == name)
 }
 
 pub(crate) fn is_body_element(doc: &Document, node: NodeId) -> bool {

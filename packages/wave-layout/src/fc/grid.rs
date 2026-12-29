@@ -5618,8 +5618,13 @@ fn alignment_replaced(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
     }
     let form_control = node
         .node_id
-        .and_then(|n| ctx.doc.and_then(|d| d.element(n)))
-        .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea" | "button" | "select"));
+        .and_then(|n| ctx.doc.and_then(|d| d.element(n).map(|el| (d, el))))
+        .is_some_and(|(d, el)| {
+            matches!(
+                &**d.tag_name(el),
+                "input" | "textarea" | "button" | "select"
+            )
+        });
     !form_control
 }
 

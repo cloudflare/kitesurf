@@ -157,8 +157,8 @@ impl Document {
         let count = u32::try_from(self.elements.len()).unwrap_or(u32::MAX);
         (0..count).any(|index| {
             self.elements.get(index).is_some_and(|el| {
-                el.local_name == meta
-                    && el.ns.is_html()
+                *self.tag_name(el) == meta
+                    && el.ns().is_html()
                     && el
                         .attr(pool, strings, &equiv)
                         .is_some_and(|value| value.eq_ignore_ascii_case("default-style"))
@@ -186,10 +186,10 @@ impl Document {
                 if !titled {
                     return false;
                 }
-                if el.local_name == style {
+                if *self.tag_name(el) == style {
                     return true;
                 }
-                el.local_name == link
+                *self.tag_name(el) == link
                     && el.attr(pool, strings, &rel).is_some_and(|value| {
                         value
                             .split_ascii_whitespace()

@@ -513,7 +513,7 @@ struct SvgChanges {
 
 fn is_form_control(dom: &Document, node: NodeId) -> bool {
     dom.element(node)
-        .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea" | "select"))
+        .is_some_and(|el| matches!(&**dom.tag_name(el), "input" | "textarea" | "select"))
 }
 
 struct DeliveryHandler {
@@ -1142,12 +1142,12 @@ impl WaveDoc {
             };
             // What an inline SVG holds has no boxes, and only shows in the snapshot of its root.
             // `svgs` has those that changed.
-            if el.ns.is_svg() && inline_svg_root(&self.dom, id).is_some_and(|root| root != id) {
+            if el.ns().is_svg() && inline_svg_root(&self.dom, id).is_some_and(|root| root != id) {
                 continue;
             }
-            let may_have_part = el.ns.is_html()
-                && (el.local_name == local_name!("select")
-                    || el.local_name == local_name!("input"));
+            let may_have_part = el.ns().is_html()
+                && (*self.dom.tag_name(el) == local_name!("select")
+                    || *self.dom.tag_name(el) == local_name!("input"));
             let unstored_part = may_have_part && self.dom.has_unstored_part(id);
             let Some(wrapper) = self.dom.stylo_data(id) else {
                 continue;
@@ -1536,7 +1536,7 @@ impl WaveDoc {
                     return None;
                 }
                 let el = self.dom.element(id)?;
-                if !(el.ns.is_html() && &*el.local_name == "img") {
+                if !(el.ns().is_html() && &**self.dom.tag_name(el) == "img") {
                     return None;
                 }
                 let has_srcset = self.dom.attr(id, &local_name!("srcset")).is_some();
@@ -1545,9 +1545,9 @@ impl WaveDoc {
                     .links(id)
                     .and_then(|links| links.parent)
                     .is_some_and(|parent| {
-                        self.dom
-                            .element(parent)
-                            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "picture")
+                        self.dom.element(parent).is_some_and(|el| {
+                            el.ns().is_html() && &**self.dom.tag_name(el) == "picture"
+                        })
                     });
                 (has_srcset || in_picture).then_some(id)
             })
@@ -1724,7 +1724,7 @@ impl WaveDoc {
             let is_image = self
                 .dom
                 .element(id)
-                .is_some_and(|el| el.ns.is_svg() && &*el.local_name == "image");
+                .is_some_and(|el| el.ns().is_svg() && &**self.dom.tag_name(el) == "image");
             if !is_image {
                 continue;
             }
@@ -1750,7 +1750,7 @@ impl WaveDoc {
         let is_img = self
             .dom
             .element(node)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "img");
+            .is_some_and(|el| el.ns().is_html() && &**self.dom.tag_name(el) == "img");
         if !is_img {
             return;
         }
@@ -1880,7 +1880,7 @@ impl WaveDoc {
         let is_picture = self
             .dom
             .element(parent)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "picture");
+            .is_some_and(|el| el.ns().is_html() && &**self.dom.tag_name(el) == "picture");
         if !is_picture {
             return;
         }
@@ -1890,7 +1890,7 @@ impl WaveDoc {
             let is_img = self
                 .dom
                 .element(id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "img");
+                .is_some_and(|el| el.ns().is_html() && &**self.dom.tag_name(el) == "img");
             if is_img {
                 self.load_image_for_node(id);
                 return;
@@ -2005,7 +2005,7 @@ impl WaveDoc {
         let is_picture = self
             .dom
             .element(parent)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "picture");
+            .is_some_and(|el| el.ns().is_html() && &**self.dom.tag_name(el) == "picture");
         if !is_picture {
             return None;
         }
@@ -2018,7 +2018,7 @@ impl WaveDoc {
             let is_source = self
                 .dom
                 .element(id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "source");
+                .is_some_and(|el| el.ns().is_html() && &**self.dom.tag_name(el) == "source");
             if !is_source {
                 continue;
             }
@@ -2482,7 +2482,8 @@ impl WaveDoc {
     /// an SVG that borrows from one reads its elements.
     fn is_svg_shown(&self, root: NodeId) -> bool {
         let element = self.dom.element(root);
-        let is_svg = element.is_some_and(|el| el.ns.is_svg() && &*el.local_name == "svg");
+        let is_svg =
+            element.is_some_and(|el| el.ns().is_svg() && &**self.dom.tag_name(el) == "svg");
         let style = self.dom.primary_styles(root);
         is_svg && style.is_some_and(|style| !style.get_box().get_display().is_none())
     }
@@ -2544,7 +2545,7 @@ impl WaveDoc {
             // This flush clears the marks of `style_dirty`, while those of `mutated` stay until
             // the next layout.
             for &(node, _) in restyled {
-                if self.dom.element(node).is_some_and(|el| el.ns.is_svg())
+                if self.dom.element(node).is_some_and(|el| el.ns().is_svg())
                     && inline_svg_root(&self.dom, node).is_some()
                 {
                     self.svg_changes.insert(node);
@@ -3038,12 +3039,12 @@ impl WaveDoc {
             let Some(element) = self.dom.element(node) else {
                 continue;
             };
-            if element.ns.is_html() && &*element.local_name == "link" {
+            if element.ns().is_html() && &**self.dom.tag_name(element) == "link" {
                 self.scan_link_node(node);
-            } else if element.ns.is_html() && &*element.local_name == "img" {
+            } else if element.ns().is_html() && &**self.dom.tag_name(element) == "img" {
                 self.scan_img_node(node);
-            } else if element.ns.is_svg()
-                && &*element.local_name == "svg"
+            } else if element.ns().is_svg()
+                && &**self.dom.tag_name(element) == "svg"
                 && is_inline_svg_root(&self.dom, node)
             {
                 self.request_svg_images(node);
@@ -3057,7 +3058,7 @@ impl WaveDoc {
         let Some(el) = self.dom.element(node) else {
             return false;
         };
-        if !(el.ns.is_html() && &*el.local_name == "link") {
+        if !(el.ns().is_html() && &**self.dom.tag_name(el) == "link") {
             return false;
         }
         if !self.dom.is_in_document(node) {
@@ -3196,10 +3197,13 @@ impl WaveDoc {
         let mut saw_svg_non_latin = false;
         while let Some((id, ancestor_svg)) = stack.pop() {
             let children = self.child_nodes(id);
-            let tag = self
-                .dom
-                .element(id)
-                .map(|el| (el.ns.is_html(), el.ns.is_svg(), el.local_name.clone()));
+            let tag = self.dom.element(id).map(|el| {
+                (
+                    el.ns().is_html(),
+                    el.ns().is_svg(),
+                    self.dom.tag_name(el).clone(),
+                )
+            });
             let in_svg = ancestor_svg || tag.as_ref().is_some_and(|(_, svg, _)| *svg);
             if self
                 .dom
@@ -3246,7 +3250,7 @@ impl WaveDoc {
     fn has_svg_ancestor(&self, node: NodeId) -> bool {
         let mut current = self.dom.links(node).and_then(|links| links.parent);
         while let Some(id) = current {
-            if self.dom.element(id).is_some_and(|el| el.ns.is_svg()) {
+            if self.dom.element(id).is_some_and(|el| el.ns().is_svg()) {
                 return true;
             }
             current = self.dom.links(id).and_then(|links| links.parent);
@@ -3286,7 +3290,7 @@ impl WaveDoc {
         let Some(el) = self.dom.element(node) else {
             return;
         };
-        if !(el.ns.is_html() && &*el.local_name == "link") {
+        if !(el.ns().is_html() && &**self.dom.tag_name(el) == "link") {
             return;
         }
         if !self.link_wants_stylesheet(node) {
@@ -3620,7 +3624,7 @@ impl WaveDoc {
             let is_img = self
                 .dom
                 .element(node)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "img");
+                .is_some_and(|el| el.ns().is_html() && &**self.dom.tag_name(el) == "img");
             if !is_img {
                 continue;
             }
@@ -3808,7 +3812,7 @@ fn svg_may_be_referenced(dom: &Document, root: NodeId) -> bool {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         if let Some(el) = dom.element(id) {
-            let name = &*el.local_name;
+            let name = &**dom.tag_name(el);
             if TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag)) {
                 return true;
             }
@@ -4762,9 +4766,9 @@ fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
 /// element is in the document takes a climb to the root.
 fn may_load(dom: &Document, id: NodeId) -> bool {
     dom.element(id).is_some_and(|element| {
-        let name = &*element.local_name;
-        (element.ns.is_html() && matches!(name, "link" | "img"))
-            || (element.ns.is_svg() && name == "svg")
+        let name = dom.tag_name(element);
+        (element.ns().is_html() && matches!(&**name, "link" | "img"))
+            || (element.ns().is_svg() && &**name == "svg")
     })
 }
 

@@ -28,7 +28,7 @@ impl Builder<'_> {
             .get(id)
             .and_then(|node| node.node_id)
             .and_then(|node| self.doc.element(node))
-            .is_some_and(|el| &*el.local_name == "br")
+            .is_some_and(|el| &**self.doc.tag_name(el) == "br")
     }
 
     fn is_ruby_br_host(&self, id: BoxId) -> bool {
@@ -36,7 +36,7 @@ impl Builder<'_> {
             .get(id)
             .and_then(|node| node.node_id)
             .and_then(|node| self.doc.element(node))
-            .is_some_and(|el| matches!(&*el.local_name, "rb" | "rbc" | "rt" | "rtc"))
+            .is_some_and(|el| matches!(&**self.doc.tag_name(el), "rb" | "rbc" | "rt" | "rtc"))
     }
 
     fn replace_ruby_br(&mut self, child: BoxId) -> BoxId {

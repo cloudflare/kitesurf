@@ -128,11 +128,12 @@ fn the_caller_picks_the_scanner_not_the_text() {
 }
 
 fn element_local(doc: &Document, id: NodeId) -> Option<&str> {
-    doc.element(id).map(|element| &*element.local_name)
+    doc.element(id).map(|element| &**doc.tag_name(element))
 }
 
 fn element_is_html_ns(doc: &Document, id: NodeId) -> bool {
-    doc.element(id).is_some_and(|element| element.ns.is_html())
+    doc.element(id)
+        .is_some_and(|element| element.ns().is_html())
 }
 
 fn has_ancestor_in(doc: &Document, id: NodeId, names: &[&str]) -> bool {

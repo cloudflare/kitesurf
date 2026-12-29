@@ -32,7 +32,7 @@ fn element_names(dom: &DomHandle) -> Vec<String> {
                 .element_namespace(id)
                 .map(|ns| ns.to_string())
                 .unwrap_or_default();
-            names.push(format!("{prefix}{{{namespace}}}{}", data.local_name));
+            names.push(format!("{prefix}{{{namespace}}}{}", doc.tag_name(data)));
         }
         pending.extend(doc.children(id).into_iter().rev());
     }

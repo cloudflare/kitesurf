@@ -1378,7 +1378,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let (raw_style, space) = content_sized.as_deref().map_or((raw_style, space), |own| (&own.0, &own.1));
     let limited = ctx.own_limits(table_id, raw_style, space);
     let raw_style = limited.as_deref().unwrap_or(raw_style);
-    let is_root = ctx.boxes.root() == Some(box_id) || table.parent.is_none() || table.node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id))).is_some_and(|el| &*el.local_name == "html");
+    let is_root = ctx.boxes.root() == Some(box_id) || table.parent.is_none() || table.node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id).map(|el| (d, el)))).is_some_and(|(d, el)| &**d.tag_name(el) == "html");
     let (table_mode, table_dir) = if is_root {
         crate::fc::block::root_effective_mode_dir(ctx, box_id, raw_style)
     } else {

@@ -127,10 +127,10 @@ impl Document {
         let Some(el) = self.element(node) else {
             return false;
         };
-        if !el.ns.is_html() {
+        if !el.ns().is_html() {
             return false;
         }
-        if el.local_name == local_name!("bdi") {
+        if *self.tag_name(el) == local_name!("bdi") {
             return true;
         }
         let dir = local_name!("dir");

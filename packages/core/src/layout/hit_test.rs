@@ -192,10 +192,10 @@ fn clip_shape_contains(shape: &ClipShape, transform: Affine, point: Point) -> bo
 
 fn clip_shape_path(doc: &Document, node: NodeId) -> Option<ClipShape> {
     let elem = doc.element(node)?;
-    if !elem.ns.is_svg() {
+    if !elem.ns().is_svg() {
         return None;
     }
-    let name = &*elem.local_name;
+    let name = &**doc.tag_name(elem);
     if name.eq_ignore_ascii_case("rect") {
         let x = svg_number(doc, node, "x").unwrap_or(0.0);
         let y = svg_number(doc, node, "y").unwrap_or(0.0);
@@ -254,7 +254,7 @@ fn clip_path_contains(
         return None;
     }
     let elem = doc.element(clip_node)?;
-    if !elem.ns.is_svg() || !(&*elem.local_name).eq_ignore_ascii_case("clipPath") {
+    if !elem.ns().is_svg() || !(&**doc.tag_name(elem)).eq_ignore_ascii_case("clipPath") {
         return None;
     }
     let object_bbox = svg_attr(doc, clip_node, "clipPathUnits")
@@ -274,7 +274,7 @@ fn clip_path_contains(
         let Some(child) = doc.element(child_id) else {
             continue;
         };
-        let name = &*child.local_name;
+        let name = &**doc.tag_name(child);
         if name.eq_ignore_ascii_case("title")
             || name.eq_ignore_ascii_case("desc")
             || name.eq_ignore_ascii_case("metadata")

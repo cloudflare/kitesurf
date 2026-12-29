@@ -292,7 +292,10 @@ fn report_error(doc: &mut Document, message: &str) {
         .children(document)
         .into_iter()
         .find(|&id| doc.element(id).is_some());
-    let own_root = root.filter(|&id| doc.element(id).is_some_and(|el| el.ns != NamespaceId::Svg));
+    let own_root = root.filter(|&id| {
+        doc.element(id)
+            .is_some_and(|el| el.ns() != NamespaceId::Svg)
+    });
     if let Some(parent) = own_root {
         match doc.children(parent).first() {
             Some(&first) => doc.insert_before(first, error),

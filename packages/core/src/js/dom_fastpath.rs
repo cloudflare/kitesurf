@@ -321,7 +321,7 @@ fn is_special(nid: u32) -> bool {
 // Element.getAttribute, only an HTML element lowercases the name.
 fn attr_lookup(doc: &Document, nid: NodeId, name: &str) -> Option<Option<String>> {
     let data = doc.element(nid)?;
-    let html = data.ns.is_html();
+    let html = data.ns().is_html();
     let pool = doc.attr_pool();
     let attrs = pool.attrs(data);
     for (index, a) in attrs.iter().enumerate() {
@@ -373,9 +373,9 @@ const NODE_NAME_BUF: usize = 64;
 // buffer and HTML uppercases it in place; longer or wider names allocate.
 fn node_name(doc: &Document, nid: NodeId) -> Option<JsString> {
     let data = doc.element(nid)?;
-    let local = &*data.local_name;
+    let local: &str = doc.tag_name(data);
     let prefix = data.prefix().map(|p| &**p);
-    let html = data.ns.is_html();
+    let html = data.ns().is_html();
     let len = prefix.map_or(0, |p| p.len() + 1) + local.len();
     if len <= NODE_NAME_BUF && local.is_ascii() && prefix.is_none_or(str::is_ascii) {
         let mut buf = [0u8; NODE_NAME_BUF];

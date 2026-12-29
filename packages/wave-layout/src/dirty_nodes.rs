@@ -42,7 +42,10 @@ impl<'a> DirtyNodes<'a> {
             .copied()
             .filter(|&node| {
                 self.doc.element(node).is_some_and(|element| {
-                    matches!(&*element.local_name, "input" | "textarea" | "select")
+                    matches!(
+                        &**self.doc.tag_name(element),
+                        "input" | "textarea" | "select"
+                    )
                 })
             })
             .collect();

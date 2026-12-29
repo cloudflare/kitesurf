@@ -171,7 +171,7 @@ impl<'a> Reader<'a> {
             if is_hidden {
                 continue;
             }
-            let shows = shows_text_element(element);
+            let shows = shows_text_element(dom, element);
             let reads = shows && self.read_element_of(id, element, None, false);
             let child_no_text = no_text || !shows;
             if let Some(shadow) = element.shadow_root() {
@@ -200,7 +200,7 @@ impl<'a> Reader<'a> {
         old: Option<&ElementStyles>,
         read_new_texts: bool,
     ) -> bool {
-        if !shows_text_element(element) {
+        if !shows_text_element(self.dom, element) {
             return false;
         }
         let dom = self.dom;

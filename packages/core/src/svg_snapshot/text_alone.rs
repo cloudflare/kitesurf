@@ -35,13 +35,13 @@ pub(crate) struct TextSource {
 pub(crate) fn svg_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
     let parent = doc.links(node)?.parent?;
     doc.element(parent)
-        .is_some_and(|element| element.ns.is_svg())
+        .is_some_and(|element| element.ns().is_svg())
         .then_some(parent)
 }
 
 fn is_svg_element(doc: &Document, node: NodeId, name: &str) -> bool {
     doc.element(node)
-        .is_some_and(|element| element.ns.is_svg() && &*element.local_name == name)
+        .is_some_and(|element| element.ns().is_svg() && &**doc.tag_name(element) == name)
 }
 
 fn elements_named(doc: &Document, root: NodeId, name: &str) -> Vec<NodeId> {
