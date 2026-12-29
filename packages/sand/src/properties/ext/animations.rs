@@ -64,6 +64,8 @@ static DIRECTION: Syntax = list(&Syntax::Keywords(&[
 static DURATION_ITEM: Syntax =
     Syntax::OneOf(&[Syntax::Map(&AUTO, auto_duration), Syntax::Time { min: 0.0 }]);
 static DURATION: Syntax = list(&DURATION_ITEM);
+static TRANSITION_DURATION_ITEM: Syntax = Syntax::Time { min: 0.0 };
+static TRANSITION_DURATION: Syntax = list(&TRANSITION_DURATION_ITEM);
 static FILL_MODE: Syntax = list(&Syntax::Keywords(&[
     "none",
     "forwards",
@@ -156,7 +158,7 @@ pub static ROWS: &[ExtRow] = rows! {
     AnimationTimingFunction => "ease", TIMING_FUNCTIONS;
     TransitionBehavior => "normal", BEHAVIOR;
     TransitionDelay => "0s", DELAY;
-    TransitionDuration => "0s", DURATION;
+    TransitionDuration => "0s", TRANSITION_DURATION;
     TransitionProperty => "all", PROPERTY;
     TransitionTimingFunction => "ease", TIMING_FUNCTIONS;
     ViewTransitionClass => "none", CLASS;
@@ -650,7 +652,7 @@ mod tests {
             (TransitionDelay, "500ms 0.5s", None),
             (TransitionDuration, "500ms", Some("0.5s")),
             (TransitionDuration, "1s, 0s", Some("1s, 0s")),
-            (TransitionDuration, "auto", Some("0s")),
+            (TransitionDuration, "auto", None),
             (TransitionDuration, "-500ms", None),
             (TransitionDuration, "infinite", None),
             (TransitionProperty, "none", Some("none")),
