@@ -17,6 +17,19 @@ use crate::computed::{StylePool, WritingMode};
 static ALTERNATE: Syntax = Syntax::Keywords(&["alternate"]);
 static OVERSCROLL_BEHAVIOR: Syntax = Syntax::Keywords(&["auto", "contain", "none"]);
 static OVER_UNDER: Syntax = Syntax::Keywords(&["over", "under"]);
+// Stylo TextAutospace bitflags: mixed keywords in any order, serialized in
+// flag order, with insert and replace mutually exclusive.
+static TEXT_AUTOSPACE: FlagSpec = FlagSpec::new(
+    &[
+        "ideograph-alpha",
+        "ideograph-numeric",
+        "punctuation",
+        "insert",
+        "replace",
+    ],
+    FlagOutput::SpaceList,
+)
+.groups(&[0b11000]);
 // Stylo TextEmphasisPosition: exactly one of over or under, optional left;
 // right is removed because it is the default horizontal side.
 static TEXT_EMPHASIS_POSITION: FlagSpec =
@@ -298,7 +311,10 @@ pub static ROWS: &[ExtRow] = rows! {
     TextAlignAll => "start", Syntax::Keywords(&[
         "start", "end", "left", "right", "center", "justify", "match-parent",
     ]);
-    TextAutospace => "no-autospace", Syntax::Keywords(&["no-autospace", "normal"]);
+    TextAutospace => "normal", Syntax::OneOf(&[
+        Syntax::Keywords(&["normal", "auto", "no-autospace"]),
+        Syntax::FlagSet(&TEXT_AUTOSPACE),
+    ]);
     TextCombineUpright => "none", NONE_ALL;
     TextDecorationInset => "0px", TEXT_DECORATION_INSET;
     TextDecorationSkipInk => "auto", Syntax::Keywords(&["auto", "none", "all"]);
@@ -440,14 +456,35 @@ mod tests {
             (PropertyId::TextAlignAll, "auto", None),
             (PropertyId::TextAlignAll, "10px", None),
             (PropertyId::TextAutospace, "normal", Some("normal")),
+            (PropertyId::TextAutospace, "auto", Some("auto")),
             (
                 PropertyId::TextAutospace,
                 "no-autospace",
                 Some("no-autospace"),
             ),
-            (PropertyId::TextAutospace, "auto", None),
-            (PropertyId::TextAutospace, "ideograph-alpha", None),
-            (PropertyId::TextAutospace, "punctuation insert", None),
+            (
+                PropertyId::TextAutospace,
+                "punctuation ideograph-alpha",
+                Some("ideograph-alpha punctuation"),
+            ),
+            (
+                PropertyId::TextAutospace,
+                "insert ideograph-alpha",
+                Some("ideograph-alpha insert"),
+            ),
+            (
+                PropertyId::TextAutospace,
+                "punctuation insert",
+                Some("punctuation insert"),
+            ),
+            (
+                PropertyId::TextAutospace,
+                "ideograph-alpha ideograph-numeric replace",
+                Some("ideograph-alpha ideograph-numeric replace"),
+            ),
+            (PropertyId::TextAutospace, "insert punctuation normal", None),
+            (PropertyId::TextAutospace, "punctuation punctuation", None),
+            (PropertyId::TextAutospace, "insert replace", None),
             (PropertyId::TextBoxEdge, "auto", Some("auto")),
             (PropertyId::TextBoxEdge, "text", Some("text")),
             (PropertyId::TextBoxEdge, "TEXT", Some("text")),
