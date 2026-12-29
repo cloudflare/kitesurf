@@ -267,6 +267,8 @@ pub struct RegisteredFont {
     has_variable_wght: bool,
     has_trusted_box: bool,
     active: bool,
+    /// `unicode-range` accepts and the face draws every ASCII graphic byte.
+    covers_ascii_graphic: bool,
 }
 
 impl RegisteredFont {
@@ -590,6 +592,8 @@ impl FontRegistry {
                     (stretch, stretch)
                 }
             };
+            let covers_ascii_graphic =
+                covers_all_ascii_graphic(ascii_coverage_mask(&font), &unicode_ranges);
             let index = start + face_index as usize;
             ids.push(FontId::from_index(index as u32).ok_or(FontError::TooManyFonts)?);
             new_fonts.push(RegisteredFont {
@@ -608,6 +612,7 @@ impl FontRegistry {
                 has_variable_wght,
                 has_trusted_box: false,
                 active: true,
+                covers_ascii_graphic,
             });
         }
         self.active_count += new_fonts.len();
@@ -756,6 +761,8 @@ impl FontRegistry {
         let Some(face) = self.fonts.get_mut(index) else {
             return false;
         };
+        face.covers_ascii_graphic =
+            covers_all_ascii_graphic(ascii_coverage_mask(&font), &face.unicode_ranges);
         face.blob = sfnt;
         face.face_index = face_index;
         face.tables = OnceLock::new();
@@ -1471,9 +1478,11 @@ impl FontRegistry {
         let Some(face) = self.active_font(id) else {
             return false;
         };
-        text.bytes()
-            .filter(u8::is_ascii_graphic)
-            .all(|byte| face.accepts(char::from(byte)) && face.covers_ascii(u32::from(byte)))
+        face.covers_ascii_graphic
+            || text
+                .bytes()
+                .filter(u8::is_ascii_graphic)
+                .all(|byte| face.accepts(char::from(byte)) && face.covers_ascii(u32::from(byte)))
     }
 
     fn best_across_registered(
@@ -1611,6 +1620,18 @@ fn ascii_coverage_mask(font: &FontRef<'_>) -> [u64; 2] {
         }
     }
     mask
+}
+
+/// Whether the mask and `unicode-range` cover every ASCII graphic byte.
+fn covers_all_ascii_graphic(mask: [u64; 2], unicode_ranges: &[(u32, u32)]) -> bool {
+    (b'!'..=b'~').all(|byte| {
+        let code = u32::from(byte);
+        mask[(code >> 6) as usize] & (1u64 << (code & 63)) != 0
+            && (unicode_ranges.is_empty()
+                || unicode_ranges
+                    .iter()
+                    .any(|&(start, end)| start <= code && code <= end))
+    })
 }
 
 fn read_base128_u32(bytes: &[u8], offset: &mut usize) -> Result<u32, FontError> {

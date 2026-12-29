@@ -36,12 +36,25 @@ const EMPTY: Slot = Slot {
 };
 
 /// Direct-mapped cache of font lookups, valid for one state of the registry.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FontChoices {
     generation: u32,
     fonts: usize,
     /// Empty until the first lookup, then `SLOTS` long.
     slots: Vec<Slot>,
+    /// The answer given last, so a repeated piece skips the hash and the probe.
+    last: Slot,
+}
+
+impl Default for FontChoices {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            fonts: 0,
+            slots: Vec::new(),
+            last: EMPTY,
+        }
+    }
 }
 
 impl FontChoices {
@@ -52,7 +65,19 @@ impl FontChoices {
             self.generation = fonts.generation();
             self.fonts = fonts.len();
             self.slots.clear();
+            self.last = EMPTY;
         }
+    }
+
+    /// Whether `self.last` holds the answer for this key and text.
+    #[inline]
+    fn is_last(&self, font_key: u64, text: &str, lang: &str, lens: u16) -> bool {
+        let last = &self.last;
+        last.key != 0
+            && last.font_key == font_key
+            && last.lens == lens
+            && &last.text[..text.len()] == text.as_bytes()
+            && &last.lang[..lang.len()] == lang.as_bytes()
     }
 
     /// The font and weight for `text` in a style whose font selection hashes to `font_key`.
@@ -69,13 +94,17 @@ impl FontChoices {
         if text.len() > INLINE_TEXT_BYTES || lang.len() > INLINE_LANG_BYTES {
             return resolve();
         }
+        let lens = text.len() as u16 | ((lang.len() as u16) << 8);
+        if self.is_last(font_key, text, lang, lens) {
+            return FontId::from_index(self.last.font).map(|font| (font, self.last.weight));
+        }
         if self.slots.is_empty() {
             self.slots.resize(SLOTS, EMPTY);
         }
         // Zero marks an empty slot.
         let key = lookup_key(font_key, text, language) | 1;
-        let lens = text.len() as u16 | ((lang.len() as u16) << 8);
-        let slot = &mut self.slots[(key >> 1) as usize & (SLOTS - 1)];
+        let index = (key >> 1) as usize & (SLOTS - 1);
+        let slot = self.slots[index];
         if slot.key != key
             || slot.font_key != font_key
             || slot.lens != lens
@@ -85,7 +114,7 @@ impl FontChoices {
             let found = resolve();
             let (font, weight) =
                 found.map_or((NO_FONT, 0.0), |(font, weight)| (font.index(), weight));
-            *slot = Slot {
+            let mut entry = Slot {
                 key,
                 font_key,
                 text: [0; INLINE_TEXT_BYTES],
@@ -94,10 +123,13 @@ impl FontChoices {
                 font,
                 weight,
             };
-            slot.text[..text.len()].copy_from_slice(text.as_bytes());
-            slot.lang[..lang.len()].copy_from_slice(lang.as_bytes());
+            entry.text[..text.len()].copy_from_slice(text.as_bytes());
+            entry.lang[..lang.len()].copy_from_slice(lang.as_bytes());
+            self.slots[index] = entry;
+            self.last = entry;
             return found;
         }
+        self.last = slot;
         FontId::from_index(slot.font).map(|font| (font, slot.weight))
     }
 }
@@ -105,15 +137,19 @@ impl FontChoices {
 /// 64-bit FNV-1a over the text and language, starting from `font_key`. The usual hasher keeps
 /// only 32 bits on wasm32, too few for a key that is not compared with its source.
 fn lookup_key(font_key: u64, text: &str, language: Option<&str>) -> u64 {
-    // No UTF-8 string contains 0xff, so it separates the two.
-    let language = language.map_or(&[][..], str::as_bytes);
-    let language = if language.len() > crate::fonts::LANGUAGE_TAG_BUF_BYTES {
-        &[][..]
-    } else {
-        language
+    let text = text.as_bytes();
+    let language = match language {
+        Some(tag) if tag.len() <= crate::fonts::LANGUAGE_TAG_BUF_BYTES => tag.as_bytes(),
+        _ => &[][..],
     };
-    let bytes = text.as_bytes().iter().chain(&[0xff]).chain(language);
-    fnv1a(font_key, bytes.copied())
+    // A one-byte text is its own id, which is what most pieces are.
+    if let ([byte], []) = (text, language) {
+        return (font_key ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // No UTF-8 string contains 0xff, so it separates the two.
+    let mut hash = fnv1a(font_key, text.iter().copied());
+    hash = fnv1a(hash, [0xff].into_iter());
+    fnv1a(hash, language.iter().copied())
 }
 
 /// Continue a 64-bit FNV-1a hash with `bytes`.
@@ -138,6 +174,24 @@ mod tests {
         assert_eq!(again.map(|(font, _)| font.index()), Some(0));
         let other = choices.get_or_resolve(1, "a", Some("zh-Hant-TW"), || None);
         assert!(other.is_none());
+    }
+
+    #[test]
+    fn repeated_style_and_text_reuses_the_last_answer() {
+        let mut choices = FontChoices::default();
+        let first = choices.get_or_resolve(1, "w", None, || {
+            Some((FontId::from_index(2).expect("id"), 400.0))
+        });
+        let again = choices.get_or_resolve(1, "w", None, || panic!("not reused"));
+        assert_eq!(
+            again.map(|(font, weight)| (font.index(), weight)),
+            first.map(|(font, weight)| (font.index(), weight))
+        );
+        assert!(choices.get_or_resolve(2, "w", None, || None).is_none());
+        assert!(choices.get_or_resolve(1, "x", None, || None).is_none());
+        assert!(choices
+            .get_or_resolve(1, "w", Some("fr"), || None)
+            .is_none());
     }
 
     #[test]
