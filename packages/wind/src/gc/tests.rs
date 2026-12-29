@@ -4,8 +4,18 @@
 
 //! Unit tests for rooting, mark-sweep, ephemerons, weak refs, and gray graphs.
 
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use super::weak::take_ephemeron_visits;
+use super::{RootScope, collect};
 use crate::heap::{
+    ClosureData, ElementsKind, FinalizationRegistration, FinalizationRegistryData, Heap, ObjHeader,
+    ObjectKind, Phase, PromiseData, Reaction, SlabClass, SparseElements, UpvalueCell, WeakMapData,
+    WeakRefData, PAGE_GRANULES,
 };
+use crate::heap::promise::Reactions;
 use crate::host::{HostHandle, HostHooks, NoopHostHooks};
 use crate::value::{ObjectId, SymbolId, Value};
 
@@ -30,6 +40,7 @@ fn alloc_plain(scope: &mut RootScope<'_>) -> ObjectId {
 fn alloc_map(scope: &mut RootScope<'_>, entries: &[(Value, Value)]) -> ObjectId {
     let raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
         entries: entries.iter().copied().collect(),
+        ..WeakMapData::default()
     });
     let mut header = ObjHeader::new(ObjectKind::WeakMap);
     header.payload = u64::from(raw);
@@ -123,8 +134,12 @@ fn strings_symbols_bigints_closures_and_upvalues_are_swept_and_marked() {
     let bigint = heap.alloc_bigint(crate::bigint::BigInt::from(7));
     heap.roots.push(Value::from_bigint(bigint));
     let upvalue_string = heap.alloc_latin1(b"captured");
+    let upvalue = heap.alloc_upvalue(UpvalueCell::closed(Value::from_string(upvalue_string)));
+    let upvalues = heap.upval_lists.alloc_slice(&[upvalue]);
     let closure_index = heap.closures.alloc_raw(ClosureData {
         env: None,
+        upvalues,
+        home: None,
     });
     let mut header = heap.header(closure);
     header.payload = u64::from(closure_index);
@@ -163,6 +178,10 @@ fn weak_map_ephemeron_keeps_value_only_while_key_is_marked() {
         let mut scope = RootScope::new(&mut heap);
         let key = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let value = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let map = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key), Value::from_object(value))],
+        );
         (map, key, value)
     };
     let mut hooks = NoopHostHooks;
@@ -176,6 +195,10 @@ fn weak_map_ephemeron_keeps_value_only_while_key_is_marked() {
         let mut scope = RootScope::new(&mut heap);
         let key = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let value = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let map = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key), Value::from_object(value))],
+        );
         (map, key, value)
     };
     let roots = [Value::from_object(map), Value::from_object(key)];
@@ -218,9 +241,12 @@ fn weak_ref_clears_dead_target_and_respects_keep_during_job() {
 }
 
 #[test]
+fn finalization_registry_queues_once_clears_dead_tokens_and_drops_dead_jobs() {
     let mut heap = Heap::new();
+    let (registry, target, token, held) = {
         let mut scope = RootScope::new(&mut heap);
         let target = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let token = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let held = scope.heap_mut().alloc_latin1(b"held");
         scope.root_val(Value::from_string(held));
         let raw = scope
@@ -230,18 +256,37 @@ fn weak_ref_clears_dead_target_and_respects_keep_during_job() {
                 registrations: vec![FinalizationRegistration {
                     target: Value::from_object(target),
                     held: Value::from_string(held),
+                    unregister_token: Value::from_object(token),
                 }],
+                ..FinalizationRegistryData::default()
             });
         let mut header = ObjHeader::new(ObjectKind::FinalizationRegistry);
         header.payload = u64::from(raw);
         let registry = alloc_rooted(&mut scope, SlabClass::Class0, header);
+        (registry, target, token, held)
     };
     let mut hooks = NoopHostHooks;
+    let roots = [Value::from_object(registry)];
+    collect(&mut heap, &roots, &mut hooks);
     assert!(!heap.is_live(target));
+    assert!(!heap.is_live(token));
+    assert_eq!(heap.pending_finalizations, roots);
+    let raw = heap.header(registry).payload as u32;
+    let cell = heap
+        .finalization_registries
+        .get_raw(raw)
+        .map(|r| r.ready[0]);
     assert_eq!(
+        cell.map(|c| (c.target, c.unregister_token)),
+        Some((Value::UNDEFINED, Value::UNDEFINED))
     );
+    let stats = collect(&mut heap, &roots, &mut hooks);
     assert_eq!(stats.strings_freed, 0);
     assert!(heap.strings.get(held).is_some());
+    assert_eq!(heap.pending_finalizations, roots);
+    let stats = collect(&mut heap, &[], &mut hooks);
+    assert!(!heap.is_live(registry));
+    assert!(heap.pending_finalizations.is_empty());
     assert_eq!(stats.strings_freed, 1);
 }
 
@@ -337,17 +382,35 @@ fn gray_graph_exports_unrooted_cycle_edges_and_host_handles() {
 #[test]
 fn promise_data_values_are_traced() {
     let mut heap = Heap::new();
+    let (roots, reaction, result) = {
         let mut scope = RootScope::new(&mut heap);
         let reaction = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let result = scope.heap_mut().alloc_latin1(b"promise-result");
         scope.root_val(Value::from_string(result));
+        let mut reactions = Reactions::default();
+        reactions.push(Reaction::Adopt(reaction));
+        let phases = [
+            Phase::Fulfilled(Value::from_string(result)),
+            Phase::Pending(reactions),
+        ];
+        let roots = phases.map(|phase| {
+            let raw = scope.heap_mut().promises.alloc_raw(PromiseData {
+                phase,
+                ..PromiseData::default()
+            });
+            let mut header = ObjHeader::new(ObjectKind::Promise);
+            header.payload = u64::from(raw);
+            Value::from_object(alloc_rooted(&mut scope, SlabClass::Class1, header))
         });
+        (roots, reaction, result)
     };
     let mut hooks = NoopHostHooks;
+    collect(&mut heap, &roots, &mut hooks);
     assert!(heap.strings.get(result).is_some());
     assert!(heap.is_live(reaction));
     let stats = collect(&mut heap, &[], &mut hooks);
     assert!(stats.strings_freed >= 1);
+    assert!(stats.objects_freed >= 3);
 }
 
 #[test]
@@ -362,17 +425,34 @@ fn allocs_since_gc_resets_after_collection() {
     }
     let mut hooks = NoopHostHooks;
     collect(&mut heap, &[], &mut hooks);
+    assert_eq!(heap.allocs_since_gc(), [0; 5]);
 }
 
 #[cfg(feature = "gc_zeal")]
 #[test]
 fn unrooted_handle_is_poisoned_by_gc_zeal_allocation() {
     let mut heap = Heap::new();
+    let mut outer = RootScope::new(&mut heap);
+    // Keep two Class2 objects rooted on page 1 so freeing `stale` leaves the page non-empty
+    // and keeps the final allocation on an odd count (eager young sweep in lazy_sweep_zeal).
+    for _ in 0..2 {
+        alloc_rooted(&mut outer, SlabClass::Class2, plain(ObjectKind::Ordinary));
+    }
     let stale = {
+        let mut scope = RootScope::new(outer.heap_mut());
+        let id = alloc_rooted(&mut scope, SlabClass::Class2, plain(ObjectKind::Ordinary));
         assert!(scope.heap_mut().set_inline(id, 0, Value::from_i32(9)));
         id
     };
+    let fresh = outer
+        .heap_mut()
+        .alloc_object(SlabClass::Class0, plain(ObjectKind::Ordinary));
+    assert!(outer.heap().is_live(fresh));
+    assert!(!outer.heap().is_live(stale));
+    assert_eq!(outer.heap().get_inline(stale, 0), Some(Value::DEAD_POISON));
+    assert_eq!(outer.heap().alloc_count(), 4);
 }
+
 #[test]
 fn weak_map_chain_processes_each_map_once() {
     // The gc_zeal build collects before every allocation, so long chains take minutes there.
@@ -661,6 +741,20 @@ fn weak_ref_and_finalization_registry_follow_weak_map_values() {
     assert_eq!(map_entries(&heap, map), 0);
 }
 
+#[test]
+fn captured_variables_outlive_the_closure_that_captured_them() {
+    let source = r#"
+        function cells() {
+            var n = 1, m = 2;
+            (() => n)();
+            var box = {};
+            var a = () => n, b = () => m;
+            return [a(), b()].join(":");
+        }
+        cells()
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "1:2");
+}
 
 #[test]
 fn a_pinned_symbol_keeps_its_id() {
@@ -679,11 +773,279 @@ fn a_pinned_symbol_keeps_its_id() {
     assert!(heap.symbol(dropped).is_none());
     assert_eq!(heap.alloc_symbol(None, false), dropped);
 }
+
+/// Nothing but the property holds these symbols. If one is freed, the next symbol gets its id and
+/// finds the property of the other.
+#[test]
+fn a_symbol_lives_as_long_as_the_property_it_names() {
+    let holders = [
+        "{ [Symbol('a')]: 1 }",
+        "Object.defineProperty({}, Symbol('a'), { get: () => 1, enumerable: true })",
+        "(() => { const o = { x: 1 }; delete o.x; o[Symbol('a')] = 1; return o })()",
+        "Object.assign([1, 2], { [Symbol('a')]: 1 })",
+        "Object.assign(function () {}, { [Symbol('a')]: 1 })",
+        "class { static [Symbol('a')] = 1 }",
+        "Object.freeze({ [Symbol('a')]: 1 })",
+        "new Proxy({ [Symbol('a')]: 1 }, {})",
+    ];
+    for holder in holders {
+        let mut engine = crate::Engine::new().expect("engine");
+        let mut run = |source: &str| {
+            let result = engine.eval_script(source).expect(source);
+            engine
+                .realm_mut()
+                .vm
+                .collect_garbage(&mut crate::DefaultHost);
+            result
+        };
+        run(&format!("globalThis.o = {holder}; 0"));
         run("for (let i = 0; i < 9; i++) Symbol('gone'); 0");
+        let source = "(() => { const own = Object.getOwnPropertySymbols(o), more = [];
+            for (let i = 0; i < 200; i++) more.push(Symbol('other'));
+            return [own.length, own[0].description, o[own[0]], more.some((key) => key in o)].join() })()";
+        assert_eq!(run(source), "1,a,1,false", "{holder}");
+    }
+}
+
 // With `gc_zeal`, allocating the object already collects the symbols that it should keep.
 #[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn a_dictionary_lets_go_of_the_symbols_it_no_longer_has() {
+    let mut heap = Heap::new();
+    let (kept, dropped) = (
+        heap.alloc_symbol(None, false),
+        heap.alloc_symbol(None, false),
+    );
+    let mut dict = crate::shape::DictObject::new();
+    for symbol in [kept, dropped] {
+        dict.insert(
+            crate::Atom::from_symbol(symbol),
+            crate::PropertyFlags::DEFAULT,
+            Value::from_i32(1),
+            Value::UNDEFINED,
+        );
+    }
+    dict.remove(crate::Atom::from_symbol(dropped));
+    let mut header = plain(ObjectKind::Ordinary);
+    header.shape = crate::value::ShapeId::DICT;
+    header.aux = heap.dicts.alloc_raw(dict);
+    let object = heap.alloc_object(SlabClass::Class0, header);
+    collect(&mut heap, &[Value::from_object(object)], &mut NoopHostHooks);
+    assert!(heap.symbol(kept).is_some());
+    assert!(heap.symbol(dropped).is_none());
     collect(&mut heap, &[], &mut NoopHostHooks);
     assert!(heap.symbol(kept).is_none());
+}
+
+#[test]
+fn shape_symbol_survives_full_collection() {
+    let mut heap = Heap::new();
+    let (kept, unshaped) = (
+        heap.alloc_symbol(None, false),
+        heap.alloc_symbol(None, false),
+    );
+    let shape = heap.shapes.transition(
+        crate::value::ShapeId::EMPTY,
+        crate::Atom::from_symbol(kept),
+        crate::PropertyFlags::DEFAULT,
+    );
+    assert!(shape.is_dynamic());
+    assert!(heap.shapes.names_symbol(kept));
+    assert!(!heap.shapes.names_symbol(unshaped));
+    let stats = collect(&mut heap, &[], &mut NoopHostHooks);
+    assert!(stats.full);
+    assert!(heap.symbol(kept).is_some());
+    assert!(heap.symbol(unshaped).is_none());
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn loop_of_many_symbol_keys_keeps_shapes_and_symbols_bounded() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let shapes_before = engine.realm().vm.heap.shapes.len();
+    let symbols_before = engine.realm().vm.heap.symbols.live_len();
+    engine
+        .eval_script(
+            "const keys = [];
+            for (let k = 0; k < 16; k++) keys.push('k' + k);
+            for (let i = 0; i < 100000; i++) {
+                const o = {};
+                o[keys[i & 15]] = 1;
+                o[Symbol()] = i;
+            }",
+        )
+        .expect("eval");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let heap = &engine.realm().vm.heap;
+    assert_eq!(heap.shapes.symbol_count(), crate::shape::MAX_SHAPE_SYMBOLS);
+    assert!(heap.shapes.len() <= shapes_before + crate::shape::MAX_SHAPE_SYMBOLS + 64);
+    assert!(heap.symbols.live_len() <= symbols_before + crate::shape::MAX_SHAPE_SYMBOLS + 64);
+}
+
+#[test]
+fn plain_objects_and_arrays_mark_prototypes_slots_and_elements() {
+    let mut heap = Heap::new();
+    let (
+        roots,
+        obj_proto,
+        arr_proto,
+        child,
+        sparse_child,
+        overflow_child,
+        text,
+        dead_obj,
+        dead_array,
+    ) = {
+        let mut scope = RootScope::new(&mut heap);
+        let obj_proto = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let arr_proto = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let child = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let sparse_child = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let overflow_child =
+            alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let text = scope.heap_mut().alloc_latin1(b"shared-inline-string");
+        scope.root_val(Value::from_string(text));
+        let mut ordinary = plain(ObjectKind::Ordinary);
+        ordinary.proto = Some(obj_proto);
+        let first = alloc_rooted(&mut scope, SlabClass::Class2, ordinary);
+        let second = alloc_rooted(&mut scope, SlabClass::Class2, ordinary);
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(first, 0, Value::from_object(child))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(first, 1, Value::from_string(text))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(second, 0, Value::from_object(child))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(second, 1, Value::from_string(text))
+        );
+        let mut array_header = plain(ObjectKind::Array);
+        array_header.proto = Some(arr_proto);
+        let values_array = alloc_rooted(&mut scope, SlabClass::Class0, array_header);
+        let values = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::PackedValues(vec![
+                Value::from_object(child),
+                Value::from_string(text),
+            ]));
+        let mut header = scope.heap().header(values_array);
+        header.elements = Some(values);
+        scope.heap_mut().set_header(values_array, &header);
+        let numeric_array = alloc_rooted(&mut scope, SlabClass::Class0, array_header);
+        let numbers = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::PackedI32(vec![1, 2, 3]));
+        let mut header = scope.heap().header(numeric_array);
+        header.elements = Some(numbers);
+        scope.heap_mut().set_header(numeric_array, &header);
+        let sparse_array = alloc_rooted(&mut scope, SlabClass::Class0, array_header);
+        let mut sparse = SparseElements::with_len(4);
+        sparse.insert(2, Value::from_object(sparse_child));
+        let sparse_elements = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::Sparse(Box::new(sparse)));
+        let mut header = scope.heap().header(sparse_array);
+        header.elements = Some(sparse_elements);
+        scope.heap_mut().set_header(sparse_array, &header);
+        let overflow_object =
+            alloc_rooted(&mut scope, SlabClass::Class1, plain(ObjectKind::Ordinary));
+        assert!(
+            scope
+                .heap_mut()
+                .reserve_outside(overflow_object, 4)
+                .is_some()
+        );
+        assert!(scope.heap_mut().set_outside_value(
+            overflow_object,
+            3,
+            Value::from_object(overflow_child),
+        ));
+
+        let dead_obj = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let dead_array = alloc_rooted(&mut scope, SlabClass::Class0, array_header);
+        let roots = [
+            Value::from_object(first),
+            Value::from_object(second),
+            Value::from_object(values_array),
+            Value::from_object(numeric_array),
+            Value::from_object(sparse_array),
+            Value::from_object(overflow_object),
+        ];
+        (
+            roots,
+            obj_proto,
+            arr_proto,
+            child,
+            sparse_child,
+            overflow_child,
+            text,
+            dead_obj,
+            dead_array,
+        )
+    };
+    collect(&mut heap, &roots, &mut NoopHostHooks);
+    assert!(heap.is_live(obj_proto));
+    assert!(heap.is_live(arr_proto));
+    assert!(heap.is_live(child));
+    assert!(heap.is_live(sparse_child));
+    assert!(heap.is_live(overflow_child));
+    for root in roots {
+        assert!(heap.is_live(root.as_object().expect("object root")));
+    }
+    assert!(heap.strings.get(text).is_some());
+    assert!(!heap.is_live(dead_obj));
+    assert!(!heap.is_live(dead_array));
+    assert!(heap.miscounted().is_empty());
+}
+
+#[test]
+fn deep_rope_and_shared_leaves_are_marked_and_freed() {
+    let mut heap = Heap::new();
+    let (shared, step, root_rope, other_rope) = {
+        let mut scope = RootScope::new(&mut heap);
+        let shared = scope.heap_mut().alloc_latin1(b"shared-leaf-text");
+        scope.root_val(Value::from_string(shared));
+        let step = scope.heap_mut().alloc_latin1(b"step-prefix-text");
+        scope.root_val(Value::from_string(step));
+        let mut chain = shared;
+        for _ in 0..64 {
+            chain = scope.heap_mut().strings.rope(chain, step);
+        }
+        let other = scope.heap_mut().strings.rope(shared, step);
+        (shared, step, chain, other)
+    };
+    let roots = [
+        Value::from_string(root_rope),
+        Value::from_string(other_rope),
+    ];
+    collect(&mut heap, &roots, &mut NoopHostHooks);
+    assert!(heap.strings.get(shared).is_some());
+    assert!(heap.strings.get(step).is_some());
+    assert_eq!(
+        heap.strings.to_rust_string_lossy(root_rope),
+        format!("shared-leaf-text{}", "step-prefix-text".repeat(64))
+    );
+    assert_eq!(
+        heap.strings.to_rust_string_lossy(other_rope),
+        "shared-leaf-textstep-prefix-text"
+    );
+    collect(&mut heap, &[], &mut NoopHostHooks);
+    assert!(heap.strings.get(shared).is_none());
+    assert!(heap.strings.get(root_rope).is_none());
+}
 
 #[test]
 fn finalization_registry_indexed_unregister_is_o1_for_missing_tokens_and_compacts() {

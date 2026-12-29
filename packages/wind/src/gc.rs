@@ -2,16 +2,50 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+//! Non-moving mark-sweep collector with two generations. A mark outlives the collection that
+//! set it: an object with one is old, and a young collection neither reads nor frees it.
 
+use alloc::vec::Vec;
+
+use crate::heap::{Heap, payload_index};
 use crate::host::HostHooks;
+use crate::value::{ObjectId, Value};
+
+pub(crate) use code::{Code, ReachedCode};
+pub use gray::{GrayGraphParts, GrayGraphSnapshot};
+pub(crate) use mark::{FilteredEdges, Work, revisit_generators};
+
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod burst_tests;
+#[cfg(test)]
+mod check;
+#[cfg(test)]
+pub(crate) use check::is_old;
+mod code;
+mod gray;
 #[cfg(test)]
 mod gray_tests;
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod lazy_sweep_tests;
+mod mark;
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod pace_tests;
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod part_tests;
+mod sweep;
+mod weak;
+#[cfg(test)]
 mod unrooted_string_tests;
 #[cfg(test)]
 mod unrooted_tests;
 #[cfg(test)]
 mod unrooted_key_tests;
 #[cfg(test)]
+mod young_job_tests;
+#[cfg(test)]
+mod young_outside_tests;
+#[cfg(test)]
+mod young_tests;
 
 /// Stack of GC roots with frame markers for RAII scopes.
 #[derive(Default)]
@@ -78,7 +112,29 @@ impl RootStack {
         self.values.pop()
     }
 
+    /// Drops the values rooted since there were `len`. A loop can do this in every step, where
+    /// opening and closing a frame would cost more than the step itself.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+    }
+
+    /// Overwrites a pre-reserved root slot so a lazy heap buffer stays rooted across
+    /// inner loop root truncations without pushing a new slot on the root stack.
+    #[inline]
+    pub(crate) fn set(&mut self, index: usize, value: Value) {
+        if let Some(slot) = self.values.get_mut(index) {
+            *slot = value;
+        }
+    }
+
+    /// A built-in can root every element of a large array for a moment.
+    /// That is no reason to keep the room for them.
+    pub(crate) fn trim(&mut self) {
+        crate::heap::trim_list(&mut self.values);
         self.mark_work.trim();
+    }
+
     /// Returns the number of open root frames.
     pub fn frame_len(&self) -> usize {
         self.frames.len()
@@ -161,6 +217,14 @@ impl Drop for RootScope<'_> {
 /// Summary of one mark-sweep collection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GcStats {
+    /// Whether old objects were collected too.
+    pub full: bool,
+    /// Objects whose references were read. A young collection reads those of an old object
+    /// only when it was written to.
+    pub objects_visited: usize,
+    /// Object cells that the sweep looked at, which are the dead and the free ones in the pages
+    /// that it had to go through.
+    pub cells_swept: usize,
     /// Live object cells remaining after sweep.
     pub objects_live: usize,
     /// Object cells returned to free lists.
@@ -175,34 +239,158 @@ pub struct GcStats {
     pub upvalues_freed: usize,
     /// Closure data slots freed.
     pub closures_freed: usize,
+    /// Chunks of code freed. They are not part of `total_freed`.
+    pub chunks_freed: usize,
     /// Total cells and slots freed.
     pub total_freed: usize,
     /// Live object cell bytes after sweep.
     pub live_bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Young,
+    Full,
+    /// An embedder that asks for a collection wants memory back, and does so when the page is
+    /// idle. The program itself most likely needs the same room again.
+    FullAndTrim,
+}
+
 /// Runs a full stop-the-world mark-sweep collection.
 pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHooks<V>) -> GcStats {
+    run(heap, extra_roots, host, Kind::FullAndTrim, None)
 }
 
+/// Runs a full collection because the heap has grown, and not because somebody asked for it.
+pub(crate) fn collect_due<V>(
     heap: &mut Heap,
+    extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
+) -> GcStats {
+    run(heap, extra_roots, host, Kind::Full, None)
 }
 
+/// Runs a full collection that frees code as well. `extra_roots` must leave out the constants,
+/// because those of dead code go together with it. `asked` says that an embedder wants it.
+pub(crate) fn collect_with_code<V>(
+    heap: &mut Heap,
+    extra_roots: &[Value],
+    host: &mut dyn HostHooks<V>,
+    asked: bool,
+    code: Code<'_>,
+) -> GcStats {
+    let kind = if asked { Kind::FullAndTrim } else { Kind::Full };
+    run(heap, extra_roots, host, kind, Some(code))
+}
+
+/// Frees only what was created since the last collection, and keeps everything older. That is
+/// always safe, but a dead old object stays until the next full collection.
+pub(crate) fn collect_young<V>(
+    heap: &mut Heap,
+    extra_roots: &[Value],
+    host: &mut dyn HostHooks<V>,
+) -> GcStats {
+    let stats = run(heap, extra_roots, host, Kind::Young, None);
+    #[cfg(test)]
+    check::nothing_reachable_was_freed(heap, extra_roots);
+    stats
+}
+
+/// Alternates between the two kinds, so that everything is old as soon as something else is
+/// created. Any write that the collector does not hear about then leaves a freed value behind.
+#[cfg(feature = "gc_zeal")]
+pub(crate) fn collect_before_allocation(heap: &mut Heap) {
+    let host = &mut crate::host::NoopHostHooks;
+    let count = heap.alloc_count();
+    if count.is_multiple_of(2) {
+        let kind = if cfg!(feature = "lazy_sweep_zeal") {
+            Kind::Full
+        } else {
+            Kind::FullAndTrim
+        };
+        run::<()>(heap, &[], host, kind, None);
         return;
     }
+    run::<()>(heap, &[], host, Kind::Young, None);
+    // Reading the whole heap again each time would make the tests take twice as long. The check
+    // of the writes runs every time, and finds a mistake before anything is freed.
+    #[cfg(test)]
+    if count % 16 == 1 {
+        check::nothing_reachable_was_freed(heap, &[]);
     }
 }
 
+fn run<V>(
+    heap: &mut Heap,
+    extra_roots: &[Value],
+    host: &mut dyn HostHooks<V>,
+    kind: Kind,
+    code: Option<Code<'_>>,
+) -> GcStats {
+    if heap.unswept.is_some() {
+        heap.complete_sweep();
+    }
+    let full = kind != Kind::Young;
+    #[cfg(test)]
+    if !full {
+        check::every_write_was_noted(heap);
+    }
+    let bytes_before = heap.live_bytes();
+    let buffers_before = heap.buffer_bytes();
     let mut work = core::mem::take(&mut heap.roots.mark_work);
     work.clear();
     work.full = full;
+    mark::add_roots(heap, &mut work, extra_roots);
+    let chunks_freed = match code {
+        Some(code) => code.mark_and_sweep(heap, &mut work),
+        None => {
+            weak::mark_all(heap, &mut work);
+            0
+        }
+    };
+    weak::forget_dead(heap, &work);
+    let young_died = full && heap.enough_young_died();
+    let stats =
+        if kind == Kind::Full && heap.try_begin_sweep(bytes_before, buffers_before, young_died) {
+            GcStats {
+                full: true,
+                objects_visited: work.visited,
+                chunks_freed,
+                objects_live: heap.object_count(),
+                live_bytes: heap.live_bytes(),
+                ..GcStats::default()
+            }
+        } else {
+            let stats = GcStats {
+                chunks_freed,
+                ..sweep::sweep(heap, &work, host)
+            };
+            if full {
+                heap.trim(kind == Kind::FullAndTrim);
+            }
+            heap.finish_collection(full, bytes_before, buffers_before, young_died);
+            stats
+        };
     work.cap_retained();
     heap.roots.mark_work = work;
+    stats
 }
 
 impl Heap {
+    /// Queues one cleanup job for `registry` when it holds collected targets.
+    /// The queue is weak: a collection drops registries that died before their job ran.
+    pub(crate) fn queue_finalization_cleanup(&mut self, registry: ObjectId) {
+        let index = payload_index(&self.header(registry));
         let Some(mut data) = self.finalization_registries.get_raw_mut(index) else {
+            return;
+        };
+        if data.queued || data.ready.is_empty() {
+            return;
+        }
+        data.queued = true;
+        self.pending_finalizations
+            .push(Value::from_object(registry));
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +418,10 @@ mod regression_tests {
                 .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
             scope.root_obj(value);
             let raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
+                entries: [(Value::from_object(key), Value::from_object(value))]
+                    .into_iter()
+                    .collect(),
+                ..WeakMapData::default()
             });
             let mut header = ObjHeader::new(ObjectKind::WeakMap);
             header.payload = u64::from(raw);
@@ -252,6 +444,10 @@ mod regression_tests {
                 .heap_mut()
                 .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary))
         };
+        let aliased = heap
+            .weak_maps
+            .get_raw(raw)
+            .is_some_and(|data| data.entries.contains_key(&Value::from_object(recycled)));
         assert!(!aliased);
     }
 }

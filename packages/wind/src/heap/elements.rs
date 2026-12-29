@@ -5,6 +5,9 @@
 //! Indexed elements storage with unboxed numeric fast paths and promotion.
 
 use core::ops::{Deref, DerefMut};
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
@@ -85,6 +88,11 @@ pub enum ElementsKind {
     /// Dense boxed values; holes are `Value::EMPTY`.
     PackedValues(Vec<Value>),
     /// Sparse index-to-value map.
+    Sparse(Box<SparseElements>),
+    /// Up to three unboxed `i32` elements stored inline inside the 16-byte arena slot.
+    InlineI32 { len: u8, data: [i32; 3] },
+    /// One boxed non-hole value stored inline inside the 16-byte arena slot.
+    InlineValue(Value),
 }
 
 /// Read-only dense view of an `ElementsKind`, borrowing packed storage and inline slices.
@@ -111,6 +119,8 @@ impl DenseView<'_> {
         self.len() == 0
     }
 }
+
+const _: () = crate::platform::assert_size_32::<Option<ElementsKind>>(16);
 
 fn insert_value_at(data: &mut Vec<Value>, index: u32, value: Value) {
     let position = index as usize;
@@ -139,16 +149,66 @@ fn convert_f64_to_values(data: &[f64]) -> Vec<Value> {
 }
 
 impl super::arena::BufferBytes for ElementsKind {
+    fn entries(&self) -> usize {
+        match self {
+            Self::PackedValues(data) => data.len(),
+            Self::InlineValue(_) => 1,
+            _ => 0,
+        }
+    }
+
     #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         match self {
+            Self::Empty | Self::InlineI32 { .. } | Self::InlineValue(_) => 0,
             Self::PackedI32(data) => data.capacity() * core::mem::size_of::<i32>(),
             Self::PackedF64(data) => data.capacity() * core::mem::size_of::<f64>(),
             Self::PackedValues(data) => data.capacity() * core::mem::size_of::<Value>(),
+            Self::Sparse(map) => {
+                core::mem::size_of::<SparseElements>()
+                    + map.capacity() * (core::mem::size_of::<(u32, Value)>() + 1)
+            }
         }
     }
 }
 impl ElementsKind {
+    /// Returns the valid prefix of `InlineI32`'s fixed 3-element array.
+    #[inline(always)]
+    pub(crate) fn inline_i32_slice(len: u8, data: &[i32; 3]) -> &[i32] {
+        &data[..usize::from(len).min(3)]
+    }
+
+    /// Converts inline storage into its backing `Vec` variant for cold mutable operations.
+    /// Leaves all other variants unchanged so callers handle only `Packed*` and `Sparse`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn materialize_vec(&mut self) {
+        match *self {
+            Self::InlineI32 { len, data } => {
+                *self = Self::PackedI32(Self::inline_i32_slice(len, &data).to_vec());
+            }
+            Self::InlineValue(value) => {
+                *self = Self::PackedValues(vec![value]);
+            }
+            _ => {}
+        }
+    }
+
+    /// Out-of-line element read for inline and sparse variants, keeping `run_u32`'s
+    /// `Packed*` read path free of extra branches or register pressure.
+    #[inline(never)]
+    pub(crate) fn get_unusual(&self, index: u32) -> Option<Value> {
+        let value = match self {
+            Self::InlineI32 { len, data } => {
+                Value::from_i32(*Self::inline_i32_slice(*len, data).get(index as usize)?)
+            }
+            Self::InlineValue(value) if index == 0 => *value,
+            Self::Sparse(map) => *map.get(&index)?,
+            _ => return None,
+        };
+        if value.is_empty() { None } else { Some(value) }
+    }
+
     /// Borrows the dense elements as a read-only view; sparse storage has none.
     #[inline(always)]
     pub fn as_dense(&self) -> Option<DenseView<'_>> {
@@ -172,6 +232,8 @@ impl ElementsKind {
             Self::PackedF64(data) => data.len() as u32,
             Self::PackedValues(data) => data.len() as u32,
             Self::Sparse(map) => map.length(),
+            Self::InlineI32 { len, .. } => u32::from(*len),
+            Self::InlineValue(_) => 1,
         }
     }
 
@@ -179,6 +241,25 @@ impl ElementsKind {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Appends the elements of packed storage to `out`. Sparse storage has no place for its
+    /// missing elements there, so callers handle it themselves.
+    pub(crate) fn append_to(&self, out: &mut Vec<Value>) {
+        match self {
+            Self::PackedValues(data) => out.extend_from_slice(data),
+            Self::PackedI32(data) => out.extend(data.iter().map(|&item| Value::from_i32(item))),
+            Self::PackedF64(data) => out.extend(data.iter().map(|&item| Value::from_f64(item))),
+            Self::InlineI32 { len, data } => {
+                out.extend(
+                    Self::inline_i32_slice(*len, data)
+                        .iter()
+                        .map(|&v| Value::from_i32(v)),
+                );
+            }
+            Self::InlineValue(v) => out.push(*v),
+            Self::Empty | Self::Sparse(_) => {}
+        }
     }
 
     /// Reads the element at `index`.
@@ -190,6 +271,10 @@ impl ElementsKind {
             Self::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
             Self::PackedValues(data) => data.get(index as usize).copied(),
             Self::Sparse(map) => map.get(&index).copied(),
+            Self::InlineI32 { len, data } => Self::inline_i32_slice(*len, data)
+                .get(index as usize)
+                .map(|&v| Value::from_i32(v)),
+            Self::InlineValue(v) => (index == 0).then_some(*v),
         }
     }
 
@@ -237,6 +322,33 @@ impl ElementsKind {
         }
         match self {
             Self::Empty => self.set_from_empty(index, value),
+            Self::InlineI32 { len, data } => {
+                if value.is_i32() && index < 3 && index <= u32::from(*len) {
+                    data[index as usize] = value.as_i32_unchecked();
+                    if index == u32::from(*len) {
+                        *len += 1;
+                    }
+                    return;
+                }
+                self.materialize_vec();
+                self.set_slow(index, value);
+            }
+            Self::InlineValue(slot) => {
+                if index == 0 && !value.is_empty() {
+                    *slot = value;
+                    return;
+                }
+                if index == 1 && slot.is_number() && value.is_number() {
+                    let first = slot.as_f64().unwrap_or(f64::NAN);
+                    let second = value.as_f64().unwrap_or(f64::NAN);
+                    *self = Self::PackedF64(vec![first, second]);
+                    return;
+                }
+                self.materialize_vec();
+                if let Self::PackedValues(data) = self {
+                    insert_value_at(data, index, value);
+                }
+            }
             Self::PackedI32(data) => {
                 if value.is_i32() && index as usize <= data.len() {
                     Self::set_i32(data, index, value.as_i32_unchecked());
@@ -290,8 +402,21 @@ impl ElementsKind {
 
     /// Converts dense storage into a sparse map with a logical array length.
     pub fn into_sparse(self, length: u32) -> Self {
+        let mut map = Box::new(SparseElements::with_len(length));
         match self {
             Self::Empty => {}
+            Self::InlineI32 { len, data } => {
+                for (index, value) in Self::inline_i32_slice(len, &data).iter().enumerate() {
+                    if (index as u32) < length {
+                        map.entries.insert(index as u32, Value::from_i32(*value));
+                    }
+                }
+            }
+            Self::InlineValue(value) => {
+                if length > 0 && !value.is_empty() {
+                    map.entries.insert(0, value);
+                }
+            }
             Self::PackedI32(data) => {
                 for (index, value) in data.into_iter().enumerate() {
                     if (index as u32) < length {
@@ -340,6 +465,15 @@ impl ElementsKind {
     }
 
     fn set_from_empty(&mut self, index: u32, value: Value) {
+        if index == 0 && value.is_i32() {
+            *self = Self::InlineI32 {
+                len: 1,
+                data: [value.as_i32_unchecked(), 0, 0],
+            };
+            return;
+        }
+        if index == 0 && !value.is_empty() {
+            *self = Self::InlineValue(value);
             return;
         }
         let mut data = Vec::new();
@@ -364,9 +498,50 @@ impl ElementsKind {
                 *self = Self::PackedF64(converted);
                 true
             }
+            Self::InlineI32 { len, data } => {
+                *self = Self::PackedF64(convert_i32_to_f64(Self::inline_i32_slice(*len, data)));
+                true
+            }
             Self::PackedF64(_) => true,
             _ => false,
         }
+    }
+
+    /// Packs parsed JSON array values into inline or dense storage.
+    #[inline]
+    pub(crate) fn pack_json_values(values: &[Value], all_i32: bool, all_number: bool) -> Self {
+        if all_i32 && !values.is_empty() && values.len() <= 3 {
+            let mut data = [0; 3];
+            for (slot, value) in data.iter_mut().zip(values) {
+                *slot = value.as_i32_unchecked();
+            }
+            return Self::InlineI32 {
+                len: values.len() as u8,
+                data,
+            };
+        }
+        if all_i32 {
+            return Self::PackedI32(
+                values
+                    .iter()
+                    .map(|value| value.as_i32_unchecked())
+                    .collect(),
+            );
+        }
+        if let [value] = values
+            && !value.is_empty()
+        {
+            return Self::InlineValue(*value);
+        }
+        if all_number {
+            return Self::PackedF64(
+                values
+                    .iter()
+                    .map(|value| value.as_f64().unwrap_or(f64::NAN))
+                    .collect(),
+            );
+        }
+        Self::PackedValues(values.to_vec())
     }
 
     /// Promotes packed numeric storage to `PackedValues`.
@@ -382,6 +557,15 @@ impl ElementsKind {
                 *self = Self::PackedValues(converted);
                 true
             }
+            Self::InlineI32 { len, data } => {
+                *self =
+                    Self::PackedValues(convert_i32_to_values(Self::inline_i32_slice(*len, data)));
+                true
+            }
+            Self::InlineValue(v) => {
+                *self = Self::PackedValues(vec![*v]);
+                true
+            }
             Self::Empty => {
                 *self = Self::PackedValues(Vec::new());
                 true
@@ -395,7 +579,12 @@ impl ElementsKind {
 /// Arena of elements buffers indexed by one-based `ElementsId`.
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
+    pub(super) slots: Arena<ElementsKind>,
+    #[cfg(any(test, debug_assertions))]
+    shared: crate::collections::FxHashSet<u32>,
+    pub(super) has_values: super::bits::BitSet,
     pub(super) spares: super::spare_elements::SpareElements,
+    layout_epoch: u32,
 }
 
 impl ElementsArena {
@@ -404,10 +593,66 @@ impl ElementsArena {
         Self::default()
     }
 
+    /// Builds a zero-allocation placeholder arena for the static VM swap slot.
+    /// Avoids allocating sentinel slot zero before swapping the active VM in.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            slots: Arena::empty_placeholder(),
+            #[cfg(any(test, debug_assertions))]
+            shared: crate::collections::FxHashSet::default(),
+            has_values: super::bits::BitSet::default(),
             spares: super::spare_elements::SpareElements::default(),
+            layout_epoch: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn layout_epoch(&self) -> u32 {
+        self.layout_epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn bump_layout_epoch(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[inline(always)]
+    pub(super) fn assert_mutable(&self, id: ElementsId) {
+        assert!(
+            !self.shared.contains(&id.raw()),
+            "mutating shared elements {id:?}"
+        );
+    }
+
+    #[cfg(not(any(test, debug_assertions)))]
+    #[inline(always)]
+    pub(super) fn assert_mutable(&self, _id: ElementsId) {}
+
+    /// Marks an elements buffer as shared with the hidden owner array of a cached result.
+    /// Cleared by the owner's free path; every other mutable access panics in checked builds.
+    #[cfg(any(test, debug_assertions))]
+    #[inline(always)]
+    pub(crate) fn mark_shared(&mut self, id: ElementsId) {
+        self.shared.insert(id.raw());
+    }
+
+    /// Release builds keep no shared-element guard state.
+    #[cfg(not(any(test, debug_assertions)))]
+    #[inline(always)]
+    pub(crate) fn mark_shared(&mut self, _id: ElementsId) {}
+
     /// Allocates an elements buffer.
     #[inline]
     pub fn alloc(&mut self, kind: ElementsKind) -> ElementsId {
+        let has_values = kind.may_hold_values();
+        let id = self.slots.alloc_id(kind);
+        let raw = id.get();
+        if self.has_values.contains(raw) != has_values {
+            self.note_has_values(raw, has_values);
+        }
+        ElementsId::new(id)
     }
 
     /// Borrows the elements buffer at `id`.
@@ -425,18 +670,118 @@ impl ElementsArena {
     /// Mutably borrows the elements buffer at `id`.
     #[inline(always)]
     pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.assert_mutable(id);
+        self.bump_layout_epoch();
+        let raw = id.raw();
+        self.mark_has_values(raw);
+        self.slots.get_raw_mut(raw)
+    }
+
+    /// As `get_mut_same_bytes`, for a change that stores nothing but `value` at `index`. It can
+    /// also fill a hole, which `overwrite` leaves to its caller.
+    #[inline(always)]
+    pub(crate) fn get_mut_storing_at(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
+        self.bump_layout_epoch();
+        self.slots
+            .get_raw_mut_storing_at(id.raw(), index as usize, value)
+    }
+
+    /// As `get_mut_same_bytes`, for a change that only takes the last element away.
+    #[inline(always)]
+    pub(crate) fn get_mut_to_pop(
+        &mut self,
+        id: ElementsId,
+    ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
+        self.bump_layout_epoch();
+        self.slots.get_raw_mut_storing(id.raw(), Value::UNDEFINED)
+    }
+
     /// Mutably borrows the elements buffer at `id` without changing its buffer bytes.
     #[inline(always)]
     pub fn get_mut_same_bytes(
         &mut self,
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
+        self.bump_layout_epoch();
         self.slots.get_raw_mut_same_bytes(id.raw())
     }
 
+    /// Overwrites an element that exists if `value` fits the representation. Numeric arrays hold
+    /// nothing for the collector, so loops over them must not pay for telling it.
+    #[inline(always)]
+    pub(crate) fn overwrite(&mut self, id: ElementsId, index: u32, value: Value) -> Option<()> {
+        self.assert_mutable(id);
+        let position = index as usize;
+        match self.slots.slot_mut(id.raw())? {
+            ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
+            ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
+            ElementsKind::PackedValues(data) => {
+                let slot = data.get_mut(position)?;
+                if slot.is_empty() {
+                    return None;
+                }
+                *slot = value;
+                if value.is_gc_managed() {
+                    self.slots.note_write_at(id.raw(), position);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// Writes into an unfilled `PackedValues` slot without `ArenaMut` or a non-GC barrier.
+    /// Returns `false` if the slot is already filled, out of range, or not `PackedValues`.
+    #[inline(always)]
+    pub(crate) fn set_if_empty(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
+        self.assert_mutable(id);
+        let (raw, pos) = (id.raw(), index as usize);
+        {
+            let Some(ElementsKind::PackedValues(data)) = self.slots.slot_mut(raw) else {
+                return false;
+            };
+            let Some(slot) = data.get_mut(pos).filter(|slot| slot.is_empty()) else {
+                return false;
+            };
+            *slot = value;
+            if value.is_gc_managed() {
+                self.slots.note_write_at(raw, pos);
+            }
+        }
+        self.bump_layout_epoch();
+        true
+    }
     /// Frees the elements buffer at `id`.
     #[inline]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            !self.shared.contains(&id.raw()),
+            "freeing shared elements {id:?}"
+        );
+        let freed = self.slots.free_raw(id.raw());
+        if freed.is_some() {
+            self.bump_layout_epoch();
+        }
+        freed
+    }
+
+    /// Frees a buffer that its object owns, clearing any shared marker left by the owner.
+    /// Ordinary objects and hidden owner arrays both use this path.
+    #[inline(always)]
+    pub fn free_owner(&mut self, id: ElementsId) {
+        #[cfg(any(test, debug_assertions))]
+        self.shared.remove(&id.raw());
+        self.bump_layout_epoch();
+        self.free_owner_inner(id.raw());
     }
 
     /// Returns the number of live buffers.
@@ -450,6 +795,16 @@ impl ElementsArena {
         self.slots.buffer_bytes()
     }
 
+    /// Returns what the live elements buffers take, with their slots.
+    #[inline(always)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.slots.held_bytes()
+    }
+
+    /// Recomputes the buffer bytes by scanning live buffers. The accounting check compares
+    /// them with the tracked total.
+    pub fn recompute_bytes(&self) -> usize {
+        self.slots.recompute_bytes()
     }
 
     /// Reads an element from the buffer at `id`.
@@ -461,6 +816,8 @@ impl ElementsArena {
     /// Writes an element into the buffer at `id`.
     #[inline(always)]
     pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
+        self.with_mut_at(id, index, |kind| kind.set(index, value))
+            .is_some()
     }
 
     /// Pushes an element at the current dense length.
@@ -479,11 +836,13 @@ impl ElementsArena {
 
     /// Promotes the buffer at `id` to `PackedF64` when possible.
     pub fn promote_to_f64(&mut self, id: ElementsId) -> bool {
+        self.with_mut(id, ElementsKind::promote_to_f64)
             .unwrap_or(false)
     }
 
     /// Promotes the buffer at `id` to `PackedValues` when possible.
     pub fn promote_to_values(&mut self, id: ElementsId) -> bool {
+        self.with_mut(id, ElementsKind::promote_to_values)
             .unwrap_or(false)
     }
 }
