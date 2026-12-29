@@ -1117,6 +1117,27 @@ fn parse_self_position(word: &str, inline: bool) -> Option<AlignValue> {
     parse_content_position(word, inline).or_else(|| find_ci(SELF, AlignValue::as_str, word))
 }
 
+fn with_safety(value: AlignValue, safe: bool) -> AlignValue {
+    use AlignValue::*;
+    let (safe_value, unsafe_value) = match value {
+        Start => (SafeStart, UnsafeStart),
+        End => (SafeEnd, UnsafeEnd),
+        FlexStart => (SafeFlexStart, UnsafeFlexStart),
+        FlexEnd => (SafeFlexEnd, UnsafeFlexEnd),
+        SelfStart => (SafeSelfStart, UnsafeSelfStart),
+        SelfEnd => (SafeSelfEnd, UnsafeSelfEnd),
+        Left => (SafeLeft, UnsafeLeft),
+        Right => (SafeRight, UnsafeRight),
+        Center => (SafeCenter, UnsafeCenter),
+        _ => return value,
+    };
+    if safe {
+        safe_value
+    } else {
+        unsafe_value
+    }
+}
+
 fn parse_overflow_position(
     trimmed: &str,
     inline: bool,
@@ -1130,10 +1151,14 @@ fn parse_overflow_position(
     if words.next().is_some() {
         return None;
     }
-    if !crate::ascii::eq_ci_any(first, &["safe", "unsafe"]) {
+    let safe = if crate::ascii::eq_ci(first, "safe") {
+        true
+    } else if crate::ascii::eq_ci(first, "unsafe") {
+        false
+    } else {
         return None;
-    }
-    position(second, inline)
+    };
+    position(second, inline).map(|value| with_safety(value, safe))
 }
 
 fn parse_content_align(trimmed: &str, inline: bool) -> Option<AlignValue> {
@@ -1239,7 +1264,8 @@ pub(super) fn parse_justify_items(v: &str) -> Option<AlignValue> {
         if extra {
             return None;
         }
-        return parse_self_position(rest, true);
+        let safe = first.is_some_and(|w| crate::ascii::eq_ci(w, "safe"));
+        return parse_self_position(rest, true).map(|value| with_safety(value, safe));
     }
     parse_justify_single(trimmed)
 }
@@ -2442,10 +2468,37 @@ mod tests {
         );
         assert_eq!(parse_justify_items("safe normal"), None);
         assert_eq!(parse_justify_items("unsafe stretch"), None);
-        assert_eq!(parse_justify_items("safe center"), Some(AlignValue::Center));
+        assert_eq!(
+            parse_justify_items("safe center"),
+            Some(AlignValue::SafeCenter)
+        );
         assert_eq!(
             parse_justify_items("safe flow-start"),
-            Some(AlignValue::FlexStart)
+            Some(AlignValue::SafeFlexStart)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::JustifyContent, "unsafe end"),
+            Some(AlignValue::UnsafeEnd)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignItems, "safe self-start"),
+            Some(AlignValue::SafeSelfStart)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::JustifyItems, "unsafe right"),
+            Some(AlignValue::UnsafeRight)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignSelf, "safe center"),
+            Some(AlignValue::SafeCenter)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::JustifySelf, "unsafe left"),
+            Some(AlignValue::UnsafeLeft)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignContent, "unsafe flex-start"),
+            Some(AlignValue::UnsafeFlexStart)
         );
         assert_eq!(
             parse_align_for(PropertyId::AlignContent, "flow-end"),

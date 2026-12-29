@@ -5331,7 +5331,7 @@ mod tests {
     use super::*;
     use crate::cascade::rule_index::{Origin, push_text};
     use crate::cascade::{resolve_document, DocumentStyles};
-    use crate::computed::{ClearSide, Direction, Rgba8, TextWrapStyle};
+    use crate::computed::{AlignValue, ClearSide, Direction, Rgba8, TextWrapStyle};
     use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
     use crate::selectors::Specificity;
 
@@ -6279,6 +6279,20 @@ mod tests {
         assert_eq!(
             styles.pool.color_rgba8(styles.pool.paint(b.paint).color),
             Rgba8::BLACK
+        );
+    }
+
+    #[test]
+    fn place_content_keeps_overflow_safety() {
+        let (styles, id, b) = style("div { place-content: space-evenly unsafe end; }");
+        assert_eq!(b.align_content, AlignValue::SpaceEvenly);
+        assert_eq!(b.justify_content, AlignValue::UnsafeEnd);
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "justify-content")
+                .as_deref(),
+            Some("unsafe end")
         );
     }
 
