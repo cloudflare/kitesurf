@@ -85,22 +85,6 @@ pub(crate) fn fill(
     }
 }
 
-/// Whether `align-self` is `anchor-center`; Wave stores the value as `Center`.
-pub(crate) fn align_anchor_center(pool: &StylePool, style: StyleId) -> bool {
-    let computed = pool.get(style);
-    is_anchor_center(pool.rare_layout(computed.rare_layout).align_self)
-}
-
-/// Whether `justify-self` is `anchor-center`; Wave stores the value as `Center`.
-pub(crate) fn justify_anchor_center(pool: &StylePool, style: StyleId) -> bool {
-    let computed = pool.get(style);
-    is_anchor_center(pool.rare_layout(computed.rare_layout).justify_self)
-}
-
-fn is_anchor_center(value: SandAlign) -> bool {
-    value == SandAlign::AnchorCenter
-}
-
 fn apply_gap(
     pool: &StylePool,
     value: GapValue,

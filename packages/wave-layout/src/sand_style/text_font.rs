@@ -551,6 +551,8 @@ pub(crate) fn fill(
         rare.text_overflow_ellipsis = true;
     }
 
+    // Both flags are on in the default box style.
+    *flags &= !(FLAG_FONT_KERNING | FLAG_FONT_LIGATURES);
     if ext_keyword(pool, b, PropertyId::FontKerning, "auto") != "none" {
         *flags |= FLAG_FONT_KERNING;
     }

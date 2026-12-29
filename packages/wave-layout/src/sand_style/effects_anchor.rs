@@ -292,48 +292,107 @@ fn anchor_size_kind(size: Option<AnchorSizeKeyword>) -> AnchorSizeKind {
     }
 }
 
-fn calc_fallback(node: &CalcNode) -> Option<LengthPctAuto> {
-    let CalcNode::Linear { px, pct } = node else {
-        return None;
-    };
-    let percent = *pct / 100.0;
-    if percent == 0.0 {
-        Some(LengthPctAuto::Px(*px))
-    } else if *px == 0.0 {
-        Some(LengthPctAuto::Percent(percent))
-    } else {
-        Some(LengthPctAuto::Calc {
-            px: *px,
-            pct: percent,
-        })
+/// Which anchor property a value belongs to, for its fallback default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnchorKind {
+    Inset,
+    Margin,
+    Size,
+}
+
+impl AnchorKind {
+    fn default_fallback(self) -> LengthPctAuto {
+        if self == Self::Margin {
+            LengthPctAuto::Px(0.0)
+        } else {
+            LengthPctAuto::Auto
+        }
+    }
+
+    fn accepts(self, node: &CalcNode) -> bool {
+        match node {
+            CalcNode::AnchorSize(_) => true,
+            CalcNode::Anchor(_) => self == Self::Inset,
+            _ => false,
+        }
     }
 }
 
-fn anchor_fn(pool: &StylePool, value: SAuto, size_only: bool) -> Option<AnchorFn> {
+/// The direct `anchor()` or `anchor-size()` of a value, past its non-negative wrapper.
+fn direct_anchor(node: &CalcNode) -> &CalcNode {
+    let mut node = node;
+    while let CalcNode::NonNegative(child) = node {
+        node = &**child;
+    }
+    node
+}
+
+/// The length field of an anchor property, or None when its value has no anchor.
+pub(crate) fn anchor_length(
+    pool: &StylePool,
+    value: SAuto,
+    kind: AnchorKind,
+) -> Option<LengthPctAuto> {
     let SAuto::Expr(id) = value else {
         return None;
     };
-    match pool.calc_expr(id) {
-        CalcNode::Anchor(anchor) if !size_only => Some(AnchorFn {
-            name: anchor
-                .target
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .map(Atom::from),
-            kind: AnchorFnKind::Side(anchor_side(&anchor.side)),
-            fallback: anchor.fallback.as_deref().and_then(calc_fallback),
-        }),
-        CalcNode::AnchorSize(anchor) => Some(AnchorFn {
-            name: anchor
-                .target
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .map(Atom::from),
-            kind: AnchorFnKind::Size(anchor_size_kind(anchor.size)),
-            fallback: anchor.fallback.as_deref().and_then(calc_fallback),
-        }),
-        _ => None,
+    let node = pool.calc_expr(id);
+    let direct = direct_anchor(node);
+    if kind.accepts(direct) {
+        return Some(anchor_fallback(pool, direct, kind));
     }
+    lengths::contains_anchor(node).then_some(LengthPctAuto::Auto)
+}
+
+fn anchor_fallback(pool: &StylePool, node: &CalcNode, kind: AnchorKind) -> LengthPctAuto {
+    let fallback = match node {
+        CalcNode::Anchor(anchor) => anchor.fallback.as_deref(),
+        CalcNode::AnchorSize(anchor) => anchor.fallback.as_deref(),
+        _ => None,
+    };
+    match fallback {
+        Some(fallback) => anchor_fallback_value(pool, fallback, kind),
+        None => kind.default_fallback(),
+    }
+}
+
+fn anchor_fallback_value(pool: &StylePool, node: &CalcNode, kind: AnchorKind) -> LengthPctAuto {
+    let direct = direct_anchor(node);
+    if kind.accepts(direct) {
+        return anchor_fallback(pool, direct, kind);
+    }
+    if lengths::contains_anchor(node) {
+        return LengthPctAuto::Auto;
+    }
+    lengths::node_value(node).unwrap_or(LengthPctAuto::Auto)
+}
+
+fn anchor_fn(pool: &StylePool, value: SAuto, kind: AnchorKind) -> Option<AnchorFn> {
+    let SAuto::Expr(id) = value else {
+        return None;
+    };
+    let node = direct_anchor(pool.calc_expr(id));
+    if !kind.accepts(node) {
+        return None;
+    }
+    let (name, fn_kind, fallback) = match node {
+        CalcNode::Anchor(anchor) => (
+            anchor.target.as_deref(),
+            AnchorFnKind::Side(anchor_side(&anchor.side)),
+            anchor.fallback.as_deref(),
+        ),
+        CalcNode::AnchorSize(anchor) => (
+            anchor.target.as_deref(),
+            AnchorFnKind::Size(anchor_size_kind(anchor.size)),
+            anchor.fallback.as_deref(),
+        ),
+        _ => return None,
+    };
+    Some(AnchorFn {
+        name: name.filter(|n| !n.is_empty()).map(Atom::from),
+        kind: fn_kind,
+        fallback: fallback.map(|fb| anchor_fallback_value(pool, fb, kind)),
+    })
 }
 
 fn ext_atoms(value: Option<&ExtValue>) -> Box<[Atom]> {
@@ -363,9 +422,13 @@ fn anchor_rare(
     box_: &ComputedBox,
     rare_layout: &RareLayout,
 ) -> Option<Box<AnchorRare>> {
-    let insets = rare_layout.inset.map(|value| anchor_fn(pool, value, false));
-    let margins = box_.margin.map(|value| anchor_fn(pool, value, true));
-    let sizes = [box_.width, box_.height].map(|value| anchor_fn(pool, value, true));
+    let insets = rare_layout
+        .inset
+        .map(|value| anchor_fn(pool, value, AnchorKind::Inset));
+    let margins = box_
+        .margin
+        .map(|value| anchor_fn(pool, value, AnchorKind::Margin));
+    let sizes = [box_.width, box_.height].map(|value| anchor_fn(pool, value, AnchorKind::Size));
     let ext_value = |prop| pool.ext_value(box_.ext, prop);
     let names = ext_atoms(ext_value(PropertyId::AnchorName));
     let (scope, scope_all) = anchor_scope(ext_value(PropertyId::AnchorScope));
@@ -455,6 +518,28 @@ mod tests {
                 (a - b).abs() < 1e-4,
                 "expected {expected:?}, got {actual:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sand_anchor_fields_match_stylo() {
+        let cases = [
+            "left: anchor(left, 5px);",
+            "top: anchor(--a bottom);",
+            "left: calc(anchor(--x left, calc(anchor(--x left, 20%) + 20px)) + 20px);",
+            "height: anchor-size(--x height, anchor-size(--a1 width));",
+            "width: anchor-size(--a width, 50%);",
+            "position-area: top left;",
+            "margin-left: anchor-size(width);",
+        ];
+        for css in cases {
+            let sand = sand_style(css);
+            let stylo = stylo_style(css);
+            assert_eq!(sand.anchor_rare(), stylo.anchor_rare(), "{css}");
+            assert_eq!(sand.inset(), stylo.inset(), "{css}");
+            assert_eq!(sand.margin, stylo.margin, "{css}");
+            assert_eq!(sand.width, stylo.width, "{css}");
+            assert_eq!(sand.height, stylo.height, "{css}");
         }
     }
 }

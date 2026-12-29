@@ -8,6 +8,7 @@ use sand::computed::{self as sc, StylePool, StyleId};
 use sand::properties::ext::ExtValue;
 use sand::properties::{PropertyId, CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_SIZE};
 
+use super::effects_anchor::{self, AnchorKind};
 use super::lengths;
 use crate::style_extract as ws;
 
@@ -82,8 +83,12 @@ fn map_lp(pool: &StylePool, value: sc::LengthPct) -> ws::LengthPct {
     lengths::length_pct(pool, value).unwrap_or(ws::LengthPct::Px(0.0))
 }
 
-/// A `calc-size()` that Wave cannot hold is `auto`, as in `style_extract`.
-fn map_lpa(pool: &StylePool, value: sc::LengthPctAuto) -> ws::LengthPctAuto {
+/// A Wave length value, with anchor functions mapped as `style_extract` maps them. A
+/// `calc-size()` that Wave cannot hold is `auto`, as there.
+fn map_lpa(pool: &StylePool, value: sc::LengthPctAuto, kind: AnchorKind) -> ws::LengthPctAuto {
+    if let Some(mapped) = effects_anchor::anchor_length(pool, value, kind) {
+        return mapped;
+    }
     lengths::length_pct_auto(pool, value).unwrap_or(ws::LengthPctAuto::Auto)
 }
 
@@ -260,7 +265,9 @@ pub(crate) fn fill(
     let rare_layout = pool.rare_layout(b.rare_layout);
     let paint = pool.paint(b.paint);
     let display = map_display(b.display);
-    let margin = b.margin.map(|value| map_lpa(pool, value));
+    let margin = b
+        .margin
+        .map(|value| map_lpa(pool, value, AnchorKind::Margin));
     let padding = b.padding.map(|value| map_lp(pool, value));
     let border = b.border_width;
 
@@ -269,8 +276,8 @@ pub(crate) fn fill(
     out.float = map_float(b.float, b.direction);
     out.clear = map_clear(b.clear, b.direction);
     out.box_sizing = map_box_sizing(b.box_sizing);
-    out.width = map_lpa(pool, b.width);
-    out.height = map_lpa(pool, b.height);
+    out.width = map_lpa(pool, b.width, AnchorKind::Size);
+    out.height = map_lpa(pool, b.height, AnchorKind::Size);
     out.margin = margin;
     out.border = border;
     out.overflow_x = map_overflow(b.overflow_x);
@@ -344,11 +351,13 @@ pub(crate) fn fill(
 
     let aspect_ratio = aspect_ratio_of(rare_layout);
     rare.padding = padding;
-    rare.inset = rare_layout.inset.map(|value| map_lpa(pool, value));
-    rare.min_width = map_lpa(pool, rare_layout.min_width);
-    rare.min_height = map_lpa(pool, rare_layout.min_height);
-    rare.max_width = map_lpa(pool, rare_layout.max_width);
-    rare.max_height = map_lpa(pool, rare_layout.max_height);
+    rare.inset = rare_layout
+        .inset
+        .map(|value| map_lpa(pool, value, AnchorKind::Inset));
+    rare.min_width = map_lpa(pool, rare_layout.min_width, AnchorKind::Size);
+    rare.min_height = map_lpa(pool, rare_layout.min_height, AnchorKind::Size);
+    rare.max_width = map_lpa(pool, rare_layout.max_width, AnchorKind::Size);
+    rare.max_height = map_lpa(pool, rare_layout.max_height, AnchorKind::Size);
     rare.aspect_ratio = aspect_ratio;
     rare.aspect_ratio_auto = rare_layout.aspect_ratio.auto && aspect_ratio.is_some();
     rare.z_index = rare_layout.z_index;

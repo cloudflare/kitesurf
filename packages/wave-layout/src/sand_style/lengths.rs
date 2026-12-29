@@ -27,8 +27,16 @@ pub(crate) fn length_pct(pool: &StylePool, value: SandLengthPct) -> Option<Lengt
         SandLengthPct::Pct(pct) => Some(LengthPct::Percent(pct / 100.0)),
         SandLengthPct::Calc { px, pct } => {
             let pct = pct / 100.0;
-            let px = if pct == 0.0 { layout_length(px) } else { px };
-            Some(LengthPct::Calc { px, pct })
+            if px == 0.0 {
+                Some(LengthPct::Percent(pct))
+            } else if pct == 0.0 {
+                Some(LengthPct::Calc {
+                    px: layout_length(px),
+                    pct,
+                })
+            } else {
+                Some(LengthPct::Calc { px, pct })
+            }
         }
         SandLengthPct::Expr(id) => length_pct_expr(pool, id),
     }
@@ -42,8 +50,16 @@ pub(crate) fn length_pct_auto(pool: &StylePool, value: SandLengthPctAuto) -> Opt
         SandLengthPctAuto::Pct(pct) => Some(LengthPctAuto::Percent(pct / 100.0)),
         SandLengthPctAuto::Calc { px, pct } => {
             let pct = pct / 100.0;
-            let px = if pct == 0.0 { layout_length(px) } else { px };
-            Some(LengthPctAuto::Calc { px, pct })
+            if px == 0.0 {
+                Some(LengthPctAuto::Percent(pct))
+            } else if pct == 0.0 {
+                Some(LengthPctAuto::Calc {
+                    px: layout_length(px),
+                    pct,
+                })
+            } else {
+                Some(LengthPctAuto::Calc { px, pct })
+            }
         }
         SandLengthPctAuto::Expr(id) => {
             let lp = length_percentage(pool.calc_expr(id))?;
@@ -68,6 +84,28 @@ fn length_pct_expr(pool: &StylePool, id: CalcExprId) -> Option<LengthPct> {
 fn length_percentage(node: &SandCalcNode) -> Option<LengthPercentage> {
     let node = calc_node(node)?;
     Some(LengthPercentage::new_calc(node, Default::default()))
+}
+
+/// A Wave length-percentage from a Sand calc node that holds no anchor function.
+pub(crate) fn node_value(node: &SandCalcNode) -> Option<LengthPctAuto> {
+    let lp = length_percentage(node)?;
+    Some(LengthPctAuto::from_lp(&lp))
+}
+
+/// Whether a Sand calc tree holds an `anchor()` or `anchor-size()` function.
+pub(crate) fn contains_anchor(node: &SandCalcNode) -> bool {
+    match node {
+        SandCalcNode::Anchor(_) | SandCalcNode::AnchorSize(_) => true,
+        SandCalcNode::Min(items) | SandCalcNode::Max(items) | SandCalcNode::Sum(items) => {
+            items.iter().any(contains_anchor)
+        }
+        SandCalcNode::Scale { child, .. }
+        | SandCalcNode::NonNegative(child)
+        | SandCalcNode::Abs(child) => contains_anchor(child),
+        SandCalcNode::CalcSize { expr, .. } => contains_anchor(expr),
+        SandCalcNode::Call { operands, .. } => operands.iter().any(contains_anchor),
+        SandCalcNode::Linear { .. } | SandCalcNode::Size => false,
+    }
 }
 
 fn calc_size(pool: &StylePool, id: CalcExprId) -> Option<LengthPctAuto> {
