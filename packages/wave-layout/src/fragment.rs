@@ -1386,8 +1386,6 @@ impl FragmentTree {
         self.line_items.reserve(room(other.line_items.len()));
         self.shaped_glyphs.reserve(room(other.shaped_glyphs.len()));
         self.alloc_order.reserve(room(other.len()));
-        self.inline_log
-            .reserve(room(other.inline_node_fragment.len()));
         self.node_first_fragment
             .reserve(other.node_first_fragment.len());
         self.inline_node_fragment
