@@ -1,0 +1,668 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+//! Cold ordinary-object dictionary, definition, and key-enumeration helpers.
+use crate::atom::Atom;
+use crate::error::JsError;
+use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader};
+use crate::host::{HostHooks, PropDesc};
+use crate::shape::{DictObject, PropertyFlags};
+use crate::value::{ObjectId, ShapeId, Value};
+use super::Vm;
+use super::property_errors;
+use super::property::{
+    canonical_numeric_index, find_hidden, is_callable, is_integer_indexed, own_private,
+    typed_numeric_index_valid, typed_view, write_own_slot,
+};
+pub(crate) fn is_proxy_object(header: ObjHeader) -> bool {
+    let proxy = header.kind == ObjectKind::Proxy;
+    debug_assert!(header.shape != ShapeId::PROXY || proxy);
+    debug_assert!(!proxy || matches!(header.shape, ShapeId::PROXY | ShapeId::DICT));
+    proxy
+}
+pub(crate) fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
+    crate::builtins::object::parse_index_string(vm.atoms.resolve(atom)?)
+}
+pub(crate) fn element_flags(header: ObjHeader) -> PropertyFlags {
+    let mut flags = PropertyFlags::ENUMERABLE;
+    if header.flags & FLAG_FROZEN == 0 {
+        flags = flags.union(PropertyFlags::WRITABLE);
+    }
+    if header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0 {
+        flags = flags.union(PropertyFlags::CONFIGURABLE);
+    }
+    flags
+}
+fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
+    let elements = header.elements?;
+    let value = vm.heap.elements.get_elem(elements, index)?;
+    (!value.is_empty()).then_some(value)
+}
+type ShapeProps = Vec<(Atom, u16, PropertyFlags)>;
+pub(crate) fn shape_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
+    let mut cursor = shape;
+    while cursor.is_dynamic() {
+        let Some(data) = vm.heap.shapes.shape(cursor) else {
+            break;
+        };
+        let slot = data.last_slot();
+        entries.push((data.last_atom(), slot.offset, slot.flags));
+        cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+    }
+    entries.reverse();
+    entries
+}
+pub(super) fn get_hidden_private(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    recv: Value,
+    atom: Atom,
+) -> Result<Value, JsError> {
+    let by_recv = if recv.is_empty() {
+        None
+    } else if let Some(id) = recv.as_object() {
+        find_hidden(vm, id, atom)?
+    } else {
+        None
+    };
+    let owner = by_recv.or_else(|| {
+        let frame = vm.frames.last().copied()?;
+        own_private(vm, proto, atom).map(|_| proto)
+    });
+    let Some(owner) = owner else {
+        return Ok(Value::UNDEFINED);
+    };
+    let (flags, value, _) = own_private(vm, owner, atom).unwrap_or(MISSING);
+    if flags.is_accessor() && is_callable(vm, value) {
+    }
+    Ok(value)
+}
+pub(super) fn private_dict_mut(
+    vm: &mut Vm,
+    id: ObjectId,
+) -> Result<crate::heap::ArenaMut<'_, DictObject>, JsError> {
+    convert_to_dict(vm, id)?;
+    let raw = vm.heap.header(id).aux;
+    vm.heap
+        .dicts
+        .get_raw_mut(raw)
+        .ok_or_else(|| type_error("invalid dict"))
+}
+/// Inserts or updates an internal hidden slot, ignoring extensibility and integrity flags.
+pub(crate) fn define_hidden_slot(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    value: Value,
+) -> Result<(), JsError> {
+    private_dict_mut(vm, id)?.insert(atom, PropertyFlags::WRITABLE, value, Value::UNDEFINED);
+    bump_proto_if_needed(vm, id);
+    Ok(())
+}
+/// Drops an own property regardless of configurability, for builtin installation repairs.
+pub(crate) fn forget_own_property(vm: &mut Vm, id: ObjectId, atom: Atom) -> bool {
+    if vm.heap.header(id).shape != ShapeId::DICT {
+        let _ = convert_to_dict(vm, id);
+    }
+    let raw = vm.heap.header(id).aux;
+    let removed = vm
+        .heap
+        .dicts
+        .get_raw_mut(raw)
+        bump_proto_if_needed(vm, id);
+    }
+}
+pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
+    let header = vm.heap.header(id);
+    if header.shape == ShapeId::DICT {
+        return Ok(());
+    }
+    let props = shape_props(vm, header.shape);
+    for (atom, offset, flags) in props {
+    }
+    }
+    if header.kind == ObjectKind::Array {
+        if !dict.contains_key(length_atom) {
+            let len = header.elements.map_or(0, |e| vm.heap.elements.len(e));
+            let val = Value::from_number(f64::from(len));
+            dict.insert(length_atom, PropertyFlags::WRITABLE, val, Value::UNDEFINED);
+        }
+    }
+    let dict_id = vm.heap.alloc_dict(dict);
+    vm.heap.clear_inline_slots(id);
+    let mut next = header;
+    next.shape = ShapeId::DICT;
+    next.aux = dict_id.raw();
+    vm.heap.set_header(id, &next);
+    Ok(())
+}
+pub(crate) fn ensure_dict(vm: &mut Vm, id: ObjectId) -> Result<u32, JsError> {
+    let header = vm.heap.header(id);
+    if header.shape != ShapeId::DICT {
+        convert_to_dict(vm, id)?;
+    }
+    Ok(vm.heap.header(id).aux)
+}
+/// Defines an own data property with explicit attributes.
+pub(crate) fn define_data_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    atom: Atom,
+    value: Value,
+    flags: PropertyFlags,
+) -> Result<bool, JsError> {
+    if super::call_cold::is_user_private(vm, atom) {
+    }
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host {
+        let base = vm.enter_roots();
+        let key = atom_key_value(vm, atom);
+        vm.root_temp(key);
+        let desc = PropDesc::data(
+            value,
+            flags.is_writable(),
+            flags.contains(PropertyFlags::ENUMERABLE),
+            flags.contains(PropertyFlags::CONFIGURABLE),
+        );
+        let result = host.host_define_own_prop(vm, header.host_handle(), key, desc);
+        vm.exit_roots(base);
+        return result;
+    }
+    if is_proxy_object(header) {
+        let desc = PropDesc::data(
+            value,
+            flags.is_writable(),
+            flags.contains(PropertyFlags::ENUMERABLE),
+            flags.contains(PropertyFlags::CONFIGURABLE),
+        );
+        return proxy::proxy_define_own_property(vm, host, id, atom, &desc);
+    }
+    let existing = header.shape != ShapeId::DICT && shape_has_prop(vm, header.shape, atom);
+    if header.shape == ShapeId::DICT
+        || flags.is_accessor()
+        || (flags != PropertyFlags::DEFAULT && existing)
+    {
+        if existing && flags == PropertyFlags::DEFAULT {
+            return update_existing_slot(vm, id, header, atom, value, flags);
+        }
+        return dict_define(vm, id, atom, flags, value, Value::UNDEFINED);
+    }
+    if existing {
+        return update_existing_slot(vm, id, header, atom, value, flags);
+    }
+    if header.flags & FLAG_EXTENSIBLE == 0 {
+        return Ok(false);
+    }
+    Ok(true)
+}
+/// Defines or merges an own accessor property, storing it in dictionary storage.
+pub(crate) fn define_accessor_property(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    getter: Value,
+    setter: Value,
+) -> Result<bool, JsError> {
+    if super::call_cold::is_user_private(vm, atom) {
+    }
+    let header = vm.heap.header(id);
+    if header.shape != ShapeId::DICT {
+        convert_to_dict(vm, id)?;
+    }
+    let raw = vm.heap.header(id).aux;
+    let existing = vm
+        .heap
+        .dicts
+        .get_raw(raw)
+        .and_then(|dict| dict.get(atom).copied());
+    let (merged_get, merged_set) = match existing {
+        Some(entry) if entry.flags.is_accessor() => {
+            let get = if getter.is_undefined() {
+                entry.value
+            } else {
+                getter
+            };
+            let set = if setter.is_undefined() {
+                entry.setter
+            } else {
+                setter
+            };
+            (get, set)
+        }
+        _ => (getter, setter),
+    };
+    let flags = PropertyFlags::DEFAULT.union(PropertyFlags::ACCESSOR);
+    dict_define(vm, id, atom, flags, merged_get, merged_set)
+}
+fn dict_define(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    flags: PropertyFlags,
+    value: Value,
+    setter: Value,
+) -> Result<bool, JsError> {
+    let header = vm.heap.header(id);
+    if header.shape != ShapeId::DICT && shape_has_prop(vm, header.shape, atom) {
+        let existing_flags = vm
+            .heap
+            .shapes
+            .lookup(header.shape, atom)
+        if !existing_flags.contains(PropertyFlags::CONFIGURABLE) && flags != existing_flags {
+            return Ok(false);
+        }
+    }
+    let raw = ensure_dict(vm, id)?;
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
+            return Err(type_error("invalid dictionary object"));
+        };
+    }
+    bump_proto_if_needed(vm, id);
+    Ok(true)
+}
+fn update_existing_slot(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: Atom,
+    value: Value,
+    flags: PropertyFlags,
+) -> Result<bool, JsError> {
+    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
+        return Ok(false);
+    };
+    if slot.flags != flags && header.flags & FLAG_EXTENSIBLE == 0 {
+        return Ok(false);
+    }
+    if slot.flags != flags {
+        return dict_define(vm, id, atom, flags, value, Value::UNDEFINED);
+    }
+    if !slot.flags.is_writable() {
+        return Ok(false);
+    }
+    Ok(true)
+}
+fn get_dict_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    dict_raw: u32,
+    recv: Value,
+    atom: Atom,
+) -> Result<Option<Value>, JsError> {
+    let Some(dict) = vm.heap.dicts.get_raw(dict_raw) else {
+        return Ok(None);
+    };
+    let Some(entry) = dict.get(atom).copied() else {
+        return Ok(None);
+    };
+    if entry.flags.is_accessor() {
+        let getter = entry.value;
+        if let Some(value) = crate::builtins::function_legacy::restricted_get(
+            vm,
+            host,
+            recv,
+            atom,
+            getter,
+            entry.setter,
+        )? {
+            return Ok(Some(value));
+        }
+        if is_callable(vm, getter) {
+            return Ok(Some(value));
+        }
+        return Ok(Some(Value::UNDEFINED));
+    }
+    Ok(Some(entry.value))
+}
+pub(super) type GetStep = Option<(Option<Value>, Option<ObjectId>)>;
+pub(crate) fn get_on_chain(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    start: ObjectId,
+    recv: Value,
+    atom: Atom,
+    typed_length: bool,
+) -> Result<Value, JsError> {
+    let mut current = start;
+    while let Some(next) = get_on_object_with(vm, host, current, recv, atom, typed_length)? {
+        if let Some(value) = next.0 {
+            return Ok(value);
+        }
+        let Some(parent) = next.1 else {
+            break;
+        };
+        current = parent;
+    }
+    Ok(Value::UNDEFINED)
+}
+pub(super) fn get_primitive_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    recv: Value,
+    atom: Atom,
+) -> Result<Value, JsError> {
+    if let Some(id) = recv.as_string() {
+            let length = vm.heap.strings.len(id);
+            return Ok(Value::from_i32(length as i32));
+        }
+    }
+    match super::inherited_set::primitive_proto(vm, recv)? {
+        Some(proto) => get_on_chain(vm, host, proto, recv, atom, true),
+        None => Ok(Value::UNDEFINED),
+    }
+}
+
+pub(super) fn get_on_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    recv: Value,
+    atom: Atom,
+) -> Result<GetStep, JsError> {
+    get_on_object_with(vm, host, id, recv, atom, true)
+}
+
+fn get_on_object_with(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    recv: Value,
+    atom: Atom,
+    typed_length: bool,
+) -> Result<GetStep, JsError> {
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host {
+        let value = host.host_get_prop(vm, header.host_handle(), recv, atom)?;
+        return Ok(Some((Some(value), None)));
+    }
+    if is_proxy_object(header) {
+        let value = proxy::proxy_get(vm, host, id, atom, recv)?;
+        return Ok(Some((Some(value), None)));
+    }
+        && let Some(unit) = boxed_string::character(vm, id, index)
+        return Ok(Some((Some(unit), None)));
+    let header = super::observe_closure_meta(vm, id, header, atom)?;
+    if header.kind == ObjectKind::TypedArray
+        && is_integer_indexed(vm, id)
+        && let Some(index) = canonical_numeric_index(vm, atom)
+    {
+        let value = if typed_numeric_index_valid(vm, host, id, index) {
+            typed_array_get_with_host(vm, host, id, index as u32).unwrap_or(Value::UNDEFINED)
+        } else {
+            Value::UNDEFINED
+        };
+        return Ok(Some((Some(value), None)));
+    }
+    if header.kind == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && let Some((_, value)) = super::arguments::mapped_props(vm, id, index)
+    {
+        return Ok(Some((Some(value), None)));
+    }
+    if let Some(value) = dense_element(vm, header, atom) {
+        return Ok(Some((Some(value), None)));
+    }
+        return Ok(Some((
+            Some(current_array_length(vm, id, header, atom)),
+            None,
+        )));
+    if header.shape == ShapeId::DICT {
+        if let Some(value) = get_dict_property(vm, host, header.aux, recv, atom)? {
+            return Ok(Some((Some(value), None)));
+        }
+        let value = read_own_slot(vm, id, header, slot.offset);
+        return Ok(Some((Some(value), None)));
+    }
+    if typed_length
+        && recv.as_object() == Some(id)
+        && header.kind == ObjectKind::TypedArray
+        && typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW)
+    {
+        crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
+        let length = typed_view(vm, id).map_or(0, |view| view.length);
+        return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
+    }
+    Ok(Some((None, header.proto)))
+}
+pub(super) fn try_set_own(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    recv: Value,
+    atom: Atom,
+    value: Value,
+    strict: bool,
+) -> Result<bool, JsError> {
+    let header = vm.heap.header(id);
+    if is_proxy_object(header) {
+        let allowed = proxy::proxy_set(vm, host, id, atom, value, recv)?;
+        if !allowed && strict {
+            return Err(property_errors::refused_by_proxy(vm, "set", atom));
+        }
+        return Ok(true);
+    }
+    if header.kind == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && super::arguments::write_mapped(vm, id, index, value)
+    {
+        return Ok(true);
+    }
+    if header.shape == ShapeId::DICT {
+        let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
+            return Ok(false);
+        };
+        let Some(entry) = dict.get(atom).copied() else {
+            return Ok(false);
+        };
+        if entry.flags.is_accessor() {
+            let setter = entry.setter;
+            if is_callable(vm, setter) {
+            } else if strict {
+                return Err(property_errors::read_only(vm, recv, atom));
+            }
+            return Ok(true);
+        }
+        if !entry.flags.is_writable() {
+            if strict {
+                return Err(property_errors::read_only(vm, recv, atom));
+            }
+            return Ok(false);
+        }
+        }
+            bump_proto_if_needed(vm, id);
+        }
+        return Ok(true);
+    }
+    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
+        return Ok(false);
+    };
+    if slot.flags.is_accessor() {
+    }
+    if !slot.flags.is_writable() {
+        return if strict {
+            Err(property_errors::read_only(vm, recv, atom))
+        } else {
+            Ok(false)
+        };
+    }
+    Ok(true)
+}
+/// Enumerates own enumerable string keys in spec order (dense indices, then names).
+pub fn own_enumerable_keys(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+) -> Result<Vec<Value>, JsError> {
+    crate::builtins::object::own_enumerable_keys(vm, host, target)
+}
+#[rustfmt::skip]
+    if header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE != 0 { return false; }
+    const BOUND: u16 = 1 << 15; const ARROW: u16 = crate::compiler::bytecode::ChunkFlags::ARROW; const GENERATOR: u16 = crate::compiler::bytecode::ChunkFlags::GENERATOR; const NON_CTOR: u16 = ARROW | crate::compiler::bytecode::ChunkFlags::ASYNC | crate::compiler::bytecode::ChunkFlags::METHOD; const CTORS: u16 = crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR | crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;
+    if flags & BOUND != 0 { return false; }
+    if flags & GENERATOR != 0 { return true; }
+    flags & NON_CTOR == 0 && (flags & CTORS == 0 || header.flags & crate::heap::FLAG_CTOR != 0)
+}
+fn regexp_last_index(vm: &Vm, atom: Atom) -> bool {
+    !atom.is_symbol()
+        && vm
+            .atoms
+            .resolve(atom)
+            .is_some_and(|text| text == "lastIndex")
+}
+fn synthetic_own_desc(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: Atom,
+) -> Option<PropDesc> {
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
+        let writable = header.flags & FLAG_FROZEN == 0;
+        return Some(PropDesc::data(
+            Value::from_f64(f64::from(array_length(vm, id))),
+            writable,
+            false,
+            false,
+        ));
+    }
+    if header.kind == ObjectKind::RegExp && regexp_last_index(vm, atom) {
+        return Some(PropDesc::data(Value::from_i32(0), true, false, false));
+    }
+    None
+}
+/// Reads an own property descriptor as a `PropDesc` for internal callers.
+pub fn get_own_property_desc(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+) -> Result<Option<PropDesc>, JsError> {
+    let Some(id) = target.as_object() else {
+        return Ok(None);
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host {
+        let base = vm.enter_roots();
+        vm.root_temp(key);
+        let result = host.host_get_own_prop_desc(vm, header.host_handle(), key);
+        vm.exit_roots(base);
+        return result;
+    }
+    if is_proxy_object(header) {
+        let Ok(atom) = super::ops::value_to_atom(vm, host, key) else {
+            return Ok(None);
+        };
+        return proxy::proxy_get_own_property_descriptor(vm, host, id, atom);
+    }
+    let atom = super::ops::value_to_atom(vm, host, key)?;
+    own_descriptor_atom(vm, host, id, atom)
+}
+fn data_desc(value: Value, flags: PropertyFlags) -> PropDesc {
+    PropDesc::data(
+        value,
+        flags.is_writable(),
+        flags.contains(PropertyFlags::ENUMERABLE),
+        flags.contains(PropertyFlags::CONFIGURABLE),
+    )
+}
+/// Reads an own descriptor of a non-proxy, non-host object at an atom key.
+pub(crate) fn own_descriptor_atom(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    atom: Atom,
+) -> Result<Option<PropDesc>, JsError> {
+    let header = vm.heap.header(id);
+    let header = super::observe_closure_meta(vm, id, header, atom)?;
+    if header.kind == ObjectKind::TypedArray
+        && is_integer_indexed(vm, id)
+        && let Some(index) = canonical_numeric_index(vm, atom)
+    {
+        let value = if typed_numeric_index_valid(vm, host, id, index) {
+            typed_array_get_with_host(vm, host, id, index as u32)
+        } else {
+            None
+        };
+    if header.kind == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && let Some((flags, value)) = super::arguments::mapped_props(vm, id, index)
+    {
+        return Ok(Some(data_desc(value, flags)));
+    }
+    if let Some(value) = dense_element(vm, header, atom) {
+        return Ok(Some(data_desc(value, element_flags(header))));
+    }
+    if header.shape == ShapeId::DICT {
+        if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
+            && let Some(entry) = dict.get(atom)
+        {
+            let flags = entry.flags;
+            if flags.is_accessor() {
+                return Ok(Some(PropDesc::accessor(
+                    entry.value,
+                    entry.setter,
+                    flags.contains(PropertyFlags::ENUMERABLE),
+                    flags.contains(PropertyFlags::CONFIGURABLE),
+                )));
+            }
+            let value = if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
+                current_array_length(vm, id, header, atom)
+            } else {
+                entry.value
+            };
+            return Ok(Some(data_desc(value, flags)));
+        }
+        return Ok(synthetic_own_desc(vm, id, header, atom));
+    }
+    if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+        let value = read_own_slot(vm, id, header, slot.offset);
+        return Ok(Some(data_desc(value, slot.flags)));
+    }
+    Ok(synthetic_own_desc(vm, id, header, atom))
+}
+/// Implements the `in` operator with dense elements and proxy support.
+pub(crate) fn has_property_full(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    atom: Atom,
+) -> Result<bool, JsError> {
+    if super::call_cold::is_user_private(vm, atom) {
+    }
+    let Some(mut current) = value.as_object() else {
+            return Ok(true);
+        }
+        return Ok(false);
+    };
+    loop {
+        let header = vm.heap.header(current);
+        if header.kind == ObjectKind::Host {
+            let base = vm.enter_roots();
+            let key = atom_key_value(vm, atom);
+            vm.root_temp(key);
+            let result = host.host_has_prop(vm, header.host_handle(), key);
+            vm.exit_roots(base);
+            return result;
+        }
+        if is_proxy_object(header) {
+            return proxy::proxy_has(vm, host, current, atom);
+        }
+        if header.kind == ObjectKind::TypedArray
+            && is_integer_indexed(vm, current)
+            && let Some(index) = canonical_numeric_index(vm, atom)
+        {
+            return Ok(typed_numeric_index_valid(vm, host, current, index));
+        }
+        if own_descriptor_atom(vm, host, current, atom)?.is_some() {
+            return Ok(true);
+        }
+        let Some(proto) = vm.heap.header(current).proto else {
+            break;
+        };
+        current = proto;
+    }
+    Ok(false)
+}
+#[cfg(test)]
+#[path = "property_key_tests.rs"]
+mod property_key_tests;

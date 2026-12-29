@@ -1,0 +1,2 @@
+#[inline(never)]
+#[inline(never)]
