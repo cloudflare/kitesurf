@@ -4890,5 +4890,48 @@ mod tests {
         assert!(expanded(RuleInsetCap, "1px 2px 3px").is_empty());
         assert!(expanded(ColumnRule, "repeat(auto, 1px) repeat(auto, 2px)").is_empty());
         assert!(expanded(Rule, "repeat(0, 1px solid red)").is_empty());
+        assert_eq!(
+            values(RowRule, "1px solid red, 2px dashed blue"),
+            ["1px, 2px", "solid, dashed", "red, blue"]
+        );
+        assert_eq!(
+            values(Rule, "repeat(2, 1px solid red, 2px dashed blue)"),
+            [
+                "repeat(2, 1px, 2px)",
+                "repeat(2, solid, dashed)",
+                "repeat(2, red, blue)",
+                "repeat(2, 1px, 2px)",
+                "repeat(2, solid, dashed)",
+                "repeat(2, red, blue)"
+            ]
+        );
+        assert_eq!(values(RuleStyle, "solid, dashed"), ["solid, dashed"; 2]);
+        assert_eq!(values(RuleWidth, "thin, 2px"), ["thin, 2px"; 2]);
+        assert_eq!(values(ColumnRuleInsetCap, "1px 2px"), ["1px", "2px"]);
+        assert_eq!(values(ColumnRuleInsetEnd, "1px"), ["1px"; 2]);
+        assert_eq!(
+            values(ColumnRuleInset, "1px / 2px"),
+            ["1px", "1px", "2px", "2px"]
+        );
+        assert_eq!(
+            values(RowRuleInset, "1px 2px / 3px 4px"),
+            ["1px", "2px", "3px", "4px"]
+        );
+        assert_eq!(values(RuleInsetStart, "overlap-join"), ["overlap-join"; 4]);
+        assert_eq!(values(RuleInsetEnd, "1px"), ["1px"; 4]);
+        assert_eq!(
+            values(RuleInsetJunction, "overlap-join 1px"),
+            ["overlap-join", "1px", "overlap-join", "1px"]
+        );
+        assert_eq!(
+            values(ColumnRule, "repeat(2, 1px solid red,)"),
+            ["repeat(2, 1px)", "repeat(2, solid)", "repeat(2, red)"]
+        );
+        assert!(expanded(Rule, "repeat(2, 1px solid red, , 2px dashed blue)").is_empty());
+        assert!(expanded(
+            RowRule,
+            "repeat(auto, solid red), repeat(auto, dashed blue)"
+        )
+        .is_empty());
     }
 }
