@@ -151,15 +151,64 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
 ];
 
 // SVG presentation attributes, each named after its CSS property.
-const SVG_PRESENTATION_ATTRS: &str = "alignment-baseline baseline-shift buffered-rendering \
-    clip clip-path clip-rule color color-interpolation color-interpolation-filters \
-    color-rendering cursor direction display dominant-baseline fill fill-opacity fill-rule \
-    filter flood-color flood-opacity font-family font-size font-stretch font-style font-weight \
-    image-rendering letter-spacing lighting-color marker-end marker-mid marker-start mask-type \
-    opacity overflow paint-order pointer-events shape-rendering stop-color stop-opacity stroke \
-    stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit \
-    stroke-opacity stroke-width text-anchor text-rendering transform transform-origin \
-    unicode-bidi vector-effect visibility word-spacing writing-mode";
+const SVG_PRESENTATION_ATTRS: &[&str] = &[
+    "alignment-baseline",
+    "baseline-shift",
+    "buffered-rendering",
+    "clip",
+    "clip-path",
+    "clip-rule",
+    "color",
+    "color-interpolation",
+    "color-interpolation-filters",
+    "color-rendering",
+    "cursor",
+    "direction",
+    "display",
+    "dominant-baseline",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "filter",
+    "flood-color",
+    "flood-opacity",
+    "font-family",
+    "font-size",
+    "font-stretch",
+    "font-style",
+    "font-weight",
+    "image-rendering",
+    "letter-spacing",
+    "lighting-color",
+    "marker-end",
+    "marker-mid",
+    "marker-start",
+    "mask-type",
+    "opacity",
+    "overflow",
+    "paint-order",
+    "pointer-events",
+    "shape-rendering",
+    "stop-color",
+    "stop-opacity",
+    "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "stroke-width",
+    "text-anchor",
+    "text-rendering",
+    "transform",
+    "transform-origin",
+    "unicode-bidi",
+    "vector-effect",
+    "visibility",
+    "word-spacing",
+    "writing-mode",
+];
 
 // SVG presentation attributes that are CSS shorthands.
 const SVG_SHORTHAND_ATTRS: &[(&str, ShorthandId)] = &[
@@ -309,11 +358,38 @@ fn ci_lookup<T: Copy>(value: &str, table: &[(&str, T)]) -> Option<T> {
 
 /// Whether `name_lower` is an HTML or SVG presentational hint attribute.
 pub fn is_presentational_hint_attr(name_lower: &str) -> bool {
-    contains_ci(PRESENTATIONAL_HINT_ATTRS, name_lower)
+    may_be_hint_attr(name_lower) && contains_ci(PRESENTATIONAL_HINT_ATTRS, name_lower)
 }
 
 fn contains_ci(table: &[&str], name: &str) -> bool {
     table.binary_search_by(|probe| cmp_ci(probe, name)).is_ok()
+}
+
+/// Bit masks of the hint attribute name lengths, indexed by `name_slot`.
+static HINT_NAME_LENS: [u32; 64] = {
+    let mut lens = [0; 64];
+    let mut index = 0;
+    while index < PRESENTATIONAL_HINT_ATTRS.len() {
+        let name = PRESENTATIONAL_HINT_ATTRS[index].as_bytes();
+        lens[name_slot(name[0], name[name.len() - 1])] |= 1 << name.len();
+        index += 1;
+    }
+    lens
+};
+
+/// The factor keeps common names such as class, id, href and style out of the used slots.
+const fn name_slot(first: u8, last: u8) -> usize {
+    ((first | 0x20).wrapping_mul(27) ^ (last | 0x20)) as usize & 63
+}
+
+/// Runs for every attribute of the page, so most names must fail on one table lookup.
+fn may_be_hint_attr(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    let lens = HINT_NAME_LENS[name_slot(first, last)];
+    bytes.len() < 32 && lens >> bytes.len() & 1 != 0
 }
 
 /// Append the presentational hints declared by `node`'s attributes to `out`.
@@ -1018,6 +1094,9 @@ fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let tag = dom.tag_name(node).unwrap_or("");
     let geometry = ci_lookup(tag, SVG_GEOMETRY_ATTRS).unwrap_or(&[]);
     dom.for_each_attr_name(node, |name| {
+        if !may_be_hint_attr(name) {
+            return;
+        }
         let Some(raw) = dom.attr_value(node, name) else {
             return;
         };
@@ -1194,9 +1273,7 @@ fn svg_transform_function(name: &str, numbers: &[f32]) -> Option<String> {
 }
 
 fn svg_attr_property(name: &str, geometry: &[&str]) -> Option<PropertyId> {
-    let presentation = SVG_PRESENTATION_ATTRS
-        .split_ascii_whitespace()
-        .any(|attr| crate::ascii::eq_ci(name, attr));
+    let presentation = contains_ci(SVG_PRESENTATION_ATTRS, name);
     let owned = geometry.iter().any(|attr| crate::ascii::eq_ci(name, attr));
     if !presentation && !owned {
         return None;
@@ -1364,6 +1441,13 @@ mod tests {
         ];
         for attr in plain {
             assert!(!is_presentational_hint_attr(attr), "{attr}");
+        }
+        for attr in ["class", "id", "href", "src", "style", "title", "value"] {
+            assert!(!may_be_hint_attr(attr), "{attr}");
+        }
+        assert!(SVG_PRESENTATION_ATTRS.is_sorted());
+        for attr in SVG_PRESENTATION_ATTRS {
+            assert!(is_presentational_hint_attr(attr), "{attr}");
         }
     }
 
