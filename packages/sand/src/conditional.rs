@@ -781,15 +781,6 @@ fn compare_feature(
     Some(cmp_op(actual, op, target))
 }
 
-fn split_number_unit(s: &str) -> Option<(f32, &str)> {
-    let s = s.trim_ascii();
-    let end = s
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-')))
-        .unwrap_or(s.len());
-    let num: f32 = s.get(..end)?.parse().ok()?;
-    Some((num, s.get(end..)?))
-}
-
 fn parse_length_px(s: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> Option<f32> {
     let (width, height) = (media.viewport_width(), media.viewport_height());
     let ctx = EvalContext {
