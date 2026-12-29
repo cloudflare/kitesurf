@@ -666,25 +666,21 @@ enum StoredGlyphs {
 
 impl StoredGlyphs {
     fn new(glyphs: &[ShapedGlyph]) -> Self {
-        let compact = glyphs.iter().all(|glyph| {
-            glyph.y_advance.to_bits() == 0
+        let mut shared = glyphs.first().map(|glyph| glyph.y_offset);
+        for glyph in glyphs {
+            let compact = glyph.y_advance.to_bits() == 0
                 && glyph.x_offset.to_bits() == 0
                 && glyph.glyph_id <= u16::MAX as u32
                 && glyph.cluster <= 0x7fff
-                && glyph.flags <= 1
-        });
-        if !compact {
-            return Self::Full(glyphs.into());
+                && glyph.flags <= 1;
+            if !compact {
+                return Self::Full(glyphs.into());
+            }
+            if shared.is_some_and(|y| y.to_bits() != glyph.y_offset.to_bits()) {
+                shared = None;
+            }
         }
-        let shared_y = glyphs
-            .first()
-            .filter(|first| {
-                glyphs
-                    .iter()
-                    .all(|glyph| glyph.y_offset.to_bits() == first.y_offset.to_bits())
-            })
-            .map(|glyph| glyph.y_offset);
-        if let Some(y_offset) = shared_y {
+        if let Some(y_offset) = shared {
             let mut out = Vec::with_capacity(glyphs.len());
             for glyph in glyphs {
                 let cluster_flags = (glyph.cluster as u16) | ((glyph.flags as u16) << 15);
@@ -785,8 +781,6 @@ struct ContentData {
     items: StoredItems,
     parts: StoredParts,
     glyphs: StoredGlyphs,
-    advances: Box<[f32]>,
-    flags: Box<[u8]>,
     para_bidi: Box<[BidiRun]>,
     para_base: Box<[(u32, bool)]>,
     rare: Option<Box<ContentRare>>,
@@ -799,8 +793,6 @@ impl ContentData {
             + self.items.bytes()
             + self.parts.bytes()
             + self.glyphs.bytes()
-            + self.advances.len() * size_of::<f32>()
-            + self.flags.len()
             + self.para_bidi.len() * size_of::<BidiRun>()
             + self.para_base.len() * size_of::<(u32, bool)>()
             + self.rare.as_deref().map_or(0, ContentRare::bytes)
@@ -1177,7 +1169,7 @@ pub(super) fn prepare(
     collect(ctx, root, &space, key.relative_block, s);
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
     // The first line gets its style from sources that every pass collects again.
-    let can_outlive_pass = !ctx.first_line_sources.contains_key(&root);
+    let can_outlive_pass = ctx.first_line_sources.is_empty() || !ctx.first_line_sources.contains_key(&root);
     // Only boxes that a flex, grid, table or shrink-to-fit context can ask again keep content.
     if can_outlive_pass && !may_repeat(ctx.boxes, ctx.doc, root, &mut ctx.cache.prepared) {
         return;
@@ -1249,8 +1241,6 @@ pub(super) fn prepare(
             items: StoredItems::new(&s.items, &s.atomics_pool, &s.edges_pool),
             parts: StoredParts::new(&s.parts_pool),
             glyphs: StoredGlyphs::new(&s.shaped.glyphs),
-            advances: s.item_advances.as_slice().into(),
-            flags: s.item_flags.as_slice().into(),
             para_bidi,
             para_base,
             rare,
@@ -1357,10 +1347,9 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         .restore(&mut s.items, &mut s.atomics_pool, &mut s.edges_pool);
     data.parts.restore(&mut s.parts_pool);
     data.glyphs.restore(&mut s.shaped.glyphs);
-    s.item_advances.extend_from_slice(&data.advances);
-    s.item_flags.extend_from_slice(&data.flags);
-    s.refresh_clone_widths();
+    s.sync_item_soa();
     s.refresh_pass_flags(content.key.base_rtl);
+    if s.has_clone { s.refresh_clone_widths(); }
     if data.para_bidi.is_empty() {
         if !data.text.is_empty() {
             s.para_bidi.push(BidiRun {
