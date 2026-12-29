@@ -3103,16 +3103,16 @@ fn resolve_raw_runs(
     raw_runs
 }
 
-fn assign_cluster_ends(glyphs: &mut [CanvasGlyph], source_end: u32) {
-    let clusters: Vec<u32> = glyphs.iter().map(|glyph| glyph.cluster).collect();
-    for glyph in glyphs.iter_mut() {
-        let next = clusters
-            .iter()
-            .copied()
-            .filter(|&cluster| cluster > glyph.cluster)
-            .min()
-            .unwrap_or(source_end);
-        glyph.cluster_end = next;
+fn assign_cluster_ends(glyphs: &mut [CanvasGlyph], source_end: u32, rtl: bool) {
+    let (mut end, mut previous) = (source_end, None);
+    let count = glyphs.len();
+    for step in 0..count {
+        let glyph = &mut glyphs[if rtl { step } else { count - 1 - step }];
+        if previous != Some(glyph.cluster) {
+            end = previous.unwrap_or(source_end);
+            previous = Some(glyph.cluster);
+        }
+        glyph.cluster_end = end;
     }
 }
 
@@ -3203,7 +3203,11 @@ fn shape_text(font: &FontSpec, text: &str, lang: &str, kerning: bool) -> Option<
                 pen_x += glyph.x_advance;
             }
             let glyph_len = glyphs.len() - glyph_start;
-            assign_cluster_ends(&mut glyphs[glyph_start..], raw.end as u32);
+            assign_cluster_ends(
+                &mut glyphs[glyph_start..],
+                raw.end as u32,
+                raw.level & 1 == 1,
+            );
             if glyph_len > 0 {
                 runs.push(CanvasTextRun {
                     glyph_start,
@@ -5158,6 +5162,42 @@ mod text_cluster_tests {
         assert_eq!(list[0]["end"].as_u64(), Some(2));
         assert_eq!(list[1]["start"].as_u64(), Some(2));
         assert_eq!(list[1]["end"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn cluster_ends_follow_either_direction_in_one_pass() {
+        let glyphs = |clusters: &[u32]| -> Vec<CanvasGlyph> {
+            clusters
+                .iter()
+                .map(|&cluster| CanvasGlyph {
+                    glyph_id: 0,
+                    cluster,
+                    cluster_end: cluster,
+                    x: 0.0,
+                    y: 0.0,
+                })
+                .collect()
+        };
+        let mut ltr = glyphs(&[0, 0, 1, 2, 2]);
+        assign_cluster_ends(&mut ltr, 3, false);
+        let ltr_ends: Vec<u32> = ltr.iter().map(|g| g.cluster_end).collect();
+        assert_eq!(ltr_ends, [1, 1, 2, 3, 3]);
+        let mut rtl = glyphs(&[2, 2, 1, 0]);
+        assign_cluster_ends(&mut rtl, 3, true);
+        let rtl_ends: Vec<u32> = rtl.iter().map(|g| g.cluster_end).collect();
+        assert_eq!(rtl_ends, [3, 3, 2, 1]);
+        let mut many: Vec<CanvasGlyph> = (0..5000)
+            .map(|cluster| CanvasGlyph {
+                glyph_id: 0,
+                cluster,
+                cluster_end: cluster,
+                x: 0.0,
+                y: 0.0,
+            })
+            .collect();
+        assign_cluster_ends(&mut many, 5000, false);
+        assert_eq!(many[0].cluster_end, 1);
+        assert_eq!(many[4999].cluster_end, 5000);
     }
 
     #[test]
