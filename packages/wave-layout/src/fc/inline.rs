@@ -784,6 +784,34 @@ fn push_item_soa(items: &mut Vec<Item>, advances: &mut Vec<f32>, flags: &mut Vec
     advances.push(advance);
     flags.push(flag);
 }
+/// Push text items for `start..end` parts, splitting past `u16::MAX` so no part is lost.
+fn push_text_split(items: &mut Vec<Item>, advances: &mut Vec<f32>, flags: &mut Vec<u8>, parts: &[Part], template: TextAtom, start: u32, end: u32) {
+    let (mut at, mut first) = (start as usize, true);
+    loop {
+        let remaining = (end as usize).saturating_sub(at);
+        let take = remaining.min(u16::MAX as usize);
+        let last = take == remaining;
+        let mut atom = template;
+        atom.part_start = u32::try_from(at).unwrap_or(u32::MAX);
+        atom.part_len = u16::try_from(take).unwrap_or(u16::MAX);
+        if !first { atom.starts_space = false; }
+        if !last {
+            atom.trailing_width = 0.0;
+            atom.trailing_space = 0.0;
+            atom.kept_space = 0.0;
+            atom.break_after = false;
+            atom.mandatory = false;
+            atom.forced_break = false;
+            atom.clear = ClearSide::None;
+            atom.break_metrics = (0.0, 0.0);
+            atom.newline = None;
+        }
+        push_item_soa(items, advances, flags, Item::Text(atom), parts, &[], &[]);
+        if last { break; }
+        at += take;
+        first = false;
+    }
+}
 /// Width of an item, from the cached SoA when its advance does not depend on the cursor.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -2944,7 +2972,7 @@ fn bidi_level_at(runs: &[BidiRun], offset: u32) -> u8 {
     runs.get(index).map_or(0, |run| run.level)
 }
 
-fn push_bidi_marker_parts(s: &mut InlineScratch, start: u32, len: u32, is_vertical: bool) -> (u32, u16) {
+fn push_bidi_marker_parts(s: &mut InlineScratch, start: u32, len: u32, is_vertical: bool) -> u32 {
     let part_start = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
     let InlineScratch { para_bidi, bidi, parts_pool, .. } = s;
     let end = (start as usize).saturating_add(len as usize);
@@ -2956,8 +2984,7 @@ fn push_bidi_marker_parts(s: &mut InlineScratch, start: u32, len: u32, is_vertic
             parts_pool.push(bidi_part(run.start, run.end, run.level, is_vertical, start, 0.0, 0.0));
         }
     }
-    let part_len = u16::try_from(parts_pool.len().saturating_sub(part_start as usize)).unwrap_or(u16::MAX);
-    (part_start, part_len)
+    part_start
 }
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -3033,10 +3060,11 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
-                let (part_start, part_len) = push_bidi_marker_parts(s, start, len, is_vertical);
-                s.push_item(Item::Text(TextAtom {
-                    part_start,
-                    part_len,
+                let part_start = push_bidi_marker_parts(s, start, len, is_vertical);
+                let part_end = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
+                push_text_split(&mut s.items, &mut s.item_advances, &mut s.item_flags, &s.parts_pool, TextAtom {
+                    part_start: 0,
+                    part_len: 0,
                     trailing_width: 0.0,
                     trailing_space: 0.0,
                     kept_space: 0.0,
@@ -3050,7 +3078,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     clear: ClearSide::None,
                     break_metrics: (0.0, 0.0),
                     newline: None,
-                }));
+                }, part_start, part_end);
             }
             Raw::Edge(edge, start) => {
                 if !edge.is_ruby {
@@ -3787,13 +3815,13 @@ fn shape_text(
                     let piece = word_pieces::Piece { start: char_start, word_end: char_end, trim: piece_trim, end: slice_end };
                     piece_trailing = pieces.push(piece, &shaped.glyphs, parts_pool);
                 }
-                let piece_len = u16::try_from(parts_pool.len().saturating_sub(piece_start as usize)).unwrap_or(u16::MAX);
+                let piece_end = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
                 let piece_text = head.get(char_start..char_end).unwrap_or("");
                 let visible = content(piece_text, style.white_space);
                 let breaks_after_word = !br.mandatory && (!is_sentinel || boundary_break);
-                push_item_soa(items, item_advances, item_flags, Item::Text(TextAtom {
-                    part_start: piece_start,
-                    part_len: piece_len,
+                push_text_split(items, item_advances, item_flags, parts_pool.as_slice(), TextAtom {
+                    part_start: 0,
+                    part_len: 0,
                     trailing_width: if attach_trailing && hangs && style.white_space != WhiteSpaceMode::BreakSpaces { piece_trailing } else { 0.0 },
                     trailing_space: if attach_trailing { piece_trailing } else { 0.0 },
                     kept_space: if attach_trailing && is_kept { piece_trailing } else { 0.0 },
@@ -3807,7 +3835,7 @@ fn shape_text(
                     clear: ClearSide::None,
                     break_metrics: (0.0, 0.0),
                     newline: None,
-                }), parts_pool.as_slice(), &[], &[]);
+                }, piece_start, piece_end);
             }
             if !br.mandatory {
                 start = end;
@@ -3847,7 +3875,6 @@ fn shape_text(
                 }
             }
         }
-        let part_len = u16::try_from(parts_pool.len() - part_start as usize).unwrap_or(u16::MAX);
         if visible_end > start || br.mandatory {
             let visible = visible_end > start
                 && content(segment, style.white_space);
@@ -3858,9 +3885,10 @@ fn shape_text(
                 (0.0, 0.0)
             };
             let break_spaces = style.white_space == WhiteSpaceMode::BreakSpaces;
-            push_item_soa(items, item_advances, item_flags, Item::Text(TextAtom {
-                part_start,
-                part_len,
+            let part_end = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
+            push_text_split(items, item_advances, item_flags, parts_pool.as_slice(), TextAtom {
+                part_start: 0,
+                part_len: 0,
                 trailing_width: if hangs && !break_spaces { trailing } else { 0.0 },
                 trailing_space: trailing,
                 kept_space: if is_kept { trailing } else { 0.0 },
@@ -3874,7 +3902,7 @@ fn shape_text(
                 clear: ClearSide::None,
                 break_metrics,
                 newline: text.node_id.filter(|_| br.mandatory).map(|node| (node, source_offset.saturating_add(u32::try_from(visible_end).unwrap_or(u32::MAX)))),
-            }), parts_pool.as_slice(), &[], &[]);
+            }, part_start, part_end);
         }
         if soft_hyphen {
             let hyphen_part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
@@ -3923,10 +3951,10 @@ fn shape_text(
                     trim_trailing: 0.0,
                 });
             }
-            let hyphen_len = u16::try_from(parts_pool.len() - hyphen_part_start as usize).unwrap_or(u16::MAX);
-            push_item_soa(items, item_advances, item_flags, Item::Text(TextAtom {
-                part_start: hyphen_part_start,
-                part_len: hyphen_len,
+            let hyphen_part_end = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
+            push_text_split(items, item_advances, item_flags, parts_pool.as_slice(), TextAtom {
+                part_start: 0,
+                part_len: 0,
                 trailing_width: 0.0,
                 trailing_space: 0.0,
                 kept_space: 0.0,
@@ -3940,7 +3968,7 @@ fn shape_text(
                 clear: ClearSide::None,
                 break_metrics: (0.0, 0.0),
                 newline: None,
-            }), parts_pool.as_slice(), &[], &[]);
+            }, hyphen_part_start, hyphen_part_end);
         }
         start = end;
     }
@@ -7305,6 +7333,24 @@ mod tests {
         assert_eq!(items.len(), 2);
         let widths: Vec<f32> = items.iter().map(|item| if let LineItem::TextRun { width, .. } = item { *width } else { 0.0 }).collect();
         assert!(widths[0] > 24.0); assert!((widths.iter().sum::<f32>() - output[0].rect.width).abs() < 1e-3);
+    }
+    #[test] fn nowrap_line_keeps_runs_past_u16_max() {
+        let mut tree = BoxTree::new();
+        let style = BoxStyle { font_size: 10.0, line_height: Some(12.0), white_space: WhiteSpaceMode::Nowrap, ..BoxStyle::default() };
+        let root = root(&mut tree, style.clone());
+        let value = "a\u{05D0}".repeat(35_000);
+        text(&mut tree, root, &value, style);
+        let (frags, id) = run(&tree, root, 1_000_000.0, &mut ExclusionSpace::new());
+        let output = lines(&frags, id);
+        assert_eq!(output.len(), 1);
+        let items = frags.line_items(&output[0]);
+        let total: f32 = items.iter().map(|item| if let LineItem::TextRun { width, .. } = item { *width } else { 0.0 }).sum();
+        assert!((total - 420_000.0).abs() < 1e-2, "{total}");
+        let last = items.iter().find_map(|item| match item {
+            LineItem::TextRun { source_start, width, glyph_len, .. } if *source_start == 104_998 => Some((*width, *glyph_len)),
+            _ => None,
+        });
+        assert!(last.is_some_and(|(width, glyph_len)| (width - 6.0).abs() < 1e-3 && glyph_len == 1), "{last:?}");
     }
     fn real_font_bytes(name: &str) -> Vec<u8> {
         let path = format!("{}/../engine/public/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
