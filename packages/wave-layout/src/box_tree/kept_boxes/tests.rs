@@ -129,13 +129,18 @@ impl Page {
     fn assert_fresh(&self, label: &str) {
         let (mut fresh, mut text) = (self.fresh_layout(), TextContext::new());
         text.fonts = self.text.fonts.clone();
+        // Text gets its lines with its block, so they are only the same where no block was freed.
+        let has_lines = !fresh.has_freed_blocks();
         fresh.ensure_all_blocks_materialized(&self.doc, &mut text);
         // Only what the live page has freed cannot be compared.
         let skip = freed_nodes(&self.engine);
-        let (live, fresh) = (
-            describe_skipping(&self.engine, &skip),
-            describe_skipping(&fresh, &skip),
-        );
+        let describe = |engine: &LayoutEngine| {
+            let mut rows = describe_skipping(engine, &skip);
+            let is_box = |row: &str| row.starts_with(|c: char| c.is_ascii_digit());
+            rows.retain(|row| has_lines || is_box(row) || row.starts_with("sticky"));
+            rows
+        };
+        let (live, fresh) = (describe(&self.engine), describe(&fresh));
         let different = live.iter().zip(&fresh).find(|(a, b)| a != b);
         assert!(different.is_none(), "{label}: {different:#?}");
         assert_eq!(live.len(), fresh.len(), "{label}");

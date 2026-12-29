@@ -73,7 +73,12 @@ impl Page {
 
     fn materialize(&mut self, node: NodeId) -> bool {
         let Self { doc, text, engine } = self;
-        engine.ensure_block_materialized(doc, text, node)
+        let changed = engine.ensure_block_materialized(doc, text, node);
+        // A block that was not freed can still have text without lines.
+        for id in engine.fragments().fragments_for_node(node).to_vec() {
+            engine.ensure_inline_shaped(doc, text, id);
+        }
+        changed
     }
 
     fn materialize_all(&mut self) {
