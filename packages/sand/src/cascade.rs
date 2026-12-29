@@ -295,6 +295,12 @@ impl DocumentStyles {
                 scope
             } else {
                 let mut scope = features.scope_for_attr(attr_name);
+                if attr_name.eq_ignore_ascii_case("part") && scope != InvalidationScope::default() {
+                    scope.merge(InvalidationScope {
+                        self_dirty: true,
+                        ..InvalidationScope::default()
+                    });
+                }
                 let inline_reads = dom.inline_style(changed).is_some_and(|text| {
                     crate::values::attr::contains_call(text) && {
                         let mut names = Vec::new();
@@ -8703,6 +8709,12 @@ mod tests {
         light_child: NodeId,
     }
 
+    impl ShadowDom {
+        fn is_shadow_root(&self, n: NodeId) -> bool {
+            n == self.shadow_root || self.inner.tag_name(n) == Some("shadow-root")
+        }
+    }
+
     impl DomView for ShadowDom {
         fn node_count(&self) -> usize {
             self.inner.node_count()
@@ -8729,26 +8741,27 @@ mod tests {
             true
         }
         fn flat_parent(&self, n: NodeId) -> Option<NodeId> {
-            if n == self.shadow_child {
-                Some(self.host)
+            let parent = self.inner.parent(n)?;
+            if self.is_shadow_root(parent) {
+                self.inner.parent(parent)
             } else {
-                self.inner.parent(n)
+                Some(parent)
             }
         }
         fn shadow_host(&self, n: NodeId) -> Option<NodeId> {
             (n == self.host || n == self.shadow_child).then_some(self.host)
         }
         fn is_element(&self, n: NodeId) -> bool {
-            n != self.shadow_root && self.inner.is_element(n)
+            !self.is_shadow_root(n) && self.inner.is_element(n)
         }
         fn is_text(&self, n: NodeId) -> bool {
-            n != self.shadow_root && self.inner.is_text(n)
+            !self.is_shadow_root(n) && self.inner.is_text(n)
         }
         fn is_empty_for_pseudo(&self, n: NodeId) -> bool {
             self.inner.is_empty_for_pseudo(n)
         }
         fn tag_name(&self, n: NodeId) -> Option<&str> {
-            if n == self.shadow_root {
+            if self.is_shadow_root(n) {
                 None
             } else {
                 self.inner.tag_name(n)

@@ -1574,6 +1574,9 @@ pub(super) fn simple_pseudo_state(name: &str) -> Option<ElementState> {
 }
 
 pub(super) fn is_supported_pseudo_element(name: &str) -> bool {
+    if crate::ascii::eq_ci(name, "part") {
+        return true;
+    }
     matches!(
         find_pseudo_element(name),
         Some((

@@ -3995,7 +3995,12 @@ fn parse_selectors_into(
 fn keep_supported_pseudo(selector: &CompiledSelector) -> bool {
     matches!(
         selector.pseudo_element,
-        None | Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Marker)
+        None | Some(
+            PseudoElement::Before
+                | PseudoElement::After
+                | PseudoElement::Marker
+                | PseudoElement::Part
+        )
     )
 }
 
