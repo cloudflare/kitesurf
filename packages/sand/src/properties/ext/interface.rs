@@ -279,7 +279,7 @@ fn parse_mix_weights(
         if percent.contains('(') {
             all_zero = false;
         } else {
-            if pct < 0.0 || pct > 100.0 {
+            if !(0.0..=100.0).contains(&pct) {
                 return None;
             }
             all_zero &= pct == 0.0;
