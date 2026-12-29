@@ -232,7 +232,14 @@ fn is_quoted_css_string(s: &str) -> bool {
 }
 
 fn is_css_wide_word(tok: &str) -> bool {
-    const WORDS: &[&str] = &["initial", "inherit", "unset", "revert", "revert-layer"];
+    const WORDS: &[&str] = &[
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "revert-layer",
+        "revert-rule",
+    ];
     crate::ascii::eq_ci_any(tok, WORDS)
 }
 
@@ -1362,11 +1369,8 @@ fn is_valid_family_ident(tok: &str) -> bool {
     b.iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80)
 }
-
 fn is_forbidden_family_keyword(tok: &str) -> bool {
-    is_css_wide_word(tok)
-        || crate::ascii::eq_ci(tok, "revert-rule")
-        || crate::ascii::eq_ci(tok, "default")
+    is_css_wide_word(tok) || crate::ascii::eq_ci(tok, "default")
 }
 
 fn push_family(families: &mut Vec<String>, name: String) {
@@ -1994,6 +1998,9 @@ mod tests {
         for input in ["inherit", "1a", "a 1b", "a\\,b 1"] {
             assert!(parse_font_family(input).is_none(), "{input}");
         }
+        assert!(!is_valid_counter_ident("revert-rule"));
+        assert!(is_valid_counter_ident("revert"));
+        assert!(is_valid_counter_ident("counter"));
     }
 
     #[test]

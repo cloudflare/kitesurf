@@ -567,6 +567,9 @@ fn expand_tokens_into<'a, S: ExpandSink<'a>>(
     limits: &StyleLimits,
     out: &mut S,
 ) -> Option<()> {
+    if tokens.iter().any(|token| parse_css_wide(token).is_some()) {
+        return None;
+    }
     match spec {
         Spec::Box4 | Spec::Pair | Spec::PairKw(_) | Spec::BorderSide | Spec::BorderSides(..) => {
             expand_pattern(spec, shorthand, tokens, limits, out)
@@ -4289,6 +4292,7 @@ mod tests {
         );
         assert_eq!(values(ScrollPaddingInline, "auto"), ["auto", "auto"]);
         assert!(expanded(ScrollPadding, "-1px").is_empty());
+        assert!(expanded(ScrollPadding, "auto revert-rule").is_empty());
         assert!(expanded(ScrollPaddingBlock, "1px 2px 3px").is_empty());
     }
 
@@ -4759,6 +4763,12 @@ mod tests {
             "unsafe right",
             "legacy center",
             "baseline safe",
+            "center revert-rule",
+            "center inherit",
+            "center initial",
+            "center unset",
+            "center revert",
+            "center revert-layer",
         ] {
             assert!(expanded(PlaceItems, value).is_empty(), "{value}");
         }
