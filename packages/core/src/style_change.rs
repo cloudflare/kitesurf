@@ -47,7 +47,7 @@ macro_rules! classified_longhands {
         $(
             /// Compares only the listed longhands of one differing style struct.
             #[inline(never)]
-            #[allow(unused_mut, unused_variables)]
+            #[allow(unused_variables)]
             fn $diff(
                 old_style: &ComputedValues,
                 new_style: &ComputedValues,
@@ -55,24 +55,22 @@ macro_rules! classified_longhands {
                 want_ink: bool,
             ) -> StructDiff {
                 let (old, new) = (old_style.$getter(), new_style.$getter());
-                let mut differs = false;
-                $(if old.$layout != new.$layout {
-                    differs = true;
-                    if serializes_differently(old_style, new_style, stringify!($layout), buffers) {
-                        return StructDiff::Layout;
-                    }
-                })*
-                $(if want_ink && old.$overflow != new.$overflow {
-                    differs = true;
-                    if serializes_differently(old_style, new_style, stringify!($overflow), buffers) {
-                        return StructDiff::Ink;
-                    }
-                })*
-                if differs || old != new {
-                    StructDiff::Paint
-                } else {
-                    StructDiff::Same
+                // Most restyles make new structs with equal values.
+                if old == new {
+                    return StructDiff::Same;
                 }
+                $(if old.$layout != new.$layout
+                    && serializes_differently(old_style, new_style, stringify!($layout), buffers)
+                {
+                    return StructDiff::Layout;
+                })*
+                $(if want_ink
+                    && old.$overflow != new.$overflow
+                    && serializes_differently(old_style, new_style, stringify!($overflow), buffers)
+                {
+                    return StructDiff::Ink;
+                })*
+                StructDiff::Paint
             }
         )*
 
@@ -212,6 +210,10 @@ fn serializes_differently(
     field: &'static str,
     buffers: &mut Option<(String, String)>,
 ) -> bool {
+    // Two keywords that differ are never the same text.
+    if field.ends_with("_style") && (field.starts_with("outline") || field.starts_with("border")) {
+        return true;
+    }
     let Some(id) = longhand_of_field(field) else {
         return true;
     };

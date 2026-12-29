@@ -223,7 +223,11 @@ struct InkWalk<'a> {
     screen: Rect,
     replaced: FxHashMap<NodeId, &'a ElementStyles>,
     listed: FxHashSet<NodeId>,
+    /// Nodes known to be in no listed element. Only filled once `listed` is complete.
+    unlisted: FxHashSet<NodeId>,
     inks: FxHashMap<NodeId, NodeInk>,
+    /// What the styles of a node and of all around it add to the reach of ink in it.
+    content_reaches: FxHashMap<NodeId, Option<f64>>,
     glyphs: FxHashMap<[u32; 4], Option<[f32; 4]>>,
     found: Option<Rect>,
 }
@@ -257,7 +261,9 @@ impl<'a> InkWalk<'a> {
             screen,
             replaced: oldest,
             listed: FxHashSet::default(),
+            unlisted: FxHashSet::default(),
             inks: FxHashMap::default(),
+            content_reaches: FxHashMap::default(),
             glyphs: FxHashMap::default(),
             found: None,
         }
@@ -619,14 +625,25 @@ impl<'a> InkWalk<'a> {
 
     /// Whether one of `owners` is a listed element or in one. Without an owner nothing tells, so
     /// it may be.
-    fn may_be_listed(&self, owners: [Option<NodeId>; 2]) -> bool {
-        let dom = &self.doc.dom;
-        let is_listed = |node: NodeId| {
-            successors(Some(node), |&id| flat_tree_parent(dom, id))
-                .any(|id| self.listed.contains(&id))
-        };
+    fn may_be_listed(&mut self, owners: [Option<NodeId>; 2]) -> bool {
         let mut owners = owners.into_iter().flatten().peekable();
-        owners.peek().is_none() || owners.any(is_listed)
+        owners.peek().is_none() || owners.any(|node| self.is_in_listed(node))
+    }
+
+    fn is_in_listed(&mut self, node: NodeId) -> bool {
+        let dom = &self.doc.dom;
+        let mut path = Vec::new();
+        for id in successors(Some(node), |&id| flat_tree_parent(dom, id)) {
+            if self.listed.contains(&id) {
+                return true;
+            }
+            if self.unlisted.contains(&id) {
+                break;
+            }
+            path.push(id);
+        }
+        self.unlisted.extend(path);
+        false
     }
 
     /// Whether `node` is an SVG that can draw outside of its box. No rect of it tells how far that
@@ -657,12 +674,29 @@ impl<'a> InkWalk<'a> {
             is_visible: true,
             reach: None,
         });
-        for id in successors(Some(node), |&id| flat_tree_parent(&self.doc.dom, id)) {
-            let around = self.with_styles(id, reach_into_content);
-            ink.reach = farther(ink.reach, around.unwrap_or(Some(0.0)));
-        }
+        ink.reach = farther(ink.reach, self.content_reach_at(node));
         self.inks.insert(node, ink);
         ink
+    }
+
+    /// How far `node` and all around it make the ink in `node` reach.
+    fn content_reach_at(&mut self, node: NodeId) -> Option<f64> {
+        let dom = &self.doc.dom;
+        let mut reach = Some(0.0);
+        let mut path = Vec::new();
+        for id in successors(Some(node), |&id| flat_tree_parent(dom, id)) {
+            if let Some(&known) = self.content_reaches.get(&id) {
+                reach = known;
+                break;
+            }
+            path.push(id);
+        }
+        for id in path.into_iter().rev() {
+            let own = self.with_styles(id, reach_into_content);
+            reach = farther(reach, own.unwrap_or(Some(0.0)));
+            self.content_reaches.insert(id, reach);
+        }
+        reach
     }
 
     fn with_styles<R>(&self, node: NodeId, read: impl FnOnce(&ElementStyles) -> R) -> Option<R> {

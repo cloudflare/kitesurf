@@ -109,6 +109,41 @@ fn transition_interpolates_between_endpoints() {
 }
 
 #[test]
+fn transition_all_starts_only_the_properties_that_changed() {
+    let html = r##"<!DOCTYPE html>
+<html><head><style>
+#t { color: rgb(9, 9, 9); margin-left: 0; opacity: 1; transition: all 5s linear; }
+</style></head>
+<body><div id="t">x</div></body></html>"##;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.resolve_layout();
+    let id = dom.query_selector("#t").expect("query ok") as u32;
+    let started = |style: &str| {
+        assert!(dom.set_attribute(id, "style", style));
+        dom.resolve_layout();
+        let events = drain_events(&dom).into_iter();
+        let mut names: Vec<String> = events
+            .map(|event| format!("{} {}", event.kind, event.property_name))
+            .filter(|event| !event.starts_with("transitionrun"))
+            .collect();
+        names.sort();
+        names
+    };
+
+    assert!(started("order: 0").is_empty(), "nothing changed");
+    assert_eq!(
+        started("margin-inline-start: 50px; opacity: 0.5"),
+        ["transitionstart margin-left", "transitionstart opacity"]
+    );
+    assert_eq!(
+        started("margin-inline-start: 50px; opacity: 0.5; background-color: red"),
+        ["transitionstart background-color"],
+        "the running ones go on"
+    );
+    assert_eq!(computed(&dom, id, LonghandId::Color), "rgb(9, 9, 9)");
+}
+
+#[test]
 fn transition_settles_to_end_value_and_stops_animating() {
     let (dom, id) = transitioning_dom();
     assert!(dom.set_attribute(id, "style", "background-color: rgb(0, 0, 255)"));
@@ -768,30 +803,38 @@ fn a_moved_owner_cancels_by_its_current_tree_order() {
 </style></head><body>
 <div id="one">x</div><div id="two">y</div>
 </body></html>"##;
-    let dom = DomHandle::new(html, "https://test.example/");
-    dom.set_animation_events_requested(true);
-    dom.resolve_layout();
-    let one = dom.query_selector("#one").expect("query ok") as u32;
-    let two = dom.query_selector("#two").expect("query ok") as u32;
-    let body = dom.query_selector("body").expect("query ok") as u32;
-    drain_animation_events(&dom);
+    let flushes: [fn(&DomHandle, u32); 2] = [
+        |dom, _| dom.resolve_layout(),
+        |dom, node| {
+            let _ = dom.computed_style_value(node, "color");
+        },
+    ];
+    for (index, flush) in flushes.into_iter().enumerate() {
+        let dom = DomHandle::new(html, "https://test.example/");
+        dom.set_animation_events_requested(true);
+        dom.resolve_layout();
+        let one = dom.query_selector("#one").expect("query ok") as u32;
+        let two = dom.query_selector("#two").expect("query ok") as u32;
+        let body = dom.query_selector("body").expect("query ok") as u32;
+        drain_animation_events(&dom);
 
-    assert!(dom.insert_before_node(body, two, one));
-    assert!(dom.set_attribute(one, "class", "only-fade"));
-    assert!(dom.set_attribute(two, "class", "stop"));
-    dom.resolve_layout();
-    let events = drain_animation_events(&dom);
-    assert_eq!(
-        events
-            .iter()
-            .map(|event| (event.node_id, event.kind, event.animation_name.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            (two, "animationcancel", "grow"),
-            (one, "animationcancel", "spin"),
-        ],
-        "a moved owner's cancel sorts by its current tree order"
-    );
+        assert!(dom.insert_before_node(body, two, one));
+        assert!(dom.set_attribute(one, "class", "only-fade"));
+        assert!(dom.set_attribute(two, "class", "stop"));
+        flush(&dom, one);
+        let events = drain_animation_events(&dom);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (event.node_id, event.kind, event.animation_name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (two, "animationcancel", "grow"),
+                (one, "animationcancel", "spin"),
+            ],
+            "a moved owner's cancel sorts by its current tree order, flush {index}"
+        );
+    }
 }
 
 #[test]

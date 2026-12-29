@@ -7,7 +7,7 @@
 
 use std::panic;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use kurbo::Affine;
 use serde::Serialize;
@@ -33,6 +33,7 @@ use crate::layout::scroll::{
 };
 use crate::wave_doc::WaveDoc;
 use crate::{emulated_color_scheme, DomHandle, LayoutMode};
+type ClipMemo = FxHashMap<NodeId, Option<(bool, bool, Option<[f32; 4]>, Option<[f32; 4]>)>>;
 
 pub(crate) fn svg_natural_dimensions(
     width: Option<f32>,
@@ -1049,6 +1050,7 @@ fn clip_path_edges(doc: &WaveDoc, node: NodeId, [l, t, r, b]: [f32; 4]) -> Optio
 
 fn clip_to_containing_blocks(
     doc: &WaveDoc,
+    memo: &mut ClipMemo,
     target: NodeId,
     root: Option<NodeId>,
     scroll_margin: &[f32],
@@ -1083,13 +1085,18 @@ fn clip_to_containing_blocks(
         if Some(node) == root_element || (is_body && body_propagates) {
             continue;
         }
-        let (clip_x, clip_y) = overflow_clips(&doc.dom, node);
-        let border_box =
-            has_clip_path(&doc.dom, node).then(|| rect_edges(&bounding_rect_for_node(doc, node)));
-        let shape_clip = match border_box {
-            Some(edges) => Some(clip_path_edges(doc, node, edges)?),
-            None => None,
-        };
+        let cached = *memo.entry(node).or_insert_with(|| {
+            let (clip_x, clip_y) = overflow_clips(&doc.dom, node);
+            let has_shape = has_clip_path(&doc.dom, node);
+            let border_box = (has_shape || clip_x || clip_y)
+                .then(|| rect_edges(&bounding_rect_for_node(doc, node)));
+            let shape_clip = match border_box {
+                Some(edges) if has_shape => Some(clip_path_edges(doc, node, edges)?),
+                _ => None,
+            };
+            Some((clip_x, clip_y, border_box, shape_clip))
+        });
+        let (clip_x, clip_y, border_box, shape_clip) = cached?;
         if !clip_x && !clip_y && shape_clip.is_none() {
             continue;
         }
@@ -1215,9 +1222,6 @@ fn is_fixed_offset_parent(doc: &Document, node: NodeId) -> bool {
 }
 
 fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Option<NodeId> {
-    if !in_rendered_flat_tree(doc, node) {
-        return None;
-    }
     // Without shadow roots, each flat-tree ancestor is a DOM ancestor too.
     // Only slotted content needs the extra walk to exclude shadow-only parents.
     let has_shadow_roots = doc.has_shadow_roots();
@@ -1453,6 +1457,7 @@ impl DomHandle {
         let mut numbers = Vec::with_capacity(targets.len() * NUMBERS_PER_TARGET);
         let mut targets = targets.iter();
         let margins = margins.chunks_exact(VALUES_PER_OBSERVER);
+        let mut clip_memo = ClipMemo::default();
         for (observer, margins) in observers.chunks_exact(2).zip(margins) {
             let connected = |doc: &WaveDoc, id: u32| {
                 let id = self.resolve_node_id(id)?;
@@ -1471,6 +1476,7 @@ impl DomHandle {
                     }
                     intersection_geometry_for(
                         doc,
+                        &mut clip_memo,
                         target,
                         root,
                         root_margin,
@@ -1516,6 +1522,7 @@ fn node_connected(doc: &Document, node: NodeId) -> bool {
 
 fn intersection_geometry_for(
     doc: &WaveDoc,
+    clip_memo: &mut ClipMemo,
     target_internal: Option<NodeId>,
     root_internal: Option<NodeId>,
     root_margin: &[f32],
@@ -1593,6 +1600,7 @@ fn intersection_geometry_for(
         .then(|| {
             clip_to_containing_blocks(
                 doc,
+                clip_memo,
                 target_node,
                 root_internal,
                 scroll_margin,

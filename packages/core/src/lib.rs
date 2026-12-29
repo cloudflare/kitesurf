@@ -1709,7 +1709,7 @@ impl DomHandle {
                     now,
                     &mut animation_states,
                     true,
-                    had_construct_damage || !laid_out,
+                    doc.last_resolve_had_construct_damage,
                     &mut animation_events,
                     |opaque| node_handles.external_for_live_opaque(&doc, opaque),
                 );

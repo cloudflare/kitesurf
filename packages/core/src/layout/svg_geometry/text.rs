@@ -131,11 +131,19 @@ impl TextLayout {
         let ends = cells.iter().skip(1).map(|cell| cell.first_char);
         let ends = ends.chain([characters.len()]);
         let mut units = Vec::new();
+        let mut last_owner: Option<(&str, NodeId)> = None;
         for (&cell, end) in cells.iter().zip(ends) {
             let shown = characters.get(cell.first_char..end).unwrap_or_default();
             let share = cell.advance / shown.len().max(1) as f64;
             for (index, (character, id)) in shown.iter().enumerate() {
-                let owner = owners.get(*id).copied().unwrap_or(text_node);
+                let owner = match last_owner {
+                    Some((last_id, owner)) if last_id == *id => owner,
+                    _ => {
+                        let owner = owners.get(*id).copied().unwrap_or(text_node);
+                        last_owner = Some((*id, owner));
+                        owner
+                    }
+                };
                 let (from, to) = (share * index as f64, share * (index + 1) as f64);
                 let unit = |from| Unit {
                     cell,

@@ -404,6 +404,10 @@ pub struct WaveDoc {
     /// checks this set instead of probing every table for every node.
     resource_nodes: FxHashSet<NodeId>,
     seen_scroll: ScrollState,
+    /// Scroll state and layout pass count when deferred lazy images were last checked.
+    lazy_image_check: Option<(ScrollState, u32)>,
+    /// Counts layout passes that rebuild fragments, so cached geometry can be reused.
+    layout_passes: u32,
     /// Counts the restyles that cut or move something without a layout, as a new `clip-path` does.
     /// Together with the layouts and the scroll offsets they tell whether a rect can be another.
     pub(crate) moves_without_layout: u32,
@@ -658,6 +662,8 @@ impl WaveDoc {
             filter_reaches: FxHashMap::default(),
             resource_nodes: FxHashSet::default(),
             seen_scroll: ScrollState::default(),
+            lazy_image_check: None,
+            layout_passes: 0,
             moves_without_layout: 0,
             field_to_reveal: None,
             background_attachment_changed: false,
@@ -781,46 +787,21 @@ impl WaveDoc {
 
     /// Detach `node` and drop resource state for its subtree.
     pub fn detach_node(&mut self, node: NodeId) {
-        let had_style = self.dom.has_owned_style_under(node, true);
         self.on_subtree_detached(node);
         self.dom.detach_node(node);
-        if had_style {
-            self.flush_style_invalidations();
-        }
     }
 
     /// Detach every child of `parent`, dropping their resource state first.
     pub fn detach_all_children(&mut self, parent: NodeId) -> Vec<NodeId> {
-        let had_style = self.dom.has_owned_style_under(parent, false);
         self.cleanup_detached_resources(parent, false);
-        let detached = self.dom.detach_all_children(parent);
-        if had_style {
-            self.flush_style_invalidations();
-        }
-        detached
+        self.dom.detach_all_children(parent)
     }
 
     /// Remove and free `node`'s subtree, dropping its resource state first.
     pub fn remove_node(&mut self, node: NodeId) {
-        let had_style = self.dom.has_owned_style_under(node, true);
         self.on_subtree_detached(node);
         self.dom.remove_node(node);
         self.dom.release_scratch();
-        if had_style {
-            self.flush_style_invalidations();
-        }
-    }
-
-    fn flush_style_invalidations(&mut self) {
-        self.clear_plan_style_cache();
-        let _ = self.dom.resolve_styles_at(self.last_resolve_now);
-        self.dom.mark_preserve_damage();
-        // The next resolution replaces this list, and nothing else names the markers that changed
-        // here. New boxes and a full paint need no names.
-        if !self.dom.restyled_markers().is_empty() {
-            self.dom
-                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        }
     }
 
     /// Parse HTML parts, set the viewport, and enqueue initial subresources.
@@ -922,6 +903,7 @@ impl WaveDoc {
             self.refresh_responsive_images();
         }
         if old.width != width || old.height != height {
+            self.lazy_image_check = None;
             self.enqueue_visible_lazy_images();
         }
     }
@@ -1275,8 +1257,9 @@ impl WaveDoc {
                 }
             }
             let Some(old) = old_primary else {
+                // A new element without a box, such as a `<style>`, asks for no layout.
+                has_untracked_mutation |= !new.get_box().display.is_none();
                 drop(data);
-                has_untracked_mutation = true;
                 continue;
             };
             let pseudo = if no_pseudos {
@@ -1389,19 +1372,33 @@ impl WaveDoc {
         let mut explained = compared;
         explained.extend(style_dirty);
         let (_, post_layout_dirty) = collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS);
-        let mut marked = layout_dirty_nodes.iter().chain(&post_layout_dirty);
+        // A `<style>` or `<script>` that comes or goes makes no box, so neither the damage of its
+        // list of children nor the marks of the list and in it ask for a layout.
+        let hidden_changes = self
+            .dom
+            .child_changes()
+            .filter(|_| !self.dom.child_changes_make_boxes() && !self.dom.has_unplaced_change());
+        let has_hidden_changes = hidden_changes.is_some();
+        let is_shown = |id: NodeId| {
+            hidden_changes.is_none_or(|changes| {
+                !changes.iter().any(|change| change.parent == id) && !self.dom.is_hidden(id)
+            })
+        };
+        let marks = layout_dirty_nodes.iter().chain(&post_layout_dirty);
+        let marked: Vec<NodeId> = marks.copied().filter(|&id| is_shown(id)).collect();
         // A layout mark on something that has no style is not about one: a text has other content,
         // or the document other style sheets.
-        has_untracked_mutation |= self.dom.has_unstyled_change()
-            || marked.clone().any(|&id| self.dom.element(id).is_none());
+        has_untracked_mutation |= (self.dom.has_unstyled_change() && !has_hidden_changes)
+            || marked.iter().any(|&id| self.dom.element(id).is_none());
+        let asks_for_boxes = !has_hidden_changes
+            && (damage.contains(Damage::COUNTERS) || damage.contains(Damage::SLOTS));
         // Some effects, such as a transform, move what scripts measure without any new box. They
         // have to count as a layout, or whoever polls the layout epoch misses them.
-        let layout_from_style_only = marked.clone().next().is_some()
+        let layout_from_style_only = (has_hidden_changes || !marked.is_empty())
             && !has_untracked_mutation
             && !effects_need_layout
-            && marked.all(|id| explained.contains(*id))
-            && !damage.contains(Damage::COUNTERS)
-            && !damage.contains(Damage::SLOTS)
+            && marked.iter().all(|&id| explained.contains(id))
+            && !asks_for_boxes
             && !layout_style_changed
             && !replaced_dirty
             && !had_font_invalidation;
@@ -1438,6 +1435,9 @@ impl WaveDoc {
         if refined != damage {
             let _ = self.dom.take_damage();
             self.dom.restore_damage(refined);
+        }
+        if has_hidden_changes && layout_from_style_only {
+            self.dom.clear_unstyled_change();
         }
         self.background_attachment_changed = damage.contains(Damage::STYLE) || construct;
         self.last_resolve_had_construct_damage = construct;
@@ -1517,6 +1517,7 @@ impl WaveDoc {
         LAYOUT_PASSES.set(LAYOUT_PASSES.get() + 1);
         self.layout
             .layout_document_incremental(&mut self.dom, &mut self.text);
+        self.layout_passes = self.layout_passes.wrapping_add(1);
         self.note_generated_text();
         self.replaced_layout_dirty = false;
         self.seen_scroll = self.layout.scroll().clone();
@@ -1622,6 +1623,7 @@ impl WaveDoc {
         });
         if old.width != width || old.height != height {
             self.refresh_responsive_images();
+            self.lazy_image_check = None;
             self.enqueue_visible_lazy_images();
         }
     }
@@ -1891,6 +1893,7 @@ impl WaveDoc {
             && !self.is_lazy_image_near_viewport(node)
         {
             self.deferred_lazy_images.insert(node);
+            self.lazy_image_check = None;
             self.resource_nodes.insert(node);
             if self.image_node_urls.contains_key(&node) || self.images.contains_key(&node) {
                 self.clear_image_for_node(node);
@@ -1954,6 +1957,11 @@ impl WaveDoc {
         if self.deferred_lazy_images.is_empty() {
             return;
         }
+        let key = (self.layout.scroll().clone(), self.layout_passes);
+        if self.lazy_image_check.as_ref() == Some(&key) {
+            return;
+        }
+        self.lazy_image_check = Some(key);
         let candidates = in_id_order(self.deferred_lazy_images.iter().copied());
         let mut ready = Vec::new();
         for node in candidates {
@@ -2808,6 +2816,9 @@ impl WaveDoc {
     }
 
     fn all_svg_roots(&self) -> Vec<NodeId> {
+        if !self.dom.has_svg_elements() {
+            return Vec::new();
+        }
         count_visits(self.dom.node_count());
         self.dom
             .iter_nodes()
@@ -3324,40 +3335,48 @@ impl WaveDoc {
 
     fn cleanup_detached_resources(&mut self, root: NodeId, include_root: bool) {
         self.note_svg_change(root);
-        let targets: Vec<NodeId> = self
-            .resource_nodes
-            .iter()
-            .copied()
-            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-            .collect();
-        for node in targets {
-            self.resource_nodes.remove(&node);
-            self.detach_resource_node(node);
-        }
-        let svgs: Vec<NodeId> = self
-            .svgs
-            .keys()
-            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-            .collect();
-        for node in svgs {
-            self.svgs.leave(node);
-        }
-        let measured: Vec<NodeId> = self
-            .svg_measurements
-            .keys()
-            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-            .collect();
-        for node in measured {
-            self.svg_measurements.drop_svg(node);
-        }
-        if !self.svg_images.is_empty() {
-            let dom = &self.dom;
-            for image in self.svg_images.values_mut() {
-                image
-                    .refs
-                    .retain(|(r, _)| !dom.is_descendant_of(*r, root, include_root));
+        let has_nodes = !self.resource_nodes.is_empty()
+            || self.svgs.keys().next().is_some()
+            || !self.svg_measurements.is_empty();
+        if has_nodes {
+            let mut stack = Vec::new();
+            if include_root {
+                stack.push(root);
+            } else {
+                self.push_detached_children(root, &mut stack);
+            }
+            while let Some(node) = stack.pop() {
+                #[cfg(test)]
+                DETACH_VISITS.set(DETACH_VISITS.get() + 1);
+                self.push_detached_children(node, &mut stack);
+                if self.resource_nodes.remove(&node) {
+                    self.detach_resource_node(node);
+                }
+                self.svgs.leave(node);
+                self.svg_measurements.drop_svg(node);
             }
         }
+        for image in self.svg_images.values_mut() {
+            if image.refs.is_empty() {
+                continue;
+            }
+            let dom = &self.dom;
+            image
+                .refs
+                .retain(|(r, _)| !dom.is_descendant_of(*r, root, include_root));
+        }
+    }
+
+    /// Push the light children, shadow root and template contents of `id`, which are the
+    /// descendants that `is_descendant_of` counts under it.
+    fn push_detached_children(&self, id: NodeId, stack: &mut Vec<NodeId>) {
+        let mut child = self.dom.links(id).and_then(|links| links.first_child());
+        while let Some(cid) = child {
+            stack.push(cid);
+            child = self.dom.links(cid).and_then(|links| links.next_sibling);
+        }
+        stack.extend(self.dom.attached_shadow_root_id(id));
+        stack.extend(self.dom.template_contents(id));
     }
 
     /// Drop every node-keyed resource entry of `node`, which left the document tree.
@@ -3981,6 +4000,8 @@ thread_local! {
     pub(crate) static LAYOUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static BOX_STYLE_COMPARISONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    // Detach visits removed nodes; tests count them to bound work against page resources.
+    pub(crate) static DETACH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // A flush looks at nodes in several steps, and any that looks at all of them makes one new color

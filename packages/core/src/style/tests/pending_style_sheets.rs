@@ -161,5 +161,6 @@ fn removing_a_pending_style_resolves_the_page_like_any_other_style() {
     doc.remove_attr(style, &kind, NamespaceId::None);
     assert!(doc.computed_style(paragraph).is_none());
     doc.detach_node(style);
+    let _ = doc.resolve_style_only(0.0);
     assert!(doc.computed_style(paragraph).is_some());
 }

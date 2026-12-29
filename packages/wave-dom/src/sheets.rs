@@ -7,7 +7,7 @@ use crate::{
     AllowImportRules, Arc, AuthorSheetEntry, Damage, DocumentStyleSheet, KnownRules, Locked,
     MAX_SHARED_MEDIA_LISTS, MediaList, NaturalSize, NodeId, NodeKind, Origin, PreparsedStylesheet,
     QuirksMode, ServoArc, SharedRwLock, SheetArrival, Stylesheet, Url, UrlExtraData,
-    cached_ua_sheets, is_style_element, media_list_matches,
+    cached_ua_sheets, media_list_matches,
 };
 use cssparser::Parser as CssParser;
 use std::borrow::Cow;
@@ -735,13 +735,6 @@ impl Document {
             }
         }
         false
-    }
-
-    /// Whether an HTML `<style>` element under `root` owns a stylesheet.
-    pub fn has_owned_style_under(&self, root: NodeId, include_root: bool) -> bool {
-        self.any_stylesheet_owner(|owner| {
-            is_style_element(self, owner) && self.is_descendant_of(owner, root, include_root)
-        })
     }
 
     pub(super) fn has_owned_stylesheet_under(&self, root: NodeId, include_root: bool) -> bool {
