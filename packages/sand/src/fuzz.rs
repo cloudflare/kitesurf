@@ -599,7 +599,9 @@ fn structured_dom() -> (TestDom, Vec<NodeId>) {
 /// Runs one grammar-guided structured CSS scenario for a deterministic seed.
 pub fn structured_css_fuzz(seed: u64) {
     let mut rng = Rng::new(seed);
-    let mut css = String::new();
+    let mut css = String::from(
+        "@property --accent { syntax: \"<color>\"; inherits: false; initial-value: red; }\n",
+    );
     for _ in 0..2 + rng.below(4) {
         let rule = STRUCTURED_RULES[rng.below(STRUCTURED_RULES.len())];
         let mut open = String::new();

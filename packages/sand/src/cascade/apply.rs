@@ -33,6 +33,8 @@ use crate::computed::{
     FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC, FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK,
     FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword, set_font_size_keyword,
 };
+use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, Multiplier, SyntaxType};
+use crate::cssom::{PropertyRegistration, PropertyRegistry, PropertySyntax};
 use crate::limits::StyleLimits;
 use crate::properties::ext;
 use crate::properties::{
@@ -763,6 +765,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     sources: &WinnerSources<'a>,
     env: ResolveEnv,
     limits: &StyleLimits,
+    registry: &PropertyRegistry,
     pool: &mut StylePool,
     cold_scratch: &mut ColdApplyState,
     names: CustomNames<'a>,
@@ -783,6 +786,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
         sources,
         env,
         limits,
+        registry,
         pool,
         &mut scratch,
         names,
@@ -800,12 +804,17 @@ fn apply_with_state<'a>(
     sources: &WinnerSources<'a>,
     env: ResolveEnv,
     limits: &StyleLimits,
+    registry: &PropertyRegistry,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
     names: CustomNames<'a>,
     atoms: &mut CustomAtoms,
 ) -> StyleId {
-    if winners.is_empty() && font_size_keyword(state.box_style.flags).is_none() {
+    let parent = state.parent;
+    if winners.is_empty()
+        && registry.is_empty()
+        && font_size_keyword(state.box_style.flags).is_none()
+    {
         return state.finish(pool);
     }
     let mut early_indices: EarlyIndices = InlineVec::new();
@@ -819,10 +828,28 @@ fn apply_with_state<'a>(
     }
     let entries: &[WinnerEntry] = winners;
     let set = WinnerSet { entries, sources };
-    if has_custom_winner {
-        apply_custom_pass(state, set, limits, pool, names, atoms);
+    let early_first =
+        has_early && registry.needs_length_context() && !early_needs_custom(set, &early_indices);
+    if early_first {
+        apply_early_pass(state, set, &early_indices, env, limits, pool, scratch);
     }
-    if has_early || font_size_keyword(state.box_style.flags).is_some() {
+    if !registry.is_empty() || has_custom_winner {
+        if !registry.is_empty() {
+            pool.sync_registry_revision(registry.revision());
+        }
+        let reuse = !registry.is_empty() && !has_custom_winner && parent != StyleId::INITIAL;
+        let cached = if reuse {
+            pool.cached_inherited_custom_props(state.box_style.custom_props)
+        } else {
+            None
+        };
+        if let Some(cached) = cached {
+            state.box_style.custom_props = cached;
+        } else {
+            apply_custom_pass(state, set, env, limits, registry, pool, names, atoms);
+        }
+    }
+    if !early_first && (has_early || font_size_keyword(state.box_style.flags).is_some()) {
         apply_early_pass(state, set, &early_indices, env, limits, pool, scratch);
     }
     if state.is_root {
@@ -835,6 +862,18 @@ fn apply_with_state<'a>(
         apply_main_pass::<false>(state, set, env, limits, pool, scratch);
     }
     state.finish(pool)
+}
+
+/// Whether an early-pass winner needs custom properties resolved first.
+fn early_needs_custom(set: WinnerSet<'_, '_>, early_indices: &[u32]) -> bool {
+    early_indices.iter().any(|&raw_idx| {
+        let Some(entry) = set.entries.get(raw_idx as usize) else {
+            return false;
+        };
+        set.sources
+            .decl(*entry)
+            .is_some_and(|decl| decl.pending_shorthand.is_some() || decl.has_substitution)
+    })
 }
 
 // One bit per property id: seven words hold all 385 ids in 56 bytes.
@@ -1809,11 +1848,12 @@ impl CustomAtoms {
 }
 
 #[derive(Clone, Copy)]
-struct CustomChoice<'a> {
+struct CustomChoice<'a, 'r> {
     atom: AtomId,
     name: &'a str,
     raw: &'a str,
     memo: Option<u32>,
+    reg: Option<&'r PropertyRegistration>,
     has_substitution: bool,
 }
 
@@ -1834,34 +1874,67 @@ impl CustomValue<'_> {
 enum ResolvedCustom<'a> {
     Value(CustomValue<'a>),
     Unset,
+    RestoreRegistered,
+}
+
+fn invalid_custom<'a>(reg: Option<&PropertyRegistration>) -> ResolvedCustom<'a> {
+    match reg {
+        Some(reg) if !matches!(reg.syntax, PropertySyntax::Universal) => {
+            ResolvedCustom::RestoreRegistered
+        }
+        _ => ResolvedCustom::Unset,
+    }
 }
 
 #[inline(never)]
 fn resolve_custom_value<'a, 'b>(
     raw: &'a str,
+    reg: Option<&PropertyRegistration>,
     sources: &Sources<'_, 'b>,
     limits: &StyleLimits,
+    ctx: Option<&EvalContext>,
     substitutes: bool,
 ) -> (ResolvedCustom<'a>, bool) {
     if !substitutes {
-        return (ResolvedCustom::Value(CustomValue::Borrowed(raw)), false);
+        let valid =
+            reg.is_none_or(|reg| PropertyRegistry::validate_value(&reg.syntax, raw, limits));
+        let outcome = if valid {
+            ResolvedCustom::Value(CustomValue::Borrowed(raw))
+        } else {
+            ResolvedCustom::RestoreRegistered
+        };
+        return (outcome, false);
     }
     let result = substitute_with_limit(raw, sources, limits);
     match result {
         Ok((value, tainted)) => {
             let Some(closed) = crate::properties::ext::syntax::declaration_value(&value, limits)
             else {
-                return (ResolvedCustom::Unset, false);
+                return (invalid_custom(reg), false);
             };
-            let stored = match closed {
-                Cow::Owned(text) => Some(text),
-                Cow::Borrowed(_) => None,
+            if reg
+                .is_some_and(|reg| !PropertyRegistry::validate_value(&reg.syntax, &closed, limits))
+            {
+                return (ResolvedCustom::RestoreRegistered, false);
+            }
+            let outcome = match reg {
+                Some(reg) => ResolvedCustom::Value(CustomValue::Owned(
+                    registered_value(&reg.syntax, &closed, limits, ctx)
+                        .as_str()
+                        .to_owned(),
+                )),
+                None => {
+                    let stored = match closed {
+                        Cow::Owned(text) => Some(text),
+                        Cow::Borrowed(_) => None,
+                    };
+                    ResolvedCustom::Value(CustomValue::Owned(stored.unwrap_or(value)))
+                }
             };
-            let outcome = ResolvedCustom::Value(CustomValue::Owned(stored.unwrap_or(value)));
             let tainted = tainted && matches!(&outcome, ResolvedCustom::Value(_));
             (outcome, tainted)
         }
-        Err(_) => (ResolvedCustom::Unset, false),
+        Err(_) => (invalid_custom(reg), false),
     }
 }
 
@@ -1876,12 +1949,12 @@ type GraphEdges = InlineVec<InlineVec<usize, 2>, 8>;
 
 const LINEAR_LOOKUP_MAX: usize = 16;
 
-enum NameLookup<'c, 'a> {
-    Linear(&'c [CustomChoice<'a>]),
+enum NameLookup<'c, 'a, 'r> {
+    Linear(&'c [CustomChoice<'a, 'r>]),
     Map(TextMap<&'a str, usize>),
 }
 
-impl NameLookup<'_, '_> {
+impl NameLookup<'_, '_, '_> {
     fn node(&self, name: &str) -> Option<usize> {
         match self {
             Self::Linear(chosen) => {
@@ -1898,10 +1971,10 @@ impl NameLookup<'_, '_> {
 }
 
 #[inline(never)]
-fn build_custom_graph<'c, 'a>(
-    chosen: &'c [CustomChoice<'a>],
+fn build_custom_graph<'c, 'a, 'r>(
+    chosen: &'c [CustomChoice<'a, 'r>],
     sources: &WinnerSources<'_>,
-) -> (NameLookup<'c, 'a>, GraphEdges) {
+) -> (NameLookup<'c, 'a, 'r>, GraphEdges) {
     let n = chosen.len();
     let name_to_node = if n <= LINEAR_LOOKUP_MAX {
         NameLookup::Linear(chosen)
@@ -2030,16 +2103,129 @@ fn find_cyclic_components(edges: &[InlineVec<usize, 2>]) -> InlineVec<bool, 8> {
     cyclic
 }
 
+/// Computed text for a declared registered property value.
+pub(crate) fn registered_value<'a>(
+    syntax: &PropertySyntax,
+    value: &'a str,
+    limits: &StyleLimits,
+    ctx: Option<&EvalContext>,
+) -> CustomValue<'a> {
+    let matched = match syntax {
+        PropertySyntax::Universal => return CustomValue::Borrowed(value),
+        PropertySyntax::Simple(kind) => {
+            if !matches!(kind, SyntaxType::Length | SyntaxType::LengthPercentage) {
+                return CustomValue::Borrowed(value);
+            }
+            if zero_length_text(value) {
+                return CustomValue::Borrowed("0px");
+            }
+            return match compute_item(ComponentRef::Type(*kind), value, limits, ctx) {
+                Some(computed) => CustomValue::Owned(computed),
+                None => CustomValue::Borrowed(value),
+            };
+        }
+        PropertySyntax::Complex(_) => match matching_component(syntax, value, limits) {
+            Some(matched) => matched,
+            None => return CustomValue::Borrowed(value),
+        },
+    };
+    if matched.multiplier == Multiplier::Single {
+        return match compute_item(matched.item, value, limits, ctx) {
+            Some(computed) => CustomValue::Owned(computed),
+            None => CustomValue::Borrowed(value),
+        };
+    }
+    compute_list(matched.item, matched.multiplier, value, limits, ctx)
+}
+
+fn zero_length_text(value: &str) -> bool {
+    let trimmed = value.trim_ascii();
+    matches!(
+        trimmed.as_bytes().first().copied(),
+        Some(b'0' | b'+' | b'-' | b'.')
+    ) && crate::values::calc::parse_css_number(trimmed) == Some(0.0)
+}
+
+fn compute_item(
+    item: ComponentRef<'_>,
+    value: &str,
+    limits: &StyleLimits,
+    ctx: Option<&EvalContext>,
+) -> Option<String> {
+    let ComponentRef::Type(SyntaxType::Length | SyntaxType::LengthPercentage) = item else {
+        return None;
+    };
+    let trimmed = value.trim_ascii();
+    if zero_length_text(trimmed) {
+        return Some("0px".to_owned());
+    }
+    let number = trimmed.strip_suffix("px");
+    if number.is_some_and(|number| !number.contains('(')) {
+        return None;
+    }
+    let px = crate::cssom::property_reg::font_relative_px(trimmed, ctx?, limits)?;
+    let mut out = String::new();
+    crate::values::color::serialize::write_f32(&mut out, px);
+    out.push_str("px");
+    Some(out)
+}
+
+fn compute_list<'a>(
+    item: ComponentRef<'_>,
+    multiplier: Multiplier,
+    value: &'a str,
+    limits: &StyleLimits,
+    ctx: Option<&EvalContext>,
+) -> CustomValue<'a> {
+    let Some(items) = list_items(value, multiplier, limits) else {
+        return CustomValue::Borrowed(value);
+    };
+    let separator = if multiplier == Multiplier::Comma {
+        ", "
+    } else {
+        " "
+    };
+    let mut out = String::new();
+    for (index, part) in items.iter().enumerate() {
+        if index > 0 {
+            out.push_str(separator);
+        }
+        let trimmed = part.trim_ascii();
+        match compute_item(item, trimmed, limits, ctx) {
+            Some(computed) => out.push_str(&computed),
+            None => out.push_str(trimmed),
+        }
+    }
+    CustomValue::Owned(out)
+}
+
+fn registered_initial(
+    reg: Option<&PropertyRegistration>,
+    current: CustomPropsId,
+    atom: AtomId,
+    pool: &mut StylePool,
+) -> CustomPropsId {
+    match reg.and_then(|reg| reg.initial_value.as_deref()) {
+        Some(init) => pool.set_custom_prop(current, atom, init),
+        None => pool.unset_custom_prop(current, atom),
+    }
+}
+
 fn apply_custom_wide(
     wide: CssWideKeyword,
     atom: AtomId,
+    reg: Option<&PropertyRegistration>,
     current: CustomPropsId,
     parent_custom: CustomPropsId,
     pool: &mut StylePool,
 ) -> CustomPropsId {
     match wide {
-        CssWideKeyword::Initial => pool.unset_custom_prop(current, atom),
-        _ => inherit_custom_prop(pool, current, parent_custom, atom),
+        CssWideKeyword::Inherit => inherit_custom_prop(pool, current, parent_custom, atom),
+        CssWideKeyword::Initial => registered_initial(reg, current, atom, pool),
+        _ => match reg {
+            Some(reg) if !reg.inherits => registered_initial(Some(reg), current, atom, pool),
+            _ => inherit_custom_prop(pool, current, parent_custom, atom),
+        },
     }
 }
 
@@ -2049,12 +2235,41 @@ fn apply_custom_wide(
 fn apply_custom_pass<'a>(
     state: &mut ApplyState,
     set: WinnerSet<'_, 'a>,
+    env: ResolveEnv,
     limits: &StyleLimits,
+    registry: &PropertyRegistry,
     pool: &mut StylePool,
     names: CustomNames<'a>,
     atoms: &mut CustomAtoms,
 ) {
+    let is_root = state.parent == StyleId::INITIAL;
+    let inherited_custom = state.box_style.custom_props;
     let parent_custom = state.parent_box(pool).custom_props;
+    if !registry.is_empty() {
+        let cached = if is_root {
+            None
+        } else {
+            pool.cached_inherited_custom_props(inherited_custom)
+        };
+        if let Some(cached) = cached {
+            state.box_style.custom_props = cached;
+        } else {
+            let base = pool.deferred_custom_reset(inherited_custom);
+            let short = base
+                .filter(|_| !is_root)
+                .and_then(|base| child_reset_chain(pool, registry, base, inherited_custom));
+            match short {
+                Some(reset) => state.box_style.custom_props = reset,
+                None => apply_registered_props(state, registry, is_root, pool),
+            }
+            if !is_root {
+                let reset = state.box_style.custom_props;
+                pool.cache_inherited_custom_props(inherited_custom, reset);
+                pool.cache_inherited_custom_props(reset, reset);
+            }
+        }
+    }
+    let reset_base = state.box_style.custom_props;
     let is_custom = |entry: &&WinnerEntry| entry.property == PropertyId::Custom;
     let many_custom = set
         .entries
@@ -2065,8 +2280,17 @@ fn apply_custom_pass<'a>(
     if many_custom {
         pool.open_custom_prop_view(state.box_style.custom_props);
     }
+    let reg_map = if many_custom && registry.iter().len() > CEILING_MAP_MIN {
+        let mut map = TextMap::default();
+        for reg in registry.iter() {
+            map.insert(reg.name.as_str(), reg);
+        }
+        Some(map)
+    } else {
+        None
+    };
     let seen_epoch = state.cold.begin_custom_seen();
-    let mut chosen: Vec<CustomChoice<'a>> = Vec::new();
+    let mut chosen: Vec<CustomChoice<'a, '_>> = Vec::new();
     let mut ceilings: CeilingTable<AtomId> = CeilingTable::new();
     for entry in set.entries.iter().rev() {
         if entry.property != PropertyId::Custom {
@@ -2096,12 +2320,16 @@ fn apply_custom_pass<'a>(
             }
             other => other,
         };
+        let reg = match &reg_map {
+            Some(map) => map.get(name).copied(),
+            None => registry.get(name),
+        };
         state.cold.mark_custom_seen(atom, seen_epoch);
         match wide {
             Some(wide) => {
                 let current = state.box_style.custom_props;
                 state.box_style.custom_props =
-                    apply_custom_wide(wide, atom, current, parent_custom, pool);
+                    apply_custom_wide(wide, atom, reg, current, parent_custom, pool);
             }
             None => {
                 let kind = entry.src & !SRC_INDEX_MASK;
@@ -2111,43 +2339,117 @@ fn apply_custom_pass<'a>(
                     name,
                     raw: decl.value,
                     memo,
+                    reg,
                     has_substitution: decl.has_substitution,
                 });
             }
         }
     }
+    let needs_ctx = chosen.iter().any(|choice| {
+        choice
+            .reg
+            .is_some_and(|reg| reg.syntax.needs_length_context())
+    });
+    let ctx = needs_ctx.then(|| state.eval_ctx(state.box_style.font_size, env));
     let base_custom = state.box_style.custom_props;
     let has_substitution = chosen.iter().any(|choice| choice.has_substitution);
     let current = if has_substitution {
-        apply_custom_graph(&chosen, base_custom, limits, pool, atoms, set.sources)
+        apply_custom_graph(
+            &chosen,
+            base_custom,
+            limits,
+            pool,
+            atoms,
+            ctx.as_ref(),
+            set.sources,
+        )
     } else {
-        apply_custom_literals(&chosen, base_custom, pool, atoms)
+        apply_custom_literals(&chosen, base_custom, limits, pool, atoms, ctx.as_ref())
     };
     state.box_style.custom_props = current;
+    if !registry.is_empty() {
+        pool.defer_custom_reset(current, reset_base);
+    }
+}
+
+/// Chain a child inherits: the nodes above `base` minus non-inherited registered properties.
+/// Nodes below the deepest dropped one are shared with the parent chain.
+fn child_reset_chain(
+    pool: &mut StylePool,
+    registry: &PropertyRegistry,
+    base: CustomPropsId,
+    current: CustomPropsId,
+) -> Option<CustomPropsId> {
+    let mut kept: InlineVec<(AtomId, Option<AtomId>, bool), 4> = InlineVec::new();
+    let mut at = current;
+    let mut shared = current;
+    let mut rebuilt = 0;
+    while at != base {
+        let (parent, name, value, taint) = pool.custom_prop_entry(at)?;
+        let non_inherited = registry
+            .get(pool.atom_text(name))
+            .is_some_and(|reg| !reg.inherits);
+        if non_inherited {
+            shared = parent;
+            rebuilt = kept.len();
+        } else {
+            kept.push((name, value, taint));
+        }
+        at = parent;
+    }
+    let mut out = shared;
+    for &(name, value, taint) in kept.iter().take(rebuilt).rev() {
+        out = pool.push_custom_prop(out, name, value, taint);
+    }
+    Some(out)
 }
 
 #[inline(never)]
 fn apply_custom_literals<'a>(
-    chosen: &[CustomChoice<'a>],
+    chosen: &[CustomChoice<'a, '_>],
     mut current: CustomPropsId,
+    limits: &StyleLimits,
     pool: &mut StylePool,
     atoms: &mut CustomAtoms,
+    ctx: Option<&EvalContext>,
 ) -> CustomPropsId {
     for choice in chosen.iter().rev() {
         let CustomChoice {
-            atom, raw, memo, ..
+            atom,
+            raw,
+            memo,
+            reg,
+            ..
         } = *choice;
-        current = atoms.apply_value(memo, raw, current, atom, pool);
+        current = match reg {
+            Some(reg) => {
+                if !PropertyRegistry::validate_value(&reg.syntax, raw, limits) {
+                    current
+                } else {
+                    pool.try_set_expanded_custom_prop(
+                        current,
+                        atom,
+                        registered_value(&reg.syntax, raw, limits, ctx).as_str(),
+                        false,
+                    )
+                }
+            }
+            None => atoms.apply_value(memo, raw, current, atom, pool),
+        };
     }
     current
 }
 
 #[cold]
 #[inline(never)]
-fn seed_cyclic<'a>(cyclic: &[bool], resolved: &mut [Option<ResolvedCustom<'a>>]) {
-    for (slot, &is_cyclic) in resolved.iter_mut().zip(cyclic) {
+fn seed_cyclic<'a>(
+    chosen: &[CustomChoice<'a, '_>],
+    cyclic: &[bool],
+    resolved: &mut [Option<ResolvedCustom<'a>>],
+) {
+    for ((slot, choice), &is_cyclic) in resolved.iter_mut().zip(chosen).zip(cyclic) {
         if is_cyclic {
-            *slot = Some(ResolvedCustom::Unset);
+            *slot = Some(invalid_custom(choice.reg));
         }
     }
 }
@@ -2155,11 +2457,12 @@ fn seed_cyclic<'a>(cyclic: &[bool], resolved: &mut [Option<ResolvedCustom<'a>>])
 #[cold]
 #[inline(never)]
 fn apply_custom_graph<'a>(
-    chosen: &[CustomChoice<'a>],
+    chosen: &[CustomChoice<'a, '_>],
     base_custom: CustomPropsId,
     limits: &StyleLimits,
     pool: &mut StylePool,
     atoms: &mut CustomAtoms,
+    ctx: Option<&EvalContext>,
     sources: &WinnerSources<'_>,
 ) -> CustomPropsId {
     let (name_to_node, edges) = build_custom_graph(chosen, sources);
@@ -2167,7 +2470,7 @@ fn apply_custom_graph<'a>(
     let n = chosen.len();
     let mut resolved: InlineVec<Option<ResolvedCustom<'a>>, 8> = InlineVec::new();
     resolved.resize_with(n, || None);
-    seed_cyclic(&cyclic, &mut resolved);
+    seed_cyclic(chosen, &cyclic, &mut resolved);
     let mut resolved_tainted = InlineVec::<bool, 8>::from_elem(false, n);
     let mut remaining = InlineVec::<usize, 8>::from_elem(0usize, n);
     let mut dependents: GraphEdges = InlineVec::from_elem(InlineVec::new(), n);
@@ -2199,13 +2502,16 @@ fn apply_custom_graph<'a>(
         let Some(&choice) = chosen.get(index) else {
             continue;
         };
-        let (raw, substitutes) = (choice.raw, choice.has_substitution);
+        let (raw, reg, substitutes) = (choice.raw, choice.reg, choice.has_substitution);
         let (outcome, tainted) = {
             let lookup = |lookup_name: &str| -> Option<&str> {
                 if let Some(dep) = name_to_node.node(lookup_name) {
                     return match resolved.get(dep)?.as_ref()? {
                         ResolvedCustom::Value(value) => Some(value.as_str()),
                         ResolvedCustom::Unset => None,
+                        ResolvedCustom::RestoreRegistered => {
+                            pool.get_custom_prop(base_custom, chosen.get(dep)?.atom)
+                        }
                     };
                 }
                 let lookup_atom = pool.lookup_atom(lookup_name)?;
@@ -2214,6 +2520,15 @@ fn apply_custom_graph<'a>(
             let attr = |name: &str| sources.attrs.get(name);
             let custom_tainted = |lookup_name: &str| {
                 if let Some(dep) = name_to_node.node(lookup_name) {
+                    if matches!(
+                        resolved.get(dep).and_then(|slot| slot.as_ref()),
+                        Some(ResolvedCustom::RestoreRegistered)
+                    ) {
+                        return chosen.get(dep).is_some_and(|choice| {
+                            pool.has_custom_taint()
+                                && pool.custom_prop_tainted(base_custom, choice.atom)
+                        });
+                    }
                     return resolved_tainted.get(dep).copied().unwrap_or(false);
                 }
                 pool.has_custom_taint()
@@ -2226,7 +2541,7 @@ fn apply_custom_graph<'a>(
                 attr: &attr,
                 custom_tainted: &custom_tainted,
             };
-            resolve_custom_value(raw, &custom_sources, limits, substitutes)
+            resolve_custom_value(raw, reg, &custom_sources, limits, ctx, substitutes)
         };
         let tainted = tainted && matches!(&outcome, ResolvedCustom::Value(_));
         set_slot(&mut resolved_tainted, index, tainted);
@@ -2247,19 +2562,28 @@ fn apply_custom_graph<'a>(
         let CustomChoice {
             atom,
             memo,
+            reg,
             has_substitution,
             ..
         } = *choice;
         let outcome = match resolved.get_mut(index).and_then(|slot| slot.take()) {
             Some(outcome) => outcome,
-            None => ResolvedCustom::Unset,
+            None => invalid_custom(reg),
         };
         let tainted = resolved_tainted.get(index).copied().unwrap_or(false);
         current = match outcome {
             ResolvedCustom::Unset => pool.unset_custom_prop(current, atom),
+            ResolvedCustom::RestoreRegistered => current,
             ResolvedCustom::Value(value) => {
                 if has_substitution {
                     pool.try_set_expanded_custom_prop(current, atom, value.as_str(), tainted)
+                } else if let Some(reg) = reg {
+                    pool.try_set_expanded_custom_prop(
+                        current,
+                        atom,
+                        registered_value(&reg.syntax, value.as_str(), limits, ctx).as_str(),
+                        false,
+                    )
                 } else {
                     atoms.apply_value(memo, value.as_str(), current, atom, pool)
                 }
@@ -2291,7 +2615,51 @@ fn inherit_custom_prop(
 
 #[cfg(test)]
 thread_local! {
+    static REGISTRY_WALK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VAR_SUBSTITUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Registry registrations walked by the registered-property reset so far.
+#[cfg(test)]
+pub(crate) fn registry_walk_steps() -> usize {
+    REGISTRY_WALK_STEPS.with(|steps| steps.get())
+}
+
+/// Zero the registered-property walk counter.
+#[cfg(test)]
+pub(crate) fn reset_registry_walk_steps() {
+    REGISTRY_WALK_STEPS.with(|steps| steps.set(0));
+}
+
+#[cold]
+#[inline(never)]
+fn apply_registered_props(
+    state: &mut ApplyState,
+    registry: &PropertyRegistry,
+    is_root: bool,
+    pool: &mut StylePool,
+) {
+    pool.open_custom_prop_view(state.box_style.custom_props);
+    for reg in registry.iter() {
+        #[cfg(test)]
+        REGISTRY_WALK_STEPS.with(|steps| steps.set(steps.get() + 1));
+        let atom = pool.intern_atom(&reg.name);
+        let current = state.box_style.custom_props;
+        let next = if !reg.inherits {
+            match reg.initial_value.as_deref() {
+                Some(init) => pool.set_custom_prop(current, atom, init),
+                None => pool.unset_custom_prop(current, atom),
+            }
+        } else if is_root && pool.get_custom_prop(current, atom).is_none() {
+            match reg.initial_value.as_deref() {
+                Some(init) => pool.set_custom_prop(current, atom, init),
+                None => current,
+            }
+        } else {
+            current
+        };
+        state.box_style.custom_props = next;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4219,6 +4587,70 @@ mod tests {
     }
 
     #[test]
+    fn registered_initial_value_computes_zero_relative_units() {
+        let (styles, id, _) = style(
+            "@property --zero { syntax: \"<length>\"; inherits: false; initial-value: 0em } \
+             @property --em { syntax: \"<length>\"; inherits: false; initial-value: 1em } \
+             div { color: red }",
+        );
+        assert_eq!(custom_prop(&styles, id, "--zero"), Some("0px"));
+        assert_eq!(custom_prop(&styles, id, "--em"), None);
+    }
+
+    #[test]
+    fn registered_initial_value_requires_context_independence() {
+        let (styles, id, _) = style(
+            "@property --px { syntax: \"<length>\"; inherits: false; initial-value: 1px } \
+             @property --ch { syntax: \"<length>\"; inherits: false; initial-value: 1ch } \
+             @property --sib { syntax: \"<length>\"; inherits: false; \
+             initial-value: calc(sibling-index() * 1px) } \
+             @property --red { syntax: \"<color>\"; inherits: false; initial-value: red } \
+             @property --cur { syntax: \"<color>\"; inherits: false; initial-value: currentcolor } \
+             div { color: red }",
+        );
+        assert_eq!(custom_prop(&styles, id, "--px"), Some("1px"));
+        assert_eq!(custom_prop(&styles, id, "--red"), Some("rgb(255, 0, 0)"));
+        assert_eq!(custom_prop(&styles, id, "--ch"), None);
+        assert_eq!(custom_prop(&styles, id, "--sib"), None);
+        assert_eq!(custom_prop(&styles, id, "--cur"), Some("currentcolor"));
+    }
+
+    #[test]
+    fn registered_props_on_root_apply_in_bulk() {
+        let css: String = (0..64)
+            .map(|i| {
+                format!("@property --p{i} {{ syntax: \"*\"; inherits: true; initial-value: {i} }}")
+            })
+            .collect();
+        let mut dom = TestDom::new();
+        let html = dom.create_element("html");
+        dom.append_child(dom.root(), html);
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[&css],
+        );
+        let id = styles.style_for(html.as_usize());
+        assert_eq!(custom_prop(&styles, id, "--p63"), Some("63"));
+        assert_eq!(custom_prop(&styles, id, "--p0"), Some("0"));
+        assert_eq!(custom_prop(&styles, id, "--missing"), None);
+    }
+
+    #[test]
+    fn universal_registered_invalid_var_is_guaranteed_invalid() {
+        let css = "@property --t { syntax: \"*\"; inherits: false; initial-value: none }";
+        let (styles, id, _) = style(&format!("{css} div {{ --t: var(--zz) }}"));
+        assert_eq!(custom_prop(&styles, id, "--t"), None);
+        let (styles, id, _) = style(&format!("{css} div {{ --t: 5 }}"));
+        assert_eq!(custom_prop(&styles, id, "--t"), Some("5"));
+        let typed = "@property --t { syntax: \"<length>\"; inherits: false; initial-value: 5px }";
+        let (styles, id, _) = style(&format!("{typed} div {{ --t: var(--zz) }}"));
+        assert_eq!(custom_prop(&styles, id, "--t"), Some("5px"));
+    }
+
+    #[test]
     fn pending_shorthands_substitute_once() {
         VAR_SUBSTITUTIONS.with(|c| c.set(0));
         let (styles, id) = resolve_chain(&["--b: 2px solid rgb(255, 0, 0); border: var(--b)"]);
@@ -5171,8 +5603,12 @@ mod tests {
     }
 
     #[test]
-    fn custom_values_stay_exact_across_elements() {
-        let css = "div { --accent: rebeccapurple; --ref: var(--accent); }";
+    fn custom_values_stay_exact_across_elements_and_registries() {
+        let css = "@property --tone { syntax: \"<color>\"; inherits: false; \
+                   initial-value: #000000; } \
+                   div { --accent: rebeccapurple; --ref: var(--accent); } \
+                   .a { --source: #ff0000; --tone: var(--source); } \
+                   .b { --source: #0000ff; --tone: var(--source); }";
         let mut dom = TestDom::new();
         let root = dom.root();
         let mut nodes = Vec::new();
@@ -5191,6 +5627,7 @@ mod tests {
         let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
         let accent = styles.pool.lookup_atom("--accent").expect("accent atom");
         let ref_atom = styles.pool.lookup_atom("--ref").expect("ref atom");
+        let tone = styles.pool.lookup_atom("--tone").expect("tone atom");
         let plain = *styles.pool.get(styles.style_for(nodes[1].as_usize()));
         let shared = styles.pool.custom_prop_atom(plain.custom_props, accent);
         for (index, node) in nodes.iter().enumerate() {
@@ -5200,8 +5637,11 @@ mod tests {
             let atom = styles.pool.custom_prop_atom(boxed.custom_props, accent);
             let value = styles.pool.get_custom_prop(boxed.custom_props, accent);
             let reference = styles.pool.get_custom_prop(boxed.custom_props, ref_atom);
+            let tone_value = styles.pool.get_custom_prop(boxed.custom_props, tone);
             let got = (atom == shared, value, reference);
             assert_eq!(got, (!inline, Some(text), Some(text)));
+            let expected_tone = if index % 2 == 0 { "#ff0000" } else { "#0000ff" };
+            assert_eq!(tone_value, Some(expected_tone));
         }
     }
 
@@ -6208,7 +6648,14 @@ transform : translate ( 10px ) "]);
 
     #[test]
     fn site_vars_inside_functions_resolve() {
-        let cases: [(&str, &str, &str, bool); 2] = [
+        let cases: [(&str, &str, &str, bool); 4] = [
+            (
+                "@property --s { syntax: \"<number>\"; inherits: false; initial-value: 1 } \
+                 div { scale: min(var(--s), 1) }",
+                "scale",
+                "1",
+                true,
+            ),
             (
                 "div { --s: 1.5; scale: min(var(--s), 1) }",
                 "scale",
@@ -6219,6 +6666,13 @@ transform : translate ( 10px ) "]);
                 "div { --t: 100%; translate: 0% var(--t) }",
                 "translate",
                 "0% 100%",
+                true,
+            ),
+            (
+                "@property --o { syntax: \"<number>\"; inherits: false; initial-value: 0 } \
+                 div { opacity: var(--o) }",
+                "opacity",
+                "0",
                 true,
             ),
         ];
@@ -6246,19 +6700,248 @@ transform : translate ( 10px ) "]);
     }
 
     #[test]
-    fn unregistered_custom_properties_stay_raw() {
+    fn registered_length_zero_spellings_work_in_calc() {
+        let spellings = ["0", "0.0", "-0", "+0", "0e3", " 0 "];
+        for zero in spellings {
+            let css = format!(
+                "@property --init {{ syntax: \"<length>\"; inherits: false; initial-value: {zero} }} \
+                 @property --initp {{ syntax: \"<length-percentage>\"; inherits: false; initial-value: {zero} }} \
+                 @property --lit {{ syntax: \"<length>\"; inherits: false; initial-value: 4px }} \
+                 @property --litp {{ syntax: \"<length-percentage>\"; inherits: false; initial-value: 4px }} \
+                 @property --sub {{ syntax: \"<length>\"; inherits: false; initial-value: 4px }} \
+                 div {{ --raw: {zero}; --lit: {zero}; --litp: {zero}; --sub: var(--raw) }}"
+            );
+            let (styles, id, _) = style(&css);
+            for name in ["--init", "--initp", "--lit", "--litp", "--sub"] {
+                assert_eq!(custom_prop(&styles, id, name), Some("0px"), "{css} {name}");
+            }
+        }
+        let limits = StyleLimits::default();
+        let length = PropertySyntax::Simple(SyntaxType::Length);
+        let length_pct = PropertySyntax::Simple(SyntaxType::LengthPercentage);
+        assert_eq!(
+            registered_value(&length, " 0 ", &limits, None).as_str(),
+            "0px"
+        );
+        assert_eq!(
+            registered_value(&length_pct, " 0 ", &limits, None).as_str(),
+            "0px"
+        );
+    }
+
+    #[test]
+    fn registered_syntax_lists_choices_and_serialization() {
+        let cases: [(&str, &str, &str, &str); 11] = [
+            ("<length>+", "0", "4em 9px", "64px 9px"),
+            ("<length>#", "0", "4em ,9px", "64px, 9px"),
+            ("<length>#", "0", "0, 2px", "0px, 2px"),
+            ("<length> | auto", "0", "0", "0px"),
+            ("<length> | auto", "0", "auto", "auto"),
+            ("auto | <length>", "auto", "0", "0px"),
+            ("<length>+ | <percentage>", "0", "2px 8px", "2px 8px"),
+            ("<percentage> | <length>+", "0", "10%", "10%"),
+            ("small | medium", "small", "medium", "medium"),
+            ("<length>+", "0", "auto", "0px"),
+            ("*", "0", "0 2em", "0 2em"),
+        ];
+        for (syntax, initial, value, expected) in cases {
+            let css = format!(
+                "@property --x {{ syntax: \"{syntax}\"; inherits: false; initial-value: {initial} }} div {{ --x: {value} }}"
+            );
+            let (styles, id, _) = style(&css);
+            assert_eq!(custom_prop(&styles, id, "--x"), Some(expected), "{css}");
+        }
+    }
+
+    #[test]
+    fn registered_syntax_works_in_shorthand_and_calc() {
+        let css = "@property --pad { syntax: \"<length>+\"; inherits: false; initial-value: 0 } \
+                   div { --pad: 0 8px; padding: var(--pad); }";
+        let (_, _, b) = style(css);
+        assert_eq!(
+            b.padding,
+            [
+                LengthPct::Px(0.0),
+                LengthPct::Px(8.0),
+                LengthPct::Px(0.0),
+                LengthPct::Px(8.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_registered_custom_property_uses_unset_value() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "class", "parent");
+        dom.append_child(root, parent);
+        let cycle = dom.create_element("div");
+        dom.set_attr(cycle, "class", "cycle");
+        dom.append_child(parent, cycle);
+        let bad = dom.create_element("div");
+        dom.set_attr(bad, "class", "bad");
+        dom.append_child(parent, bad);
+        let css = "@property --c { syntax: \"<color>\"; inherits: true; initial-value: rgb(0, 0, 255) } \
+                   @property --d { syntax: \"<color>\"; inherits: false; initial-value: rgb(0, 255, 0) } \
+                   .parent { --c: rgb(255, 0, 0); --d: rgb(255, 0, 0) } \
+                   .cycle { --c: var(--c); --d: var(--d); color: var(--c); background-color: var(--d) } \
+                   .bad { --c: 123px; --d: 123px; color: var(--c); background-color: var(--d) }";
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[css],
+        );
+        for node in [cycle, bad] {
+            let boxed = *styles.pool.get(styles.style_for(node.as_usize()));
+            let paint = styles.pool.paint(boxed.paint);
+            assert_eq!(
+                styles.pool.color_rgba8(paint.color),
+                Rgba8::rgba(255, 0, 0, 255)
+            );
+            assert_eq!(
+                styles.pool.color_rgba8(paint.background_color),
+                Rgba8::rgba(0, 255, 0, 255)
+            );
+        }
+    }
+
+    #[test]
+    fn registered_syntax_inheritance_and_unregistered_control() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "class", "parent");
+        dom.append_child(root, parent);
+        let child = dom.create_element("div");
+        dom.set_attr(child, "class", "child");
+        dom.append_child(parent, child);
+        let css = "@property --inh { syntax: \"<length>+\"; inherits: true; initial-value: 4px } \
+                   @property --noinh { syntax: \"<length>+\"; inherits: false; initial-value: 4px } \
+                   .parent { --inh: 1em 2em; --noinh: 1em 2em } \
+                   .child { --noinh: auto }";
+        let config = crate::limits::SandConfig::default();
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &config,
+            &[css],
+        );
+        let parent_id = styles.style_for(parent.as_usize());
+        let child_id = styles.style_for(child.as_usize());
+        assert_eq!(custom_prop(&styles, parent_id, "--inh"), Some("16px 32px"));
+        assert_eq!(
+            custom_prop(&styles, parent_id, "--noinh"),
+            Some("16px 32px")
+        );
+        assert_eq!(custom_prop(&styles, child_id, "--inh"), Some("16px 32px"));
+        assert_eq!(custom_prop(&styles, child_id, "--noinh"), Some("4px"));
         let (styles, id, _) = style("div { --raw: 0 2em; --plain: 0 }");
         assert_eq!(custom_prop(&styles, id, "--raw"), Some("0 2em"));
         assert_eq!(custom_prop(&styles, id, "--plain"), Some("0"));
     }
 
     #[test]
-    fn zero_text_is_preserved_in_custom_properties() {
+    fn registered_length_uses_element_font_metrics() {
+        let cases: [(&str, &str, &str); 3] = [
+            (
+                "@property --w { syntax: \"<length>\"; inherits: true; initial-value: 0 } \
+                 div { font-size: 10px; --w: 2em }",
+                "--w",
+                "20px",
+            ),
+            (
+                "@property --w { syntax: \"<length>+\"; inherits: false; initial-value: 0 } \
+                 div { font-size: 10px; --w: 1em 0 }",
+                "--w",
+                "10px 0px",
+            ),
+            ("div { font-size: 10px; --raw: 2em }", "--raw", "2em"),
+        ];
+        for (css, name, expected) in cases {
+            let (styles, id, _) = style(css);
+            assert_eq!(custom_prop(&styles, id, name), Some(expected), "{css}");
+        }
+        let css = "@property --any { syntax: \"*\"; inherits: false } \
+                   div { font-size: 10px; --any: 2em }";
+        let (styles, id, _) = style(css);
+        assert_eq!(custom_prop(&styles, id, "--any"), Some("2em"));
+    }
+
+    #[test]
+    fn registered_length_context_follows_root_and_inherits_computed_text() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = dom.create_element("html");
+        dom.append_child(root, html);
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "class", "parent");
+        dom.append_child(html, parent);
+        let child = dom.create_element("div");
+        dom.set_attr(child, "class", "child");
+        dom.append_child(parent, child);
+        let css = "@property --em { syntax: \"<length>\"; inherits: true; initial-value: 0 } \
+                   @property --rem { syntax: \"<length>\"; inherits: true; initial-value: 0 } \
+                   html { font-size: 20px } \
+                   .parent { font-size: 10px; --em: 2em; --rem: 2rem } \
+                   .child { font-size: 30px }";
+        let config = crate::limits::SandConfig::default();
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &config,
+            &[css],
+        );
+        let parent_id = styles.style_for(parent.as_usize());
+        let child_id = styles.style_for(child.as_usize());
+        assert_eq!(custom_prop(&styles, parent_id, "--em"), Some("20px"));
+        assert_eq!(custom_prop(&styles, parent_id, "--rem"), Some("40px"));
+        assert_eq!(custom_prop(&styles, child_id, "--em"), Some("20px"));
+        assert_eq!(custom_prop(&styles, child_id, "--rem"), Some("40px"));
+    }
+
+    #[test]
+    fn zero_text_is_preserved_outside_registered_lengths() {
         let unregistered = ["0", "0.0", "-0", "+0", "0e3"];
         for value in unregistered {
             let css = format!("div {{ --x: {value} }}");
             let (styles, id, _) = style(&css);
             assert_eq!(custom_prop(&styles, id, "--x"), Some(value), "{css}");
+        }
+        let number_values = ["0", "0.0", "-0", "+0", "0e3"];
+        let integer_values = ["0", "-0", "+0"];
+        let percentage_values = ["0%", "0.0%", "-0%", "+0%", "0e3%"];
+        let registered: [(&str, &[&str]); 4] = [
+            ("*", &number_values),
+            ("<number>", &number_values),
+            ("<integer>", &integer_values),
+            ("<percentage>", &percentage_values),
+        ];
+        for (syntax, values) in registered {
+            for value in values {
+                let css = format!(
+                    "@property --x {{ syntax: \"{syntax}\"; inherits: false }} div {{ --x: {value} }}"
+                );
+                let (styles, id, _) = style(&css);
+                assert_eq!(custom_prop(&styles, id, "--x"), Some(*value), "{css}");
+            }
+        }
+        let initials = [
+            ("*", "0", "0"),
+            ("<number>", "0.0", "0.0"),
+            ("<integer>", "-0", "-0"),
+            ("<percentage>", "0.0%", "0.0%"),
+        ];
+        for (syntax, init, expected) in initials {
+            let css = format!(
+                "@property --x {{ syntax: \"{syntax}\"; inherits: false; initial-value: {init} }} div {{ color: red }}"
+            );
+            let (styles, id, _) = style(&css);
+            assert_eq!(custom_prop(&styles, id, "--x"), Some(expected), "{css}");
         }
         let css = "div { --y: 0e3; --x: var(--y) }";
         let (styles, id, _) = style(css);
@@ -6266,7 +6949,63 @@ transform : translate ( 10px ) "]);
     }
 
     #[test]
-    fn early_pass_order_with_custom_properties() {
+    fn wpt_registered_property_computation_cases() {
+        let cases: [(&str, &str, &str, &str); 10] = [
+            ("<length>#", "0px", "10px, 3em", "10px, 30px"),
+            ("<length>+", "0px", "10px 3em", "10px 30px"),
+            ("<length>#", "0px", "8em", "80px"),
+            ("tomato | plum | <color>", "plum", "plum", "plum"),
+            ("<length>", "0px", "12px", "12px"),
+            ("<length-percentage>", "0px", "18%", "18%"),
+            ("*", "0", "-50grad", "-50grad"),
+            ("<angle>", "0deg", "180deg", "180deg"),
+            ("<time>", "1s", "1s", "1s"),
+            ("<resolution>", "1dppx", "1dppx", "1dppx"),
+        ];
+        for (syntax, initial, value, expected) in cases {
+            let css = format!(
+                "@property --x {{ syntax: \"{syntax}\"; inherits: false; initial-value: {initial} }} \
+                 div {{ font-size: 10px; --x: {value} }}"
+            );
+            let (styles, id, _) = style(&css);
+            assert_eq!(custom_prop(&styles, id, "--x"), Some(expected), "{css}");
+        }
+    }
+
+    #[test]
+    fn wpt_universal_without_initial_and_inherited_computed_value() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = dom.create_element("div");
+        dom.set_attr(outer, "class", "outer");
+        dom.append_child(root, outer);
+        let inner = dom.create_element("div");
+        dom.set_attr(inner, "class", "inner");
+        dom.append_child(outer, inner);
+        let css = "@property --u { syntax: \"*\"; inherits: true } \
+                   @property --noinh { syntax: \"*\"; inherits: false } \
+                   @property --len { syntax: \"<length>\"; inherits: true; initial-value: 0px } \
+                   .outer { font-size: 10px; --u: foo; --noinh: foo; --len: 14em } \
+                   .inner { font-size: 30px }";
+        let config = crate::limits::SandConfig::default();
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &config,
+            &[css],
+        );
+        let outer_id = styles.style_for(outer.as_usize());
+        let inner_id = styles.style_for(inner.as_usize());
+        assert_eq!(custom_prop(&styles, outer_id, "--u"), Some("foo"));
+        assert_eq!(custom_prop(&styles, inner_id, "--u"), Some("foo"));
+        assert_eq!(custom_prop(&styles, inner_id, "--noinh"), None);
+        assert_eq!(custom_prop(&styles, outer_id, "--len"), Some("140px"));
+        assert_eq!(custom_prop(&styles, inner_id, "--len"), Some("140px"));
+    }
+
+    #[test]
+    fn early_pass_order_without_registered_properties() {
         let cases = [
             "div { --w: 10px; font-size: var(--w); --x: 2em }",
             "div { font-size: 10px; --x: 2em; writing-mode: vertical-rl }",
@@ -6303,7 +7042,7 @@ transform : translate ( 10px ) "]);
             custom_tainted: &|_| false,
         };
         let run = |raw: &str| {
-            let (outcome, _) = resolve_custom_value(raw, &sources, &limits, true);
+            let (outcome, _) = resolve_custom_value(raw, None, &sources, &limits, None, true);
             matches!(outcome, ResolvedCustom::Value(_))
         };
         for raw in [
@@ -6342,6 +7081,129 @@ transform : translate ( 10px ) "]);
         let b = *styles.pool.get(id);
         let rare = styles.pool.rare_layout(b.rare_layout);
         assert_eq!(rare.letter_spacing, LengthPct::Px(20.0));
+    }
+
+    #[test]
+    fn registered_property_resets_stay_linear_across_elements() {
+        use crate::cascade::resolve_document_with_index;
+        use crate::cascade::rule_index::build_rule_index;
+        fn run(n: usize) -> (usize, usize, usize) {
+            let mut css = String::new();
+            for k in 0..n {
+                css.push_str(&format!(
+                    "@property --p{k}{{syntax:\"*\";inherits:false;initial-value:0}}\n"
+                ));
+            }
+            css.push_str(".p{");
+            for k in 0..n {
+                css.push_str(&format!("--p{k}:1;"));
+            }
+            css.push('}');
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let body = dom.create_element("body");
+            dom.append_child(root, body);
+            let mut input = css.len();
+            for i in 0..n {
+                let style = format!("--x:{i}");
+                let parent = dom.create_element("div");
+                dom.set_attr(parent, "class", "p");
+                dom.set_attr(parent, "style", style.as_str());
+                dom.append_child(body, parent);
+                let child = dom.create_element("i");
+                dom.append_child(parent, child);
+                input += style.len() + 39;
+            }
+            let media = DefaultMediaEnv::default();
+            let config = crate::limits::SandConfig::default();
+            let index = build_rule_index(
+                &config.ua_stylesheet,
+                &[css.as_str()],
+                &media,
+                &config.limits,
+            );
+            reset_registry_walk_steps();
+            let styles =
+                resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
+            (input, styles.pool.retained_bytes(), registry_walk_steps())
+        }
+        let (in1, bytes1, walks1) = run(128);
+        let (_, bytes2, walks2) = run(256);
+        assert!(bytes1 <= 8 * in1, "retained {bytes1} B from {in1} B");
+        assert!(bytes2 <= 3 * bytes1, "retained grew {bytes1} -> {bytes2}");
+        assert!(walks2 * 2 <= walks1 * 5, "walk grew {walks1} -> {walks2}");
+        let css = "@property --q { syntax: \"*\"; inherits: false; initial-value: blue } \
+                   @property --r { syntax: \"*\"; inherits: true; initial-value: red } \
+                   .p { --q: green; --r: green }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "class", "p");
+        dom.append_child(root, parent);
+        let child = dom.create_element("span");
+        dom.append_child(parent, child);
+        let config = crate::limits::SandConfig::default();
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &config,
+            &[css],
+        );
+        let child_id = styles.style_for(child.as_usize());
+        assert_eq!(custom_prop(&styles, child_id, "--q"), Some("blue"));
+        assert_eq!(custom_prop(&styles, child_id, "--r"), Some("green"));
+    }
+
+    #[test]
+    fn inherited_custom_cache_is_dropped_when_the_registry_changes() {
+        use crate::cascade::restyle_subtree;
+        use crate::cascade::rule_index::build_rule_index;
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = dom.create_element("html");
+        dom.append_child(root, html);
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "class", "p");
+        dom.append_child(html, parent);
+        let child = dom.create_element("span");
+        dom.append_child(parent, child);
+        let media = DefaultMediaEnv::default();
+        let config = crate::limits::SandConfig::default();
+        let sheets_a = [
+            "@property --y { syntax: \"*\"; inherits: false; initial-value: blue; } \
+                         .p { --y: green }",
+        ];
+        let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &sheets_a);
+        let child_id = styles.style_for(child.as_usize());
+        assert_eq!(custom_prop(&styles, child_id, "--y"), Some("blue"));
+        let sheets_b = [
+            "@property --y { syntax: \"*\"; inherits: true; initial-value: blue; } \
+                         .p { --y: green }",
+        ];
+        let index_b = build_rule_index(&config.ua_stylesheet, &sheets_b, &media, &config.limits);
+        restyle_subtree(
+            &dom,
+            child,
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index_b,
+            &config,
+        );
+        let child_id = styles.style_for(child.as_usize());
+        assert_eq!(custom_prop(&styles, child_id, "--y"), Some("green"));
+        restyle_subtree(
+            &dom,
+            root,
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index_b,
+            &config,
+        );
+        let child_id = styles.style_for(child.as_usize());
+        assert_eq!(custom_prop(&styles, child_id, "--y"), Some("green"));
     }
 
     #[test]

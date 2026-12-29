@@ -102,6 +102,9 @@ struct CustomPropView {
     slots: Vec<(u32, u32)>,
 }
 
+/// Marks an inherited-chain cache entry that holds a base to derive from, not the chain.
+const DEFERRED_RESET: u32 = 1 << 31;
+
 /// Taint bit of a packed view slot; atoms stay below it like `CUSTOM_TAINT`.
 const VIEW_TAINT: u32 = 1 << 31;
 
@@ -584,6 +587,8 @@ pub struct StylePool {
     retained_limit: usize,
     retained_base: usize,
     pub(crate) root_line_height: f32,
+    inherited_custom_cache: Vec<u32>,
+    registry_revision: u64,
     ext_initials: RefCell<FxHashMap<PropertyId, ExtValue>>,
     cold: Option<Box<ColdPools>>,
     atoms: LazyAtomTable,
@@ -624,6 +629,8 @@ impl StylePool {
             retained_limit: RETAINED_POOL_FLOOR,
             retained_base: 0,
             root_line_height: INITIAL_ROOT_LINE_HEIGHT,
+            inherited_custom_cache: Vec::new(),
+            registry_revision: 0,
             ext_initials: RefCell::new(FxHashMap::default()),
             cold: None,
             atoms: LazyAtomTable::default(),
@@ -861,6 +868,8 @@ impl StylePool {
         index.deep_walks.shrink_to_fit();
         index.checkpoint_entries = 0;
         self.custom_prop_view = CustomPropView::default();
+        self.inherited_custom_cache.clear();
+        self.inherited_custom_cache.shrink_to_fit();
         if let Some(cold) = &mut self.cold {
             cold.exts.release_lookup();
             cold.font_families.release_lookup();
@@ -921,6 +930,7 @@ impl StylePool {
             + self.custom_props.retained_bytes()
             + self.custom_prop_values.retained_bytes()
             + self.atoms.retained_bytes()
+            + self.inherited_custom_cache.len() * std::mem::size_of::<u32>()
             + self.custom_prop_view.slots.len() * std::mem::size_of::<(u32, u32)>();
         if let Some(cold) = &self.cold {
             bytes = bytes.saturating_add(cold.retained_bytes());
@@ -957,6 +967,15 @@ impl StylePool {
     #[cfg(test)]
     pub(crate) fn set_retained_limit(&mut self, limit: usize) {
         self.retained_limit = limit;
+    }
+
+    /// Drop cached registry resets when the property registry changed.
+    pub(crate) fn sync_registry_revision(&mut self, revision: u64) {
+        if self.registry_revision == revision {
+            return;
+        }
+        self.registry_revision = revision;
+        self.inherited_custom_cache.clear();
     }
 
     /// Set a substituted custom property value.
@@ -1048,6 +1067,53 @@ impl StylePool {
     fn custom_prop_value(&self, value: Option<AtomId>) -> Option<&str> {
         let atom = value?;
         Some(self.custom_prop_values.resolve(atom))
+    }
+
+    /// Parent, name, value atom and taint of one chain link.
+    pub(crate) fn custom_prop_entry(
+        &self,
+        id: CustomPropsId,
+    ) -> Option<(CustomPropsId, AtomId, Option<AtomId>, bool)> {
+        if id.0 == 0 {
+            return None;
+        }
+        let entry = self.custom_props.get(id);
+        Some((entry.parent, entry.name, entry.atom(), entry.tainted()))
+    }
+
+    pub fn cached_inherited_custom_props(&self, parent: CustomPropsId) -> Option<CustomPropsId> {
+        match self.inherited_custom_cache.get(parent.index()) {
+            Some(&value) if value & DEFERRED_RESET == 0 => Some(CustomPropsId(value)),
+            _ => None,
+        }
+    }
+
+    /// Record that the chain children of `id` inherit still has to be derived from `base`.
+    pub(crate) fn defer_custom_reset(&mut self, id: CustomPropsId, base: CustomPropsId) {
+        let cached = self.inherited_custom_cache.get(id.index());
+        let unset = cached.is_none_or(|&value| value == u32::MAX);
+        if unset && base.0 < DEFERRED_RESET - 1 {
+            self.cache_inherited_custom_props(id, CustomPropsId(base.0 | DEFERRED_RESET));
+        }
+    }
+
+    /// Base recorded by `defer_custom_reset` for a chain that is not derived yet.
+    pub(crate) fn deferred_custom_reset(&self, id: CustomPropsId) -> Option<CustomPropsId> {
+        let value = *self.inherited_custom_cache.get(id.index())?;
+        let deferred = value != u32::MAX && value & DEFERRED_RESET != 0;
+        deferred.then_some(CustomPropsId(value & !DEFERRED_RESET))
+    }
+
+    pub fn cache_inherited_custom_props(
+        &mut self,
+        parent: CustomPropsId,
+        inherited: CustomPropsId,
+    ) {
+        let at = parent.index();
+        if self.inherited_custom_cache.len() <= at {
+            self.inherited_custom_cache.resize(at + 1, u32::MAX);
+        }
+        self.inherited_custom_cache[at] = inherited.0;
     }
 
     pub fn get_custom_prop(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {
@@ -1456,6 +1522,28 @@ mod tests {
         assert_eq!(pool.get_custom_prop(p2, accent), Some("red"));
         assert_eq!(pool.set_custom_prop(p2, accent, "green"), p3);
         assert_eq!(pool.set_custom_prop(p3, accent, "green"), p3);
+    }
+
+    #[test]
+    fn inherited_custom_cache_roundtrips_and_clears() {
+        let mut pool = StylePool::new();
+        assert_eq!(pool.cached_inherited_custom_props(CustomPropsId(3)), None);
+        pool.cache_inherited_custom_props(CustomPropsId(3), CustomPropsId(7));
+        assert_eq!(
+            pool.cached_inherited_custom_props(CustomPropsId(3)),
+            Some(CustomPropsId(7))
+        );
+        pool.defer_custom_reset(CustomPropsId(3), CustomPropsId(1));
+        assert_eq!(pool.deferred_custom_reset(CustomPropsId(3)), None);
+        pool.defer_custom_reset(CustomPropsId(5), CustomPropsId(1));
+        assert_eq!(pool.cached_inherited_custom_props(CustomPropsId(5)), None);
+        assert_eq!(
+            pool.deferred_custom_reset(CustomPropsId(5)),
+            Some(CustomPropsId(1))
+        );
+        pool.release_lookup_tables();
+        assert_eq!(pool.cached_inherited_custom_props(CustomPropsId(3)), None);
+        assert_eq!(pool.deferred_custom_reset(CustomPropsId(5)), None);
     }
 
     #[test]
@@ -2032,6 +2120,7 @@ mod tests {
             assert_eq!(index.checkpoints.capacity(), 0);
             assert_eq!(index.deep_walks.capacity(), 0);
         }
+        assert_eq!(pool.inherited_custom_cache.capacity(), 0);
         for _ in 0..4 {
             assert_eq!(pool.get_custom_prop(head, chain[0]), Some("v0"));
             assert_eq!(pool.get_custom_prop(head, probe), None);

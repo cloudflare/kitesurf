@@ -17,6 +17,8 @@ use crate::inline_vec::InlineVec;
 
 use crate::atom::{next_hash_seed, seeded_hash, AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
+use crate::cssom::property_reg::parse_one_property;
+use crate::cssom::{PropertyRegistration, PropertyRegistry};
 use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink};
@@ -39,9 +41,9 @@ use crate::selectors::dependencies::{visit_op_dependencies, Dependency};
 use crate::syntax::fast_scan::{is_valid_decl_name, skip_opaque};
 use crate::syntax::tokenizer::{unescape_css, with_tokens};
 use crate::syntax::{
-    parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
+    parse_declaration_list, parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
     scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
-    Token, TokenKind,
+    Stylesheet, Token, TokenKind,
 };
 
 use super::{fold_bytes, scan_decl_funcs, FNV_START};
@@ -730,6 +732,7 @@ pub struct RuleIndex {
     feature_set_enabled: bool,
     /// Token scratch reused while lazily compiling declaration blocks.
     decl_tokens: RefCell<Vec<Token>>,
+    pub properties: PropertyRegistry,
     pub referenced_attrs: TextSet<String>,
     /// Attribute names read by attr() in declarations, lowercased and deduplicated.
     pub decl_attr_names: Vec<String>,
@@ -1327,11 +1330,13 @@ fn build_rule_index_dyn(
         namespaces: NamespaceMap::default(),
         raw_decl_dedup: Vec::new(),
         raw_reads_attr: false,
+        pending_properties: Vec::new(),
     };
     builder.add_sheet(ua_css, Origin::UserAgent);
     for sheet in author_sheets {
         builder.add_sheet(sheet, Origin::Author);
     }
+    builder.flush_pending_properties();
     builder.finish();
     index
 }
@@ -1788,6 +1793,8 @@ struct Builder<'a> {
     raw_decl_dedup: Vec<(u64, u32, u32)>,
     /// Whether the block last passed to `push_raw_decl` calls attr().
     raw_reads_attr: bool,
+    /// Parsed `@property` rules of the current sheet, registered once when it ends.
+    pending_properties: Vec<PropertyRegistration>,
 }
 
 /// Fixed slot count of `Builder::raw_decl_dedup`; 64 KB peak, allocated on first use.
@@ -2068,13 +2075,21 @@ impl Builder<'_> {
         };
         if let Some(rules) = cached {
             for rule in rules {
-                self.add_fast_rule(rule, src, &ctx, 0);
+                self.add_fast_rule_checked(rule, src, &ctx, 0);
             }
         } else {
             scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
-                self.add_fast_rule(&rule, src, &ctx, 0);
+                self.add_fast_rule_checked(&rule, src, &ctx, 0);
             });
         }
+    }
+
+    fn flush_pending_properties(&mut self) {
+        if self.pending_properties.is_empty() {
+            return;
+        }
+        let regs = std::mem::take(&mut self.pending_properties);
+        self.index.properties.register_batch(regs);
     }
 
     /// Reserves per-sheet index storage up front, capped to avoid over-allocation.
@@ -2094,6 +2109,62 @@ impl Builder<'_> {
         for buckets in &mut self.pseudo_buckets {
             buckets.reserve_rules(hint / 4);
         }
+    }
+
+    fn add_fast_rule_checked(
+        &mut self,
+        rule: &FastRule,
+        src: &str,
+        ctx: &RuleCtx<'_>,
+        depth: usize,
+    ) {
+        if !self.try_add_property_rule(rule, src) {
+            self.add_fast_rule(rule, src, ctx, depth);
+        }
+    }
+
+    #[inline(never)]
+    fn try_add_property_rule(&mut self, rule: &FastRule, src: &str) -> bool {
+        let FastRule::At {
+            name,
+            prelude,
+            block: Some(block),
+            ..
+        } = rule
+        else {
+            return false;
+        };
+        let at_name = trim_css(name.slice(src)).trim_start_matches('@');
+        if !at_name.eq_ignore_ascii_case("property") {
+            return false;
+        }
+        let mut decls = parse_declaration_list(block.slice(src), self.limits);
+        let base = block.start;
+        for decl in &mut decls {
+            decl.name_span.start += base;
+            decl.name_span.end += base;
+            decl.value_span.start += base;
+            decl.value_span.end += base;
+        }
+        let sheet = Stylesheet {
+            rules: vec![Rule::At(AtRule {
+                name_span: *name,
+                prelude_span: *prelude,
+                block_span: Some(*block),
+                nested_rules: Vec::new(),
+                decl_start: 0,
+                decl_len: decls.len() as u32,
+            })],
+            decls,
+        };
+        let Some(Rule::At(at)) = sheet.rules.first() else {
+            return true;
+        };
+        let limits = self.limits;
+        if let Some(reg) = parse_one_property(src, &sheet, at, limits) {
+            self.pending_properties.push(reg);
+        }
+        true
     }
 
     fn add_fast_rule(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>, depth: usize) {
@@ -4667,6 +4738,20 @@ mod tests {
     }
 
     #[test]
+    fn property_rules_register_once_per_sheet_with_last_wins() {
+        use crate::cssom::{PropertySyntax, SyntaxType};
+        let css = "@property --a { syntax: \"<color>\"; inherits: false; initial-value: red } \
+                   @property --b { syntax: \"<number>\"; inherits: false; initial-value: 1 } \
+                   @property --a { syntax: \"<length>\"; inherits: true; initial-value: 2px }";
+        let index = index_for(css);
+        assert_eq!(index.properties.iter().count(), 2);
+        let a = index.properties.get("--a").expect("--a registered");
+        assert_eq!(a.syntax, PropertySyntax::Simple(SyntaxType::Length));
+        assert!(a.inherits);
+        assert!(index.properties.get("--b").is_some());
+    }
+
+    #[test]
     fn nested_layers_rank_before_parent_and_later_siblings() {
         let css = "@layer a, b; @layer a { @layer s { div { color: red } } } \
                    @layer b { div { color: blue } }";
@@ -4735,8 +4820,9 @@ mod tests {
     }
 
     #[test]
-    fn build_rule_index_collects_features() {
-        let css = ".open .panel { color: red }";
+    fn build_rule_index_collects_features_and_properties() {
+        let css = ".open .panel { color: red } \
+                   @property --accent { syntax: \"<color>\"; inherits: false; initial-value: red; }";
         let mut index = build_rule_index(
             "",
             &[css],
@@ -4749,6 +4835,9 @@ mod tests {
             index.feature_set().scope_for_class("missing"),
             crate::selectors::InvalidationScope::default()
         );
+        let accent = index.properties.get("--accent");
+        assert!(accent.is_some());
+        assert!(!index.properties.is_empty());
         index.release_invalidation();
         assert!(!index.feature_set().scope_for_class("open").descendants);
     }

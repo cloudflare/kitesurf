@@ -12,9 +12,10 @@ use super::fast_scan::{
 use super::{AtRule, RawDecl, Rule, Span, StyleRule, Stylesheet, Token};
 use crate::limits::StyleLimits;
 
-const DECL_AT_RULES: [&str; 5] = [
+const DECL_AT_RULES: [&str; 6] = [
     "@font-face",
     "@page",
+    "@property",
     "@counter-style",
     "@font-palette-values",
     "@viewport",

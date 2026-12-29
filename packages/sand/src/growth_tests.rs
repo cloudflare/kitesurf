@@ -240,6 +240,15 @@ fn custom_chain(n: usize) -> (String, TestDom) {
     one(format!(".a {{ {decls} color: var(--p{}); }}", n - 1))
 }
 
+fn property_rules(n: usize) -> (String, TestDom) {
+    let css: String = (0..n)
+        .map(|i| {
+            format!("@property --p{i} {{ syntax: \"*\"; inherits: false; initial-value: 1; }}")
+        })
+        .collect();
+    one(css)
+}
+
 fn layer_names(n: usize) -> (String, TestDom) {
     let css: String = (0..n)
         .map(|i| format!("@layer l{i} {{ .a {{ color: red }} }}"))
@@ -278,7 +287,7 @@ fn media_supports(n: usize) -> (String, TestDom) {
     ))
 }
 
-fn work_rows() -> [Row; 14] {
+fn work_rows() -> [Row; 15] {
     [
         Row {
             name: "many rules",
@@ -326,6 +335,11 @@ fn work_rows() -> [Row; 14] {
             name: "chain of custom properties",
             known_quadratic: false,
             build: custom_chain,
+        },
+        Row {
+            name: "many @property rules",
+            known_quadratic: false,
+            build: property_rules,
         },
         Row {
             name: "many @layer names",

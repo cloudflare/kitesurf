@@ -4,7 +4,7 @@
 
 //! attr() parsing, validation and value conversion for CSS Values 5.
 
-use crate::cssom::property_reg::{parse_syntax_text, validate_value, PropertySyntax};
+use crate::cssom::property_reg::{parse_syntax_text, PropertyRegistry, PropertySyntax};
 use crate::inline_vec::InlineVec;
 use crate::limits::StyleLimits;
 use crate::values::var::{is_func_at, push_separated, trim_trivia, Cursor, OutputLimit, VarError};
@@ -22,7 +22,7 @@ pub enum AttrType<'a> {
     String,
     /// A unit ident such as `px`; the value must be a number.
     Unit(&'a str),
-    /// `type(<syntax>)`, checked by the syntax validator.
+    /// `type(<syntax>)`, checked by the @property syntax validator.
     Syntax(PropertySyntax),
 }
 
@@ -239,7 +239,7 @@ pub(crate) fn push_value(
             else {
                 return Ok(false);
             };
-            if !validate_value(syntax, closed.as_ref(), limits) {
+            if !PropertyRegistry::validate_value(syntax, closed.as_ref(), limits) {
                 return Ok(false);
             }
             push_separated(limit, out, closed.as_ref())?;

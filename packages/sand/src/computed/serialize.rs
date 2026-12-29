@@ -9,6 +9,7 @@ use crate::computed::shadows_transforms::{
 };
 use crate::computed::types::*;
 use crate::computed::StylePool;
+use crate::limits::StyleLimits;
 use crate::properties::{
     lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
 };
@@ -785,6 +786,18 @@ fn fmt_color_ref(color: ColorRef, pool: &StylePool) -> String {
     let mut out = String::new();
     pool.write_color(color, &mut out);
     out
+}
+
+/// Computed text of a `<color>` value, or None for keywords kept as written.
+pub(crate) fn fmt_computed_color(value: &str, limits: &StyleLimits) -> Option<String> {
+    let eval = crate::values::calc::EvalContext::default();
+    let spec = crate::values::color::parse_specified_color(value, &eval, limits)?;
+    let mut out = String::new();
+    match &spec {
+        crate::values::color::SpecifiedColor::Absolute(color) => color.write(&mut out),
+        _ => return None,
+    }
+    Some(out)
 }
 
 fn fmt_color_or_current(color: ColorRef, paint: &PaintStyle, pool: &StylePool) -> String {

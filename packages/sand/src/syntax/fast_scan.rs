@@ -1245,7 +1245,7 @@ mod tests {
     #[test]
     fn nested_at_rules_recurse_only_rule_lists() {
         let src = "@import url(x); @layer base { @scope (.x) { .a { color: red } } \
-                   @page { margin: 1px; } }";
+                   @property --p { syntax: \"<color>\"; } }";
         let rules = scan(src);
         let (name, prelude, block, nested) = at(&rules[0]);
         assert_eq!((name.slice(src), prelude.slice(src)), ("import", "url(x)"));
@@ -1256,9 +1256,9 @@ mod tests {
         assert_eq!(name.slice(src), "scope");
         assert!(matches!(scope[0], FastRule::LeafStyle { .. }));
         let (name, _, block, nested) = at(&layer[1]);
-        assert_eq!(name.slice(src), "page");
+        assert_eq!(name.slice(src), "property");
         assert!(nested.is_empty());
-        assert_eq!(block.map(|s| s.slice(src)), Some(" margin: 1px; "));
+        assert_eq!(block.map(|s| s.slice(src)), Some(" syntax: \"<color>\"; "));
     }
 
     #[test]

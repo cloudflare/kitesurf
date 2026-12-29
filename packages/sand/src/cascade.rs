@@ -2772,6 +2772,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &sources,
             env,
             limits,
+            &index.properties,
             pool,
             &mut self.cache.cold_apply,
             CustomNames {
@@ -5033,6 +5034,19 @@ mod tests {
     }
 
     #[test]
+    fn registered_non_inheriting_property_uses_initial_value() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[("class", "parent")]);
+        let child = element(&mut dom, parent, "div", &[("class", "child")]);
+        let css = "@property --accent { syntax: \"<color>\"; inherits: false; \
+                   initial-value: #ff0000; } \
+                   .parent { --accent: #00ff00; } .child { color: var(--accent); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, child), Rgba8::rgba(255, 0, 0, 255));
+    }
+
+    #[test]
     fn pseudo_gating_skips_rules_without_content() {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -6434,6 +6448,17 @@ mod tests {
         let css = ".f { list-style-image: image-set(var(--missing, attr(data-x))) }";
         let styles = resolve(&dom, "", &[css]);
         assert!(!has_list_style_image(&styles, fallback));
+
+        let registered = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "r"), ("data-x", "a.png")],
+        );
+        let css = "@property --s { syntax: \"<string>\"; inherits: true; } \
+                   .r { --s: attr(data-x); list-style-image: image-set(var(--s)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, registered));
     }
 
     #[test]
@@ -6754,7 +6779,7 @@ mod tests {
     }
 
     #[test]
-    fn attr_taint_survives_fallbacks_inheritance_and_shorthands() {
+    fn attr_taint_survives_fallbacks_registration_inheritance_and_shorthands() {
         let mut dom = TestDom::new();
         let root = dom.root();
         let el = element(
@@ -6767,6 +6792,27 @@ mod tests {
             ".f { --b: var(--missing, attr(data-x type(*))); list-style-image: url(var(--b)) }";
         let styles = resolve(&dom, "", &[css]);
         assert!(!has_list_style_image(&styles, el), "fallback");
+        let css = "@property --u { syntax: \"*\"; inherits: true; } \
+                   .f { --u: attr(data-x type(*)); list-style-image: url(var(--u)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, el), "registered *");
+        let css = "@property --s { syntax: \"<string>\"; inherits: true; } \
+                   .f { --s: attr(data-x); list-style-image: image-set(var(--s)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, el), "registered string");
+        let css = "@property --i { syntax: \"*\"; inherits: false; initial-value: a.png; } \
+                   .f { list-style-image: url(var(--i)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(has_list_style_image(&styles, el), "initial value");
+        let css = "@property --i { syntax: \"*\"; inherits: false; initial-value: a.png; } \
+                   .f { --i: attr(data-x type(*)); list-style-image: url(var(--i)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, el), "tainted registered");
+        let css = "@property --s { syntax: \"<string>\"; inherits: true; \
+                   initial-value: \"a.png\"; } \
+                   .f { --s: attr(data-x type(*)); list-style-image: image-set(var(--s)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(has_list_style_image(&styles, el), "restored initial");
         let css = ".f { --u: attr(data-x type(*)); list-style: url(var(--u)) }";
         let styles = resolve(&dom, "", &[css]);
         assert!(!has_list_style_image(&styles, el), "shorthand var");
