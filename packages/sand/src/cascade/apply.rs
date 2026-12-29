@@ -5360,6 +5360,33 @@ mod tests {
     }
 
     #[test]
+    fn ruby_position_starts_over_and_webkit_ruby_position_keeps_before() {
+        let (styles, id, _) = style("div { -webkit-ruby-position: before }");
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "ruby-position")
+                .as_deref(),
+            Some("over")
+        );
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "-webkit-ruby-position")
+                .as_deref(),
+            Some("before")
+        );
+        let (styles, id, _) = style("div { -webkit-ruby-position: after }");
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "-webkit-ruby-position")
+                .as_deref(),
+            Some("after")
+        );
+    }
+
+    #[test]
     fn revert_rule_rolls_back_same_rule_declarations() {
         let (styles, id, _) = style(
             "div { color: rgb(0, 128, 0) } div { color: rgb(255, 0, 0); color: revert-rule }",

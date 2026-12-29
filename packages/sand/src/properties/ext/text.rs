@@ -311,7 +311,7 @@ pub static ROWS: &[ExtRow] = rows! {
     HyphenateCharacter => "auto", Syntax::OneOf(&[AUTO, STR]);
     HyphenateLimitChars => "auto", HYPHENATE_LIMIT_CHARS;
     RubyAlign => "space-around", Syntax::Keywords(&["space-around", "start", "center", "space-between"]);
-    RubyPosition => "alternate", RUBY_POSITION;
+    RubyPosition => "over", RUBY_POSITION;
     TextAlignAll => "start", Syntax::Keywords(&[
         "start", "end", "left", "right", "center", "justify", "match-parent",
     ]);

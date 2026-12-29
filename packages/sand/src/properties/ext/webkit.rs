@@ -161,6 +161,7 @@ pub static ROWS: &[ExtRow] = rows! {
     PerspectiveOriginXAxis => "50%", ORIGIN_X_AXIS;
     PerspectiveOriginYAxis => "50%", ORIGIN_Y_AXIS;
     WebkitRtlOrdering => "logical", Syntax::Keywords(&["logical", "visual"]);
+    WebkitRubyPosition => "before", Syntax::Keywords(&["before", "after"]);
     WebkitTapHighlightColor => "rgba(0, 0, 0, 0.18)", COLOR;
     WebkitTextCombine => "none", Syntax::Keywords(&["none", "horizontal"]);
     WebkitTextDecorationsInEffect => "none", TEXT_DECORATIONS_IN_EFFECT;
