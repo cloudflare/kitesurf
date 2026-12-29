@@ -9,8 +9,8 @@ use crate::cascade::apply::ResolveEnv;
 use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::{resolve_document, restyle_subtree, DocumentStyles};
 use crate::computed::{
-    ComputedBox, CustomPropsId, EffectsStyleId, ExtId, FontFamilyId, PaintStyle, PaintStyleId,
-    RareLayout, RareLayoutId, StyleId, StylePool,
+    ComputedBox, CustomPropsId, EffectsStyleId, ExtId, FontFamilyId, GridStyleId, PaintStyle,
+    PaintStyleId, RareLayout, RareLayoutId, StyleId, StylePool,
 };
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, ElementState, NodeId, TestDom};
 use crate::limits::{SandConfig, StyleLimits};
@@ -454,6 +454,7 @@ fn strip_pool_ids(mut boxed: ComputedBox) -> ComputedBox {
 }
 
 fn strip_rare_ids(mut rare: RareLayout) -> RareLayout {
+    rare.grid = GridStyleId(0);
     rare.content = AtomId(0);
     rare
 }
@@ -487,12 +488,14 @@ fn assert_style_equal(
         strip_rare_ids(*left_rare),
         strip_paint_ids(*left_paint),
         left.effects(left_paint.effects),
+        left.grid(left_rare.grid),
     );
     let actual = (
         strip_pool_ids(*right_box),
         strip_rare_ids(*right_rare),
         strip_paint_ids(*right_paint),
         right.effects(right_paint.effects),
+        right.grid(right_rare.grid),
     );
     assert_eq!(expected, actual, "{context} differs");
     assert_eq!(
@@ -568,7 +571,7 @@ const STRUCTURED_RULES: [&str; 9] = [
     ".card { transform: translateX(sin(45deg) * 10px) rotate(calc(1turn / 8)); color: color(display-p3 0.2 0.4 0.6 / 0.8); background: color-mix(in oklch, oklch(60% 0.2 40), white 30%); }",
     ".card { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 0 3px red; text-shadow: 1px 1px 2px blue; }",
     ".card { filter: blur(2px) brightness(1.1) drop-shadow(1px 1px 1px #000); clip-path: polygon(0 0, 100% 0, 50% 100%); }",
-    ".card { display: grid; gap: 2px 4px; }",
+    ".card { display: grid; grid-template-columns: repeat(auto-fill, minmax(10px, 1fr)) 20%; grid-template-areas: \"a b\" \"a b\"; grid-area: a; gap: 2px 4px; }",
     ".card { display: flex; flex-flow: row wrap; place-items: center start; }",
     ".card { & > .title { color: oklch(70% 0.1 200); } &:hover { opacity: 0.5; } }",
     ".card::before { content: \"x\"; color: rgb(1 2 3 / 50%); } .card::after { content: \"y\"; inset: 0; } .btn:hover { background: hsl(120deg 50% 50%); }",

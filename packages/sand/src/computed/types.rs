@@ -229,6 +229,7 @@ id_type!(
     CustomPropsId,
     ExtId,
     FontFamilyId,
+    GridStyleId,
     EffectsStyleId,
     ColorId
 );
@@ -262,6 +263,23 @@ impl From<ResolvedLengthPct> for LengthPct {
             ResolvedLengthPct::Px(px) => Self::Px(px),
             ResolvedLengthPct::Pct(pct) => Self::Pct(pct),
             ResolvedLengthPct::Calc { px, pct } => Self::Calc { px, pct },
+        }
+    }
+}
+
+impl LengthPct {
+    /// Converts a resolved length-percentage, rejecting non-finite values and
+    /// negative lengths unless `clamp` clamps them to zero.
+    pub(crate) fn from_resolved_checked(value: ResolvedLengthPct, clamp: bool) -> Option<Self> {
+        let fix = |v: f32| if clamp { v.max(0.0) } else { v };
+        let length = |v: f32| (v.is_finite() && (clamp || v >= 0.0)).then_some(fix(v));
+        match Self::from(value) {
+            Self::Px(px) => length(px).map(Self::Px),
+            Self::Pct(pct) => length(pct).map(Self::Pct),
+            Self::Calc { px, pct } => {
+                (px.is_finite() && pct.is_finite()).then_some(Self::Calc { px, pct })
+            }
+            Self::Expr(id) => Some(Self::Expr(id)),
         }
     }
 }
@@ -898,6 +916,7 @@ identity_ops!(
     CustomPropsId,
     ExtId,
     FontFamilyId,
+    GridStyleId,
     EffectsStyleId
 );
 
@@ -964,6 +983,13 @@ impl FieldOps for ExtStyle {
 }
 
 // Cold item types outside this module keep their own hash stream verbatim.
+impl FieldOps for crate::computed::grid::GridStyle {
+    #[inline(never)]
+    fn hash_field<H: Hasher>(&self, state: &mut H) -> bool {
+        self.hash(state);
+        true
+    }
+}
 
 impl FieldOps for crate::values::calc::CalcNode {
     #[inline(never)]
@@ -1280,7 +1306,7 @@ style_struct! {
         border_spacing: (f32, f32) = (0.0, 0.0),
         letter_spacing: LengthPct = LengthPct::Px(0.0), word_spacing: LengthPct = LengthPct::Px(0.0),
         text_indent: LengthPct = LengthPct::Px(0.0), tab_size: TabSize = TabSize::Number(8.0),
-        column_width: Option<f32> = None,
+        column_width: Option<f32> = None, grid: GridStyleId = GridStyleId(0),
         line_clamp: u32 = 0,
         content: AtomId = AtomId::EMPTY, column_count: i32 = 0,
         flex_direction: FlexDirection = FlexDirection::Row, flex_wrap: FlexWrap = FlexWrap::NoWrap,
@@ -1374,7 +1400,7 @@ impl PaintStyle {
 
 // Exact compact sizes; a larger value means padding or a bloated field slipped in.
 const _: () = assert!(std::mem::size_of::<ComputedBox>() == 196);
-const _: () = assert!(std::mem::size_of::<RareLayout>() == 276);
+const _: () = assert!(std::mem::size_of::<RareLayout>() == 280);
 const _: () = assert!(std::mem::size_of::<PaintStyle>() == 152);
 const _: () = assert!(std::mem::size_of::<FontStyle>() == 2);
 const _: () = assert!(std::mem::size_of::<LengthPct>() == 12);

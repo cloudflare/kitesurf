@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::computed::grid::{self, GridAutoFlow};
 use crate::computed::types::clamp_length_px;
 use crate::computed::{
     AlignValue, BlendMode, BorderCollapse, BorderStyle, BoxSizing, CaptionSide, ClearSide,
@@ -68,6 +69,7 @@ pub enum CompiledValue {
     ListStyle(ListStyleType),
     FontStyle(FontStyle),
     FontFamily(GenericFamily),
+    GridAutoFlow(GridAutoFlow),
 }
 
 // Keyword lists live in parse.rs; this table maps each property to its parser
@@ -458,6 +460,10 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
 fn compile_keyword(prop: PropertyId, text: &str) -> CompiledValue {
     if let Some(align) = parse::parse_align_compile(prop, text) {
         return CompiledValue::Align(align);
+    }
+    if prop == PropertyId::GridAutoFlow {
+        return grid::parse_grid_auto_flow(text)
+            .map_or(CompiledValue::Raw, CompiledValue::GridAutoFlow);
     }
     if prop == PropertyId::TextDecorationLine {
         return compile_none(text);

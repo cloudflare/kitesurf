@@ -326,6 +326,16 @@ properties! {
     FontWeight "font-weight" true FontWeight;
     FontWidth "font-width" true Ext;
     ForcedColorAdjust "forced-color-adjust" true Ext;
+    GridAutoColumns "grid-auto-columns" false Raw;
+    GridAutoFlow "grid-auto-flow" false Keyword;
+    GridAutoRows "grid-auto-rows" false Raw;
+    GridColumnEnd "grid-column-end" false Raw;
+    GridColumnStart "grid-column-start" false Raw;
+    GridRowEnd "grid-row-end" false Raw;
+    GridRowStart "grid-row-start" false Raw;
+    GridTemplateAreas "grid-template-areas" false Raw;
+    GridTemplateColumns "grid-template-columns" false Raw;
+    GridTemplateRows "grid-template-rows" false Raw;
     Height "height" false LengthPctAuto;
     Hyphens "hyphens" true Ext;
     ImageOrientation "image-orientation" true Ext;
@@ -882,7 +892,12 @@ shorthands! {
     FlexFlow "flex-flow" => [FlexDirection, FlexWrap];
     Font "font" => [FontStyle, FontWeight, FontWidth, FontSize, LineHeight, FontFamily];
     Gap "gap" => [RowGap, ColumnGap];
+    Grid "grid" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns, GridAutoFlow, GridAutoRows, GridAutoColumns];
+    GridArea "grid-area" => [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
+    GridColumn "grid-column" => [GridColumnStart, GridColumnEnd];
     GridGap "grid-gap" => [RowGap, ColumnGap];
+    GridRow "grid-row" => [GridRowStart, GridRowEnd];
+    GridTemplate "grid-template" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns];
     Inset "inset" => [Top, Right, Bottom, Left];
     InsetBlock "inset-block" => [InsetBlockStart, InsetBlockEnd];
     InsetInline "inset-inline" => [InsetInlineStart, InsetInlineEnd];
@@ -1017,9 +1032,19 @@ mod tests {
             ("clip-path", ClipPath),
             ("content", Content),
             ("filter", Filter),
+            ("grid-auto-columns", GridAutoColumns),
+            ("grid-column-end", GridColumnEnd),
+            ("grid-column-start", GridColumnStart),
+            ("grid-row-end", GridRowEnd),
+            ("grid-row-start", GridRowStart),
+            ("grid-template-areas", GridTemplateAreas),
         ] {
             assert_eq!(lookup_property(name), Some(id));
         }
+        let column = Some(ShorthandId::GridColumn);
+        assert_eq!(lookup_shorthand("grid-column"), column);
+        assert_eq!(lookup_shorthand("grid-row"), Some(ShorthandId::GridRow));
+        assert_eq!(lookup_shorthand("grid-area"), Some(ShorthandId::GridArea));
     }
 
     #[test]
@@ -1078,6 +1103,10 @@ mod tests {
         assert_eq!(lookup_property("grid-column-gap"), Some(ColumnGap));
         assert_eq!(lookup_property("grid-row-gap"), Some(RowGap));
         assert_eq!(lookup_shorthand("grid-gap"), Some(ShorthandId::GridGap));
+        assert_eq!(
+            lookup_shorthand("white-space"),
+            Some(ShorthandId::WhiteSpace)
+        );
         assert_eq!(lookup_shorthand("text-wrap"), Some(ShorthandId::TextWrap));
         assert_eq!(lookup_property("line-clamp"), Some(LineClamp));
         assert_eq!(lookup_property("-webkit-line-clamp"), Some(LineClamp));

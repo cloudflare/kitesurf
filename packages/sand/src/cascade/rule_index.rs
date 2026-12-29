@@ -1461,7 +1461,7 @@ fn compiled_needs_raw_value(property: PropertyId, compiled: CompiledValue) -> bo
         | Overflow(_) | TextAlign(_) | WhiteSpace(_) | TextWrap(_) | WordBreak(_)
         | OverflowWrap(_) | LineBreak(_) | BorderStyle(_) | Visibility(_) | BlendMode(_)
         | FlexDirection(_) | FlexWrap(_) | Align(_) | TableLayout(_) | BorderCollapse(_)
-        | CaptionSide(_) | ListStyle(_) | FontStyle(_) | FontFamily(_) => false,
+        | CaptionSide(_) | ListStyle(_) | FontStyle(_) | FontFamily(_) | GridAutoFlow(_) => false,
         Px(_) | Pct(_) | Em(_) | Rem(_) | Vw(_) | Vh(_) => {
             length_needs_raw_value(property, compiled)
         }

@@ -19,6 +19,7 @@ use crate::values::calc::CalcNode;
 use crate::values::color::Color;
 
 pub mod bg_filters;
+pub mod grid;
 pub(crate) mod serialize;
 #[cfg(test)]
 mod serialize_safety;
@@ -72,6 +73,7 @@ pool_index!(
     CustomPropsId,
     ExtId,
     FontFamilyId,
+    GridStyleId,
     EffectsStyleId,
     ColorId,
     CalcExprId
@@ -453,6 +455,7 @@ impl<T: FieldOps + Eq, Id: PoolIndex> InheritedInterner<T, Id> {
 const _: () = assert!(std::mem::size_of::<Interner<ComputedBox, StyleId>>() == 64);
 
 static INITIAL_EXT: OnceLock<ExtStyle> = OnceLock::new();
+static INITIAL_GRID: OnceLock<grid::GridStyle> = OnceLock::new();
 static INITIAL_EFFECTS: OnceLock<EffectsStyle> = OnceLock::new();
 const INITIAL_FONT_FAMILY: &[String] = &[];
 static INITIAL_FONT_FAMILY_NAMES: Vec<String> = Vec::new();
@@ -484,6 +487,10 @@ fn ext_inherited_projection(style: ExtStyle) -> ExtStyle {
     ExtStyle(rows.into_boxed_slice())
 }
 
+fn initial_grid() -> &'static grid::GridStyle {
+    INITIAL_GRID.get_or_init(grid::GridStyle::default)
+}
+
 fn initial_effects() -> &'static EffectsStyle {
     INITIAL_EFFECTS.get_or_init(EffectsStyle::default)
 }
@@ -493,6 +500,7 @@ fn initial_effects() -> &'static EffectsStyle {
 struct ColdPools {
     exts: InheritedInterner<ExtStyle, ExtId>,
     font_families: Interner<Vec<String>, FontFamilyId>,
+    grids: Interner<grid::GridStyle, GridStyleId>,
     effects: Interner<EffectsStyle, EffectsStyleId>,
     calc_exprs: Interner<CalcNode, CalcExprId>,
     colors: Interner<Color, ColorId>,
@@ -503,6 +511,7 @@ impl ColdPools {
         Self {
             exts: InheritedInterner::with_initial_lazy(initial_ext()),
             font_families: Interner::with_initial_lazy(&INITIAL_FONT_FAMILY_NAMES),
+            grids: Interner::with_initial_lazy(initial_grid()),
             effects: Interner::with_initial_lazy(initial_effects()),
             calc_exprs: Interner::with_initial_lazy(&INITIAL_CALC),
             colors: Interner::with_initial_lazy(&INITIAL_COLOR),
@@ -512,6 +521,7 @@ impl ColdPools {
     fn retained_bytes(&self) -> usize {
         self.exts.retained_bytes()
             + self.font_families.retained_bytes()
+            + self.grids.retained_bytes()
             + self.effects.retained_bytes()
             + self.calc_exprs.retained_bytes()
             + self.colors.retained_bytes()
@@ -685,6 +695,7 @@ impl StylePool {
 
     cold_getter! {
         pub fn font_families(FontFamilyId) -> [String] = font_families, INITIAL_FONT_FAMILY;
+        pub fn grid(GridStyleId) -> grid::GridStyle = grids, initial_grid();
         pub fn effects(EffectsStyleId) -> EffectsStyle = effects, initial_effects();
     }
 
@@ -718,6 +729,13 @@ impl StylePool {
             return FontFamilyId(0);
         }
         self.cold_pools().font_families.intern_ref(&names)
+    }
+
+    pub fn intern_grid(&mut self, value: grid::GridStyle) -> GridStyleId {
+        if self.cold.is_none() && value == *initial_grid() {
+            return GridStyleId(0);
+        }
+        self.cold_pools().grids.intern_ref(&value)
     }
 
     pub fn intern_effects(&mut self, value: EffectsStyle) -> EffectsStyleId {
@@ -891,6 +909,7 @@ impl StylePool {
         if let Some(cold) = &mut self.cold {
             cold.exts.release_lookup();
             cold.font_families.release_lookup();
+            cold.grids.release_lookup();
             cold.effects.release_lookup();
             cold.calc_exprs.release_lookup();
             cold.colors.release_lookup();
@@ -1463,6 +1482,8 @@ mod tests {
             ExtValue::Keyword("isolate"),
         )]));
         assert_eq!(pool.intern_ext(ext.clone()), pool.intern_ext(ext));
+        let grid = grid::GridStyle::default();
+        assert_eq!(pool.intern_grid(grid.clone()), pool.intern_grid(grid));
         let effects_id = pool.intern_effects(effects_with_blur(-0.0));
         assert_eq!(effects_id, pool.intern_effects(effects_with_blur(0.0)));
     }
@@ -1847,6 +1868,7 @@ mod tests {
         let Some(cold) = pool.cold.as_ref() else {
             panic!("font family interning must allocate cold pools");
         };
+        assert!(cold.grids.slots.is_empty());
         assert!(cold.effects.slots.is_empty());
         assert!(cold.exts.inner.slots.is_empty());
         assert!(!cold.font_families.slots.is_empty());
@@ -1895,6 +1917,8 @@ mod tests {
         let ext_id = pool.intern_ext(ext.clone());
         let fonts = vec!["Arial".to_owned()];
         let fonts_id = pool.intern_font_families(fonts.clone());
+        let grid = grid::GridStyle::default();
+        let grid_id = pool.intern_grid(grid.clone());
         let effects = effects_with_blur(2.0);
         let effects_id = pool.intern_effects(effects.clone());
         let mut boxed = pool.inherit_from(StyleId::INITIAL);
@@ -1915,6 +1939,7 @@ mod tests {
         );
         assert_eq!(pool.ext_style(ext_id), &ext);
         assert_eq!(pool.font_families(fonts_id), &fonts[..]);
+        assert_eq!(pool.grid(grid_id), &grid);
         assert_eq!(pool.effects(effects_id), &effects);
         assert_eq!(pool.get_custom_prop(custom, accent), Some("red"));
         assert_eq!(
@@ -1928,6 +1953,7 @@ mod tests {
         assert_eq!(pool.intern_paint(paint), paint_id);
         assert_eq!(pool.intern_ext(ext), ext_id);
         assert_eq!(pool.intern_font_families(fonts), fonts_id);
+        assert_eq!(pool.intern_grid(grid.clone()), grid_id);
         assert_eq!(pool.intern_effects(effects.clone()), effects_id);
         assert_eq!(
             pool.set_custom_prop(CustomPropsId(0), accent, "red"),

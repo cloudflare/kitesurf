@@ -268,6 +268,11 @@ fn calc_sums(n: usize) -> (String, TestDom) {
     one(format!(".a {{ width: calc({sum}); }}"))
 }
 
+fn grid_templates(n: usize) -> (String, TestDom) {
+    let columns = vec!["1fr"; n].join(" ");
+    one(format!(".a {{ grid-template-columns: {columns}; }}"))
+}
+
 fn gradient_lists(n: usize) -> (String, TestDom) {
     let stops = vec!["red"; n].join(", ");
     one(format!(
@@ -294,7 +299,7 @@ fn media_supports(n: usize) -> (String, TestDom) {
     ))
 }
 
-fn work_rows() -> [Row; 16] {
+fn work_rows() -> [Row; 17] {
     [
         Row {
             name: "many rules",
@@ -362,6 +367,11 @@ fn work_rows() -> [Row; 16] {
             name: "long calc() sums",
             known_quadratic: false,
             build: calc_sums,
+        },
+        Row {
+            name: "long grid templates",
+            known_quadratic: false,
+            build: grid_templates,
         },
         Row {
             name: "long gradient lists",

@@ -7,6 +7,10 @@
 use crate::computed::bg_filters::{
     write_filter_list, write_stop_color, BgImage, FilterOp, GradientStop, InterpMethod, StopPos,
 };
+use crate::computed::grid::{
+    GridLine, GridTrackBreadth, GridTrackList, TrackListItem, TrackRepeatCount, TrackSize,
+    MAX_EXPANDED_TRACKS,
+};
 use crate::computed::shapes::write_clip_path;
 use crate::computed::shadows_transforms::{
     write_box_shadows, write_text_shadows, write_transform, TransformOp,
@@ -14,7 +18,7 @@ use crate::computed::shadows_transforms::{
 use crate::computed::types::*;
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
-use crate::properties::ext::value::serialize_string;
+use crate::properties::ext::value::{serialize_identifier, serialize_string};
 use crate::properties::{
     lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
 };
@@ -74,19 +78,20 @@ impl StylePool {
         }
         let base_rare = self.rare_layout(base_style.rare_layout);
         let base_paint = self.paint(base_style.paint);
+        let base_grid = self.grid(base_rare.grid);
         let base_effects = self.effects(base_paint.effects);
         let owned = if inv_zoom == 1.0 {
             None
         } else {
             let (mut style, mut rare, mut paint) = (*base_style, *base_rare, *base_paint);
-            let mut effects = base_effects.clone();
+            let (mut grid, mut effects) = (base_grid.clone(), base_effects.clone());
             unzoom_style(&mut style, &mut rare, &mut paint, inv_zoom);
-            unzoom_cold(&mut effects, inv_zoom);
-            Some((style, rare, paint, effects))
+            unzoom_cold(&mut effects, &mut grid, inv_zoom);
+            Some((style, rare, paint, grid, effects))
         };
-        let (style, rare, paint, effects) = match &owned {
-            Some((style, rare, paint, effects)) => (style, rare, paint, effects),
-            None => (base_style, base_rare, base_paint, base_effects),
+        let (style, rare, paint, grid, effects) = match &owned {
+            Some((style, rare, paint, grid, effects)) => (style, rare, paint, grid, effects),
+            None => (base_style, base_rare, base_paint, base_grid, base_effects),
         };
         let value = match prop {
             "display" => fmt_display(style),
@@ -164,6 +169,21 @@ impl StylePool {
             "column-width" => rare.column_width.map_or_else(|| "auto".to_owned(), fmt_px),
             "filter" => write_filter_list(&effects.filters, paint.color, self),
             "font-family" => fmt_font_family(self, style),
+            "grid-auto-columns" => fmt_auto_tracks(self, &grid.auto_columns),
+            "grid-auto-rows" => fmt_auto_tracks(self, &grid.auto_rows),
+            "grid-auto-flow" => match grid.auto_flow {
+                crate::computed::grid::GridAutoFlow::Row => "row".to_owned(),
+                crate::computed::grid::GridAutoFlow::Column => "column".to_owned(),
+                crate::computed::grid::GridAutoFlow::RowDense => "row dense".to_owned(),
+                crate::computed::grid::GridAutoFlow::ColumnDense => "column dense".to_owned(),
+            },
+            "grid-column-start" => fmt_grid_line(&grid.col_start),
+            "grid-column-end" => fmt_grid_line(&grid.col_end),
+            "grid-row-start" => fmt_grid_line(&grid.row_start),
+            "grid-row-end" => fmt_grid_line(&grid.row_end),
+            "grid-template-areas" => fmt_grid_areas(&grid.areas),
+            "grid-template-columns" => fmt_grid_tracks(self, &grid.template_columns),
+            "grid-template-rows" => fmt_grid_tracks(self, &grid.template_rows),
             "letter-spacing" => {
                 if is_zero_len(rare.letter_spacing) {
                     "normal".to_owned()
@@ -650,6 +670,158 @@ fn fmt_text_decoration_line(bits: u8) -> String {
     out.join(" ")
 }
 
+pub(crate) fn fmt_grid_line(line: &GridLine) -> String {
+    match line {
+        GridLine::Auto => "auto".to_owned(),
+        GridLine::Number(n) => fmt_i32(*n),
+        GridLine::Span(n) => {
+            let mut out = String::from("span ");
+            push_i32(&mut out, *n as i32);
+            out
+        }
+        GridLine::Named(name, None) => {
+            let mut out = String::new();
+            serialize_identifier(name, &mut out);
+            out
+        }
+        GridLine::Named(name, Some(n)) => {
+            let mut out = fmt_i32(*n);
+            out.push(' ');
+            serialize_identifier(name, &mut out);
+            out
+        }
+        GridLine::SpanNamed(n, name) => {
+            let mut out = String::from("span");
+            if *n != 1 {
+                out.push(' ');
+                push_i32(&mut out, *n as i32);
+            }
+            out.push(' ');
+            serialize_identifier(name, &mut out);
+            out
+        }
+    }
+}
+
+fn fmt_breadth(b: &GridTrackBreadth) -> String {
+    match b {
+        GridTrackBreadth::Auto => "auto".to_owned(),
+        GridTrackBreadth::MinContent => "min-content".to_owned(),
+        GridTrackBreadth::MaxContent => "max-content".to_owned(),
+        GridTrackBreadth::Px(v) => fmt_px(*v),
+        GridTrackBreadth::Pct(v) => fmt_num_suffix(*v, "%"),
+        GridTrackBreadth::Calc(px, pct) => fmt_linear(*px, *pct),
+        GridTrackBreadth::Fr(v) => fmt_num_suffix(*v, "fr"),
+    }
+}
+
+fn fmt_track(track: &TrackSize, pool: &StylePool) -> String {
+    match track {
+        TrackSize::Single(b) => fmt_breadth(b),
+        TrackSize::MinMax(a, b) => {
+            let mut out = String::from("minmax(");
+            out.push_str(&fmt_breadth(a));
+            out.push_str(", ");
+            out.push_str(&fmt_breadth(b));
+            out.push(')');
+            out
+        }
+        TrackSize::FitContent(lp) => {
+            let mut out = String::from("fit-content(");
+            out.push_str(&fmt_lp(pool, *lp));
+            out.push(')');
+            out
+        }
+    }
+}
+
+#[inline(never)]
+fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        match item {
+            TrackListItem::Track(size) => out.push(fmt_track(size, pool)),
+            TrackListItem::Repeat(TrackRepeatCount::Count(n), sizes) => {
+                let unit: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
+                let room = MAX_EXPANDED_TRACKS.saturating_sub(out.len());
+                let count = (*n as usize).min(room / unit.len().max(1));
+                for _ in 0..count {
+                    out.extend(unit.iter().cloned());
+                }
+            }
+            TrackListItem::Repeat(kind, sizes) => {
+                let keyword = pick_str(
+                    matches!(kind, TrackRepeatCount::AutoFill),
+                    "auto-fill",
+                    "auto-fit",
+                );
+                let inner: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
+                let mut item = String::from("repeat(");
+                item.push_str(keyword);
+                item.push_str(", ");
+                item.push_str(&inner.join(" "));
+                item.push(')');
+                out.push(item);
+            }
+        }
+    }
+    out.join(" ")
+}
+
+pub(crate) fn fmt_grid_tracks(pool: &StylePool, list: &GridTrackList) -> String {
+    match list {
+        GridTrackList::None => "none".to_owned(),
+        GridTrackList::Subgrid => "subgrid".to_owned(),
+        GridTrackList::Tracks(items) => fmt_track_items(items, pool),
+    }
+}
+
+fn fmt_auto_tracks(pool: &StylePool, tracks: &[TrackSize]) -> String {
+    if tracks.is_empty() {
+        "auto".to_owned()
+    } else {
+        tracks
+            .iter()
+            .map(|s| fmt_track(s, pool))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+#[inline(never)]
+fn fmt_grid_areas(areas: &[crate::computed::grid::GridTemplateArea]) -> String {
+    if areas.is_empty() {
+        return "none".to_owned();
+    }
+    let max_row = areas.iter().map(|a| a.row_end).max().unwrap_or(1) as usize;
+    let max_col = areas.iter().map(|a| a.col_end).max().unwrap_or(1) as usize;
+    let (rows, cols) = (max_row.saturating_sub(1), max_col.saturating_sub(1));
+    if rows == 0 || cols == 0 {
+        return String::new();
+    }
+    let mut grid = vec![vec!["."; cols]; rows];
+    for area in areas {
+        let r0 = (area.row_start as usize).saturating_sub(1);
+        let r1 = (area.row_end as usize).saturating_sub(1).min(rows);
+        let c0 = (area.col_start as usize).saturating_sub(1);
+        let c1 = (area.col_end as usize).saturating_sub(1).min(cols);
+        for r in r0..r1 {
+            let Some(line) = grid.get_mut(r) else {
+                continue;
+            };
+            for c in c0..c1 {
+                if let Some(cell) = line.get_mut(c) {
+                    *cell = area.name.as_str();
+                }
+            }
+        }
+    }
+    grid.iter()
+        .map(|line| format!("\"{}\"", line.join(" ")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn fmt_bg_images(images: &[BgImage], current: ColorRef, pool: &StylePool) -> String {
     if images.is_empty() {
         return "none".to_owned();
@@ -812,7 +984,11 @@ fn scale_pair(x: &mut LengthPct, y: &mut LengthPct, inv: f32) {
     *x = unzoom_lp(*x, inv);
     *y = unzoom_lp(*y, inv);
 }
-pub(crate) fn unzoom_cold(effects: &mut EffectsStyle, inv: f32) {
+pub(crate) fn unzoom_cold(
+    effects: &mut EffectsStyle,
+    grid: &mut crate::computed::grid::GridStyle,
+    inv: f32,
+) {
     for s in &mut effects.box_shadows {
         for v in [&mut s.offset_x, &mut s.offset_y, &mut s.blur, &mut s.spread] {
             *v = unzoom_f32(*v, inv);
@@ -849,6 +1025,40 @@ pub(crate) fn unzoom_cold(effects: &mut EffectsStyle, inv: f32) {
                 *blur = unzoom_f32(*blur, inv);
             }
             _ => {}
+        }
+    }
+    unzoom_track_list(&mut grid.template_columns, inv);
+    unzoom_track_list(&mut grid.template_rows, inv);
+    unzoom_tracks(&mut grid.auto_columns, inv);
+    unzoom_tracks(&mut grid.auto_rows, inv);
+}
+fn unzoom_tracks(tracks: &mut [TrackSize], inv: f32) {
+    for size in tracks {
+        unzoom_track(size, inv);
+    }
+}
+fn unzoom_track(size: &mut TrackSize, inv: f32) {
+    let scale = |b: &mut GridTrackBreadth| match b {
+        GridTrackBreadth::Px(v) => *v = unzoom_f32(*v, inv),
+        GridTrackBreadth::Calc(px, _) => *px = unzoom_f32(*px, inv),
+        _ => {}
+    };
+    match size {
+        TrackSize::Single(b) => scale(b),
+        TrackSize::MinMax(a, b) => {
+            scale(a);
+            scale(b);
+        }
+        TrackSize::FitContent(lp) => *lp = unzoom_lp(*lp, inv),
+    }
+}
+fn unzoom_track_list(list: &mut GridTrackList, inv: f32) {
+    if let GridTrackList::Tracks(items) = list {
+        for item in items {
+            match item {
+                TrackListItem::Track(size) => unzoom_track(size, inv),
+                TrackListItem::Repeat(_, sizes) => unzoom_tracks(sizes, inv),
+            }
         }
     }
 }
@@ -1416,6 +1626,14 @@ mod tests {
             let got = get(&format!("list-style-type: {input}"), "list-style-type");
             assert_eq!(got.as_deref(), Some(expected), "{input}");
         }
+        assert_eq!(
+            get("grid-row-start: span foo", "grid-row-start").as_deref(),
+            Some("span foo")
+        );
+        assert_eq!(
+            get("grid-row-start: span 2 foo", "grid-row-start").as_deref(),
+            Some("span 2 foo")
+        );
     }
 
     #[test]

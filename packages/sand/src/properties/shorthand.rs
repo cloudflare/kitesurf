@@ -16,9 +16,12 @@ use super::{
 };
 use crate::cascade::apply::longhand_accepts;
 use crate::conditional::strip_comments;
+use crate::computed::grid::{self, GridLine, GridTrackList, TrackListItem};
+use crate::computed::serialize::fmt_grid_line;
 use crate::computed::shapes::{clip_tokens, split_tokens, Sep};
 use crate::limits::StyleLimits;
 use crate::inline_vec::InlineVec;
+use crate::values::EvalContext;
 
 /// Expand a shorthand declaration into its longhand declarations.
 pub fn expand_shorthand(
@@ -114,7 +117,19 @@ pub fn expand_shorthand_into(
         raw_value.into()
     };
     let raw_value = cleaned.as_ref();
-    let _ = expand_into(shorthand, None, raw_value, limits, out);
+    match shorthand {
+        GridTemplate => {
+            let _ = expand_grid_template_into(raw_value, limits, out);
+        }
+        Grid => {
+            let _ = expand_grid(raw_value, limits, out);
+        }
+        _ => {
+            let _ = expand_into(shorthand, None, raw_value, limits, out);
+            return;
+        }
+    }
+    validate_vec(shorthand, raw_value, limits, out);
 }
 fn validate_vec(
     shorthand: ShorthandId,
@@ -198,6 +213,7 @@ enum Spec {
     BorderSides(&'static [PropertyId], &'static [PropertyId]),
     PlaceAlign,
     TwoCorner,
+    GridLine,
     VerticalAlign,
     Slots(&'static [SlotRule], &'static [&'static str]),
     Fn(fn(&[&str], &StyleLimits, &mut Vec<ExpandedDecl>) -> Option<()>),
@@ -258,6 +274,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         BorderBlock => Spec::BorderSides(&BLOCK_BORDER_SIDES, &[]),
         BorderInline => Spec::BorderSides(&INLINE_BORDER_SIDES, &[]),
         PlaceContent | PlaceItems | PlaceSelf => Spec::PlaceAlign,
+        GridColumn | GridRow => Spec::GridLine,
         BorderTopRadius
         | BorderRightRadius
         | BorderBottomRadius
@@ -289,7 +306,8 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         TextDecoration => Spec::Fn(expand_text_decoration),
         WhiteSpace => Spec::Fn(expand_white_space),
         ListStyle => Spec::Fn(expand_list_style),
-        All => return None,
+        GridArea => Spec::Fn(expand_grid_area),
+        GridTemplate | Grid | All => return None,
     })
 }
 
@@ -430,6 +448,12 @@ fn css_wide_text(keyword: CssWideKeyword) -> &'static str {
         CssWideKeyword::RevertRule => "revert-rule",
     }
 }
+fn decl(property: PropertyId, value: &str) -> ExpandedDecl {
+    ExpandedDecl {
+        property,
+        value: value.to_owned(),
+    }
+}
 #[inline(never)]
 fn push_decl(out: &mut Vec<ExpandedDecl>, property: PropertyId, value: &str) {
     out.push(ExpandedDecl {
@@ -523,7 +547,7 @@ fn expand_tokens_into<'a, S: ExpandSink<'a>>(
         Spec::Box4 | Spec::Pair | Spec::PairKw(_) | Spec::BorderSide | Spec::BorderSides(..) => {
             expand_pattern(spec, shorthand, tokens, limits, out)
         }
-        Spec::PlaceAlign | Spec::TwoCorner | Spec::Slots(..) | Spec::Fn(_) => {
+        Spec::PlaceAlign | Spec::TwoCorner | Spec::GridLine | Spec::Slots(..) | Spec::Fn(_) => {
             out.expand_owned(shorthand, spec, tokens, limits)
         }
     }
@@ -543,6 +567,10 @@ fn expand_owned_tokens(
         Spec::TwoCorner => {
             let (a, b) = longhand_pair(shorthand);
             expand_two_corner_radius(tokens, a, b, out)
+        }
+        Spec::GridLine => {
+            let (a, b) = longhand_pair(shorthand);
+            expand_grid_line(tokens, [a, b], limits, out)
         }
         Spec::Slots(rules, defaults) => {
             expand_slots(shorthand, tokens, rules, defaults, limits, out)
@@ -1746,6 +1774,454 @@ fn expand_background(
     Some(())
 }
 
+fn auto_line(line: &GridLine) -> GridLine {
+    if let GridLine::Named(name, None) = line {
+        GridLine::Named(name.clone(), None)
+    } else {
+        GridLine::Auto
+    }
+}
+fn grid_line_group(tokens: &[&str], limits: &StyleLimits) -> Option<GridLine> {
+    (!tokens.is_empty()).then_some(())?;
+    grid::parse_grid_line_with(&tokens.join(" "), &EvalContext::default(), limits)
+}
+/// Raw tokens for a group containing a function, so element-relative calc survives.
+fn grid_line_text(tokens: &[&str], line: &GridLine) -> String {
+    if tokens.iter().any(|t| t.contains('(')) {
+        tokens.join(" ")
+    } else {
+        fmt_grid_line(line)
+    }
+}
+fn grid_line_text_or(
+    group: Option<&[&str]>,
+    line: Option<&GridLine>,
+    omitted: &GridLine,
+) -> String {
+    match (group, line) {
+        (Some(group), Some(line)) => grid_line_text(group, line),
+        _ => fmt_grid_line(omitted),
+    }
+}
+#[cold]
+#[inline(never)]
+fn expand_grid_line(
+    tokens: &[&str],
+    props: [PropertyId; 2],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let mut groups = tokens.split(|tok| *tok == "/");
+    let start_group = groups.next()?;
+    let start = grid_line_group(start_group, limits)?;
+    let end_group = groups.next();
+    if groups.next().is_some() {
+        return None;
+    }
+    let end_text = match end_group {
+        Some(group) => grid_line_text(group, &grid_line_group(group, limits)?),
+        None => fmt_grid_line(&auto_line(&start)),
+    };
+    let start_text = grid_line_text(start_group, &start);
+    push_decls(out, &[(props[0], &start_text), (props[1], &end_text)]);
+    Some(())
+}
+#[cold]
+#[inline(never)]
+fn expand_grid_area(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let (mut groups, mut lines) = (Vec::with_capacity(4), Vec::with_capacity(4));
+    for group in tokens.split(|tok| *tok == "/") {
+        if group.is_empty() || lines.len() >= 4 {
+            return None;
+        }
+        groups.push(group);
+        lines.push(grid_line_group(group, limits)?);
+    }
+    let rs = lines.first()?;
+    let cs = lines.get(1);
+    let re = lines.get(2);
+    let ce = lines.get(3);
+    let start_auto = auto_line(rs);
+    let end_auto = auto_line(cs.unwrap_or(&start_auto));
+    let texts = [
+        grid_line_text(groups[0], rs),
+        grid_line_text_or(groups.get(1).copied(), cs, &start_auto),
+        grid_line_text_or(groups.get(2).copied(), re, &start_auto),
+        grid_line_text_or(groups.get(3).copied(), ce, &end_auto),
+    ];
+    for (prop, value) in [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd]
+        .into_iter()
+        .zip(texts)
+    {
+        push_decl(out, prop, &value);
+    }
+    Some(())
+}
+#[cold]
+#[inline(never)]
+pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
+    let mut out = Vec::with_capacity(longhands_for(GridTemplate).len());
+    expand_grid_template_into(raw_value, limits, &mut out)?;
+    Some(out)
+}
+fn grid_css_wide(
+    raw_value: &str,
+    props: &[PropertyId],
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<bool> {
+    let raw = raw_value.trim_ascii();
+    if raw.is_empty() {
+        return None;
+    }
+    let Some(keyword) = parse_css_wide(raw) else {
+        return Some(false);
+    };
+    let text = css_wide_text(keyword);
+    for &id in props {
+        out.push(decl(id, text));
+    }
+    Some(true)
+}
+#[cold]
+#[inline(never)]
+fn expand_grid_template_into(
+    raw_value: &str,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let props = [GridTemplateRows, GridTemplateColumns, GridTemplateAreas];
+    if grid_css_wide(raw_value, &props, out)? {
+        return Some(());
+    }
+    grid::with_value(raw_value.trim_ascii(), limits, |value| {
+        grid_template_tokens(value, limits, out)
+    })
+}
+#[cold]
+#[inline(never)]
+fn expand_grid(raw_value: &str, limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    if grid_css_wide(raw_value, longhands_for(Grid), out)? {
+        return Some(());
+    }
+    grid::with_value(raw_value.trim_ascii(), limits, |value| {
+        grid_tokens(value, limits, out)
+    })
+}
+fn grid_tokens(
+    value: &mut grid::Value<'_>,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let mut cursor = *value;
+    if grid_template_tokens(&mut cursor, limits, out).is_some() {
+        push_decls(
+            out,
+            &[
+                (GridAutoFlow, "row"),
+                (GridAutoRows, "initial"),
+                (GridAutoColumns, "initial"),
+            ],
+        );
+        return Some(());
+    }
+    grid_auto_flow_tokens(value, limits, out)
+}
+#[cold]
+#[inline(never)]
+fn grid_template_tokens(
+    value: &mut grid::Value<'_>,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let ctx = EvalContext::default();
+    let save = value.pos;
+    if value.eat_keyword("none") {
+        if value.done() {
+            push_decls(
+                out,
+                &[
+                    (GridTemplateRows, "none"),
+                    (GridTemplateColumns, "none"),
+                    (GridTemplateAreas, "none"),
+                ],
+            );
+            return Some(());
+        }
+        value.pos = save;
+    }
+    let line_save = value.pos;
+    value.skip_line_names()?;
+    if !value.at_string() {
+        value.pos = line_save;
+        return grid_template_axes(value, &ctx, limits, out);
+    }
+    value.pos = line_save;
+    grid_template_areas(value, &ctx, limits, out)
+}
+/// Appends the names of the bracket group at the cursor, if any, to `names`.
+fn take_line_names(value: &mut grid::Value<'_>, names: &mut String) -> Option<bool> {
+    let start = value.pos;
+    if !value.skip_line_names()? {
+        return Some(false);
+    }
+    let inner = value.slice(start)?.strip_prefix('[')?.strip_suffix(']')?;
+    let inner = normalize_grid_text(inner);
+    if !names.is_empty() && !inner.is_empty() {
+        names.push(' ');
+    }
+    names.push_str(&inner);
+    Some(true)
+}
+/// Appends `names` to `rows` as one bracket group and clears it; the longhand allows only one
+/// group between two tracks.
+fn flush_line_names(rows: &mut String, names: &mut String) {
+    if names.is_empty() {
+        return;
+    }
+    if !rows.is_empty() {
+        rows.push(' ');
+    }
+    rows.push('[');
+    rows.push_str(names);
+    rows.push(']');
+    names.clear();
+}
+#[cold]
+#[inline(never)]
+fn grid_template_areas(
+    value: &mut grid::Value<'_>,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let (mut areas, mut rows, mut decoded) = (String::new(), String::new(), Vec::new());
+    let mut names = String::new();
+    take_line_names(value, &mut names)?;
+    loop {
+        let raw = value.take_string()?;
+        decoded.push(grid::decode_string(raw)?);
+        if !areas.is_empty() {
+            areas.push(' ');
+        }
+        areas.push_str(raw);
+        let size_start = value.pos;
+        let no_size =
+            value.done() || value.at_slash() || value.at_string() || value.at_line_names();
+        let size = if no_size {
+            None
+        } else {
+            Some((size_start, value.parse_track_size(ctx, limits)?))
+        };
+        flush_line_names(&mut rows, &mut names);
+        if !rows.is_empty() {
+            rows.push(' ');
+        }
+        match size {
+            Some((start, _)) => rows.push_str(&grid_axis_text(value, start)?),
+            None => rows.push_str("auto"),
+        }
+        let mut groups = 0;
+        while groups < 2 && take_line_names(value, &mut names)? {
+            groups += 1;
+        }
+        if value.at_string() {
+            continue;
+        }
+        if groups == 2 {
+            return None;
+        }
+        break;
+    }
+    flush_line_names(&mut rows, &mut names);
+    let columns = if value.at_slash() {
+        value.eat_slash();
+        let start = value.pos;
+        let list = grid::parse_track_run(value, ctx, limits)?;
+        if matches!(&list, GridTrackList::None) {
+            return None;
+        }
+        let repeats = matches!(&list, GridTrackList::Tracks(items) if items.iter().any(|item| matches!(item, TrackListItem::Repeat(..))));
+        if repeats {
+            return None;
+        }
+        let text = grid_axis_text(value, start)?;
+        value.done().then_some(())?;
+        text
+    } else {
+        "none".to_owned()
+    };
+    value.done().then_some(())?;
+    grid::areas_from_rows(&decoded)?;
+    push_decls(
+        out,
+        &[
+            (GridTemplateAreas, &areas),
+            (GridTemplateRows, &rows),
+            (GridTemplateColumns, &columns),
+        ],
+    );
+    Some(())
+}
+#[cold]
+#[inline(never)]
+fn grid_template_axes(
+    value: &mut grid::Value<'_>,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let rows_start = value.pos;
+    grid::parse_track_run(value, ctx, limits)?;
+    let rows = grid_axis_text(value, rows_start)?;
+    value.at_slash().then_some(())?;
+    value.eat_slash();
+    let cols_start = value.pos;
+    grid::parse_track_run(value, ctx, limits)?;
+    let cols = grid_axis_text(value, cols_start)?;
+    value.done().then_some(())?;
+    push_decls(
+        out,
+        &[
+            (GridTemplateRows, &rows),
+            (GridTemplateColumns, &cols),
+            (GridTemplateAreas, "none"),
+        ],
+    );
+    Some(())
+}
+fn grid_axis_text(value: &grid::Value<'_>, start: usize) -> Option<String> {
+    Some(normalize_grid_text(value.slice(start)?))
+}
+fn normalize_grid_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let (mut depth, mut quote, mut escaped) = (0i32, None::<char>, false);
+    let (mut pending, mut started) = (false, false);
+    for ch in raw.chars() {
+        if escaped {
+            escaped = false;
+        } else if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+        } else if depth == 0 && ch.is_ascii_whitespace() {
+            if started {
+                pending = true;
+            }
+            continue;
+        }
+        if pending && started {
+            out.push(' ');
+        }
+        pending = false;
+        started = true;
+        out.push(ch);
+    }
+    out
+}
+fn parse_flow_keywords(value: &mut grid::Value<'_>, is_row: bool) -> Option<&'static str> {
+    let (mut track, mut dense) = (false, false);
+    for _ in 0..2 {
+        let save = value.pos;
+        if value.eat_keyword("auto-flow") {
+            track = true;
+        } else if value.eat_keyword("dense") {
+            dense = true;
+        } else {
+            value.pos = save;
+            break;
+        }
+    }
+    if !track {
+        return None;
+    }
+    Some(match (is_row, dense) {
+        (true, false) => "row",
+        (true, true) => "row dense",
+        (false, false) => "column",
+        (false, true) => "column dense",
+    })
+}
+fn implicit_axis_text(
+    value: &mut grid::Value<'_>,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<String> {
+    let start = value.pos;
+    if value.done() || value.at_slash() {
+        return Some("initial".to_owned());
+    }
+    let tracks = grid::parse_implicit_run(value, ctx, limits)?;
+    if tracks.is_empty() {
+        return Some("initial".to_owned());
+    }
+    grid_axis_text(value, start)
+}
+#[cold]
+#[inline(never)]
+fn grid_auto_flow_tokens(
+    value: &mut grid::Value<'_>,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let ctx = EvalContext::default();
+    let start = value.pos;
+    let mut probe = *value;
+    let left_ok = grid::parse_track_run(&mut probe, &ctx, limits).is_some() && probe.at_slash();
+    if left_ok {
+        let rows = grid_axis_text(&probe, start)?;
+        probe.eat_slash();
+        let flow = parse_flow_keywords(&mut probe, false)?;
+        let cols = implicit_axis_text(&mut probe, &ctx, limits)?;
+        probe.done().then_some(())?;
+        grid_decls("none", &rows, "none", flow, "initial", &cols, out);
+        return Some(());
+    }
+    let flow = parse_flow_keywords(value, true)?;
+    let rows = implicit_axis_text(value, &ctx, limits)?;
+    value.at_slash().then_some(())?;
+    value.eat_slash();
+    let cols_start = value.pos;
+    grid::parse_track_run(value, &ctx, limits)?;
+    let cols = grid_axis_text(value, cols_start)?;
+    value.done().then_some(())?;
+    grid_decls("none", "none", &cols, flow, &rows, "initial", out);
+    Some(())
+}
+#[inline(never)]
+fn grid_decls(
+    areas: &str,
+    rows: &str,
+    columns: &str,
+    auto_flow: &str,
+    auto_rows: &str,
+    auto_columns: &str,
+    out: &mut Vec<ExpandedDecl>,
+) {
+    push_decls(
+        out,
+        &[
+            (GridTemplateAreas, areas),
+            (GridTemplateRows, rows),
+            (GridTemplateColumns, columns),
+            (GridAutoFlow, auto_flow),
+            (GridAutoRows, auto_rows),
+            (GridAutoColumns, auto_columns),
+        ],
+    );
+}
+
 #[cold]
 #[inline(never)]
 fn is_font_stretch(tok: &str) -> bool {
@@ -2245,6 +2721,14 @@ mod tests {
     }
 
     #[test]
+    fn grid_line_shorthand_preserves_element_relative_calc() {
+        assert_eq!(
+            values(GridColumn, "calc(1 + sign(1em - 20px))"),
+            ["calc(1 + sign(1em - 20px))", "auto"]
+        );
+    }
+
+    #[test]
     fn only_the_prefixed_mask_position_accepts_three_values() {
         let id = lookup_shorthand("-webkit-mask-position").unwrap();
         assert_eq!(values(id, "right 10px top"), ["right 10px", "top"]);
@@ -2269,7 +2753,26 @@ mod tests {
     }
 
     #[test]
+    fn grid_line_and_area_shorthands() {
+        assert_eq!(values(GridColumn, "1 / 3"), ["1", "3"]);
+        assert_eq!(values(GridColumn, "3"), ["3", "auto"]);
+        assert_eq!(values(GridColumn, "header"), ["header", "header"]);
+        assert_eq!(values(GridRow, "span 2 / -1"), ["span 2", "-1"]);
+        assert_eq!(props(GridColumn, "1 / 2"), [GridColumnStart, GridColumnEnd]);
+        assert!(expanded(GridColumn, "1 / 2 / 3").is_empty());
+        let ids = [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
+        assert_eq!(props(GridArea, "a / b / c / d"), ids);
+        assert_eq!(values(GridArea, "a / b"), ["a", "b", "a", "b"]);
+        assert!(expanded(GridArea, "a / b / c / d / e").is_empty());
+    }
+
+    #[test]
     fn escaped_grid_lines_corner_shapes_and_wide_tokens() {
+        assert_eq!(
+            values(GridColumn, "\\31st / \\31 st"),
+            ["\\31 st", "\\31 st"]
+        );
+        assert!(expanded(GridColumn, "1st").is_empty());
         assert_eq!(
             props(CornerLeftShape, "round scoop"),
             [CornerTopLeftShape, CornerBottomLeftShape]
@@ -2283,7 +2786,81 @@ mod tests {
     }
 
     #[test]
+    fn grid_template_shorthand_expands() {
+        let decls = expand_grid_template("\"a b\"min-content/1fr 2fr", &StyleLimits::default())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.property, d.value))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decls,
+            [
+                (GridTemplateAreas, "\"a b\"".to_owned()),
+                (GridTemplateRows, "min-content".to_owned()),
+                (GridTemplateColumns, "1fr 2fr".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn grid_template_adjacent_quoted_rows() {
+        let decls = |raw: &str| {
+            expand_grid_template(raw, &StyleLimits::default())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| (d.property, d.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            decls("\"a b\"\"c c\"/auto 1fr"),
+            [
+                (GridTemplateAreas, "\"a b\" \"c c\"".to_owned()),
+                (GridTemplateRows, "auto auto".to_owned()),
+                (GridTemplateColumns, "auto 1fr".to_owned()),
+            ]
+        );
+        assert_eq!(
+            decls("\"a\"40px\"b\"auto"),
+            [
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
+                (GridTemplateRows, "40px auto".to_owned()),
+                (GridTemplateColumns, "none".to_owned()),
+            ]
+        );
+        assert!(expand_grid_template("\"a b\"\"c c", &StyleLimits::default()).is_none());
+        assert!(expand_grid_template("\"a\" 40px 20px", &StyleLimits::default()).is_none());
+    }
+
+    #[test]
     fn grid_and_all_shorthands() {
+        let grid_props = [
+            GridTemplateRows,
+            GridTemplateColumns,
+            GridTemplateAreas,
+            GridAutoFlow,
+            GridAutoRows,
+            GridAutoColumns,
+        ];
+        assert_eq!(props(Grid, "10px 10px / minmax(auto, 0px)"), grid_props);
+        assert_eq!(
+            values(Grid, "10px 10px / minmax(auto, 0px)"),
+            [
+                "10px 10px",
+                "minmax(auto, 0px)",
+                "none",
+                "row",
+                "initial",
+                "initial"
+            ]
+        );
+        assert_eq!(
+            values(Grid, "auto-flow dense 20px / 1fr 1fr"),
+            ["none", "none", "1fr 1fr", "row dense", "20px", "initial"]
+        );
+        assert_eq!(
+            values(Grid, "1fr / auto-flow dense 20px"),
+            ["none", "1fr", "none", "column dense", "initial", "20px"]
+        );
         let all_props = props(All, "initial");
         assert!(!all_props.contains(&Direction));
         assert!(!all_props.contains(&BlockSize));
@@ -2334,6 +2911,14 @@ mod tests {
             border.map(|(name, ids)| (name, ids.len())),
             Some(("border", 17))
         );
+        let template = shorthand_longhands("grid-template");
+        assert_eq!(
+            template,
+            Some((
+                "grid-template",
+                &[GridTemplateAreas, GridTemplateRows, GridTemplateColumns][..]
+            ))
+        );
         assert!(shorthand_longhands("margin-top").is_none());
         assert!(shorthand_longhands("bogus").is_none());
         let grid_gap = shorthand_longhands("grid-gap");
@@ -2344,6 +2929,9 @@ mod tests {
     fn shorthand_splits_comments_escapes_and_quoted_backgrounds() {
         assert_eq!(values(Margin, "1px/**/2px"), ["1px", "2px", "1px", "2px"]);
         assert!(expanded(Margin, "1px 2px 3px 4px 5px").is_empty());
+        assert_eq!(values(GridColumn, "a\\/b / c"), ["a\\/b", "c"]);
+        assert_eq!(values(GridColumn, "a\\20 b / c"), ["a\\ b", "c"]);
+        assert!(expanded(GridColumn, "a / b / c").is_empty());
         assert_eq!(
             values(Background, "url(\"a),b(\")"),
             ["initial", "url(\"a),b(\")"]
@@ -2486,6 +3074,160 @@ mod tests {
             ["column", "wrap-reverse balance"]
         );
         assert_eq!(values(FlexFlow, "balance wrap row"), ["row", "balance"]);
+    }
+
+    #[test]
+    fn grid_rules_from_grid_parsing() {
+        // WPT css-grid/parsing/grid-row-invalid.html and grid-area-valid.html.
+        for value in [
+            "0 / 6",
+            "4 4 / 3 span",
+            "-3 span / -4",
+            "first last / 3 span",
+        ] {
+            assert!(expanded(GridRow, value).is_empty(), "{value}");
+        }
+        assert_eq!(values(GridRow, "-zπ"), ["-zπ", "-zπ"]);
+        assert_eq!(
+            values(GridArea, "span 2"),
+            ["span 2", "auto", "auto", "auto"]
+        );
+        // Stylo shorthands.rs parse_grid_template and WPT grid-template-shorthand-valid.
+        let template = |raw: &str| {
+            expand_grid_template(raw, &StyleLimits::default())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| (d.property, d.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            template("\"a\" 10px \"b\" 20px / 30px"),
+            [
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
+                (GridTemplateRows, "10px 20px".to_owned()),
+                (GridTemplateColumns, "30px".to_owned()),
+            ]
+        );
+        assert_eq!(
+            template("\"a\" [a] \"b\" [a] / 0"),
+            [
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
+                (GridTemplateRows, "auto [a] auto [a]".to_owned()),
+                (GridTemplateColumns, "0".to_owned()),
+            ]
+        );
+        for (value, rows) in [
+            ("\"a\" 40px[b] \"c\"", "40px [b] auto"),
+            (
+                "[s] \"a\" 40px [b][ c  d ] \"c\" [e]",
+                "[s] 40px [b c d] auto [e]",
+            ),
+            ("[] \"a\" [] [b] \"c\"", "auto [b] auto"),
+        ] {
+            let decls = template(value);
+            assert_eq!(
+                decls.get(1),
+                Some(&(GridTemplateRows, rows.to_owned())),
+                "{value}"
+            );
+            assert!(
+                longhand_accepts(GridTemplateRows, rows, &StyleLimits::default()),
+                "{rows}"
+            );
+        }
+        assert!(template("\"a\" [b] [c]").is_empty());
+        for value in [
+            "auto",
+            "10px",
+            "10px \"a\"",
+            "[] 10px \"a\"",
+            "\"a\" none",
+            "\"a\" / none",
+        ] {
+            assert!(
+                expand_grid_template(value, &StyleLimits::default()).is_none(),
+                "{value}"
+            );
+        }
+        // WPT css-grid/parsing/grid-shorthand-valid.html.
+        assert_eq!(
+            values(Grid, "none / none"),
+            ["none", "none", "none", "row", "initial", "initial"]
+        );
+        assert_eq!(
+            values(Grid, "dense auto-flow 1fr / 100px"),
+            ["none", "none", "100px", "row dense", "1fr", "initial"]
+        );
+        for value in [
+            "10px",
+            "none / \"a\"",
+            "auto / auto-flow foo()",
+            "none none",
+        ] {
+            assert!(expanded(Grid, value).is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn grid_shorthands_keep_many_tracks_and_areas() {
+        let count = 1025;
+        let auto_rows = format!("auto-flow {} / 1fr", vec!["0"; count].join(" "));
+        let rows = values(Grid, &auto_rows);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[4].split_ascii_whitespace().count(), count);
+        let auto_columns = format!("40px / auto-flow {}", vec!["0"; count].join(" "));
+        let columns = values(Grid, &auto_columns);
+        assert_eq!(columns.len(), 6);
+        assert_eq!(columns[5].split_ascii_whitespace().count(), count);
+        let areas = vec!["\"a\""; 40_000].join(" ");
+        let template = values(GridTemplate, &areas);
+        assert_eq!(template.len(), 3);
+        assert_eq!(template[0].matches("\"a\"").count(), 40_000);
+    }
+
+    #[test]
+    fn grid_shorthands_only_emit_accepted_longhands() {
+        let limits = StyleLimits::default();
+        let cases: &[(ShorthandId, &str)] = &[
+            (GridTemplate, "\"a b\"min-content/1fr 2fr"),
+            (GridTemplate, "\"a b\"\"c c\"/auto 1fr"),
+            (GridTemplate, "\"a\"40px\"b\"auto"),
+            (GridTemplate, "\"a\" 10px \"b\" 20px / 30px"),
+            (GridTemplate, "\"a\" [a] \"b\" [a] / 0"),
+            (GridTemplate, "\"a b\"\"c c"),
+            (GridTemplate, "\"a\" 40px 20px"),
+            (GridTemplate, "\"a\" none"),
+            (GridTemplate, "\"a\" / none"),
+            (GridTemplate, "[] 10px \"a\""),
+            (Grid, "10px 10px / minmax(auto, 0px)"),
+            (Grid, "auto-flow dense 20px / 1fr 1fr"),
+            (Grid, "1fr / auto-flow dense 20px"),
+            (Grid, "none / none"),
+            (Grid, "dense auto-flow 1fr / 100px"),
+            (Grid, "none"),
+            (Grid, "10px"),
+            (Grid, "none / \"a\""),
+            (Grid, "auto / auto-flow foo()"),
+            (Grid, "none none"),
+            (GridColumn, "1 / 3"),
+            (GridColumn, "header"),
+            (GridRow, "span 2 / -1"),
+            (GridArea, "a / b / c / d"),
+            (GridArea, "span 2"),
+        ];
+        for &(shorthand, raw) in cases {
+            let mut out = Vec::new();
+            expand_shorthand_into(shorthand, raw, &limits, &mut out);
+            for decl in &out {
+                assert!(
+                    parse_css_wide(&decl.value).is_some()
+                        || longhand_accepts(decl.property, &decl.value, &limits),
+                    "{shorthand:?} {raw}: {:?} {:?}",
+                    decl.property,
+                    decl.value
+                );
+            }
+        }
     }
 
     #[test]

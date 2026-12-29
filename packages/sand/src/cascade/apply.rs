@@ -25,12 +25,13 @@ use crate::computed::bg_filters::{
 use crate::computed::shapes::{
     parse_clip_path, ClipPathSpec, OffsetPathValue, ShapeCommand, ShapeControl, ShapeRadius,
 };
+use crate::computed::grid::{self, GridStyle, TrackSize};
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::types::{clamp_length_px, clamp_zoom, finite, MAX_FONT_SIZE_PX};
 use crate::computed::{
     AlignValue, BorderStyle, ComputedBox, CornerRadius, CustomPropsId, DisplayMode, EffectsStyle,
     INITIAL_ROOT_LINE_HEIGHT, EffectsStyleId, ExtStyle, FlexDirection, FloatSide, FontFamilyId,
-    GenericFamily, GapValue, LengthPct, LengthPctAuto, LineHeightValue,
+    GenericFamily, GapValue, GridStyleId, LengthPct, LengthPctAuto, LineHeightValue,
     OutlineStyle as OutlineStyleValue, only_transforms, ColorRef, OverflowMode, PaintStyle,
     PositionKind, RareLayout, StyleId, StylePool, TabSize as TabSizeValue,
     TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
@@ -93,6 +94,12 @@ macro_rules! set_rare {
 macro_rules! set_paint {
     ($s:expr, $pool:expr, $field:ident $( [ $i:expr ] )?, $v:expr) => {
         set_cold!($s, $pool, paint_ref, paint_mut, $field $( [ $i ] )?, $v)
+    };
+}
+
+macro_rules! set_grid {
+    ($s:expr, $pool:expr, $field:ident, $v:expr) => {
+        set_cold!($s, $pool, grid_ref, grid_mut, $field, $v)
     };
 }
 
@@ -236,6 +243,7 @@ const FONT_FAMILY_KEY_MAX: usize = 256;
 pub(crate) struct ColdApplyState {
     rare: Option<RareLayout>,
     paint: Option<PaintStyle>,
+    grid: Option<GridStyle>,
     effects: Option<EffectsStyle>,
     ext: Option<Vec<(PropertyId, ext::ExtValue)>>,
     touched: bool,
@@ -252,6 +260,7 @@ impl ColdApplyState {
         }
         self.rare = None;
         self.paint = None;
+        self.grid = None;
         self.effects = None;
         self.ext = None;
         self.touched = false;
@@ -438,11 +447,33 @@ impl<'s> ApplyState<'s> {
         self.cold_mut().paint.get_or_insert_with(|| *pool.paint(id))
     }
 
+    fn rare_grid_id(&self, pool: &StylePool) -> GridStyleId {
+        match self.cold.rare.as_ref() {
+            Some(rare) => rare.grid,
+            None => pool.rare_layout(self.box_style.rare_layout).grid,
+        }
+    }
+
     fn paint_effects_id(&self, pool: &StylePool) -> EffectsStyleId {
         match self.cold.paint.as_ref() {
             Some(paint) => paint.effects,
             None => pool.paint(self.box_style.paint).effects,
         }
+    }
+
+    fn grid_ref<'a>(&'a self, pool: &'a StylePool) -> &'a GridStyle {
+        match self.cold.grid.as_ref() {
+            Some(grid) => grid,
+            None => pool.grid(self.rare_grid_id(pool)),
+        }
+    }
+
+    #[inline(never)]
+    fn grid_mut(&mut self, pool: &StylePool) -> &mut GridStyle {
+        let id = self.rare_grid_id(pool);
+        self.cold_mut()
+            .grid
+            .get_or_insert_with(|| pool.grid(id).clone())
     }
 
     #[inline(never)]
@@ -609,6 +640,13 @@ impl<'s> ApplyState<'s> {
 
     #[inline(never)]
     fn intern_cold_prefix(&mut self, pool: &mut StylePool) {
+        let grid = self.cold.grid.take();
+        if let Some(grid) = grid {
+            let id = pool.intern_grid(grid);
+            if self.rare_grid_id(pool) != id {
+                self.rare_mut(pool).grid = id;
+            }
+        }
         let effects = self.cold.effects.take();
         if let Some(effects) = effects {
             let id = pool.intern_effects(effects);
@@ -3329,7 +3367,9 @@ fn apply_compiled<const ZOOMED: bool>(
         LineBreak(x) => set(&mut s.box_style.line_break, x),
         BorderStyle(x) => apply_compiled_border_style(s, prop, x, pool),
         Visibility(_) | BlendMode(_) | FlexDirection(_) | FlexWrap(_) | TableLayout(_)
-        | BorderCollapse(_) | CaptionSide(_) | ListStyle(_) => apply_compiled_rare(s, value, pool),
+        | BorderCollapse(_) | CaptionSide(_) | ListStyle(_) | GridAutoFlow(_) => {
+            apply_compiled_rare(s, value, pool)
+        }
         Align(x) => apply_compiled_align(s, prop, x, pool),
         FontStyle(x) => set(&mut s.box_style.font_style, x),
         FontFamily(x) => {
@@ -3352,6 +3392,7 @@ fn apply_compiled_rare(s: &mut ApplyState, value: CompiledValue, pool: &StylePoo
         BorderCollapse(x) => set_rare!(s, pool, border_collapse, x),
         CaptionSide(x) => set_rare!(s, pool, caption_side, x),
         ListStyle(x) => set_rare!(s, pool, list_style_type, x),
+        GridAutoFlow(x) => set_grid!(s, pool, auto_flow, x),
         _ => false,
     }
 }
@@ -3996,7 +4037,7 @@ fn copy_rare_or_paint(
             rare.text_indent = r.text_indent;
             rare.text_indent_flags = r.text_indent_flags;
         }
-        _ => return copy_paint(s, prop, p, pool, use_parent),
+        _ => return copy_paint(s, prop, r, p, pool, use_parent),
     }
     if s.cold.rare.is_some() || rare != *s.rare_ref(pool) {
         *s.rare_mut(pool) = rare;
@@ -4008,6 +4049,7 @@ fn copy_rare_or_paint(
 fn copy_paint(
     s: &mut ApplyState,
     prop: PropertyId,
+    r: &RareLayout,
     p: &PaintStyle,
     pool: &StylePool,
     use_parent: bool,
@@ -4051,7 +4093,7 @@ fn copy_paint(
                 3.0 * s.effective_zoom
             }
         }
-        _ => return copy_extras(s, prop, p, pool, use_parent),
+        _ => return copy_extras(s, prop, r, p, pool, use_parent),
     }
     if s.cold.paint.is_some() || paint != *s.paint_ref(pool) {
         *s.paint_mut(pool) = paint;
@@ -4063,6 +4105,7 @@ fn copy_paint(
 fn copy_extras(
     s: &mut ApplyState,
     prop: PropertyId,
+    r: &RareLayout,
     p: &PaintStyle,
     pool: &StylePool,
     use_parent: bool,
@@ -4073,9 +4116,20 @@ fn copy_extras(
     } else {
         s.effective_zoom
     };
+    let mut grid = pool.grid(r.grid).clone();
     let mut fx = pool.effects(p.effects).clone();
-    crate::computed::serialize::unzoom_cold(&mut fx, z);
+    crate::computed::serialize::unzoom_cold(&mut fx, &mut grid, z);
     match prop {
+        GridTemplateColumns => s.grid_mut(pool).template_columns = grid.template_columns.clone(),
+        GridTemplateRows => s.grid_mut(pool).template_rows = grid.template_rows.clone(),
+        GridAutoColumns => s.grid_mut(pool).auto_columns = grid.auto_columns.clone(),
+        GridAutoRows => s.grid_mut(pool).auto_rows = grid.auto_rows.clone(),
+        GridAutoFlow => s.grid_mut(pool).auto_flow = grid.auto_flow,
+        GridTemplateAreas => s.grid_mut(pool).areas = grid.areas.clone(),
+        GridRowStart => s.grid_mut(pool).row_start = grid.row_start.clone(),
+        GridRowEnd => s.grid_mut(pool).row_end = grid.row_end.clone(),
+        GridColumnStart => s.grid_mut(pool).col_start = grid.col_start.clone(),
+        GridColumnEnd => s.grid_mut(pool).col_end = grid.col_end.clone(),
         BoxShadow => s.effects_mut(pool).box_shadows = fx.box_shadows.clone(),
         TextShadow => s.effects_mut(pool).text_shadows = fx.text_shadows.clone(),
         Transform => s.effects_mut(pool).transforms = fx.transforms.clone(),
@@ -4116,6 +4170,7 @@ fn apply_keyword_via_compiled(
             | CaptionSide
             | Visibility
             | MixBlendMode
+            | GridAutoFlow
             | BorderTopStyle
             | BorderRightStyle
             | BorderBottomStyle
@@ -4516,6 +4571,43 @@ fn apply_extras(
             let normalized = parse::serialize_content(text);
             apply_compiled_content(s, &normalized, pool)
         }
+        GridTemplateColumns | GridTemplateRows => match grid::parse_track_list(v, ctx, limits) {
+            Some(tracks) => {
+                let grid = s.grid_mut(pool);
+                let slot = pick(
+                    prop,
+                    GridTemplateColumns,
+                    &mut grid.template_columns,
+                    &mut grid.template_rows,
+                );
+                *slot = tracks;
+                true
+            }
+            None => false,
+        },
+        GridAutoColumns | GridAutoRows => match parse_auto_tracks(v, ctx, limits) {
+            Some(tracks) => {
+                let grid = s.grid_mut(pool);
+                let slot = pick(
+                    prop,
+                    GridAutoColumns,
+                    &mut grid.auto_columns,
+                    &mut grid.auto_rows,
+                );
+                *slot = tracks;
+                true
+            }
+            None => false,
+        },
+        GridTemplateAreas => {
+            assign_some!(
+                s.grid_mut(pool).areas,
+                grid::parse_grid_template_areas(v, limits)
+            )
+        }
+        GridRowStart | GridRowEnd | GridColumnStart | GridColumnEnd => {
+            set_grid_line(s, pool, prop, v, ctx, limits)
+        }
         BoxShadow => assign_some!(
             s.effects_mut(pool).box_shadows,
             parse_box_shadows(v, ctx, env.dark_mode, limits, pool)
@@ -4580,6 +4672,32 @@ fn apply_clip_path(
         );
     }
     s.effects_mut(pool).clip_path = Some(shape);
+    true
+}
+
+fn parse_auto_tracks(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Vec<TrackSize>> {
+    grid::parse_implicit_tracks(v, ctx, limits)
+}
+
+fn set_grid_line(
+    s: &mut ApplyState,
+    pool: &StylePool,
+    prop: PropertyId,
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> bool {
+    let Some(line) = grid::parse_grid_line_with(v, ctx, limits) else {
+        return false;
+    };
+    let grid = s.grid_mut(pool);
+    let slot = match prop {
+        PropertyId::GridRowStart => &mut grid.row_start,
+        PropertyId::GridRowEnd => &mut grid.row_end,
+        PropertyId::GridColumnStart => &mut grid.col_start,
+        _ => &mut grid.col_end,
+    };
+    *slot = line;
     true
 }
 
@@ -6828,6 +6946,11 @@ mod tests {
             ("column-width", "column-width:10px", "10px"),
             ("transform", "transform:translate(10px)", "translate(10px)"),
             ("filter", "filter:blur(10px)", "blur(10px)"),
+            (
+                "grid-template-columns",
+                "grid-template-columns:10px 1fr",
+                "10px 1fr",
+            ),
         ];
         for (prop, decl, expected) in reset {
             let parent = format!("zoom:2;{decl}");
@@ -7005,12 +7128,14 @@ mod tests {
     fn zoomed_serialization_unzooms_effects_and_tracks() {
         let (styles, id) =
             resolve_chain(&["zoom:2;box-shadow:10px 0 0 red;text-shadow:10px 0 0 red;\
-             transform:translate(10px);filter:blur(10px)"]);
+             transform:translate(10px);filter:blur(10px);\
+             grid-template-columns:10px 1fr"]);
         let cases = [
             ("box-shadow", "rgb(255, 0, 0) 10px 0px 0px 0px"),
             ("text-shadow", "rgb(255, 0, 0) 10px 0px 0px"),
             ("transform", "translate(10px)"),
             ("filter", "blur(10px)"),
+            ("grid-template-columns", "10px 1fr"),
         ];
         for (prop, expected) in cases {
             assert_eq!(serialized(&styles, id, prop), expected, "{prop}");

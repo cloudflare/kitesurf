@@ -309,6 +309,10 @@ fn compare_one(
     let lr = lp.rare_layout(lb.rare_layout);
     let rr = rp.rare_layout(rb.rare_layout);
     first_diff! { lr, rr, inset, min_width, min_height, max_width, max_height, aspect_ratio, z_index, order, flex_direction, flex_wrap, flex_grow, flex_shrink, flex_basis, align_items, align_self, align_content, justify_content, justify_items, justify_self, row_gap, column_gap, table_layout, border_collapse, border_spacing, caption_side, letter_spacing, word_spacing, text_indent, tab_size, list_style_type, list_style_name, column_count, column_width, orphans, widows, box_orient_vertical, line_clamp }
+    let (lg, rg) = (lp.grid(lr.grid), rp.grid(rr.grid));
+    if lg != rg {
+        return Err(format!("grid: {lg:?} != {rg:?}"));
+    }
     let (lpt, rpt) = (lp.paint(lb.paint), rp.paint(rb.paint));
     first_diff! { lpt, rpt, color, background_color, border_color, border_style, border_radius, opacity, visibility, mix_blend_mode, outline_width, outline_style, outline_color, outline_offset, text_decoration_line, text_decoration_color }
     if lp.effects(lpt.effects) != rp.effects(rpt.effects) {
