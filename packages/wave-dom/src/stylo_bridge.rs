@@ -448,29 +448,69 @@ fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>
     crate::BOX_PSEUDOS.map(|pseudo| styles.pseudos.get(&pseudo))
 }
 
-/// Whether nothing was cascaded between the two, not even to an equal style. Whoever keeps
-/// something made from a style only has to look again if this is false.
-fn are_same_styles(old: &ElementStyles, new: &ElementStyles) -> bool {
-    let same =
-        |a: Option<&ServoArc<ComputedValues>>, b: Option<&ServoArc<ComputedValues>>| match (a, b) {
-            (Some(a), Some(b)) => ServoArc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-    if !same(old.get_primary(), new.get_primary()) {
-        return false;
-    }
-    if old.pseudos.is_empty() && new.pseudos.is_empty() {
-        return true;
-    }
-    let (first_line, selection) = (&PseudoElement::FirstLine, &PseudoElement::Selection);
-    generated_styles(old)
-        .into_iter()
-        .zip(generated_styles(new))
-        .chain([
-            (old.pseudos.get(first_line), new.pseudos.get(first_line)),
-            (old.pseudos.get(selection), new.pseudos.get(selection)),
-        ])
-        .all(|(a, b)| same(a, b))
+/// Whether a reader of `replaced_styles` can see a difference between the old and new styles.
+fn replaced_styles_differ(old: &ElementStyles, new: &ElementStyles) -> bool {
+    let (old_primary, new_primary) = match (old.get_primary(), new.get_primary()) {
+        (None, None) => return false,
+        (Some(old), Some(new)) => (old, new),
+        _ => return true,
+    };
+    !same_style_structs(old_primary, new_primary)
+        || old_primary.effective_zoom != new_primary.effective_zoom
+        || old_primary.custom_properties() != new_primary.custom_properties()
+        || !same_pseudo_styles(old, new)
+}
+
+macro_rules! same_style_structs {
+    ($($getter:ident),* $(,)?) => {
+        fn same_style_structs(old: &ComputedValues, new: &ComputedValues) -> bool {
+            $(
+                if !std::ptr::eq(old.$getter(), new.$getter())
+                    && old.$getter() != new.$getter()
+                {
+                    return false;
+                }
+            )*
+            true
+        }
+    };
+}
+
+same_style_structs!(
+    get_background,
+    get_border,
+    get_box,
+    get_column,
+    get_counters,
+    get_effects,
+    get_font,
+    get_inherited_box,
+    get_inherited_svg,
+    get_inherited_table,
+    get_inherited_text,
+    get_inherited_ui,
+    get_list,
+    get_margin,
+    get_outline,
+    get_padding,
+    get_page,
+    get_position,
+    get_svg,
+    get_table,
+    get_text,
+    get_ui,
+    get_xul,
+);
+
+fn same_pseudo_styles(old: &ElementStyles, new: &ElementStyles) -> bool {
+    old.pseudos
+        .as_array()
+        .iter()
+        .zip(new.pseudos.as_array())
+        .all(|(old, new)| match (old, new) {
+            (Some(old), Some(new)) => ServoArc::ptr_eq(old, new),
+            (old, new) => old.is_none() && new.is_none(),
+        })
 }
 
 /// Whether the element or one of its pseudo-elements has a fixed background, any of which
@@ -2584,7 +2624,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 .any(|(old, new)| fragment_state_changed(old, new))
         };
         let paint_changed = bits != 0 || !had_style || fixed_bg_changed || first_line_changed;
-        let is_restyled = !are_same_styles(&old_styles, &data.styles);
+        let visible_change = replaced_styles_differ(&old_styles, &data.styles);
         data.clear_restyle_flags_and_damage();
         drop(data);
         RESTYLE_REPORT.with(|report| {
@@ -2621,7 +2661,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 let old_primary = old_styles.get_primary().cloned();
                 report.restyled_items.push((node_id, old_primary));
             }
-            if is_restyled && !(self.first_styles && !had_style) {
+            if visible_change && !(self.first_styles && !had_style) {
                 report.replaced_styles.push((node_id, old_styles));
             }
         });
@@ -5161,6 +5201,46 @@ mod tests {
         assert!(!all_new);
         let entry = inserted.iter().find(|(node, _)| *node == fresh);
         let (_, old) = entry.expect("the insert is listed");
+        assert!(old.get_primary().is_none(), "an insert has none");
+    }
+
+    #[test]
+    fn replaced_styles_keep_only_visible_changes() {
+        let (mut doc, body, items) = list_doc("li{color:red} li.on{color:red}");
+        doc.keep_replaced_styles();
+        doc.resolve_styles();
+        let (first, all_new) = doc.take_replaced_styles();
+        assert!(first.is_empty(), "the first pass lists no element");
+        assert!(all_new, "every element is new");
+        set_class(&mut doc, items[0], "on");
+        doc.resolve_styles();
+        let (same, all_new) = doc.take_replaced_styles();
+        assert!(!all_new);
+        assert!(same.is_empty(), "equal styles store no entry");
+        doc.add_author_stylesheet("li.on{color:lime}");
+        doc.resolve_styles();
+        let (color, _) = doc.take_replaced_styles();
+        assert_eq!(color.len(), 1);
+        assert_eq!(color[0].0, items[0]);
+        doc.add_author_stylesheet("li.on::before{content:'x';color:red}");
+        doc.resolve_styles();
+        let (pseudo, _) = doc.take_replaced_styles();
+        assert_eq!(pseudo.len(), 1);
+        assert_eq!(pseudo[0].0, items[0]);
+        doc.add_author_stylesheet("li.on{--x:1}");
+        doc.resolve_styles();
+        let (custom, _) = doc.take_replaced_styles();
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].0, items[0]);
+        let fresh = create(&mut doc, "li", &[]);
+        doc.append_child(body, fresh);
+        doc.resolve_styles();
+        let (inserted, all_new) = doc.take_replaced_styles();
+        assert!(!all_new);
+        let (_, old) = inserted
+            .iter()
+            .find(|(node, _)| *node == fresh)
+            .expect("the insert is listed");
         assert!(old.get_primary().is_none(), "an insert has none");
     }
 
