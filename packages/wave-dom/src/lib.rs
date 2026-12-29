@@ -125,9 +125,9 @@ impl Drop for LiveInputValueGuard {
 const _: () = assert!(size_of::<NodeId>() == 4);
 const _: () = assert!(size_of::<Option<NodeId>>() == 4);
 const _: () = assert!(size_of::<TreeLinks>() == 24);
-const _: () = assert!(ChunkedArena::<ElementData>::SLOT_BYTES <= 64);
+const _: () = assert!(ElementArena::<ElementData>::SLOT_BYTES <= 64);
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(ChunkedArena::<ElementData>::SLOT_BYTES <= 40);
+const _: () = assert!(ElementArena::<ElementData>::SLOT_BYTES <= 40);
 
 /// Growth below which a pool is left alone. A joined text reserves a whole chunk, so a smaller
 /// limit would compact a small document on nearly every append.
@@ -795,7 +795,7 @@ pub struct Document {
     pub(crate) nodes: NodeArena,
     // Element and shadow slots carry no generation: every access starts from a live node
     // whose generation `links()` checks, and iterators skip vacant slots.
-    pub(crate) elements: ChunkedArena<ElementData>,
+    pub(crate) elements: ElementArena<ElementData>,
     // Stylo's per-element data lives beside `elements`, at the same payload index.
     pub(crate) element_styles: Box<ElementArena<ElementDataWrapper>>,
     pub(crate) shadows: ChunkedArena<ShadowRootData>,
@@ -948,7 +948,7 @@ impl Document {
         };
         Self {
             nodes,
-            elements: ChunkedArena::new(),
+            elements: ElementArena::new(),
             element_styles: Box::new(ElementArena::new()),
             shadows: ChunkedArena::new(),
             attr_pool: Box::new(AttrPool::new()),

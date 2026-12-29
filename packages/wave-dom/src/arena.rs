@@ -118,9 +118,6 @@ pub struct ChunkedArena<T> {
 }
 
 impl<T> ChunkedArena<T> {
-    /// Byte size of one arena slot, for size assertions at the call sites.
-    pub(crate) const SLOT_BYTES: usize = size_of::<Slot<T>>();
-
     /// Largest power-of-two slot count per chunk that fits within [`CHUNK_TARGET_BYTES`].
     pub const CHUNK_LEN: usize = ChunkStore::<Slot<T>>::CHUNK_LEN;
 
@@ -244,6 +241,9 @@ pub struct ElementArena<T> {
 }
 
 impl<T: Default> ElementArena<T> {
+    /// Byte size of one arena slot, for size assertions at the call sites.
+    pub(crate) const SLOT_BYTES: usize = size_of::<T>();
+
     pub fn new() -> Self {
         Self {
             chunks: Vec::new(),
@@ -312,6 +312,11 @@ impl<T: Default> ElementArena<T> {
         }
         let (chunk_index, offset) = ChunkStore::<T>::locate(index);
         self.chunks.get_mut(chunk_index)?.get_mut(offset)
+    }
+
+    /// Total number of slots ever issued by this arena.
+    pub fn len(&self) -> usize {
+        self.slots_allocated as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -600,7 +605,9 @@ mod tests {
         let second = arena.alloc(20);
         assert_eq!((first, second), (0, 1));
         assert_eq!(arena.get(first), Some(&10));
+        assert_eq!(arena.len(), 2);
         assert_eq!(arena.free(first), Some(10));
+        assert_eq!(arena.len(), 2);
         assert_eq!(arena.get(first), None);
         assert_eq!(arena.free(first), None);
         let reused = arena.alloc(30);

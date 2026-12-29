@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, OnceCell};
 use std::mem::size_of;
+use std::sync::OnceLock;
 
 use markup5ever::{local_name, ns, LocalName, Namespace, Prefix};
 use rustc_hash::FxHashMap;
@@ -19,7 +20,7 @@ use style::stylist::CascadeData;
 use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
-use crate::names::NameKey;
+use crate::names::{NameKey, NameTable};
 use crate::text_buf::{more_than_eighth_spare, InternedStr, StringInterner, TextSpan};
 use crate::NodeId;
 
@@ -30,8 +31,8 @@ const _: () = assert!(size_of::<NamespaceId>() == 1);
 const _: () = assert!(size_of::<AttrEntry>() == 8);
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
 const _: () = assert!(size_of::<ElementData>() <= 40);
-#[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
-const _: () = assert!(size_of::<ElementData>() <= 24);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<ElementData>() == 24);
 
 /// Bits Wave ever sets on `ElementState`; the packed field maps exactly these into 21 bits.
 const WAVE_STATE_MASK: u64 = ElementState::ACTIVE.bits()
@@ -548,6 +549,18 @@ pub struct ElementData {
     attr_len: u8,
     class_len: u8,
     pub flags: u8,
+}
+
+impl Default for ElementData {
+    fn default() -> Self {
+        // Vacant arena slots hold this value; `get` never hands one out.
+        static VACANT_NAME: OnceLock<NameKey> = OnceLock::new();
+        let name = *VACANT_NAME.get_or_init(|| {
+            let mut table = NameTable::default();
+            table.key(&LocalName::from(""), NamespaceId::Html)
+        });
+        Self::new(name, None)
+    }
 }
 
 impl ElementData {
