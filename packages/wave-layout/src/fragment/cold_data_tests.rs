@@ -11,6 +11,7 @@ use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
 use super::{FragmentInit, FragmentTree};
+use crate::context::MarginStrut;
 use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::round_grid::RoundBackup;
 use crate::{BoxId, FragmentId, LayoutEngine};
@@ -157,6 +158,31 @@ fn records_stay_shared_and_right_when_a_compaction_moves_them() {
     tree.set_padding(ids[0], edges(4.0));
     let paddings = ids.map(|id| padding(&tree, id));
     assert_eq!(paddings, [4.0, 1.0, 2.0, 2.0].map(edges));
+}
+
+#[test]
+fn collapsed_margins_survive_across_chunks() {
+    let mut tree = FragmentTree::new();
+    let ids: Vec<FragmentId> = (0..260).map(|_| padded(&mut tree, 20.0, 1.0)).collect();
+    let picked = [ids[0], ids[255], ids[256], ids[259]];
+    let check = |tree: &FragmentTree, id: FragmentId, strut: MarginStrut, end: MarginStrut| {
+        assert_eq!(tree.collapsed_margin(id), strut);
+        assert_eq!(tree.collapsed_margin_before_end(id), end);
+    };
+    for (at, &id) in picked.iter().enumerate() {
+        let (strut, end) = (MarginStrut::of(at as f32), MarginStrut::of(-1.0));
+        tree.set_collapsed_margin(id, strut, end);
+        check(&tree, id, strut, end);
+    }
+    tree.set_collapsed_margin(picked[2], MarginStrut::of(5.0), MarginStrut::of(6.0));
+    check(&tree, picked[2], MarginStrut::of(5.0), MarginStrut::of(6.0));
+    tree.set_collapsed_margin(picked[2], MarginStrut::default(), MarginStrut::of(7.0));
+    check(&tree, picked[2], Default::default(), Default::default());
+    let mark = tree.mark();
+    let added = padded(&mut tree, 20.0, 1.0);
+    tree.set_collapsed_margin(added, MarginStrut::of(3.0), MarginStrut::of(4.0));
+    tree.rollback(mark);
+    check(&tree, added, Default::default(), Default::default());
 }
 
 struct Page {

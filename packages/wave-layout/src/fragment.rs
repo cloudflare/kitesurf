@@ -1420,7 +1420,7 @@ pub struct FragmentTree {
     partial_lines: FxHashMap<FragmentId, PartialLines>,
     /// The collapsed margins of boxes that collapse through, which many blocks have. Kept apart
     /// from `extras` so that the large cold record is only made for the rare rest.
-    collapsed_margins: FxHashMap<FragmentId, (MarginStrut, MarginStrut)>,
+    collapsed_margins: ChunkedMap<(MarginStrut, MarginStrut)>,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
     /// static positions count from fragments in it, so they stay right wherever it goes.
@@ -1437,6 +1437,14 @@ pub struct FragmentTree {
     pub(crate) paint_stale: Option<Vec<FragmentId>>,
 }
 
+/// Shrink a vector only when it holds more than an eighth of spare room, since copying it
+/// costs about as much as the memory that it gives back.
+fn trim<T>(vec: &mut Vec<T>) {
+    if vec.capacity() > vec.len() + vec.len() / 8 {
+        vec.shrink_to_fit();
+    }
+}
+
 impl FragmentTree {
     pub fn new() -> Self {
         Self::default()
@@ -1448,16 +1456,15 @@ impl FragmentTree {
     }
     /// Give back spare room that the tree's vectors and maps grew for a larger page.
     pub fn shrink_to_fit(&mut self) {
-        self.rare.shrink_to_fit();
+        trim(&mut self.rare);
         self.rare_index.shrink_to_fit();
-        self.lines.shrink_to_fit();
-        self.line_items.shrink_to_fit();
-        self.shaped_glyphs.shrink_to_fit();
-        self.inline_log.shrink_to_fit();
-        self.alloc_order.shrink_to_fit();
+        trim(&mut self.lines);
+        trim(&mut self.line_items);
+        trim(&mut self.shaped_glyphs);
+        trim(&mut self.alloc_order);
+        trim(&mut self.inline_log);
         self.extras.shrink_to_fit();
         self.partial_lines.shrink_to_fit();
-        self.collapsed_margins.shrink_to_fit();
         self.node_first_fragment.shrink_to_fit();
         self.node_extra_fragments.shrink_to_fit();
         self.inline_node_fragment.shrink_to_fit();
@@ -1692,9 +1699,7 @@ impl FragmentTree {
     /// Drop the whole cold record of a fragment that left the tree, and its perspective flag.
     fn drop_extras(&mut self, id: FragmentId) {
         self.inline_bottom_gaps.remove(id);
-        if !self.collapsed_margins.is_empty() {
-            self.collapsed_margins.remove(&id);
-        }
+        self.collapsed_margins.remove(id);
         let had_perspective = self
             .extras
             .remove(&id)
@@ -1714,26 +1719,26 @@ impl FragmentTree {
         before_end: crate::context::MarginStrut,
     ) {
         if strut.is_empty() {
-            self.collapsed_margins.remove(&id);
+            self.collapsed_margins.remove(id);
             return;
         }
         self.collapsed_margins.insert(id, (strut, before_end));
     }
 
     pub(crate) fn clear_collapsed_margin(&mut self, id: FragmentId) {
-        self.collapsed_margins.remove(&id);
+        self.collapsed_margins.remove(id);
     }
 
     pub fn collapsed_margin(&self, id: FragmentId) -> crate::context::MarginStrut {
         self.collapsed_margins
-            .get(&id)
+            .get(id)
             .map_or_else(Default::default, |margins| margins.0)
     }
 
     /// The collapsed margin that places the box itself: its own end margin only moves what follows.
     pub fn collapsed_margin_before_end(&self, id: FragmentId) -> crate::context::MarginStrut {
         self.collapsed_margins
-            .get(&id)
+            .get(id)
             .map_or_else(Default::default, |margins| margins.1)
     }
 
@@ -2545,7 +2550,7 @@ impl FragmentTree {
         if let Some(transform) = src.transforms.get(&src_id).copied() {
             self.transforms.insert(new_id, transform);
         }
-        if let Some(&margins) = src.collapsed_margins.get(&src_id) {
+        if let Some(&margins) = src.collapsed_margins.get(src_id) {
             self.collapsed_margins.insert(new_id, margins);
         }
         if let Some(record) = src.extras_of(src_id) {
