@@ -771,13 +771,14 @@ fn match_part_complex<D: DomView>(
     let Some((SelectorOp::Part(part), after)) = tail.split_first() else {
         return MatchResult::Failed;
     };
-    if !match_part(dom, node, part)
-        || match_compound(dom, node, after, ctx, cache) != MatchResult::Matched
-    {
+    if !match_part(dom, node, part) {
         return MatchResult::Failed;
     }
-    if match_compound(dom, host, host_ops, ctx, cache) != MatchResult::Matched {
-        return MatchResult::Failed;
+    for (target, ops) in [(node, after), (host, host_ops)] {
+        let compound = match_compound(dom, target, ops, ctx, cache);
+        if compound != MatchResult::Matched {
+            return compound;
+        }
     }
     match_complex(dom, host, rest, ctx, cache)
 }
