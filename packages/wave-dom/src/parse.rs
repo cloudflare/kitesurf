@@ -118,6 +118,14 @@ impl SharedSink {
             SharedSink::External(_) => unreachable!("external sink has no document"),
         }
     }
+
+    /// The tree sink of a document parser, or `None` for an external token handler.
+    fn tree_sink(&self) -> Option<&WaveTreeSink> {
+        match self {
+            SharedSink::Tree(tb) => Some(&tb.sink),
+            SharedSink::External(_) => None,
+        }
+    }
 }
 
 /// Creates the shared tokenizer around `sink`.
@@ -248,6 +256,15 @@ impl HtmlParser {
                 break;
             }
         }
+    }
+
+    /// Lend the document this parser is building. Only valid between feeds.
+    fn with_document<R>(&self, f: impl FnOnce(&mut Document) -> R) -> R {
+        self.tokenizer
+            .sink
+            .tree_sink()
+            .expect("document parser has a tree sink")
+            .with_document(f)
     }
 }
 
@@ -501,6 +518,14 @@ impl StreamParser {
             StreamParser::Xml(parser) => parser.finish(),
         }
     }
+
+    /// Lend the live document between feeds for either parser.
+    fn with_document<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
+        match self {
+            StreamParser::Html(parser) => parser.with_document(f),
+            StreamParser::Xml(parser) => parser.tokenizer.sink.sink.with_document(f),
+        }
+    }
 }
 
 impl ParseStream {
@@ -522,6 +547,12 @@ impl ParseStream {
     /// The inline `<style>` cache that this stream shares with the documents it opens.
     pub fn style_cache(&self) -> Rc<RefCell<InlineStyleCache>> {
         Rc::clone(&self.style_cache)
+    }
+
+    /// Lend the live document between two feeds. Text carried from a split character and the
+    /// work finish does (styles, template shadows, dirty controls) are not applied yet.
+    pub fn with_document<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
+        self.parser.with_document(f)
     }
 
     /// Feed the next bytes of the source, which may end inside a character.
@@ -906,6 +937,13 @@ impl WaveTreeSink {
 
     fn doc_ref(&self) -> SinkDocShared<'_> {
         SinkDocShared(self.doc.borrow())
+    }
+
+    /// Lend the live document between parser calls. No tree-builder borrow may be held.
+    fn with_document<R>(&self, f: impl FnOnce(&mut Document) -> R) -> R {
+        let mut slot = self.doc.borrow_mut();
+        let doc = slot.as_mut().expect("parse document is live");
+        f(&mut **doc)
     }
 }
 
@@ -2796,6 +2834,67 @@ mod tests {
         let xhtml = xhtml_stream.finish();
         assert!(xhtml.is_xml());
         assert!(find_element(&xhtml, "body").is_some());
+    }
+
+    #[test]
+    fn stream_lends_the_live_document_between_feeds() {
+        let mut stream = ParseStream::new(base_url(), Viewport::default(), true, false);
+        stream.feed(b"<p id=a>one</p><p id=b>tw");
+        let seen = stream.with_document(|doc| {
+            let a = doc.get_element_by_id("a").expect("first paragraph");
+            doc.text(first_child(doc, a)).map(str::to_owned)
+        });
+        assert_eq!(seen.as_deref(), Some("one"));
+        stream.feed(b"o</p>");
+        let doc = stream.finish();
+        let one_shot = parse("<p id=a>one</p><p id=b>two</p>");
+        assert_eq!(
+            doc.inner_html(doc.root()),
+            one_shot.inner_html(one_shot.root())
+        );
+    }
+
+    #[test]
+    fn stream_keeps_an_attribute_set_between_feeds() {
+        let mut stream = ParseStream::new(base_url(), Viewport::default(), true, false);
+        stream.feed(b"<p id=a>one</p>");
+        stream.with_document(|doc| {
+            let a = find_element(doc, "p").expect("paragraph");
+            assert!(doc.set_attr(a, local_name!("title"), NamespaceId::None, None, "kept"));
+        });
+        let doc = stream.finish();
+        let a = find_element(&doc, "p").expect("paragraph");
+        assert_eq!(doc.attr(a, &local_name!("title")), Some("kept"));
+    }
+
+    #[test]
+    fn stream_accessor_sees_the_document_before_a_split_character_completes() {
+        let mut stream = ParseStream::new(base_url(), Viewport::default(), true, false);
+        stream.feed(b"<p id=a>caf\xc3");
+        let seen = stream.with_document(|doc| {
+            let a = find_element(doc, "p").expect("paragraph");
+            doc.text(first_child(doc, a)).map(str::to_owned)
+        });
+        assert_eq!(seen.as_deref(), Some("caf"));
+        stream.feed(b"\xa9</p>");
+        let doc = stream.finish();
+        let a = find_element(&doc, "p").expect("paragraph");
+        assert_eq!(doc.text_content(a), "café");
+    }
+
+    #[test]
+    fn stream_lends_the_live_xml_document_between_feeds() {
+        let mut stream = ParseStream::new(base_url(), Viewport::default(), true, true);
+        stream.feed(b"<root><a>");
+        let seen = stream.with_document(|doc| {
+            assert!(doc.is_xml());
+            find_element(doc, "a").is_some()
+        });
+        assert!(seen);
+        stream.feed(b"x</a></root>");
+        let doc = stream.finish();
+        let a = find_element(&doc, "a").expect("a element");
+        assert_eq!(doc.text_content(a), "x");
     }
 
     #[test]
