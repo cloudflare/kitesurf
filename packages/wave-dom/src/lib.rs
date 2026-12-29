@@ -586,6 +586,8 @@ pub(crate) struct RareDocumentData {
     pub connected_style_elements: u32,
     pub iframe_elements: u32,
     pub disabled_container_attr_count: u32,
+    /// Whether any element of [`has_state_from_children`] was ever made. Most pages have none.
+    pub has_state_from_children: bool,
     pub dirty_controls: FxHashSet<NodeId>,
     pub form_validity_dirty: bool,
     pub form_invalid: FxHashSet<NodeId>,
@@ -1995,6 +1997,7 @@ impl Document {
         let is_selectedcontent = ns.is_html() && local_name == local_name!("selectedcontent");
         let is_iframe = str::eq_ignore_ascii_case(&local_name, "iframe");
         let is_plain = !ns.is_html() || is_plain_state_tag(&local_name);
+        let from_children = ns.is_html() && has_state_from_children(&local_name);
         let name = self.attr_pool.names.key(&local_name, ns);
         let payload_idx = self.alloc_element_payload(ElementData::new(name, prefix));
         let mut links = TreeLinks::new(NodeKind::Element);
@@ -2015,6 +2018,9 @@ impl Document {
         if is_iframe {
             let rare = self.rare_doc_mut();
             rare.iframe_elements = rare.iframe_elements.saturating_add(1);
+        }
+        if from_children {
+            self.rare_doc_mut().has_state_from_children = true;
         }
         if is_plain {
             if let Some(el) = self.element_mut(id) {
@@ -5299,7 +5305,15 @@ impl Document {
             .is_some_and(|rare| rare.connected_style_elements > 0)
     }
 
+    fn has_state_from_children(&self) -> bool {
+        let rare = self.rare_doc.as_deref();
+        rare.is_some_and(|rare| rare.has_state_from_children)
+    }
+
     fn mark_control_dirty_for_parent(&mut self, parent: NodeId) {
+        if !self.has_state_from_children() {
+            return;
+        }
         let owner = if self.is_html_tag(parent, &local_name!("select"))
             || self.is_html_tag(parent, &local_name!("textarea"))
         {
@@ -5373,8 +5387,11 @@ impl Document {
         old_parent: Option<NodeId>,
         child: NodeId,
     ) {
-        if self.element(child).is_some() && self.form_validity_referenced() {
+        if self.form_validity_referenced() && self.element(child).is_some() {
             self.rare_doc_mut().form_validity_dirty = true;
+        }
+        if !self.has_state_from_children() {
+            return;
         }
         let datalist = self.is_html_tag(parent, &local_name!("datalist"))
             || self.is_html_tag(child, &local_name!("datalist"))
@@ -9645,6 +9662,11 @@ fn is_valid_shadow_host(pool: &AttrPool, el: &ElementData) -> bool {
             | "section"
             | "span"
     )
+}
+
+/// HTML tags whose state depends on the children they get.
+fn has_state_from_children(name: &LocalName) -> bool {
+    matches!(&**name, "select" | "textarea" | "optgroup" | "datalist")
 }
 
 fn is_form_control_element(pool: &AttrPool, el: &ElementData) -> bool {
@@ -13992,5 +14014,47 @@ a:link { color: rgb(2, 3, 4); }
             let selected = el.rare().and_then(|rare| rare.selected_option);
             assert_eq!(selected, chosen.then_some(node), "option {tag} {ns:?}");
         }
+    }
+    fn required_input(doc: &mut Document) -> NodeId {
+        let input = doc.create_element(LocalName::from("input"), NamespaceId::Html, None);
+        doc.set_attr(input, local_name!("required"), NamespaceId::None, None, "");
+        input
+    }
+    #[test]
+    fn a_late_select_hears_of_its_options_and_a_search_box_costs_no_checks() {
+        let mut doc = Document::from_html("<body><form><input required></form></body>");
+        assert!(!doc.has_state_from_children());
+        let select = doc.create_element(LocalName::from("select"), NamespaceId::Html, None);
+        let option = doc.create_element(LocalName::from("option"), NamespaceId::Html, None);
+        assert!(doc.has_state_from_children());
+        doc.append_fresh_child(select, option);
+        let rare = doc.rare_doc.as_deref().expect("rare data");
+        assert!(rare.dirty_controls.contains(&select));
+    }
+    #[test]
+    fn control_around_fieldset_and_moved_subtree_updates_validity() {
+        let mut doc = Document::from_html("<form id=f><fieldset id=s></fieldset></form>");
+        let form = doc.get_element_by_id("f").expect("form");
+        let fieldset = doc.get_element_by_id("s").expect("fieldset");
+        let before = required_input(&mut doc);
+        assert!(doc.insert_before(fieldset, before));
+        doc.resolve_styles();
+        let fresh = "<form id=f><input required><fieldset id=s></fieldset></form>";
+        assert_form_validity(&doc, "f", fresh, true);
+        assert_form_validity(&doc, "s", fresh, false);
+        let wrapper = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let inner = required_input(&mut doc);
+        assert!(doc.append_child(wrapper, inner));
+        assert!(doc.append_child(fieldset, wrapper));
+        doc.resolve_styles();
+        let fresh = "<form id=f><input required><fieldset id=s><div><input required></div></fieldset></form>";
+        assert_form_validity(&doc, "f", fresh, true);
+        assert_form_validity(&doc, "s", fresh, true);
+        let last = required_input(&mut doc);
+        assert!(doc.append_child(form, last));
+        doc.resolve_styles();
+        let fresh = "<form id=f><input required><fieldset id=s><div><input required></div></fieldset><input required></form>";
+        assert_form_validity(&doc, "f", fresh, true);
+        assert_form_validity(&doc, "s", fresh, true);
     }
 }
