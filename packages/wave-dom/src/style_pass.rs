@@ -7,6 +7,7 @@ use crate::{
     input_type_matches,
 };
 use markup5ever::local_name;
+use rustc_hash::FxHashSet;
 
 impl Document {
     /// Request a full restyle on the next style resolution.
@@ -55,8 +56,9 @@ impl Document {
         let _live_value_guard = LiveInputValueGuard::enter();
         stylo_bridge::resolve_styles_at(self, now);
         // Animation-only restyles skip layout damage, so sync box styles here.
+        let known: FxHashSet<NodeId> = animated_nodes.iter().map(|(node, _)| *node).collect();
         for node in self.active_animation_nodes() {
-            if !animated_nodes.iter().any(|(id, _)| *id == node) {
+            if !known.contains(&node) {
                 animated_nodes.push((node, None));
             }
         }
@@ -85,6 +87,7 @@ impl Document {
     fn active_animation_nodes(&self) -> Vec<NodeId> {
         let sets = self.animations.sets.read();
         let mut nodes = Vec::new();
+        let mut seen = FxHashSet::default();
         for (key, set) in sets.iter() {
             let active = set.needs_animation_ticks() || set.has_active_animation();
             if !active {
@@ -94,7 +97,7 @@ impl Document {
             let Some(node) = u32::try_from(raw).ok().and_then(NodeId::from_raw) else {
                 continue;
             };
-            if self.is_in_document(node) && !nodes.contains(&node) {
+            if self.is_in_document(node) && seen.insert(node) {
                 nodes.push(node);
             }
         }

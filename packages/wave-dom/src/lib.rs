@@ -870,6 +870,8 @@ pub struct Document {
     pub(crate) full_restyle_needed: bool,
     pub(crate) style_snapshots: Option<Box<style::selector_parser::SnapshotMap>>,
     style_epoch: u32,
+    /// Counts the style changes that layout cannot learn from the styles of the elements.
+    layout_style_epoch: u32,
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -966,6 +968,7 @@ impl Document {
             full_restyle_needed: true,
             style_snapshots: None,
             style_epoch: 0,
+            layout_style_epoch: 0,
         }
     }
 
@@ -1150,6 +1153,7 @@ impl Document {
 
     fn bump_style_epoch(&mut self) {
         self.style_epoch = self.style_epoch.wrapping_add(1);
+        self.layout_style_epoch = self.layout_style_epoch.wrapping_add(1);
         self.damage.insert(Damage::STYLE | Damage::LAYOUT);
         self.mark_layout_dirty(self.root);
         // Often no element gets another style from this. The style resolution would then drop the

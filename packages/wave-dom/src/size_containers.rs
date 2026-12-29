@@ -159,6 +159,12 @@ impl Document {
             .is_some_and(|state| !state.nodes.is_empty())
     }
 
+    /// Whether `node` was styled as a size query container in the last style pass.
+    pub fn is_size_container(&self, node: NodeId) -> bool {
+        self.size_containers()
+            .is_some_and(|state| state.node_set.contains(&node))
+    }
+
     fn container_type(&self, node: NodeId) -> Option<(ContainerType, bool)> {
         let style = self.primary_styles(node)?;
         let kind = *style.get_box().get_container_type();

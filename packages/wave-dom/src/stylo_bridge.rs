@@ -1705,7 +1705,11 @@ impl<'a> selectors::Element for WaveNode<'a> {
     #[inline(always)] fn has_local_name(&self, local_name: &M5LocalName) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
-        *doc.tag_name(el) == *local_name || local_name_matches_slow(doc, el, local_name)
+        if *doc.tag_name(el) == *local_name {
+            return true;
+        }
+        // Nearly every element is an HTML one, whose name is never folded.
+        !el.ns().is_html() && local_name_matches_slow(doc, el, local_name)
     }
     #[inline(always)] fn has_namespace(&self, ns: &M5Namespace) -> bool {
         let Some(el) = self.doc().element(self.id) else { return false; };
@@ -1841,6 +1845,10 @@ impl<'a> selectors::Element for WaveNode<'a> {
     fn has_class(&self, search_name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
+        // Selectors ask this of every ancestor, and most elements have no class.
+        if el.class_len() == 0 {
+            return false;
+        }
         let classes = el.classes(&doc.attr_pool);
         match case_sensitivity {
             CaseSensitivity::CaseSensitive => classes.iter().any(|class| class == search_name),
@@ -2574,18 +2582,15 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         } else {
             paints_fixed_background(&old_styles) != paints_fixed_background(&data.styles)
         };
-        let first_line_changed = if no_pseudos {
-            false
+        // A first-line box exists only while the element has the style.
+        let (first_line_changed, first_line_appeared) = if no_pseudos {
+            (false, false)
         } else {
-            first_line_style_changed(
-                old_styles
-                    .pseudos
-                    .get(&PseudoElement::FirstLine)
-                    .map(|style| &**style),
-                data.styles
-                    .pseudos
-                    .get(&PseudoElement::FirstLine)
-                    .map(|style| &**style),
+            let old = old_styles.pseudos.get(&PseudoElement::FirstLine);
+            let new = data.styles.pseudos.get(&PseudoElement::FirstLine);
+            (
+                first_line_style_changed(old.map(|style| &**style), new.map(|style| &**style)),
+                old.is_some() != new.is_some(),
             )
         };
         let is_item = |style: Option<&ServoArc<ComputedValues>>| {
@@ -2627,7 +2632,8 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 .zip(&generated_styles(&data.styles))
                 .any(|(old, new)| pseudo_style_needs_rebuild(*old, *new))
         };
-        let construct_changed = box_changed || counters_changed || pseudo_changed;
+        let construct_changed =
+            box_changed || counters_changed || pseudo_changed || first_line_appeared;
         let fragment_changed = if !overflow_changed {
             false
         } else if no_pseudos {
@@ -3474,7 +3480,7 @@ fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
             root,
             selector_list,
             results,
-            MayUseInvalidation::No,
+            MayUseInvalidation::Yes,
         );
     });
 }

@@ -70,6 +70,26 @@ fn an_append_costs_the_same_in_a_longer_list() {
     }
 }
 
+/// The list looks again at its own style, as `:has()` is in front of the subject. If that stays
+/// the same, nothing in the list is laid out again.
+#[test]
+fn an_append_that_changes_no_style_leaves_the_list_laid_out() {
+    let css = "ul:has(> .on) b{color:red} ul:has(> .on){width:9px}";
+    let (mut doc, list) = list(css, 3);
+    doc.clear_all_layout_dirty();
+    append(&mut doc, list);
+    doc.settle_child_lists();
+    doc.resolve_styles();
+    assert!(!doc.is_layout_dirty(list));
+
+    let row = create(&mut doc, "li");
+    doc.set_attr(row, local_name!("class"), NamespaceId::None, None, "on");
+    assert!(doc.append_child(list, row));
+    doc.settle_child_lists();
+    doc.resolve_styles();
+    assert!(doc.is_layout_dirty(list));
+}
+
 /// These have to look at every sibling for the types, but only the last ones can match otherwise.
 /// The rows before them keep their styles.
 #[test]

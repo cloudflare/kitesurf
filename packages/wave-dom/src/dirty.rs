@@ -456,7 +456,9 @@ impl Document {
         if let Some(data) = self.stylo_data(node) {
             data.borrow_mut().hint.insert(hint);
         }
-        self.mark_node_dirty(node, true, true);
+        // The restyle marks the node for layout if its style turns out to be another one. Doing
+        // it here would lay out everything in the node again for each change in its child list.
+        self.mark_node_dirty(node, true, false);
     }
 
     pub(super) fn mark_child_list_change(

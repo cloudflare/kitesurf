@@ -50,17 +50,18 @@ impl Document {
                 old_media_data,
             )
         });
-        let origins_need_epoch = !origins.is_empty()
+        let flipped_rules = old_device
+            .as_ref()
+            .filter(|_| had_settled_styles)
+            .and_then(|old_device| self.flipped_rules(origins, &guard, old_device));
+        let origins_need_epoch = flipped_rules.is_none()
+            && !origins.is_empty()
             && self.origins_need_epoch(
                 origins,
                 &guard,
                 old_device.as_ref().expect("old device for origins"),
                 self.stylist.device(),
             );
-        let flipped_rules = old_device
-            .as_ref()
-            .filter(|_| had_settled_styles)
-            .and_then(|old_device| self.flipped_rules(origins, &guard, old_device));
         let mut shadow_rules_need_epoch = false;
         if self.has_shadow_roots() {
             let shadow_device = make_stylo_device(
@@ -123,7 +124,8 @@ impl Document {
             self.recascade_styles();
         }
         if origins_need_epoch || shadow_rules_need_epoch {
-            self.bump_style_epoch();
+            let page_wide = self.any_sheet_has_page_wide_rules();
+            self.note_rules(page_wide);
         }
         self.damage.insert(damage);
     }
@@ -289,6 +291,16 @@ impl Document {
         }
     }
 
+    /// Counts the style changes that layout cannot learn from the styles of the elements.
+    pub fn layout_style_epoch(&self) -> u32 {
+        self.layout_style_epoch
+    }
+
+    /// Count a rule change that layout learns from the styles of the elements.
+    pub(super) fn bump_style_epoch_ordinary(&mut self) {
+        self.style_epoch = self.style_epoch.wrapping_add(1);
+    }
+
     /// Return the monotonic epoch bumped on connected `<base href>` changes.
     #[inline]
     pub fn base_epoch(&self) -> u32 {
@@ -347,8 +359,28 @@ impl Document {
         };
         data.borrow_mut().hint.insert(hint);
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        self.mark_restyle_hint_path(node);
         self.damage.insert(Damage::STYLE | Damage::LAYOUT);
+    }
+
+    /// Mark `node` and the path to it dirty, through slots, for a hint that no selector can see.
+    /// Stylo's traversal goes into the subtree from the hint alone (`traversal.rs`
+    /// `element_needs_traversal` and `recalc_style_at` propagate `RESTYLE_DESCENDANTS`).
+    fn mark_restyle_hint_path(&mut self, node: NodeId) {
+        if self.links(node).is_none() || !self.is_in_document(node) {
+            return;
+        }
+        if let Some(&slot) = self.assigned_slot.get(&node) {
+            self.mark_slot_style_path_dirty(slot);
+        }
+        let mut ancestor = self.next_ancestor_for_dirty(node);
+        while let Some(id) = ancestor {
+            if let Some(&slot) = self.assigned_slot.get(&id) {
+                self.mark_slot_style_path_dirty(slot);
+            }
+            self.mark_node_dirty(id, true, false);
+            ancestor = self.next_ancestor_for_dirty(id);
+        }
     }
 
     /// Update the document quirks mode and propagate to Stylo.

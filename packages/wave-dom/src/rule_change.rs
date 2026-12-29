@@ -6,7 +6,7 @@
 //! a component first appears, and restyling the whole page for each costs a first layout.
 
 use std::borrow::Cow;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 
 use cssparser::{Delimiter, ParseError, Parser, SourceLocation, Token};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -23,6 +23,7 @@ use url::Url;
 use crate::attr_references::AttrReferences;
 use crate::linked_rules::SheetSource;
 use crate::selector_features::SelectorFeatures;
+use crate::sheets::has_page_wide_rules;
 use crate::text_buf::{TextBuffer, TextSpan};
 use crate::{AuthorSheetEntry, Document, NodeId, BOX_PSEUDOS};
 
@@ -101,9 +102,7 @@ impl RuleText<'_> {
     /// one seed collide under all. Two rules of a large sheet would share such a hash often enough
     /// for some page to keep the wrong one.
     fn hash(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.css.hash(&mut hasher);
-        hasher.finish()
+        foldhash::quality::FixedState::default().hash_one(self.css)
     }
 }
 
@@ -418,6 +417,8 @@ impl Document {
             return;
         }
         let guard = self.shared_lock.read();
+        let has_page_wide = has_page_wide_rules(&change.added, &guard)
+            || has_page_wide_rules(&change.removed, &guard);
         let rules = sheet.0.contents.read_with(&guard).rules.clone();
         drop(guard);
         self.clear_inline_style_cache();
@@ -427,6 +428,9 @@ impl Document {
         self.update_selector_features(change.index, change.added_features, &change.removed);
         self.report_changed_rules(&sheet, &change.added, &change.removed, is_local);
         self.restyle_for_rules(is_local);
+        if has_page_wide {
+            self.note_rules(true);
+        }
     }
 
     /// Added rules can only turn the flags of a sheet on, and need no look at the other rules. A

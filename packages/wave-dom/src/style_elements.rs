@@ -3,6 +3,7 @@ use crate::attr_references;
 use crate::css_compat;
 use crate::linked_rules;
 use crate::selector_features::SelectorFeatures;
+use crate::sheets::sheet_has_page_wide_rules;
 use crate::{
     AllowImportRules, Arc, AuthorSheetEntry, Damage, Document, DocumentStyleSheet,
     InlineStyleCache, KnownRules, NodeId, NodeKind, Origin, PreparsedStylesheet, Rc, RefCell,
@@ -182,7 +183,7 @@ impl Document {
         if !deferred.contains(&node) {
             deferred.push(node);
         }
-        self.restyle_for_new_sheet();
+        self.restyle_for_sheet(false, false);
     }
 
     fn placeholder_media_sheet(&self, media: Option<&str>, disabled: bool) -> ServoArc<Stylesheet> {
@@ -265,26 +266,34 @@ impl Document {
             && (self.containing_shadow_root_for(node).is_some() || self.is_connected_to_root(node))
     }
 
-    pub(super) fn restyle_for_new_sheet(&mut self) {
-        self.full_restyle_needed = true;
-        self.note_new_rules();
+    pub(super) fn note_rules(&mut self, page_wide: bool) {
+        if page_wide {
+            self.damage
+                .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::PAINT);
+            self.bump_style_epoch();
+        } else {
+            self.damage.insert(Damage::STYLE);
+            self.bump_style_epoch_ordinary();
+        }
     }
 
     /// All that changed rules of a shadow tree need. The next style resolution finds the tree by
     /// itself, and restyles only what they can match.
     pub(crate) fn note_new_rules(&mut self) {
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.bump_style_epoch();
+        let page_wide = self.any_sheet_has_page_wide_rules();
+        self.note_rules(page_wide);
     }
 
-    /// Restyle for rules that came or went. A resolution without any damage counts as a tick of an
-    /// animation, and those do not report which boxes the new styles need.
     pub(super) fn restyle_for_rules(&mut self, is_local: bool) {
-        if is_local {
+        self.restyle_for_sheet(is_local, false);
+    }
+
+    pub(super) fn restyle_for_sheet(&mut self, is_local: bool, page_wide: bool) {
+        if is_local && !page_wide {
             self.damage.insert(Damage::STYLE);
         } else {
-            self.restyle_for_new_sheet();
+            self.full_restyle_needed = true;
+            self.note_rules(page_wide);
         }
     }
 
@@ -373,7 +382,11 @@ impl Document {
         self.note_attr_references(references);
         self.trim_style_text(node);
         if let Some(shadow) = shadow {
+            let old_page_wide = self
+                .shadow_sheet(node)
+                .is_some_and(|(_, sheet)| sheet_has_page_wide_rules(&sheet.0));
             let replaced = self.remove_shadow_sheet_for_node(shadow, node);
+            let page_wide = old_page_wide || sheet_has_page_wide_rules(&sheet);
             let entry = AuthorSheetEntry {
                 sheet: sheet.clone(),
                 owner: Some(node),
@@ -389,10 +402,11 @@ impl Document {
             if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
                 self.set_element_has_stylesheet(node, true);
             }
-            self.restyle_for_rules(is_local);
+            self.restyle_for_sheet(is_local, page_wide);
             return;
         }
         self.remove_parsed_stylesheet(node);
+        let page_wide = sheet_has_page_wide_rules(&sheet);
         let entry = AuthorSheetEntry {
             sheet,
             owner: Some(node),
@@ -408,7 +422,7 @@ impl Document {
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_parsed_stylesheet(node, entry, insert_at);
-        self.restyle_for_rules(is_local);
+        self.restyle_for_sheet(is_local, page_wide);
     }
 
     // collect_element_text borrows only a single text child, buffered before parsing.
@@ -529,6 +543,14 @@ impl Document {
     }
 
     pub(super) fn remove_all_stylesheets_in_subtree(&mut self, root: NodeId) {
+        let has_children = self
+            .links(root)
+            .and_then(|links| links.first_child())
+            .is_some();
+        let has_shadow = self.element(root).and_then(|el| el.shadow_root()).is_some();
+        if !has_children && !has_shadow && !self.owns_stylesheet(root) {
+            return;
+        }
         let mut owners = Vec::new();
         self.any_stylesheet_owner(|owner| {
             if self.is_descendant_of(owner, root, true) && !owners.contains(&owner) {

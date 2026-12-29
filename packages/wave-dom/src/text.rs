@@ -89,6 +89,7 @@ impl Document {
         let old_is_empty = old_text.is_empty();
         let keeps_boxes = is_comment || (always_makes_box(old_text) && always_makes_box(text));
         let new_is_empty = text.is_empty();
+        let is_space_change = !is_comment && !old_is_empty && !new_is_empty;
         let in_place = parent.is_none_or(|parent| !is_style_element(self, parent));
         if !self.store_text(node, text, old_span, in_place) {
             return false;
@@ -103,7 +104,7 @@ impl Document {
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::TEXT);
         if let Some(parent) = parent {
-            if !keeps_boxes {
+            if !keeps_boxes && !(is_space_change && self.note_text_change(parent)) {
                 self.damage.insert(Damage::CONSTRUCT_BOX);
             }
             let state_changed = self.refresh_element_state(parent);
@@ -172,8 +173,9 @@ impl Document {
         self.keep_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::TEXT);
+        let is_space_change = !old_is_empty && !new_is_empty;
         if let Some(parent) = parent {
-            if !keeps_boxes {
+            if !keeps_boxes && !(is_space_change && self.note_text_change(parent)) {
                 self.damage.insert(Damage::CONSTRUCT_BOX);
             }
             let state_changed = self.refresh_element_state(parent);
@@ -208,7 +210,7 @@ impl Document {
 
     /// Whether the nearest element with a style, from `node` upwards, has `display: none`. What is
     /// inside such an element has no style of its own.
-    pub(super) fn is_hidden(&self, node: NodeId) -> bool {
+    pub fn is_hidden(&self, node: NodeId) -> bool {
         let parent = |&id: &NodeId| self.links(id)?.parent;
         let is_none = |style: &style::properties::ComputedValues| style.get_box().display.is_none();
         std::iter::successors(Some(node), parent)

@@ -122,11 +122,11 @@ impl Document {
 
     pub(super) fn subtract_connected_styles(&mut self, node: NodeId) {
         let live = self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements);
-        if live == 0 || !self.is_node_connected(node) {
+        if live == 0 {
             return;
         }
         let count = self.subtree_style_count(node);
-        if count == 0 {
+        if count == 0 || !self.is_node_connected(node) {
             return;
         }
         if let Some(rare) = self.rare_doc.as_mut() {

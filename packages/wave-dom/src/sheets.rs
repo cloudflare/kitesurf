@@ -22,6 +22,18 @@ use style_traits::{CssWriter, ParsingMode};
 #[cfg(test)]
 use crate::SHEET_PARSES;
 
+pub(super) fn has_page_wide_rules(rules: &[CssRule], guard: &SharedRwLockReadGuard) -> bool {
+    rules.iter().any(|rule| match rule {
+        CssRule::CounterStyle(_) | CssRule::FontFace(_) | CssRule::Property(_) => true,
+        _ => has_page_wide_rules(rule.children(guard), guard),
+    })
+}
+
+pub(super) fn sheet_has_page_wide_rules(sheet: &Stylesheet) -> bool {
+    let guard = sheet.shared_lock.read();
+    has_page_wide_rules(sheet.contents.read_with(&guard).rules(&guard), &guard)
+}
+
 impl Document {
     /// Parse an author stylesheet for a link before a document attaches it.
     pub fn preparse_external_stylesheet(
@@ -212,6 +224,7 @@ impl Document {
         self.stylist
             .append_stylesheet(DocumentStyleSheet(arc.clone()), &guard);
         drop(guard);
+        let page_wide = sheet_has_page_wide_rules(&arc);
         self.author_stylesheets.push(AuthorSheetEntry {
             sheet: arc,
             owner: None,
@@ -223,10 +236,7 @@ impl Document {
             load: 0,
         });
         self.recompute_selector_features();
-        self.full_restyle_needed = true;
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.bump_style_epoch();
+        self.restyle_for_sheet(false, page_wide);
     }
 
     /// Iterate over the document's author stylesheets in cascade order. Call it only after
@@ -264,6 +274,20 @@ impl Document {
         (0..self.shadows.len() as u32)
             .filter_map(|index| self.shadows.get(index))
             .any(|shadow| !shadow.cascade_data.extra_data().counter_styles.is_empty())
+    }
+
+    pub(super) fn any_sheet_has_page_wide_rules(&self) -> bool {
+        self.author_stylesheets
+            .iter()
+            .any(|entry| sheet_has_page_wide_rules(&entry.sheet))
+            || (0..self.shadows.len() as u32)
+                .filter_map(|index| self.shadows.get(index))
+                .any(|shadow| {
+                    shadow
+                        .author_stylesheets
+                        .iter()
+                        .any(|sheet| sheet_has_page_wide_rules(&sheet.0))
+                })
     }
 
     /// The tree with the author rule that `name` means in `scope`: that tree itself, or the nearest
@@ -379,6 +403,7 @@ impl Document {
             return self.set_shadow_sheet_disabled(node, disabled);
         };
         let is_local = self.is_local_sheet(&self.author_stylesheets[index]);
+        let page_wide = sheet_has_page_wide_rules(&self.author_stylesheets[index].sheet);
         let entry = &mut self.author_stylesheets[index];
         if entry.disabled == disabled {
             return true;
@@ -390,7 +415,7 @@ impl Document {
             | style::stylesheets::OriginSet::ORIGIN_USER_AGENT;
         self.stylist.force_stylesheet_origins_dirty(origins);
         self.full_restyle_needed = true;
-        self.restyle_for_rules(is_local);
+        self.restyle_for_sheet(is_local, page_wide);
         true
     }
 
@@ -418,6 +443,7 @@ impl Document {
             rule_texts,
             load: 0,
         };
+        let page_wide = sheet_has_page_wide_rules(&entry.sheet);
         let is_local = !arrival.disabled
             && !arrival.replaced
             && media.is_none()
@@ -428,11 +454,11 @@ impl Document {
             if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
                 self.set_element_has_stylesheet(node, true);
             }
-            self.restyle_for_rules(is_local);
+            self.restyle_for_sheet(is_local, page_wide);
             return true;
         }
         self.insert_parsed_stylesheet(node, entry, index);
-        self.restyle_for_rules(is_local);
+        self.restyle_for_sheet(is_local, page_wide);
         true
     }
 
@@ -508,6 +534,7 @@ impl Document {
         self.note_attr_references(references);
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
+        let page_wide = sheet_has_page_wide_rules(&sheet);
         let sheet = DocumentStyleSheet(sheet);
         let guard = self.shared_lock.read();
         if let Some(data) = self.shadows.get_mut(payload) {
@@ -518,7 +545,7 @@ impl Document {
         }
         drop(guard);
         self.note_shadow_features(shadow_root, None, features);
-        self.note_new_rules();
+        self.note_rules(page_wide);
     }
 
     /// Add an owner-tagged stylesheet (for a `<link>` element).
@@ -582,6 +609,7 @@ impl Document {
             rule_texts: preparsed.rule_texts.clone(),
             load: 0,
         };
+        let page_wide = sheet_has_page_wide_rules(&entry.sheet);
         let is_local = !is_disabled && !replaced && media.is_none() && self.is_local_sheet(&entry);
         if let Some(shadow) = self.containing_shadow_root_for(node) {
             entry.sheet.set_disabled(is_disabled);
@@ -589,14 +617,14 @@ impl Document {
             if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
                 self.set_element_has_stylesheet(node, true);
             }
-            self.restyle_for_rules(is_local);
+            self.restyle_for_sheet(is_local, page_wide);
             return true;
         }
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_parsed_stylesheet(node, entry, insert_at);
-        self.restyle_for_rules(is_local);
+        self.restyle_for_sheet(is_local, page_wide);
         let rare = self.rare_doc_mut();
         rare.linked_loads = rare.linked_loads.wrapping_add(1).max(1);
         let load = rare.linked_loads;
@@ -638,12 +666,13 @@ impl Document {
             rule_texts: None,
             load: old.load,
         };
+        let page_wide = sheet_has_page_wide_rules(&entry.sheet);
         self.remove_stylesheet_for_node(node);
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_parsed_stylesheet(node, entry, insert_at);
-        self.restyle_for_new_sheet();
+        self.restyle_for_sheet(false, page_wide);
         true
     }
 
@@ -668,11 +697,12 @@ impl Document {
         });
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
+        let page_wide = sheet_has_page_wide_rules(&old.0) || sheet_has_page_wide_rules(&sheet);
         self.remove_shadow_sheet_for_node(shadow, node);
         if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
             self.set_element_has_stylesheet(node, true);
         }
-        self.restyle_for_new_sheet();
+        self.restyle_for_sheet(false, page_wide);
         true
     }
 
@@ -746,6 +776,7 @@ impl Document {
         }
         let mut removed = false;
         let mut removed_shadow = false;
+        let mut removed_page_wide = false;
         let mut is_local = true;
         let guard = self.shared_lock.read();
         let mut index = 0;
@@ -753,6 +784,7 @@ impl Document {
             if self.author_stylesheets[index].owner == Some(node) {
                 let entry = self.author_stylesheets.remove(index);
                 is_local &= self.is_local_sheet(&entry);
+                removed_page_wide |= sheet_has_page_wide_rules(&entry.sheet);
                 self.stylist
                     .remove_stylesheet(DocumentStyleSheet(entry.sheet), &guard);
                 removed = true;
@@ -771,6 +803,7 @@ impl Document {
             while pos < data.sheet_owners.len() {
                 if data.sheet_owners[pos].0 == Some(node) {
                     let (_, sheet) = data.sheet_owners.remove(pos);
+                    removed_page_wide |= sheet_has_page_wide_rules(&sheet.0);
                     data.author_stylesheets
                         .remove_stylesheet(None, &custom_media, sheet, &guard);
                     data.author_styles_dirty = true;
@@ -789,10 +822,10 @@ impl Document {
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);
             self.damage.insert(Damage::STYLE);
-            if removed_shadow || !is_local {
-                self.damage
-                    .insert(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-                self.bump_style_epoch();
+            if removed_page_wide {
+                self.note_rules(true);
+            } else if removed_shadow || !is_local {
+                self.bump_style_epoch_ordinary();
             }
         }
         removed
