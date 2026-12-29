@@ -6921,14 +6921,24 @@ mod tests {
         ));
         assert!(longhand_accepts(PropertyId::RowGap, "normal", &limits));
         assert!(longhand_accepts(PropertyId::OutlineStyle, "auto", &limits));
-        assert!(longhand_accepts(
+        assert!(!longhand_accepts(
             PropertyId::TextAlign,
             "match-parent",
+            &limits
+        ));
+        assert!(!longhand_accepts(
+            PropertyId::TextAlign,
+            "justify-all",
             &limits
         ));
         assert!(longhand_accepts(
             PropertyId::TextAlign,
             "-webkit-match-parent",
+            &limits
+        ));
+        assert!(!longhand_accepts(
+            PropertyId::TextAlignLast,
+            "match-parent",
             &limits
         ));
         assert!(longhand_accepts(

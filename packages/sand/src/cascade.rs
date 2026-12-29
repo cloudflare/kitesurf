@@ -6275,9 +6275,9 @@ mod tests {
             computed(&styles, c).text_align
         };
         let start = "text-align:start";
-        let mp = "text-align:match-parent";
+        let mp = "text-align:-webkit-match-parent";
         let rtl_parent = "direction:rtl;text-align:start";
-        let rtl_child = "direction:rtl;text-align:match-parent";
+        let rtl_child = "direction:rtl;text-align:-webkit-match-parent";
         assert_eq!(child(start, mp), TextAlign::Left);
         assert_eq!(child(rtl_parent, mp), TextAlign::Right);
         assert_eq!(child("text-align:end", mp), TextAlign::Right);
@@ -6287,12 +6287,24 @@ mod tests {
             child(start, "text-align:inherit;text-align:-webkit-match-parent"),
             TextAlign::Left
         );
+        assert_eq!(child(start, "text-align:match-parent"), TextAlign::Start);
         let html = element(&mut dom, root, "html", &[("style", rtl_child)]);
-        let justify = "text-align:justify-all";
-        let j = element(&mut dom, root, "div", &[("style", justify)]);
+        let justify = element(
+            &mut dom,
+            root,
+            "div",
+            &[("style", "text-align:justify-all")],
+        );
+        let auto = element(
+            &mut dom,
+            root,
+            "div",
+            &[("style", "text-align:-webkit-auto")],
+        );
         let styles = resolve(&dom, "", &[]);
         assert_eq!(computed(&styles, html).text_align, TextAlign::Start);
-        assert_eq!(computed(&styles, j).text_align, TextAlign::Justify);
+        assert_eq!(computed(&styles, justify).text_align, TextAlign::Start);
+        assert_eq!(computed(&styles, auto).text_align, TextAlign::Start);
     }
 
     #[test]

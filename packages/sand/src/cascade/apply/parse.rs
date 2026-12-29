@@ -562,10 +562,7 @@ pub(super) fn parse_clear(v: &str, direction: Direction) -> Option<ClearSide> {
     }
     parse_clear_physical(trimmed)
 }
-const TEXT_ALIGN_ALIASES: &[(&str, TextAlign)] = &[
-    ("-webkit-auto", TextAlign::Start),
-    ("justify-all", TextAlign::Justify),
-];
+const TEXT_ALIGN_ALIASES: &[(&str, TextAlign)] = &[("-webkit-auto", TextAlign::Start)];
 const TEXT_ALIGN_KEYWORDS: &[(&str, TextAlign)] = &[
     ("start", TextAlign::Start),
     ("end", TextAlign::End),
@@ -588,7 +585,7 @@ pub(super) fn is_internal_center(v: &str) -> bool {
 }
 
 pub(super) fn is_match_parent(v: &str) -> bool {
-    crate::ascii::eq_ci_any(v.trim_ascii(), &["match-parent", "-webkit-match-parent"])
+    crate::ascii::eq_ci(v.trim_ascii(), "-webkit-match-parent")
 }
 
 #[inline(never)]
@@ -2249,7 +2246,11 @@ mod tests {
             parse_text_align_keyword("-webkit-center"),
             Some(TextAlign::WebkitCenter)
         );
+        assert_eq!(parse_text_align("match-parent"), None);
+        assert_eq!(parse_text_align("justify-all"), None);
+        assert_eq!(parse_text_align("-webkit-auto"), Some(TextAlign::Start));
         assert!(is_match_parent("-webkit-match-parent"));
+        assert!(!is_match_parent("match-parent"));
         let mut pool = StylePool::new();
         assert_eq!(
             parse_length_pct(

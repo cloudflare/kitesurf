@@ -54,14 +54,7 @@ pub static ROWS: &[ExtRow] = rows! {
     };
     ScrollBehavior => "auto", Syntax::Keywords(&["auto", "smooth"]);
     TextAlignLast => "auto", Syntax::Keywords(&[
-        "auto",
-        "start",
-        "end",
-        "left",
-        "right",
-        "center",
-        "justify",
-        "match-parent",
+        "auto", "start", "end", "left", "right", "center", "justify",
     ]);
     TransformStyle => "flat", Syntax::Keywords(&["flat", "preserve-3d"]);
     UserSelect => "auto", Syntax::Keywords(&["auto", "text", "none", "contain", "all"]);
