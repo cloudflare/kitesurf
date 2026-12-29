@@ -9,6 +9,7 @@ import { getInternalState } from "./internal-state.js";
 import { ksEventCtors, ksGlobal, ksGlobalByKey, state } from "./state.ts";
 import { pushException } from "./exception-buffer.ts";
 import type { DomRect as Rect } from "./types.ts";
+import { nativeDateNow } from "./internals.ts";
 
 const MIN_VISIBILITY_DELAY_MS = 100;
 
@@ -380,7 +381,7 @@ function entryFor(
   const fallback = (): EntryData | null =>
     resolve
       ? {
-          time: Number(ksGlobal.performance?.now?.()) || Date.now(),
+          time: Number(ksGlobal.performance?.now?.()) || nativeDateNow(),
           target,
           rootBounds: rootBounds(observer, win),
           boundingClientRect: zeroRect(),
@@ -412,7 +413,7 @@ function entryFor(
     if (!geometry?.target || !geometry.intersectionRect) return fallback();
     const intersectionRatio = Number(geometry.intersectionRatio) || 0;
     return {
-      time: Number(ksGlobal.performance?.now?.()) || Date.now(),
+      time: Number(ksGlobal.performance?.now?.()) || nativeDateNow(),
       target,
       rootBounds: geometry.rootBounds,
       boundingClientRect: geometry.target,
@@ -471,7 +472,7 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
     return;
   }
   if (kind === "layout") return;
-  const now = Date.now();
+  const now = nativeDateNow();
   if (now - lastForcedAt < forcedBackoffMs) {
     stats.skipped++;
     return;

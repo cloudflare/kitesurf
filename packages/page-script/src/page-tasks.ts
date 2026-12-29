@@ -17,6 +17,7 @@ import {
   recheckIntersectionObservers,
 } from "./intersection-observer.ts";
 import { ks_bridge_ever_minted, ks_run_page_jobs } from "./wasm-glue.js";
+import { nativeApply } from "./native-http.ts";
 import {
   drainSettleMicrotasks,
   isEngineScheduling,
@@ -25,14 +26,14 @@ import {
   nativeSleep,
   yieldToPageTasks,
 } from "./native-scheduling.ts";
-import { ksInternals } from "./internals.ts";
+import { ksInternals, nativeDateNow } from "./internals.ts";
 import { ksGlobal, state } from "./state.ts";
 import type { ShimWindow } from "./types.ts";
 
 const nativeTimerNow =
   typeof ksGlobal.performance?.now === "function"
     ? ksGlobal.performance.now.bind(ksGlobal.performance)
-    : ksGlobal.Date.now.bind(ksGlobal.Date);
+    : nativeDateNow;
 // The origin nativeTimerNow counts from, in epoch ms; 0 when it falls back to Date.now.
 const nativeTimeOrigin =
   typeof ksGlobal.performance?.now === "function" &&
@@ -64,7 +65,7 @@ export function beginRafDriverTurn(intervalMs: number): void {
     RAF_DRIVER_MAX_INTERVAL_MS,
     Math.max(RAF_FRAME_MS, intervalMs | 0),
   );
-  rafDriverPumpAt = Date.now();
+  rafDriverPumpAt = nativeDateNow();
   rafDriverTurn = true;
 }
 
@@ -73,7 +74,7 @@ export function endRafDriverTurn(): void {
 }
 
 function rafDriven(): boolean {
-  return Date.now() - rafDriverPumpAt < rafDriverIntervalMs * RAF_DRIVER_GRACE;
+  return nativeDateNow() - rafDriverPumpAt < rafDriverIntervalMs * RAF_DRIVER_GRACE;
 }
 
 function rafBackstopMs(): number {
@@ -92,13 +93,13 @@ function scheduleRafBackstop(): void {
   if (rafQueue.size === 0) return;
   const delay = Math.max(rafBackstopMs(), lastPumpMs * 2);
   if (rafTimer !== null) {
-    if (Date.now() - rafArmedAt <= delay + RAF_BACKSTOP_STALE_MS) return;
+    if (nativeDateNow() - rafArmedAt <= delay + RAF_BACKSTOP_STALE_MS) return;
     try {
       (engineClearTimeout ?? clearTimeout)(rafTimer);
     } catch {}
     rafTimer = null;
   }
-  rafArmedAt = Date.now();
+  rafArmedAt = nativeDateNow();
   rafTimer = (engineSetTimeout ?? setTimeout)(() => {
     rafTimer = null;
     pumpAnimationFrames(activeTimerDeadline);
@@ -131,7 +132,7 @@ function publishAnimationFrameTime(frameTimeMs: number): void {
 export function pumpAnimationFrames(deadlineMs?: number): number {
   if (pageTasksPaused()) return 0;
   if (rafQueue.size === 0) return 0;
-  if ((rafDriven() && !rafDriverTurn) || Date.now() < rafFrameDueAt()) {
+  if ((rafDriven() && !rafDriverTurn) || nativeDateNow() < rafFrameDueAt()) {
     scheduleRafBackstop();
     return 0;
   }
@@ -147,7 +148,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     } catch {}
     rafTimer = null;
   }
-  const pumpStartedAt = Date.now();
+  const pumpStartedAt = nativeDateNow();
   const deadline = deadlineMs ?? pumpStartedAt + RAF_PUMP_BUDGET_MS;
   // The clock captured at load: a page that replaces performance.now must not move frame time.
   const frameTimestamp = nativeTimerNow();
@@ -159,7 +160,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
   let callbacksRun = 0;
   let stoppedByDeadline = false;
   for (let index = 0; index < frameCallbackIds.length; index++) {
-    if (Date.now() >= deadline) {
+    if (nativeDateNow() >= deadline) {
       stoppedByDeadline = true;
       break;
     }
@@ -181,7 +182,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
   if (!stoppedByDeadline) {
     const nextFromStart = pumpStartedAt + RAF_FRAME_MS - RAF_FRAME_SLACK_MS;
     const nextSelfFrame = pumpStartedAt + RAF_FRAME_MS;
-    const frameEndedAt = Date.now();
+    const frameEndedAt = nativeDateNow();
     rafBatchDueAt = frameEndedAt < nextFromStart ? nextFromStart : frameEndedAt + RAF_FRAME_MS;
     // Keep jitter slack for external frame drivers only; self-driven rAF stays on the 16ms cadence.
     if (rafQueue.size > 0) {
@@ -189,7 +190,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     }
   }
   recheckIntersectionObservers("frame");
-  lastPumpMs = Date.now() - pumpStartedAt;
+  lastPumpMs = nativeDateNow() - pumpStartedAt;
   scheduleRafBackstop();
   return callbacksRun;
 }
@@ -541,7 +542,7 @@ export function pumpDueTimers(
   if (pageTasksPaused()) return 0;
   if (timerWheel.size === 0 || !nativeTimerFunctions) return 0;
   if (maxRunCount !== undefined && maxRunCount <= 0) return 0;
-  if (deadlineMs !== undefined && Date.now() >= deadlineMs) return 0;
+  if (deadlineMs !== undefined && nativeDateNow() >= deadlineMs) return 0;
   const currentTimeMs = Math.max(nativeTimerNow(), wakeDueMs);
   const timerEntry = nextTimerWheelEntry();
   if (!timerEntry) return 0;
@@ -564,9 +565,11 @@ export function pumpDueTimers(
   const shouldRun = !state.scriptExecutionDisabled || timerEntry.internal;
   try {
     if (shouldRun) {
-      timerEntry.callback.call(globalThis, ...timerEntry.callbackArgs);
+      nativeApply(timerEntry.callback, globalThis, timerEntry.callbackArgs);
     }
   } catch (error) {
+    // The engine's own timers must not hand their errors to the page's onerror.
+    if (!timerEntry.internal) ksInternals.reportException?.(error);
     try {
       console.error("[kitesurf] pumped timer threw:", error);
     } catch {}
@@ -627,7 +630,7 @@ function armPortTaskWake(): void {
   portTaskWake = st(() => {
     portTaskWake = PORT_WAKE_PENDING;
     const pump = (async () => {
-      const deadline = Date.now() + PORT_WAKE_BUDGET_MS;
+      const deadline = nativeDateNow() + PORT_WAKE_BUDGET_MS;
       try {
         while (portTasks.length > 0 && pumpPageTask(deadline) > 0) {
           await drainSettleMicrotasks();
@@ -675,7 +678,7 @@ let portTaskTurn = false;
 
 export function pumpPageTask(deadlineMs?: number): number {
   if (pageTasksPaused()) return 0;
-  if (deadlineMs !== undefined && Date.now() >= deadlineMs) return 0;
+  if (deadlineMs !== undefined && nativeDateNow() >= deadlineMs) return 0;
   const portFirst = portTasks.length > 0 && portTaskTurn;
   portTaskTurn = !portTaskTurn;
   if (portFirst && runPortTask()) return 1;
@@ -815,7 +818,7 @@ export function installPageTaskGlobals(
       rafQueue.set(id, callback);
       if (state.scriptExecutionDisabled) rafQueuedWhileDisabled.add(id);
       if (wasQueueEmpty) {
-        rafNextFrameAt = Date.now() + RAF_FRAME_MS;
+        rafNextFrameAt = nativeDateNow() + RAF_FRAME_MS;
         notePaintWake();
       }
       scheduleRafBackstop();
@@ -931,7 +934,7 @@ export async function pumpDuePageTasks(): Promise<PageTaskPumpResult> {
   if (pageTaskPumpInFlight) return pageTaskPumpInFlight;
 
   const pumpPromise = (async () => {
-    const pumpStartedAt = Date.now();
+    const pumpStartedAt = nativeDateNow();
     const deadlineMs = pumpStartedAt + PUMP_BUDGET_MS;
     let tasksPumped = 0;
     let nextRafDelayMs: number | undefined;
@@ -943,22 +946,22 @@ export async function pumpDuePageTasks(): Promise<PageTaskPumpResult> {
         if (pageTasksPumped === 0) break;
         tasksPumped += pageTasksPumped;
         await drainSettleMicrotasks();
-        if (Date.now() >= deadlineMs || ++timerTurns >= MAX_PUMP_TIMER_TURNS) break;
+        if (nativeDateNow() >= deadlineMs || ++timerTurns >= MAX_PUMP_TIMER_TURNS) break;
       }
-      if (Date.now() < deadlineMs) {
+      if (nativeDateNow() < deadlineMs) {
         const framesPumped = pumpAnimationFrames(deadlineMs);
         const frameDueAt = rafFrameDueAt();
         tasksPumped += framesPumped;
         await null;
         if (framesPumped === 0 && rafQueue.size > 0) {
-          const remainingMs = frameDueAt - Date.now();
+          const remainingMs = frameDueAt - nativeDateNow();
           if (remainingMs > 0) nextRafDelayMs = remainingMs;
         }
       }
     } catch {
       tasksPumped = -2;
     }
-    return { pumped: tasksPumped, pumpMs: Date.now() - pumpStartedAt, nextRafDelayMs };
+    return { pumped: tasksPumped, pumpMs: nativeDateNow() - pumpStartedAt, nextRafDelayMs };
   })();
   pageTaskPumpInFlight = pumpPromise;
   try {

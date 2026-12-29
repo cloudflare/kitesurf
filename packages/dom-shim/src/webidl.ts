@@ -38,7 +38,7 @@ const FINALIZED_NAME = Symbol("ks-finalized-name");
 const isProtoOf = Object.prototype.isPrototypeOf;
 const hasOwn = Object.prototype.hasOwnProperty;
 
-function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) => boolean {
+export function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) => boolean {
   // isPrototypeOf answers false for a primitive, so `v != null` keeps
   // the result and gives the call its Object.
   if (!duck) return (v) => v != null && isProtoOf.call(proto, v);
@@ -52,7 +52,7 @@ function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) 
 
 export const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true } as const;
 
-function brandWrapOp(
+export function brandWrapOp(
   fn: Function,
   required: number | undefined,
   check: (v: unknown) => boolean,
@@ -94,7 +94,7 @@ function brandWrapOp(
   return wrapped;
 }
 
-function brandWrapAccessor(
+export function brandWrapAccessor(
   fn: Function,
   name: string,
   check: (v: unknown) => boolean,

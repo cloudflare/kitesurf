@@ -18,20 +18,11 @@ const DURATION_MS = Number(argVal("--duration", "10")) * 1000;
 const HZ = Number(argVal("--hz", "30"));
 const JSON_OUT = argVal("--json", null);
 const SKIP_DOOM = args.includes("--skip-doom");
-const CANVAS_PUSH_MS = Number(argVal("--canvas-push-ms", "0")) | 0;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function doomSetup(page) {
   await sleep(3000);
-  if (CANVAS_PUSH_MS > 0) {
-    await page
-      .evaluate((ms) => {
-        globalThis[Symbol.for("kitesurf.internals")].canvasPushMs = ms;
-      }, CANVAS_PUSH_MS)
-      .catch(() => {});
-    console.log(`  [doom] canvas push interval override: ${CANVAS_PUSH_MS}ms`);
-  }
   const clicked = await page
     .evaluate(() => {
       const el =

@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import type Protocol from "devtools-protocol";
+import { getTracker } from "./network-events-registry.ts";
 
 export type HeaderEntry = Protocol.Fetch.HeaderEntry;
 
@@ -63,6 +64,7 @@ interface SharedParking {
 
 /** One CDP session's Fetch interception, as Chrome keeps it per session. */
 export interface FetchInterceptionState {
+  connectionId: string;
   patterns: CompiledPattern[];
   emit: (params: Protocol.Fetch.RequestPausedEvent) => void;
   parked: Map<string, ParkedRequest>;
@@ -108,8 +110,11 @@ export function ensureInterception(
   let st = conn.sessions.get(key);
   if (!st) {
     st = {
+      connectionId,
       patterns: [],
-      emit: () => {},
+      emit: () => {
+        throw new Error("Fetch.enable has not configured an emit");
+      },
       parked: new Map(),
       pendingEmits: [],
       scope,
@@ -304,7 +309,7 @@ export function registerParked(
   const entry: ParkedRequest = { interceptionId, frameId: info.frameId };
   st.parked.set(interceptionId, entry);
   shared.parked.set(interceptionId, { st, entry });
-  st.pendingEmits.push({
+  const event: Protocol.Fetch.RequestPausedEvent = {
     requestId: interceptionId,
     request: {
       url: info.url,
@@ -317,9 +322,15 @@ export function registerParked(
     frameId: info.frameId,
     resourceType: info.resourceType as Protocol.Network.ResourceType,
     networkId: info.networkId,
-  });
-  if (st.pendingEmits.length > MAX_PENDING_EMITS) {
-    st.pendingEmits.splice(0, st.pendingEmits.length - MAX_PENDING_EMITS);
+  };
+  getTracker(st.connectionId)?.drain();
+  try {
+    st.emit(event);
+  } catch {
+    st.pendingEmits.push(event);
+    if (st.pendingEmits.length > MAX_PENDING_EMITS) {
+      st.pendingEmits.splice(0, st.pendingEmits.length - MAX_PENDING_EMITS);
+    }
   }
   return entry;
 }

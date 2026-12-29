@@ -25,7 +25,11 @@ js_library(
         ":node_modules/@opentelemetry/api",
         ":node_modules/webmcp-types",
     ],
-    visibility = ["//packages/engine/test/e2e:__pkg__"],
+    visibility = [
+        "//packages/engine/test/e2e:__pkg__",
+        "//packages/page-script:__pkg__",
+        "//packages/worker-script:__pkg__",
+    ],
 )
 
 js_library(
@@ -40,13 +44,29 @@ js_library(
     visibility = ["//scripts:__pkg__"],
 )
 
+js_library(
+    name = "minify",
+    srcs = ["scripts/minify.mjs"],
+    visibility = [
+        "//packages/page-script:__pkg__",
+        "//packages/worker-script:__pkg__",
+        "//scripts:__pkg__",
+    ],
+    deps = [
+        ":node_modules/vite",
+        "//scripts:captured_builtins",
+    ],
+)
+
 js_binary(
     name = "build_tool",
     data = [
         "scripts/editing-implementation.mjs",
-        ":node_modules/esbuild",
+        ":minify",
         ":node_modules/vite",
+        "//scripts:captured_builtins",
         "//scripts:declaration_twin_guard",
+        "//scripts:own_collections",
     ],
     entry_point = "scripts/build.mjs",
 )

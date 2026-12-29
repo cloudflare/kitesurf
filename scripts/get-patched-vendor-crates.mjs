@@ -37,16 +37,11 @@ const CRATES = [
   { name: "stylo", version: "0.25.0" },
   { name: "selectors", version: "0.43.0" },
   { name: "string_cache", version: "0.11.0" },
-  { name: "boa_ast", version: "0.22.0" },
-  { name: "boa_interner", version: "0.22.0" },
-  { name: "boa_gc", version: "0.22.0" },
-  { name: "boa_engine", version: "0.22.0" },
-  { name: "boa_parser", version: "0.22.0" },
-  { name: "boa_string", version: "0.22.0" },
   { name: "usvg", version: "0.51.0" },
   { name: "vello_common", version: "0.5.0" },
   { name: "vello_cpu", version: "0.5.0" },
   { name: "ratatui-image", version: "8.1.1" },
+  { name: "regress", version: "0.12.0" },
   { name: "jpeg-encoder", version: "0.7.0" },
   { name: "html5ever", version: "0.40.1" },
   { name: "cssparser", version: "0.38.0" },
@@ -54,6 +49,7 @@ const CRATES = [
   { name: "wasm-bindgen-macro-support", version: "0.2.130" },
   { name: "wasm-bindgen-cli-support", version: "0.2.130" },
   { name: "js-sys", version: "0.3.107" },
+  { name: "futures-util", version: "0.3.32" },
 ];
 
 // Keep generated nested-repo commits independent of user/global Git configuration.

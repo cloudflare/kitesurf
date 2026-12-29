@@ -9,3 +9,5 @@
 import { getInternals } from "./internal-state.js";
 
 export const ksInternals = getInternals();
+
+export { nativeDateNow } from "./native-scheduling.ts";

@@ -2,7 +2,21 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Scans classic scripts for top-level declarations used by the Boa globalizer.
+// Scans classic scripts for top-level declarations used by the Wind globalizer.
+
+import {
+  arrayPop,
+  arrayPush,
+  jsonStringify,
+  NativeSet,
+  regExpExec,
+  setAdd,
+  setHas,
+  stringCharAt,
+  stringCharCodeAt,
+  stringIndexOf,
+  stringSlice,
+} from "./intrinsics.ts";
 
 export interface TopLevelDeclScan {
   names: string[];
@@ -26,14 +40,76 @@ export interface TopLevelDeclScan {
 }
 
 type TopLevelKeyword = "var" | "let" | "const" | "function" | "class";
+type Quote = '"' | "'" | "`";
+
+// A page can bring megabytes of script. These jump over text in one native step where the scan
+// has nothing to look at.
+const WORD_RUN = /[\w$]+/y;
+const NESTED_RUN = /[^"'`/{}()[\]]+/y;
+const INITIALIZER_RUN = /[^"'`/{}()[\],;\n]+/y;
+const STRING_RUNS: Record<Quote, RegExp> = {
+  '"': /[^"\\]+/y,
+  "'": /[^'\\]+/y,
+  "`": /[^`\\]+/y,
+};
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+const WHITESPACE_CHAR = /\s/;
+const WORD_CHAR = /[\w$]/;
+const LOWERCASE_LETTER = /[a-z]/;
+const DIGIT_START = /^\d/;
+const IDENTIFIER_PATTERN = /[a-zA-Z_$][\w$]*/y;
+const CONTINUES_EXPRESSION_PATTERN = /^(?:in|instanceof)(?![\w$])/;
+const REGEX_CONTEXT_CHARS = "([.+-*/%,?=<>&|^`";
+// Words after which a `function` or `class` keyword is an operand, or the body of a
+// braceless `do` or `else`, not a statement of its own.
+const REGEX_AFTER_WORD = new NativeSet([
+  "return",
+  "typeof",
+  "instanceof",
+  "in",
+  "new",
+  "delete",
+  "void",
+  "throw",
+  "case",
+  "do",
+  "else",
+]);
+const OPERAND_AFTER_WORD = new NativeSet([...REGEX_AFTER_WORD, "await", "yield", "extends", "of"]);
+const CONTROL_HEAD_WORDS = new NativeSet(["if", "while", "for", "with"]);
+
+function isWhitespaceAt(source: string, index: number): boolean {
+  return regExpExec(WHITESPACE_CHAR, stringCharAt(source, index)) !== null;
+}
+
+function isWordChar(character: string): boolean {
+  return regExpExec(WORD_CHAR, character) !== null;
+}
+
+/** The index after the text that `run` matches at `start`, or `start` without a match. */
+function runEnd(run: RegExp, source: string, start: number): number {
+  run.lastIndex = start;
+  return regExpExec(run, source) !== null ? run.lastIndex : start;
+}
+
+/** The index after the string that opened before `start`, or the end of an unclosed one. */
+function stringEnd(source: string, start: number, quote: Quote): number {
+  let position = start;
+  while (position < source.length) {
+    position = runEnd(STRING_RUNS[quote], source, position);
+    if (source[position] === quote) return position + 1;
+    if (source[position] === "\\") position += 2;
+  }
+  return position;
+}
 
 // This bounded scan recognizes common top-level declarations; it is not a JavaScript parser.
 export function extractTopLevelDecls(source: string): TopLevelDeclScan {
   const names: string[] = [];
-  const seen = new Set<string>();
+  const seen = new NativeSet<string>();
   const varSites: number[] = [];
   const varNames: string[] = [];
-  const varSeen = new Set<string>();
+  const varSeen = new NativeSet<string>();
   const varSiteNames: string[][] = [];
   const lexicalSites: number[] = [];
   const lexicalNames: string[] = [];
@@ -48,10 +124,6 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
   let parenDepth = 0;
   let bracketDepth = 0;
   let unreliable = false;
-  let stringDelimiter: "" | '"' | "'" | "`" = "";
-  let inLineComment = false;
-  let inBlockComment = false;
-  const identifierPattern = /[a-zA-Z_$][\w$]*/y;
   const ASCII_LOWERCASE_START_CHAR_CODE = 0x61;
   const ASCII_LOWERCASE_END_CHAR_CODE = 0x7a;
   const ASCII_UPPERCASE_START_CHAR_CODE = 0x41;
@@ -66,7 +138,7 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
   }
   function isAtomStart(sourceIndex: number): boolean {
     if (sourceIndex === 0) return true;
-    const previousCharCode = source.charCodeAt(sourceIndex - 1);
+    const previousCharCode = stringCharCodeAt(source, sourceIndex - 1);
     return !(
       (previousCharCode >= ASCII_LOWERCASE_START_CHAR_CODE &&
         previousCharCode <= ASCII_LOWERCASE_END_CHAR_CODE) ||
@@ -79,10 +151,11 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     );
   }
   function readIdentifier(startIndex: number): { name: string; end: number } | null {
-    identifierPattern.lastIndex = startIndex;
-    const match = identifierPattern.exec(source);
-    if (!match || match.index !== startIndex) return null;
-    return { name: match[0], end: startIndex + match[0].length };
+    IDENTIFIER_PATTERN.lastIndex = startIndex;
+    const match = regExpExec(IDENTIFIER_PATTERN, source);
+    const name = match?.[0];
+    if (!match || name === undefined || match.index !== startIndex) return null;
+    return { name, end: startIndex + name.length };
   }
   function skipDeclarationTrivia(startIndex: number): number {
     let position = startIndex;
@@ -93,13 +166,13 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
         continue;
       }
       if (character === "/" && source[position + 1] === "*") {
-        const commentEnd = source.indexOf("*/", position + 2);
+        const commentEnd = stringIndexOf(source, "*/", position + 2);
         if (commentEnd < 0) return sourceLength;
         position = commentEnd + 2;
         continue;
       }
       if (character === "/" && source[position + 1] === "/") {
-        const newlineIndex = source.indexOf("\n", position);
+        const newlineIndex = stringIndexOf(source, "\n", position);
         if (newlineIndex < 0) return sourceLength;
         position = newlineIndex + 1;
         continue;
@@ -108,37 +181,26 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     }
     return position;
   }
-  const REGEX_AFTER_WORD = new Set([
-    "return",
-    "typeof",
-    "instanceof",
-    "in",
-    "new",
-    "delete",
-    "void",
-    "throw",
-    "case",
-    "do",
-    "else",
-  ]);
   function isPropertyName(wordStart: number): boolean {
-    if (source.charAt(wordStart - 1) === "#") return true;
+    if (stringCharAt(source, wordStart - 1) === "#") return true;
     let previousIndex = wordStart - 1;
-    while (previousIndex >= 0 && /\s/.test(source.charAt(previousIndex))) previousIndex--;
-    return source.charAt(previousIndex) === "." && source.charAt(previousIndex - 1) !== ".";
+    while (previousIndex >= 0 && isWhitespaceAt(source, previousIndex)) previousIndex--;
+    return (
+      stringCharAt(source, previousIndex) === "." && stringCharAt(source, previousIndex - 1) !== "."
+    );
   }
   function regexEnd(slashIndex: number): number {
     let previousIndex = slashIndex - 1;
-    while (previousIndex >= 0 && /\s/.test(source.charAt(previousIndex))) previousIndex--;
+    while (previousIndex >= 0 && isWhitespaceAt(source, previousIndex)) previousIndex--;
     if (previousIndex >= 0) {
-      const previousCharacter = source.charAt(previousIndex);
-      if (/[\w$]/.test(previousCharacter)) {
+      const previousCharacter = stringCharAt(source, previousIndex);
+      if (isWordChar(previousCharacter)) {
         let previousWordStart = previousIndex;
-        while (previousWordStart > 0 && /[\w$]/.test(source.charAt(previousWordStart - 1))) {
+        while (previousWordStart > 0 && isWordChar(stringCharAt(source, previousWordStart - 1))) {
           previousWordStart--;
         }
         if (
-          !REGEX_AFTER_WORD.has(source.slice(previousWordStart, previousIndex + 1)) ||
+          !setHas(REGEX_AFTER_WORD, stringSlice(source, previousWordStart, previousIndex + 1)) ||
           isPropertyName(previousWordStart)
         ) {
           return -1;
@@ -153,7 +215,7 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
         return -1;
       } else if (
         (previousCharacter === "+" || previousCharacter === "-") &&
-        source.charAt(previousIndex - 1) === previousCharacter
+        stringCharAt(source, previousIndex - 1) === previousCharacter
       ) {
         return -1;
       }
@@ -162,7 +224,7 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     let insideCharacterClass = false;
     let hasClosingSlash = false;
     while (position < sourceLength) {
-      const character = source.charAt(position);
+      const character = stringCharAt(source, position);
       if (character === "\\") {
         position += 2;
         continue;
@@ -179,13 +241,18 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
       position++;
     }
     if (!hasClosingSlash) return -1;
-    while (position < sourceLength && /[a-z]/.test(source.charAt(position))) position++;
+    while (
+      position < sourceLength &&
+      regExpExec(LOWERCASE_LETTER, stringCharAt(source, position)) !== null
+    ) {
+      position++;
+    }
     return position;
   }
   function consumeKeywordAt(sourceIndex: number, keyword: string): boolean {
-    if (source.slice(sourceIndex, sourceIndex + keyword.length) !== keyword) return false;
+    if (stringSlice(source, sourceIndex, sourceIndex + keyword.length) !== keyword) return false;
     if (!isAtomStart(sourceIndex)) return false;
-    const nextCharacterCode = source.charCodeAt(sourceIndex + keyword.length);
+    const nextCharacterCode = stringCharCodeAt(source, sourceIndex + keyword.length);
     const nextIsIdentifierCharacter =
       (nextCharacterCode >= ASCII_LOWERCASE_START_CHAR_CODE &&
         nextCharacterCode <= ASCII_LOWERCASE_END_CHAR_CODE) ||
@@ -199,9 +266,9 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
   }
 
   function addName(name: string): void {
-    if (seen.has(name)) return;
-    seen.add(name);
-    names.push(name);
+    if (setHas(seen, name)) return;
+    setAdd(seen, name);
+    arrayPush(names, name);
   }
 
   function skipInitializer(startIndex: number): number {
@@ -209,30 +276,22 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     let initializerBraceDepth = 0;
     let initializerParenDepth = 0;
     let initializerBracketDepth = 0;
-    let initializerStringDelimiter: "" | '"' | "'" | "`" = "";
     while (position < sourceLength) {
+      const nested = initializerBraceDepth + initializerParenDepth + initializerBracketDepth > 0;
+      position = runEnd(nested ? NESTED_RUN : INITIALIZER_RUN, source, position);
       const character = source[position];
-      if (initializerStringDelimiter) {
-        if (character === "\\") {
-          position += 2;
-          continue;
-        }
-        if (character === initializerStringDelimiter) initializerStringDelimiter = "";
-        position++;
-        continue;
-      }
+      if (character === undefined) break;
       if (character === '"' || character === "'" || character === "`") {
-        initializerStringDelimiter = character;
-        position++;
+        position = stringEnd(source, position + 1, character);
         continue;
       }
       if (character === "/" && source[position + 1] === "/") {
-        const newlineIndex = source.indexOf("\n", position);
+        const newlineIndex = stringIndexOf(source, "\n", position);
         position = newlineIndex < 0 ? sourceLength : newlineIndex + 1;
         continue;
       }
       if (character === "/" && source[position + 1] === "*") {
-        const commentEnd = source.indexOf("*/", position + 2);
+        const commentEnd = stringIndexOf(source, "*/", position + 2);
         position = commentEnd < 0 ? sourceLength : commentEnd + 2;
         continue;
       }
@@ -298,22 +357,22 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     const isLexical = keyword !== "var";
     const namesAtVarSite: string[] = [];
     if (canStripVarDeclaration) {
-      varSites.push(keywordStart);
-      varSiteNames.push(namesAtVarSite);
+      arrayPush(varSites, keywordStart);
+      arrayPush(varSiteNames, namesAtVarSite);
     }
-    if (isLexical) lexicalSites.push(keywordStart);
+    if (isLexical) arrayPush(lexicalSites, keywordStart);
     let position = startIndex;
     while (position < sourceLength) {
       position = skipDeclarationTrivia(position);
       const identifier = readIdentifier(position);
       if (!identifier) break;
       addName(identifier.name);
-      if (keyword !== "var") lexicalNames.push(identifier.name);
+      if (keyword !== "var") arrayPush(lexicalNames, identifier.name);
       if (canStripVarDeclaration) {
-        namesAtVarSite.push(identifier.name);
-        if (!varSeen.has(identifier.name)) {
-          varSeen.add(identifier.name);
-          varNames.push(identifier.name);
+        arrayPush(namesAtVarSite, identifier.name);
+        if (!setHas(varSeen, identifier.name)) {
+          setAdd(varSeen, identifier.name);
+          arrayPush(varNames, identifier.name);
         }
       }
       position = skipInitializer(identifier.end);
@@ -330,30 +389,20 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     let parenDepth = 0;
     let bracketDepth = 0;
     let braceDepth = 0;
-    let delimiter: "" | '"' | "'" | "`" = "";
     while (position < sourceLength) {
+      position = runEnd(NESTED_RUN, source, position);
       const character = source[position];
-      if (delimiter) {
-        if (character === "\\") {
-          position += 2;
-          continue;
-        }
-        if (character === delimiter) delimiter = "";
-        position++;
-        continue;
-      }
       if (character === '"' || character === "'" || character === "`") {
-        delimiter = character;
-        position++;
+        position = stringEnd(source, position + 1, character);
         continue;
       }
       if (character === "/" && source[position + 1] === "/") {
-        const newlineIndex = source.indexOf("\n", position);
+        const newlineIndex = stringIndexOf(source, "\n", position);
         position = newlineIndex < 0 ? sourceLength : newlineIndex + 1;
         continue;
       }
       if (character === "/" && source[position + 1] === "*") {
-        const commentEnd = source.indexOf("*/", position + 2);
+        const commentEnd = stringIndexOf(source, "*/", position + 2);
         position = commentEnd < 0 ? sourceLength : commentEnd + 2;
         continue;
       }
@@ -405,9 +454,6 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     previousToken = { kind, text };
     lineBreakAfterPreviousToken = false;
   }
-  // Words after which a `function` or `class` keyword is an operand, or the body of a
-  // braceless `do` or `else`, not a statement of its own.
-  const OPERAND_AFTER_WORD = new Set([...REGEX_AFTER_WORD, "await", "yield", "extends", "of"]);
   function atStatementStart(): boolean {
     const { kind, text } = previousToken;
     if (kind === "none") return true;
@@ -419,10 +465,9 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
       if (text === "]") return lineBreakAfterPreviousToken;
       return false;
     }
-    if (kind === "word" && OPERAND_AFTER_WORD.has(text)) return false;
+    if (kind === "word" && setHas(OPERAND_AFTER_WORD, text)) return false;
     return lineBreakAfterPreviousToken;
   }
-  const CONTROL_HEAD_WORDS = new Set(["if", "while", "for", "with"]);
 
   // `async function` on one line; a line break after `async` makes it an identifier.
   function asyncFunctionKeywordAt(sourceIndex: number): number | null {
@@ -465,59 +510,29 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     if (!identifier) return null;
     addName(identifier.name);
     if (keyword === "class") {
-      classSites.push(keywordStart);
-      classNames.push(identifier.name);
+      arrayPush(classSites, keywordStart);
+      arrayPush(classNames, identifier.name);
       // The rewrite assigns the class to this name, so the wrapper must declare it:
       // in a strict inserted script an assignment to an undeclared name throws.
-      lexicalNames.push(identifier.name);
+      arrayPush(lexicalNames, identifier.name);
       const bodyEnd = skipClassBody(identifier.end);
-      classEnds.push(bodyEnd);
+      arrayPush(classEnds, bodyEnd);
       return bodyEnd;
     }
     if (keyword === "function") {
-      functionNameSites.push(position);
-      functionNames.push(identifier.name);
+      arrayPush(functionNameSites, position);
+      arrayPush(functionNames, identifier.name);
       return skipClassBody(identifier.end);
     }
     return identifier.end;
   }
 
   while (sourceOffset < sourceLength) {
+    // The bracket that closes a nested part is the previous token for what follows it.
+    if (!isAtTopLevel()) sourceOffset = runEnd(NESTED_RUN, source, sourceOffset);
     const currentChar = source[sourceOffset];
-    if (
-      currentChar === "\n" ||
-      currentChar === "\r" ||
-      currentChar === "\u2028" ||
-      currentChar === "\u2029"
-    ) {
-      if (!stringDelimiter) lineBreakAfterPreviousToken = true;
-    }
-    if (inLineComment) {
-      if (currentChar === "\n") inLineComment = false;
-      sourceOffset++;
-      continue;
-    }
-    if (inBlockComment) {
-      if (currentChar === "*" && source[sourceOffset + 1] === "/") {
-        inBlockComment = false;
-        sourceOffset += 2;
-        continue;
-      }
-      sourceOffset++;
-      continue;
-    }
-    if (stringDelimiter) {
-      if (currentChar === "\\") {
-        sourceOffset += 2;
-        continue;
-      }
-      if (currentChar === stringDelimiter) {
-        stringDelimiter = "";
-        noteToken("value", "");
-      }
-      sourceOffset++;
-      continue;
-    }
+    if (currentChar === undefined) break;
+    if (regExpExec(LINE_BREAK, currentChar) !== null) lineBreakAfterPreviousToken = true;
     if (
       currentChar === " " ||
       currentChar === "\t" ||
@@ -528,18 +543,22 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
       continue;
     }
     if (currentChar === '"' || currentChar === "'" || currentChar === "`") {
-      stringDelimiter = currentChar;
-      sourceOffset++;
+      sourceOffset = stringEnd(source, sourceOffset + 1, currentChar);
+      noteToken("value", "");
       continue;
     }
     if (currentChar === "/" && source[sourceOffset + 1] === "/") {
-      inLineComment = true;
-      sourceOffset += 2;
+      const newlineIndex = stringIndexOf(source, "\n", sourceOffset);
+      sourceOffset = newlineIndex < 0 ? sourceLength : newlineIndex;
       continue;
     }
     if (currentChar === "/" && source[sourceOffset + 1] === "*") {
-      inBlockComment = true;
-      sourceOffset += 2;
+      const commentEnd = stringIndexOf(source, "*/", sourceOffset + 2);
+      if (commentEnd < 0) break;
+      if (regExpExec(LINE_BREAK, stringSlice(source, sourceOffset, commentEnd)) !== null) {
+        lineBreakAfterPreviousToken = true;
+      }
+      sourceOffset = commentEnd + 2;
       continue;
     }
     if (currentChar === "/") {
@@ -565,7 +584,7 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     }
     if (currentChar === "(") {
       parenDepth++;
-      wordBeforeOpenParen.push(previousToken.kind === "word" ? previousToken.text : "");
+      arrayPush(wordBeforeOpenParen, previousToken.kind === "word" ? previousToken.text : "");
       sourceOffset++;
       noteToken("punct", "(");
       continue;
@@ -573,7 +592,10 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     if (currentChar === ")") {
       if (parenDepth > 0) parenDepth--;
       else unreliable = true;
-      previousParenClosedControlHead = CONTROL_HEAD_WORDS.has(wordBeforeOpenParen.pop() ?? "");
+      previousParenClosedControlHead = setHas(
+        CONTROL_HEAD_WORDS,
+        arrayPop(wordBeforeOpenParen) ?? "",
+      );
       sourceOffset++;
       noteToken("punct", ")");
       continue;
@@ -605,16 +627,17 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
         }
       }
     }
-    if (isAtomStart(sourceOffset) && /[\w$]/.test(currentChar ?? "")) {
-      // A whole word or number at once, so a keyword inside an identifier is never seen.
-      let wordEnd = sourceOffset + 1;
-      while (wordEnd < sourceLength && /[\w$]/.test(source.charAt(wordEnd))) wordEnd++;
-      const word = source.slice(sourceOffset, wordEnd);
-      noteToken(/^\d/.test(word) ? "value" : "word", word);
+    // A whole word or number at once, so a keyword inside an identifier is never seen.
+    const wordEnd = isAtomStart(sourceOffset)
+      ? runEnd(WORD_RUN, source, sourceOffset)
+      : sourceOffset;
+    if (wordEnd > sourceOffset) {
+      const word = stringSlice(source, sourceOffset, wordEnd);
+      noteToken(regExpExec(DIGIT_START, word) !== null ? "value" : "word", word);
       sourceOffset = wordEnd;
       continue;
     }
-    noteToken("punct", currentChar ?? "");
+    noteToken("punct", currentChar);
     sourceOffset++;
   }
   return {
@@ -645,7 +668,7 @@ export function predeclareVarsHead(
   const absent = ownBindings
     ? `${global}[gn] = undefined;`
     : `if (!(gn in ${global})) ${global}[gn] = undefined;`;
-  return `(function (names) { for (var gi = 0; gi < names.length; gi++) { try { var gn = names[gi]; var gd = Object.getOwnPropertyDescriptor(${global}, gn); if (!gd) { ${absent} continue; } var gSwallows = (gd.get || gd.set) ? !gd.set : gd.writable === false; if (gSwallows && gd.configurable) Object.defineProperty(${global}, gn, { value: ${global}[gn], writable: true, enumerable: true, configurable: true }); } catch (ge) {} } })(${JSON.stringify(names)});`;
+  return `(function (names) { for (var gi = 0; gi < names.length; gi++) { try { var gn = names[gi]; var gd = Object.getOwnPropertyDescriptor(${global}, gn); if (!gd) { ${absent} continue; } var gSwallows = (gd.get || gd.set) ? !gd.set : gd.writable === false; if (gSwallows && gd.configurable) Object.defineProperty(${global}, gn, { value: ${global}[gn], writable: true, enumerable: true, configurable: true }); } catch (ge) {} } })(${jsonStringify(names)});`;
 }
 
 export function hasUseStrictDirective(source: string): boolean {
@@ -655,7 +678,7 @@ export function hasUseStrictDirective(source: string): boolean {
   const skipTrivia = (): void => {
     newline = false;
     while (position < sourceLength) {
-      const character = source.charAt(position);
+      const character = stringCharAt(source, position);
       if (
         character === "\n" ||
         character === "\r" ||
@@ -666,23 +689,28 @@ export function hasUseStrictDirective(source: string): boolean {
         position++;
         continue;
       }
-      if (/\s/.test(character)) {
+      if (regExpExec(WHITESPACE_CHAR, character) !== null) {
         position++;
         continue;
       }
-      if (character === "/" && source.charAt(position + 1) === "/") {
-        while (position < sourceLength && !/[\n\r\u2028\u2029]/.test(source.charAt(position))) {
+      if (character === "/" && stringCharAt(source, position + 1) === "/") {
+        while (
+          position < sourceLength &&
+          regExpExec(LINE_BREAK, stringCharAt(source, position)) === null
+        ) {
           position++;
         }
         continue;
       }
-      if (character === "/" && source.charAt(position + 1) === "*") {
-        const commentEnd = source.indexOf("*/", position + 2);
+      if (character === "/" && stringCharAt(source, position + 1) === "*") {
+        const commentEnd = stringIndexOf(source, "*/", position + 2);
         if (commentEnd < 0) {
           position = sourceLength;
           return;
         }
-        if (/[\n\r\u2028\u2029]/.test(source.slice(position + 2, commentEnd))) newline = true;
+        if (regExpExec(LINE_BREAK, stringSlice(source, position + 2, commentEnd)) !== null) {
+          newline = true;
+        }
         position = commentEnd + 2;
         continue;
       }
@@ -691,19 +719,19 @@ export function hasUseStrictDirective(source: string): boolean {
   };
   for (;;) {
     skipTrivia();
-    const quote = source.charAt(position);
+    const quote = stringCharAt(source, position);
     if (quote !== '"' && quote !== "'") return false;
     let stringEndIndex = position + 1;
-    while (stringEndIndex < sourceLength && source.charAt(stringEndIndex) !== quote) {
-      const character = source.charAt(stringEndIndex);
+    while (stringEndIndex < sourceLength && stringCharAt(source, stringEndIndex) !== quote) {
+      const character = stringCharAt(source, stringEndIndex);
       if (character === "\n" || character === "\r") return false;
       stringEndIndex += character === "\\" ? 2 : 1;
     }
     if (stringEndIndex >= sourceLength) return false;
-    const directive = source.slice(position + 1, stringEndIndex) === "use strict";
+    const directive = stringSlice(source, position + 1, stringEndIndex) === "use strict";
     position = stringEndIndex + 1;
     skipTrivia();
-    const nextCharacter = source.charAt(position);
+    const nextCharacter = stringCharAt(source, position);
     if (nextCharacter === ";") position++;
     else if (position < sourceLength && !(newline && !continuesExpression(source, position))) {
       return false;
@@ -714,10 +742,13 @@ export function hasUseStrictDirective(source: string): boolean {
 
 function continuesExpression(source: string, position: number): boolean {
   const REGEX_CONTEXT_LOOKAHEAD_CHARACTERS = 11;
-  const character = source.charAt(position);
-  if (character === "!") return source.charAt(position + 1) === "=";
-  if ("([.+-*/%,?=<>&|^`".includes(character)) return true;
-  return /^(?:in|instanceof)(?![\w$])/.test(
-    source.slice(position, position + REGEX_CONTEXT_LOOKAHEAD_CHARACTERS),
+  const character = stringCharAt(source, position);
+  if (character === "!") return stringCharAt(source, position + 1) === "=";
+  if (stringIndexOf(REGEX_CONTEXT_CHARS, character) >= 0) return true;
+  return (
+    regExpExec(
+      CONTINUES_EXPRESSION_PATTERN,
+      stringSlice(source, position, position + REGEX_CONTEXT_LOOKAHEAD_CHARACTERS),
+    ) !== null
   );
 }

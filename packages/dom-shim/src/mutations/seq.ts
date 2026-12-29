@@ -6,6 +6,7 @@
 
 import { getInternalState } from "../internal-state.js";
 import { adoptedWrapperIds, liveWrapper, postMutationHooks } from "../registries.js";
+import { nativeDateNow } from "../internals.js";
 
 /** Mutation categories let post-mutation hooks skip unrelated caches and work. */
 export type MutationHint =
@@ -38,7 +39,7 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
   if (typeof hint !== "object" && hint !== "data" && hint !== "paint" && hint !== "style") {
     cs.childSeq = (cs.childSeq | 0) + 1;
   }
-  cs.lastMutationAt = Date.now();
+  cs.lastMutationAt = nativeDateNow();
   for (const h of postMutationHooks) {
     try {
       h(hint);
