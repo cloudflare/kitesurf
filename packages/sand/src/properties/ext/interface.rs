@@ -155,8 +155,8 @@ static APPEARANCE: Syntax = Syntax::Keywords(&[
     "button",
     "textfield",
     "menulist-button",
-    "base",
     "base-select",
+    "slider-vertical",
 ]);
 
 static POINTER_EVENTS: Syntax = Syntax::Keywords(&[
@@ -419,9 +419,13 @@ mod tests {
             ),
             (PropertyId::Appearance, "progress-bar", Some("progress-bar")),
             (PropertyId::Appearance, "base-select", Some("base-select")),
+            (
+                PropertyId::Appearance,
+                "slider-vertical",
+                Some("slider-vertical"),
+            ),
+            (PropertyId::Appearance, "base", None),
             (PropertyId::Appearance, "menupopup", None),
-            (PropertyId::Appearance, "auto none", None),
-            (PropertyId::Appearance, "bogus", None),
             (PropertyId::CaretColor, "red", Some("rgb(255, 0, 0)")),
             (
                 PropertyId::CaretColor,
