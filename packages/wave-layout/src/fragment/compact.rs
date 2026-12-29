@@ -368,7 +368,8 @@ impl FragmentTree {
         std::mem::take(&mut self.freed_boxes)
     }
 
-    /// Append to `out` the fragments with lines that `mark` did not cover, and `root` if it has any.
+    /// Append to `out` the fragments with lines that `mark` did not cover, and `root` if it has
+    /// any.
     pub(crate) fn lined_fragments_since(
         &self,
         mark: &FragmentMark,

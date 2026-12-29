@@ -2199,7 +2199,7 @@ fn note_plain_spans(s: &mut InlineScratch, mode: WritingMode, render: &[bool]) {
                 let Some(pos) = spans.iter().rposition(is_own) else { continue };
                 let span = spans.remove(pos);
                 let range = span_report_range(&mut *wide_spans, &span, 0.0, 0.0, 0.0, mode);
-                if note { if let Some(node) = span.node { if seen_nodes.last() != Some(&node) { seen_nodes.push(node); } } }
+                seen_nodes.extend(span.node.filter(|node| note && seen_nodes.last() != Some(node)));
                 push_span_up(spans, pos, &span, range);
             }
         }
@@ -2207,7 +2207,7 @@ fn note_plain_spans(s: &mut InlineScratch, mode: WritingMode, render: &[bool]) {
         for index in (0..spans.len()).rev() {
             let span = spans[index];
             let range = span_report_range(&mut *wide_spans, &span, 0.0, 0.0, 0.0, mode);
-            if note { if let Some(node) = span.node { if seen_nodes.last() != Some(&node) { seen_nodes.push(node); } } }
+            seen_nodes.extend(span.node.filter(|node| note && seen_nodes.last() != Some(node)));
             push_span_up(spans, index, &span, range);
         }
     }

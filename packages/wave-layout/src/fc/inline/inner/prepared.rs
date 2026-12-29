@@ -1169,7 +1169,8 @@ pub(super) fn prepare(
     collect(ctx, root, &space, key.relative_block, s);
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
     // The first line gets its style from sources that every pass collects again.
-    let can_outlive_pass = ctx.first_line_sources.is_empty() || !ctx.first_line_sources.contains_key(&root);
+    let can_outlive_pass =
+        ctx.first_line_sources.is_empty() || !ctx.first_line_sources.contains_key(&root);
     // Only boxes that a flex, grid, table or shrink-to-fit context can ask again keep content.
     if can_outlive_pass && !may_repeat(ctx.boxes, ctx.doc, root, &mut ctx.cache.prepared) {
         return;
@@ -1349,7 +1350,9 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
     data.glyphs.restore(&mut s.shaped.glyphs);
     s.sync_item_soa();
     s.refresh_pass_flags(content.key.base_rtl);
-    if s.has_clone { s.refresh_clone_widths(); }
+    if s.has_clone {
+        s.refresh_clone_widths();
+    }
     if data.para_bidi.is_empty() {
         if !data.text.is_empty() {
             s.para_bidi.push(BidiRun {
