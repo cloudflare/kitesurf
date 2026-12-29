@@ -427,13 +427,13 @@ fn grow_steps<T>(buf: &mut Vec<T>, extra: usize, step: usize, cap: usize) {
 /// Reserve room for `extra` glyphs without doubling the buffer of a long run.
 fn reserve_glyphs(glyphs: &mut Vec<ShapedGlyph>, extra: usize) {
     const QUARTER_FROM: usize = 4096;
-    if glyphs.len() < QUARTER_FROM {
-        glyphs.reserve(extra);
+    if glyphs.capacity() - glyphs.len() >= extra {
         return;
     }
-    let target = glyphs.len().saturating_add(extra.max(glyphs.len() / 4));
-    if target > glyphs.capacity() {
-        glyphs.reserve_exact(target - glyphs.len());
+    if glyphs.len() < QUARTER_FROM {
+        glyphs.reserve(extra);
+    } else {
+        glyphs.reserve_exact(extra.max(glyphs.len() / 4));
     }
 }
 
@@ -2756,6 +2756,18 @@ mod tests {
         let mut out = ShapedBuffer::default();
         shaper.shape_run(params, &mut out);
         out
+    }
+    #[test]
+    fn a_long_run_moves_its_glyphs_only_when_it_is_full() {
+        let (mut glyphs, mut moves) = (Vec::<ShapedGlyph>::new(), 0);
+        for _ in 0..20_000 {
+            let room = glyphs.capacity();
+            super::reserve_glyphs(&mut glyphs, 5);
+            moves += usize::from(glyphs.capacity() != room);
+            glyphs.extend([ShapedGlyph::default(); 5]);
+        }
+        assert!(moves < 40, "{moves} moves");
+        assert!(glyphs.capacity() <= glyphs.len() + glyphs.len() / 4);
     }
     #[test]
     fn fallback_shapes_ascii_utf8_and_clusters() {
