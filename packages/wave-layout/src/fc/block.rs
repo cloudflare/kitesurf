@@ -12,6 +12,7 @@ use crate::context::{
 use crate::fc::align::{inline_start_side, side_indices, PhysSide};
 use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
 use crate::fc::inline_block_baseline::{baseline_source, hides_baselines, BaselineSource};
+use crate::fc::multicol::extents::{reversed_x, reversed_y, Extents};
 use crate::fc::multicol::ColumnTrial;
 use crate::fc::waiting::{Waiting, MAX_WAITING};
 use crate::fc::{
@@ -704,12 +705,7 @@ mod inner {
         let oof_mark = ctx.oof_candidates.len();
         let provisional_block = explicit_content.unwrap_or(0.0);
         let provisional_phys = if vertical { PhysicalSize { width: provisional_block, height: layout_inline } } else { PhysicalSize { width: layout_inline, height: provisional_block } };
-        let reverse_x = if vertical {
-            matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
-        } else {
-            box_dir == Direction::Rtl
-        };
-        let reverse_y = vertical && ((box_dir == Direction::Rtl) != (mode == WritingMode::SidewaysLr));
+        let (reverse_x, reverse_y) = (reversed_x(mode, box_dir), reversed_y(mode, box_dir));
         let scroll_end = if body_overflow_propagates(ctx, box_id) {
             crate::fc::ScrollEnd::default()
         } else {
@@ -858,8 +854,8 @@ mod inner {
             && ctx.column_trial.is_some_and(|trial| trial.box_id != box_id && trial.height == f32::INFINITY);
         ctx.ignored_column_fill |= is_measured;
         let fill = if is_measured { ColumnFill::Balance } else { style.column_fill() };
-        let multicol_height = multicol_spec.map(|spec| {
-            let (height, _) = crate::fc::multicol::layout_columns(
+        let columns = multicol_spec.map(|spec| {
+            let (height, count) = crate::fc::multicol::layout_columns(
                 boxes,
                 &mut *ctx.fragments,
                 fragment_id,
@@ -877,10 +873,10 @@ mod inner {
                 fragmentainer,
                 ctx.column_trial.filter(|trial| trial.box_id == box_id),
             );
-            height + legend_inset
+            (height, count as f32 * (spec.width + spec.gap) - spec.gap)
         });
-        if let Some(height) = multicol_height {
-            content_block = explicit_content.unwrap_or(height);
+        if let Some((height, _)) = columns {
+            content_block = explicit_content.unwrap_or(height + legend_inset);
         }
         if let Some(fill) = html_fill_content {
             if explicit_content.is_none() && ratio_derived_block.is_none() {
@@ -953,10 +949,19 @@ mod inner {
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
         // A scroll container shows nothing outside of its box, wherever its content ends. What gets
         // out of it belongs to a containing block further up.
-        let ink_overflow = if is_scroll_container(ctx, box_id, style) { border_local } else { union_rect(border_local, ink) };
-        let scroll_width = max_x.max(border_phys.width) - min_x.min(0.0);
-        let scroll_height = max_y.max(border_phys.height) - min_y.min(0.0);
-        let scroll_overflow = PhysicalSize { width: scroll_width, height: scroll_height };
+        let extents = match columns {
+            Some((block, inline)) => {
+                let room = if vertical { (content_block, content_inline) } else { (content_inline, content_block) };
+                let (width, height) = if vertical { (block, inline.max(0.0)) } else { (inline.max(0.0), block) };
+                let mut area = PhysicalRect { x: content_origin_x, y: content_origin_y, width, height };
+                if reverse_x { area.x += room.0 - width; }
+                if reverse_y { area.y += room.1 - height; }
+                Extents::of_columns(ctx.fragments, fragment_id, area, scroll_end, (reverse_x, reverse_y))
+            }
+            None => Extents { ink, max: (max_x, max_y), min: (min_x, min_y) },
+        };
+        let ink_overflow = if is_scroll_container(ctx, box_id, style) { border_local } else { union_rect(border_local, extents.ink) };
+        let scroll_overflow = extents.scroll_size(border_local);
         if let Some(fragment) = ctx.fragments.get_mut(fragment_id) {
             fragment.border_rect = border_rect;
             fragment.set_first_baseline(first_baseline);

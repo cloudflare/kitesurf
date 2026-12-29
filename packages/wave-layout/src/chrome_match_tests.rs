@@ -89,6 +89,77 @@ fn a_column_is_at_least_a_pixel_high() {
 }
 
 #[test]
+fn a_box_scrolls_over_its_columns() {
+    let strip = "<div style='height:400px'></div>";
+    let sideways = "<div style='width:400px'></div>";
+    let edges = "padding:5px 7px 9px 11px";
+    for (style, body, expected) in [
+        ("", strip, (870.0, 50.0)),
+        ("overflow:hidden", strip, (870.0, 50.0)),
+        (&format!("overflow:hidden;{edges}"), strip, (888.0, 64.0)),
+        (edges, strip, (881.0, 64.0)),
+        ("overflow:hidden;direction:rtl", strip, (870.0, 50.0)),
+        (
+            &format!("overflow:hidden;direction:rtl;{edges}"),
+            strip,
+            (888.0, 64.0),
+        ),
+        ("height:auto", strip, (320.0, 400.0)),
+        ("height:auto;max-height:50px", strip, (870.0, 50.0)),
+        (
+            "height:0",
+            "<div style='height:100px'></div>",
+            (10990.0, 1.0),
+        ),
+        ("", "<div style='height:120px'></div>", (320.0, 50.0)),
+        (
+            "",
+            "<div style='height:120px'><div style='width:500px;height:120px'></div></div>",
+            (720.0, 50.0),
+        ),
+        (
+            "",
+            "<div style='height:20px'><div style='height:400px'></div></div>",
+            (870.0, 50.0),
+        ),
+        (
+            "",
+            "<div style='height:90px;contain:size'></div><div style='height:20px'></div>",
+            (320.0, 90.0),
+        ),
+        (
+            "writing-mode:vertical-rl;width:50px;height:320px",
+            sideways,
+            (50.0, 870.0),
+        ),
+        (
+            "writing-mode:vertical-rl;direction:rtl;width:50px;height:320px",
+            sideways,
+            (50.0, 870.0),
+        ),
+        (
+            "writing-mode:vertical-lr;width:50px;height:320px",
+            sideways,
+            (50.0, 870.0),
+        ),
+    ] {
+        let css = "#c{columns:3;column-gap:10px;width:320px;height:50px;column-fill:auto}";
+        let page = Page::new(css, &format!("<div id=c style='{style}'>{body}</div>"));
+        let metrics = page.engine.scroll_metrics(page.node("#c")).expect("box");
+        let size = (metrics.scroll_width, metrics.scroll_height);
+        assert_eq!(size, expected, "{style} {body}");
+    }
+}
+
+#[test]
+fn columns_of_a_far_strip_end() {
+    let body =
+        "<div style='writing-mode:vertical-rl'><div style='margin:1e9px'><b>a</b></div></div>";
+    let page = Page::new("#c{columns:3;height:0}", &format!("<div id=c>{body}</div>"));
+    assert!(page.rect("#c").is_some());
+}
+
+#[test]
 fn a_read_opens_a_skipped_box_from_any_depth() {
     let read = || {
         let (open, close) = ("<div>".repeat(505), "</div>".repeat(505));

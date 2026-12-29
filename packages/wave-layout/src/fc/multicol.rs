@@ -14,11 +14,12 @@ use crate::sort::sort_keyed;
 use crate::style_extract::{BoxStyle, BreakValue, ColumnFill, ColumnWrap, FloatSide, PositionKind};
 use crate::{BoxId, FragmentId};
 
+pub(super) mod extents;
 mod slice;
 mod spanner;
 use slice::{
-    continues_after, ColumnCut, choose_cut, collect_breaks, columns_needed_strict, count_splits,
-    end_with_column, fill_strict, sort_breaks, split_fragment, BlockAxis, Breaks,
+    collect_breaks, columns_needed_strict, continues_after, count_splits, end_with_column,
+    fill_strict, next_cut, sort_breaks, split_fragment, BlockAxis, Breaks, ColumnCut,
 };
 use spanner::{Lifter, Piece, Spanner};
 
@@ -254,7 +255,7 @@ fn row_column_height(
         if end >= breaks.end - EPS {
             break;
         }
-        let cut = choose_cut(breaks, end, upper).max(end + EPS);
+        let cut = next_cut(breaks, end, upper);
         end = breaks.after_margin(cut.min(breaks.end));
     }
     if set_height && end < breaks.end - EPS {
@@ -459,12 +460,11 @@ fn place_segment_columns(
             let is_set = rows.height.is_some();
             height = row_column_height(&breaks, cursor, spec.count, upper, fill, is_set);
         }
-        let cut = if height <= EPS {
+        let column_end = if height <= EPS {
             breaks.end
         } else {
-            choose_cut(&breaks, cursor, height)
+            next_cut(&breaks, cursor, height).min(breaks.end)
         };
-        let column_end = cut.max(cursor + EPS).min(breaks.end);
         let cut = breaks.after_margin(column_end);
         let forced = breaks.is_forced(column_end);
         let column_top = cursor - breaks.lead(cursor);

@@ -13,6 +13,7 @@ use crate::style_extract::{BoxSizing, BoxStyle, BreakValue, DisplayMode, Overflo
 use crate::sort::stable_by;
 use crate::FragmentId;
 
+use super::extents::{reversed_x, reversed_y, Extents};
 use super::{starts_column, EPS};
 
 /// Depth limit for recursive slicing; deeper boxes are left unsplit.
@@ -359,7 +360,7 @@ impl Breaks {
             if end >= self.end - EPS {
                 break;
             }
-            let cut = choose_cut(self, start, height).max(start + EPS);
+            let cut = next_cut(self, start, height);
             let next = self.bottoms.partition_point(|&bottom| bottom <= end + EPS);
             if let Some(&next) = self.bottoms.get(next).filter(|_| !self.is_forced(cut)) {
                 let more = next + self.trail(next) - bottom;
@@ -889,9 +890,20 @@ fn open_cuts(breaks: &Breaks) -> Vec<f32> {
     breaks.cuts.iter().copied().filter(is_open).collect()
 }
 
+/// The nearest end of a column from `start`. It is always further, also where positions are so
+/// large that a pixel more is the same number.
+fn least_cut(start: f32) -> f32 {
+    (start + EPS).max(start.next_up())
+}
+
+/// Break position for a column of `height` that gets further than `start`.
+pub(super) fn next_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
+    choose_cut(breaks, start, height).max(least_cut(start))
+}
+
 /// Break position for a column of `height`: the column bottom, moved before any
 /// break-inside:avoid box that straddles it, or split when the box starts the column.
-pub(super) fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
+fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
     let end = breaks.end;
     if start >= end - EPS {
         return end;
@@ -1043,7 +1055,7 @@ pub(super) fn fill_strict(
             }
             candidate
         };
-        cut = breaks.after_margin(cut.max(start + EPS).min(breaks.end));
+        cut = breaks.after_margin(cut.max(least_cut(start)).min(breaks.end));
         start = cut;
         count += 1;
     }
@@ -1570,6 +1582,14 @@ fn split_fragment_at(
         }
         _ => None,
     };
+    let whole = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        ..fragment.border_rect
+    };
+    let (ink, scroll) = (fragment.ink_overflow(tree), fragment.scroll_overflow(tree));
+    let had_overflow = ink != whole || scroll != fragment.border_size();
+    let old_overflow = Extents::of_text(ink, scroll);
     let source_lines = tree.lines_for(&fragment);
     let split = match line_range {
         Some((_, len)) if len as usize == source_lines.len() => {
@@ -1786,6 +1806,32 @@ fn split_fragment_at(
     }
     tree.set_children(frag_id, &top_children);
     tree.set_children(bottom_id, &bottom_children);
+    if had_overflow {
+        let (reverse_x, reverse_y) = (reversed_x(mode, dir), reversed_y(mode, dir));
+        for id in [frag_id, bottom_id] {
+            let Some(rect) = tree.get(id).map(|piece| piece.border_rect) else {
+                continue;
+            };
+            let whole = PhysicalRect {
+                x: 0.0,
+                y: 0.0,
+                ..rect
+            };
+            let extents = if no_lines && evicted.is_none() {
+                Extents::of_children(tree, id, whole, (reverse_x, reverse_y))
+            } else {
+                let is_first = id == frag_id;
+                let cut = if is_first {
+                    (0.0, cut_local)
+                } else {
+                    (rest_at, f32::INFINITY)
+                };
+                old_overflow.cut(cut, old_extent, whole, axis)
+            };
+            tree.set_ink_overflow(id, extents.ink);
+            tree.set_scroll_overflow(id, extents.scroll_size(whole));
+        }
+    }
     if fragment.last_baseline().is_some() {
         if evicted.is_none() {
             update_piece_baselines(tree, frag_id, mode, axis);
