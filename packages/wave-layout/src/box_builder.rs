@@ -947,10 +947,6 @@ impl Builder<'_> {
                         ok = false;
                         return;
                     }
-                    if closed_details_name(doc, child, child_el, tag) {
-                        ok = false;
-                        return;
-                    }
                     if self.has_generated_pseudo(child) {
                         ok = false;
                         return;
@@ -4730,6 +4726,20 @@ mod tests {
             tree.style(host).expect("float style").float,
             FloatSide::Left
         );
+    }
+
+    #[test]
+    fn a_closed_details_without_a_box_keeps_the_text_around_it_direct() {
+        let is_direct = |style: &str| {
+            let doc = parse_resolved(&format!(
+                "<div id=a><details style='display:{style}'><p>x</p></details>text</div>"
+            ));
+            let tree = build_box_tree(&doc);
+            let host = box_for(&tree, &doc, "a");
+            tree.get(host).expect("box").flags & BOX_FLAG_INLINE_DOM_DIRECT != 0
+        };
+        assert!(is_direct("none"));
+        assert!(!is_direct("inline"));
     }
 
     #[test]
