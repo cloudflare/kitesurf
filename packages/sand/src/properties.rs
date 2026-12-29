@@ -768,33 +768,36 @@ fn property_buckets() -> &'static [(usize, usize); 26] {
 
 packed_names!(
     WEBKIT_ALIAS_NAMES, WEBKIT_ALIAS_OFFSETS, WEBKIT_ALIAS_LENS;
-    "align-content", "align-items", "align-self", "animation", "animation-delay",
-    "animation-direction", "animation-duration", "animation-fill-mode",
-    "animation-iteration-count", "animation-name", "animation-play-state",
-    "animation-timing-function", "appearance", "backface-visibility",
-    "background-clip", "background-origin", "background-size",
-    "border-bottom-left-radius", "border-bottom-right-radius", "border-image",
-    "border-radius", "border-top-left-radius", "border-top-right-radius",
-    "box-shadow", "box-sizing", "clip-path", "filter", "flex", "flex-basis",
-    "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap",
-    "font-feature-settings", "justify-content", "mask", "mask-clip",
-    "mask-composite", "mask-image", "mask-origin", "mask-position",
-    "mask-position-x", "mask-position-y", "mask-repeat", "mask-size", "order",
-    "perspective-origin", "transform-origin", "transform-style", "transition",
-    "transition-delay", "transition-duration", "transition-property",
-    "transition-timing-function", "user-select",
-);
-
-packed_names!(
-    MOZ_ALIAS_NAMES, MOZ_ALIAS_OFFSETS, MOZ_ALIAS_LENS;
-    "animation", "animation-delay", "animation-direction", "animation-duration",
+    "align-content", "align-items", "align-self", "animation",
+    "animation-delay", "animation-direction", "animation-duration",
     "animation-fill-mode", "animation-iteration-count", "animation-name",
     "animation-play-state", "animation-timing-function", "appearance",
-    "backface-visibility", "border-image", "box-sizing", "font-feature-settings",
-    "font-language-override", "hyphens", "perspective", "perspective-origin",
-    "transform", "transform-origin", "transform-style", "transition",
-    "transition-delay", "transition-duration", "transition-property",
-    "transition-timing-function", "user-select",
+    "backface-visibility", "background-clip", "background-origin",
+    "background-size", "border-after", "border-after-color",
+    "border-after-style", "border-after-width", "border-before",
+    "border-before-color", "border-before-style", "border-before-width",
+    "border-bottom-left-radius", "border-bottom-right-radius", "border-end",
+    "border-end-color", "border-end-style", "border-end-width",
+    "border-image", "border-radius", "border-start", "border-start-color",
+    "border-start-style", "border-start-width", "border-top-left-radius",
+    "border-top-right-radius", "box-shadow", "box-sizing", "clip-path",
+    "column-count", "column-gap", "column-rule", "column-rule-color",
+    "column-rule-style", "column-rule-width", "column-span", "column-width",
+    "columns", "filter", "flex", "flex-basis", "flex-direction", "flex-flow",
+    "flex-grow", "flex-shrink", "flex-wrap", "font-feature-settings",
+    "hyphenate-character", "justify-content", "logical-height",
+    "logical-width", "margin-after", "margin-before", "margin-end",
+    "margin-start", "mask", "mask-clip", "mask-composite", "mask-image",
+    "mask-origin", "mask-position", "mask-position-x", "mask-position-y",
+    "mask-repeat", "mask-size", "max-logical-height", "max-logical-width",
+    "min-logical-height", "min-logical-width", "opacity", "order",
+    "padding-after", "padding-before", "padding-end", "padding-start",
+    "perspective", "perspective-origin", "shape-image-threshold",
+    "shape-margin", "shape-outside", "text-emphasis", "text-emphasis-color",
+    "text-emphasis-position", "text-emphasis-style", "transform",
+    "transform-origin", "transform-style", "transition", "transition-delay",
+    "transition-duration", "transition-property",
+    "transition-timing-function", "user-select", "writing-mode",
 );
 
 #[inline]
@@ -814,6 +817,45 @@ fn prefixed_alias_base<'a>(
     packed_binary_search(names, offsets, lens, base).map(|_| base)
 }
 
+/// Legacy prefixed names whose unprefixed target has a different name.
+fn renamed_webkit_alias(base: &str) -> &str {
+    const RENAMED: &[(&str, &str)] = &[
+        ("border-after", "border-block-end"),
+        ("border-after-color", "border-block-end-color"),
+        ("border-after-style", "border-block-end-style"),
+        ("border-after-width", "border-block-end-width"),
+        ("border-before", "border-block-start"),
+        ("border-before-color", "border-block-start-color"),
+        ("border-before-style", "border-block-start-style"),
+        ("border-before-width", "border-block-start-width"),
+        ("border-end", "border-inline-end"),
+        ("border-end-color", "border-inline-end-color"),
+        ("border-end-style", "border-inline-end-style"),
+        ("border-end-width", "border-inline-end-width"),
+        ("border-start", "border-inline-start"),
+        ("border-start-color", "border-inline-start-color"),
+        ("border-start-style", "border-inline-start-style"),
+        ("border-start-width", "border-inline-start-width"),
+        ("logical-height", "block-size"),
+        ("logical-width", "inline-size"),
+        ("margin-after", "margin-block-end"),
+        ("margin-before", "margin-block-start"),
+        ("margin-end", "margin-inline-end"),
+        ("margin-start", "margin-inline-start"),
+        ("max-logical-height", "max-block-size"),
+        ("max-logical-width", "max-inline-size"),
+        ("min-logical-height", "min-block-size"),
+        ("min-logical-width", "min-inline-size"),
+        ("padding-after", "padding-block-end"),
+        ("padding-before", "padding-block-start"),
+        ("padding-end", "padding-inline-end"),
+        ("padding-start", "padding-inline-start"),
+    ];
+    RENAMED
+        .binary_search_by(|(alias, _)| (*alias).cmp(base))
+        .map_or(base, |index| RENAMED[index].1)
+}
+
 #[cold]
 fn alias_property_id(lower: &str) -> Option<PropertyId> {
     if let Some(base) = prefixed_alias_base(
@@ -822,25 +864,15 @@ fn alias_property_id(lower: &str) -> Option<PropertyId> {
         WEBKIT_ALIAS_NAMES,
         &WEBKIT_ALIAS_OFFSETS,
         &WEBKIT_ALIAS_LENS,
-    )
-    .or_else(|| {
-        prefixed_alias_base(
-            lower,
-            "-moz-",
-            MOZ_ALIAS_NAMES,
-            &MOZ_ALIAS_OFFSETS,
-            &MOZ_ALIAS_LENS,
-        )
-    }) {
-        return property_id_for_lower(base).filter(|id| is_known(*id));
+    ) {
+        let target = renamed_webkit_alias(base);
+        return property_id_for_lower(target).filter(|id| is_known(*id));
     }
     let id = match lower {
-        "-webkit-box-orient" | "-moz-box-orient" => BoxOrient,
+        "-webkit-box-orient" => BoxOrient,
         "-webkit-line-clamp" => LineClamp,
-        "-webkit-perspective" => Perspective,
         "-webkit-text-fill-color" => WebkitTextFillColor,
         "-webkit-text-security" => WebkitTextSecurity,
-        "-webkit-transform" => Transform,
         _ => return None,
     };
     Some(id).filter(|id| is_known(*id))
@@ -853,7 +885,6 @@ fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
     }
     match lower {
         "word-wrap" => return Some(OverflowWrap),
-        "line-clamp" => return Some(LineClamp),
         "font-stretch" => return Some(FontWidth).filter(|id| is_known(*id)),
         "grid-column-gap" => return Some(ColumnGap),
         "grid-row-gap" => return Some(RowGap),
@@ -914,17 +945,8 @@ fn alias_shorthand(lower: &str) -> Option<ShorthandId> {
         WEBKIT_ALIAS_NAMES,
         &WEBKIT_ALIAS_OFFSETS,
         &WEBKIT_ALIAS_LENS,
-    )
-    .or_else(|| {
-        prefixed_alias_base(
-            lower,
-            "-moz-",
-            MOZ_ALIAS_NAMES,
-            &MOZ_ALIAS_OFFSETS,
-            &MOZ_ALIAS_LENS,
-        )
-    })?;
-    lookup_shorthand(base)
+    )?;
+    lookup_shorthand(renamed_webkit_alias(base))
 }
 
 /// Builds the shorthand id enum, packed name table, and longhand table from one list.
@@ -1225,10 +1247,7 @@ mod tests {
             lookup_property("-webkit-transform-style"),
             Some(TransformStyle)
         );
-        assert_eq!(
-            lookup_property("-moz-transform-style"),
-            Some(TransformStyle)
-        );
+        assert_eq!(lookup_property("-moz-transform-style"), None);
         assert_eq!(lookup_property("-webkit-box-shadow"), Some(BoxShadow));
         assert_eq!(lookup_property("-webkit-user-select"), Some(UserSelect));
         assert_eq!(
@@ -1247,6 +1266,30 @@ mod tests {
             Some(ShorthandId::BorderRadius)
         );
         assert_eq!(lookup_shorthand("-ms-flex"), None);
+        let aliases = [
+            ("-webkit-margin-start", MarginInlineStart),
+            ("-webkit-margin-before", MarginBlockStart),
+            ("-webkit-padding-end", PaddingInlineEnd),
+            ("-webkit-border-end-width", BorderInlineEndWidth),
+            ("-webkit-logical-width", InlineSize),
+            ("-webkit-min-logical-height", MinBlockSize),
+            ("-webkit-column-count", ColumnCount),
+            ("-webkit-opacity", Opacity),
+            ("-webkit-writing-mode", WritingMode),
+            ("-webkit-shape-outside", ShapeOutside),
+            ("-webkit-perspective", Perspective),
+        ];
+        for (name, id) in aliases {
+            assert_eq!(lookup_property(name), Some(id), "{name}");
+        }
+        let shorthands = [
+            ("-webkit-border-end", ShorthandId::BorderInlineEnd),
+            ("-webkit-columns", ShorthandId::Columns),
+            ("-webkit-text-emphasis", ShorthandId::TextEmphasis),
+        ];
+        for (name, id) in shorthands {
+            assert_eq!(lookup_shorthand(name), Some(id), "{name}");
+        }
     }
 
     #[test]
@@ -1261,9 +1304,9 @@ mod tests {
             Some(ShorthandId::WhiteSpace)
         );
         assert_eq!(lookup_shorthand("text-wrap"), Some(ShorthandId::TextWrap));
-        assert_eq!(lookup_property("line-clamp"), Some(LineClamp));
+        assert_eq!(lookup_property("line-clamp"), None);
         assert_eq!(lookup_property("-webkit-line-clamp"), Some(LineClamp));
-        assert_eq!(lookup_property("-moz-box-orient"), Some(BoxOrient));
+        assert_eq!(lookup_property("-moz-box-orient"), None);
         let edges = [
             ("border-block-start", ShorthandId::BorderBlockStart),
             ("border-block-end", ShorthandId::BorderBlockEnd),
@@ -1280,7 +1323,7 @@ mod tests {
         use crate::cascade::apply::longhand_accepts;
         let limits = crate::limits::StyleLimits::default();
         let cases: &[(&str, PropertyId, &str, &str)] = &[
-            ("-moz-appearance", Appearance, "auto", "bogus"),
+            ("-webkit-appearance", Appearance, "auto", "bogus"),
             ("-webkit-line-clamp", LineClamp, "2", "bogus"),
             ("-webkit-perspective", Perspective, "10px", "bogus"),
             ("-webkit-transform", Transform, "rotate(1deg)", "bogus"),
