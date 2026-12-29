@@ -21,6 +21,7 @@ mod invalidation;
 mod missing;
 mod outside;
 mod proto_epoch_wrap;
+mod proto_method;
 mod receivers;
 mod wide;
 
