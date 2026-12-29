@@ -292,6 +292,11 @@ fn slice_value(value: ExtValue) -> Option<ExtValue> {
             other => sides.push(other.clone()),
         }
     }
+    for side in &mut sides {
+        if let ExtValue::Number(number) = side {
+            *number = number.round();
+        }
+    }
     if fill {
         sides.push(ExtValue::Keyword("fill"));
     }
@@ -489,6 +494,10 @@ mod tests {
             (PropertyId::BorderImageRepeat, "stretch repeat round", None),
             // css-backgrounds/parsing/border-image-slice-computed.html
             (PropertyId::BorderImageSlice, "1", Some("1")),
+            (PropertyId::BorderImageSlice, "1.5", Some("2")),
+            (PropertyId::BorderImageSlice, "1.4 2.5", Some("1 3")),
+            (PropertyId::BorderImageSlice, "50%", Some("50%")),
+            (PropertyId::BorderImageSlice, "calc(1 + 1)", Some("2")),
             (PropertyId::BorderImageSlice, "1 2% 3", Some("1 2% 3")),
             (
                 PropertyId::BorderImageSlice,

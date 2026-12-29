@@ -5697,6 +5697,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn webkit_border_image_reads_the_border_image_longhands() {
+        let value = |css: &str| {
+            let (styles, id, _) = style(&format!("div {{ {css} }}"));
+            styles.pool.serialize_property(id, "-webkit-border-image")
+        };
+        assert_eq!(value("-webkit-border-image: 30").as_deref(), Some("none"));
+        assert_eq!(
+            value("-webkit-border-image: url(a.png) 30").as_deref(),
+            Some("url(\"a.png\") 30 fill / 1 / 0 stretch")
+        );
+        assert_eq!(
+            value("-webkit-border-image: url(a.png) 1.5 fill / 10px / 5px round").as_deref(),
+            Some("url(\"a.png\") 2 fill / 10px / 5px round")
+        );
+        assert_eq!(
+            value("border-image: url(a.png)").as_deref(),
+            Some("url(\"a.png\") 100% / 1 / 0 stretch")
+        );
+    }
+
     fn custom_prop<'a>(styles: &'a DocumentStyles, id: StyleId, name: &str) -> Option<&'a str> {
         let atom = styles.pool.lookup_atom(name)?;
         let custom = styles.pool.get(id).custom_props;

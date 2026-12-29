@@ -1076,6 +1076,7 @@ pub fn lookup_property(name: &str) -> Option<PropertyId> {
 
 fn alias_shorthand(lower: &str) -> Option<ShorthandId> {
     match lower {
+        "-webkit-border-image" => return Some(ShorthandId::WebkitBorderImage),
         "-webkit-column-break-after" => return Some(ShorthandId::WebkitColumnBreakAfter),
         "-webkit-column-break-before" => return Some(ShorthandId::WebkitColumnBreakBefore),
         "-webkit-column-break-inside" => return Some(ShorthandId::WebkitColumnBreakInside),
@@ -1145,6 +1146,7 @@ macro_rules! shorthands {
 }
 
 shorthands! {
+    WebkitBorderImage "-webkit-border-image" => [BorderImageSource, BorderImageSlice, BorderImageWidth, BorderImageOutset, BorderImageRepeat];
     WebkitColumnBreakAfter "-webkit-column-break-after" => [BreakAfter];
     WebkitColumnBreakBefore "-webkit-column-break-before" => [BreakBefore];
     WebkitColumnBreakInside "-webkit-column-break-inside" => [BreakInside];

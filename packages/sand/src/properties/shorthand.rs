@@ -289,6 +289,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         Font => Spec::Fn(expand_font),
         Flex => Spec::Fn(expand_flex),
         FlexFlow => Spec::Fn(expand_flex_flow),
+        WebkitBorderImage => Spec::Fn(expand_webkit_border_image),
         WebkitColumnBreakAfter => Spec::Fn(expand_webkit_column_break_after),
         WebkitColumnBreakBefore => Spec::Fn(expand_webkit_column_break_before),
         WebkitColumnBreakInside => Spec::Fn(expand_webkit_column_break_inside),
@@ -1859,6 +1860,21 @@ fn expand_border_image(
         BorderImageWidth,
     ];
     expand_nine_piece(tokens, limits, out, &ids, "100%", "1", false)
+}
+/// Legacy `-webkit-border-image`: border-image with a default `fill` slice.
+fn expand_webkit_border_image(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let ids = [
+        BorderImageOutset,
+        BorderImageRepeat,
+        BorderImageSlice,
+        BorderImageSource,
+        BorderImageWidth,
+    ];
+    expand_nine_piece(tokens, limits, out, &ids, "100%", "1", true)
 }
 fn expand_mask_box_image(
     tokens: &[&str],
