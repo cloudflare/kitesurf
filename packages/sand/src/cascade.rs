@@ -994,22 +994,29 @@ impl MatchTable {
     #[inline(never)]
     fn lookup<D: DomView>(&self, dom: &D, key: &MatchKey<'_>) -> Option<StyleId> {
         let slot = (key.hash as usize) & self.mask;
-        [slot, slot ^ 1].into_iter().find_map(|slot| {
-            let entry = self.entries.get(slot)?;
-            let start = entry.match_start as usize;
-            let end = start + entry.match_len as usize;
-            (entry.flags & MATCH_FLAG_EMPTY == 0
-                && entry.hash == key.hash
-                && entry.parent_style == key.parent_style
-                && entry.flags == key.flags
-                && entry.extra == key.extra
-                && entry.container_chain == key.container_chain
-                && self.arena.get(start..end) == Some(key.matched)
-                && (key.flags & MATCH_FLAG_COMPARE_NODE == 0
-                    || (dom.inline_style(entry.node) == dom.inline_style(key.node)
-                        && same_hint_attrs(dom, entry.node, key.node))))
-            .then_some(entry.style)
-        })
+        let mut entry = self.entries.get(slot)?;
+        if entry.hash != key.hash {
+            entry = self.entries.get(slot ^ 1)?;
+        }
+        let start = entry.match_start as usize;
+        let end = start + entry.match_len as usize;
+        // An empty entry has a flag that no key has.
+        if entry.hash != key.hash
+            || entry.parent_style != key.parent_style
+            || entry.flags != key.flags
+            || entry.extra != key.extra
+            || entry.container_chain != key.container_chain
+            || self.arena.get(start..end) != Some(key.matched)
+        {
+            return None;
+        }
+        if key.flags & MATCH_FLAG_COMPARE_NODE != 0
+            && (dom.inline_style(entry.node) != dom.inline_style(key.node)
+                || !same_hint_attrs(dom, entry.node, key.node))
+        {
+            return None;
+        }
+        Some(entry.style)
     }
 
     /// Stores the matched list and its style unless the arena or the slot is full.
