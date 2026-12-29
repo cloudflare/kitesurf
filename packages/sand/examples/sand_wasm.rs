@@ -88,6 +88,7 @@ pub extern "C" fn sand_wasm_bench(elem_count: u32, iters: u32) -> u32 {
         viewport_height: media.height,
         container_width: media.width,
         container_height: media.height,
+        element_id: 0,
         sibling_index: 1,
         sibling_count: 1,
         dark_mode: false,
