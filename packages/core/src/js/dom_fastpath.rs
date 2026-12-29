@@ -322,9 +322,10 @@ fn is_special(nid: u32) -> bool {
 fn attr_lookup(doc: &Document, nid: NodeId, name: &str) -> Option<Option<String>> {
     let data = doc.element(nid)?;
     let html = data.ns.is_html();
-    let attrs = doc.attr_pool().attrs(data);
+    let pool = doc.attr_pool();
+    let attrs = pool.attrs(data);
     for (index, a) in attrs.iter().enumerate() {
-        let local = &*a.local;
+        let local = &**pool.names.name(a.name);
         let prefix = doc.attr_prefix(nid, index).map(|p| &**p);
         let matches = match prefix {
             Some(prefix) => qualified_matches(name, prefix, local, html),

@@ -1007,13 +1007,16 @@ fn has_exact_attr(doc: &Document, node: NodeId, name: &QualName) -> bool {
     let Some(el) = doc.element(node) else {
         return false;
     };
+    let Some(key) = doc.attr_pool.names.find(&name.local, ns) else {
+        return false;
+    };
     let start = el.attr_start as usize;
     let len = el.attr_len() as usize;
     doc.attr_pool.attrs[start..start + len]
         .iter()
         .enumerate()
         .any(|(rel, attr)| {
-            if attr.local != name.local || attr.ns != ns {
+            if attr.name != key {
                 return false;
             }
             if ns == NamespaceId::Custom {
@@ -2128,7 +2131,7 @@ mod tests {
         let ids: Vec<(&str, &str, &str)> = attrs
             .iter()
             .enumerate()
-            .filter(|(_, attr)| &*attr.local == "id")
+            .filter(|(_, attr)| &**doc.attr_pool().names.name(attr.name) == "id")
             .map(|(index, attr)| {
                 let slot = el.attr_start + index as u32;
                 (

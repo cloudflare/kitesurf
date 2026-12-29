@@ -704,14 +704,15 @@ fn element_lang_interned(doc: &Document, start: NodeId) -> Option<crate::text_bu
             NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
         );
         let mut plain = None;
-        for attr in el.attrs(&doc.attr_pool) {
-            if attr.local != lang_name {
+        let pool = doc.attr_pool();
+        for attr in el.attrs(pool) {
+            if pool.names.name(attr.name) != &lang_name {
                 continue;
             }
-            if attr.ns == NamespaceId::Xml {
+            if attr.name.ns() == NamespaceId::Xml {
                 return Some(attr.value);
             }
-            if attr.ns == NamespaceId::None && accepts {
+            if attr.name.ns() == NamespaceId::None && accepts {
                 plain = Some(attr.value);
             }
         }
@@ -1661,16 +1662,18 @@ impl<'a> selectors::Element for WaveNode<'a> {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
         let fold = !doc.is_xml() && !el.ns.is_html();
-        el.attrs(&doc.attr_pool).iter().enumerate().any(|(index, attr)| {
-            if !attr_local_matches_fold(&attr.local, &local_name.0, fold) { return false; }
+        let pool = doc.attr_pool();
+        el.attrs(pool).iter().enumerate().any(|(index, attr)| {
+            if !attr_local_matches_fold(pool.names.name(attr.name), &local_name.0, fold) { return false; }
+            let attr_ns = attr.name.ns();
             let ns_matches = match ns {
                 NamespaceConstraint::Any => true,
                 NamespaceConstraint::Specific(expected) => {
-                    if attr.ns == NamespaceId::Custom {
+                    if attr_ns == NamespaceId::Custom {
                         let slot = el.attr_start + index as u32;
-                        doc.attr_pool.custom_attr_ns(slot) == Some(&expected.0)
+                        pool.custom_attr_ns(slot) == Some(&expected.0)
                     } else {
-                        namespace_atom(attr.ns) == &expected.0
+                        namespace_atom(attr_ns) == &expected.0
                     }
                 }
             };
@@ -1682,9 +1685,10 @@ impl<'a> selectors::Element for WaveNode<'a> {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
         let fold = !doc.is_xml() && !el.ns.is_html();
-        el.attrs(&doc.attr_pool).iter().any(|attr| {
-            attr.ns == NamespaceId::None
-                && attr_local_matches_fold(&attr.local, &local_name.0, fold)
+        let pool = doc.attr_pool();
+        el.attrs(pool).iter().any(|attr| {
+            attr.name.ns() == NamespaceId::None
+                && attr_local_matches_fold(pool.names.name(attr.name), &local_name.0, fold)
         })
     }
     #[inline(always)]
@@ -1696,9 +1700,10 @@ impl<'a> selectors::Element for WaveNode<'a> {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
         let fold = !doc.is_xml() && !el.ns.is_html();
-        el.attrs(&doc.attr_pool).iter().any(|attr| {
-            attr.ns == NamespaceId::None
-                && attr_local_matches_fold(&attr.local, &local_name.0, fold)
+        let pool = doc.attr_pool();
+        el.attrs(pool).iter().any(|attr| {
+            attr.name.ns() == NamespaceId::None
+                && attr_local_matches_fold(pool.names.name(attr.name), &local_name.0, fold)
                 && attr_value_matches(doc, attr.value, operation)
         })
     }
@@ -2011,8 +2016,9 @@ impl<'doc> TElement for WaveNode<'doc> {
         for class in el.classes(&doc.attr_pool) {
             f(class.get_hash32());
         }
-        for attr in el.attrs(&doc.attr_pool) {
-            let name = &attr.local;
+        let pool = doc.attr_pool();
+        for attr in el.attrs(pool) {
+            let name = pool.names.name(attr.name);
             if *name != local_name!("class")
                 && *name != local_name!("id")
                 && *name != local_name!("style")
@@ -2052,7 +2058,10 @@ impl<'doc> TElement for WaveNode<'doc> {
     fn each_attr_name<F>(&self, mut callback: F) where F: FnMut(&style::LocalName) {
         let doc = self.doc();
         if let Some(el) = doc.element(self.id) {
-            for attr in el.attrs(&doc.attr_pool) { callback(style::LocalName::cast(&attr.local)); }
+            let pool = doc.attr_pool();
+            for attr in el.attrs(pool) {
+                callback(style::LocalName::cast(pool.names.name(attr.name)));
+            }
         }
     }
     fn has_dirty_descendants(&self) -> bool {
@@ -2168,18 +2177,19 @@ impl<'doc> TElement for WaveNode<'doc> {
         } else {
             attr.0.clone()
         };
-        el.attrs(&doc.attr_pool)
+        let pool = doc.attr_pool();
+        el.attrs(pool)
             .iter()
             .enumerate()
             .find(|(index, entry)| {
-                if entry.local != name {
+                if pool.names.name(entry.name) != &name {
                     return false;
                 }
                 if ns == NamespaceId::Custom {
                     let slot = el.attr_start + *index as u32;
-                    doc.attr_pool.custom_attr_ns(slot) == Some(&namespace.0)
+                    pool.custom_attr_ns(slot) == Some(&namespace.0)
                 } else {
-                    entry.ns == ns
+                    entry.name.ns() == ns
                 }
             })
             .map(|(_, entry)| doc.strings.get(entry.value).to_owned())
@@ -2696,10 +2706,14 @@ pub(crate) fn flush_pending_inline_style(doc: &mut Document, node: NodeId) {
     if el.flags & EL_HAS_STYLE_ATTR == 0 || el.inline_style().is_some() {
         return;
     }
+    let pool = doc.attr_pool();
     let css = el
-        .attrs(&doc.attr_pool)
+        .attrs(pool)
         .iter()
-        .find(|attr| attr.ns == NamespaceId::None && attr.local == local_name!("style"))
+        .find(|attr| {
+            attr.name.ns() == NamespaceId::None
+                && *pool.names.name(attr.name) == local_name!("style")
+        })
         .map(|attr| doc.strings.get(attr.value));
     let Some(css) = css else {
         return;

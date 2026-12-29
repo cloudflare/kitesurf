@@ -572,7 +572,7 @@ fn write_html_element_open(
     }
     let pool = doc.attr_pool();
     for (slot, attr) in (data.attr_start..).zip(pool.attrs(data)) {
-        if live_checked.is_some() && &*attr.local == "checked" {
+        if live_checked.is_some() && &**pool.names.name(attr.name) == "checked" {
             continue;
         }
         out.push(' ');
@@ -582,7 +582,7 @@ fn write_html_element_open(
             push_sanitized_name(out, prefix);
             out.push(':');
         }
-        push_sanitized_name(out, &attr.local);
+        push_sanitized_name(out, pool.names.name(attr.name));
         out.push_str("=\"");
         push_escaped::<true>(out, doc.strings().get(attr.value));
         out.push('"');
@@ -610,8 +610,9 @@ fn write_xml_element_open(
             .prefix(slot)
             .map(|p| p.as_ref())
             .filter(|p: &&str| !p.is_empty());
-        let prefix = stored_prefix.or_else(|| canonical_attr_prefix(attr.ns));
-        if let Some(uri) = attr_ns_uri(attr.ns, pool, slot) {
+        let attr_ns = attr.name.ns();
+        let prefix = stored_prefix.or_else(|| canonical_attr_prefix(attr_ns));
+        if let Some(uri) = attr_ns_uri(attr_ns, pool, slot) {
             if let Some(prefix) = prefix {
                 declare_xmlns_if_needed(out, scope, prefix, &uri);
             }
@@ -621,7 +622,7 @@ fn write_xml_element_open(
             push_sanitized_name(out, prefix);
             out.push(':');
         }
-        push_sanitized_name(out, &attr.local);
+        push_sanitized_name(out, pool.names.name(attr.name));
         out.push_str("=\"");
         push_escaped_xml::<true>(out, doc.strings().get(attr.value));
         out.push('"');

@@ -723,9 +723,10 @@ fn prefixed_name_is(prefix: &str, local: &str, wanted: &str) -> bool {
 
 fn attr<'a>(doc: &'a Document, id: NodeId, wanted: &str) -> Option<&'a str> {
     let data = doc.element(id)?;
-    let attrs = data.attrs(doc.attr_pool());
+    let pool = doc.attr_pool();
+    let attrs = data.attrs(pool);
     for (index, attribute) in attrs.iter().enumerate().rev() {
-        let local = &*attribute.local;
+        let local = &**pool.names.name(attribute.name);
         let matches = match doc.attr_prefix(id, index) {
             Some(prefix) => prefixed_name_is(&**prefix, local, wanted),
             None => name_is(local, wanted),

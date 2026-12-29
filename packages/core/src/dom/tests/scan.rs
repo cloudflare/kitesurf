@@ -157,7 +157,11 @@ fn attrs_of(doc: &Document, id: NodeId) -> Vec<(String, String)> {
         .iter()
         .map(|a| {
             (
-                a.local.to_string().to_ascii_lowercase(),
+                doc.attr_pool()
+                    .names
+                    .name(a.name)
+                    .to_string()
+                    .to_ascii_lowercase(),
                 doc.strings().get(a.value).to_string(),
             )
         })

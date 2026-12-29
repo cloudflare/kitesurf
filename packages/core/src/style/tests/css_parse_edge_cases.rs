@@ -267,7 +267,7 @@ fn html_fast_attr_paths_many_attrs_bare_amps_and_large_entities() {
         assert_eq!(
             attrs
                 .iter()
-                .find(|a| &*a.local == "data-k0")
+                .find(|a| &**doc.attr_pool().names.name(a.name) == "data-k0")
                 .map(|a| doc.strings().get(a.value)),
             Some("v0")
         );
@@ -276,7 +276,7 @@ fn html_fast_attr_paths_many_attrs_bare_amps_and_large_entities() {
         assert_eq!(
             attrs
                 .iter()
-                .find(|a| &*a.local == last_name.as_str())
+                .find(|a| &**doc.attr_pool().names.name(a.name) == last_name.as_str())
                 .map(|a| doc.strings().get(a.value)),
             Some(last_val.as_str()),
             "count={count}"
@@ -319,7 +319,7 @@ fn html_fast_attr_paths_many_attrs_bare_amps_and_large_entities() {
     let val = el
         .attrs(doc.attr_pool())
         .iter()
-        .find(|a| &*a.local == "data-p")
+        .find(|a| &**doc.attr_pool().names.name(a.name) == "data-p")
         .map(|a| doc.strings().get(a.value))
         .expect("data-p")
         .to_string();
@@ -358,7 +358,7 @@ fn html_crlf_and_svg_cdata_fast_paths() {
     let dm = el
         .attrs(doc.attr_pool())
         .iter()
-        .find(|a| &*a.local == "data-m")
+        .find(|a| &**doc.attr_pool().names.name(a.name) == "data-m")
         .map(|a| doc.strings().get(a.value))
         .expect("data-m")
         .to_string();

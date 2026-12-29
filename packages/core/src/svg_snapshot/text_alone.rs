@@ -70,8 +70,9 @@ fn text_path_targets(doc: &Document, text: NodeId) -> Vec<NodeId> {
     let paths = elements_named(doc, text, "textPath");
     let target = |path: NodeId| {
         let element = doc.element(path)?;
-        let mut attrs = element.attrs(doc.attr_pool()).iter();
-        let href = attrs.find(|attr| &*attr.local == "href")?;
+        let pool = doc.attr_pool();
+        let mut attrs = element.attrs(pool).iter();
+        let href = attrs.find(|attr| &**pool.names.name(attr.name) == "href")?;
         doc.get_element_by_id(doc.strings().get(href.value).trim().strip_prefix('#')?)
     };
     paths.into_iter().filter_map(target).collect()

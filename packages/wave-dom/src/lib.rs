@@ -3646,7 +3646,7 @@ impl Document {
         for rel in 0..len {
             let slot = (start + rel) as u32;
             let attr = &self.attr_pool.attrs[start + rel];
-            if &attr.local != local || attr.ns != ns {
+            if self.attr_pool.names.name(attr.name) != local || attr.name.ns() != ns {
                 continue;
             }
             if ns == NamespaceId::Custom && self.attr_pool.custom_attr_ns(slot) != custom_ns {
@@ -3896,7 +3896,7 @@ impl Document {
         (0..len).find_map(|rel| {
             let slot = (start + rel) as u32;
             let attr = &self.attr_pool.attrs[start + rel];
-            if &attr.local != local || attr.ns != ns {
+            if self.attr_pool.names.name(attr.name) != local || attr.name.ns() != ns {
                 return None;
             }
             if exact_custom
@@ -7961,11 +7961,10 @@ impl Document {
                     let interned = new_strings.adopt_attr_value(old_strings, old_entry.value);
                     let new_slot = new_pool.attrs.len() as u32;
                     new_pool.attrs.push(element::AttrEntry {
-                        local: old_entry.local.clone(),
+                        name: old_entry.name,
                         value: interned,
-                        ns: old_entry.ns,
                     });
-                    if is_id_attr(&old_entry.local, old_entry.ns) {
+                    if is_id_attr(old_pool.names.name(old_entry.name), old_entry.name.ns()) {
                         new_id = Some(interned);
                     }
                     if let Some(prefix) = old_pool.prefixes.get(&old_slot) {
@@ -7997,6 +7996,8 @@ impl Document {
                 el.class_start = new_start;
             }
         }
+        // Keys name entries in the table, so the table moves to the new pool unchanged.
+        new_pool.names = std::mem::take(&mut self.attr_pool.names);
         *self.attr_pool = new_pool;
         self.strings = new_strings;
         self.restart_attr_pool_growth();
@@ -8697,11 +8698,11 @@ impl Document {
         for rel in 0..attr_len {
             let src_slot = (src_start + rel) as u32;
             let dst_slot = dst_start + rel as u32;
-            let mut entry = self.attr_pool.attrs[src_start + rel].clone();
-            if has_inline_style
-                && entry.ns == NamespaceId::None
-                && entry.local == local_name!("style")
-            {
+            let mut entry = self.attr_pool.attrs[src_start + rel];
+            let is_style = has_inline_style
+                && entry.name.ns() == NamespaceId::None
+                && self.attr_pool.names.name(entry.name) == &local_name!("style");
+            if is_style {
                 let cloned_val = self.strings.clone_attr_value(entry.value);
                 if cloned_val != entry.value {
                     self.attr_pool.added_bytes += size_of::<TextSpan>();
@@ -8835,8 +8836,8 @@ impl Document {
                 let slot = (start + rel) as u32;
                 let entry = &self.attr_pool.attrs[start + rel];
                 attrs.push((
-                    entry.local.clone(),
-                    entry.ns,
+                    self.attr_pool.names.name(entry.name).clone(),
+                    entry.name.ns(),
                     self.attr_pool.prefix(slot).cloned(),
                     self.attr_pool.custom_attr_ns(slot).cloned(),
                     self.strings.get(entry.value).to_owned(),
@@ -12799,7 +12800,7 @@ mod tests {
             .expect("element")
             .attrs(&doc.attr_pool)
             .iter()
-            .position(|attr| attr.local == local)
+            .position(|attr| doc.attr_pool.names.name(attr.name) == &local)
             .expect("custom attr");
         assert_eq!(doc.attr_prefix(div, index), Some(&Prefix::from("b")));
     }

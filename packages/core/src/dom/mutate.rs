@@ -418,13 +418,14 @@ fn create_element_from_qname(doc: &mut Document, qname: QualName) -> NodeId {
 
 /// Match shim keys against stored qualified names (`prefix:local` or `local`).
 /// `crate::js::dom_fastpath::attr_lookup` uses the same prefix rule after HTML lowercasing.
-fn attr_matches_key(attr: &AttrEntry, prefix: Option<&Prefix>, key: &str) -> bool {
+fn attr_matches_key(doc: &Document, attr: &AttrEntry, prefix: Option<&Prefix>, key: &str) -> bool {
+    let local = doc.attr_pool().names.name(attr.name);
     match prefix {
-        None => &*attr.local == key,
+        None => &**local == key,
         Some(prefix) => key
             .strip_prefix(&**prefix)
             .and_then(|rest| rest.strip_prefix(':'))
-            .is_some_and(|local| local == &*attr.local),
+            .is_some_and(|rest| rest == &**local),
     }
 }
 
@@ -435,19 +436,18 @@ fn attr_qname_for_entry(
     attr: &AttrEntry,
 ) -> QualName {
     let prefix = doc.attr_prefix(node_id, attr_index).cloned();
-    let ns = if attr.ns == NamespaceId::Custom {
+    let pool = doc.attr_pool();
+    let local = pool.names.name(attr.name);
+    let ns = if attr.name.ns() == NamespaceId::Custom {
         let Some(el) = doc.element(node_id) else {
-            return QualName::new(prefix, Namespace::from(""), attr.local.clone());
+            return QualName::new(prefix, Namespace::from(""), local.clone());
         };
         let slot = el.attr_start.saturating_add(attr_index as u32);
-        doc.attr_pool()
-            .custom_attr_ns(slot)
-            .cloned()
-            .unwrap_or_default()
+        pool.custom_attr_ns(slot).cloned().unwrap_or_default()
     } else {
-        attr.ns.to_markup5ever()
+        attr.name.ns().to_markup5ever()
     };
-    QualName::new(prefix, ns, attr.local.clone())
+    QualName::new(prefix, ns, local.clone())
 }
 
 fn attr_name_for_key(doc: &Document, node_id: NodeId, key: &str) -> QualName {
@@ -457,7 +457,7 @@ fn attr_name_for_key(doc: &Document, node_id: NodeId, key: &str) -> QualName {
     let attrs = doc.attr_pool().attrs(el);
     for (index, attr) in attrs.iter().enumerate() {
         let prefix = doc.attr_prefix(node_id, index);
-        if attr_matches_key(attr, prefix, key) {
+        if attr_matches_key(doc, attr, prefix, key) {
             return attr_qname_for_entry(doc, node_id, index, attr);
         }
     }
@@ -632,11 +632,12 @@ fn has_unprefixed_id(doc: &Document, node: NodeId) -> bool {
     let Some(el) = doc.element(node) else {
         return false;
     };
-    let attrs = doc.attr_pool().attrs(el);
+    let pool = doc.attr_pool();
+    let attrs = pool.attrs(el);
     for (index, attr) in attrs.iter().enumerate() {
         if doc.attr_prefix(node, index).is_none()
-            && attr.ns == NamespaceId::None
-            && attr.local == local_name!("id")
+            && attr.name.ns() == NamespaceId::None
+            && pool.names.name(attr.name) == &local_name!("id")
             && !doc.strings().get(attr.value).is_empty()
         {
             return true;
@@ -1719,23 +1720,25 @@ fn copy_attributes(from: &Document, to: &mut Document, from_id: NodeId, to_id: N
     let Some(source) = from.element(from_id) else {
         return;
     };
-    let attrs = from.attr_pool().attrs(source);
+    let pool = from.attr_pool();
+    let attrs = pool.attrs(source);
     for (index, attr) in attrs.iter().enumerate() {
         let value = from.strings().get(attr.value);
         let prefix = from.attr_prefix(from_id, index).cloned();
-        if attr.ns == NamespaceId::Custom {
+        let local = pool.names.name(attr.name).clone();
+        if attr.name.ns() == NamespaceId::Custom {
             let slot = source.attr_start.saturating_add(index as u32);
-            let custom = from.attr_pool().custom_attr_ns(slot).cloned();
+            let custom = pool.custom_attr_ns(slot).cloned();
             to.set_attr_with_custom_ns(
                 to_id,
-                attr.local.clone(),
-                attr.ns,
+                local,
+                attr.name.ns(),
                 prefix,
                 custom.as_ref(),
                 value,
             );
         } else {
-            to.set_attr(to_id, attr.local.clone(), attr.ns, prefix, value);
+            to.set_attr(to_id, local, attr.name.ns(), prefix, value);
         }
     }
 }

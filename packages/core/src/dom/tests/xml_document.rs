@@ -407,3 +407,36 @@ fn import_subtree_keeps_names_and_lists_the_copied_elements() {
     );
     assert!(dest.import_subtree(&dest, copied[0]).is_empty());
 }
+
+#[test]
+fn import_subtree_translates_attribute_names_between_documents() {
+    // The two documents learn attribute names in a different order, so a copied key is wrong.
+    let source = DomHandle::new(
+        "<!doctype html><div id='s' data-x='one'></div>",
+        "https://example.test/",
+    );
+    let dest = DomHandle::new(
+        "<!doctype html><p title='t' class='c'></p>",
+        "https://example.test/",
+    );
+    let src = u32::try_from(source.query_selector("#s").expect("source div")).expect("id");
+    let copied = dest.import_subtree(&source, src);
+    assert_eq!(copied.len(), 1);
+    let body = u32::try_from(dest.query_selector("body").expect("body")).expect("body id");
+    assert!(dest.append_child_node(body, copied[0]));
+    assert_eq!(
+        dest.outer_html(copied[0]),
+        "<div id=\"s\" data-x=\"one\"></div>"
+    );
+    assert_eq!(
+        dest.query_selector("[data-x]").expect("query"),
+        copied[0] as i32
+    );
+    let node = dest.resolve_node_id(copied[0]).expect("copied node");
+    let doc = dest.doc_for_test().borrow();
+    assert_eq!(
+        doc.attr(node, &html5ever::local_name!("data-x")),
+        Some("one")
+    );
+    assert_eq!(doc.attr(node, &html5ever::local_name!("class")), None);
+}

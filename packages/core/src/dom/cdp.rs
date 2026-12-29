@@ -909,18 +909,22 @@ fn attributes_bytes(doc: &Document, node: NodeId, attrs: &[wave_dom::AttrEntry])
     if attrs.is_empty() {
         return 0;
     }
+    let pool = doc.attr_pool();
     let mut bytes =
         property_size("attributes").saturating_add(array_size(attrs.len().saturating_mul(2)));
     for (index, attr) in attrs.iter().enumerate() {
         let prefix = doc.attr_prefix(node, index).map(|p| p.as_ref());
         bytes = bytes
-            .saturating_add(qualified_name_size(prefix, attr.local.as_ref()))
+            .saturating_add(qualified_name_size(
+                prefix,
+                pool.names.name(attr.name).as_ref(),
+            ))
             .saturating_add(string_size(&[doc.strings().get(attr.value)]));
     }
     let namespaced = attrs
         .iter()
         .enumerate()
-        .filter(|(index, attr)| attr_namespace_uri(doc, node, *index, attr.ns).is_some())
+        .filter(|(index, attr)| attr_namespace_uri(doc, node, *index, attr.name.ns()).is_some())
         .count();
     if namespaced == 0 {
         return bytes;
@@ -936,15 +940,16 @@ fn attributes_bytes(doc: &Document, node: NodeId, attrs: &[wave_dom::AttrEntry])
             .saturating_mul(namespaced),
         );
     for (index, attr) in attrs.iter().enumerate() {
-        let Some(namespace_uri) = attr_namespace_uri(doc, node, index, attr.ns) else {
+        let Some(namespace_uri) = attr_namespace_uri(doc, node, index, attr.name.ns()) else {
             continue;
         };
         let prefix = doc.attr_prefix(node, index).map(|p| p.as_ref());
+        let local = pool.names.name(attr.name).as_ref();
         bytes = bytes
-            .saturating_add(qualified_name_size(prefix, attr.local.as_ref()))
+            .saturating_add(qualified_name_size(prefix, local))
             .saturating_add(string_size(&[&namespace_uri]))
             .saturating_add(string_size(&[prefix.unwrap_or("")]))
-            .saturating_add(string_size(&[attr.local.as_ref()]));
+            .saturating_add(string_size(&[local]));
     }
     bytes
 }
@@ -1024,11 +1029,12 @@ pub(crate) fn describe_attributes(doc: &Document, id: NodeId) -> Option<Attribut
         return Some(empty);
     }
     let data = doc.element(id)?;
-    let attrs = data.attrs(doc.attr_pool());
+    let pool = doc.attr_pool();
+    let attrs = data.attrs(pool);
     let mut flat: Vec<String> = Vec::with_capacity(attrs.len() * 2);
     let mut attribute_namespaces = Vec::new();
     for (index, attr) in attrs.iter().enumerate() {
-        let local_name = attr.local.to_string();
+        let local_name = pool.names.name(attr.name).to_string();
         let prefix = doc.attr_prefix(id, index).map(ToString::to_string);
         // A bare xmlns carries an empty prefix, which must not become ":xmlns".
         let qualified_name = match prefix.as_deref() {
@@ -1037,7 +1043,7 @@ pub(crate) fn describe_attributes(doc: &Document, id: NodeId) -> Option<Attribut
         };
         flat.push(qualified_name.clone());
         flat.push(doc.strings().get(attr.value).to_string());
-        if let Some(namespace_uri) = attr_namespace_uri(doc, id, index, attr.ns) {
+        if let Some(namespace_uri) = attr_namespace_uri(doc, id, index, attr.name.ns()) {
             attribute_namespaces.push(CdpAttributeNamespace {
                 qualified_name,
                 namespace_uri,

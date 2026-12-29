@@ -493,7 +493,7 @@ pub(crate) fn choose_id_prefix(doc: &Document) -> String {
             continue;
         };
         for attr in element.attrs(pool) {
-            if attr.ns != NamespaceId::None || &*attr.local != "id" {
+            if attr.name.ns() != NamespaceId::None || &**pool.names.name(attr.name) != "id" {
                 continue;
             }
             let id = strings.get(attr.value);
@@ -785,9 +785,10 @@ impl<'a> SvgWriter<'a> {
             );
         }
         let stamp_id = if !self.verbatim && nesting > 0 {
-            let has_id = element.attrs(self.doc.attr_pool()).iter().any(|attr| {
-                attr.ns == NamespaceId::None
-                    && &*attr.local == "id"
+            let pool = self.doc.attr_pool();
+            let has_id = element.attrs(pool).iter().any(|attr| {
+                attr.name.ns() == NamespaceId::None
+                    && &**pool.names.name(attr.name) == "id"
                     && !self.doc.strings().get(attr.value).is_empty()
             });
             (!has_id).then(|| synthetic_id(self.prefix, self.written))
@@ -875,9 +876,11 @@ impl<'a> SvgWriter<'a> {
         let viewport = self.doc.viewport();
         let viewport = (viewport.width, viewport.height);
         let mut has_style_attr = false;
-        for attr in element.attrs(self.doc.attr_pool()) {
-            let local = &*attr.local;
-            if attr.ns == NamespaceId::Xmlns || local == "xmlns" || local.starts_with("xmlns:") {
+        let pool = self.doc.attr_pool();
+        for attr in element.attrs(pool) {
+            let local = &**pool.names.name(attr.name);
+            let attr_ns = attr.name.ns();
+            if attr_ns == NamespaceId::Xmlns || local == "xmlns" || local.starts_with("xmlns:") {
                 continue;
             }
             if stamps.iter().any(|(name, _)| *name == local) {
@@ -889,13 +892,13 @@ impl<'a> SvgWriter<'a> {
             if !self.keeps_names && is_name(local) {
                 continue;
             }
-            if attr.ns == NamespaceId::Custom {
+            if attr_ns == NamespaceId::Custom {
                 continue;
             }
             if local.contains(':') && !local.starts_with("xlink:") && !local.starts_with("xml:") {
                 continue;
             }
-            let prefix = match attr.ns {
+            let prefix = match attr_ns {
                 NamespaceId::XLink => "xlink:",
                 NamespaceId::Xml => "xml:",
                 _ => "",
@@ -995,11 +998,12 @@ fn collect_stamps(
     let parent = parent_style.as_deref();
     let font_size = style.get_font().font_size.computed_size().px();
     let mut own = 0u8;
-    for attr in element.attrs(doc.attr_pool()) {
-        if attr.ns != NamespaceId::None {
+    let pool = doc.attr_pool();
+    for attr in element.attrs(pool) {
+        if attr.name.ns() != NamespaceId::None {
             continue;
         }
-        own |= match &*attr.local {
+        own |= match &**pool.names.name(attr.name) {
             "font-size" => 1,
             "fill" => 2,
             "stroke" => 4,

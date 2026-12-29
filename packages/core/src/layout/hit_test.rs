@@ -108,7 +108,7 @@ fn svg_attr<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> 
     let entry = element
         .attrs(pool)
         .iter()
-        .find(|entry| (&*entry.local).eq_ignore_ascii_case(name))?;
+        .find(|entry| (&**pool.names.name(entry.name)).eq_ignore_ascii_case(name))?;
     Some(doc.strings().get(entry.value))
 }
 

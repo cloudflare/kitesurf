@@ -16,7 +16,7 @@ use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::UrlExtraData;
 
 use crate::text_buf::TextSpan;
-use crate::{attr_damage, AttrEntry, Document, NamespaceId, NodeId};
+use crate::{attr_damage, AttrEntry, AttrPool, Document, NamespaceId, NodeId};
 
 type Block = ServoArc<Locked<PropertyDeclarationBlock>>;
 
@@ -53,8 +53,8 @@ impl fmt::Debug for DeferredText {
     }
 }
 
-fn is_style(attr: &AttrEntry) -> bool {
-    attr.ns == NamespaceId::None && attr.local == local_name!("style")
+fn is_style(pool: &AttrPool, attr: &AttrEntry) -> bool {
+    attr.name.ns() == NamespaceId::None && pool.names.name(attr.name) == &local_name!("style")
 }
 
 impl Document {
@@ -164,7 +164,7 @@ impl Document {
                 .attrs
                 .get(start..end)?
                 .iter()
-                .position(is_style)
+                .position(|attr| is_style(&self.attr_pool, attr))
         });
         let position = match position {
             Some(position) => position,
@@ -177,10 +177,11 @@ impl Document {
                 el.set_attr(pool, strings, style, NamespaceId::None, None, "");
                 let start = el.attr_start as usize;
                 let end = start + el.attr_len() as usize;
-                let Some(position) = pool
+                let pool_ref: &AttrPool = pool;
+                let Some(position) = pool_ref
                     .attrs
                     .get(start..end)
-                    .and_then(|attrs| attrs.iter().position(is_style))
+                    .and_then(|attrs| attrs.iter().position(|attr| is_style(pool_ref, attr)))
                 else {
                     return;
                 };

@@ -580,7 +580,7 @@ pub(super) fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Opt
     let entry = element
         .attrs(pool)
         .iter()
-        .find(|entry| &*entry.local == name)?;
+        .find(|entry| &**pool.names.name(entry.name) == name)?;
     Some(doc.strings().get(entry.value))
 }
 

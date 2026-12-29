@@ -19,6 +19,7 @@ use style::stylist::CascadeData;
 use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
+use crate::names::NameKey;
 use crate::text_buf::{more_than_eighth_spare, InternedStr, StringInterner, TextSpan};
 use crate::NodeId;
 
@@ -26,7 +27,7 @@ use crate::NodeId;
 pub(crate) const ATTR_SLOT_OVERFLOW: u32 = u32::MAX;
 
 const _: () = assert!(size_of::<NamespaceId>() == 1);
-const _: () = assert!(size_of::<AttrEntry>() <= 16);
+const _: () = assert!(size_of::<AttrEntry>() == 8);
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
 const _: () = assert!(size_of::<ElementData>() <= 48);
 #[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
@@ -219,18 +220,17 @@ pub(crate) struct AttrSpec<'a> {
 }
 
 /// Stored attribute entry whose value lives in the document interner.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttrEntry {
-    pub local: LocalName,
+    pub name: NameKey,
     pub value: InternedStr,
-    pub ns: NamespaceId,
 }
 
 /// Flat per-document storage for element attributes, prefixes, and class tokens.
 #[derive(Debug, Default)]
 pub struct AttrPool {
     /// The names of the elements and attributes of this document.
-    pub(crate) names: crate::names::NameTable,
+    pub names: crate::names::NameTable,
     pub(crate) attrs: Vec<AttrEntry>,
     pub(crate) classes: Vec<AtomIdent>,
     pub(crate) prefixes: FxHashMap<u32, Prefix>,
@@ -823,11 +823,12 @@ impl ElementData {
         let affects_class = is_class_attr(&local, ns);
         let flag = attr_flag(&local, ns);
         let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
+        let key = pool.names.key(&local, ns);
         let start = self.attr_start as usize;
         let len = self.attr_len() as usize;
         let found = (0..len).find(|&rel| {
             let attr = &pool.attrs[start + rel];
-            if attr.local != local || attr.ns != ns {
+            if attr.name != key {
                 return false;
             }
             ns != NamespaceId::Custom || pool.custom_attr_ns((start + rel) as u32) == custom_ns
@@ -863,9 +864,8 @@ impl ElementData {
             let slot = self.append_attr_to_pool(
                 pool,
                 AttrEntry {
-                    local,
+                    name: key,
                     value: interned,
-                    ns,
                 },
                 prefix,
             );
@@ -907,14 +907,21 @@ impl ElementData {
         let flag = attr_flag(&local, ns);
         let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
         let interned = pool.store_value(interner, value, affects_id);
+        // Consecutive attributes often repeat the previous name, which saves the table lookup.
+        let previous = pool.attrs.last().copied();
+        let reused =
+            previous.filter(|prev| prev.name.ns() == ns && pool.names.name(prev.name) == &local);
+        let name = match reused {
+            Some(prev) => prev.name,
+            None => pool.names.key(&local, ns),
+        };
         if self.attr_len() == 0 {
             self.attr_start = u32::try_from(pool.attrs.len()).unwrap_or(ATTR_SLOT_OVERFLOW);
         }
         let slot = pool.push_attr(
             AttrEntry {
-                local,
+                name,
                 value: interned,
-                ns,
             },
             prefix,
         );
@@ -1019,7 +1026,7 @@ impl ElementData {
         let rel = (0..len).find(|&rel| {
             let slot = (start + rel) as u32;
             let attr = &pool.attrs[start + rel];
-            if &attr.local != local || attr.ns != ns {
+            if pool.names.name(attr.name) != local || attr.name.ns() != ns {
                 return false;
             }
             !exact_custom || ns != NamespaceId::Custom || pool.custom_attr_ns(slot) == custom_ns
@@ -1044,10 +1051,9 @@ impl ElementData {
         }
         self.set_attr_len(self.attr_len().saturating_sub(1));
         if removed_flag & EL_HAS_PRES_HINTS != 0 {
-            let any_hint = pool
-                .attrs(self)
-                .iter()
-                .any(|attr| is_presentational_hint_attr(&attr.local, attr.ns));
+            let any_hint = pool.attrs(self).iter().any(|attr| {
+                is_presentational_hint_attr(pool.names.name(attr.name), attr.name.ns())
+            });
             if any_hint {
                 self.flags |= EL_HAS_PRES_HINTS;
             } else {
@@ -1059,7 +1065,7 @@ impl ElementData {
             let still_present = pool
                 .attrs(self)
                 .iter()
-                .any(|attr| &attr.local == local && attr.ns == ns);
+                .any(|attr| pool.names.name(attr.name) == local && attr.name.ns() == ns);
             if still_present {
                 self.flags |= single_flag;
             } else {
@@ -1070,7 +1076,7 @@ impl ElementData {
             let still_present = pool
                 .attrs(self)
                 .iter()
-                .any(|attr| is_link_href(&attr.local, attr.ns));
+                .any(|attr| is_link_href(pool.names.name(attr.name), attr.name.ns()));
             if still_present {
                 self.flags |= EL_IS_LINK;
             } else {
@@ -1081,7 +1087,7 @@ impl ElementData {
             let remaining = pool
                 .attrs(self)
                 .iter()
-                .find(|attr| is_id_attr(&attr.local, attr.ns))
+                .find(|attr| is_id_attr(pool.names.name(attr.name), attr.name.ns()))
                 .map(|attr| attr.value);
             if remaining.is_none() {
                 self.flags &= !EL_HAS_ID;
@@ -1115,7 +1121,7 @@ impl ElementData {
     ) -> Option<&'a str> {
         pool.attrs(self)
             .iter()
-            .find(|attr| &attr.local == local && attr.ns == ns)
+            .find(|attr| pool.names.name(attr.name) == local && attr.name.ns() == ns)
             .map(|attr| interner.get(attr.value))
     }
 
@@ -1123,7 +1129,7 @@ impl ElementData {
     pub fn has_attr(&self, pool: &AttrPool, local: &LocalName) -> bool {
         pool.attrs(self)
             .iter()
-            .any(|attr| &attr.local == local && attr.ns == NamespaceId::None)
+            .any(|attr| pool.names.name(attr.name) == local && attr.name.ns() == NamespaceId::None)
     }
 }
 
@@ -1405,7 +1411,7 @@ mod tests {
         let idx = element
             .attrs(&pool)
             .iter()
-            .position(|attr| attr.ns == NamespaceId::XLink)
+            .position(|attr| attr.name.ns() == NamespaceId::XLink)
             .expect("xlink attr exists");
         let slot = element.attr_start + idx as u32;
         assert_eq!(pool.prefix(slot), Some(&xlink));
@@ -1437,6 +1443,30 @@ mod tests {
         element.remove_attr(&mut pool, &local_name!("title"), NamespaceId::None);
         assert_eq!(element.id_str(&pool, &interner), Some("keep"));
         assert_eq!(element.attrs(&pool).len(), 2);
+    }
+
+    #[test]
+    fn svg_xlink_href_and_html_href_keep_their_namespaces() {
+        let doc = crate::Document::from_html(
+            "<!doctype html><a id='html' href='https://example.test/html'></a>\
+             <svg><use id='svg' xlink:href='#icon'></use></svg>",
+        );
+        let html_a = doc.get_element_by_id("html").expect("html anchor");
+        let svg_use = doc.get_element_by_id("svg").expect("svg use");
+        assert_eq!(
+            doc.attr(html_a, &local_name!("href")),
+            Some("https://example.test/html")
+        );
+        assert_eq!(doc.attr(svg_use, &local_name!("href")), None);
+        let pool = doc.attr_pool();
+        let element = doc.element(svg_use).expect("use element");
+        let href = element
+            .attrs(pool)
+            .iter()
+            .find(|attr| pool.names.name(attr.name) == &local_name!("href"))
+            .expect("xlink href");
+        assert_eq!(href.name.ns(), NamespaceId::XLink);
+        assert_eq!(doc.strings().get(href.value), "#icon");
     }
 
     #[test]

@@ -252,10 +252,10 @@ impl<'a> SvgNode<'a> for DomNode<'a> {
 
     fn attr(self, name: &str) -> Option<&'a str> {
         let element = self.doc.element(self.node)?;
-        let attr = element
-            .attrs(self.doc.attr_pool())
-            .iter()
-            .find(|attr| attr.ns == NamespaceId::None && &*attr.local == name)?;
+        let pool = self.doc.attr_pool();
+        let attr = element.attrs(pool).iter().find(|attr| {
+            attr.name.ns() == NamespaceId::None && &**pool.names.name(attr.name) == name
+        })?;
         Some(self.doc.strings().get(attr.value))
     }
 

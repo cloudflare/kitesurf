@@ -134,9 +134,10 @@ impl Document {
             return true;
         }
         let dir = local_name!("dir");
-        el.attrs(&self.attr_pool).iter().any(|attr| {
-            attr.ns == NamespaceId::None
-                && attr.local == dir
+        let pool = &self.attr_pool;
+        el.attrs(pool).iter().any(|attr| {
+            attr.name.ns() == NamespaceId::None
+                && pool.names.name(attr.name) == &dir
                 && self.strings.get(attr.value).eq_ignore_ascii_case("auto")
         })
     }
@@ -329,15 +330,17 @@ impl Document {
         for index in 0..len {
             let slot = (start + index) as u32;
             let attr = &self.attr_pool.attrs[start + index];
-            let namespace = if attr.ns == NamespaceId::Custom {
+            let name = self.attr_pool.names.name(attr.name);
+            let attr_ns = attr.name.ns();
+            let namespace = if attr_ns == NamespaceId::Custom {
                 self.attr_pool
                     .custom_attr_ns(slot)
                     .cloned()
                     .unwrap_or(ns!())
             } else {
-                attr.ns.to_markup5ever()
+                attr_ns.to_markup5ever()
             };
-            let local = style::LocalName::cast(&attr.local).clone();
+            let local = style::LocalName::cast(name).clone();
             let ident = AttrIdentifier {
                 local_name: local.clone(),
                 name: local,
@@ -345,9 +348,9 @@ impl Document {
                 prefix: None,
             };
             let text = self.strings.get(attr.value);
-            let value = if attr.ns == NamespaceId::None && attr.local == local_name!("id") {
+            let value = if attr_ns == NamespaceId::None && *name == local_name!("id") {
                 AttrValue::Atom(style::Atom::from(text))
-            } else if attr.ns == NamespaceId::None && attr.local == local_name!("class") {
+            } else if attr_ns == NamespaceId::None && *name == local_name!("class") {
                 let classes = text
                     .split_ascii_whitespace()
                     .map(style::Atom::from)
@@ -376,7 +379,7 @@ impl Document {
         for index in 0..len {
             let slot = (start + index) as u32;
             let attr = &self.attr_pool.attrs[start + index];
-            if &attr.local != local || attr.ns != ns {
+            if self.attr_pool.names.name(attr.name) != local || attr.name.ns() != ns {
                 continue;
             }
             if exact_custom

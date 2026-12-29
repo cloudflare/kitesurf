@@ -83,8 +83,9 @@ fn element_ns<'a>(data: &'a ElementData) -> &'a str {
 }
 
 fn attr_ns<'a>(doc: &'a Document, node: NodeId, attr_index: usize, attr: &AttrEntry) -> &'a str {
-    if attr.ns != NamespaceId::Custom {
-        return builtin_ns_str(attr.ns);
+    let ns = attr.name.ns();
+    if ns != NamespaceId::Custom {
+        return builtin_ns_str(ns);
     }
     let Some(el) = doc.element(node) else {
         return "";
@@ -117,7 +118,7 @@ impl<'a> XmlWriter<'a> {
     }
 
     fn attr_name(&self, node: NodeId, attr_index: usize, attr: &'a AttrEntry) -> AttrName<'a> {
-        let local: &'a str = &attr.local;
+        let local: &'a str = self.doc.attr_pool().names.name(attr.name);
         let ns: &'a str = attr_ns(self.doc, node, attr_index, attr);
         let prefix = self
             .doc

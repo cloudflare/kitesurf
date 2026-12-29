@@ -2082,11 +2082,12 @@ pub(crate) struct StartupScanResult {
 
 fn unprefixed_id<'a>(doc: &'a Document, node: NodeId) -> Option<&'a str> {
     let el = doc.element(node)?;
-    let attrs = doc.attr_pool().attrs(el);
+    let pool = doc.attr_pool();
+    let attrs = pool.attrs(el);
     for (index, attr) in attrs.iter().enumerate() {
         if doc.attr_prefix(node, index).is_none()
-            && attr.ns == NamespaceId::None
-            && attr.local == local_name!("id")
+            && attr.name.ns() == NamespaceId::None
+            && pool.names.name(attr.name) == &local_name!("id")
         {
             let value = doc.strings().get(attr.value);
             if !value.is_empty() {
@@ -2103,18 +2104,19 @@ fn has_unprefixed_attr(
     data: &ElementData,
     local: &LocalName,
 ) -> bool {
-    let attrs = doc.attr_pool().attrs(data);
-    attrs
-        .iter()
-        .enumerate()
-        .any(|(index, attr)| doc.attr_prefix(node, index).is_none() && attr.local == *local)
+    let pool = doc.attr_pool();
+    let attrs = pool.attrs(data);
+    attrs.iter().enumerate().any(|(index, attr)| {
+        doc.attr_prefix(node, index).is_none() && pool.names.name(attr.name) == local
+    })
 }
 
 fn has_preload_rel(doc: &Document, node: NodeId, data: &ElementData) -> bool {
-    let attrs = doc.attr_pool().attrs(data);
+    let pool = doc.attr_pool();
+    let attrs = pool.attrs(data);
     attrs.iter().enumerate().any(|(index, attr)| {
         doc.attr_prefix(node, index).is_none()
-            && attr.local == local_name!("rel")
+            && pool.names.name(attr.name) == &local_name!("rel")
             && doc
                 .strings()
                 .get(attr.value)
