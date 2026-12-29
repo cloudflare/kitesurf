@@ -335,6 +335,90 @@ fn first_line_style_applies_after_display_changes_to_inline() {
     );
 }
 
+/// An inline-block sizes to its text with the `::first-line` font, and a box without a rule does
+/// not. Monospace glyphs are wider than serif ones, so the width names the font that sized it.
+#[test]
+fn first_line_font_sizes_an_inline_block_to_its_text() {
+    let page = Page::new(
+        ".w::first-line{font-family:monospace}",
+        "<div id=w1 class=w style='display:inline-block;font:20px serif'>iiiiiiii</div>\
+         <span id=wmono style='font:20px monospace'>iiiiiiii</span>\
+         <div id=w2 style='display:inline-block;font:20px serif'>iiiiiiii</div>\
+         <span id=wserif style='font:20px serif'>iiiiiiii</span>",
+    );
+    let mono = page.inline_rect("#wmono")[2];
+    let serif = page.inline_rect("#wserif")[2];
+    near(
+        page.rect("#w1")[2],
+        mono,
+        "first-line font sizes the inline-block",
+    );
+    near(
+        page.rect("#w2")[2],
+        serif,
+        "control: no rule keeps the box font",
+    );
+    assert!(
+        (mono - serif).abs() > 0.5,
+        "control: monospace and serif must differ ({mono} vs {serif})"
+    );
+}
+
+/// The wide font styles only the text before a forced break; the longer serif line after it is
+/// narrower than the first line.
+#[test]
+fn first_line_font_applies_only_before_a_forced_break() {
+    let page = Page::new(
+        ".b::first-line{font-family:monospace}",
+        "<div id=b1 class=b style='display:inline-block;font:20px serif'>\
+         iiiiiiii<br>iiiiiiiiii</div>\
+         <span id=bmono style='font:20px monospace'>iiiiiiii</span>\
+         <span id=bserif style='font:20px serif'>iiiiiiiiii</span>",
+    );
+    let mono = page.inline_rect("#bmono")[2];
+    let serif = page.inline_rect("#bserif")[2];
+    near(
+        page.rect("#b1")[2],
+        mono,
+        "the wide font ends at the forced break",
+    );
+    assert!(
+        serif < mono - 0.5,
+        "control: ten serif glyphs must fit in eight monospace ones ({serif} vs {mono})"
+    );
+}
+
+/// Min-content uses the wide font for the first word only, so the longer second word in the
+/// narrow font does not widen it.
+#[test]
+fn first_line_font_applies_to_the_first_word_of_min_content() {
+    let page = Page::new(
+        ".m::first-line{font-family:monospace}",
+        "<div id=m1 class=m style='display:inline-block;width:min-content;font:20px serif'>\
+         iiiiiiii iiiiiiiiiiii</div>\
+         <div id=m2 style='display:inline-block;width:min-content;font:20px serif'>\
+         iiiiiiii iiiiiiiiiiii</div>\
+         <span id=mmono style='font:20px monospace'>iiiiiiii</span>\
+         <span id=mserif style='font:20px serif'>iiiiiiiiiiii</span>",
+    );
+    let mono = page.inline_rect("#mmono")[2];
+    let serif = page.inline_rect("#mserif")[2];
+    near(
+        page.rect("#m1")[2],
+        mono,
+        "min-content sizes the first word in the first-line font",
+    );
+    near(
+        page.rect("#m2")[2],
+        serif,
+        "control: no rule keeps the box font",
+    );
+    assert!(
+        serif < mono - 0.5,
+        "control: twelve serif glyphs must fit in eight monospace ones ({serif} vs {mono})"
+    );
+}
+
 /// The measuring pass over the first line must not multiply with nesting or with span count.
 #[test]
 fn first_line_layout_time_is_bounded() {

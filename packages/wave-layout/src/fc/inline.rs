@@ -990,65 +990,34 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
     s.central_baseline = style.uses_central_baseline();
-    if ctx.first_line_sources.contains_key(&box_id) {
-        collect(ctx, box_id, space, None, &mut s);
-        // The room beside a ruby depends on the glyphs of the text next to it.
-        let advance_only = s.rubies.is_empty();
-        shape_items(ctx, &mut s, advance_only, None, root_plaintext, direction == Direction::Rtl);
-    } else {
+    let first_line = ctx.first_line_sources.get(&box_id).cloned();
+    if first_line.is_none() {
         let key = ContentKey { mode: space.writing_mode, quirks: space.quirks_mode, plaintext: root_plaintext, base_rtl: direction == Direction::Rtl, central_baseline: s.central_baseline, ruby_keeps_space: space.ruby_keeps_space, ruby_ends_line: space.ruby_ends_line, basis: inner_basis, relative_block: None, available: None };
         prepare(ctx, box_id, space, key, &mut s);
     }
-    reads_room |= s.size_use.basis || s.size_use.split;
-    reads_room |= s.dom_styles.iter().any(style_reads_room);
     let mut atomic_space = space.clone();
     atomic_space.ignore_preferred_inline = false;
+    let mut root_style_id = None;
     if let Some(node) = boxes.get(box_id) {
+        root_style_id = Some(node.style_id);
         atomic_space.pct_block = crate::fc::block::intrinsic_block_basis(node.kind, style, space, pb_block, mode);
         atomic_space.definite_block = false;
     }
-    let (mut advance, mut seen) = (0.0f32, 0usize);
-    for idx in 0..s.items.len() {
-        let (id, owner, base, bidi_offset) = match s.items[idx] {
-            Item::Pending(id, owner, base, bidi_offset, ..) => {
-                reads_room |= atomic_reads_room(ctx, id, space);
-                (id, owner, base, bidi_offset)
-            }
-            Item::PendingFloat(id, ..) => {
-                reads_room |= atomic_reads_room(ctx, id, space);
-                let sizes = if matches!(
-                    style.display,
-                    DisplayMode::RubyBase
-                        | DisplayMode::RubyBaseContainer
-                        | DisplayMode::RubyText
-                        | DisplayMode::RubyTextContainer
-                ) {
-                    IntrinsicSizes::default()
-                } else {
-                    float_contribution(ctx, id, &atomic_space, mode)
-                };
-                s.float_sizes.push(sizes);
-                s.items[idx] = Item::Float(u32::try_from(s.float_sizes.len() - 1).unwrap_or(u32::MAX));
-                s.refresh_item(idx);
-                continue;
-            }
-            _ => continue,
-        };
-        advance = see_tabs(&mut s, seen..idx, advance);
-        seen = idx;
-        let ruby = ruby_column_space(ctx, &mut s, id, bidi_offset, advance, &atomic_space);
-        let measure_space = ruby.as_deref().unwrap_or(&atomic_space);
-        let mut atom = Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, measure_space, mode, true) };
-        if ruby.is_some() {
-            let (start, end) = ruby_overhang(ctx, &mut s, idx, id, measure_space, advance + atom.inline);
-            atom.over_end = end;
-            atom.inline = (atom.inline - start - end).max(0.0);
+    let (mut result, float_run) = match (first_line, root_style_id) {
+        (Some(source), Some(root_style_id)) => {
+            // The first line of the max-content size ends at the first forced break and that of the
+            // min-content size after its first unbreakable piece, so each pass styles its own line.
+            let strut_quirks = space.quirks_mode || ctx.doc.is_some_and(|d| d.quirks_mode() != style::context::QuirksMode::NoQuirks);
+            prepare_first_line(ctx, box_id, root_style_id, style, &atomic_space, &source, &mut s, f32::INFINITY, mode, direction, root_plaintext, None, strut_quirks);
+            let (mut sizes, run) = measure_items_pass(ctx, &mut s, style, space, &atomic_space, mode, indent, allow_wrap, float_run, &mut reads_room);
+            prepare_first_line(ctx, box_id, root_style_id, style, &atomic_space, &source, &mut s, 0.0, mode, direction, root_plaintext, None, strut_quirks);
+            let (min_sizes, _) = measure_items_pass(ctx, &mut s, style, space, &atomic_space, mode, indent, allow_wrap, float_run, &mut reads_room);
+            sizes.min_content = min_sizes.min_content;
+            sizes.max_content = sizes.max_content.max(sizes.min_content);
+            (sizes, run)
         }
-        let at = s.push_atomic(atom);
-        s.items[idx] = Item::Atomic(at);
-        s.refresh_item(idx);
-    }
-    let (mut result, float_run) = measure_items(&s.items, &s.parts_pool, &s.atomics_pool, &s.edges_pool, &s.item_advances, &s.item_flags, &s.clone_start, &s.clone_end, &s.float_sizes, &s.breakable, indent, allow_wrap, float_run);
+        _ => measure_items_pass(ctx, &mut s, style, space, &atomic_space, mode, indent, allow_wrap, float_run, &mut reads_room),
+    };
     result.min_content = ceil_to_layout_unit(result.min_content);
     result.max_content = ceil_to_layout_unit(result.max_content);
     if style.has_inline_size_containment() {
@@ -1098,6 +1067,54 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     s.trim_large();
     ctx.inline_scratch = Some(s);
     (result, float_run)
+}
+/// Convert the pending items of one measuring pass into atomics and measure its content.
+#[inline(never)]
+fn measure_items_pass(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &BoxStyle, space: &ConstraintSpace, atomic_space: &ConstraintSpace, mode: WritingMode, indent: f32, allow_wrap: bool, float_run: f32, reads_room: &mut bool) -> (IntrinsicSizes, f32) {
+    *reads_room |= s.size_use.basis || s.size_use.split;
+    *reads_room |= s.dom_styles.iter().any(style_reads_room);
+    let (mut advance, mut seen) = (0.0f32, 0usize);
+    for idx in 0..s.items.len() {
+        let (id, owner, base, bidi_offset) = match s.items[idx] {
+            Item::Pending(id, owner, base, bidi_offset, ..) => {
+                *reads_room |= atomic_reads_room(ctx, id, space);
+                (id, owner, base, bidi_offset)
+            }
+            Item::PendingFloat(id, ..) => {
+                *reads_room |= atomic_reads_room(ctx, id, space);
+                let sizes = if matches!(
+                    style.display,
+                    DisplayMode::RubyBase
+                        | DisplayMode::RubyBaseContainer
+                        | DisplayMode::RubyText
+                        | DisplayMode::RubyTextContainer
+                ) {
+                    IntrinsicSizes::default()
+                } else {
+                    float_contribution(ctx, id, atomic_space, mode)
+                };
+                s.float_sizes.push(sizes);
+                s.items[idx] = Item::Float(u32::try_from(s.float_sizes.len() - 1).unwrap_or(u32::MAX));
+                s.refresh_item(idx);
+                continue;
+            }
+            _ => continue,
+        };
+        advance = see_tabs(s, seen..idx, advance);
+        seen = idx;
+        let ruby = ruby_column_space(ctx, s, id, bidi_offset, advance, atomic_space);
+        let measure_space = ruby.as_deref().unwrap_or(atomic_space);
+        let mut atom = Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, measure_space, mode, true) };
+        if ruby.is_some() {
+            let (start, end) = ruby_overhang(ctx, s, idx, id, measure_space, advance + atom.inline);
+            atom.over_end = end;
+            atom.inline = (atom.inline - start - end).max(0.0);
+        }
+        let at = s.push_atomic(atom);
+        s.items[idx] = Item::Atomic(at);
+        s.refresh_item(idx);
+    }
+    measure_items(&s.items, &s.parts_pool, &s.atomics_pool, &s.edges_pool, &s.item_advances, &s.item_flags, &s.clone_start, &s.clone_end, &s.float_sizes, &s.breakable, indent, allow_wrap, float_run)
 }
 /// Quirks mode: an auto block size on body or html fills the containing block.
 fn quirks_fill_block(
