@@ -349,13 +349,11 @@ fn an_svg_in_a_shadow_tree_built_before_its_host_is_added_is_drawn() {
     let snapshots = SERIALIZATIONS.get();
     let host = dom.create_element("div");
     let shadow = u32::try_from(dom.attach_shadow(host, "open")).expect("shadow root");
-    add(
-        &dom,
-        shadow,
-        "svg",
-        &[("width", "20"), ("height", "10")],
-        "",
-    );
+    let markup = "<p><svg width='20' height='10'></svg></p>";
+    dom.apply_ops(&format!(
+        r#"[{{"kind":"setInnerHtml","node":{shadow},"html":"{markup}"}}]"#
+    ))
+    .expect("ops applied");
     assert!(dom.append_child_node(query_selector_id(&dom, "body"), host));
     dom.resolve_layout();
     assert_eq!(SERIALIZATIONS.get() - snapshots, 1);
