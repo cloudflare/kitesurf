@@ -111,6 +111,8 @@ pub struct LayoutCtx<'a> {
     /// Own and outer height answers of boxes in this pass, keyed by box id.
     height_memo: std::cell::RefCell<Vec<u8>>,
     pub(crate) column_trial: Option<ColumnTrial>,
+    /// How many multi-column boxes are around the box that is laid out now.
+    pub(crate) columns_depth: u32,
     /// Whether that layout balanced columns that ask to be filled one after the other.
     pub(crate) ignored_column_fill: bool,
     /// Columns of tables measured or laid out in this pass, by table and inputs.
@@ -213,6 +215,7 @@ impl<'a> LayoutCtx<'a> {
             anchors: std::cell::OnceCell::new(),
             height_memo: std::cell::RefCell::new(Vec::new()),
             column_trial: None,
+            columns_depth: 0,
             ignored_column_fill: false,
             table_columns: rustc_hash::FxHashMap::default(),
             reads_room: false,

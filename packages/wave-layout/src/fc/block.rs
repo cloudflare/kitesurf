@@ -741,6 +741,7 @@ mod inner {
             .then(|| crate::fc::text_box::receiver(ctx.boxes, doc, box_id, true))
             .flatten();
         let last_child = ctx.fragments.last_child_of(fragment_id).flatten();
+        ctx.columns_depth += u32::from(multicol_spec.is_some());
         let mut walker = Walker {
             marker: ctx.line_marker(box_id),
             trim_start: ask_start,
@@ -781,6 +782,7 @@ mod inner {
         let flow_ends = walker.walk(box_id, flow_start.flatten());
         walker.finish_marker();
         let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, mut has_solid_child, collapse_top_open, cleared_end, collapse_bottom_allowed, mut collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
+        ctx.columns_depth -= u32::from(multicol_spec.is_some());
         if ctx.boxes.has_ruby() && prev_gap > 0.0 {
             ctx.fragments.set_inline_bottom_gap(fragment_id, prev_gap);
         }

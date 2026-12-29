@@ -326,6 +326,11 @@ impl LayoutCtx<'_> {
         if self.suppress_cache || self.is_trying || self.is_rerun || self.in_place.is_some() {
             return;
         }
+        // Columns cut the fragments in them after this, and an `auto` box skips its contents by
+        // where it is, so neither would come back the same.
+        if self.columns_depth > 0 || !self.boxes.auto_nodes().is_empty() {
+            return;
+        }
         if self.oof_candidates.len() != oof_mark {
             return;
         }

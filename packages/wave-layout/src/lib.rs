@@ -3106,11 +3106,10 @@ impl LayoutEngine {
             ..ConstraintSpace::clone(&record.space)
         };
         space.set_fragmentainer_offset(record.offset);
+        // The margin above the block counts again for its children, so they can start below it.
+        let reach = rect.height + record.top_strut.sum().abs() + 1.0;
         let band = space.keep_inline_band;
-        space.keep_inline_band = (
-            band.0.min(abs_y - 1.0),
-            band.1.max(abs_y + rect.height + 1.0),
-        );
+        space.keep_inline_band = (band.0.min(abs_y - reach), band.1.max(abs_y + reach));
         let before = self.fragments.mark();
         let (new_id, is_complete) = self.lay_out_alone(doc, text, box_id, &space);
         if !is_complete || self.fragments.get(new_id).is_none() {
