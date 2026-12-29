@@ -1452,7 +1452,8 @@ fn symbol_marker_box(
 /// Whether other boxes at most moved the fragment after its layout. A table also stretches, aligns
 /// and pins its cells, and columns cut their blocks, so a copy is not what a layout returns.
 fn is_as_laid_out(prev: &FragmentTree, id: FragmentId, entry: &LayoutCacheEntry) -> bool {
-    let Some(fragment) = prev.get(id) else {
+    // A read can lay the box out again. The old fragment has lost what it knew by then.
+    let Some(fragment) = prev.get(id).filter(|_| !prev.is_detached(id)) else {
         return false;
     };
     let is_in_pieces = fragment
