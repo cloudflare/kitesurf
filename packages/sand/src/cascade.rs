@@ -20,9 +20,8 @@ use crate::ascii::{fnv_bytes, fnv_bytes_lower, FNV_OFFSET};
 use crate::atom::{AtomId, AtomTable};
 use crate::cascade::apply::parse::{CONTAINER_TYPE_ANCHORED, CONTAINER_TYPE_SCROLL_STATE};
 use crate::cascade::apply::{
-    apply_declarations_with_scratch, is_flex_grid, src_handle, ColdApplyState, CustomAtoms,
-    ElementAttrs, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE,
-    SRC_LAZY,
+    apply_declarations_with_scratch, src_handle, ColdApplyState, CustomAtoms, ElementAttrs,
+    ParentFacts, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE, SRC_LAZY,
 };
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_owners, AuthorSheet};
 use crate::cascade::rule_index::{
@@ -915,7 +914,7 @@ fn part_visible_in_tree<D: DomView>(dom: &D, node: NodeId, tree: NodeId) -> bool
 #[derive(Clone, Copy)]
 struct ContextKey {
     parent_equiv: u32,
-    parent_flex_grid: bool,
+    parent_facts: ParentFacts,
     state: ElementState,
     lang_hash: u64,
     attr_hash: u64,
@@ -1034,37 +1033,30 @@ struct MatchKey<'a> {
     container_chain: u32,
     parent_style: StyleId,
     node: NodeId,
-    flags: u8,
+    flags: u16,
     matched: &'a [(u32, u16)],
 }
 
-/// Entry flag: the parent is a flex or grid container.
-const MATCH_FLAG_FLEX_GRID: u8 = 1 << 0;
 /// Entry flag: a lookup also compares the two nodes' inline style text and SVG hints.
-const MATCH_FLAG_COMPARE_NODE: u8 = 1 << 1;
+const MATCH_FLAG_COMPARE_NODE: u16 = 1 << 1;
 /// Shift of the pseudo element slot in the entry flags.
 const MATCH_FLAG_PSEUDO_SHIFT: u8 = 2;
 /// Entry flag: the node lives inside a shadow tree.
-const MATCH_FLAG_SHADOW: u8 = 1 << 4;
+const MATCH_FLAG_SHADOW: u16 = 1 << 4;
 /// Entry flag: the slot is unused; keys never set it, so lookups reject it.
-const MATCH_FLAG_EMPTY: u8 = 1 << 7;
+const MATCH_FLAG_EMPTY: u16 = 1 << 7;
+/// Shift of the packed parent facts in the entry flags.
+const MATCH_FLAG_PARENT_SHIFT: u8 = 8;
 
-/// Entry flags for a match-cache key: flex or grid parent, node comparison and pseudo slot.
-fn match_flags(
-    parent_flex_grid: bool,
-    compare_node: bool,
-    pseudo_slot: u8,
-    shadow_depth: u8,
-) -> u8 {
-    let mut flags = pseudo_slot << MATCH_FLAG_PSEUDO_SHIFT;
-    if parent_flex_grid {
-        flags |= MATCH_FLAG_FLEX_GRID;
-    }
+/// Entry flags for a match-cache key: parent facts, node comparison and pseudo slot.
+fn match_flags(parent: ParentFacts, compare_node: bool, pseudo_slot: u8, shadow_depth: u8) -> u16 {
+    let mut flags = u16::from(pseudo_slot) << MATCH_FLAG_PSEUDO_SHIFT;
+    flags |= u16::from(parent.raw()) << MATCH_FLAG_PARENT_SHIFT;
     if compare_node {
         flags |= MATCH_FLAG_COMPARE_NODE;
     }
     if shadow_depth != 0 {
-        flags |= MATCH_FLAG_SHADOW | (shadow_depth.min(3) << 5);
+        flags |= MATCH_FLAG_SHADOW | (u16::from(shadow_depth.min(3)) << 5);
     }
     flags
 }
@@ -1079,7 +1071,7 @@ struct MatchEntry {
     style: StyleId,
     match_start: u32,
     match_len: u16,
-    flags: u8,
+    flags: u16,
 }
 
 impl MatchEntry {
@@ -1214,7 +1206,7 @@ const _: () = {
 struct Frame {
     parent_style: StyleId,
     parent_equiv: u32,
-    parent_flex_grid: bool,
+    parent_facts: ParentFacts,
     filter: AncestorFilter,
     sibling_bloom: AncestorFilter,
     next: Option<NodeId>,
@@ -1238,7 +1230,7 @@ impl Frame {
         Self::child_of(
             StyleId::INITIAL,
             1,
-            false,
+            ParentFacts::PLAIN,
             AncestorFilter::new(),
             Some(node),
             1,
@@ -1257,7 +1249,7 @@ impl Frame {
     fn child_of(
         parent_style: StyleId,
         parent_equiv: u32,
-        parent_flex_grid: bool,
+        parent_facts: ParentFacts,
         filter: AncestorFilter,
         next: Option<NodeId>,
         depth: u32,
@@ -1272,7 +1264,7 @@ impl Frame {
         Self {
             parent_style,
             parent_equiv,
-            parent_flex_grid,
+            parent_facts,
             filter,
             sibling_bloom: AncestorFilter::new(),
             next,
@@ -1295,7 +1287,7 @@ fn push_frame(
     stack: &mut Vec<Frame>,
     parent_style: StyleId,
     parent_equiv: u32,
-    parent_flex_grid: bool,
+    parent_facts: ParentFacts,
     filter: AncestorFilter,
     node: NodeId,
     depth: u32,
@@ -1310,7 +1302,7 @@ fn push_frame(
     stack.push(Frame::child_of(
         parent_style,
         parent_equiv,
-        parent_flex_grid,
+        parent_facts,
         filter,
         Some(node),
         depth,
@@ -1357,7 +1349,7 @@ fn preceding_sibling_bloom<D: DomView>(dom: &D, node: NodeId) -> AncestorFilter 
 /// Ancestor context of a restyle root: parent style, filter and structural flags.
 struct RestyleRoot {
     parent_style: StyleId,
-    parent_flex_grid: bool,
+    parent_facts: ParentFacts,
     filter: AncestorFilter,
     depth: u32,
     anc_structural: bool,
@@ -1366,14 +1358,66 @@ struct RestyleRoot {
     in_shadow_tree: bool,
 }
 
-/// A contents box passes its parent's flex/grid flag down instead of starting a new one.
+/// A contents box passes its parent's facts down instead of starting new ones.
 #[inline]
-fn flex_grid_for_child(pool: &StylePool, style: StyleId, parent_flex_grid: bool) -> bool {
-    let display = pool.get(style).display;
-    if display == DisplayMode::Contents {
-        return parent_flex_grid;
+fn parent_facts_for_child(pool: &StylePool, style: StyleId, parent: ParentFacts) -> ParentFacts {
+    let boxed = pool.get(style);
+    if boxed.display == DisplayMode::Contents {
+        return parent;
     }
-    is_flex_grid(display)
+    ParentFacts::from_style(boxed)
+}
+
+/// Tags whose `display: contents` computes to `none`; replaced and form controls.
+fn contents_computes_none(tag: Option<&str>) -> bool {
+    matches!(
+        tag,
+        Some(
+            "meter"
+                | "progress"
+                | "img"
+                | "input"
+                | "textarea"
+                | "select"
+                | "canvas"
+                | "video"
+                | "audio"
+                | "object"
+                | "embed"
+                | "br"
+                | "wbr"
+                | "iframe"
+        )
+    )
+}
+
+/// The outer svg element is replaced; nested svg elements are not.
+fn is_outer_svg<D: DomView>(dom: &D, node: NodeId, tag: Option<&str>) -> bool {
+    tag == Some("svg")
+        && dom.namespace(node) == crate::dom::NamespaceId::Svg
+        && dom
+            .parent(node)
+            .is_none_or(|parent| dom.namespace(parent) != crate::dom::NamespaceId::Svg)
+}
+
+/// `display: contents` computes to `none` on replaced and form elements.
+#[inline]
+fn contents_display<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    style: StyleId,
+    pool: &mut StylePool,
+) -> StyleId {
+    if pool.get(style).display != DisplayMode::Contents {
+        return style;
+    }
+    let tag = dom.tag_name(node);
+    if !contents_computes_none(tag) && !is_outer_svg(dom, node, tag) {
+        return style;
+    }
+    let mut boxed = *pool.get(style);
+    boxed.display = DisplayMode::None;
+    pool.intern_box_ref(&boxed)
 }
 
 fn container_info(pool: &StylePool, style: StyleId) -> Option<(u8, FontFamilyId)> {
@@ -1917,14 +1961,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         } else {
             styles.pool.root_line_height = crate::computed::INITIAL_ROOT_LINE_HEIGHT;
         }
-        let parent_flex_grid = chain
+        let parent_facts = chain
             .iter()
             .filter(|&&node| dom.is_element(node))
             .find_map(|&node| {
-                let display = styles.pool.get(styles.style_for(node.as_usize())).display;
-                (display != DisplayMode::Contents).then_some(is_flex_grid(display))
+                let boxed = styles.pool.get(styles.style_for(node.as_usize()));
+                (boxed.display != DisplayMode::Contents).then(|| ParentFacts::from_style(boxed))
             })
-            .unwrap_or(false);
+            .unwrap_or(ParentFacts::PLAIN);
         self.cache.container_stack.clear();
         self.container_chain_id = 0;
         let mut filter = AncestorFilter::new();
@@ -1972,7 +2016,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.cache.ancestor_chain = chain;
         RestyleRoot {
             parent_style,
-            parent_flex_grid,
+            parent_facts,
             filter,
             depth,
             anc_structural,
@@ -2112,7 +2156,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut stack = vec![Frame::child_of(
             prepared.parent_style,
             1,
-            prepared.parent_flex_grid,
+            prepared.parent_facts,
             prepared.filter,
             None,
             prepared.depth,
@@ -2168,7 +2212,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let (
             parent_style,
             parent_equiv,
-            parent_flex_grid,
+            parent_facts,
             filter,
             depth,
             anc_structural,
@@ -2177,7 +2221,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         ) = (
             frame.parent_style,
             frame.parent_equiv,
-            frame.parent_flex_grid,
+            frame.parent_facts,
             frame.filter,
             frame.depth,
             frame.anc_structural,
@@ -2256,7 +2300,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let key = ShareKey {
             ctx: ContextKey {
                 parent_equiv,
-                parent_flex_grid,
+                parent_facts,
                 state: node_state,
                 lang_hash,
                 attr_hash: attr_scan.attr_key.unwrap_or_default(),
@@ -2325,10 +2369,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(frame) = stack.last() else {
             return AncestorFilter::new();
         };
-        let (parent_style, parent_equiv, parent_flex_grid, filter, depth) = (
+        let (parent_style, parent_equiv, parent_facts, filter, depth) = (
             frame.parent_style,
             frame.parent_equiv,
-            frame.parent_flex_grid,
+            frame.parent_facts,
             frame.filter,
             frame.depth,
         );
@@ -2360,7 +2404,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 stack,
                 parent_style,
                 parent_equiv,
-                parent_flex_grid,
+                parent_facts,
                 filter,
                 child,
                 depth + 1,
@@ -2393,8 +2437,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(frame) = stack.last() else {
             return;
         };
-        let (parent_flex_grid, filter, depth, in_shadow_tree) = (
-            frame.parent_flex_grid,
+        let (parent_facts, filter, depth, in_shadow_tree) = (
+            frame.parent_facts,
             frame.filter,
             frame.depth,
             frame.in_shadow_tree,
@@ -2412,12 +2456,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
             table_has_cellpadding
         };
         let undo_len = self.cache.scope_undo.len();
-        let child_flex_grid = flex_grid_for_child(&styles.pool, style, parent_flex_grid);
+        let child_facts = parent_facts_for_child(&styles.pool, style, parent_facts);
         push_frame(
             stack,
             style,
             child_equiv,
-            child_flex_grid,
+            child_facts,
             child_filter,
             child,
             depth + 1,
@@ -2442,7 +2486,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     #[cold]
     #[inline(never)]
     fn is_document_root(&self, node: NodeId) -> bool {
-        crate::selectors::matcher::is_root(self.dom, node)
+        node == self.dom.root() || self.dom.parent(node) == Some(self.dom.root())
     }
 
     #[inline(never)]
@@ -2473,7 +2517,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             key.ctx.state,
             filter,
             key.inline_hash,
-            key.ctx.parent_flex_grid,
+            key.ctx.parent_facts,
             known_siblings,
             flags.has(MissFlags::SIBLING_VALUES),
             flags.has(MissFlags::INLINE_ATTR),
@@ -2484,7 +2528,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if flags.has(MissFlags::IS_DOCUMENT_ROOT) {
             self.reset_root_caches(styles, style);
         }
-        let child_flex_grid = flex_grid_for_child(&styles.pool, style, key.ctx.parent_flex_grid);
+        let child_facts = parent_facts_for_child(&styles.pool, style, key.ctx.parent_facts);
         if self.index.has_pseudo_rules {
             let before = self.cache.container_stack.len();
             self.push_container(node, &styles.pool, style);
@@ -2494,7 +2538,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 style,
                 styles,
                 key.ctx.state,
-                child_flex_grid,
+                child_facts,
                 known_siblings,
                 key.ctx.pos_bits & POS_SHADOW_BIT != 0,
             );
@@ -2754,7 +2798,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         node: NodeId,
     ) -> bool {
         cached.parent_equiv == key.parent_equiv
-            && cached.parent_flex_grid == key.parent_flex_grid
+            && cached.parent_facts == key.parent_facts
             && cached.state == key.state
             && cached.attr_hash == key.attr_hash
             && cached.pos_bits == key.pos_bits
@@ -2817,7 +2861,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     fn equiv_hash(&self, node: NodeId, key: &ShareKey, style: StyleId) -> u32 {
         let mut hash = u64::from(key.ctx.parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         hash ^= u64::from(style.0).rotate_left(32);
-        hash ^= u64::from(key.ctx.parent_flex_grid) << 63;
+        hash ^= u64::from(key.ctx.parent_facts.raw()) << 56;
         hash = (hash ^ u64::from(key.ctx.state.0)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         hash ^= key.ctx.attr_hash.rotate_left(23)
             ^ key.ctx.lang_hash.rotate_left(29)
@@ -3086,7 +3130,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         node_state: ElementState,
         filter: AncestorFilter,
         inline_hash: u64,
-        parent_flex_grid: bool,
+        parent_facts: ParentFacts,
         known_siblings: Option<(u32, u32)>,
         sibling_values: bool,
         inline_attr: bool,
@@ -3136,13 +3180,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
             && !reads_attr;
         let post_hash = post_match_hash(
             parent_style,
-            parent_flex_grid,
+            parent_facts,
             own_hash,
             container_chain,
             &self.cache.matched,
         );
         let flags = match_flags(
-            parent_flex_grid,
+            parent_facts,
             inline_hash != 0 || hint_hash != 0,
             0,
             self.node_shadow_depth(node, in_shadow_tree),
@@ -3158,7 +3202,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 matched: &self.cache.matched,
             };
             if let Some(style) = self.cache.post.lookup(dom, &key) {
-                return style;
+                return contents_display(dom, node, style, pool);
             }
         }
         // An element resolves even with no matching rule; `apply_matched::<false>` is always Some.
@@ -3166,7 +3210,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             .apply_matched::<false>(
                 node,
                 parent_style,
-                parent_flex_grid,
+                parent_facts,
                 pool,
                 known_siblings,
                 inline_attr,
@@ -3186,7 +3230,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 resolved,
             );
         }
-        resolved
+        contents_display(dom, node, resolved, pool)
     }
 
     /// Enters the ancestors and scopes of `node` as a restyle that starts at it does.
@@ -3227,7 +3271,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             shareable_node_state(dom, node),
             prepared.filter,
             inline_hash,
-            flex_grid_for_child(&styles.pool, parent_style, false),
+            parent_facts_for_child(&styles.pool, parent_style, ParentFacts::PLAIN),
             None,
             self.saw_sibling_value,
             inline_attr,
@@ -3246,7 +3290,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> Option<StyleId> {
         let prepared = self.prepare_standalone(node, styles);
         self.push_container(node, &styles.pool, styles.style_for(node.as_usize()));
-        let parent_flex_grid = flex_grid_for_child(&styles.pool, parent_style, false);
+        let parent_facts = parent_facts_for_child(&styles.pool, parent_style, ParentFacts::PLAIN);
         self.compute_pseudo_style(
             node,
             pseudo,
@@ -3255,7 +3299,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut styles.pool,
             shareable_node_state(self.dom, node),
             false,
-            parent_flex_grid,
+            parent_facts,
             None,
             prepared.in_shadow_tree,
         )
@@ -3436,7 +3480,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         &mut self,
         node: NodeId,
         parent_style: StyleId,
-        parent_flex_grid: bool,
+        parent_facts: ParentFacts,
         pool: &mut StylePool,
         known_siblings: Option<(u32, u32)>,
         inline_attr: bool,
@@ -3536,7 +3580,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let resolved = apply_declarations_with_scratch(
             parent_style,
-            parent_flex_grid,
+            parent_facts,
             &mut self.cache.winners,
             &sources,
             env,
@@ -3762,7 +3806,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         styles: &mut DocumentStyles,
         node_state: ElementState,
-        parent_flex_grid: bool,
+        parent_facts: ParentFacts,
         known_siblings: Option<(u32, u32)>,
         in_shadow_tree: bool,
     ) {
@@ -3789,7 +3833,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 styles,
                 node_state,
                 require_content,
-                parent_flex_grid,
+                parent_facts,
                 known_siblings,
                 in_shadow_tree,
             );
@@ -3808,7 +3852,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles: &mut DocumentStyles,
         node_state: ElementState,
         require_content: bool,
-        parent_flex_grid: bool,
+        parent_facts: ParentFacts,
         known_siblings: Option<(u32, u32)>,
         in_shadow_tree: bool,
     ) {
@@ -3820,7 +3864,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut styles.pool,
             node_state,
             require_content,
-            parent_flex_grid,
+            parent_facts,
             known_siblings,
             in_shadow_tree,
         );
@@ -3847,7 +3891,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         pool: &mut StylePool,
         node_state: ElementState,
         require_content: bool,
-        parent_flex_grid: bool,
+        parent_facts: ParentFacts,
         known_siblings: Option<(u32, u32)>,
         in_shadow_tree: bool,
     ) -> Option<StyleId> {
@@ -3925,10 +3969,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let seed = u64::from(parent_style.0).rotate_left(32)
             ^ u64::from(pseudo_slot)
             ^ u64::from(container_chain).rotate_left(19)
-            ^ (u64::from(parent_flex_grid) << 40);
+            ^ (u64::from(parent_facts.raw()) << 40);
         let pseudo_hash = matched_hash(seed, &self.cache.matched);
         let flags = match_flags(
-            parent_flex_grid,
+            parent_facts,
             false,
             pseudo_slot,
             self.node_shadow_depth(node, in_shadow_tree),
@@ -3953,7 +3997,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let pseudo_id = self.apply_matched::<true>(
             node,
             parent_style,
-            parent_flex_grid,
+            parent_facts,
             pool,
             known_siblings,
             false,
@@ -4091,7 +4135,7 @@ fn matched_hash(seed: u64, matched: &[(u32, u16)]) -> u64 {
 
 fn post_match_hash(
     parent_style: StyleId,
-    parent_flex_grid: bool,
+    parent_facts: ParentFacts,
     inline_hash: u64,
     container_chain: u32,
     matched: &[(u32, u16)],
@@ -4099,14 +4143,14 @@ fn post_match_hash(
     let seed = u64::from(parent_style.0).rotate_left(32)
         ^ inline_hash
         ^ u64::from(container_chain).rotate_left(21)
-        ^ (u64::from(parent_flex_grid) << 40);
+        ^ (u64::from(parent_facts.raw()) << 40);
     matched_hash(seed, matched)
 }
 
 fn share_slot(key: &ShareKey) -> usize {
     let mut hash = u64::from(key.ctx.parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     hash ^= u64::from(key.parent_style.0).rotate_left(32);
-    hash ^= u64::from(key.ctx.parent_flex_grid) << 63;
+    hash ^= u64::from(key.ctx.parent_facts.raw()) << 56;
     hash = hash.rotate_left(27) ^ u64::from(key.ctx.state.0);
     hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ key.fingerprint;
     hash ^= key.inline_hash.rotate_left(17)
@@ -5293,8 +5337,8 @@ mod tests {
     use std::cell::Cell;
 
     use crate::computed::{
-        ComputedBox, Direction, DisplayMode, GenericFamily, LengthPct, LengthPctAuto, Rgba8,
-        TextAlign,
+        ComputedBox, Direction, DisplayMode, FloatSide, GenericFamily, LengthPct, LengthPctAuto,
+        Rgba8, TextAlign, TextOrientation, WritingMode,
     };
     use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, NamespaceId, TestDom};
 
@@ -5646,7 +5690,8 @@ mod tests {
     #[test]
     fn origins_layers_scope_and_conditions() {
         let mut dom = TestDom::new();
-        let root = dom.root();
+        let document = dom.root();
+        let root = element(&mut dom, document, "html", &[]);
         let plain = element(&mut dom, root, "div", &[]);
         let inline = element(&mut dom, root, "div", &[("style", "display: grid")]);
         let styles = resolve(&dom, "div { display: block; }", &["div { display: flex; }"]);
@@ -6486,13 +6531,13 @@ mod tests {
             container_chain: 0,
             parent_style: StyleId::INITIAL,
             node,
-            flags: match_flags(false, false, 0, 0),
+            flags: match_flags(ParentFacts::PLAIN, false, 0, 0),
             matched: &matched,
         };
         post.store(post_key, StyleId(7));
         assert_eq!(pseudo.lookup(&dom, &post_key), None);
         let pseudo_key = MatchKey {
-            flags: match_flags(false, false, 1, 0),
+            flags: match_flags(ParentFacts::PLAIN, false, 1, 0),
             ..post_key
         };
         pseudo.store(pseudo_key, StyleId(8));
@@ -6514,7 +6559,7 @@ mod tests {
         let key = ShareKey {
             ctx: ContextKey {
                 parent_equiv: 0,
-                parent_flex_grid: false,
+                parent_facts: ParentFacts::PLAIN,
                 state: ElementState::EMPTY,
                 lang_hash: 0,
                 attr_hash: 0,
@@ -6548,7 +6593,7 @@ mod tests {
             container_chain: 0,
             parent_style: StyleId::INITIAL,
             node,
-            flags: match_flags(false, false, 0, 0),
+            flags: match_flags(ParentFacts::PLAIN, false, 0, 0),
             matched,
         };
         for mut table in [MatchTable::default(), MatchTable::default()] {
@@ -6799,9 +6844,10 @@ mod tests {
     fn container_query_needs_an_ancestor_container() {
         let mut dom = TestDom::new();
         let root = dom.root();
-        let bare = element(&mut dom, root, "div", &[("id", "bare")]);
+        let html = element(&mut dom, root, "html", &[]);
+        let bare = element(&mut dom, html, "div", &[("id", "bare")]);
         let b = element(&mut dom, bare, "b", &[]);
-        let n = element(&mut dom, root, "div", &[("id", "n")]);
+        let n = element(&mut dom, html, "div", &[("id", "n")]);
         let css = "#n { container-type: inline-size; } \
                    @container (width < 720px) { #bare b { display: flex; } #n { display: flex; } }";
         let styles = resolve(&dom, "", &[css]);
@@ -11414,5 +11460,207 @@ mod tests {
         assert_eq!(style_color(&styles, first), Rgba8::rgba(255, 0, 0, 255));
         assert_eq!(style_color(&styles, second), Rgba8::rgba(0, 0, 255, 255));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn ruby_children_get_inline_displays_and_no_float() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let host = element(&mut dom, root, "html", &[]);
+        let ruby = element(&mut dom, host, "ruby", &[]);
+        let cases = [
+            ("block", DisplayMode::InlineBlock),
+            ("flow-root", DisplayMode::InlineBlock),
+            ("table", DisplayMode::InlineTable),
+            ("flex", DisplayMode::InlineFlex),
+            ("grid", DisplayMode::InlineGrid),
+            ("list-item", DisplayMode::InlineListItem),
+            ("block ruby", DisplayMode::Ruby),
+            ("-webkit-box", DisplayMode::InlineFlex),
+            ("inline", DisplayMode::Inline),
+            ("table-cell", DisplayMode::TableCell),
+            ("ruby-text", DisplayMode::RubyText),
+            ("none", DisplayMode::None),
+            ("contents", DisplayMode::Contents),
+        ];
+        let mut children = Vec::new();
+        for (display, expected) in cases {
+            let style = format!("display:{display}");
+            let node = element(&mut dom, ruby, "span", &[("style", style.as_str())]);
+            children.push((display, node, expected));
+        }
+        let rt = element(&mut dom, ruby, "rt", &[("style", "float:left")]);
+        let floated = element(&mut dom, ruby, "span", &[("style", "float:right")]);
+        let absolute = element(&mut dom, ruby, "span", &[("style", "position:absolute")]);
+        let contents = element(&mut dom, ruby, "span", &[("style", "display:contents")]);
+        let nested = element(&mut dom, contents, "b", &[("style", "display:block")]);
+        let styles = resolve(&dom, crate::ua_defaults::DEFAULT_HTML_UA_CSS, &[]);
+        for (display, node, expected) in children {
+            assert_eq!(computed(&styles, node).display, expected, "{display}");
+        }
+        let rt_box = computed(&styles, rt);
+        assert_eq!(rt_box.display, DisplayMode::InlineBlock);
+        assert_eq!(rt_box.float, FloatSide::None);
+        let floated_box = computed(&styles, floated);
+        assert_eq!(floated_box.display, DisplayMode::InlineBlock);
+        assert_eq!(floated_box.float, FloatSide::None);
+        assert_eq!(computed(&styles, absolute).display, DisplayMode::Block);
+        assert_eq!(computed(&styles, nested).display, DisplayMode::InlineBlock);
+    }
+
+    #[test]
+    fn table_row_groups_take_parent_writing_mode() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let host = element(&mut dom, root, "html", &[]);
+        let table = element(
+            &mut dom,
+            host,
+            "table",
+            &[("style", "writing-mode:vertical-rl;text-orientation:upright")],
+        );
+        let thead = element(
+            &mut dom,
+            table,
+            "thead",
+            &[(
+                "style",
+                "writing-mode:horizontal-tb;text-orientation:sideways;direction:rtl",
+            )],
+        );
+        let row = element(&mut dom, thead, "tr", &[]);
+        let cell = element(
+            &mut dom,
+            row,
+            "td",
+            &[("style", "writing-mode:horizontal-tb")],
+        );
+        let caption = element(
+            &mut dom,
+            table,
+            "caption",
+            &[("style", "writing-mode:horizontal-tb")],
+        );
+        let tbody = element(
+            &mut dom,
+            table,
+            "tbody",
+            &[("style", "display:contents;writing-mode:horizontal-tb")],
+        );
+        let contents_row = element(&mut dom, tbody, "tr", &[]);
+        let colgroup = element(
+            &mut dom,
+            table,
+            "colgroup",
+            &[("style", "writing-mode:horizontal-tb")],
+        );
+        let col = element(
+            &mut dom,
+            colgroup,
+            "col",
+            &[("style", "writing-mode:horizontal-tb")],
+        );
+        let styles = resolve(&dom, crate::ua_defaults::DEFAULT_HTML_UA_CSS, &[]);
+        let thead_box = computed(&styles, thead);
+        assert_eq!(thead_box.writing_mode, WritingMode::VerticalRl);
+        assert_eq!(thead_box.text_orientation, TextOrientation::Upright);
+        assert_eq!(thead_box.direction, Direction::Rtl);
+        let row_box = computed(&styles, row);
+        assert_eq!(row_box.writing_mode, WritingMode::VerticalRl);
+        assert_eq!(row_box.text_orientation, TextOrientation::Upright);
+        assert_eq!(
+            computed(&styles, contents_row).writing_mode,
+            WritingMode::VerticalRl
+        );
+        assert_eq!(computed(&styles, col).writing_mode, WritingMode::VerticalRl);
+        assert_eq!(
+            computed(&styles, cell).writing_mode,
+            WritingMode::HorizontalTb
+        );
+        assert_eq!(
+            computed(&styles, caption).writing_mode,
+            WritingMode::HorizontalTb
+        );
+    }
+
+    #[test]
+    fn root_element_display_adjustments() {
+        for (display, expected) in [
+            ("contents", DisplayMode::Block),
+            ("list-item", DisplayMode::ListItem),
+            ("inline list-item", DisplayMode::ListItem),
+            ("inline", DisplayMode::Block),
+            ("block ruby", DisplayMode::BlockRuby),
+        ] {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let html = element(&mut dom, root, "html", &[]);
+            let css = format!("html {{ display: {display} }}");
+            let styles = resolve(&dom, "", &[css.as_str()]);
+            assert_eq!(computed(&styles, html).display, expected, "{display}");
+        }
+    }
+
+    #[test]
+    fn contents_becomes_none_on_replaced_and_form_elements() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let host = element(&mut dom, root, "html", &[]);
+        let none_tags = [
+            "meter", "progress", "img", "input", "textarea", "select", "canvas", "video", "audio",
+            "object", "embed", "br", "wbr", "iframe",
+        ];
+        let mut none_nodes = Vec::new();
+        for tag in none_tags {
+            let node = element(&mut dom, host, tag, &[("style", "display:contents")]);
+            none_nodes.push((tag, node));
+        }
+        let svg = element(&mut dom, host, "svg", &[("style", "display:contents")]);
+        dom.set_namespace(svg, NamespaceId::Svg);
+        let nested = element(&mut dom, svg, "svg", &[("style", "display:contents")]);
+        dom.set_namespace(nested, NamespaceId::Svg);
+        let keep_tags = [
+            "button", "details", "summary", "fieldset", "legend", "option", "slot", "div",
+        ];
+        let mut keep_nodes = Vec::new();
+        for tag in keep_tags {
+            let node = element(&mut dom, host, tag, &[("style", "display:contents")]);
+            keep_nodes.push((tag, node));
+        }
+        let styles = resolve(&dom, "", &[]);
+        for (tag, node) in none_nodes {
+            assert_eq!(computed(&styles, node).display, DisplayMode::None, "{tag}");
+        }
+        assert_eq!(computed(&styles, svg).display, DisplayMode::None);
+        assert_eq!(computed(&styles, nested).display, DisplayMode::Contents);
+        for (tag, node) in keep_nodes {
+            assert_eq!(
+                computed(&styles, node).display,
+                DisplayMode::Contents,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn ruby_and_div_children_do_not_share_display() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let host = element(&mut dom, root, "html", &[]);
+        let div = element(&mut dom, host, "div", &[]);
+        let ruby = element(&mut dom, host, "ruby", &[]);
+        let in_div = element(&mut dom, div, "span", &[]);
+        let in_ruby = element(&mut dom, ruby, "span", &[]);
+        let styles = resolve(
+            &dom,
+            "",
+            &["div{display:block} ruby{display:ruby} span{display:block}"],
+        );
+        assert_eq!(computed(&styles, in_div).display, DisplayMode::Block);
+        assert_eq!(computed(&styles, in_ruby).display, DisplayMode::InlineBlock);
+        assert_ne!(
+            styles.style_for(in_div.as_usize()),
+            styles.style_for(in_ruby.as_usize())
+        );
     }
 }

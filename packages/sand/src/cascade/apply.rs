@@ -35,12 +35,12 @@ use crate::computed::{
     FlexDirection, FloatSide, FontFamilyId, GenericFamily, GapValue, GridStyleId, LengthPct,
     LengthPctAuto, LineHeightValue, OutlineStyle as OutlineStyleValue, only_transforms, ColorRef,
     OverflowMode, PaintStyle, PositionKind, RareLayout, StyleId, StylePool,
-    TabSize as TabSizeValue, TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
-    WhiteSpaceCollapse as WhiteSpaceCollapseValue, WhiteSpaceMode, COLOR_SCHEME_DARK,
-    COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK, FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK,
-    FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_RESOLVED,
-    FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED,
-    font_size_keyword, set_font_size_keyword,
+    TabSize as TabSizeValue, TextAlign as TextAlignValue, TextOrientation,
+    TextWrapMode as TextWrapModeValue, WhiteSpaceCollapse as WhiteSpaceCollapseValue,
+    WhiteSpaceMode, WritingMode, COLOR_SCHEME_DARK, COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK,
+    FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK, FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC,
+    FLAG_ORIGINAL_INLINE_LEVEL, FLAG_RESOLVED, FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK,
+    FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword, set_font_size_keyword,
 };
 use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, Multiplier, SyntaxType};
 use crate::cssom::{PropertyRegistration, PropertyRegistry, PropertySyntax};
@@ -311,7 +311,7 @@ impl ColdApplyState {
 
 struct ApplyState<'s> {
     parent: StyleId,
-    parent_flex_grid: bool,
+    parent_facts: ParentFacts,
     box_style: ComputedBox,
     cold: &'s mut ColdApplyState,
     specified_border_w: [f32; 4],
@@ -332,7 +332,7 @@ struct ApplyState<'s> {
 impl<'s> ApplyState<'s> {
     fn new(
         parent: StyleId,
-        parent_flex_grid: bool,
+        parent_facts: ParentFacts,
         pool: &StylePool,
         cold: &'s mut ColdApplyState,
     ) -> Self {
@@ -357,7 +357,7 @@ impl<'s> ApplyState<'s> {
         };
         Self {
             parent,
-            parent_flex_grid,
+            parent_facts,
             box_style,
             cold,
             specified_border_w: [3.0 * effective_zoom; 4],
@@ -724,12 +724,32 @@ impl<'s> ApplyState<'s> {
         }
         let abs_or_float = out_of_flow || self.box_style.float != FloatSide::None;
         // A flex or grid item has no inline position to keep.
-        if out_of_flow && !self.parent_flex_grid && is_inline_level(self.box_style.display) {
+        if out_of_flow
+            && !self.parent_facts.is_flex_grid()
+            && is_inline_level(self.box_style.display)
+        {
             self.box_style.flags |= FLAG_ORIGINAL_INLINE_LEVEL;
         }
         let blockified = blockify_display(self.box_style.display);
-        if blockified != self.box_style.display && (abs_or_float || self.parent_flex_grid) {
+        if blockified != self.box_style.display
+            && (abs_or_float || self.parent_facts.is_flex_grid())
+        {
             self.box_style.display = blockified;
+        }
+        if self.parent_facts.is_ruby() && !out_of_flow {
+            self.box_style.float = FloatSide::None;
+            self.box_style.display = ruby_child_display(self.box_style.display);
+        }
+        if self.is_root {
+            self.box_style.display = if self.box_style.display == DisplayMode::Contents {
+                DisplayMode::Block
+            } else {
+                blockify_display(self.box_style.display)
+            };
+        }
+        if inherits_parent_writing_mode(self.box_style.display) {
+            self.box_style.writing_mode = self.parent_facts.writing_mode();
+            self.box_style.text_orientation = self.parent_facts.text_orientation();
         }
         self.adjust_webkit_box(pool);
         if self.box_style.paint.0 != 0 || touched {
@@ -836,7 +856,7 @@ struct ApplyScratch<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_declarations_with_scratch<'a>(
     parent: StyleId,
-    parent_flex_grid: bool,
+    parent_facts: ParentFacts,
     winners: &mut [WinnerEntry],
     sources: &WinnerSources<'a>,
     env: ResolveEnv,
@@ -851,7 +871,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
         cache: None,
         buf: std::mem::take(&mut cold_scratch.var_buf),
     };
-    let mut state = ApplyState::new(parent, parent_flex_grid, pool, cold_scratch);
+    let mut state = ApplyState::new(parent, parent_facts, pool, cold_scratch);
     if env.is_root {
         state.is_root = true;
         state.root_line_height = INITIAL_ROOT_LINE_HEIGHT;
@@ -2254,6 +2274,95 @@ pub(crate) fn is_flex_grid(display: DisplayMode) -> bool {
     matches!(
         display,
         DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
+    )
+}
+
+/// Parent facts a child's box needs beyond inheritance, packed in one byte.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ParentFacts(u8);
+
+impl ParentFacts {
+    const KIND_MASK: u8 = 0b11;
+    const WRITING_MODE_SHIFT: u8 = 2;
+    const WRITING_MODE_MASK: u8 = 0b111;
+    const TEXT_ORIENTATION_SHIFT: u8 = 5;
+    const TEXT_ORIENTATION_MASK: u8 = 0b11;
+
+    pub(crate) const PLAIN: Self = Self(0);
+
+    /// Facts of a box whose computed style is `boxed`.
+    pub(crate) fn from_style(boxed: &ComputedBox) -> Self {
+        let kind = if is_flex_grid(boxed.display) {
+            1
+        } else if matches!(
+            boxed.display,
+            DisplayMode::Ruby | DisplayMode::BlockRuby | DisplayMode::RubyText
+        ) {
+            2
+        } else {
+            0
+        };
+        let writing_mode =
+            (boxed.writing_mode as u8 & Self::WRITING_MODE_MASK) << Self::WRITING_MODE_SHIFT;
+        let text_orientation = (boxed.text_orientation as u8 & Self::TEXT_ORIENTATION_MASK)
+            << Self::TEXT_ORIENTATION_SHIFT;
+        Self(kind | writing_mode | text_orientation)
+    }
+
+    pub(crate) fn raw(self) -> u8 {
+        self.0 & 0x7F
+    }
+
+    pub(crate) fn is_flex_grid(self) -> bool {
+        self.0 & Self::KIND_MASK == 1
+    }
+
+    pub(crate) fn is_ruby(self) -> bool {
+        self.0 & Self::KIND_MASK == 2
+    }
+
+    pub(crate) fn writing_mode(self) -> WritingMode {
+        match (self.0 >> Self::WRITING_MODE_SHIFT) & Self::WRITING_MODE_MASK {
+            1 => WritingMode::VerticalRl,
+            2 => WritingMode::VerticalLr,
+            3 => WritingMode::SidewaysRl,
+            4 => WritingMode::SidewaysLr,
+            _ => WritingMode::HorizontalTb,
+        }
+    }
+
+    pub(crate) fn text_orientation(self) -> TextOrientation {
+        match (self.0 >> Self::TEXT_ORIENTATION_SHIFT) & Self::TEXT_ORIENTATION_MASK {
+            1 => TextOrientation::Upright,
+            2 => TextOrientation::Sideways,
+            _ => TextOrientation::Mixed,
+        }
+    }
+}
+
+/// Inline-level display a child of a ruby box gets; other displays stay put.
+fn ruby_child_display(display: DisplayMode) -> DisplayMode {
+    match display {
+        DisplayMode::Block | DisplayMode::FlowRoot => DisplayMode::InlineBlock,
+        DisplayMode::Table => DisplayMode::InlineTable,
+        DisplayMode::Flex => DisplayMode::InlineFlex,
+        DisplayMode::Grid => DisplayMode::InlineGrid,
+        DisplayMode::ListItem => DisplayMode::InlineListItem,
+        DisplayMode::BlockRuby => DisplayMode::Ruby,
+        other => other,
+    }
+}
+
+/// Table row group boxes take writing mode and orientation from their parent.
+fn inherits_parent_writing_mode(display: DisplayMode) -> bool {
+    matches!(
+        display,
+        DisplayMode::TableRowGroup
+            | DisplayMode::TableHeaderGroup
+            | DisplayMode::TableFooterGroup
+            | DisplayMode::TableRow
+            | DisplayMode::TableColumn
+            | DisplayMode::TableColumnGroup
     )
 }
 
@@ -5349,7 +5458,7 @@ fn accept_on_scratch(
         };
         return parse_ext(physical, trimmed, pool, &ext_ctx).is_some();
     }
-    let mut state = ApplyState::new(StyleId::INITIAL, false, pool, cold);
+    let mut state = ApplyState::new(StyleId::INITIAL, ParentFacts::PLAIN, pool, cold);
     apply_one(&mut state, physical, trimmed, parse::ALIAS_NONE, ctx, pool)
 }
 
@@ -5432,7 +5541,7 @@ mod tests {
     use crate::cascade::rule_index::{Origin, push_text};
     use crate::cascade::{resolve_document, DocumentStyles};
     use crate::computed::{AlignValue, ClearSide, Direction, Rgba8, TextWrapStyle};
-    use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
+    use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, NodeId, TestDom};
     use crate::selectors::Specificity;
 
     struct NoAttrs;
@@ -5445,12 +5554,25 @@ mod tests {
 
     fn style(css: &str) -> (DocumentStyles, StyleId, ComputedBox) {
         let mut dom = TestDom::new();
-        let root = dom.root();
         let node = dom.create_element("div");
-        dom.append_child(root, node);
+        dom.append_child(dom.root(), node);
+        style_in(&dom, node, css)
+    }
+
+    /// The style of a `div` below the root element, whose own display is always block-level.
+    fn nested_style(css: &str) -> (DocumentStyles, StyleId, ComputedBox) {
+        let mut dom = TestDom::new();
+        let html = dom.create_element("html");
+        dom.append_child(dom.root(), html);
+        let node = dom.create_element("div");
+        dom.append_child(html, node);
+        style_in(&dom, node, css)
+    }
+
+    fn style_in(dom: &TestDom, node: NodeId, css: &str) -> (DocumentStyles, StyleId, ComputedBox) {
         let config = crate::limits::SandConfig::default();
         let media = DefaultMediaEnv::default();
-        let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let styles = resolve_document(dom, &media, &DefaultFontMetrics, &config, &[css]);
         let id = styles.style_for(node.as_usize());
         let boxed = *styles.pool.get(id);
         (styles, id, boxed)
@@ -6276,7 +6398,7 @@ mod tests {
             style("div { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2 }")
                 .2;
         assert_eq!(flow.display, DisplayMode::FlowRoot);
-        let inline = style(
+        let inline = nested_style(
             "div { display:-webkit-inline-box; -webkit-box-orient:vertical; -webkit-line-clamp:2 }",
         )
         .2;
@@ -6574,7 +6696,7 @@ mod tests {
     fn font_family_cache_is_bounded() {
         let mut pool = StylePool::new();
         let mut cold = ColdApplyState::default();
-        let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
+        let mut state = ApplyState::new(StyleId::INITIAL, ParentFacts::PLAIN, &pool, &mut cold);
         for index in 0..40 {
             apply_font_family(&mut state, &format!("Font{index}"), &mut pool);
         }
@@ -6590,7 +6712,7 @@ mod tests {
                     'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji'";
         let mut pool = StylePool::new();
         let mut cold = ColdApplyState::default();
-        let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
+        let mut state = ApplyState::new(StyleId::INITIAL, ParentFacts::PLAIN, &pool, &mut cold);
         assert!(apply_font_family(&mut state, list, &mut pool));
         assert!(state.cold.font_families.contains_key(list));
         let long = format!("{list}, {}", "x".repeat(FONT_FAMILY_KEY_MAX));
@@ -6722,7 +6844,7 @@ mod tests {
             ),
         ];
         for (decl, expected) in cases {
-            let (styles, id, _) = style(&format!("div {{ {decl} }}"));
+            let (styles, id, _) = nested_style(&format!("div {{ {decl} }}"));
             assert_eq!(
                 styles.pool.serialize_property(id, "display").as_deref(),
                 Some(expected),
@@ -7506,7 +7628,7 @@ mod tests {
         let limits = StyleLimits::default();
         let mut pool = StylePool::new();
         let mut cold = ColdApplyState::default();
-        let state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
+        let state = ApplyState::new(StyleId::INITIAL, ParentFacts::PLAIN, &pool, &mut cold);
         let decl = WinnerDecl {
             key: CascadeKey::new(Origin::Author, false, 0, 0, Specificity::ZERO, 0),
             property: PropertyId::Color,
@@ -9045,7 +9167,7 @@ mod tests {
         };
         let mut pool = StylePool::new();
         let mut cold = ColdApplyState::default();
-        let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
+        let mut state = ApplyState::new(StyleId::INITIAL, ParentFacts::PLAIN, &pool, &mut cold);
         let big = format!("\"{}\"", "a".repeat(5_000));
         let shape = "shape(from 0px 0px, line to 10px 10px)";
         for (prop, value) in [
