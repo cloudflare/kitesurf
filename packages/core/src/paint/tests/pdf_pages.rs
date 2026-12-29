@@ -246,7 +246,7 @@ fn page_rules_leave_the_other_margins_unset() {
 /// Sixty blocks far below a 600px viewport, tall enough for layout to free their children.
 fn far_blocks() -> String {
     (0..60)
-        .map(|index| format!("<div><p id=p{index}>paragraph {index}</p></div>"))
+        .map(|index| format!("<div><p id=p{index}>paragraph {index}</p><p>more</p></div>"))
         .collect()
 }
 
