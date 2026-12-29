@@ -2123,6 +2123,7 @@ type StyleBlockItem =
 
 // Sticky regex tests at offset i without slicing the rest of the body.
 const CUSTOM_PROP_START = /--(?:\\.|[^\s:;{}()[\]"'/])+[\t\n\r\f ]*:/y;
+const BLOCK_VALUE_NAME = /^[-\w]+\s*:$/;
 
 function scanBraceBlockEnd(text: string, braceOpen: number): number {
   let depth = 0;
@@ -2269,6 +2270,16 @@ function scanStyleBlockItems(body: string): StyleBlockItem[] {
     if (stmt.braceOpen >= 0) {
       const braceClose = scanBraceBlockEnd(body, stmt.braceOpen);
       const prelude = body.slice(start, stmt.braceOpen).trim();
+      // `color: {var(--x)}` is a declaration whose whole value is a block; `color:` is no selector.
+      if (BLOCK_VALUE_NAME.test(prelude)) {
+        const after = skipWsAndComments(body, braceClose + 1, false);
+        if (after >= n || body[after] === ";" || body[after] === "!") {
+          const { end } = scanStatementEnd(body, after);
+          items.push({ kind: "decl", text: body.slice(start, end).trim() });
+          i = end;
+          continue;
+        }
+      }
       const block = body.slice(stmt.braceOpen + 1, braceClose < n ? braceClose : n).trim();
       const raw =
         braceClose < n ? body.slice(start, braceClose + 1).trim() : body.slice(start).trim() + "}";

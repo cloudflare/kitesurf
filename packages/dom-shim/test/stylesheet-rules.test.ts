@@ -1040,6 +1040,21 @@ it("custom properties, strings and rejected items tokenize correctly", () => {
   expect(read(stringRules[0], "selectorText")).toBe('& a[data-x="{}"]');
 });
 
+it("a value that is one block belongs to its declaration", () => {
+  for (const value of ["{var(--x)}", "{ var(--x) } !important", "{a;b} /* c */"]) {
+    const [rule] = openSheet(`div { color: ${value}; .a { top: 1px } }`).cssRules;
+    const [nested, ...others] = childRules(rule);
+    expect(others).toHaveLength(0);
+    expect(read(nested, "selectorText")).toBe("& .a");
+    expect(styleOf(rule).getPropertyValue("color")).toContain("{");
+  }
+  // With more after the block the text is a rule with a bad selector, and what follows it counts.
+  const [rule] = openSheet("div { color: {var(--x)} .a { top: 1px } }").cssRules;
+  page.rejectSelector = (s) => /:\s*$/.test(s);
+  expect(childRules(rule)).toHaveLength(1);
+  expect(styleOf(rule).getPropertyValue("color")).toBe("");
+});
+
 it("rejected selectors and disallowed at-rules stay out of cssRules", () => {
   const reject = (s: string) => /:\s*$|\b123|foo:bar/.test(s);
 
