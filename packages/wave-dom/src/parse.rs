@@ -266,6 +266,33 @@ impl HtmlParser {
             .expect("document parser has a tree sink")
             .with_document(f)
     }
+
+    /// Run until the input is exhausted or a `</script>` end tag pauses the parse.
+    fn loop_until_script(&self) -> Option<WaveHandle> {
+        loop {
+            match self.tokenizer.feed(&self.input_buffer) {
+                TokenizerResult::Done => return None,
+                TokenizerResult::Script(node) => return Some(node),
+                TokenizerResult::EncodingIndicator(_) => {}
+            }
+        }
+    }
+
+    /// Feed a chunk and stop at the first `</script>` end tag it completes.
+    fn process_paused(&mut self, t: StrTendril) -> Option<WaveHandle> {
+        self.input_buffer.push_back(t);
+        self.loop_until_script()
+    }
+
+    /// Continue from a pause, stopping at the next `</script>` end tag.
+    fn resume_paused(&self) -> Option<WaveHandle> {
+        self.loop_until_script()
+    }
+
+    /// Queue document.write text at the pause point for the next feed to tokenize.
+    fn write_text(&self, text: &str) {
+        self.input_buffer.push_front(StrTendril::from_slice(text));
+    }
 }
 
 impl TendrilSink<html5ever::tendril::fmt::UTF8> for HtmlParser {
@@ -492,6 +519,10 @@ pub struct ParseStream {
     /// Reused buffer for a piece that needs the carried bytes in front of it.
     scratch: Vec<u8>,
     stripped_bom: bool,
+    /// Whether feeds stop at `</script>` end tags instead of running to the end.
+    pause_at_scripts: bool,
+    /// The script node the parse is paused at, if any.
+    paused_script: Option<NodeId>,
     parser: StreamParser,
     /// Parsed inline `<style>` sheets, shared with documents that re-parse the same HTML.
     style_cache: Rc<RefCell<InlineStyleCache>>,
@@ -526,6 +557,36 @@ impl StreamParser {
             StreamParser::Xml(parser) => parser.tokenizer.sink.sink.with_document(f),
         }
     }
+
+    /// Feed a chunk and stop at the first `</script>` end tag it completes.
+    fn process_paused(&mut self, text: StrTendril) -> Option<NodeId> {
+        match self {
+            StreamParser::Html(parser) => parser.process_paused(text).map(|handle| handle.id),
+            StreamParser::Xml(parser) => {
+                parser.process(text);
+                None
+            }
+        }
+    }
+
+    /// Continue from a pause, stopping at the next `</script>` end tag.
+    fn resume_paused(&mut self) -> Option<NodeId> {
+        match self {
+            StreamParser::Html(parser) => parser.resume_paused().map(|handle| handle.id),
+            StreamParser::Xml(_) => None,
+        }
+    }
+
+    /// Queue document.write text at the pause point. XML has no script pause.
+    fn write_text(&mut self, text: &str) -> bool {
+        match self {
+            StreamParser::Html(parser) => {
+                parser.write_text(text);
+                true
+            }
+            StreamParser::Xml(_) => false,
+        }
+    }
 }
 
 impl ParseStream {
@@ -539,6 +600,8 @@ impl ParseStream {
             carry: Vec::new(),
             scratch: Vec::new(),
             stripped_bom: false,
+            pause_at_scripts: false,
+            paused_script: None,
             parser: open_parser(xml, doc, scripting_enabled),
             style_cache,
         }
@@ -555,15 +618,49 @@ impl ParseStream {
         self.parser.with_document(f)
     }
 
+    /// Feed bytes and pause at the first `</script>` end tag the chunk completes, returning its
+    /// node. Input after the script stays queued for [`ParseStream::resume`].
+    pub fn feed_paused(&mut self, bytes: &[u8]) -> Option<NodeId> {
+        self.pause_at_scripts = true;
+        if bytes.is_empty() {
+            return self.paused_script;
+        }
+        let script = self.feed_bytes(bytes);
+        self.paused_script = script;
+        script
+    }
+
+    /// Continue a paused parse, pausing at the next `</script>` end tag. `None` means the
+    /// buffered input is exhausted.
+    pub fn resume(&mut self) -> Option<NodeId> {
+        let script = self.parser.resume_paused();
+        self.paused_script = script;
+        script
+    }
+
+    /// Insert document.write text at the pause point. False when not paused at a script.
+    pub fn write_document(&mut self, text: &str) -> bool {
+        if self.paused_script.is_none() {
+            return false;
+        }
+        self.parser.write_text(text)
+    }
+
     /// Feed the next bytes of the source, which may end inside a character.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.pause_at_scripts = false;
+        self.paused_script = None;
+        let _ = self.feed_bytes(bytes);
+    }
+
+    /// Feed bytes, returning the script node the tokenizer paused at, if any.
+    fn feed_bytes(&mut self, bytes: &[u8]) -> Option<NodeId> {
         if bytes.is_empty() {
-            return;
+            return None;
         }
         if self.carry.is_empty() {
             if let Ok(text) = std::str::from_utf8(bytes) {
-                self.push_text(text);
-                return;
+                return self.push_text(text);
             }
         }
         let mut buffer = std::mem::take(&mut self.scratch);
@@ -574,22 +671,25 @@ impl ParseStream {
         let end = complete_end(&buffer);
         self.carry = buffer[end..].to_vec();
         let complete = &buffer[..end];
-        match std::str::from_utf8(complete) {
+        let script = match std::str::from_utf8(complete) {
             Ok(text) => self.push_text(text),
             Err(_) => {
                 let text = String::from_utf8_lossy(complete);
-                self.push_text(&text);
+                self.push_text(&text)
             }
-        }
+        };
         self.scratch = buffer;
+        script
     }
 
     /// Finish the parse and return the document.
     pub fn finish(mut self) -> Document {
+        self.pause_at_scripts = false;
+        self.paused_script = None;
         if !self.carry.is_empty() {
             let tail = String::from_utf8_lossy(&self.carry).into_owned();
             self.carry.clear();
-            self.push_text(&tail);
+            let _ = self.push_text(&tail);
         }
         let mut doc = finish_parsed(self.parser.finish());
         // Only a prefix parse shares these sheets. Kept, they would pin the first ones that
@@ -599,9 +699,9 @@ impl ParseStream {
     }
 
     /// Drop a leading U+FEFF from the first text, as `feed_parts` does for a whole source.
-    fn push_text(&mut self, text: &str) {
+    fn push_text(&mut self, text: &str) -> Option<NodeId> {
         if text.is_empty() {
-            return;
+            return None;
         }
         let text = if self.stripped_bom {
             text
@@ -609,9 +709,14 @@ impl ParseStream {
             self.stripped_bom = true;
             text.strip_prefix('\u{feff}').unwrap_or(text)
         };
-        if !text.is_empty() {
-            self.parser.process(StrTendril::from_slice(text));
+        if text.is_empty() {
+            return None;
         }
+        if self.pause_at_scripts {
+            return self.parser.process_paused(StrTendril::from_slice(text));
+        }
+        self.parser.process(StrTendril::from_slice(text));
+        None
     }
 }
 
@@ -1090,9 +1195,12 @@ fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
         return;
     }
     let node = doc.create_text(text);
+    if node == parent {
+        doc.remove_node(node);
+        return;
+    }
     doc.append_fresh_child(parent, node);
 }
-
 fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str) {
     if text.is_empty() {
         return;
@@ -1304,6 +1412,9 @@ impl TreeSink for WaveTreeSink {
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
         match child {
             NodeOrText::AppendNode(node) => {
+                if node.id == parent.id {
+                    return;
+                }
                 let mut guard = self.doc();
                 let doc = &mut **guard;
                 let fresh = doc
@@ -1531,7 +1642,9 @@ impl FastTreeSink for WaveTreeSink {
                 };
                 set_attr_with_style(doc, id, parsed, value, true);
             }
-            doc.append_fresh_child(parent.id, id);
+            if id != parent.id {
+                doc.append_fresh_child(parent.id, id);
+            }
             id
         };
         WaveHandle {
@@ -1672,6 +1785,9 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
         doc.sync_url_target_after_move(content);
     }
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {

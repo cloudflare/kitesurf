@@ -15,7 +15,14 @@ pub mod element;
 pub mod flat_tree;
 mod fragment_index;
 mod inline_style;
+pub mod sand_change;
+mod sand_damage;
 pub mod sand_dom;
+#[cfg(test)]
+mod sand_hint_tests;
+pub mod sand_inline;
+pub mod sand_query;
+pub mod sand_sheets;
 pub mod parse;
 mod linked_rules;
 mod media_flips;
@@ -670,6 +677,7 @@ pub(crate) struct RareDocumentData {
     pub has_unplaced_change: bool,
     /// Parsed selectors for `matches_selector` and `closest`, bounded to a few hundred entries.
     pub selector_cache: RefCell<FxHashMap<Arc<str>, SelectorList>>,
+    pub(crate) sand_selector_cache: RefCell<FxHashMap<Arc<str>, sand::selectors::SelectorList>>,
     /// Offscreen `content-visibility: auto` containers whose descendants Stylo skips.
     pub style_skipped: FxHashSet<NodeId>,
 }
@@ -2073,6 +2081,7 @@ impl Document {
     fn clear_selector_cache(&self) {
         if let Some(rare) = self.rare_doc.as_deref() {
             rare.selector_cache.borrow_mut().clear();
+            rare.sand_selector_cache.borrow_mut().clear();
         }
     }
 

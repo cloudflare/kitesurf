@@ -4,7 +4,9 @@
 
 //! Sand `DomView` and `MediaEnv` over a Wave document, with no per-node copies.
 
-use sand::cascade::{AuthorSheet, DocumentIndex, DocumentStyles};
+use sand::cascade::{AuthorSheet, DocumentIndex};
+pub use sand::cascade::DocumentStyles;
+pub use sand::computed::{StyleId, StylePool};
 use sand::conditional::eval_media_query_list;
 use sand::dom::{DefaultFontMetrics, DomView, ElementState, MediaEnv, NamespaceId, NodeId};
 use sand::limits::StyleLimits;
