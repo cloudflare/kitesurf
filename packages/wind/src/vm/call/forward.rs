@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
+use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND, FLAG_BOUND_ARGS};
 use crate::builtins::proxy::stored_length;
 use crate::compiler::bytecode::{ChunkStorage, Entry};
 use crate::error::{ErrorKind, JsError};
@@ -163,7 +163,7 @@ pub(super) fn forwarded(
     let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
     let kind = ((word >> 16) & 0xFF) as u8;
     if kind == ObjectKind::Closure as u8 && (word as u16) & FLAG_BOUND != 0 {
-        return forward_bound(vm, payload as u32, site);
+        return forward_bound(vm, callee, payload as u32, word as u16, site);
     }
     if kind == ObjectKind::Proxy as u8 {
         return through_proxy(vm, callee, site);
@@ -348,7 +348,32 @@ fn spread_array_like(
 
 /// Most bound functions have a receiver and no arguments, so only two registers change.
 #[inline(always)]
-fn forward_bound(vm: &mut Vm, index: u32, site: CallSite) -> Option<(Target, CallSite)> {
+fn forward_bound(
+    vm: &mut Vm,
+    callee: ObjectId,
+    index: u32,
+    marks: u16,
+    site: CallSite,
+) -> Option<(Target, CallSite)> {
+    if marks & crate::heap::FLAG_INLINE_UPVALS != 0 {
+        let target_id = ObjectId::from_raw(index)?;
+        let &[this_bits, arg0_bits] = vm.heap.cells.get(callee.raw() as usize + 2)?;
+        let own = usize::from(marks & FLAG_BOUND_ARGS != 0);
+        let target = target_of_id(vm, target_id)?;
+        if own == 1 {
+            let given = site.window() + 2;
+            let argc = usize::from(site.argc);
+            make_room(vm, site, 1 + argc)?;
+            match argc {
+                0 => {}
+                1 => vm.regs[given + 1] = vm.regs[given],
+                _ => vm.regs.copy_within(given..given + argc, given + 1),
+            }
+            vm.regs[given] = Value(arg0_bits);
+        }
+        vm.regs[site.window() + 1] = Value(this_bits);
+        return Some(enter(vm, target, site, own + usize::from(site.argc)));
+    }
     let data = vm.heap.closures.get_raw(index)?;
     let target_id = data.env?;
     let upvals = vm.heap.upval_lists.slice(data.upvalues);
@@ -556,6 +581,9 @@ pub(crate) struct BoundFunction {
 
 fn bound_parent(vm: &Vm, id: ObjectId) -> Option<ObjectId> {
     let header = vm.heap.header(id);
+    if header.flags & crate::heap::FLAG_INLINE_UPVALS != 0 {
+        return None;
+    }
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
     let cell = vm
         .heap
@@ -706,7 +734,7 @@ pub(crate) fn unwind_bound_chain(
 
 /// Reads what `bind` stored in `callee`, or `None` when it is not a bound function.
 pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
-    let (index, chunk, _) = closure_parts(vm, callee)?;
+    let (index, chunk, marks) = closure_parts(vm, callee)?;
     if vm.chunks.get_mut(chunk)?.enter(Entry::BINDS).is_none() {
         let swapped = vm
             .chunks
@@ -717,6 +745,20 @@ pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunct
         }
         let _ = vm.load_chunk(chunk);
         vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    }
+    if marks & crate::heap::FLAG_INLINE_UPVALS != 0 {
+        let target = Value::from_object(ObjectId::from_raw(index)?);
+        let &[this_bits, arg0_bits] = vm.heap.cells.get(callee.raw() as usize + 2)?;
+        let mut args = Args::new();
+        if marks & FLAG_BOUND_ARGS != 0 {
+            args.push(Value(arg0_bits));
+        }
+        return Some(BoundFunction {
+            target,
+            this: Value(this_bits),
+            args,
+            parent: None,
+        });
     }
     let data = vm.heap.closures.get_raw(index)?;
     let target = Value::from_object(data.env?);

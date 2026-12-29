@@ -76,7 +76,6 @@ impl Shortcut {
     pub(in crate::vm::call) const TO_UPPER_CASE: Self = Self(50);
     pub(in crate::vm::call) const REPLACE: Self = Self(51);
     pub(in crate::vm::call) const LAST_INDEX_OF: Self = Self(52);
-    pub(in crate::vm::call) const BIND: Self = Self(53);
     pub(in crate::vm::call) const DV_BYTE_LENGTH: Self = Self(54);
     pub(in crate::vm::call) const AB_BYTE_LENGTH: Self = Self(55);
     pub(in crate::vm::call) const MAP_SIZE: Self = Self(56);
@@ -185,6 +184,7 @@ impl Shortcut {
     pub(in crate::vm::call) const ARRAY_SLICE: Self = Self(0xD0);
     pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(0xD1);
     pub(in crate::vm::call) const JSON_PARSE: Self = Self(0xD2);
+    pub(in crate::vm::call) const BIND: Self = Self(0xD3);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
