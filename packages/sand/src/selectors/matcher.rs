@@ -2651,6 +2651,26 @@ mod tests {
             "has(~ .x) descended into sibling children: k=50 -> {c1}, k=500 -> {c2}"
         );
     }
+
+    #[test]
+    fn class_word_attributes_match_whole_names_with_exact_case() {
+        let mut dom = TestDom::new();
+        let ctx = Ctx::default();
+        let root = dom.root();
+        let node = element(&mut dom, root, "p", &[("class", "one Two-x")]);
+        for (selector, want) in [
+            ("[class~=one]", true),
+            ("[class~='Two-x']", true),
+            ("[class~=two-x]", false),
+            ("[class~=two-x i]", true),
+            ("[class~=Two]", false),
+            ("[class~='one Two-x']", false),
+            ("[class~='']", false),
+        ] {
+            let attr = parse(selector);
+            assert_eq!(matches_selector(&dom, node, &attr, &ctx), want, "{selector}");
+        }
+    }
 }
 #[cfg(test)]
 mod backtrack_tests {
@@ -2711,24 +2731,5 @@ mod backtrack_tests {
             "div ".repeat(MAX_MATCH_DEPTH as usize + 3)
         ));
         assert!(!matches_selector(&dom, cur, &deep, &ctx));
-    }
-
-    #[test]
-    fn class_word_attributes_match_whole_names_with_exact_case() {
-        let mut dom = TestDom::new();
-        let root = dom.root();
-        let node = element(&mut dom, root, "p", &[("class", "one Two-x")]);
-        for (selector, want) in [
-            ("[class~=one]", true),
-            ("[class~='Two-x']", true),
-            ("[class~=two-x]", false),
-            ("[class~=two-x i]", true),
-            ("[class~=Two]", false),
-            ("[class~='one Two-x']", false),
-            ("[class~='']", false),
-        ] {
-            let attr = parse(selector);
-            assert_eq!(matches_selector(&dom, node, &attr), want, "{selector}");
-        }
     }
 }
