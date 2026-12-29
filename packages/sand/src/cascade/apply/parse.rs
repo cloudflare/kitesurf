@@ -713,8 +713,8 @@ pub(super) fn parse_line_clamp(v: &str, ctx: &EvalContext, limits: &StyleLimits)
     if crate::ascii::eq_ci(v.trim_ascii(), "none") {
         return Some(0);
     }
-    let n = parse_integer(v, ctx, limits)?;
-    u32::try_from(n).ok().filter(|lines| *lines >= 1)
+    let n = super::parse_positive_count(v, ctx, limits, i32::MAX as u32)?;
+    u32::try_from(n).ok()
 }
 
 #[inline(never)]
@@ -2023,6 +2023,15 @@ mod tests {
         for bad in ["1.5", "1e3", "5px"] {
             assert_eq!(parse_integer(bad, &c, &l), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn line_clamp_clamps_math_and_refuses_zero_literals() {
+        let (c, l) = (ctx(), limits());
+        assert_eq!(parse_line_clamp("calc(1 - 2)", &c, &l), Some(1));
+        assert_eq!(parse_line_clamp("3", &c, &l), Some(3));
+        assert_eq!(parse_line_clamp("0", &c, &l), None);
+        assert_eq!(parse_line_clamp("-1", &c, &l), None);
     }
 
     #[test]
