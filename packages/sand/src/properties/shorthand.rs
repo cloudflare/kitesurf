@@ -829,94 +829,6 @@ fn border_side<'a, S: ExpandSink<'a>>(
     Some(())
 }
 
-#[cold]
-#[inline(never)]
-fn parse_bg_layer<'a>(
-    ltoks: &[&'a str],
-    allow_color: bool,
-    limits: &StyleLimits,
-) -> Option<(Option<&'a str>, &'a str)> {
-    if ltoks.is_empty() {
-        return None;
-    }
-    let (mut color, mut image) = (None, None);
-    let (mut repeat, mut attachment, mut pos, mut boxes) = (false, false, 0u8, 0u8);
-    let (mut origin_box, mut pos_done, mut last_pos) = (false, false, false);
-    let (mut pos_start, mut i) = (0usize, 0usize);
-    let sub = crate::cascade::rule_index::contains_substitution;
-    while i < ltoks.len() {
-        let tok = ltoks[i];
-        i += 1;
-        if tok == "/" {
-            if !last_pos || i >= ltoks.len() {
-                return None;
-            }
-            pos_done = true;
-            last_pos = false;
-            let first = ltoks[i];
-            let second = ltoks.get(i + 1).copied().filter(|n| !sub(n));
-            if !sub(first)
-                && second
-                    .is_some_and(|n| longhand_accepts(BackgroundSize, &join2(first, n), limits))
-            {
-                i += 2;
-            } else if longhand_accepts(BackgroundSize, first, limits) {
-                i += 1;
-            } else {
-                return None;
-            }
-            continue;
-        }
-        last_pos = false;
-        if longhand_accepts(BackgroundColor, tok, limits) {
-            if !allow_color || color.replace(tok).is_some() {
-                return None;
-            }
-        } else if longhand_accepts(BackgroundImage, tok, limits) {
-            if image.replace(tok).is_some() {
-                return None;
-            }
-        } else if !repeat && longhand_accepts(BackgroundRepeat, tok, limits) {
-            repeat = true;
-            if ltoks.get(i).is_some_and(|n| {
-                !sub(n) && longhand_accepts(BackgroundRepeat, &join2(tok, n), limits)
-            }) {
-                i += 1;
-            }
-        } else if !attachment && longhand_accepts(BackgroundAttachment, tok, limits) {
-            attachment = true;
-        } else if boxes < 2
-            && (longhand_accepts(BackgroundOrigin, tok, limits)
-                || longhand_accepts(BackgroundClip, tok, limits))
-        {
-            if boxes == 1 && !origin_box {
-                return None;
-            }
-            origin_box |= boxes == 0 && longhand_accepts(BackgroundOrigin, tok, limits);
-            boxes += 1;
-        } else if !pos_done && pos < 4 && is_pos_token(tok, limits) {
-            if pos == 0 {
-                pos_start = i - 1;
-            }
-            pos += 1;
-            last_pos = true;
-        } else {
-            return None;
-        }
-        if pos > 0 && !last_pos {
-            pos_done = true;
-        }
-    }
-    if pos > 0 {
-        split_pos_layer(
-            &ltoks[pos_start..pos_start + usize::from(pos)],
-            true,
-            limits,
-        )?;
-    }
-    Some((color, image.unwrap_or("none")))
-}
-
 fn is_pos_x_kw(t: &str) -> bool {
     crate::ascii::eq_ci(t, "left") || crate::ascii::eq_ci(t, "right")
 }
@@ -1939,6 +1851,9 @@ fn is_mask_box(tok: &str) -> bool {
             "fill-box",
             "stroke-box",
             "view-box",
+            "border",
+            "padding",
+            "content",
         ],
     )
 }
@@ -1955,78 +1870,134 @@ const MASK_REPEAT_KW: [&str; 6] = [
 ];
 const MASK_REPEAT_PAIR_KW: [&str; 4] = ["repeat", "space", "round", "no-repeat"];
 
-/// Sub-properties collected from one `mask` layer before they are joined.
+#[derive(Clone, Copy, PartialEq)]
+enum LayerKind {
+    Background,
+    Mask,
+}
+
+/// Sub-properties collected from one `background` or `mask` layer.
 #[derive(Default)]
-struct MaskLayer<'a> {
+struct LayerParts<'a> {
     mode: Option<&'a str>,
     composite: Option<&'a str>,
     image: Option<&'a str>,
-    no_clip: bool,
+    color: Option<&'a str>,
+    attachment: Option<&'a str>,
+    origin: Option<&'a str>,
+    clip: Option<&'a str>,
     repeat: Vec<&'a str>,
-    boxes: Vec<&'a str>,
     pos: Vec<&'a str>,
     size: Vec<&'a str>,
 }
 
+fn is_layer_box(kind: LayerKind, tok: &str) -> bool {
+    match kind {
+        LayerKind::Background => keyword_in(tok, &["border-box", "padding-box", "content-box"]),
+        LayerKind::Mask => is_mask_box(tok),
+    }
+}
+
+fn is_clip_only(kind: LayerKind, tok: &str) -> bool {
+    match kind {
+        LayerKind::Background => crate::ascii::eq_ci(tok, "text"),
+        LayerKind::Mask => crate::ascii::eq_ci(tok, "no-clip") || crate::ascii::eq_ci(tok, "text"),
+    }
+}
+
+fn layer_image(kind: LayerKind) -> PropertyId {
+    match kind {
+        LayerKind::Background => BackgroundImage,
+        LayerKind::Mask => MaskImage,
+    }
+}
+
+fn layer_size(kind: LayerKind) -> PropertyId {
+    match kind {
+        LayerKind::Background => BackgroundSize,
+        LayerKind::Mask => MaskSize,
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
+fn parse_layer<'a>(
+    layer: &'a str,
+    kind: LayerKind,
+    limits: &StyleLimits,
+) -> Option<LayerParts<'a>> {
     let toks = ws_tokens(layer, limits)?;
     if toks.is_empty() {
         return None;
     }
-    let mut parts = MaskLayer::default();
+    let mut parts = LayerParts::default();
     let mut i = 0;
     while i < toks.len() {
-        i += mask_layer_step(&mut parts, &toks[..], i, limits)?;
+        i += layer_step(&mut parts, kind, &toks[..], i, limits)?;
     }
-    mask_layer_finish(&parts, limits)
+    Some(parts)
 }
 
-/// Consume the tokens one `mask` sub-property owns, returning how many it took.
+/// Consume the tokens one `background` or `mask` sub-property owns.
 #[cold]
 #[inline(never)]
-fn mask_layer_step<'a>(
-    parts: &mut MaskLayer<'a>,
+fn layer_step<'a>(
+    parts: &mut LayerParts<'a>,
+    kind: LayerKind,
     toks: &[&'a str],
     i: usize,
     limits: &StyleLimits,
 ) -> Option<usize> {
     let tok = toks[i];
     if tok == "/" {
-        return mask_take_size(parts, toks, i, limits);
+        return layer_take_size(parts, kind, toks, i, limits);
     }
-    if parts.mode.is_none() && keyword_in(tok, &MASK_MODE_KW) {
-        parts.mode = Some(tok);
-        return Some(1);
-    }
-    if parts.composite.is_none() && keyword_in(tok, &MASK_COMPOSITE_KW) {
-        parts.composite = Some(tok);
-        return Some(1);
+    if kind == LayerKind::Mask {
+        if parts.mode.is_none() && keyword_in(tok, &MASK_MODE_KW) {
+            parts.mode = Some(tok);
+            return Some(1);
+        }
+        if parts.composite.is_none() && keyword_in(tok, &MASK_COMPOSITE_KW) {
+            parts.composite = Some(tok);
+            return Some(1);
+        }
+    } else {
+        if parts.attachment.is_none() && longhand_accepts(BackgroundAttachment, tok, limits) {
+            parts.attachment = Some(tok);
+            return Some(1);
+        }
+        if parts.color.is_none() && longhand_accepts(BackgroundColor, tok, limits) {
+            parts.color = Some(tok);
+            return Some(1);
+        }
     }
     if parts.repeat.is_empty() && keyword_in(tok, &MASK_REPEAT_KW) {
-        return mask_take_repeat(parts, toks, i);
+        return layer_take_repeat(parts, toks, i);
     }
-    if is_mask_box(tok) {
-        if parts.boxes.len() >= 2 || (parts.boxes.len() == 1 && parts.no_clip) {
+    if is_layer_box(kind, tok) {
+        if parts.origin.is_none() {
+            parts.origin = Some(tok);
+            return Some(1);
+        }
+        if parts.clip.is_none() {
+            parts.clip = Some(tok);
+            return Some(1);
+        }
+        return None;
+    }
+    if is_clip_only(kind, tok) {
+        if parts.clip.is_some() {
             return None;
         }
-        parts.boxes.push(tok);
+        parts.clip = Some(tok);
         return Some(1);
     }
-    if crate::ascii::eq_ci(tok, "no-clip") {
-        if parts.no_clip || parts.boxes.len() >= 2 {
-            return None;
-        }
-        parts.no_clip = true;
-        return Some(1);
-    }
-    if parts.image.is_none() && longhand_accepts(MaskImage, tok, limits) {
+    if parts.image.is_none() && longhand_accepts(layer_image(kind), tok, limits) {
         parts.image = Some(tok);
         return Some(1);
     }
     if parts.pos.is_empty() && is_pos_token(tok, limits) {
-        return mask_take_pos(parts, toks, i, limits);
+        return layer_take_pos(parts, kind, toks, i, limits);
     }
     None
 }
@@ -2034,8 +2005,9 @@ fn mask_layer_step<'a>(
 /// Take the `/` and the one or two size tokens that follow a position.
 #[cold]
 #[inline(never)]
-fn mask_take_size<'a>(
-    parts: &mut MaskLayer<'a>,
+fn layer_take_size<'a>(
+    parts: &mut LayerParts<'a>,
+    kind: LayerKind,
     toks: &[&'a str],
     i: usize,
     limits: &StyleLimits,
@@ -2043,15 +2015,16 @@ fn mask_take_size<'a>(
     if parts.pos.is_empty() || !parts.size.is_empty() || i + 1 >= toks.len() {
         return None;
     }
+    let size_prop = layer_size(kind);
     let s1 = toks[i + 1];
-    if !longhand_accepts(MaskSize, s1, limits) {
+    if !longhand_accepts(size_prop, s1, limits) {
         return None;
     }
     parts.size.push(s1);
     if i + 2 < toks.len()
         && !crate::ascii::eq_ci(s1, "cover")
         && !crate::ascii::eq_ci(s1, "contain")
-        && longhand_accepts(MaskSize, &join2(s1, toks[i + 2]), limits)
+        && longhand_accepts(size_prop, &join2(s1, toks[i + 2]), limits)
     {
         parts.size.push(toks[i + 2]);
         return Some(3);
@@ -2062,7 +2035,7 @@ fn mask_take_size<'a>(
 /// Take one repeat keyword and, unless it is an axis pair, its second keyword.
 #[cold]
 #[inline(never)]
-fn mask_take_repeat<'a>(parts: &mut MaskLayer<'a>, toks: &[&'a str], i: usize) -> Option<usize> {
+fn layer_take_repeat<'a>(parts: &mut LayerParts<'a>, toks: &[&'a str], i: usize) -> Option<usize> {
     let tok = toks[i];
     parts.repeat.push(tok);
     if i + 1 < toks.len()
@@ -2079,8 +2052,9 @@ fn mask_take_repeat<'a>(parts: &mut MaskLayer<'a>, toks: &[&'a str], i: usize) -
 /// Take a position token and up to three more tokens that continue it.
 #[cold]
 #[inline(never)]
-fn mask_take_pos<'a>(
-    parts: &mut MaskLayer<'a>,
+fn layer_take_pos<'a>(
+    parts: &mut LayerParts<'a>,
+    kind: LayerKind,
     toks: &[&'a str],
     i: usize,
     limits: &StyleLimits,
@@ -2088,7 +2062,7 @@ fn mask_take_pos<'a>(
     parts.pos.push(toks[i]);
     let mut j = i;
     while parts.pos.len() < 4 && j + 1 < toks.len() && is_pos_token(toks[j + 1], limits) {
-        if is_mask_box(toks[j + 1]) || crate::ascii::eq_ci(toks[j + 1], "none") {
+        if is_layer_box(kind, toks[j + 1]) || crate::ascii::eq_ci(toks[j + 1], "none") {
             break;
         }
         j += 1;
@@ -2097,15 +2071,48 @@ fn mask_take_pos<'a>(
     Some(j - i + 1)
 }
 
+/// Join collected keywords with a space, or answer the default when there are none.
+#[inline(never)]
+fn mask_joined(parts: &[&str], default: &str) -> String {
+    if parts.is_empty() {
+        default.to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// Resolve the origin and clip boxes from the collected box keywords.
+fn layer_boxes<'a>(parts: &LayerParts<'a>, kind: LayerKind) -> (&'a str, &'a str) {
+    let default = if kind == LayerKind::Mask {
+        "border-box"
+    } else {
+        "initial"
+    };
+    match (parts.origin, parts.clip) {
+        (Some(o), Some(c)) => (o, c),
+        (Some(o), None) => (o, o),
+        (None, Some(c)) if is_layer_box(kind, c) => (c, c),
+        (None, Some(c)) => (default, c),
+        (None, None) => (default, default),
+    }
+}
+
+fn layer_position(
+    parts: &LayerParts<'_>,
+    default: (&str, &str),
+    limits: &StyleLimits,
+) -> Option<(String, String)> {
+    if parts.pos.is_empty() {
+        return Some((default.0.to_owned(), default.1.to_owned()));
+    }
+    split_pos_layer(&parts.pos[..], true, limits)
+}
+
 #[cold]
 #[inline(never)]
-fn mask_layer_finish(parts: &MaskLayer<'_>, limits: &StyleLimits) -> Option<[String; 9]> {
-    let (pos_x, pos_y) = if parts.pos.is_empty() {
-        ("0%".to_owned(), "0%".to_owned())
-    } else {
-        split_pos_layer(&parts.pos[..], true, limits)?
-    };
-    let (origin, clip) = mask_boxes(&parts.boxes[..], parts.no_clip)?;
+fn finish_mask_layer(parts: &LayerParts<'_>, limits: &StyleLimits) -> Option<[String; 9]> {
+    let (pos_x, pos_y) = layer_position(parts, ("0%", "0%"), limits)?;
+    let (origin, clip) = layer_boxes(parts, LayerKind::Mask);
     Some([
         parts.mode.unwrap_or("match-source").to_owned(),
         mask_joined(&parts.repeat, "repeat"),
@@ -2119,27 +2126,29 @@ fn mask_layer_finish(parts: &MaskLayer<'_>, limits: &StyleLimits) -> Option<[Str
     ])
 }
 
-/// Join collected keywords with a space, or answer the default when there are none.
+#[cold]
 #[inline(never)]
-fn mask_joined(parts: &[&str], default: &str) -> String {
-    if parts.is_empty() {
-        default.to_owned()
-    } else {
-        parts.join(" ")
-    }
+fn finish_background_layer(parts: &LayerParts<'_>, limits: &StyleLimits) -> Option<[String; 9]> {
+    let (pos_x, pos_y) = layer_position(parts, ("initial", "initial"), limits)?;
+    let (origin, clip) = layer_boxes(parts, LayerKind::Background);
+    Some([
+        parts.image.unwrap_or("initial").to_owned(),
+        pos_x,
+        pos_y,
+        mask_joined(&parts.size, "initial"),
+        mask_joined(&parts.repeat, "initial"),
+        parts.attachment.unwrap_or("initial").to_owned(),
+        origin.to_owned(),
+        clip.to_owned(),
+        parts.color.unwrap_or("initial").to_owned(),
+    ])
 }
 
-/// Resolve the mask origin and clip boxes from the collected box keywords.
+#[cold]
 #[inline(never)]
-fn mask_boxes<'a>(boxes: &[&'a str], no_clip: bool) -> Option<(&'a str, &'a str)> {
-    match (boxes, no_clip) {
-        ([], false) => Some(("border-box", "border-box")),
-        ([], true) => Some(("border-box", "no-clip")),
-        ([b], false) => Some((*b, *b)),
-        ([b], true) => Some((*b, "no-clip")),
-        ([o, c], false) => Some((*o, *c)),
-        _ => None,
-    }
+fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
+    let parts = parse_layer(layer, LayerKind::Mask, limits)?;
+    finish_mask_layer(&parts, limits)
 }
 
 #[inline(never)]
@@ -2168,37 +2177,43 @@ fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     Some(())
 }
 
-struct BgLayers<'a, 'l> {
-    current: InlineVec<&'a str, 8>,
-    images: InlineVec<&'a str, 4>,
-    pending: Option<(Option<&'a str>, &'a str)>,
-    has_bytes: bool,
-    limits: &'l StyleLimits,
-}
+const BACKGROUND_PROPS: [PropertyId; 9] = [
+    BackgroundImage,
+    BackgroundPositionX,
+    BackgroundPositionY,
+    BackgroundSize,
+    BackgroundRepeat,
+    BackgroundAttachment,
+    BackgroundOrigin,
+    BackgroundClip,
+    BackgroundColor,
+];
 
-impl<'a, 'l> BgLayers<'a, 'l> {
-    fn push_token(&mut self, token: &'a str) {
-        self.current.push(token);
+/// Fast path for a single color or image token, the common `background` forms.
+fn expand_background_single(
+    tok: &str,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tok.contains(',') || tok.contains('/') {
+        return None;
     }
-
-    fn flush(&mut self) -> Option<()> {
-        if !self.has_bytes {
-            return Some(());
+    let chosen = if longhand_accepts(BackgroundColor, tok, limits) {
+        BackgroundColor
+    } else if longhand_accepts(BackgroundImage, tok, limits) {
+        BackgroundImage
+    } else {
+        return None;
+    };
+    out.reserve(BACKGROUND_PROPS.len());
+    for &prop in &BACKGROUND_PROPS {
+        if prop == chosen {
+            push_decl(out, prop, tok);
+        } else {
+            push_decl(out, prop, "initial");
         }
-        if self.current.is_empty() {
-            return None;
-        }
-        let (color, image) = parse_bg_layer(&self.current[..], true, self.limits)?;
-        if let Some((prev_color, prev_image)) = self.pending.replace((color, image)) {
-            if prev_color.is_some() {
-                return None;
-            }
-            self.images.push(prev_image);
-        }
-        self.current.clear();
-        self.has_bytes = false;
-        Some(())
     }
+    Some(())
 }
 
 #[inline(never)]
@@ -2207,33 +2222,21 @@ fn expand_background(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let mut state = BgLayers {
-        current: InlineVec::new(),
-        images: InlineVec::new(),
-        pending: None,
-        has_bytes: false,
-        limits,
-    };
-    for (idx, &token) in tokens.iter().enumerate() {
-        let pieces = split_tokens(token, Sep::Comma, limits, true)?;
-        for (at, &piece) in pieces.iter().enumerate() {
-            if at > 0 {
-                state.flush()?;
-            }
-            if !piece.is_empty() {
-                state.push_token(piece);
-                state.has_bytes = true;
-            }
-        }
-        if idx + 1 < tokens.len() {
-            state.has_bytes = true;
-        }
+    if tokens.len() == 1 && expand_background_single(tokens[0], limits, out).is_some() {
+        return Some(());
     }
-    state.flush()?;
-    let (color, image) = state.pending?;
-    state.images.push(image);
-    push_decl(out, BackgroundColor, color.unwrap_or("initial"));
-    push_joined(out, BackgroundImage, &state.images);
+    let joined = tokens.join(" ");
+    let raw_layers = comma_layers(&joined, limits)?;
+    let count = raw_layers.len();
+    let mut layers: Vec<[String; 9]> = Vec::new();
+    for (idx, raw) in raw_layers.iter().enumerate() {
+        let parts = parse_layer(raw, LayerKind::Background, limits)?;
+        if idx + 1 < count && parts.color.is_some() {
+            return None;
+        }
+        layers.push(finish_background_layer(&parts, limits)?);
+    }
+    push_layers(out, &layers[..], BACKGROUND_PROPS);
     Some(())
 }
 
@@ -3267,11 +3270,31 @@ mod tests {
         assert!(expanded(Background, "red bogus-invalid").is_empty());
         assert_eq!(
             values(Background, "url(a.png) 10vw / cover"),
-            ["initial", "url(a.png)"]
+            [
+                "url(a.png)",
+                "10vw",
+                "center",
+                "cover",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial"
+            ]
         );
         assert_eq!(
             values(Background, "url(a.png) calc(50% - 10px) / cover"),
-            ["initial", "url(a.png)"]
+            [
+                "url(a.png)",
+                "calc(50% - 10px)",
+                "center",
+                "cover",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial"
+            ]
         );
     }
 
@@ -3295,7 +3318,98 @@ mod tests {
     #[test]
     fn background_decoration_list_and_wide() {
         let bg = values(Background, "url(x.png) no-repeat #fff");
-        assert_eq!(bg, ["#fff", "url(x.png)"]);
+        assert_eq!(
+            bg,
+            [
+                "url(x.png)",
+                "initial",
+                "initial",
+                "initial",
+                "no-repeat",
+                "initial",
+                "initial",
+                "initial",
+                "#fff"
+            ]
+        );
+        assert_eq!(props(Background, "red"), BACKGROUND_PROPS);
+        let cases: &[(&str, [&str; 9])] = &[
+            (
+                "red",
+                [
+                    "initial", "initial", "initial", "initial", "initial", "initial", "initial",
+                    "initial", "red",
+                ],
+            ),
+            (
+                "none",
+                [
+                    "none", "initial", "initial", "initial", "initial", "initial", "initial",
+                    "initial", "initial",
+                ],
+            ),
+            (
+                "url(a.png) no-repeat center / cover",
+                [
+                    "url(a.png)",
+                    "center",
+                    "center",
+                    "cover",
+                    "no-repeat",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "initial",
+                ],
+            ),
+            (
+                "url(a.png) fixed content-box",
+                [
+                    "url(a.png)",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "fixed",
+                    "content-box",
+                    "content-box",
+                    "initial",
+                ],
+            ),
+            (
+                "url(a.png) border-box padding-box",
+                [
+                    "url(a.png)",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "border-box",
+                    "padding-box",
+                    "initial",
+                ],
+            ),
+            (
+                "url(a.png) text",
+                [
+                    "url(a.png)",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "initial",
+                    "text",
+                    "initial",
+                ],
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(values(Background, input), expected, "{input}");
+        }
+        assert!(expanded(Background, "red, url(a.png)").is_empty());
+        assert!(expanded(Background, "url(a.png) border-box padding-box content-box").is_empty());
         let decoration = ["underline", "solid", "red", "2px"];
         assert_eq!(
             values(TextDecoration, "underline solid red 2px"),
@@ -3496,7 +3610,17 @@ mod tests {
         assert!(expanded(GridColumn, "a / b / c").is_empty());
         assert_eq!(
             values(Background, "url(\"a),b(\")"),
-            ["initial", "url(\"a),b(\")"]
+            [
+                "url(\"a),b(\")",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial"
+            ]
         );
         assert!(expanded(Background, "url(\"a),b(\") bogus").is_empty());
     }
@@ -4186,8 +4310,8 @@ mod tests {
         assert!(mask.iter().all(|value| value.split(", ").count() == count));
         let bg_over = vec!["url(x.png)"; count].join(",");
         let bg = values(Background, &bg_over);
-        assert_eq!(bg.len(), 2);
-        assert_eq!(bg[1].matches("url(x.png)").count(), count);
+        assert_eq!(bg.len(), 9);
+        assert_eq!(bg[0].matches("url(x.png)").count(), count);
     }
 
     #[test]

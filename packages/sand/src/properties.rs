@@ -999,7 +999,7 @@ shorthands! {
     All "all" => [];
     Animation "animation" => [AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationRangeStart, AnimationRangeEnd];
     AnimationRange "animation-range" => [AnimationRangeStart, AnimationRangeEnd];
-    Background "background" => [BackgroundColor, BackgroundImage];
+    Background "background" => [BackgroundImage, BackgroundPositionX, BackgroundPositionY, BackgroundSize, BackgroundRepeat, BackgroundAttachment, BackgroundOrigin, BackgroundClip, BackgroundColor];
     BackgroundPosition "background-position" => [BackgroundPositionX, BackgroundPositionY];
     BlockStep "block-step" => [BlockStepSize, BlockStepInsert, BlockStepAlign, BlockStepRound];
     Border "border" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor, BorderImageOutset, BorderImageRepeat, BorderImageSlice, BorderImageSource, BorderImageWidth];
