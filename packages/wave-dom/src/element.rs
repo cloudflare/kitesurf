@@ -355,7 +355,7 @@ impl AttrPool {
         let len = self.classes.len() - start as usize;
         self.added_bytes += len * size_of::<AtomIdent>();
         el.class_start = start;
-        el.set_class_len(u16::try_from(len).unwrap_or(u16::MAX));
+        el.set_class_len(u32::try_from(len).unwrap_or(u32::MAX));
     }
 
     fn store_value(
@@ -535,8 +535,8 @@ pub struct RareElementData {
     pub select_has_selection: bool,
     pub may_have_animations: Cell<bool>,
     pub extra_state: u64,
-    pub attr_len_overflow: u16,
-    pub class_len_overflow: u16,
+    pub attr_len_overflow: u32,
+    pub class_len_overflow: u32,
 }
 
 /// Compact element data backed by [`AttrPool`] and cold [`RareElementData`].
@@ -618,17 +618,17 @@ impl ElementData {
     }
 
     #[inline]
-    pub fn attr_len(&self) -> u16 {
+    pub fn attr_len(&self) -> u32 {
         if self.attr_len == COUNT_OVERFLOW {
             self.rare()
-                .map_or(u16::from(COUNT_OVERFLOW), |rare| rare.attr_len_overflow)
+                .map_or(u32::from(COUNT_OVERFLOW), |rare| rare.attr_len_overflow)
         } else {
-            u16::from(self.attr_len)
+            u32::from(self.attr_len)
         }
     }
 
-    pub(crate) fn set_attr_len(&mut self, len: u16) {
-        if len >= u16::from(COUNT_OVERFLOW) {
+    pub(crate) fn set_attr_len(&mut self, len: u32) {
+        if len >= u32::from(COUNT_OVERFLOW) {
             self.attr_len = COUNT_OVERFLOW;
             self.ensure_rare().attr_len_overflow = len;
         } else {
@@ -640,17 +640,17 @@ impl ElementData {
     }
 
     #[inline]
-    pub fn class_len(&self) -> u16 {
+    pub fn class_len(&self) -> u32 {
         if self.class_len == COUNT_OVERFLOW {
             self.rare()
-                .map_or(u16::from(COUNT_OVERFLOW), |rare| rare.class_len_overflow)
+                .map_or(u32::from(COUNT_OVERFLOW), |rare| rare.class_len_overflow)
         } else {
-            u16::from(self.class_len)
+            u32::from(self.class_len)
         }
     }
 
-    pub(crate) fn set_class_len(&mut self, len: u16) {
-        if len >= u16::from(COUNT_OVERFLOW) {
+    pub(crate) fn set_class_len(&mut self, len: u32) {
+        if len >= u32::from(COUNT_OVERFLOW) {
             self.class_len = COUNT_OVERFLOW;
             self.ensure_rare().class_len_overflow = len;
         } else {
@@ -1248,6 +1248,34 @@ mod tests {
         assert!(size_of::<ElementData>() <= 24);
         #[cfg(all(debug_assertions, target_pointer_width = "64"))]
         assert!(size_of::<ElementData>() <= 32);
+    }
+
+    #[test]
+    fn an_element_can_have_more_than_65535_attributes_and_classes() {
+        let mut pool = super::AttrPool::new();
+        let mut interner = StringInterner::new();
+        let mut element = make_element(&mut pool, "div", NamespaceId::Html);
+        for i in 0..70_000 {
+            let name = LocalName::from(format!("a{i}"));
+            element.push_fresh_attr(&mut pool, &mut interner, name, NamespaceId::None, None, "v");
+        }
+        assert_eq!(element.attr_len(), 70_000);
+        let last = LocalName::from("a69999");
+        assert_eq!(element.attr(&pool, &interner, &last), Some("v"));
+
+        let mut other = make_element(&mut pool, "div", NamespaceId::Html);
+        let classes: String = (0..70_000).map(|i| format!("c{i} ")).collect();
+        let (class, none) = (local_name!("class"), NamespaceId::None);
+        other.set_attr(&mut pool, &mut interner, class, none, None, &classes);
+        assert_eq!(other.class_len(), 70_000);
+        let last_class = AtomIdent::from("c69999");
+        assert_eq!(other.classes(&pool).last(), Some(&last_class));
+
+        // This list no longer ends the pool, so the next attribute moves all of it.
+        let next = LocalName::from("b");
+        element.set_attr(&mut pool, &mut interner, next.clone(), none, None, "w");
+        assert_eq!(element.attr(&pool, &interner, &next), Some("w"));
+        assert_eq!(element.attr(&pool, &interner, &last), Some("v"));
     }
 
     #[test]

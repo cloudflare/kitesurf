@@ -389,7 +389,11 @@ impl TreeLinks {
     #[inline]
     pub(crate) fn inline_len(&self) -> usize {
         let len = self.data[7] as usize;
-        (len <= 7).then_some(len).unwrap_or(0)
+        if len <= 7 {
+            len
+        } else {
+            0
+        }
     }
 
     /// Incremental style dirty bit for this node.
@@ -7977,7 +7981,7 @@ impl Document {
             live += size_of_val(attrs);
             let class_len = el.class_len();
             if class_len > 0 {
-                let key = (u64::from(el.class_start) << 16) | u64::from(class_len);
+                let key = (u64::from(el.class_start) << 32) | u64::from(class_len);
                 if seen_classes.insert(key) {
                     live += size_of_val(el.classes(&self.attr_pool));
                 }
@@ -8130,7 +8134,7 @@ impl Document {
                 el.class_start = 0;
             } else {
                 let old_start = el.class_start as usize;
-                let key = (u64::from(el.class_start) << 16) | u64::from(el.class_len());
+                let key = (u64::from(el.class_start) << 32) | u64::from(el.class_len());
                 let new_start = *remapped_classes.entry(key).or_insert_with(|| {
                     let start =
                         u32::try_from(new_pool.classes.len()).expect("class pool exceeded u32");
