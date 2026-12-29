@@ -450,6 +450,8 @@ impl FragmentTree {
         self.left_floats.remove(&id);
         self.flows.remove(id);
         self.evicted_shifts.remove(&id);
+        self.freed_blocks.remove(&id);
+        self.thawed_blocks.remove(&id);
         self.fragments.free(id.index());
     }
 
