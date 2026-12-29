@@ -2234,10 +2234,58 @@ fn expand_background(
         if idx + 1 < count && parts.color.is_some() {
             return None;
         }
-        layers.push(finish_background_layer(&parts, limits)?);
+        let mut layer = finish_background_layer(&parts, limits)?;
+        if count > 1 {
+            for (slot, default) in layer.iter_mut().zip(BACKGROUND_INITIALS) {
+                if slot == "initial" {
+                    *slot = default.to_owned();
+                }
+            }
+        }
+        layers.push(layer);
     }
-    push_layers(out, &layers[..], BACKGROUND_PROPS);
+    push_background_layers(out, &layers[..]);
     Some(())
+}
+
+/// Per-layer initial values used when a multi-layer shorthand omits a part.
+const BACKGROUND_INITIALS: [&str; 9] = [
+    "none",
+    "0%",
+    "0%",
+    "auto",
+    "repeat",
+    "scroll",
+    "padding-box",
+    "border-box",
+    "initial",
+];
+/// Push background longhands: the layered properties join across layers, while
+/// background-color comes only from the final layer.
+fn push_background_layers(out: &mut Vec<ExpandedDecl>, layers: &[[String; 9]]) {
+    const LIST_PROPS: [PropertyId; 8] = [
+        BackgroundImage,
+        BackgroundPositionX,
+        BackgroundPositionY,
+        BackgroundSize,
+        BackgroundRepeat,
+        BackgroundAttachment,
+        BackgroundOrigin,
+        BackgroundClip,
+    ];
+    out.reserve(BACKGROUND_PROPS.len());
+    for (i, &property) in LIST_PROPS.iter().enumerate() {
+        let mut value = String::new();
+        for (j, layer) in layers.iter().enumerate() {
+            if j > 0 {
+                value.push_str(", ");
+            }
+            value.push_str(&layer[i]);
+        }
+        out.push(ExpandedDecl { property, value });
+    }
+    let color = layers.last().map_or("initial", |layer| layer[8].as_str());
+    push_decl(out, BackgroundColor, color);
 }
 
 #[cold]
@@ -3686,7 +3734,17 @@ mod tests {
         );
         assert_eq!(
             values(Background, "#fff url(a.png)no-repeat"),
-            ["#fff", "url(a.png)"]
+            [
+                "url(a.png)",
+                "initial",
+                "initial",
+                "initial",
+                "no-repeat",
+                "initial",
+                "initial",
+                "initial",
+                "#fff"
+            ]
         );
         assert!(expanded(Border, "1px solidred").is_empty());
         assert!(expanded(Margin, "calc(10px)foo").is_empty());
