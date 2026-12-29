@@ -87,6 +87,25 @@ static WEBKIT_ORIGIN_KEYWORD: Syntax = Syntax::OneOf(&[
 ]);
 pub(crate) static WEBKIT_BACKGROUND_ORIGIN: Syntax =
     comma_repeat(&WEBKIT_ORIGIN_KEYWORD, usize::MAX);
+static WEBKIT_MASK_CLIP_KEYWORD: Syntax = Syntax::OneOf(&[
+    Syntax::Keywords(&["border-box", "padding-box", "content-box", "text"]),
+    Syntax::Alias(&[
+        ("border", "border-box"),
+        ("padding", "padding-box"),
+        ("content", "content-box"),
+    ]),
+]);
+pub(crate) static WEBKIT_MASK_CLIP: Syntax = comma_repeat(&WEBKIT_MASK_CLIP_KEYWORD, usize::MAX);
+static WEBKIT_MASK_ORIGIN_KEYWORD: Syntax = Syntax::OneOf(&[
+    BOX_KEYWORD,
+    Syntax::Alias(&[
+        ("border", "border-box"),
+        ("padding", "padding-box"),
+        ("content", "content-box"),
+    ]),
+]);
+pub(crate) static WEBKIT_MASK_ORIGIN: Syntax =
+    comma_repeat(&WEBKIT_MASK_ORIGIN_KEYWORD, usize::MAX);
 
 static BLEND_KEYWORD: Syntax = Syntax::Keywords(&[
     "normal",

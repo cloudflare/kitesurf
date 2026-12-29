@@ -5410,6 +5410,35 @@ mod tests {
     }
 
     #[test]
+    fn webkit_mask_box_keywords_alias_the_box_edges() {
+        for (decl, prop, expected) in [
+            ("-webkit-mask-clip: padding", "mask-clip", "padding-box"),
+            ("-webkit-mask-clip: border", "mask-clip", "border-box"),
+            ("-webkit-mask-clip: content", "mask-clip", "content-box"),
+            ("-webkit-mask-origin: padding", "mask-origin", "padding-box"),
+            ("-webkit-mask-origin: border", "mask-origin", "border-box"),
+            ("-webkit-mask-origin: content", "mask-origin", "content-box"),
+        ] {
+            let (styles, id, _) = style(&format!("div {{ {decl} }}"));
+            assert_eq!(
+                styles.pool.serialize_property(id, prop).as_deref(),
+                Some(expected),
+                "{decl}"
+            );
+        }
+        let (styles, id, _) = style("div { -webkit-mask-clip: no-clip }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "mask-clip").as_deref(),
+            Some("border-box")
+        );
+        let (styles, id, _) = style("div { mask-clip: padding }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "mask-clip").as_deref(),
+            Some("border-box")
+        );
+    }
+
+    #[test]
     fn revert_rule_rolls_back_same_rule_declarations() {
         let (styles, id, _) = style(
             "div { color: rgb(0, 128, 0) } div { color: rgb(255, 0, 0); color: revert-rule }",

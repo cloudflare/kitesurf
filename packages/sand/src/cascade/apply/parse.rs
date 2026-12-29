@@ -896,6 +896,8 @@ pub(crate) const ALIAS_WEBKIT_MASK_COMPOSITE: u32 = 4;
 /// The `d` attribute holds bare path data, which the CSS property takes as a string.
 pub(crate) const ALIAS_PATH_ATTR: u32 = 5;
 pub(crate) const ALIAS_WEBKIT_LINE_BREAK: u32 = 6;
+pub(crate) const ALIAS_WEBKIT_MASK_CLIP: u32 = 7;
+pub(crate) const ALIAS_WEBKIT_MASK_ORIGIN: u32 = 8;
 
 /// The grammar of a presentational hint; like `alias_kind`, for attribute values.
 pub(crate) fn hint_alias(prop: PropertyId) -> u32 {
@@ -917,6 +919,10 @@ pub(crate) fn alias_kind(name: &str) -> u32 {
         ALIAS_WEBKIT_MASK_COMPOSITE
     } else if crate::ascii::eq_ci(name, "-webkit-line-break") {
         ALIAS_WEBKIT_LINE_BREAK
+    } else if crate::ascii::eq_ci(name, "-webkit-mask-clip") {
+        ALIAS_WEBKIT_MASK_CLIP
+    } else if crate::ascii::eq_ci(name, "-webkit-mask-origin") {
+        ALIAS_WEBKIT_MASK_ORIGIN
     } else {
         ALIAS_NONE
     }
@@ -935,6 +941,12 @@ pub(crate) fn ext_syntax_for(
         }
         (PropertyId::MaskComposite, ALIAS_WEBKIT_MASK_COMPOSITE) => {
             Some(&crate::properties::ext::backgrounds::WEBKIT_MASK_COMPOSITE)
+        }
+        (PropertyId::MaskClip, ALIAS_WEBKIT_MASK_CLIP) => {
+            Some(&crate::properties::ext::backgrounds::WEBKIT_MASK_CLIP)
+        }
+        (PropertyId::MaskOrigin, ALIAS_WEBKIT_MASK_ORIGIN) => {
+            Some(&crate::properties::ext::backgrounds::WEBKIT_MASK_ORIGIN)
         }
         _ => None,
     }
