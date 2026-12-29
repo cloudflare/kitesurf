@@ -836,7 +836,7 @@ struct NodeChunk {
     kinds: Box<[u64; NODE_CHUNK_LEN / 64]>,
 }
 
-fn chunk_array<T: Clone + Default, const N: usize>() -> Box<[T; N]> {
+fn chunk_array<T: Clone + Default + std::fmt::Debug, const N: usize>() -> Box<[T; N]> {
     vec![T::default(); N]
         .try_into()
         .expect("chunk array length")
@@ -1039,7 +1039,10 @@ impl DenseNodeFragments {
             self.overflow
                 .iter()
                 .filter_map(move |(&(entry_kind, index), &(generation, id))| {
-                    (entry_kind == kind).then(|| (NodeId::from_parts(index, generation)?, id))
+                    if entry_kind != kind {
+                        return None;
+                    }
+                    NodeId::from_parts(index, generation).map(|node| (node, id))
                 });
         dense.chain(overflow)
     }
@@ -3484,7 +3487,7 @@ pub struct FragmentMark {
 mod tests {
     use super::{
         DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload, FragmentTree,
-        LineBox, LineItem, StickyConstraint,
+        LineBox, LineItem, SlotKind, StickyConstraint,
     };
     use crate::geometry::{PhysicalEdges, PhysicalRect};
     use crate::{BoxId, FragmentId};
@@ -3617,32 +3620,32 @@ mod tests {
         let frag = |index| FragmentId::from_index(index).expect("fragment id");
         let mut table = super::DenseNodeFragments::default();
         let first = node(3, 1);
-        assert_eq!(table.insert(first, frag(0)), None);
-        assert_eq!(table.get(&first), Some(&frag(0)));
+        assert_eq!(table.insert(SlotKind::First, first, frag(0)), None);
+        assert_eq!(table.get(SlotKind::First, &first), Some(&frag(0)));
         let second = node(3, 2);
-        assert_eq!(table.insert(second, frag(1)), None);
+        assert_eq!(table.insert(SlotKind::First, second, frag(1)), None);
         assert_eq!(table.len(), 1);
-        assert_eq!(table.get(&second), Some(&frag(1)));
-        assert_eq!(table.get(&first), None);
-        assert_eq!(table.remove(&first), None);
-        assert_eq!(table.get(&second), Some(&frag(1)));
+        assert_eq!(table.get(SlotKind::First, &second), Some(&frag(1)));
+        assert_eq!(table.get(SlotKind::First, &first), None);
+        assert_eq!(table.remove(SlotKind::First, &first), None);
+        assert_eq!(table.get(SlotKind::First, &second), Some(&frag(1)));
         let far_index = 5 * super::NODE_CHUNK_LEN as u32 + 7;
         let far = node(far_index, 3);
-        assert_eq!(table.insert(far, frag(2)), None);
+        assert_eq!(table.insert(SlotKind::First, far, frag(2)), None);
         assert!(table.chunks[1..5].iter().all(|chunk| chunk.is_none()));
         let tail = node(7 * super::NODE_CHUNK_LEN as u32 + 1, 1);
-        assert_eq!(table.insert(tail, frag(3)), None);
-        let order: Vec<_> = table.iter().collect();
+        assert_eq!(table.insert(SlotKind::First, tail, frag(3)), None);
+        let order: Vec<_> = table.iter(SlotKind::First).collect();
         assert_eq!(
             order,
             vec![(second, frag(1)), (far, frag(2)), (tail, frag(3))]
         );
-        table.retain(|id| *id == frag(2));
+        table.retain(SlotKind::First, |id| *id == frag(2));
         assert_eq!(table.len(), 1);
         assert!(table.chunks[0].is_none());
         assert!(table.chunks[7].is_none());
-        assert_eq!(table.get(&second), None);
-        assert_eq!(table.get(&far), Some(&frag(2)));
+        assert_eq!(table.get(SlotKind::First, &second), None);
+        assert_eq!(table.get(SlotKind::First, &far), Some(&frag(2)));
         table.shrink_to_fit();
         assert_eq!(table.chunks.len(), 6);
     }
