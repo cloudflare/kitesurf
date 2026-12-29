@@ -312,6 +312,8 @@ properties! {
     ContainIntrinsicHeight "contain-intrinsic-height" false Ext;
     ContainIntrinsicInlineSize "contain-intrinsic-inline-size" false Ext;
     ContainIntrinsicWidth "contain-intrinsic-width" false Ext;
+    ContainerName "container-name" false Raw;
+    ContainerType "container-type" false Raw;
     Content "content" false Raw;
     ContentVisibility "content-visibility" false Ext;
     CornerBottomLeftShape "corner-bottom-left-shape" false Ext;
@@ -587,6 +589,11 @@ pub enum CssWideKeyword {
     RevertLayer,
     RevertRule,
 }
+
+/// Values for the u8 stored in RareLayout::container_type.
+pub const CONTAINER_TYPE_NORMAL: u8 = 0;
+pub const CONTAINER_TYPE_INLINE_SIZE: u8 = 1;
+pub const CONTAINER_TYPE_SIZE: u8 = 2;
 
 /// Value grammar family used for validation and computed-value storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1006,6 +1013,7 @@ shorthands! {
     ColumnRule "column-rule" => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
     Columns "columns" => [ColumnWidth, ColumnCount, ColumnHeight, ColumnWrap];
     ContainIntrinsicSize "contain-intrinsic-size" => [ContainIntrinsicWidth, ContainIntrinsicHeight];
+    Container "container" => [ContainerName, ContainerType];
     CornerBlockEndShape "corner-block-end-shape" => [CornerEndStartShape, CornerEndEndShape];
     CornerBlockStartShape "corner-block-start-shape" => [CornerStartStartShape, CornerStartEndShape];
     CornerBottomShape "corner-bottom-shape" => [CornerBottomLeftShape, CornerBottomRightShape];

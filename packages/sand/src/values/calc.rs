@@ -112,6 +112,12 @@ pub enum LengthUnit {
     Cap,
     Lh,
     Rlh,
+    Cqw,
+    Cqh,
+    Cqi,
+    Cqb,
+    Cqmin,
+    Cqmax,
 }
 
 /// Metrics used to resolve relative lengths.
@@ -122,6 +128,8 @@ pub struct EvalContext {
     pub root_line_height: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub container_width: f32,
+    pub container_height: f32,
     pub writing_mode: WritingMode,
     pub line_height: f32,
     pub sibling_index: u32,
@@ -144,6 +152,8 @@ impl Default for EvalContext {
             root_line_height: 19.2,
             viewport_width: 1280.0,
             viewport_height: 720.0,
+            container_width: 1280.0,
+            container_height: 720.0,
             writing_mode: WritingMode::HorizontalTb,
             line_height: 19.2,
             sibling_index: 1,
@@ -950,6 +960,12 @@ ci_lookup!(
         CAP = "cap" => Cap,
         LH = "lh" => Lh,
         RLH = "rlh" => Rlh,
+        CQW = "cqw" => Cqw,
+        CQH = "cqh" => Cqh,
+        CQI = "cqi" => Cqi,
+        CQB = "cqb" => Cqb,
+        CQMIN = "cqmin" => Cqmin,
+        CQMAX = "cqmax" => Cqmax,
     ]
 );
 
@@ -986,9 +1002,12 @@ fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
 fn unit_px_relative(unit: LengthUnit, ctx: &EvalContext) -> f64 {
     let vw = zoom_value(f64::from(ctx.viewport_width) / 100.0, ctx);
     let vh = zoom_value(f64::from(ctx.viewport_height) / 100.0, ctx);
+    let cqw = zoom_value(f64::from(ctx.container_width) / 100.0, ctx);
+    let cqh = zoom_value(f64::from(ctx.container_height) / 100.0, ctx);
     let font = f64::from(ctx.font_size);
     let horizontal = matches!(ctx.writing_mode, WritingMode::HorizontalTb);
     let (vi, vb) = if horizontal { (vw, vh) } else { (vh, vw) };
+    let (cqi, cqb) = if horizontal { (cqw, cqh) } else { (cqh, cqw) };
     match unit {
         Px | Cm | Mm | Q | In | Pt | Pc => unit_px(unit, ctx),
         Em => font,
@@ -1005,6 +1024,12 @@ fn unit_px_relative(unit: LengthUnit, ctx: &EvalContext) -> f64 {
         Cap => font * f64::from(ctx.cap_ratio),
         Lh => f64::from(ctx.line_height),
         Rlh => zoom_value(f64::from(ctx.root_line_height), ctx),
+        Cqw => cqw,
+        Cqh => cqh,
+        Cqi => cqi,
+        Cqb => cqb,
+        Cqmin => cqw.min(cqh),
+        Cqmax => cqw.max(cqh),
     }
 }
 
@@ -2979,7 +3004,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_clamp_and_none() {
+    fn comments_clamp_none_and_container_units() {
         let (c, l) = (EvalContext::default(), StyleLimits::default());
         // WPT css-values/clamp-length-serialize.html expects 30px.
         assert_eq!(
@@ -2988,6 +3013,19 @@ mod tests {
         );
         assert_eq!(eval_calc("calc(clamp(none, 33px, 30px))", &c, &l), px(30.0));
         assert_eq!(eval_calc("calc(clamp(33px, 30px, none))", &c, &l), px(33.0));
+        // WPT css-fonts/parsing/font-weight-valid.html: 20cqw falls back to viewport width.
+        assert_eq!(
+            eval_number("calc(100 + (sign(20cqw - 10px) * 5))", &c, &l),
+            Some(105.0)
+        );
+        let container = EvalContext {
+            container_width: 10.0,
+            ..c
+        };
+        assert_eq!(
+            eval_number("calc(100 + (sign(20cqw - 10px) * 5))", &container, &l),
+            Some(95.0)
+        );
     }
 
     #[test]
@@ -3376,6 +3414,8 @@ mod tests {
         let horizontal = EvalContext {
             viewport_width: 1000.0,
             viewport_height: 600.0,
+            container_width: 200.0,
+            container_height: 100.0,
             ..EvalContext::default()
         };
         let vertical = EvalContext {
@@ -3401,6 +3441,10 @@ mod tests {
             ("1vmax", px(10.0), px(10.0)),
             ("1vw", px(10.0), px(10.0)),
             ("1vh", px(6.0), px(6.0)),
+            ("1cqi", px(2.0), px(1.0)),
+            ("1cqb", px(1.0), px(2.0)),
+            ("1cqw", px(2.0), px(2.0)),
+            ("1cqh", px(1.0), px(1.0)),
             ("1vx", None, None),
         ] {
             assert_eq!(

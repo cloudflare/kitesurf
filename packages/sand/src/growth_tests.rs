@@ -73,7 +73,18 @@ fn scoped_chain(n: usize) -> (String, TestDom) {
     pair("@scope (.s) { :scope .y .x { color: red } }", dom)
 }
 
-fn rows() -> [Row; 10] {
+fn containers(n: usize) -> (String, TestDom) {
+    let dom = chain(n, "div", "c", "");
+    let mut css = String::from(".c { container-type: inline-size; container-name: a b c d e; }");
+    for i in 0..16 {
+        css.push_str(&format!(
+            "@container miss{i} (min-width: 1px) {{ .c {{ width: {i}px }} }}"
+        ));
+    }
+    pair(&css, dom)
+}
+
+fn rows() -> [Row; 11] {
     [
         Row {
             name: "nested :is(:is(.z .a) .a) .a chain",
@@ -119,6 +130,11 @@ fn rows() -> [Row; 10] {
             name: "@scope (.s) :scope .y .x nested .s",
             known_quadratic: true,
             build: scoped_chain,
+        },
+        Row {
+            name: "named @container nested containers",
+            known_quadratic: false,
+            build: containers,
         },
         Row {
             name: "control: plain class",
@@ -256,6 +272,18 @@ fn layer_names(n: usize) -> (String, TestDom) {
     one(css)
 }
 
+fn container_preludes(n: usize) -> (String, TestDom) {
+    let css: String = (0..n)
+        .map(|i| {
+            format!(
+                "@container (min-width: {}px) {{ .a {{ color: red }} }}",
+                i + 1
+            )
+        })
+        .collect();
+    one(css)
+}
+
 fn scope_preludes(n: usize) -> (String, TestDom) {
     let css: String = (0..n)
         .map(|_| "@scope (.a) to (.b) { .a { color: red } }".to_owned())
@@ -308,7 +336,7 @@ fn media_supports(n: usize) -> (String, TestDom) {
     ))
 }
 
-fn work_rows() -> [Row; 18] {
+fn work_rows() -> [Row; 19] {
     [
         Row {
             name: "many rules",
@@ -366,6 +394,11 @@ fn work_rows() -> [Row; 18] {
             name: "many @layer names",
             known_quadratic: false,
             build: layer_names,
+        },
+        Row {
+            name: "many @container preludes",
+            known_quadratic: false,
+            build: container_preludes,
         },
         Row {
             name: "many @scope preludes",

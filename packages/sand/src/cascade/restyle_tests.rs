@@ -78,6 +78,7 @@ const CASES: &[Case] = &[
     case! { "dir-input-type", "input:dir(ltr) { color: red }", &[n("div", 0, &[("dir", "rtl")]), n("input", 1, &[("type", "text")])], Change::Attr(2, "type", "tel"), Handler::Attr("type") },
     case! { "root-rem", "html { font-size: 20px } .big { font-size: 40px } p { width: 2rem }", &[n("html", 0, &[]), n("p", 1, &[])], Change::Class(1, "big"), Handler::Class("big") },
     case! { "custom-prop-descendant", ".theme { --accent: red } .child { color: var(--accent) }", &[n("div", 0, &[]), n("span", 1, &[("class", "child")])], Change::Class(1, "theme"), Handler::Class("theme") },
+    case! { "container-type", ".cont { container-type: inline-size } @container (width < 500px) { .item { display: flex } }", &[n("div", 0, &[]), n("span", 1, &[("class", "item")])], Change::Class(1, "cont"), Handler::Class("cont") },
     case! { "before-ancestor-added", ".a .b::before { content: \"x\"; color: red }", &[n("div", 0, &[]), n("span", 1, &[("class", "b")])], Change::Class(1, "a"), Handler::Class("a") },
     case! { "before-ancestor-removed", ".a .b::before { content: \"x\"; color: red }", &[n("div", 0, &[("class", "a")]), n("span", 1, &[("class", "b")])], Change::Class(1, ""), Handler::Class("a") },
     case! { "subtree-class", ".a .b { color: red }", &[n("div", 0, &[]), n("span", 1, &[("class", "b")])], Change::Class(1, "a"), Handler::Subtree },
@@ -97,6 +98,7 @@ fn build_case(nodes: &[NodeSpec]) -> (TestDom, Vec<NodeId>) {
             dom.set_attr(id, name, value);
         }
         dom.append_child(ids[spec.1], id);
+        dom.set_container_size(id, (100.0, 0.0));
         ids.push(id);
     }
     (dom, ids)
@@ -309,10 +311,15 @@ fn compare_one(
     first_diff! { lb, rb, display, position, float, clear, box_sizing, writing_mode, text_orientation, direction, width, height, margin, padding, border_width, overflow_x, overflow_y, flags, font_size, line_height, generic_family, font_weight, font_style, text_align, white_space, text_wrap, word_break, overflow_wrap, line_break }
     let lr = lp.rare_layout(lb.rare_layout);
     let rr = rp.rare_layout(rb.rare_layout);
-    first_diff! { lr, rr, inset, min_width, min_height, max_width, max_height, aspect_ratio, z_index, order, flex_direction, flex_wrap, flex_grow, flex_shrink, flex_basis, align_items, align_self, align_content, justify_content, justify_items, justify_self, row_gap, column_gap, table_layout, border_collapse, border_spacing, caption_side, letter_spacing, word_spacing, text_indent, tab_size, list_style_type, list_style_name, column_count, column_width, orphans, widows, box_orient_vertical, line_clamp }
+    first_diff! { lr, rr, inset, min_width, min_height, max_width, max_height, aspect_ratio, z_index, order, flex_direction, flex_wrap, flex_grow, flex_shrink, flex_basis, align_items, align_self, align_content, justify_content, justify_items, justify_self, row_gap, column_gap, table_layout, border_collapse, border_spacing, caption_side, letter_spacing, word_spacing, text_indent, tab_size, list_style_type, list_style_name, column_count, column_width, orphans, widows, container_type, box_orient_vertical, line_clamp }
     let (lg, rg) = (lp.grid(lr.grid), rp.grid(rr.grid));
     if lg != rg {
         return Err(format!("grid: {lg:?} != {rg:?}"));
+    }
+    let left = lp.font_families(lr.container_name);
+    let right = rp.font_families(rr.container_name);
+    if left != right {
+        return Err(format!("container_name: {left:?} != {right:?}"));
     }
     let (lpt, rpt) = (lp.paint(lb.paint), rp.paint(rb.paint));
     first_diff! { lpt, rpt, color, background_color, border_color, border_style, border_radius, opacity, visibility, mix_blend_mode, outline_width, outline_style, outline_color, outline_offset, text_decoration_line, text_decoration_color }
@@ -482,7 +489,7 @@ fn random_sheet(rng: &mut Rng) -> String {
     let mut css = String::new();
     let count = 1 + rng.below(12);
     for _ in 0..count {
-        let rule = match rng.below(14) {
+        let rule = match rng.below(16) {
             0..=9 => format!("{} {{ {} }}", random_selector(rng), decl(rng)),
             10 => {
                 let (a, b, d) = (cls(rng), cls(rng), decl(rng));
@@ -493,6 +500,11 @@ fn random_sheet(rng: &mut Rng) -> String {
                 format!("@scope (.{a}) to (.{b}) {{ .{c} {{ {d} }} }}")
             }
             12 => {
+                let (a, d) = (cls(rng), decl(rng));
+                format!("@container (width < 500px) {{ .{a} {{ {d} }} }}")
+            }
+            13 => format!(".{} {{ container-type: inline-size }}", cls(rng)),
+            14 => {
                 let (a, b, d) = (cls(rng), cls(rng), decl(rng));
                 format!(".{a} .{b}::before {{ content: \"x\"; {d} }}")
             }
@@ -510,7 +522,7 @@ fn random_tree(rng: &mut Rng) -> (TestDom, Vec<NodeId>) {
     let count = 1 + rng.below(40);
     for _ in 0..count {
         let element = dom.create_element(TAGS[rng.below(TAGS.len())]);
-        let pick = rng.below(elements.len().max(1));
+        let pick = rng.below(elements.len() + 1);
         let parent = elements.get(pick).copied().unwrap_or(dom.root());
         dom.append_child(parent, element);
         let classes: Vec<&str> = CLASSES
@@ -533,6 +545,8 @@ fn random_tree(rng: &mut Rng) -> (TestDom, Vec<NodeId>) {
             let value = id_name(rng);
             dom.set_attr(element, "id", value);
         }
+        let width = 40.0 + rng.below(500) as f32;
+        dom.set_container_size(element, (width, 0.0));
         elements.push(element);
     }
     (dom, elements)
@@ -785,11 +799,13 @@ const RESTYLE_RELATIONS: [&str; 12] = [
     "scope-limit",
     "host-context",
 ];
-const RESTYLE_DECLS: [(&str, &str); 4] = [
+const RESTYLE_DECLS: [(&str, &str); 6] = [
     ("color", "color: rgb(1, 2, 3)"),
     ("custom-child", "--accent: rgb(4, 5, 6)"),
     ("font-units", "font-size: 1.5em; width: 2rem; height: 2rlh"),
+    ("container-units", "width: 20cqw"),
     ("sibling-index", "width: calc(4px * sibling-index())"),
+    ("style-query", "color: rgb(7, 8, 9)"),
 ];
 fn push_spec(nodes: &mut Vec<NodeSpec>, tag: &'static str, parent: usize, attrs: Attrs) -> usize {
     nodes.push(NodeSpec(tag, parent, attrs));
@@ -889,7 +905,15 @@ fn build_restyle_case(
         10 => format!("@scope (.scope) to (.limit) {{ {selector} {{ {body} }} }}"),
         _ => format!("{selector} {{ {body} }}"),
     };
-    let css = format!(".reader {{ color: var(--accent) }}\n{rule}");
+    let rule = if decl_kind == 5 {
+        format!("@container style(--theme: red) {{ {rule} }}")
+    } else {
+        rule
+    };
+    let css = format!(
+        ".cont {{ container-type: inline-size; --theme: red }}\n\
+         .reader {{ color: var(--accent) }}\n{rule}"
+    );
     let (change, handler) = subject_change(form, subject);
     (nodes, change, handler, css)
 }

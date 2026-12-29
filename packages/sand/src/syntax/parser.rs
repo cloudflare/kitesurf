@@ -391,20 +391,20 @@ mod tests {
 
     #[test]
     fn parses_at_rules() {
-        let src = "@import url(x.css); @media screen { .a { color: blue; } } @layer base { .b { margin: 0; } } @supports (display: grid) { .c { top: 0; } } @scope (.root) { .d { left: 1px; } } @keyframes spin { from { opacity: 0; } to { opacity: 1; } } @font-face { font-family: X; src: url(x); }";
+        let src = "@import url(x.css); @media screen { .a { color: blue; } } @layer base { .b { margin: 0; } } @supports (display: grid) { .c { top: 0; } } @scope (.root) { .d { left: 1px; } } @container (min-width: 1px) { .e { right: 2px; } } @keyframes spin { from { opacity: 0; } to { opacity: 1; } } @font-face { font-family: X; src: url(x); }";
         let sheet = parse_stylesheet(src, &limits());
-        assert_eq!(sheet.rules.len(), 7);
+        assert_eq!(sheet.rules.len(), 8);
         let Rule::At(import_rule) = &sheet.rules[0] else {
             panic!("expected import at-rule")
         };
         assert_eq!(import_rule.name_span.slice(src), "@import");
-        for index in 1..7 {
+        for index in 1..8 {
             let Rule::At(rule) = &sheet.rules[index] else {
                 panic!("expected at-rule")
             };
             assert!(rule.block_span.is_some());
         }
-        let Rule::At(font_face) = &sheet.rules[6] else {
+        let Rule::At(font_face) = &sheet.rules[7] else {
             panic!("expected font-face")
         };
         assert_eq!(font_face.name_span.slice(src), "@font-face");

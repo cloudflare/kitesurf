@@ -167,6 +167,12 @@ impl StylePool {
                 }
             }
             "column-width" => rare.column_width.map_or_else(|| "auto".to_owned(), fmt_px),
+            "container-name" => fmt_container_name(self, rare.container_name),
+            "container-type" => match rare.container_type {
+                1 => "inline-size".to_owned(),
+                2 => "size".to_owned(),
+                _ => "normal".to_owned(),
+            },
             "filter" => write_filter_list(&effects.filters, paint.color, self),
             "font-family" => fmt_font_family(self, style),
             "grid-auto-columns" => fmt_auto_tracks(self, &grid.auto_columns),
@@ -662,6 +668,21 @@ fn fmt_color_scheme(flags: u32) -> String {
     }
     let set = WORDS.iter().filter(|(bit, _)| bits & u32::from(*bit) != 0);
     set.map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
+}
+
+fn fmt_container_name(pool: &StylePool, id: FontFamilyId) -> String {
+    let names = pool.font_families(id);
+    if names.is_empty() {
+        return "none".to_owned();
+    }
+    let mut out = String::new();
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        serialize_identifier(name, &mut out);
+    }
+    out
 }
 
 fn fmt_font_family(pool: &StylePool, style: &ComputedBox) -> String {
@@ -1711,6 +1732,44 @@ mod tests {
     }
 
     #[test]
+    fn container_name_serialization_parses_back() {
+        use crate::cascade::resolve_document;
+        use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
+        let cfg = crate::SandConfig::default();
+        let (media, fonts) = (DefaultMediaEnv::default(), DefaultFontMetrics);
+        for (input, expected) in [
+            ("\\31 a", "\\31 a"),
+            ("a\\ b", "a\\ b"),
+            ("a\\\0", "a\u{FFFD}"),
+            ("\\61  b", "a b"),
+        ] {
+            let mut dom = TestDom::new();
+            let node = dom.create_element("div");
+            dom.set_attr(node, "style", &format!("container-name: {input}"));
+            dom.append_child(dom.root(), node);
+            let first = resolve_document(&dom, &media, &fonts, &cfg, &[]);
+            let ser = first
+                .pool
+                .serialize_property(first.style_for(node.as_usize()), "container-name")
+                .unwrap();
+            assert_eq!(ser, expected, "input {input}");
+            let mut again = TestDom::new();
+            let node2 = again.create_element("div");
+            again.set_attr(node2, "style", &format!("container-name: {ser}"));
+            again.append_child(again.root(), node2);
+            let second = resolve_document(&again, &media, &fonts, &cfg, &[]);
+            assert_eq!(
+                second
+                    .pool
+                    .serialize_property(second.style_for(node2.as_usize()), "container-name")
+                    .as_deref(),
+                Some(expected),
+                "input {input}"
+            );
+        }
+    }
+
+    #[test]
     fn gradient_position_with_side_offsets_round_trips() {
         use crate::cascade::resolve_document;
         use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
@@ -1827,6 +1886,9 @@ mod tests {
             ("background-image", "url(\"a\\\"b.png\")", "none"),
             ("background-image", "url(\"a\\a b.png\")", "none"),
             ("background-image", "url(\"a\\\nb.png\")", "none"),
+            ("container-name", "\\31 a", "none"),
+            ("container-name", "a\\ b", "none"),
+            ("container-name", "a\\a b", "none"),
             ("hyphenate-character", "\"a\\\"b\"", "auto"),
             ("hyphenate-character", "\"a\\a b\"", "auto"),
             ("hyphenate-character", "\"a\\\nb\"", "auto"),

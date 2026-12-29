@@ -680,6 +680,8 @@ fn parse_length_px(s: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> Optio
     let ctx = EvalContext {
         viewport_width: width,
         viewport_height: height,
+        container_width: width,
+        container_height: height,
         ..EvalContext::default()
     };
     match eval_calc(s, &ctx, limits)? {
@@ -712,7 +714,7 @@ pub(crate) fn parse_resolution(s: &str) -> Option<f32> {
     }
 }
 
-/// Shared numeric comparison used by media features.
+/// Shared numeric comparison used by media features and container size queries.
 pub(crate) fn cmp_op(actual: f32, op: &str, target: f32) -> bool {
     match op {
         "=" => (actual - target).abs() < EPS,

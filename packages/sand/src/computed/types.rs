@@ -1307,7 +1307,7 @@ style_struct! {
         letter_spacing: LengthPct = LengthPct::Px(0.0), word_spacing: LengthPct = LengthPct::Px(0.0),
         text_indent: LengthPct = LengthPct::Px(0.0), tab_size: TabSize = TabSize::Number(8.0),
         column_width: Option<f32> = None, grid: GridStyleId = GridStyleId(0),
-        line_clamp: u32 = 0,
+        container_name: FontFamilyId = FontFamilyId(0), line_clamp: u32 = 0,
         content: AtomId = AtomId::EMPTY, column_count: i32 = 0,
         flex_direction: FlexDirection = FlexDirection::Row, flex_wrap: FlexWrap = FlexWrap::NoWrap,
         align_items: AlignValue = AlignValue::Normal, align_self: AlignValue = AlignValue::Auto,
@@ -1319,7 +1319,7 @@ style_struct! {
         caption_side: CaptionSide = CaptionSide::Top, text_indent_flags: u8 = 0,
         list_style_type: ListStyleType = ListStyleType::Disc,
         list_style_name: AtomId = AtomId::EMPTY,
-        orphans: i32 = 2, widows: i32 = 2,
+        orphans: i32 = 2, widows: i32 = 2, container_type: u8 = 0,
         box_orient_vertical: bool = false,
         zoom: f32 = 1.0, effective_zoom: f32 = 1.0,
     }
@@ -1400,7 +1400,7 @@ impl PaintStyle {
 
 // Exact compact sizes; a larger value means padding or a bloated field slipped in.
 const _: () = assert!(std::mem::size_of::<ComputedBox>() == 196);
-const _: () = assert!(std::mem::size_of::<RareLayout>() == 280);
+const _: () = assert!(std::mem::size_of::<RareLayout>() == 284);
 const _: () = assert!(std::mem::size_of::<PaintStyle>() == 152);
 const _: () = assert!(std::mem::size_of::<FontStyle>() == 2);
 const _: () = assert!(std::mem::size_of::<LengthPct>() == 12);

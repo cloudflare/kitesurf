@@ -2,10 +2,12 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! CSSOM support: keyframes and registered properties.
+//! CSSOM support: keyframes, container queries, and registered properties.
 
 pub mod animation;
+pub mod container;
 pub mod property_reg;
 
 pub use animation::{parse_keyframes, KeyframeStop, KeyframesRule};
+pub use container::{eval_container_query, ContainerMetrics};
 pub use property_reg::{PropertyRegistration, PropertyRegistry, PropertySyntax, SyntaxType};

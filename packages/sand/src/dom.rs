@@ -219,6 +219,10 @@ pub trait DomView {
     fn assigned_slot(&self, _node: NodeId) -> Option<NodeId> {
         None
     }
+    /// Content-box size from the last layout; None before layout counts as 0 x 0.
+    fn container_size(&self, _node: NodeId) -> Option<(f32, f32)> {
+        None
+    }
 
     fn is_element(&self, node: NodeId) -> bool;
     fn is_text(&self, node: NodeId) -> bool;
@@ -306,6 +310,7 @@ pub struct TestDom {
     attr_spans: Vec<Span>,
     attr_pairs: Vec<(AtomId, AtomId)>,
     cold: Vec<NodeCold>,
+    container_sizes: Vec<(NodeId, f32, f32)>,
     text_arena: String,
     pub quirks_mode: bool,
     /// Elements that a test treats as shadow hosts.
@@ -505,6 +510,7 @@ impl TestDom {
             attr_spans: Vec::with_capacity(INITIAL_NODES),
             attr_pairs: Vec::new(),
             cold: Vec::new(),
+            container_sizes: Vec::new(),
             text_arena: String::new(),
             quirks_mode: false,
             #[cfg(test)]
@@ -699,6 +705,11 @@ impl TestDom {
         }
     }
 
+    pub fn set_container_size(&mut self, node: NodeId, size: (f32, f32)) {
+        self.container_sizes.retain(|(id, _, _)| *id != node);
+        self.container_sizes.push((node, size.0, size.1));
+    }
+
     pub fn set_state(&mut self, node: NodeId, state: ElementState) {
         let Some(hot) = self.hot.get_mut(node.as_usize()) else {
             return;
@@ -868,6 +879,13 @@ impl DomView for TestDom {
     fn inline_style(&self, node: NodeId) -> Option<&str> {
         let atom = self.cold_of(node.as_usize())?.inline_style?;
         Some(self.atoms.resolve(atom))
+    }
+    fn container_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.container_sizes
+            .iter()
+            .rev()
+            .find(|(id, _, _)| *id == node)
+            .map(|&(_, width, height)| (width, height))
     }
     fn is_quirks_mode(&self) -> bool {
         self.quirks_mode

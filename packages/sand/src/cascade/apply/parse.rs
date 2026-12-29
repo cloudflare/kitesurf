@@ -25,7 +25,10 @@ use crate::properties::ext::value::{serialize_identifier, serialize_string};
 use crate::syntax::fast_scan::{skip_balanced, skip_opaque};
 use crate::syntax::tokenizer::with_tokens;
 use crate::syntax::TokenKind;
-use crate::properties::{parse_css_wide, PropertyId};
+use crate::properties::{
+    parse_css_wide, PropertyId, CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_NORMAL,
+    CONTAINER_TYPE_SIZE,
+};
 use crate::values::calc::{
     eval_angle, eval_number, parse_calc_size_keyword, parse_length_no_pct,
     parse_length_or_pct_tree_with, strip_prefix_ci, AnchorFunctions, CalcLength, CalcNode,
@@ -745,6 +748,47 @@ pub(super) fn parse_color_scheme(v: &str) -> Option<u8> {
         return None;
     }
     Some(bits)
+}
+
+pub(super) fn parse_container_type(v: &str) -> Option<u8> {
+    const TYPES: &[(&str, u8)] = &[
+        ("inline-size", CONTAINER_TYPE_INLINE_SIZE),
+        ("size", CONTAINER_TYPE_SIZE),
+        ("normal", CONTAINER_TYPE_NORMAL),
+    ];
+    find_str(TYPES, v.trim_ascii())
+}
+
+#[inline(never)]
+pub(super) fn parse_container_name(v: &str) -> Option<Vec<String>> {
+    const RESERVED: [&str; 5] = ["none", "and", "not", "or", "default"];
+    let trimmed = v.trim_ascii();
+    let limits = StyleLimits::default();
+    let names = with_tokens(trimmed, &limits, |tokens| {
+        let mut names = Vec::new();
+        for token in tokens {
+            match token.kind {
+                TokenKind::Whitespace | TokenKind::Eof => {}
+                TokenKind::Ident => {
+                    let raw = token.span.slice(trimmed);
+                    names.push(crate::syntax::unescape_css(raw).into_owned());
+                }
+                _ => return None,
+            }
+        }
+        Some(names)
+    })?;
+    if names.len() == 1 && crate::ascii::eq_ci(&names[0], "none") {
+        return Some(Vec::new());
+    }
+    if names.is_empty()
+        || names
+            .iter()
+            .any(|name| parse_css_wide(name).is_some() || crate::ascii::eq_ci_any(name, &RESERVED))
+    {
+        return None;
+    }
+    Some(names)
 }
 
 const ALIGN_COMPILE_KEYWORDS: &[(&str, AlignValue)] = &[
@@ -1838,11 +1882,50 @@ mod tests {
     }
 
     #[test]
-    fn font_family_lists_keep_names_above_the_old_cap() {
+    fn container_names_are_custom_identifiers_and_match_queries() {
+        assert_eq!(parse_container_name("1px"), None);
+        assert_eq!(parse_container_name("\\none"), Some(Vec::new()));
+        assert_eq!(
+            parse_container_name("\\61  b"),
+            Some(vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert_eq!(parse_container_name("\\31 a"), Some(vec!["1a".to_owned()]));
+        assert_eq!(parse_container_name("a\\ b"), Some(vec!["a b".to_owned()]));
+        assert_eq!(
+            parse_container_name("a\\\0"),
+            Some(vec!["a\u{FFFD}".to_owned()])
+        );
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = dom.create_element("div");
+        dom.set_attr(outer, "class", "outer");
+        let inner = dom.create_element("div");
+        dom.set_attr(inner, "class", "inner");
+        let b = dom.create_element("b");
+        dom.append_child(root, outer);
+        dom.append_child(outer, inner);
+        dom.append_child(inner, b);
+        dom.set_container_size(outer, (800.0, 0.0));
+        for (name, query) in [("\\61 b", "ab"), ("ab", "\\61 b"), ("a\\ b", "a\\ b")] {
+            let sheet = format!(
+                ".outer {{ container-type: inline-size; container-name: {name}; }} \
+                 @container {query} (width > 700px) {{ .inner b {{ display: flex; }} }}"
+            );
+            let styles = resolve_styles(&dom, &[&sheet]);
+            let style = styles.pool.get(styles.style_for(b.as_usize()));
+            assert_eq!(style.display, DisplayMode::Flex, "{name} / {query}");
+        }
+    }
+
+    #[test]
+    fn font_family_and_container_name_lists_keep_names_above_the_old_cap() {
         let count = 1025;
         let over = vec!["a"; count].join(",");
         let (families, _, _) = parse_font_family(&over).expect("many families");
         assert_eq!(families.len(), count);
+        let names_over = vec!["a"; count].join(" ");
+        let names = parse_container_name(&names_over).expect("many names");
+        assert_eq!(names.len(), count);
     }
 
     #[test]
@@ -1885,18 +1968,21 @@ mod tests {
     #[test]
     fn line_height_math_clamps_negative_results() {
         // WPT css-inline/parsing/line-height-computed.html.
-        let c = ctx();
+        let c = EvalContext {
+            container_width: 100.0,
+            ..ctx()
+        };
         let l = limits();
         assert_eq!(
             parse_line_height("calc(10px - 0.5em)", 40.0, &c, &l),
             Some(LineHeightValue::Px(0.0))
         );
         assert_eq!(
-            parse_line_height("calc(10 + (sign(2px - 10px) * 5))", 40.0, &c, &l),
+            parse_line_height("calc(10 + (sign(2cqw - 10px) * 5))", 40.0, &c, &l),
             Some(LineHeightValue::Number(5.0))
         );
         assert_eq!(
-            parse_line_height("calc(10% + (sign(2px - 10px) * 5%))", 40.0, &c, &l),
+            parse_line_height("calc(10% + (sign(2cqw - 10px) * 5%))", 40.0, &c, &l),
             Some(LineHeightValue::Px(2.0))
         );
     }
@@ -1947,6 +2033,7 @@ mod tests {
     fn font_style_tab_gap_radius_and_align_types() {
         let c = EvalContext {
             font_size: 40.0,
+            container_width: 100.0,
             ..ctx()
         };
         let l = limits();
@@ -1964,7 +2051,7 @@ mod tests {
             Some(TabSize::Length(30.0))
         );
         assert_eq!(
-            parse_tab_size("calc(10 + (sign(2px - 10px) * 5))", &c, &l),
+            parse_tab_size("calc(10 + (sign(2cqw - 10px) * 5))", &c, &l),
             Some(TabSize::Number(5.0))
         );
         // WPT css-align/parsing/gap-valid.html expects normal.
@@ -2307,6 +2394,16 @@ mod tests {
             parse_text_decoration_line("blink underline line-through grammar-error"),
             None
         );
+        assert_eq!(parse_container_name("1px"), None);
+        assert_eq!(
+            parse_container_name("a b"),
+            Some(vec!["a".to_owned(), "b".to_owned()])
+        );
+        let l = limits();
+        for value in ["1px", "10px / inline-size"] {
+            let expand = crate::properties::expand_shorthand;
+            assert!(expand(crate::properties::ShorthandId::Container, value, &l).is_none());
+        }
     }
 
     #[test]

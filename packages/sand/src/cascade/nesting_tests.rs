@@ -30,6 +30,7 @@ fn element(dom: &mut TestDom, parent: NodeId, tag: &str, attrs: &[(&str, &str)])
         dom.set_attr(node, name, value);
     }
     dom.append_child(parent, node);
+    dom.set_container_size(node, (100.0, 0.0));
     node
 }
 
@@ -66,6 +67,8 @@ const CASES: &[Case] = &[
     ("media-between", ".p { @media screen { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, RED)]),
     ("media-false", ".p { @media print { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, BLACK)]),
     ("layer-between", ".p { @layer base { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, RED)]),
+    ("container-between", ".p { container-type: inline-size; @container (min-width: 0px) { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, RED)]),
+    ("container-false", ".p { container-type: inline-size; @container (min-width: 1000px) { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, BLACK)]),
     ("supports-between", ".p { @supports (color: red) { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, RED)]),
     ("scope-between", ".p { @scope (.card) { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "card")]), ("div", 1, &[("class", "p")]), ("span", 2, &[("class", "a")]), ("div", 0, &[("class", "p")]), ("span", 4, &[("class", "a")])], &[(3, RED), (5, BLACK)]),
     ("bare-decl-before", ".p { color: rgb(255, 0, 0); &.a { color: rgb(0, 0, 255) } }", &[("div", 0, &[("class", "p a")])], &[(1, BLUE)]),

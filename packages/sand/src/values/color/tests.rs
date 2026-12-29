@@ -212,6 +212,20 @@ fn color_parse_respects_caller_depth() {
 }
 
 #[test]
+fn color_container_units_fall_back_to_viewport() {
+    let wide = EvalContext::default();
+    let narrow = EvalContext {
+        container_width: 100.0,
+        ..EvalContext::default()
+    };
+    assert_opt_table("color(srgb calc(sign(2cqw - 10px)) 0 0) => color(srgb 1 0 0)\ncolor(srgb calc(sign(2svw - 10px)) 0 0) => color(srgb 1 0 0)\ncolor(srgb calc(sign(2cqw - 30px)) 0 0) => color(srgb -1 0 0)", &wide);
+    assert_opt_table(
+        "color(srgb calc(sign(2cqw - 10px)) 0 0) => color(srgb -1 0 0)",
+        &narrow,
+    );
+}
+
+#[test]
 fn nested_mixes_are_tokenized_once() {
     let tokens = |depth: usize| {
         let nested = (0..depth).fold("red".to_owned(), |inner, _| {

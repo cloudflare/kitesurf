@@ -455,6 +455,7 @@ fn strip_pool_ids(mut boxed: ComputedBox) -> ComputedBox {
 
 fn strip_rare_ids(mut rare: RareLayout) -> RareLayout {
     rare.grid = GridStyleId(0);
+    rare.container_name = FontFamilyId(0);
     rare.content = AtomId(0);
     rare
 }
@@ -502,6 +503,11 @@ fn assert_style_equal(
         left.font_families(left_box.font_family),
         right.font_families(right_box.font_family),
         "{context} font family differs"
+    );
+    assert_eq!(
+        left.font_families(left_rare.container_name),
+        right.font_families(right_rare.container_name),
+        "{context} container name differs"
     );
     assert_eq!(
         left.ext_style(left_box.ext),
@@ -577,11 +583,12 @@ const STRUCTURED_RULES: [&str; 9] = [
     ".card::before { content: \"x\"; color: rgb(1 2 3 / 50%); } .card::after { content: \"y\"; inset: 0; } .btn:hover { background: hsl(120deg 50% 50%); }",
 ];
 
-const STRUCTURED_WRAPPERS: [(&str, &str); 4] = [
+const STRUCTURED_WRAPPERS: [(&str, &str); 5] = [
     ("@layer base {", "}"),
     ("@scope (.card) to (.btn) {", "}"),
     ("@media (min-width: 10px) {", "}"),
     ("@supports (display: grid) {", "}"),
+    ("@container (min-width: 10px) {", "}"),
 ];
 
 fn structured_dom() -> (TestDom, Vec<NodeId>) {
@@ -636,6 +643,8 @@ pub fn structured_css_fuzz(seed: u64) {
                 is_root: false,
                 viewport_width: 1280.0,
                 viewport_height: 720.0,
+                container_width: 1280.0,
+                container_height: 720.0,
                 sibling_index: 1,
                 sibling_count: 1,
                 dark_mode: false,

@@ -14,7 +14,7 @@ use sand::SandConfig;
 const BENCH_CSS: &str = r#"
 @layer base { .card { --gap: 4px; --pad: var(--gap) calc(var(--gap) * 2); padding: var(--pad); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); } }
 @layer theme { .card { color: oklch(60% 0.1 240); transform: translateX(1px); } } @media (min-width: 10px) { .card.open { background: color-mix(in oklch, red, white 30%); } }
-.grid { display: grid; grid-template-columns: repeat(2, minmax(10px, 1fr)); gap: 2px; }
+@container (min-width: 10px) { .row { display: flex; filter: blur(1px); } } .grid { display: grid; grid-template-columns: repeat(2, minmax(10px, 1fr)); gap: 2px; }
 .grid > .item { clip-path: polygon(0 0, 100% 0, 50% 100%); } .btn:hover { transform: rotate(calc(1turn / 8)) scale(1.1); }
 "#;
 
@@ -86,6 +86,8 @@ pub extern "C" fn sand_wasm_bench(elem_count: u32, iters: u32) -> u32 {
     let env = ResolveEnv {
         viewport_width: media.width,
         viewport_height: media.height,
+        container_width: media.width,
+        container_height: media.height,
         sibling_index: 1,
         sibling_count: 1,
         dark_mode: false,

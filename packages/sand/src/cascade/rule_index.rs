@@ -17,6 +17,7 @@ use crate::inline_vec::InlineVec;
 
 use crate::atom::{next_hash_seed, seeded_hash, AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
+use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
 use crate::cssom::property_reg::parse_one_property;
 use crate::cssom::{PropertyRegistration, PropertyRegistry};
 use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
@@ -288,13 +289,14 @@ pub struct RuleMeta {
     pub raw_decl_len: u32,
     pub raw_decl_sheet: u16,
     pub scope_id: u32,
+    pub container_query_id: u32,
     pub flags: u8,
 }
 
 const _: () = assert!(std::mem::size_of::<RuleMeta>() <= 40);
 
 impl RuleMeta {
-    /// Sentinel for an absent `scope_id`.
+    /// Sentinel for an absent `scope_id` or `container_query_id`.
     pub const NONE: u32 = u32::MAX;
     const HAS_CONTENT_DECL: u8 = 1 << 0;
     const IS_TRIVIAL_SINGLE: u8 = 1 << 1;
@@ -312,6 +314,10 @@ impl RuleMeta {
 
     pub(crate) fn scope_id(&self) -> Option<u32> {
         (self.scope_id != Self::NONE).then_some(self.scope_id)
+    }
+
+    pub(crate) fn container_query_id(&self) -> Option<u32> {
+        (self.container_query_id != Self::NONE).then_some(self.container_query_id)
     }
 
     pub fn has_content_decl(&self) -> bool {
@@ -352,6 +358,7 @@ impl IndexedRule {
         range: (u32, u32),
         has_content: bool,
         raw: Option<(u16, u32, u32)>,
+        container_query_id: u32,
     ) -> (Self, RuleMeta) {
         let mut flags = 0u8;
         if selector_is_trivial_single(&selector, ctx) {
@@ -380,6 +387,7 @@ impl IndexedRule {
             raw_decl_len,
             raw_decl_sheet,
             scope_id: ctx.scope_id.unwrap_or(RuleMeta::NONE),
+            container_query_id,
             flags,
         };
         (rule, meta)
@@ -388,6 +396,7 @@ impl IndexedRule {
 
 impl RuleFilter {
     pub const TRIVIAL: u8 = 1 << 0;
+    pub const CONTAINER: u8 = 1 << 1;
     pub const ANCESTOR: u8 = 1 << 2;
     pub const SCOPED: u8 = 1 << 3;
 
@@ -395,6 +404,9 @@ impl RuleFilter {
         let mut flags = 0u8;
         if meta.is_trivial_single() {
             flags |= Self::TRIVIAL;
+        }
+        if meta.container_query_id().is_some() {
+            flags |= Self::CONTAINER;
         }
         if ancestor_mask != [0, 0] {
             flags |= Self::ANCESTOR;
@@ -609,7 +621,7 @@ impl RuleBuckets {
         &self.universal
     }
 
-    /// Universal rules with no scope or state predicates.
+    /// Universal rules with no scope, container or state predicates.
     pub fn universal_unconditional_rules(&self) -> &[u32] {
         &self.universal_unconditional
     }
@@ -731,6 +743,8 @@ pub struct RuleIndex {
     pub scopes: Vec<ScopeDef>,
     /// Scopes bucketed by their root selector's rightmost tag, class or id.
     pub scope_buckets: RuleBuckets,
+    /// Side table of `@container` conditions referenced by `RuleMeta::container_query_id`.
+    pub(crate) container_queries: Vec<CompiledContainerQuery>,
     feature_set: OnceCell<RuleFeatureSet>,
     feature_set_enabled: bool,
     /// Token scratch reused while lazily compiling declaration blocks.
@@ -766,6 +780,7 @@ pub struct RuleIndex {
     pub has_lang_rules: bool,
     pub has_dir_rules: bool,
     pub has_namespace_rules: bool,
+    pub has_container_rules: bool,
     pub has_non_inherited_inherit_keyword: bool,
     pub has_pseudo_rules: bool,
     pub pseudo_has_content: [bool; 3],
@@ -788,6 +803,7 @@ impl RuleIndex {
         self.custom_names.shrink_to_fit();
         self.scopes.shrink_to_fit();
         self.scope_buckets.shrink_to_fit();
+        self.container_queries.shrink_to_fit();
         self.attr_predicates.shrink_to_fit();
         self.referenced_attrs.shrink_to_fit();
         self.decl_attr_names.shrink_to_fit();
@@ -1768,6 +1784,7 @@ struct RuleCtx<'a> {
     layer_rank: u16,
     parent: Option<&'a ParentSel>,
     scope_id: Option<u32>,
+    container_query: Option<u32>,
 }
 
 impl<'a> RuleCtx<'a> {
@@ -1776,12 +1793,14 @@ impl<'a> RuleCtx<'a> {
         layer_rank: u16,
         parent: Option<&'a ParentSel>,
         scope_id: Option<u32>,
+        container_query: Option<u32>,
     ) -> Self {
         Self {
             origin,
             layer_rank,
             parent,
             scope_id,
+            container_query,
         }
     }
 }
@@ -1977,7 +1996,7 @@ fn keep_at_rule(name: &str, prelude: &str, media: &dyn MediaEnv, limits: &StyleL
     if name.eq_ignore_ascii_case("supports") {
         return eval_supports_condition(prelude, limits);
     }
-    ["layer", "scope", "property"]
+    ["layer", "container", "scope", "property"]
         .iter()
         .any(|kept| name.eq_ignore_ascii_case(kept))
 }
@@ -2101,7 +2120,7 @@ impl Builder<'_> {
             self.namespaces.declare(prelude.slice(src));
         }
         self.reserve_sheet(src.len());
-        let ctx = RuleCtx::new(origin, u16::MAX, None, None);
+        let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
         let is_default_ua = src.len() == ua.len() && src.as_ptr() == ua.as_ptr();
         let cached = if is_default_ua {
@@ -2255,6 +2274,11 @@ impl Builder<'_> {
                 return;
             }
             child
+        } else if name.eq_ignore_ascii_case("container") {
+            match self.container_ctx(prelude, ctx) {
+                Some(child) => Some(child),
+                None => return,
+            }
         } else if name.eq_ignore_ascii_case("scope") {
             match self.scope_ctx(prelude, ctx) {
                 Some(child) => Some(child),
@@ -2446,7 +2470,13 @@ impl Builder<'_> {
         let Some(parent_sel) = parent_sel else {
             return;
         };
-        let child = RuleCtx::new(ctx.origin, ctx.layer_rank, Some(&parent_sel), ctx.scope_id);
+        let child = RuleCtx::new(
+            ctx.origin,
+            ctx.layer_rank,
+            Some(&parent_sel),
+            ctx.scope_id,
+            ctx.container_query,
+        );
         self.add_nested_rules(&rule.nested_rules, src, decls, &child);
     }
 
@@ -2560,6 +2590,7 @@ impl Builder<'_> {
             "media" if eval_media_query_list(prelude, &self.media, &self.limits_here()) => {}
             "supports" if eval_supports_condition(prelude, &self.limits_here()) => {}
             "layer" => return self.add_layer(at, src, decls, ctx),
+            "container" => return self.add_container(at, src, decls, ctx),
             "scope" => {
                 let Some(child) = self.scope_ctx(prelude, ctx) else {
                     return;
@@ -2574,6 +2605,26 @@ impl Builder<'_> {
 
     #[cold]
     #[inline(never)]
+    fn container_ctx<'a>(&mut self, prelude: &str, ctx: &RuleCtx<'a>) -> Option<RuleCtx<'a>> {
+        let limits = self.limits_here();
+        let mut compiled = compile_container_query(prelude, &limits);
+        compiled.parent = ctx.container_query;
+        let id = u32::try_from(self.index.container_queries.len()).ok()?;
+        if id == RuleMeta::NONE {
+            return None;
+        }
+        self.index.container_queries.push(compiled);
+        Some(RuleCtx::new(
+            ctx.origin,
+            ctx.layer_rank,
+            ctx.parent,
+            ctx.scope_id,
+            Some(id),
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
     fn scope_ctx<'a>(&mut self, prelude: &str, ctx: &RuleCtx<'a>) -> Option<RuleCtx<'a>> {
         let scope_id = self.resolve_scope(prelude, ctx.scope_id)?;
         Some(RuleCtx::new(
@@ -2581,7 +2632,18 @@ impl Builder<'_> {
             ctx.layer_rank,
             ctx.parent,
             Some(scope_id),
+            ctx.container_query,
         ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_container(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
+        let prelude = trim_css(at.prelude_span.slice(src));
+        let Some(child) = self.container_ctx(prelude, ctx) else {
+            return;
+        };
+        self.add_nested_rules(&at.nested_rules, src, decls, &child);
     }
 
     fn push_raw_decl(&mut self, decl_text: &str) -> Option<(u16, u32, u32)> {
@@ -2706,7 +2768,13 @@ impl Builder<'_> {
             [segments] => self.ensure_layer_segments(parent, segments, ctx.origin)?,
             _ => return None,
         };
-        Some(RuleCtx::new(ctx.origin, layer, ctx.parent, ctx.scope_id))
+        Some(RuleCtx::new(
+            ctx.origin,
+            layer,
+            ctx.parent,
+            ctx.scope_id,
+            ctx.container_query,
+        ))
     }
 
     /// Ensures every segment of one layer name as a nested layer; `None` when invalid.
@@ -2875,6 +2943,7 @@ impl Builder<'_> {
         if self.selector_scratch.is_empty() {
             return;
         }
+        let container_query_id = ctx.container_query.unwrap_or(RuleMeta::NONE);
         let mut list = std::mem::take(&mut self.selector_scratch);
         self.normal_buckets.reserve_rules(list.len());
         let order = self.source_order;
@@ -2885,7 +2954,15 @@ impl Builder<'_> {
             crate::test_support::bump_work(1);
             let ancestor_mask = ancestor_mask(&selector.ops);
             let requires_state = rightmost_compound_state(&selector.ops);
-            let (rule, mut meta) = IndexedRule::new(selector, ctx, order, range, content, raw);
+            let (rule, mut meta) = IndexedRule::new(
+                selector,
+                ctx,
+                order,
+                range,
+                content,
+                raw,
+                container_query_id,
+            );
             if reads_attr {
                 meta.mark_reads_attr();
             }
@@ -2942,6 +3019,7 @@ impl Builder<'_> {
         };
         self.index.has_has_rules |= rule.selector.flags.uses_has;
         self.index.has_scope_rules |= meta.scope_id().is_some();
+        self.index.has_container_rules |= meta.container_query_id().is_some();
         self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
         let mut seen = FxHashSet::default();
@@ -3718,6 +3796,7 @@ fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
 
 fn is_unconditional_universal(rule: &IndexedRule, meta: &RuleMeta, filter: &RuleFilter) -> bool {
     meta.scope_id().is_none()
+        && meta.container_query_id().is_none()
         && filter.requires_state.is_empty()
         && rule.selector.ops.len() == 1
         && matches!(rule.selector.ops.first(), Some(SelectorOp::Universal))
@@ -4024,7 +4103,9 @@ pub(crate) fn with_ascii_lower<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
 }
 
 fn selector_is_trivial_single(selector: &CompiledSelector, ctx: &RuleCtx<'_>) -> bool {
-    let plain = selector.pseudo_element.is_none() && ctx.scope_id.is_none();
+    let plain = selector.pseudo_element.is_none()
+        && ctx.scope_id.is_none()
+        && ctx.container_query.is_none();
     plain
         && matches!(
             &selector.ops[..],
@@ -4866,16 +4947,18 @@ mod tests {
     }
 
     #[test]
-    fn rule_filters_flag_trivial_ancestor_and_scope() {
+    fn rule_filters_flag_trivial_ancestor_container_and_scope() {
         let css = ".a { color: red } .a .b { color: blue } \
+                   @container (width > 1px) { .c { color: green } } \
                    @scope (.s) { .d { color: black } }";
         let index = index_for(css);
         let filters = &index.rule_filters;
-        assert_eq!(filters.len(), 3);
+        assert_eq!(filters.len(), 4);
         assert_ne!(filters[0].flags & RuleFilter::TRIVIAL, 0);
         assert_eq!(filters[0].flags & RuleFilter::ANCESTOR, 0);
         assert_ne!(filters[1].flags & RuleFilter::ANCESTOR, 0);
-        assert_ne!(filters[2].flags & RuleFilter::SCOPED, 0);
+        assert_ne!(filters[2].flags & RuleFilter::CONTAINER, 0);
+        assert_ne!(filters[3].flags & RuleFilter::SCOPED, 0);
     }
 
     #[test]
@@ -5055,6 +5138,43 @@ mod tests {
     }
 
     #[test]
+    fn container_query_is_interned_once_per_block() {
+        let prelude = vec!["(width:1px)"; 200].join(" and ");
+        let rules = "a{color:red}".repeat(200);
+        let css = format!("@container {prelude} {{ {rules} }}");
+        let index = index_for(&css);
+        assert_eq!(index.container_queries.len(), 1);
+        assert_eq!(index.rules.len(), 200);
+        assert!(index
+            .rule_meta
+            .iter()
+            .all(|meta| meta.container_query_id() == Some(0)));
+        let css = "@container (width > 1px) { .a { color: red } } \
+                   @container (width > 2px) { .b { color: blue } }";
+        let index = index_for(css);
+        assert_eq!(index.container_queries.len(), 2);
+        let a = index.rules_for_class("a")[0] as usize;
+        let b = index.rules_for_class("b")[0] as usize;
+        assert_eq!(index.rule_meta[a].container_query_id(), Some(0));
+        assert_eq!(index.rule_meta[b].container_query_id(), Some(1));
+        let lookup = |_: &str| None;
+        for (width, expected) in [(1.5, [true, false]), (3.0, [true, true])] {
+            let containers = [crate::cssom::container::ContainerMetrics {
+                width: Some(width),
+                ..Default::default()
+            }];
+            let matched = [0, 1].map(|i| {
+                crate::cssom::container::eval_compiled_container_query(
+                    &index.container_queries[i],
+                    &containers,
+                    &lookup,
+                )
+            });
+            assert_eq!(matched, expected);
+        }
+    }
+
+    #[test]
     fn many_rules_and_sheets_are_kept() {
         let parents = vec!["a"; 50].join(",");
         let children = "a{color:red}".repeat(30);
@@ -5137,6 +5257,25 @@ mod tests {
             "combined nesting > 600 must be rejected; rules={}",
             index.rules.len()
         );
+    }
+
+    #[test]
+    fn nested_container_preludes_are_all_kept() {
+        let prelude = "(min-width:1px)".repeat(256);
+        let mut css = String::new();
+        for _ in 0..128 {
+            css.push_str("@container ");
+            css.push_str(&prelude);
+            css.push_str(" { ");
+        }
+        css.push_str("b{color:red}");
+        for _ in 0..128 {
+            css.push('}');
+        }
+        let index = index_for(&css);
+        assert_eq!(index.container_queries.len(), 128);
+        let shallow = format!("@container {prelude} {{ b{{color:red}} }}");
+        assert_eq!(index_for(&shallow).container_queries.len(), 1);
     }
 
     #[test]

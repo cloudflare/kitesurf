@@ -114,6 +114,8 @@ pub struct ResolveEnv {
     pub is_root: bool,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub container_width: f32,
+    pub container_height: f32,
     pub sibling_index: u32,
     pub sibling_count: u32,
     pub dark_mode: bool,
@@ -590,6 +592,8 @@ impl<'s> ApplyState<'s> {
             root_line_height: self.root_line_height,
             viewport_width: env.viewport_width,
             viewport_height: env.viewport_height,
+            container_width: env.container_width,
+            container_height: env.container_height,
             writing_mode: self.box_style.writing_mode,
             sibling_index: env.sibling_index,
             sibling_count: env.sibling_count,
@@ -4073,6 +4077,8 @@ fn copy_rare_or_paint(
         ColumnWidth => rare.column_width = r.column_width,
         Orphans => rare.orphans = r.orphans,
         Widows => rare.widows = r.widows,
+        ContainerType => rare.container_type = r.container_type,
+        ContainerName => rare.container_name = r.container_name,
         Content => rare.content = r.content,
         TextIndent => {
             rare.text_indent = r.text_indent;
@@ -4357,6 +4363,18 @@ fn apply_one(
         TextWrapMode => match parse::parse_text_wrap_mode(v) {
             Some(x) => {
                 set_ws_mode(&mut s.box_style.flags, x);
+                true
+            }
+            None => false,
+        },
+        ContainerType => assign_some!(
+            s.rare_mut(pool).container_type,
+            parse::parse_container_type(v)
+        ),
+        ContainerName => match parse::parse_container_name(v) {
+            Some(names) => {
+                let id = pool.intern_font_families(names);
+                s.rare_mut(pool).container_name = id;
                 true
             }
             None => false,
@@ -5083,6 +5101,35 @@ mod tests {
     }
 
     #[test]
+    fn media_query_container_units_follow_the_viewport() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = dom.create_element("div");
+        dom.append_child(root, node);
+        let media = DefaultMediaEnv {
+            width: 800.0,
+            height: 600.0,
+            ..Default::default()
+        };
+        let config = crate::limits::SandConfig::default();
+        let resolve = |css: &str| {
+            let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+            let id = styles.style_for(node.as_usize());
+            styles
+                .pool
+                .color_rgba8(styles.pool.paint(styles.pool.get(id).paint).color)
+        };
+        assert_eq!(
+            resolve("@media (width >= 100cqw) { div { color: rgb(255, 0, 0) } }"),
+            Rgba8::rgba(255, 0, 0, 255)
+        );
+        assert_eq!(
+            resolve("@media (width > 100cqw) { div { color: rgb(255, 0, 0) } }"),
+            Rgba8::BLACK
+        );
+    }
+
+    #[test]
     fn registered_initial_value_computes_zero_relative_units() {
         let (styles, id, _) = style(
             "@property --zero { syntax: \"<length>\"; inherits: false; initial-value: 0em } \
@@ -5097,6 +5144,7 @@ mod tests {
     fn registered_initial_value_requires_context_independence() {
         let (styles, id, _) = style(
             "@property --px { syntax: \"<length>\"; inherits: false; initial-value: 1px } \
+             @property --cqw { syntax: \"<length>\"; inherits: false; initial-value: 1cqw } \
              @property --ch { syntax: \"<length>\"; inherits: false; initial-value: 1ch } \
              @property --sib { syntax: \"<length>\"; inherits: false; \
              initial-value: calc(sibling-index() * 1px) } \
@@ -5108,6 +5156,7 @@ mod tests {
         );
         assert_eq!(custom_prop(&styles, id, "--px"), Some("1px"));
         assert_eq!(custom_prop(&styles, id, "--red"), Some("rgb(255, 0, 0)"));
+        assert_eq!(custom_prop(&styles, id, "--cqw"), None);
         assert_eq!(custom_prop(&styles, id, "--ch"), None);
         assert_eq!(custom_prop(&styles, id, "--sib"), None);
         assert_eq!(custom_prop(&styles, id, "--cur"), Some("currentcolor"));
@@ -6895,6 +6944,24 @@ mod tests {
             assert_eq!(b.width, LengthPctAuto::Px(expected), "{css}");
             assert_eq!(serialized(&styles, id, "width"), out, "{css}");
         }
+    }
+
+    #[test]
+    fn zoom_keeps_container_units_unscaled() {
+        let mut dom = TestDom::new();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "style", "container-type: inline-size");
+        dom.append_child(dom.root(), parent);
+        dom.set_container_size(parent, (400.0, 0.0));
+        let child = dom.create_element("div");
+        dom.set_attr(child, "style", "zoom:2;width:10cqw");
+        dom.append_child(parent, child);
+        let config = crate::limits::SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[]);
+        let id = styles.style_for(child.as_usize());
+        assert_eq!(styles.pool.get(id).width, LengthPctAuto::Px(80.0));
+        assert_eq!(serialized(&styles, id, "width"), "40px");
     }
 
     #[test]

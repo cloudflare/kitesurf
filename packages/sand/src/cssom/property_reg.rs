@@ -730,6 +730,8 @@ fn other_context(font_size: f32, root_font_size: f32) -> EvalContext {
         root_font_size,
         viewport_width: 640.0,
         viewport_height: 360.0,
+        container_width: 640.0,
+        container_height: 360.0,
         line_height: 38.4,
         root_line_height: 38.4,
         ch_ratio: 1.0,

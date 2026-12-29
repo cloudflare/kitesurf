@@ -316,6 +316,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         WhiteSpace => Spec::Fn(expand_white_space),
         ListStyle => Spec::Fn(expand_list_style),
         GridArea => Spec::Fn(expand_grid_area),
+        Container => Spec::Fn(expand_container),
         GridTemplate | Grid | All => return None,
     })
 }
@@ -2229,6 +2230,45 @@ fn expand_background(
     state.images.push(image);
     push_decl(out, BackgroundColor, color.unwrap_or("initial"));
     push_joined(out, BackgroundImage, &state.images);
+    Some(())
+}
+
+#[cold]
+#[inline(never)]
+fn split_slash_parts(tokens: &[&str]) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for group in tokens.split(|tok| *tok == "/") {
+        if group.is_empty() {
+            return None;
+        }
+        parts.push(group.join(" "));
+    }
+    Some(parts)
+}
+
+#[inline(never)]
+fn expand_container(
+    tokens: &[&str],
+    _limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let parts = split_slash_parts(tokens)?;
+    let (names, kind) = match parts.as_slice() {
+        [names] => (names.as_str(), "normal"),
+        [names, kind] => (names.as_str(), kind.as_str()),
+        _ => return None,
+    };
+    if !keyword_in(kind, &["normal", "size", "inline-size"]) {
+        return None;
+    }
+    if names.contains(' ')
+        && names
+            .split_ascii_whitespace()
+            .any(|t| crate::ascii::eq_ci(t, "none"))
+    {
+        return None;
+    }
+    push_decls(out, &[(ContainerName, names), (ContainerType, kind)]);
     Some(())
 }
 

@@ -1610,39 +1610,42 @@ mod tests {
 
     #[test]
     fn filter_factors_resolve_sign_inside_calc() {
-        let ctx = EvalContext::default();
+        let ctx = EvalContext {
+            container_width: 100.0,
+            ..EvalContext::default()
+        };
         let limits = StyleLimits::default();
         for (input, expected) in [
             (
-                "brightness(calc(100% + (sign(2px - 10px) * 50%)))",
+                "brightness(calc(100% + (sign(2cqw - 10px) * 50%)))",
                 Some(FilterOp::Brightness(0.5)),
             ),
             (
-                "contrast(calc(100% + (sign(2px - 10px) * 50%)))",
+                "contrast(calc(100% + (sign(2cqw - 10px) * 50%)))",
                 Some(FilterOp::Contrast(0.5)),
             ),
             (
-                "grayscale(calc(100% + (sign(2px - 10px) * 50%)))",
+                "grayscale(calc(100% + (sign(2cqw - 10px) * 50%)))",
                 Some(FilterOp::Grayscale(0.5)),
             ),
             (
-                "invert(calc(100% + (sign(2px - 10px) * 50%)))",
+                "invert(calc(100% + (sign(2cqw - 10px) * 50%)))",
                 Some(FilterOp::Invert(0.5)),
             ),
             (
-                "opacity(calc(100% + (sign(2px - 10px) * 50%)))",
+                "opacity(calc(100% + (sign(2cqw - 10px) * 50%)))",
                 Some(FilterOp::Opacity(0.5)),
             ),
             (
-                "saturate(calc(100% + (sign(2px - 10px) * 50%)))",
+                "saturate(calc(100% + (sign(2cqw - 10px) * 50%)))",
                 Some(FilterOp::Saturate(0.5)),
             ),
             (
-                "sepia(calc(100% + (sign(2px - 10px) * 50%)))",
+                "sepia(calc(100% + (sign(2cqw - 10px) * 50%)))",
                 Some(FilterOp::Sepia(0.5)),
             ),
             (
-                "brightness(calc(100% + (50% * sign(2px - 10px))))",
+                "brightness(calc(100% + (50% * sign(2cqw - 10px))))",
                 Some(FilterOp::Brightness(0.5)),
             ),
             (
