@@ -4,6 +4,9 @@
 
 //! Each row holds a script and the message that d8 15.9 gives for it.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::{DefaultHost, Engine};
 
 const ROWS: &[(&str, &str)] = &[

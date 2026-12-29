@@ -7,9 +7,14 @@
 use super::*;
 
 use crate::builtins::object::CLOSURE_META_FLAG;
+use crate::compiler::bytecode::{DEFINE_OWN, DEFINE_SETTER};
 use crate::heap::ObjHeader;
 use crate::value::{ObjectId, ShapeId};
 use crate::vm::string_key::string_to_atom;
+
+#[path = "class_def.rs"]
+mod class_def;
+pub(super) use class_def::define_class;
 
 fn object_target(target: Value) -> Step<ObjectId> {
     target
@@ -64,6 +69,9 @@ pub(super) fn define_computed_prop(
     let key = read_reg(vm, base, args.b1());
     let value = read_reg(vm, base, args.b2());
     if args.b3() & DEFINE_OWN != 0 {
+        if !define_closure_meta_member(vm, target, key, value, args.b3())
+            && !define_class_accessor_fast(vm, target, key, value, args.b3())
+        {
             crate::vm::reflect_api::define_member(vm, host, target, key, value, args.b3())?;
         }
         return Ok(ExtOutcome::Continue);
@@ -91,6 +99,59 @@ pub(super) fn define_computed_prop(
     Ok(ExtOutcome::Continue)
 }
 
+/// Defines a class accessor directly in a shape slot, merging into an existing configurable slot.
+/// Other targets, attributes, or existing slots fall back to the general descriptor path.
+fn define_class_accessor_fast(
+    vm: &mut Vm,
+    target: Value,
+    key: Value,
+    value: Value,
+    attributes: u8,
+) -> bool {
+    if attributes & PropertyFlags::ACCESSOR.0 == 0 {
+        return false;
+    }
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let Some(key_id) = key.as_string() else {
+        return false;
+    };
+    let atom = string_to_atom(vm, key_id);
+    let header = vm.heap.header(id);
+    let closure_ok = header.kind == ObjectKind::Closure
+        && header.flags & CLOSURE_META_FLAG != 0
+        && atom != Atom::LENGTH
+        && atom != Atom::NAME
+        && atom != vm.atom_prototype;
+    if (header.kind != ObjectKind::Ordinary && !closure_ok)
+        || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)
+        || crate::vm::property_cold::atom_index(vm, atom).is_some()
+        || crate::vm::call_cold::is_private_atom(atom)
+    {
+        return false;
+    }
+    let setter = attributes & DEFINE_SETTER != 0;
+    let (get, set) = if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+        if !slot.flags.is_accessor() || !slot.flags.contains(PropertyFlags::CONFIGURABLE) {
+            return false;
+        }
+        let raw = property::read_own_slot(vm, id, header, slot.offset);
+        let (old_get, old_set) = property::read_shaped_accessor(vm, slot.flags, raw);
+        if setter {
+            (old_get, value)
+        } else {
+            (value, old_set)
+        }
+    } else if setter {
+        (Value::UNDEFINED, value)
+    } else {
+        (value, Value::UNDEFINED)
+    };
+    let flags = PropertyFlags(attributes & !(DEFINE_OWN | DEFINE_SETTER));
+    crate::builtins::object::store_accessor_in_shape(vm, id, atom, flags, get, set)
+}
+
 /// Adds a literal data property with one shape lookup and one transition lookup. Existing
 /// properties, dictionaries, exotic objects and non-extensible objects keep the general path.
 fn define_literal_data(
@@ -114,6 +175,10 @@ fn define_literal_data(
     {
         return property::define_data_property(vm, host, id, atom, value, flags);
     }
+    // Names in the source do not count against the limit for computed names of this shape. Without
+    // this order, classes used it up and later objects of the same shape became dictionaries.
+    vm.heap.shapes.prepare_with(header.shape, atom, flags);
+    let next = vm.heap.shapes.transition_bounded(header.shape, atom, flags);
     if next == ShapeId::DICT {
         return property::define_data_property(vm, host, id, atom, value, flags);
     }
@@ -218,6 +283,9 @@ fn member_flags(vm: &Vm, id: crate::value::ObjectId) -> PropertyFlags {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+
     fn check(source: &str, expected: &str) {
         let result = crate::eval_fresh(source).unwrap_or_else(|error| error.to_string());
         assert_eq!(result, expected, "{source}");
@@ -241,6 +309,18 @@ mod tests {
             "C|1|false/false/false|0/false/false/true|one/false/false/true|length,name|length,name,prototype|x|y|x",
         );
     }
+    #[test]
+    fn class_members_do_not_use_up_the_limit_for_computed_names() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let before = engine.realm().vm.heap.shapes.computed_branches_in_use();
+        let classes: String = (0..140)
+            .map(|i| format!("class C{i} {{ m{i}() {{}} static s{i}() {{}} }}\n"))
+            .collect();
+        engine.eval_script(&classes).expect("classes");
+        let after = engine.realm().vm.heap.shapes.computed_branches_in_use();
+        assert_eq!(after, before);
+    }
+
     #[test]
     fn class_member_definitions_update_duplicates_and_keep_order() {
         check(

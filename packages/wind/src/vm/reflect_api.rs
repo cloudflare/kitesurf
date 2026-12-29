@@ -4,6 +4,10 @@
 
 //! Public VM reflection helpers for host bridges (define, delete, has, keys, extensibility).
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::builtins::object::{Desc, KeyKind, define_own, key_kind, property_key_atom};
 use crate::builtins::reflect::{
     object_delete, object_has, object_is_extensible, object_own_keys, object_prevent_extensions,
@@ -20,14 +24,52 @@ fn super_base_object(value: Value) -> Result<ObjectId, JsError> {
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "super base is not an object"))
 }
 
+pub(super) fn super_named(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    receiver: Value,
+    atom: crate::atom::Atom,
+) -> Result<Value, JsError> {
     let target = super_base_object(super::upvalue::super_base(vm))?;
+    super::property::get_super_property(vm, host, target, receiver, atom)
+}
+
+pub(super) fn super_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key_slot: usize,
+    receiver: Value,
+    value: Option<Value>,
+) -> Result<Value, JsError> {
+    use crate::builtins::reflect::{atom_key, object_get, object_set};
+
     super_base_object(target)?;
+    let key = vm.regs[key_slot];
+    let atom = property_key_atom(vm, host, key)?;
+    let Some(value) = value else {
+        // A compound assignment must reuse the converted key after the RHS runs.
+        // The compiler reserves a temporary even for a local key expression.
+        if key.is_object() {
+            vm.regs[key_slot] = atom_key(vm, atom);
+        }
+        return object_get(vm, host, target, atom, receiver);
+    };
+    let written = object_set(vm, host, target, atom, value, receiver)?;
     if !written
         && vm
             .frames
             .last()
             .is_some_and(|f| f.has_flag(super::frame::FRAME_IS_STRICT))
     {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "cannot set super property",
+        ));
+    }
+    Ok(value)
+}
+
 /// Defines or updates an own property on `target` using ordinary/exotic JS semantics.
 pub fn define_own_property(
     vm: &mut Vm,
@@ -52,6 +94,42 @@ pub fn define_own_property(
         configurable: desc.configurable,
     };
     define_own(vm, host, id, kind, &internal)
+}
+
+pub(super) fn define_member(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+    value: Value,
+    attributes: u8,
+) -> Result<(), JsError> {
+    use crate::compiler::bytecode::DEFINE_SETTER;
+    use crate::shape::PropertyFlags;
+
+    let flags = PropertyFlags(attributes);
+    let enumerable = flags.contains(PropertyFlags::ENUMERABLE);
+    let configurable = flags.contains(PropertyFlags::CONFIGURABLE);
+    let desc = if flags.is_accessor() {
+        let setter = attributes & DEFINE_SETTER != 0;
+        PropDesc {
+            get: (!setter).then_some(value),
+            set: setter.then_some(value),
+            value: None,
+            writable: None,
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+        }
+    } else {
+        PropDesc::data(value, flags.is_writable(), enumerable, configurable)
+    };
+    if !define_own_property(vm, host, target, key, &desc)? {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Cannot define property on object",
+        ));
+    }
+    Ok(())
 }
 
 /// Deletes an own property (string, index, or symbol) from `target`.

@@ -4,9 +4,13 @@
 
 //! Names a callee or another expression in an error from the source text, as V8 prints it.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::atom::AtomTable;
 use crate::builtins::describe::{call_site_text, function_name, value_text};
 use crate::builtins::number_ops::{INT_DIGITS, int_digits, number_to_string};
+use crate::compiler::bytecode::{ConstArray, SourceText};
 use crate::compiler::expr::unwrap_paren;
 use crate::error::{ErrorKind, JsError, Span, error_parts, error_wrap};
 use crate::parser::ast::{
@@ -55,6 +59,8 @@ pub(crate) fn not_constructible(vm: &Vm, callee: Value) -> JsError {
 /// The error for calling the class `callee`, whose constructor is `chunk`.
 pub(super) fn class_without_new(vm: &Vm, callee: ObjectId, chunk: ChunkId) -> JsError {
     let written = vm
+        .atoms
+        .resolve(vm.chunk_name(chunk))
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
     let name = written
@@ -107,6 +113,10 @@ pub(super) fn with_site<T>(
     }))
 }
 
+fn site_source(vm: &mut Vm, instr_pc: u32) -> Option<(SourceText, Span)> {
+    let chunk_id = vm.frames.last()?.chunk();
+    let span = vm.chunk_body(chunk_id).ok()?.span_at(instr_pc as usize)?;
+    let source = vm.chunk_script_source(chunk_id)?;
     Some((source, span))
 }
 
@@ -207,6 +217,7 @@ impl Printer<'_> {
                 let text = self.text.get(span.start as usize..span.end as usize);
                 self.out.push_str(text.unwrap_or(UNNAMED));
             }
+            ExprKind::ConstArray(index) => self.const_array(index),
             ExprKind::Object { props } => {
                 self.out.push('{');
                 for _ in 0..props.len {
@@ -274,9 +285,32 @@ impl Printer<'_> {
         }
     }
 
+    fn const_array(&mut self, index: u32) {
+        self.out.push('[');
+        match &self.arena.const_arrays[index as usize] {
+            ConstArray::I32(items) => {
                 let mut buffer = [0u8; INT_DIGITS];
+                for (i, &value) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
                     let text = int_digits(value, 10, &mut buffer);
                     self.out.push_str(&String::from_utf8_lossy(text));
+                }
+            }
+            ConstArray::F64(items) => {
+                for (i, &value) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    self.out.push_str(&number_to_string(value, 10));
+                }
+            }
+            ConstArray::Values(_) => self.out.push_str(UNNAMED),
+        }
+        self.out.push(']');
+    }
+
     fn pair(&mut self, left: ExprId, op: &str, right: ExprId) {
         self.out.push('(');
         self.print(left);

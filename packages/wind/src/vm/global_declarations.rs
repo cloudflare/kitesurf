@@ -4,6 +4,9 @@
 
 //! Checks what a script or a global eval declares before any of it takes effect.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::error::{ErrorKind, JsError};
@@ -53,6 +56,7 @@ pub(super) fn check_script(
         let mut next = pc;
         while let Some((op, function, atom)) = declaration_at(&body.code, next) {
             next += 2;
+            let Some(&atom) = body.atoms().get(usize::from(atom)) else {
                 continue;
             };
             if op == ExtOp::DeclareGlobalLex {
@@ -271,6 +275,8 @@ fn cannot_declare(vm: &Vm, what: &str, atom: Atom) -> JsError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use crate::eval_fresh;
 
     #[test]
@@ -318,6 +324,47 @@ mod tests {
         let text = kinds.expect("second").as_string().expect("text");
         let text = engine.realm.vm.heap.strings.to_rust_string_lossy(text);
         assert_eq!(text, "undefinedfunction2");
+    }
+
+    #[test]
+    fn other_scripts_cannot_change_a_constant_or_use_it_too_early() {
+        let mut engine = crate::Engine::new().expect("engine");
+        for (source, expected) in [
+            (
+                "const c = 1; let l = 1; class K {} \
+                 const attempt = (f) => { try { return f() } catch (e) { return e.name } }; \
+                 const early = () => { late = 1; return late }; 0",
+                "0",
+            ),
+            (
+                "const set = (v) => { c = v }; [attempt(() => { c = 2 }), attempt(() => set(3)), \
+                 attempt(() => set(4)), c].join()",
+                "TypeError,TypeError,TypeError,1",
+            ),
+            (
+                "let caught; try { c = 5 } catch (e) { caught = e.name } [caught, c].join()",
+                "TypeError,1",
+            ),
+            (
+                "l = 2; K = 3; const up = () => ++l; up(); up(); [l, K].join()",
+                "4,3",
+            ),
+            (
+                "const first = attempt(early); let late = 2; [first, late, early()].join()",
+                "ReferenceError,2,1",
+            ),
+            ("Object.preventExtensions(globalThis); 0", "0"),
+            (
+                "const sealed = 7; [sealed, attempt(() => { sealed = 8 })].join()",
+                "7,TypeError",
+            ),
+        ] {
+            assert_eq!(
+                engine.eval_script(source).expect(source),
+                expected,
+                "{source}"
+            );
+        }
     }
 
     #[test]

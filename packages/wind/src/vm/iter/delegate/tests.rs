@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::{DefaultHost, Engine};
 
 const PRELUDE: &str = r#"
@@ -617,6 +620,7 @@ fn no_microtasks_run_while_delegation_starts() {
 }
 
 #[test]
+fn forced_collection_keeps_delegate_and_next_but_not_the_awaited_thenable() {
     let mut engine = Engine::new().expect("engine");
     let mut host = DefaultHost;
     engine
@@ -650,6 +654,7 @@ fn no_microtasks_run_while_delegation_starts() {
                 "[weakIter.deref() !== undefined, weakNext.deref() !== undefined, weakWait.deref() !== undefined].join(',')"
             )
             .expect("live"),
+        "true,true,false"
     );
     engine
         .eval_script("resumeWait({ value: 'ok', done: true }); 'resuming'")
@@ -661,6 +666,7 @@ fn no_microtasks_run_while_delegation_starts() {
 }
 
 #[test]
+fn forced_collection_keeps_delegate_while_return_result_awaits() {
     let mut engine = Engine::new().expect("engine");
     let mut host = DefaultHost;
     engine
@@ -703,6 +709,7 @@ fn no_microtasks_run_while_delegation_starts() {
                 "[weakIter.deref() !== undefined, weakNext.deref() !== undefined, weakWait.deref() !== undefined].join(',')"
             )
             .expect("live"),
+        "true,true,false"
     );
     engine
         .eval_script("resumeWait({ value: 'rv', done: true }); 'resuming'")

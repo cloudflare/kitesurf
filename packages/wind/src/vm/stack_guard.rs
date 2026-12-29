@@ -24,12 +24,24 @@ impl Vm {
     }
 
     /// Reserves `weight` units while keeping `reserve` units free for the callback that follows.
+    #[inline(never)]
     pub fn enter_stack_guard_reserved(&mut self, weight: u32, reserve: u32) -> bool {
         if self.native_depth >= MAX_NATIVE_DEPTH {
             return false;
         }
         let probe = 0u8;
         let addr = core::hint::black_box(&probe as *const u8 as usize);
+        let Some(next_base) = crate::nesting::try_push_anchor(
+            addr,
+            self.stack_base,
+            self.native_depth,
+            self.stack_weight,
+            weight,
+            reserve,
+        ) else {
+            return false;
+        };
+        self.stack_base = next_base;
         self.native_depth = self.native_depth.saturating_add(1);
         self.stack_weight = self.stack_weight.saturating_add(weight);
         true

@@ -4,8 +4,17 @@
 
 //! Stack-limit recursion cases run on a thread with a 2 MiB stack.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::DefaultHost;
+use crate::error::JsError;
+use crate::host::HostHooks;
 use crate::realm::Realm;
+use crate::value::Value;
+use crate::vm::{NativeFnPtr, Vm};
 
 const CASES: &[(&str, &str)] = &[
     (
@@ -47,6 +56,14 @@ const CASES: &[(&str, &str)] = &[
     (
         "sort",
         r#"const f = () => { d++; [2, 1].sort(f); }; [2, 1].sort(f);"#,
+    ),
+    (
+        "for-each",
+        r#"const l = [1]; const f = () => { d++; l.forEach(f); }; l.forEach(f);"#,
+    ),
+    (
+        "map-for-each",
+        r#"const m = new Map([[1, 1]]); const f = () => { d++; m.forEach(f); }; m.forEach(f);"#,
     ),
     (
         "generator-next",
@@ -109,6 +126,30 @@ const CASES: &[(&str, &str)] = &[
         r#"class C { constructor() { d++; Reflect.construct(C, [], C); } } new C();"#,
     ),
     (
+        "concat-length-getter",
+        r#"let o = { [Symbol.isConcatSpreadable]: true, get length() { d++; return [].concat(o).length; } }; [].concat(o);"#,
+    ),
+    (
+        "concat-elem-getter",
+        r#"let o = { [Symbol.isConcatSpreadable]: true, length: 1, get 0() { d++; return [].concat(o); } }; [].concat(o);"#,
+    ),
+    (
+        "flat-elem-getter",
+        r#"let o = { length: 1, get 0() { d++; return Array.prototype.flat.call(o, Infinity); } }; Array.prototype.flat.call(o, Infinity);"#,
+    ),
+    (
+        "to-locale-string-elem-getter",
+        r#"function f() { d++; return Array.prototype.toLocaleString.call({ length: 1, get 0() { return f(); } }); } f();"#,
+    ),
+    (
+        "json-stringify-getter",
+        r#"let o = { get x() { d++; return JSON.stringify(o); } }; JSON.stringify(o);"#,
+    ),
+    (
+        "json-stringify-replacer-array-getter",
+        r#"let o = { get x() { d++; return JSON.stringify(o, ["x"]); } }; JSON.stringify(o, ["x"]);"#,
+    ),
+    (
         "bound-new",
         r#"let b; function F() { d++; new b(); } b = F.bind(null); new b();"#,
     ),
@@ -135,9 +176,20 @@ const CASES: &[(&str, &str)] = &[
     ("plain", r#"function f() { d++; return f(); } f();"#),
 ];
 
+const ASYNC_CASES: &[(&str, &str)] = &[
+    (
+        "async-before-await",
+        r#"async function f() { d++; return f(); } await f();"#,
+    ),
+    (
+        "async-generator-next",
+        r#"async function* g() { d++; yield g().next(); } await g().next();"#,
+    ),
+];
 
 fn eval_string(realm: &mut Realm, host: &mut DefaultHost, source: &str) -> String {
     let value = realm.vm.eval_source(source, host).expect("eval");
+    crate::finish_job(&mut realm.vm, host, value, 32_768).expect("jobs");
     let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, host, value)
         .expect("string value");
     realm
@@ -175,18 +227,88 @@ fn run_cases() {
     let mut realm = Realm::new().expect("realm");
     let mut host = DefaultHost;
     for &(name, body) in CASES {
+        // These two nest as deep as calls do. The gc_zeal build collects for each of the
+        // thousands of suspended generators, which takes minutes and tests nothing else.
+        let slow = matches!(name, "generator-next" | "yield-star");
+        if slow && cfg!(feature = "gc_zeal") {
+            continue;
+        }
         run_case(&mut realm, &mut host, name, body);
     }
+    for &(name, body) in ASYNC_CASES {
+        // No-await async calls nest to MAX_CALL_DEPTH; collecting per promise under gc_zeal
+        // takes minutes without testing anything beyond the non-zeal build.
+        if name == "async-before-await" && cfg!(feature = "gc_zeal") {
+            continue;
+        }
+        run_async_case(&mut realm, &mut host, name, body);
+    }
+    let depth = if cfg!(feature = "gc_zeal") { 600 } else { 5000 };
+    for (name, expr) in [
+        ("join-nested", "a.join()"),
+        ("to-string-nested", "a.toString()"),
+        ("string-array-nested", "String(a)"),
+        ("template-array-nested", "`${a}`"),
+        ("plus-array-nested", "\"\" + a"),
+    ] {
+        let body = format!("let a = 1; for (let i = 0; i < {depth}; i++) a = [a]; {expr};");
+        run_case(&mut realm, &mut host, name, &body);
+    }
+}
+
+fn run_async_case(realm: &mut Realm, host: &mut DefaultHost, name: &str, body: &str) {
     let before_depth = realm.vm.native_depth;
     let before_weight = realm.vm.stack_weight;
     let before_frames = realm.vm.frames.len();
     let source = String::new()
         + r#"(function(){ let d = 0; globalThis.__result = "pending"; (async function(){ try { "#
+        + body
         + r#" globalThis.__result = "returned:d=" + d; } catch (e) { globalThis.__result = "caught:" + (e && e.name) + ":d=" + d; } })(); return "started"; })()"#;
+    let started = eval_string(realm, host, &source);
     assert_eq!(started, "started");
+    let outcome = eval_string(realm, host, "globalThis.__result");
     assert!(
         outcome.starts_with("caught:RangeError:"),
+        "{name}: {outcome}"
     );
+    check_state(&realm.vm, before_depth, before_weight, before_frames, name);
+    let working = eval_string(realm, host, "[1, 2].map((x) => x * 2).join()");
+    assert_eq!(working, "2,4", "{name}: page still works");
+}
+
+#[test]
+fn property_accessors_charge_three_stack_units() {
+    fn probe(
+        vm: &mut Vm,
+        _host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        Ok(Value::from_i32(vm.stack_weight as i32))
+    }
+    let mut realm = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    let atom = realm.vm.intern("probe");
+    let value = realm.vm.register_native(atom, probe as NativeFnPtr);
+    realm.vm.declare_global(atom, value, true);
+    // Plain `Reflect.get(o, "x")` runs in-loop with zero native stack growth; pass a
+    // primitive receiver so the sloppy getter exercises `get_on_object_with`'s weight.
+    let source = r#"
+        const o = {
+          get x() { return probe(); },
+          set y(v) { globalThis.__w = probe(); },
+        };
+        const p = Object.create(o);
+        const w1 = Reflect.get(o, "x", 1);
+        Object.assign(o, { y: 1 });
+        const w2 = globalThis.__w;
+        Object.assign(p, { y: 1 });
+        const w3 = globalThis.__w;
+        Reflect.set(o, "y", 1);
+        const w4 = globalThis.__w;
+        [w1, w2, w3, w4].join(",")
+    "#;
+    assert_eq!(eval_string(&mut realm, &mut host, source), "3,3,3,3");
 }
 
 #[test]

@@ -4,6 +4,8 @@
 
 //! Regression tests for upvalues captured by suspended async functions and generators.
 
+use alloc::string::String;
+
 use crate::builtins::promise::drain_microtasks;
 use crate::realm::Realm;
 use crate::vm::ops;
@@ -12,6 +14,7 @@ use crate::DefaultHost;
 fn eval(realm: &mut Realm, src: &str) -> String {
     let mut host = DefaultHost;
     let value = realm.vm.eval_source(src, &mut host).expect("eval");
+    let text = ops::to_string_value_with_host(&mut realm.vm, &mut host, value).expect("string");
     let id = text.as_string().expect("string id");
     realm.vm.heap.strings.to_rust_string_lossy(id)
 }
@@ -83,4 +86,29 @@ fn sequential_awaits_call_local_helper_closures() {
     "#;
     assert_eq!(eval_drain(&mut realm, src), "started");
     assert_eq!(eval(&mut realm, "chainResult"), "open0,open1:1:2");
+}
+
+#[test]
+fn closures_share_a_variable_before_and_after_its_scope_ends() {
+    let mut realm = Realm::new().expect("realm");
+    let src = r#"
+        (() => {
+          const make = () => {
+            const log = [];
+            const early = () => late;
+            try { early() } catch (e) { log.push(e.name) }
+            let late = 1;
+            const bump = () => { late = late + 1; return late };
+            bump();
+            late = late * 10;
+            log.push(early());
+            return [log, bump, early];
+          };
+          const [log, bump, read] = make();
+          bump();
+          bump();
+          return [...log, read(), bump(), read()].join();
+        })()
+    "#;
+    assert_eq!(eval(&mut realm, src), "ReferenceError,20,22,23,23");
 }

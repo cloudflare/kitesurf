@@ -1,19 +1,432 @@
-    let _ = exception::fuel_exhausted(vm, pc);
-    false
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Comparisons that only decide where to continue. Most conditions test a value against a
+//! constant, so loading it, comparing and jumping would be three instructions for one test.
+
+use super::dispatch_cold::{CompareVerdict, Pin, compare_fast, strict_eq_fast};
+use super::ic::{RawView, is_own, view_own};
+use super::{OpResult, Vm, exception, ops};
+use crate::builtins::number_ops::to_int32;
+use crate::compiler::bytecode::{
+    CompareTest, LoadPrimsOperands, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PrimKind,
+    Reg2Ic, number,
+};
+use crate::compiler::case_table::{CaseFuel, find_case};
+use crate::host::HostHooks;
+use crate::value::{StringId, Value};
+
+/// Reads the second word of the instruction at `ipc`. Only instructions that have two may ask
+/// for it, as the last instruction of a function has nothing after it.
+#[inline(always)]
+pub(super) fn second_word(ipc: *const u32) -> u32 {
+    word_after(ipc, 1)
+}
+
+/// Reads a word that belongs to the running instruction: its second one, or one of the jumps
+/// behind a `Switch`.
+#[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads verifier-bounded bytecode word through raw pc pointer"
+)]
+pub(super) fn word_after(ipc: *const u32, offset: u32) -> u32 {
+    #[cfg(any(test, debug_assertions))]
+    super::raw_check::check_code_word(ipc, offset);
+    // SAFETY: live frames pin `code` and `verify_chunk` bounds multi-word, `Switch`, and
+    // lookahead reads; runtime code writes re-enter through `Resume::top` with a fresh `pc`.
+    unsafe { *ipc.add(offset as usize) }
+}
+
+/// Runs one following own-property `GetPropIc` hit inline so pairs like `a.b.c` or `a.x; b.x`
+/// skip a dispatch without adding an inner loop stack check or a new opcode.
+#[inline(always)]
+pub(super) fn follow_get_prop(vm: &Vm, pin: Pin, view: RawView, pc: *const u32) -> *const u32 {
+    let next = word_after(pc, 0);
+    if next as u8 != number::GetPropIc {
+        return pc;
+    }
+    let op = Reg2Ic::decode(next);
+    let cache = pin.ic_at(vm, op.ic());
+    let slot_aux = cache.slot_aux;
+    if !is_own(slot_aux as u32) {
+        return pc;
+    }
+    let obj = pin.reg(usize::from(op.b()));
+    let value = view_own(vm, view.cells, cache.shape, slot_aux, obj);
+    if value.is_empty() {
+        return pc;
+    }
+    pin.set_reg(usize::from(op.a()), value);
+    pc.wrapping_add(1)
+}
+
+/// Whether `value` is the constant of a `CmpPrimJmp`, which has only one bit pattern, or has the
+/// type that the instruction names.
+#[inline(always)]
+pub(super) fn is_prim(vm: &Vm, value: Value, prim: u16) -> bool {
+    match prim {
+        PRIM_NULLISH => value.is_loosely_nullish(),
+        PRIM_STRICT_NULLISH => value.is_nullish(),
+        0 => value.is_undefined(),
+        1 => value.is_null(),
+        2 => value.to_bits() == Value::FALSE.to_bits(),
+        3 => value.to_bits() == Value::TRUE.to_bits(),
+        _ => ops::has_type(vm, value, prim.wrapping_sub(PRIM_TYPE)),
     }
 }
 
+/// Outcome of a pure comparison that only fails when string fuel runs out. Keeping it a
+/// single byte avoids a `JsError` shadow-stack return in `run_u32`.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub(super) enum PureEq {
+    False = 0,
+    True = 1,
+    OutOfFuel = 2,
+}
+
+/// Raises the loop-limit error for pure comparisons that exhausted string fuel. Kept cold and
+/// out of line so `run_u32` carries no `JsError` construction or drop paths.
+#[cold]
+#[inline(never)]
+pub(super) fn raise_fuel_error(vm: &mut Vm, pc: u32) -> bool {
+    let _ = exception::fuel_exhausted(vm, pc);
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn compare_long_strings(vm: &mut Vm, left: StringId, right: StringId, min_len: u32) -> PureEq {
+    if vm.fuel != u64::MAX && vm.charge_work(u64::from(min_len)).is_err() {
+        return PureEq::OutOfFuel;
+    }
+    if vm.heap.strings.same_text(left, right) {
+        PureEq::True
+    } else {
+        PureEq::False
+    }
+}
+
+/// Strict equality fallback when `strict_eq_fast` returns `None`. Static strings skip arena
+/// length lookups and unlimited fuel skips work accounting.
+#[inline(never)]
+pub(super) fn strict_eq_slow(vm: &mut Vm, left: Value, right: Value) -> PureEq {
+    if Value::both_bigint(left, right) {
+        return if super::bigint_fast::eq_bigints(&vm.heap, left, right) {
+            PureEq::True
+        } else {
+            PureEq::False
+        };
+    }
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        return match vm.heap.strings.same_text_with_work(a, b) {
+            (Some(true), _) => PureEq::True,
+            (Some(false), _) => PureEq::False,
+            (None, min_len) => compare_long_strings(vm, a, b, min_len),
+        };
+    }
+    if ops::strict_eq_value(vm, left, right) {
+        PureEq::True
+    } else {
+        PureEq::False
+    }
+}
+
+/// Compares two values without running page code or charging string fuel; returns `None` so
+/// the caller delegates to `compare_slow` when either is needed.
+#[inline(always)]
+pub(super) fn compare_values(
+    vm: &Vm,
+    test: CompareTest,
+    left: Value,
+    right: Value,
+) -> Option<bool> {
+    match test {
+        CompareTest::StrictEq => strict_eq_fast(left, right),
+        CompareTest::LooseEq => super::fast_ops::loose_eq_fast(vm, left, right),
+        CompareTest::Lt => compare_fast(Opcode::Lt, left, right),
+        CompareTest::Le => compare_fast(Opcode::Le, left, right),
+        CompareTest::Gt => compare_fast(Opcode::Lt, right, left),
+        CompareTest::Ge => compare_fast(Opcode::Le, right, left),
+        CompareTest::Below
+        | CompareTest::BelowOrEqual
+        | CompareTest::Above
+        | CompareTest::AboveOrEqual => compare_unsigned(test, left, right),
+        CompareTest::SameType => Value::both_number(left, right).then_some(true),
+    }
+}
+
+/// As four more cases in `compare_values`, these doubled the size of the `CmpJmp` arm. All
+/// arguments and the result of this call fit in machine registers.
+#[inline(never)]
+fn compare_unsigned(test: CompareTest, left: Value, right: Value) -> Option<bool> {
+    let (left, right) = if Value::both_i32(left, right) {
+        (left.as_i32_unchecked(), right.as_i32_unchecked())
+    } else {
+        (to_int32(left.as_f64()?), to_int32(right.as_f64()?))
+    };
+    let (left, right) = (left as u32, right as u32);
+    Some(match test {
+        CompareTest::Below => left < right,
+        CompareTest::BelowOrEqual => left <= right,
+        CompareTest::Above => left > right,
+        CompareTest::AboveOrEqual => left >= right,
+        _ => return None,
+    })
+}
+
+/// Converts both operands with `>>> 0`, the left one first, and compares the results.
+/// Only operands that are not numbers get here.
+fn unsigned_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    test: CompareTest,
+    operands: [Value; 2],
+    pc: u32,
+) -> OpResult {
+    let mut numbers = operands;
+    for number in &mut numbers {
+        match ops::bitwise_slow(vm, host, Opcode::Ushr, *number, Value::from_i32(0), pc) {
+            OpResult::Value(value) => *number = value,
+            other => return other,
+        }
+    }
+    let result = compare_unsigned(test, numbers[0], numbers[1]) == Some(true);
+    OpResult::Value(super::dispatch::bool_value(result))
+}
+
+/// Compares a string or a double with a constant that has other bits. Both can still be equal:
+/// texts that a script puts together are new strings, and a double can hold an integer.
+#[inline(never)]
+pub(super) fn equals_constant(vm: &mut Vm, value: Value, constant: Value) -> PureEq {
+    if let (Some(left), Some(right)) = (value.as_string(), constant.as_string()) {
+        return match vm.heap.strings.same_text_with_work(left, right) {
+            (Some(true), _) => PureEq::True,
+            (Some(false), _) => PureEq::False,
+            (None, min_len) => compare_long_strings(vm, left, right, min_len),
+        };
+    }
+    if constant.is_number() && value.as_f64() == constant.as_f64() {
+        PureEq::True
+    } else {
+        PureEq::False
+    }
+}
+
+/// Finds the jump of a `Switch` for a value that is not at the first place to look. The jump
+/// after those of all slots is for a value without a case.
+#[inline(never)]
+pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u32 {
     // The interpreter keeps the running code resident, so this read does not fail in practice.
     if let Some(frame) = vm.top_frame().copied()
+        && vm.load_chunk(frame.chunk()).is_err()
     {
         return u32::MAX;
     }
+    let consts = vm
+        .top_frame()
+        .and_then(|frame| vm.chunks.get(frame.chunk())?.as_resident())
+        .map_or(&[] as &[Value], |body| &body.consts);
+    let slots = consts
+        .get(first as usize..=(first + mask) as usize)
+        .unwrap_or(&[]);
+    let mut charge = CaseFuel {
         fuel: vm.fuel,
         remainder: vm.work_remainder,
     };
+    let outcome = find_case(&mut vm.heap.strings, slots, value, &mut charge);
     vm.fuel = charge.fuel;
     vm.work_remainder = charge.remainder;
+    match outcome {
+        Some(found) => found.map_or(mask + 1, |slot| slot as u32),
+        None => u32::MAX,
+    }
+}
+
+/// Must stay inlined into `run_u32` even with `run_u32_slow` present as a second caller.
+/// An uninlined call on this unconditional switch arm makes TurboFan spill `pc` and memory.
+#[inline(always)]
+pub(super) fn load_prims(vm: &mut Vm, word: u32) {
+    let op = LoadPrimsOperands::decode(word);
+    let first = vm.top_reg_base() + usize::from(op.base());
+    let value = match op.prim() {
+        prim if prim == PrimKind::Empty as u8 => Value::EMPTY,
+        _ => Value::UNDEFINED,
+    };
+    let end = first + usize::from(op.count());
+    if let Some(regs) = vm.regs.get_mut(first..end) {
+        regs.fill(value);
+    }
+}
+
+fn compare_strings(
+    vm: &mut Vm,
+    test: CompareTest,
+    a: crate::value::StringId,
+    b: crate::value::StringId,
+    pc: u32,
+) -> Option<CompareVerdict> {
+    let equal_only = matches!(test, CompareTest::StrictEq | CompareTest::LooseEq);
+    let ordered = matches!(
+        test,
+        CompareTest::Lt | CompareTest::Le | CompareTest::Gt | CompareTest::Ge
+    );
+    if !equal_only && !ordered {
+        return None;
+    }
+    if a == b {
+        return Some(CompareVerdict::Bool(
+            equal_only || matches!(test, CompareTest::Le | CompareTest::Ge),
+        ));
+    }
+    if equal_only && !a.is_gc_managed() && !b.is_gc_managed() {
+        return Some(CompareVerdict::Bool(false));
+    }
+    if vm.fuel != u64::MAX && a.is_gc_managed() && b.is_gc_managed() {
+        let work = ops::string_compare_work(vm.heap.strings.len(a), vm.heap.strings.len(b));
+        if work > 0
+            && let Err(error) = vm.charge_work(work)
+        {
+            return Some(match exception::raise_error(vm, pc, error) {
+                OpResult::Caught => CompareVerdict::Caught,
+                _ => CompareVerdict::Unhandled,
+            });
+        }
+    }
+    let flag = if equal_only {
+        vm.heap.strings.same_text(a, b)
+    } else {
+        let ord = vm.heap.strings.compare(a, b);
+        match test {
+            CompareTest::Lt => ord.is_lt(),
+            CompareTest::Le => ord.is_le(),
+            CompareTest::Gt => ord.is_gt(),
+            _ => ord.is_ge(),
+        }
+    };
+    Some(CompareVerdict::Bool(flag))
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn compare_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    test: CompareTest,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> CompareVerdict {
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string())
+        && let Some(verdict) = compare_strings(vm, test, a, b, pc)
+    {
+        return verdict;
+    }
+    if let Some(equal) = super::bigint_fast::compare_jump(&vm.heap, test, left, right) {
+        return CompareVerdict::Bool(equal);
+    }
+    let result = match test {
         CompareTest::StrictEq => match ops::strict_eq_checked(vm, left, right) {
             Ok(equal) => OpResult::Value(super::dispatch::bool_value(equal)),
             Err(error) => exception::raise_error(vm, pc, error),
         },
+        CompareTest::LooseEq => match ops::loose_eq(vm, host, left, right) {
+            Ok(equal) => OpResult::Value(super::dispatch::bool_value(equal)),
+            Err(error) => exception::raise_error(vm, pc, error),
+        },
+        CompareTest::Lt => ops::lt_slow(vm, host, left, right, pc),
+        CompareTest::Le => ops::le_slow(vm, host, left, right, pc),
+        CompareTest::Gt => ops::gt_slow(vm, host, left, right, pc),
+        CompareTest::Ge => ops::ge_slow(vm, host, left, right, pc),
+        CompareTest::Below
+        | CompareTest::BelowOrEqual
+        | CompareTest::Above
+        | CompareTest::AboveOrEqual => {
+            let roots = vm.enter_roots();
+            vm.root_temp(right);
+            let result = unsigned_slow(vm, host, test, [left, right], pc);
+            vm.exit_roots(roots);
+            result
+        }
+        CompareTest::SameType => {
+            return CompareVerdict::Bool(
+                ops::type_of_value(vm, left) == ops::type_of_value(vm, right),
+            );
+        }
+    };
+    match result {
+        OpResult::Value(value) => CompareVerdict::Bool(ops::to_boolean(vm, value)),
+        OpResult::Caught => CompareVerdict::Caught,
+        OpResult::Unhandled => CompareVerdict::Unhandled,
+    }
+}
+
+/// Compares what `compare_values` leaves alone. An operand can have a `valueOf`, so the registers
+/// may move and the loop may have to continue at a handler.
+macro_rules! compared_slowly {
+    ($vm:expr, $host:expr, $pin:expr, $test:expr, $left:expr, $right:expr, $ipc:expr) => {{
+        let ipc = $pin.index($ipc);
+        match with_registers!(
+            $vm,
+            $pin,
+            compare_slow($vm, $host, $test, $left, $right, ipc)
+        ) {
+            CompareVerdict::Bool(result) => result,
+            CompareVerdict::Caught => return None,
+            CompareVerdict::Unhandled => return ENDED,
+        }
+    }};
+}
+
+macro_rules! fused_cmp_arm {
+    ($vm:expr, $host:expr, $pin:expr, $test:expr, $word:expr, $ipc:expr, $pc:expr, $rounds:expr,
+     $back_edges:expr) => {{
+        let left = $pin.reg(usize::from(decode_a($word)));
+        let right = $pin.reg(usize::from(decode_b($word)));
+        let result = match compare_values($vm, $test, left, right) {
+            Some(result) => result,
+            None => compared_slowly!($vm, $host, $pin, $test, left, right, $ipc),
+        };
+        if !result {
+            let delta = i32::from(decode_imm8($word));
+            jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
+        }
+    }};
+}
+
+macro_rules! imm_cmp_arm {
+    ($vm:expr, $host:expr, $pin:expr, $test:expr, $word:expr, $ipc:expr, $pc:expr, $rounds:expr,
+     $back_edges:expr) => {{
+        let left = $pin.reg(usize::from(decode_a($word)));
+        let right = Value::from_i32(i32::from(decode_bx($word)));
+        let delta = super::sign_extend_24(second_word($ipc)) as i32;
+        $pc = $ipc.wrapping_add(2);
+        let result = match compare_values($vm, $test, left, right) {
+            Some(result) => result,
+            None => compared_slowly!($vm, $host, $pin, $test, left, right, $ipc),
+        };
+        if !result {
+            jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
+        }
+    }};
+}
+
+macro_rules! test_jump_arm {
+    ($vm:expr, $host:expr, $pin:expr, $right:expr, $word:expr, $ipc:expr, $pc:expr, $rounds:expr,
+     $back_edges:expr) => {{
+        let left = $pin.reg(usize::from(decode_a($word)));
+        let payload = second_word($ipc);
+        let test = CompareTest::from_payload(payload).unwrap_or(CompareTest::StrictEq);
+        $pc = $ipc.wrapping_add(2);
+        let result = match compare_values($vm, test, left, $right) {
+            Some(result) => result,
+            None => compared_slowly!($vm, $host, $pin, test, left, $right, $ipc),
+        };
+        if result == (payload & JUMP_WHEN_TRUE != 0) {
+            let delta = super::sign_extend_24(payload) as i32;
+            jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
+        }
+    }};
+}

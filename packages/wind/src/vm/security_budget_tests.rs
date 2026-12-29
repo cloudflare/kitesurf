@@ -5,6 +5,10 @@
 //! Regression tests and negative controls for execution budget, termination,
 //! unwind poisoning, and core dispatch safety.
 
+use alloc::format;
+use alloc::vec::Vec;
+use std::thread_local;
+
 use crate::error::{ErrorKind, JsError, TerminationReason};
 use crate::vm::FUEL_EXHAUSTED_MESSAGE;
 use crate::{DefaultHost, Engine, Realm};
@@ -620,4 +624,53 @@ fn cloned_prepared_realm_rekeys_indexed_collection_symbol_and_atom_tables() {
         let out = realm.eval_value(source, &mut host).expect("realm");
         assert_eq!(out.as_i32(), Some(85));
     }
+}
+
+#[test]
+fn preinit_realm_has_no_seeded_collection_tables_before_rekey() {
+    let mut realm = Realm::new_for_preinit().expect("preinit realm");
+    assert_eq!(realm.vm.heap.strings.seed(), 0);
+    assert_eq!(realm.vm.heap.maps.live_len(), 0);
+    assert_eq!(realm.vm.heap.sets.live_len(), 0);
+    realm.rekey();
+    assert_eq!(realm.vm.heap.strings.seed(), crate::hash::seed());
+    let mut host = DefaultHost;
+    let out = realm
+        .eval_value(
+            "globalThis.__m = new Map([['a', 1]]); globalThis.__s = new Set(['a']); __m.get('a')",
+            &mut host,
+        )
+        .expect("eval");
+    assert_eq!(out.as_i32(), Some(1));
+    realm.rekey();
+    let again = realm
+        .eval_value("__m.get('a') + (__s.has('a') ? 1 : 0)", &mut host)
+        .expect("eval after noop rekey");
+    assert_eq!(again.as_i32(), Some(2));
+}
+
+#[test]
+#[should_panic(expected = "preinit VM cannot rekey with live Map tables")]
+fn rekey_panics_if_preinit_realm_holds_live_map() {
+    let mut realm = Realm::new_for_preinit().expect("preinit realm");
+    realm
+        .eval_value(
+            "globalThis.__m = new Map([['a', 1], ['b', 2], ['c', 3], ['d', 4], ['e', 5]]);",
+            &mut DefaultHost,
+        )
+        .expect("populate preinit map");
+    realm.rekey();
+}
+
+#[test]
+#[should_panic(expected = "preinit VM cannot rekey with live Set tables")]
+fn rekey_panics_if_preinit_realm_holds_live_set() {
+    let mut realm = Realm::new_for_preinit().expect("preinit realm");
+    realm
+        .eval_value(
+            "globalThis.__s = new Set(['a', 'b', 'c', 'd', 'e']);",
+            &mut DefaultHost,
+        )
+        .expect("populate preinit set");
+    realm.rekey();
 }

@@ -4,6 +4,9 @@
 
 //! Messages for the errors that compiled code throws itself, in the words that V8 uses.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::builtins::describe::{call_site_text, value_text};
 use crate::compiler::bytecode::{CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, KnownError};
 use crate::error::{ErrorKind, JsError, error_parts, error_wrap};
@@ -169,5 +172,7 @@ fn null_pattern(vm: &mut Vm, instr_pc: u32, value: Value, key: u32) -> JsError {
 
 fn first_key(vm: &mut Vm, key: u32) -> Option<String> {
     let index = key.checked_sub(1)?;
+    let chunk = vm.frames.last()?.chunk();
+    let atom = *vm.chunk_body(chunk).ok()?.atoms().get(index as usize)?;
     vm.atoms.resolve(atom).map(str::to_owned)
 }

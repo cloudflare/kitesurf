@@ -2,7 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 //! Cold ordinary-object dictionary, definition, and key-enumeration helpers.
+mod delete;
+use alloc::vec::Vec;
+
+pub use delete::delete_property;
+pub(crate) use delete::{delete_index, delete_property_raw};
+pub(super) use delete::remove_dense_element;
 use crate::atom::Atom;
+use crate::builtins::{boxed_string, proxy};
 use crate::error::JsError;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader};
 use crate::host::{HostHooks, PropDesc};
@@ -11,7 +18,9 @@ use crate::value::{ObjectId, ShapeId, Value};
 use super::Vm;
 use super::property_errors;
 use super::property::{
+    MISSING, array_length, atom_key_value, bump_proto_if_needed, current_array_length,
     canonical_numeric_index, find_hidden, is_callable, is_integer_indexed, own_private,
+    read_own_slot, read_shaped_accessor, shape_has_prop, type_error, typed_array_get_with_host,
     typed_numeric_index_valid, typed_view, write_own_slot,
 };
 pub(crate) fn is_proxy_object(header: ObjHeader) -> bool {
@@ -35,11 +44,13 @@ pub(crate) fn element_flags(header: ObjHeader) -> PropertyFlags {
 }
 fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
     let elements = header.elements?;
+    let index = atom_index(vm, atom)?;
     let value = vm.heap.elements.get_elem(elements, index)?;
     (!value.is_empty()).then_some(value)
 }
 type ShapeProps = Vec<(Atom, u16, PropertyFlags)>;
 pub(crate) fn shape_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
+    let mut entries = ShapeProps::new();
     let mut cursor = shape;
     while cursor.is_dynamic() {
         let Some(data) = vm.heap.shapes.shape(cursor) else {
@@ -52,6 +63,9 @@ pub(crate) fn shape_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
     entries.reverse();
     entries
 }
+// Built-in -> property lookup -> accessor -> run_u32 spans ~10 Wasm frames per cycle, so charge
+// three stack-guard units (1.5 KiB), matching proxy traps, to stop before V8's native stack.
+pub(super) const ACCESSOR_STACK_WEIGHT: u32 = 3;
 pub(super) fn get_hidden_private(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -67,6 +81,7 @@ pub(super) fn get_hidden_private(
     };
     let owner = by_recv.or_else(|| {
         let frame = vm.frames.last().copied()?;
+        let proto = super::call::fast_prototype(vm, frame.closure(), vm.atom_prototype)??;
         own_private(vm, proto, atom).map(|_| proto)
     });
     let Some(owner) = owner else {
@@ -74,6 +89,7 @@ pub(super) fn get_hidden_private(
     };
     let (flags, value, _) = own_private(vm, owner, atom).unwrap_or(MISSING);
     if flags.is_accessor() && is_callable(vm, value) {
+        return vm.call_value_weighted(value, recv, &[], host, ACCESSOR_STACK_WEIGHT);
     }
     Ok(value)
 }
@@ -95,6 +111,16 @@ pub(crate) fn define_hidden_slot(
     atom: Atom,
     value: Value,
 ) -> Result<(), JsError> {
+    if super::property::store_in_shape(
+        vm,
+        id,
+        atom,
+        PropertyFlags::WRITABLE,
+        value,
+        Value::UNDEFINED,
+    ) {
+        return Ok(());
+    }
     private_dict_mut(vm, id)?.insert(atom, PropertyFlags::WRITABLE, value, Value::UNDEFINED);
     bump_proto_if_needed(vm, id);
     Ok(())
@@ -109,8 +135,14 @@ pub(crate) fn forget_own_property(vm: &mut Vm, id: ObjectId, atom: Atom) -> bool
         .heap
         .dicts
         .get_raw_mut(raw)
+        .and_then(|mut dict| dict.remove(atom));
+    if let Some(old) = removed {
+        if old.flags.is_accessor() {
+            vm.heap.shapes.bump_own_accessor_epoch();
+        }
         bump_proto_if_needed(vm, id);
     }
+    removed.is_some()
 }
 pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
     let header = vm.heap.header(id);
@@ -118,10 +150,23 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
         return Ok(());
     }
     let props = shape_props(vm, header.shape);
+    // An object that starts out as a dictionary would otherwise allocate for its first property
+    // and again for the second.
+    let mut dict = DictObject::with_capacity((props.len() + 1).max(4));
     for (atom, offset, flags) in props {
+        let raw = read_own_slot(vm, id, header, offset);
+        if flags.is_accessor() {
+            let (get, set) = read_shaped_accessor(vm, flags, raw);
+            dict.insert(atom, flags.without_accessor_pair(), get, set);
+        } else {
+            dict.append(atom, flags, raw);
+        }
     }
+    if let Some(buffer) = vm.heap.overflow_of(&header) {
+        vm.heap.free_overflow(buffer);
     }
     if header.kind == ObjectKind::Array {
+        let length_atom = Atom::LENGTH;
         if !dict.contains_key(length_atom) {
             let len = header.elements.map_or(0, |e| vm.heap.elements.len(e));
             let val = Value::from_number(f64::from(len));
@@ -153,6 +198,7 @@ pub(crate) fn define_data_property(
     flags: PropertyFlags,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
+        return super::private_members::def_private(vm, id, atom, value, flags);
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
@@ -194,6 +240,7 @@ pub(crate) fn define_data_property(
     if header.flags & FLAG_EXTENSIBLE == 0 {
         return Ok(false);
     }
+    super::property::add_property(vm, id, atom, flags, value)?;
     Ok(true)
 }
 /// Defines or merges an own accessor property, storing it in dictionary storage.
@@ -205,6 +252,37 @@ pub(crate) fn define_accessor_property(
     setter: Value,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
+        return super::private_members::def_accessor(vm, id, atom, getter, setter);
+    }
+    let header = vm.heap.header(id);
+    if !matches!(header.shape, ShapeId::DICT | ShapeId::PROXY) {
+        let (merged_get, merged_set) = match vm.heap.shapes.lookup(header.shape, atom) {
+            Some(slot) if slot.flags.is_accessor() => {
+                let raw = read_own_slot(vm, id, header, slot.offset);
+                let (old_get, old_set) = read_shaped_accessor(vm, slot.flags, raw);
+                (
+                    if getter.is_undefined() {
+                        old_get
+                    } else {
+                        getter
+                    },
+                    if setter.is_undefined() {
+                        old_set
+                    } else {
+                        setter
+                    },
+                )
+            }
+            _ => (getter, setter),
+        };
+        let flags = PropertyFlags::ENUMERABLE
+            .union(PropertyFlags::CONFIGURABLE)
+            .union(PropertyFlags::ACCESSOR);
+        if crate::builtins::object::store_accessor_in_shape(
+            vm, id, atom, flags, merged_get, merged_set,
+        ) {
+            return Ok(true);
+        }
     }
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DICT {
@@ -249,14 +327,20 @@ fn dict_define(
             .heap
             .shapes
             .lookup(header.shape, atom)
+            .map_or(flags, |slot| slot.flags.without_accessor_pair());
         if !existing_flags.contains(PropertyFlags::CONFIGURABLE) && flags != existing_flags {
             return Ok(false);
         }
     }
     let raw = ensure_dict(vm, id)?;
+    let replaced = {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
             return Err(type_error("invalid dictionary object"));
         };
+        dict.insert(atom, flags, value, setter)
+    };
+    if replaced.is_some_and(|old| old.flags.is_accessor()) {
+        vm.heap.shapes.bump_own_accessor_epoch();
     }
     bump_proto_if_needed(vm, id);
     Ok(true)
@@ -280,6 +364,10 @@ fn update_existing_slot(
     }
     if !slot.flags.is_writable() {
         return Ok(false);
+    }
+    if read_own_slot(vm, id, header, slot.offset).to_bits() != value.to_bits() {
+        write_own_slot(vm, id, slot.offset, value)?;
+        bump_proto_if_needed(vm, id);
     }
     Ok(true)
 }
@@ -309,6 +397,7 @@ fn get_dict_property(
             return Ok(Some(value));
         }
         if is_callable(vm, getter) {
+            let value = vm.call_value_weighted(getter, recv, &[], host, ACCESSOR_STACK_WEIGHT)?;
             return Ok(Some(value));
         }
         return Ok(Some(Value::UNDEFINED));
@@ -343,8 +432,14 @@ pub(super) fn get_primitive_property(
     atom: Atom,
 ) -> Result<Value, JsError> {
     if let Some(id) = recv.as_string() {
+        if atom == Atom::LENGTH {
             let length = vm.heap.strings.len(id);
             return Ok(Value::from_i32(length as i32));
+        }
+        if let Some(index) = atom_index(vm, atom)
+            && index < vm.heap.strings.len(id)
+        {
+            return Ok(crate::builtins::object::str_idx(vm, id, index));
         }
     }
     match super::inherited_set::primitive_proto(vm, recv)? {
@@ -380,8 +475,12 @@ fn get_on_object_with(
         let value = proxy::proxy_get(vm, host, id, atom, recv)?;
         return Ok(Some((Some(value), None)));
     }
+    if header.kind == ObjectKind::BoxedString
+        && let Some(index) = atom_index(vm, atom)
         && let Some(unit) = boxed_string::character(vm, id, index)
+    {
         return Ok(Some((Some(unit), None)));
+    }
     let header = super::observe_closure_meta(vm, id, header, atom)?;
     if header.kind == ObjectKind::TypedArray
         && is_integer_indexed(vm, id)
@@ -403,21 +502,40 @@ fn get_on_object_with(
     if let Some(value) = dense_element(vm, header, atom) {
         return Ok(Some((Some(value), None)));
     }
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         return Ok(Some((
             Some(current_array_length(vm, id, header, atom)),
             None,
         )));
+    }
     if header.shape == ShapeId::DICT {
         if let Some(value) = get_dict_property(vm, host, header.aux, recv, atom)? {
             return Ok(Some((Some(value), None)));
         }
+    } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
+        if slot.flags.is_accessor() {
+            let (getter, setter) = read_shaped_accessor(vm, slot.flags, value);
+            if let Some(res) = crate::builtins::function_legacy::restricted_get(
+                vm, host, recv, atom, getter, setter,
+            )? {
+                return Ok(Some((Some(res), None)));
+            }
+            let result = if is_callable(vm, getter) {
+                vm.call_value_weighted(getter, recv, &[], host, ACCESSOR_STACK_WEIGHT)?
+            } else {
+                Value::UNDEFINED
+            };
+            return Ok(Some((Some(result), None)));
+        }
         return Ok(Some((Some(value), None)));
     }
     if typed_length
         && recv.as_object() == Some(id)
         && header.kind == ObjectKind::TypedArray
+        && atom == Atom::LENGTH
         && typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW)
+        && super::ic::typed_length_fill(vm, id)
     {
         crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
         let length = typed_view(vm, id).map_or(0, |view| view.length);
@@ -458,6 +576,7 @@ pub(super) fn try_set_own(
         if entry.flags.is_accessor() {
             let setter = entry.setter;
             if is_callable(vm, setter) {
+                vm.call_value_weighted(setter, recv, &[value], host, ACCESSOR_STACK_WEIGHT)?;
             } else if strict {
                 return Err(property_errors::read_only(vm, recv, atom));
             }
@@ -469,7 +588,15 @@ pub(super) fn try_set_own(
             }
             return Ok(false);
         }
+        if entry.value.to_bits() == value.to_bits() {
+            return Ok(true);
         }
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
+            return Ok(false);
+        };
+        if let Some(entry) = dict.get_mut(atom) {
+            entry.value = value;
+            drop(dict);
             bump_proto_if_needed(vm, id);
         }
         return Ok(true);
@@ -478,6 +605,14 @@ pub(super) fn try_set_own(
         return Ok(false);
     };
     if slot.flags.is_accessor() {
+        let raw = read_own_slot(vm, id, header, slot.offset);
+        let (_, setter) = read_shaped_accessor(vm, slot.flags, raw);
+        if is_callable(vm, setter) {
+            vm.call_value_weighted(setter, recv, &[value], host, ACCESSOR_STACK_WEIGHT)?;
+        } else if strict {
+            return Err(property_errors::read_only(vm, recv, atom));
+        }
+        return Ok(true);
     }
     if !slot.flags.is_writable() {
         return if strict {
@@ -485,6 +620,10 @@ pub(super) fn try_set_own(
         } else {
             Ok(false)
         };
+    }
+    if read_own_slot(vm, id, header, slot.offset).to_bits() != value.to_bits() {
+        write_own_slot(vm, id, slot.offset, value)?;
+        bump_proto_if_needed(vm, id);
     }
     Ok(true)
 }
@@ -497,7 +636,9 @@ pub fn own_enumerable_keys(
     crate::builtins::object::own_enumerable_keys(vm, host, target)
 }
 #[rustfmt::skip]
+pub(super) fn closure_has_prototype(vm: &Vm, header: ObjHeader) -> bool {
     if header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE != 0 { return false; }
+    let Some(flags) = super::upvalue::closure_chunk(header).and_then(|chunk| vm.chunk_flags(chunk)).map(|flags| flags.0) else { return false; };
     const BOUND: u16 = 1 << 15; const ARROW: u16 = crate::compiler::bytecode::ChunkFlags::ARROW; const GENERATOR: u16 = crate::compiler::bytecode::ChunkFlags::GENERATOR; const NON_CTOR: u16 = ARROW | crate::compiler::bytecode::ChunkFlags::ASYNC | crate::compiler::bytecode::ChunkFlags::METHOD; const CTORS: u16 = crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR | crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;
     if flags & BOUND != 0 { return false; }
     if flags & GENERATOR != 0 { return true; }
@@ -583,6 +724,8 @@ pub(crate) fn own_descriptor_atom(
         } else {
             None
         };
+        return Ok(value.map(|value| PropDesc::data(value, true, true, true)));
+    }
     if header.kind == ObjectKind::Arguments
         && let Some(index) = atom_index(vm, atom)
         && let Some((flags, value)) = super::arguments::mapped_props(vm, id, index)
@@ -616,6 +759,15 @@ pub(crate) fn own_descriptor_atom(
     }
     if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
+        if slot.flags.is_accessor() {
+            let (getter, setter) = read_shaped_accessor(vm, slot.flags, value);
+            return Ok(Some(PropDesc::accessor(
+                getter,
+                setter,
+                slot.flags.contains(PropertyFlags::ENUMERABLE),
+                slot.flags.contains(PropertyFlags::CONFIGURABLE),
+            )));
+        }
         return Ok(Some(data_desc(value, slot.flags)));
     }
     Ok(synthetic_own_desc(vm, id, header, atom))
@@ -628,8 +780,10 @@ pub(crate) fn has_property_full(
     atom: Atom,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
+        return super::private_members::has_private(vm, value, atom);
     }
     let Some(mut current) = value.as_object() else {
+        if value.is_string() && atom == Atom::LENGTH {
             return Ok(true);
         }
         return Ok(false);

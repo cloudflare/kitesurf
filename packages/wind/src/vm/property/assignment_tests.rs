@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::vec::Vec;
+
 use crate::heap::SlabClass;
 use crate::host::{HostHandle, PropDesc};
 
@@ -14,6 +16,24 @@ fn eval_cases(cases: &[(&str, &str)]) {
             "{source}"
         );
     }
+}
+
+#[test]
+fn own_accessors_without_a_setter_refuse_writes() {
+    eval_cases(&[
+        (
+            "(function(){var o={get x(){return 1},get 0(){return 2}};o.x=3;o[0]=3;return [Reflect.set(o,'x',3),Reflect.set(o,0,3),o.x,o[0]].join('|')})()",
+            "false|false|1|2",
+        ),
+        (
+            "(function(){'use strict';var o={get x(){return 1},get 0(){return 2}},seen=[];for(var key of ['x',0])try{o[key]=3}catch(e){seen.push(e.name)}return seen.join('|')})()",
+            "TypeError|TypeError",
+        ),
+        (
+            "(function(){var hit=[],o={set x(v){hit.push(v)},set 0(v){hit.push(v)}};return [Reflect.set(o,'x',3),Reflect.set(o,0,4),hit].join('|')})()",
+            "true|true|3,4",
+        ),
+    ]);
 }
 
 #[test]
@@ -210,6 +230,17 @@ fn sparse_element_keys_visit_only_present_indices() {
     );
 }
 
+#[test]
+fn a_function_on_the_prototype_chain_protects_its_name() {
+    let source = "(() => { const heir = Object.create(function f() {}); heir.name = 'x'; \
+        const failed = (() => { 'use strict'; \
+            try { Object.create(function g() {}).length = 1 } catch (e) { return e.name } })(); \
+        return [heir.name, heir.hasOwnProperty('name'), failed].join() })()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("eval"),
+        "f,false,TypeError"
+    );
+}
 
 #[test]
 fn convert_to_dict_releases_overwritten_inline_properties() {

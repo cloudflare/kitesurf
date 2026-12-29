@@ -4,6 +4,8 @@
 
 //! Exception handler lookup, frame unwinding, and finally completion state.
 
+use alloc::string::String;
+
 use crate::builtins::number_ops::number_to_string;
 use crate::compiler::bytecode::{ChunkBody, ExceptionHandler};
 use crate::error::{ErrorKind, JsError, push_i64, push_u64};
@@ -12,6 +14,10 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ShapeId, Value};
 
+use super::frame::{
+    CallFrameCold, FRAME_HAS_COLD, FRAME_IS_ASYNC, FRAME_IS_INVOKE, NO_RESULT, PROMISE_EXEC_DST,
+    PendingCompletion,
+};
 use super::{OpResult, Vm};
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
@@ -40,6 +46,40 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
         ErrorKind::EvalError => vm.intrinsics.eval_error_proto,
         ErrorKind::AggregateError | ErrorKind::InternalError => vm.intrinsics.error_proto,
     };
+    let needs_name = matches!(
+        error.kind,
+        ErrorKind::AggregateError | ErrorKind::InternalError
+    );
+    let direct_msg = if !needs_name && !error.message.is_empty() {
+        let sid = vm.heap.strings.intern_str(&error.message);
+        vm.root_temp(Value::from_string(sid));
+        Some(sid)
+    } else {
+        None
+    };
+    if let Some(id) = proto
+        .and_then(|proto_id| crate::builtins::error::stack::alloc_error(vm, proto_id, direct_msg))
+    {
+        if needs_name {
+            let label = ERROR_LABELS[error.kind as usize];
+            let name_atom = vm.atoms.intern("name");
+            let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
+            vm.root_temp(name);
+            let _ = crate::builtins::object::define_data(vm, id, name_atom, name, HIDDEN);
+        }
+        if needs_name && !error.message.is_empty() {
+            let atom = vm.atoms.intern("message");
+            let text = error.message.clone();
+            let message = Value::from_string(vm.heap.strings.intern_str(&text));
+            vm.root_temp(message);
+            let _ = crate::builtins::object::define_data(vm, id, atom, message, HIDDEN);
+            if let Some(text) = message.as_string() {
+                crate::builtins::error::stack::set_message(vm, id, text);
+            }
+        }
+        vm.exit_roots(base);
+        return Value::from_object(id);
+    }
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::EMPTY;
     header.proto = proto;
@@ -48,6 +88,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
     vm.root_temp(value);
     crate::builtins::error::stack::capture(vm, id);
     // The prototype of the other kinds has their name.
+    if needs_name {
         let label = ERROR_LABELS[error.kind as usize];
         let name_atom = vm.atoms.intern("name");
         let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
@@ -70,6 +111,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
 
 fn find_handler(body: &ChunkBody, instruction_pc: u32) -> Option<ExceptionHandler> {
     let mut selected: Option<ExceptionHandler> = None;
+    for handler in body.handlers() {
         if instruction_pc < handler.try_start || instruction_pc >= handler.try_end {
             continue;
         }
@@ -120,6 +162,8 @@ pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> Option<u16> 
     };
     let index = id.raw();
     let frame = &mut vm.frames[frame_index];
+    frame.add_flags(FRAME_HAS_COLD);
+    frame.set_cold_idx(index);
     Some(index)
 }
 
@@ -144,6 +188,7 @@ pub(crate) fn take_pending_completion(
     if !frame.has_cold() {
         return None;
     }
+    let cold_idx = frame.cold_idx() as usize;
     vm.cold_frames
         .get_mut(cold_idx)
         .and_then(|cold| cold.pending_completion.take())
@@ -181,9 +226,11 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
         return propagate(vm, instruction_pc);
     }
     if error.span.is_none() {
+        let chunk = vm.frames.last().map(|frame| frame.chunk());
         error.span = chunk.and_then(|chunk| {
             vm.chunk_body(chunk)
                 .ok()
+                .and_then(|body| body.span_at(instruction_pc as usize))
         });
     }
     super::call::store_pc(vm, instruction_pc + 1);
@@ -200,7 +247,23 @@ pub(crate) fn throw(vm: &mut Vm, pc: u32, kind: ErrorKind, text: &'static str) -
     raise_error(vm, pc, crate::error::error(kind, text))
 }
 
+/// The value that a `catch` around the failed call would bind. It is no longer rooted by the
+/// VM afterwards, so callers root it before they allocate.
+pub(crate) fn caught_value(vm: &mut Vm, error: &JsError) -> Value {
+    match vm.take_thrown_value(error) {
+        Some(value) => value,
+        None => make_error_value(vm, error),
+    }
+}
+
+/// Makes native code throw `value` itself. The text is only seen if no caller looks for the
+/// value, and reading a better one from it could run a getter of the page.
+pub(crate) fn thrown_error(vm: &mut Vm, value: Value) -> JsError {
     let error = crate::error::error(ErrorKind::Error, "a rejected promise was passed on");
+    vm.record_thrown_value(error.clone(), value);
+    error
+}
+
 /// Throws an arbitrary JavaScript value at `instruction_pc`.
 pub(crate) fn raise_throw(vm: &mut Vm, instruction_pc: u32, value: Value) -> OpResult {
     if vm.is_terminated() {
@@ -212,12 +275,38 @@ pub(crate) fn raise_throw(vm: &mut Vm, instruction_pc: u32, value: Value) -> OpR
     propagate(vm, instruction_pc)
 }
 
+/// Throws `value` to a `catch` in the running function. That needs no record of the exception,
+/// which only matters while it passes other frames. Returns `false` for everything else.
+#[inline(never)]
+pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value) -> bool {
+    // A `finally` block ends by throwing `undefined`, to go on with what it interrupted.
     if value.is_undefined() || vm.is_terminated() {
+        return false;
+    }
+    let Some(index) = vm.frames.len().checked_sub(1) else {
+        return false;
+    };
+    let chunk = vm.chunks.get(vm.frames[index].chunk());
+    let handler = chunk
+        .and_then(|chunk| chunk.as_resident())
+        .and_then(|body| find_handler(body, instruction_pc))
+        .filter(|handler| !handler.is_finally);
+    let Some(handler) = handler else {
+        return false;
+    };
+    vm.clear_pending();
+    bind_catch(vm, index, handler.catch_reg, value);
+    vm.frames[index].set_pc(handler.handler_pc);
+    vm.heap.strings.seal_tail();
+    true
+}
+
 /// Unwinds pending exception state to the nearest handler or invoke boundary.
 pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
     if vm.is_terminated() {
         return unwind_terminated(vm);
     }
+    vm.heap.strings.seal_tail();
     let mut current_pc = instruction_pc;
     loop {
         let Some(frame_index) = vm.frames.len().checked_sub(1) else {
@@ -226,6 +315,7 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
         let frame = vm.frames[frame_index];
         let handler = vm
             .chunks
+            .get(frame.chunk())
             .and_then(|chunk| chunk.as_resident())
             .and_then(|body| find_handler(body, current_pc));
         if let Some(handler) = handler {
@@ -247,7 +337,14 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
                 bind_catch(vm, frame_index, handler.catch_reg, value);
                 vm.clear_pending();
             }
+            vm.frames[frame_index].set_pc(handler.handler_pc);
             return OpResult::Caught;
+        }
+        if frame.flags() & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) == FRAME_IS_ASYNC {
+            return reject_inline_async(vm, frame.ret_dst());
+        }
+        if frame.ret_dst() & PROMISE_EXEC_DST != 0 {
+            return reject_promise_exec(vm, frame.ret_dst());
         }
         if frame.is_invoke() {
             super::call::pop_frame_for_unwind(vm);
@@ -259,11 +356,50 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
             return OpResult::Unhandled;
         }
         let caller = vm.frames[vm.frames.len() - 1];
+        current_pc = caller.pc().saturating_sub(1);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn reject_inline_async(vm: &mut Vm, ret_dst: u16) -> OpResult {
+    let reason = exception_value(vm);
+    vm.clear_pending();
+    super::call::pop_frame_for_unwind(vm);
+    let promise = crate::builtins::promise::new_rejected_promise_deferred(vm, reason);
+    if let Some(caller) = vm.frames.last()
+        && ret_dst != NO_RESULT
+    {
+        let dst = caller.reg_base() as usize + usize::from(ret_dst);
+        if dst < vm.regs.len() {
+            vm.regs[dst] = Value::from_object(promise);
+        }
+    }
+    vm.pending_rejection = Some(promise);
+    OpResult::Caught
+}
+
+#[cold]
+#[inline(never)]
+fn reject_promise_exec(vm: &mut Vm, ret_dst: u16) -> OpResult {
+    let reason = exception_value(vm);
+    vm.clear_pending();
+    super::call::pop_frame_for_unwind(vm);
+    let Some(caller) = vm.frames.last() else {
+        return OpResult::Unhandled;
+    };
+    let slot = caller.reg_base() as usize + usize::from(ret_dst as u8);
+    if let Some(promise) = vm.regs.get(slot).copied().and_then(Value::as_object)
+        && crate::builtins::promise::reject_from_executor(vm, promise, reason)
+    {
+        vm.pending_rejection = Some(promise);
+    }
+    OpResult::Caught
 }
 
 fn bind_catch(vm: &mut Vm, frame_index: usize, catch_reg: u8, value: Value) {
     let frame = vm.frames[frame_index];
+    let index = frame.reg_base() as usize + catch_reg as usize;
     if index < vm.regs.len() {
         vm.regs[index] = value;
     }
@@ -567,7 +703,10 @@ pub(crate) fn upvalue_error(vm: &mut Vm, instr_pc: u32) -> OpResult {
     )
 }
 
+pub(crate) fn fuel_error() -> JsError {
     crate::error::error(ErrorKind::InternalError, super::FUEL_EXHAUSTED_MESSAGE)
+}
+
 pub(crate) fn fuel_exhausted(vm: &mut Vm, _instr_pc: u32) -> OpResult {
     let _ = vm.exhaust_fuel();
     unwind_terminated(vm)
@@ -583,6 +722,9 @@ pub(crate) fn pop_cold_frame(vm: &mut Vm, _frame_index: usize, has_cold: bool, c
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use super::{raise_error, thrown_to_error, OpResult, Vm};
     use crate::atom::Atom;
     use crate::error::{ErrorKind, JsError};
@@ -590,10 +732,48 @@ mod tests {
     use crate::host::{HostHandle, HostHooks};
     use crate::value::Value;
 
+    #[test]
+    fn a_function_can_catch_what_it_throws() {
+        let source = "const log = [];
+            function f(v) { try { throw v } catch (e) { log.push(e === v) } }
+            for (const v of [1, null, undefined, 'a', {}, NaN]) f(v);
+            function nested(v) {
+                try { try { throw v } finally { log.push('f') } } catch (e) { log.push(e) }
+                try { try { throw v } catch (e) { throw e + 1 } } catch (e) { log.push(e) }
+                try { for (const x of [v]) { throw x } } catch (e) { log.push(e) }
+                try { try { throw 1 } finally { throw 2 } } catch (e) { log.push(e) }
+            }
+            nested(5);
+            const outer = () => { throw 'out' };
+            try { outer() } catch (e) { log.push(e) }
+            const got = []; for (let i = 0; i < 3; i++) { try { throw i } catch (e) { got.push(() => e) } }
+            log.push(got.map((g) => g()).join('-')); log.join()";
+        assert_eq!(
+            eval_fresh(source).expect("eval"),
+            "true,true,true,true,true,false,f,5,6,5,2,out,0-1-2"
+        );
+    }
+
+    /// The instruction for those errors is the one that throws a value.
+    #[test]
+    fn a_function_can_catch_the_errors_of_its_own_code() {
+        let source = "const log = [];
+            const note = (e) => log.push(e instanceof Error ? e.name : typeof e);
+            function f(v) {
+                const c = 5;
+                try { c = 6 } catch (e) { note(e) }
+                try { var { a } = v } catch (e) { note(e) }
+                try { early; let early = 1 } catch (e) { note(e) }
+                try { for (const x of 7) ; } catch (e) { note(e) }
+            }
+            f(null); f(undefined); log.join()";
+        let errors = "TypeError,TypeError,ReferenceError,TypeError";
         assert_eq!(
             eval_fresh(source).expect("eval"),
             format!("{errors},{errors}")
         );
+    }
+
     struct HostErrorHost;
 
     impl HostHooks<Vm> for HostErrorHost {
@@ -701,5 +881,55 @@ mod tests {
             "span {span:?} points into the failing statement"
         );
         assert!(span.end > span.start);
+    }
+
+    #[test]
+    fn eval_source_named_owned_preserves_span_over_64kib_without_functions() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let pad = "// filler line for lone-source threshold\n".repeat(1700);
+        let source = format!("{pad}null.x;");
+        let error = realm
+            .vm
+            .eval_source_named_owned(
+                &mut crate::DefaultHost,
+                source,
+                Some("https://example.test/large.js"),
+            )
+            .expect_err("type error");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        let span = error.span.expect("span");
+        assert_eq!(span.start, pad.len() as u32);
+        assert!(span.end > span.start);
+    }
+
+    #[test]
+    fn eval_source_named_owned_reuses_exact_string_buffer() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let mut source = String::from("function keep() { return 42; }\nkeep();");
+        source.shrink_to_fit();
+        let input_ptr = source.as_ptr();
+        let before = realm.vm.chunks.len();
+        let val = realm
+            .vm
+            .eval_source_named_owned(
+                &mut crate::DefaultHost,
+                source,
+                Some("https://example.test/reuse.js"),
+            )
+            .expect("eval");
+        assert_eq!(val.as_i32(), Some(42));
+        let mut reused = false;
+        for index in before..realm.vm.chunks.len() {
+            let id =
+                crate::value::ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
+            if realm
+                .vm
+                .chunk_script_source(id)
+                .is_some_and(|text| text.as_ptr() == input_ptr)
+            {
+                reused = true;
+            }
+        }
+        assert!(reused);
     }
 }

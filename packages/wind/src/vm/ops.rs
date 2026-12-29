@@ -12,16 +12,29 @@ use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, Heap, ObjectKind};
 use crate::host::HostHooks;
+use crate::value::{ObjectId, StringId, Value};
 
 use super::{OpResult, Vm, exception, property};
+pub(crate) use super::string_key::{find_string_atom, string_to_atom};
+
+#[path = "to_primitive_fast.rs"]
+mod to_primitive_fast;
+pub(crate) use to_primitive_fast::{
+    date_time_number_fast, number_or_date_pair, to_primitive_object_fast,
+};
 
 use crate::bigint::BigInt;
+use core::cmp::Ordering;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Res<T> = Result<T, JsError>;
 type Cmp = Res<Option<bool>>;
 type OpRes<T> = Result<T, OpResult>;
 type Hint = PrimitiveHint;
+type Pair = (Value, Value);
 type Op = OpResult;
 
 /// Returns the boolean coercion of `value`.
@@ -30,6 +43,7 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
     if value.is_bool() {
         return value.to_bits() == Value::TRUE.to_bits();
     }
+    if value.is_detectable_object() {
         return true;
     }
     if value.is_nullish() {
@@ -48,6 +62,7 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
     if let Some(id) = value.as_bigint() {
         return bigint_is_truthy(vm, id);
     }
+    !value.is_undetectable()
 }
 
 #[cold]
@@ -84,6 +99,11 @@ fn to_primitive(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Va
     if !value.is_object() {
         return Ok(value);
     }
+    if let Some(prim) =
+        to_primitive_fast::to_primitive_object_fast(vm, value, hint == PrimitiveHint::Number)
+    {
+        return Ok(prim);
+    }
     let base = vm.enter_roots();
     vm.root_temp(value);
     let result = to_primitive_object(vm, host, value, hint);
@@ -91,6 +111,8 @@ fn to_primitive(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Va
     result
 }
 
+#[cold]
+#[inline(never)]
 fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Value> {
     let exotic_key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
     let exotic = property::get_property(vm, host, value, exotic_key)?;
@@ -109,8 +131,11 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
         return Err(type_error("Cannot convert object to primitive value"));
     }
     let order = if hint == PrimitiveHint::String {
+        [Atom::TO_STRING, Atom::VALUE_OF]
     } else {
+        [Atom::VALUE_OF, Atom::TO_STRING]
     };
+    for atom in order {
         let method = property::get_property(vm, host, value, atom)?;
         if is_callable(vm, method) {
             let result = vm.call_value(method, value, &[], host)?;
@@ -122,12 +147,35 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
     Err(type_error("Cannot convert object to primitive value"))
 }
 
+/// Converts both operands left to right. `right` is rooted first because the left's valueOf
+/// can overwrite the only register that still held it.
 #[cold]
 #[inline(never)]
 fn convert_operands(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    hint: Hint,
+    numeric: bool,
+) -> Res<Pair> {
+    vm.with_root(right, |vm| {
+        let left = to_primitive(vm, host, left, hint)?;
+        // ToNumeric rejects a left Symbol before the right operand converts. `+` and the
+        // relational operators convert both operands first.
+        if numeric && left.is_symbol() {
+            to_number(vm, host, left)?;
+        }
+        vm.root_temp(left);
+        Ok((left, to_primitive(vm, host, right, hint)?))
+    })
+}
+
 /// Converts `value` to an IEEE 754 number.
 pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     if value.is_object() {
+        return to_primitive_fast::date_time_number_fast(vm, value)
+            .map_or_else(|| crate::builtins::to_num(vm, host, value), Ok);
     }
     if value.is_f64() {
         return Ok(value.as_f64_unchecked());
@@ -149,6 +197,7 @@ pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
         return Ok(f64::NAN);
     }
     if let Some(id) = value.as_string() {
+        let strings = &vm.heap.strings;
         return strings.try_with_text(id, number_ops::string_to_number);
     }
     if value.is_symbol() {
@@ -190,6 +239,8 @@ pub(crate) fn to_int32_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R
 
 /// Converts `value` to a string value, interning the result.
 pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<Value> {
+    if let Some(id) = vm.heap.strings.primitive_text(value) {
+        return Ok(Value::from_string(id));
     }
     if value.is_object() {
         let id = crate::builtins::to_str(vm, host, value)?;
@@ -212,14 +263,38 @@ pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Valu
     Err(type_error("cannot convert an object value to a string"))
 }
 
+pub(crate) fn to_property_key(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Value> {
+    if key.is_string() || key.is_symbol() {
+        return Ok(key);
+    }
+    let key = to_primitive(vm, host, key, Hint::String)?;
+    if key.is_symbol() {
+        return Ok(key);
+    }
+    to_string_value_with_host(vm, host, key)
+}
+
+/// Applies `ToPrimitive(Default)` then `ToString` for string-addition chains.
+/// Preserves `valueOf`-first coercion and throws TypeError on symbols.
+pub(crate) fn to_add_string(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<Value> {
+    let prim = to_primitive(vm, host, value, Hint::Default)?;
+    to_string_value_with_host(vm, host, prim)
 }
 
 pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom> {
+    if let Some(id) = key.as_string() {
+        return Ok(string_to_atom(vm, id));
+    }
+    let key = to_property_key(vm, host, key)?;
     if let Some(symbol) = key.as_symbol() {
         return Ok(Atom::from_symbol(symbol));
     }
+    let Some(id) = key.as_string() else {
         return Err(type_error("property key is not a string or symbol"));
     };
+    Ok(string_to_atom(vm, id))
+}
+
 fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
     if left.to_bits() == right.to_bits() {
         if left.is_f64() {
@@ -233,6 +308,7 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
         return a == b;
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        return vm.heap.strings.same_text(a, b);
     }
     if left.is_bigint() && right.is_bigint() {
         return bigint_value(&vm.heap, left) == bigint_value(&vm.heap, right);
@@ -253,7 +329,12 @@ pub(crate) fn string_eq_checked(
     left: StringId,
     right: StringId,
 ) -> Result<bool, JsError> {
+    let (eq, min_len) = vm.heap.strings.same_text_with_work(left, right);
+    if let Some(equal) = eq {
+        return Ok(equal);
     }
+    if vm.fuel != u64::MAX {
+        vm.charge_work(u64::from(min_len))?;
     }
     Ok(vm.heap.strings.same_text(left, right))
 }
@@ -267,30 +348,57 @@ pub(crate) fn strict_eq_checked(vm: &mut Vm, left: Value, right: Value) -> Resul
     Ok(strict_eq(vm, left, right))
 }
 
+/// Orders two primitives, one a BigInt, by exact value: f64 rounding merges BigInts past 2^53.
+/// `None` is unordered: a NaN, or a string that StringToBigInt rejects.
+fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<Option<Ordering>> {
     let (big, other) = if left.is_bigint() {
+        (left, right)
     } else {
+        (right, left)
     };
     let invalid = || type_error("invalid BigInt operand");
+    let order = if let Some(id) = other.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         let parsed = bigint_ops::from_str_ecma_checked(vm, &text)?;
         let big = bigint_value(&vm.heap, big).ok_or_else(invalid)?;
         parsed.map(|parsed| big.cmp(&parsed))
     } else if let Some(other) = bigint_value(&vm.heap, other) {
         Some(bigint_value(&vm.heap, big).ok_or_else(invalid)?.cmp(other))
+    } else {
         let number = to_number(vm, host, other)?;
         bigint_ops::cmp_f64(bigint_value(&vm.heap, big).ok_or_else(invalid)?, number)
+    };
+    if left.is_bigint() {
+        return Ok(order);
     }
+    Ok(order.map(Ordering::reverse))
 }
 
 /// Loose equality (`==`).
+pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<bool> {
     if left.to_bits() == right.to_bits() {
+        return Ok(strict_eq(vm, left, right));
     }
+    if left.is_loosely_nullish() || right.is_loosely_nullish() {
+        return Ok(left.is_loosely_nullish() && right.is_loosely_nullish());
     }
+    if type_of(left) == type_of(right) {
         if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
             return string_eq_checked(vm, a, b);
         }
+        return Ok(strict_eq(vm, left, right));
     }
+    if left.is_object() || right.is_object() {
+        let (object, other) = if left.is_object() {
+            (left, right)
+        } else {
+            (right, left)
         };
+        let base = vm.enter_roots();
+        vm.root_temp(other);
+        let result = loose_eq_object(vm, host, object, other);
+        vm.exit_roots(base);
+        return result;
     }
     if let Some(flag) = left.as_bool() {
         let number = Value::from_number(if flag { 1.0 } else { 0.0 });
@@ -301,20 +409,36 @@ pub(crate) fn strict_eq_checked(vm: &mut Vm, left: Value, right: Value) -> Resul
         return loose_eq(vm, host, left, number);
     }
     if left.is_symbol() || right.is_symbol() {
+        return Ok(false);
     }
     if left.is_bigint() || right.is_bigint() {
+        let order = bigint_order(vm, host, left, right)?;
+        return Ok(order == Some(Ordering::Equal));
     }
     let (number, id) = if let Some(number) = left.as_f64() {
         let Some(id) = right.as_string() else {
+            return Ok(false);
         };
         (number, id)
     } else {
         let Some(number) = right.as_f64() else {
+            return Ok(false);
         };
         let Some(id) = left.as_string() else {
+            return Ok(false);
         };
         (number, id)
     };
+    let text = vm.heap.strings.with_text(id, number_ops::string_to_number);
+    Ok(number == text)
+}
+
+/// The caller roots `other`: user code in ToPrimitive can drop the register that held it.
+/// One conversion suffices, since distinct objects and nullish pairs were settled already.
+fn loose_eq_object(vm: &mut Vm, host: Host<'_>, object: Value, other: Value) -> Res<bool> {
+    let primitive = to_primitive(vm, host, object, PrimitiveHint::Default)?;
+    vm.root_temp(primitive);
+    loose_eq(vm, host, primitive, other)
 }
 
 /// Compares two values for `left < right`; returns `None` for unordered NaN.
@@ -323,6 +447,10 @@ pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) 
 }
 
 fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
+    if let Some(order) = super::bigint_fast::cmp_fast(&vm.heap, left, right) {
+        return Ok(Some(order.is_lt() || (inclusive && order.is_eq())));
+    }
+    let (left, right) = convert_operands(vm, host, left, right, PrimitiveHint::Number, false)?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         let order = if a == b {
             Ordering::Equal
@@ -342,6 +470,10 @@ fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusi
         return Err(type_error("cannot compare a Symbol value"));
     }
     if left.is_bigint() || right.is_bigint() {
+        let Some(order) = bigint_order(vm, host, left, right)? else {
+            return Ok(None);
+        };
+        return Ok(Some(order.is_lt() || (inclusive && order.is_eq())));
     }
     let a = to_number(vm, host, left)?;
     let b = to_number(vm, host, right)?;
@@ -368,7 +500,13 @@ fn primitive_pair(
     hint: Hint,
     pc: u32,
 ) -> OpRes<(Value, Value)> {
+    if Value::both_bigint(left, right) {
+        return Ok((left, right));
+    }
     super::call::store_pc(vm, pc + 1);
+    let numeric = hint == PrimitiveHint::Number;
+    convert_operands(vm, host, left, right, hint, numeric)
+        .map_err(|e| exception::raise_error(vm, pc, e))
 }
 
 fn number_arg(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> OpRes<f64> {
@@ -399,6 +537,13 @@ fn string_arg(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> OpRes<Strin
         .ok_or_else(|| exception::raise_error(vm, pc, type_error("invalid string operand")))
 }
 
+fn text_result(vm: &mut Vm, pc: u32, text: Res<StringId>) -> OpResult {
+    match text {
+        Ok(id) => OpResult::Value(Value::from_string(id)),
+        Err(error) => exception::raise_error(vm, pc, error),
+    }
+}
+
 fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
     exception::raise_error(
         vm,
@@ -409,6 +554,24 @@ fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
 
 /// Computes `left + right` for non-fast-path operands.
 pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::add(vm, left, right, pc);
+    }
+    if left.to_bits() == to_primitive_fast::EMPTY_STRING_BITS
+        || right.to_bits() == to_primitive_fast::EMPTY_STRING_BITS
+    {
+        let other = if left.to_bits() == to_primitive_fast::EMPTY_STRING_BITS {
+            right
+        } else {
+            left
+        };
+        if let Some(value) = to_primitive_fast::add_with_empty(vm, other) {
+            return OpResult::Value(value);
+        }
+    }
+    if let Some(text) = vm.heap.strings.add_primitives(left, right) {
+        return text_result(vm, pc, text);
+    }
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Default, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
@@ -422,8 +585,11 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
             Ok(id) => id,
             Err(result) => return result,
         };
+        let text = vm.heap.strings.concat(a, b);
+        return text_result(vm, pc, text);
     }
     if left.is_bigint() || right.is_bigint() {
+        return super::bigint_fast::add_checked(vm, left, right, pc);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -480,19 +646,74 @@ fn binary_numeric_slow(
     OpResult::Value(Value::from_number(value))
 }
 
+#[inline(never)]
 pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::sub(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Sub)
 }
 
+#[inline(never)]
+pub(crate) fn add_imm_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    op: Opcode,
+    source: Value,
+    imm: i32,
+    pc: u32,
+) -> Op {
+    if matches!(op, Opcode::UpdateNumeric | Opcode::UpdateNumericJmp) {
+        return super::bigint_fast::update_or_sub_slow(vm, host, source, imm, pc);
+    }
+    add_slow(vm, host, source, Value::from_i32(imm), pc)
+}
+
+pub(crate) fn numeric_sub_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> Op {
+    if left.is_bigint() {
+        return super::bigint_fast::sub_i32(vm, left, right, pc);
+    }
+    let left = match primitive_arg(vm, host, left, PrimitiveHint::Number, pc) {
+        Ok(value) => value,
+        Err(result) => return result,
+    };
+    if left.is_bigint() {
+        return super::bigint_fast::sub_i32(vm, left, right, pc);
+    }
+    let (a, b) = match number_pair(vm, host, left, right, pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
+    };
+    OpResult::Value(Value::from_number(a - b))
+}
+
+#[inline(never)]
 pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::mul(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mul)
 }
 
+#[inline(never)]
 pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::div(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Div)
 }
 
+#[inline(never)]
 pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::rem(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mod)
 }
 
@@ -545,6 +766,7 @@ pub(crate) fn bitwise_slow(
     OpResult::Value(Value::from_i32(result))
 }
 
+#[inline(never)]
 pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op {
     let value = match primitive_arg(vm, host, value, PrimitiveHint::Number, pc) {
         Ok(value) => value,
@@ -584,12 +806,20 @@ pub(crate) fn le_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc
     }
 }
 
+// Reversing the operands would reverse valueOf calls. Negate only an ordered
+// result: NaN and invalid BigInt strings make both directions false.
 pub(crate) fn gt_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    match less_equal(vm, host, left, right) {
+        Ok(Some(false)) => OpResult::Value(Value::TRUE),
+        Ok(_) => OpResult::Value(Value::FALSE),
         Err(error) => exception::raise_error(vm, pc, error),
     }
 }
 
 pub(crate) fn ge_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    match less_than(vm, host, left, right) {
+        Ok(Some(false)) => OpResult::Value(Value::TRUE),
+        Ok(_) => OpResult::Value(Value::FALSE),
         Err(error) => exception::raise_error(vm, pc, error),
     }
 }
@@ -605,6 +835,8 @@ pub(crate) fn instance_of(
     left: Value,
     right: Value,
 ) -> Result<bool, JsError> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::SlowInstanceOf);
     let base = vm.enter_roots();
     vm.root_temp(left);
     vm.root_temp(right);
@@ -672,21 +904,92 @@ fn prototype_of(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> Result<Option<Obje
 }
 
 pub(crate) fn typeof_value(vm: &mut Vm, value: Value) -> Value {
+    let index = type_of_value(vm, value);
+    type_name(vm, index)
 }
 
+/// Kept inlined into `run_u32` as `wasm-opt` did before `run_u32_slow` added a second caller.
+/// Inlining lets the `cells` load fold to a constant `.bss` address without a call clobber.
+#[inline(always)]
+pub(super) fn has_type(vm: &Vm, value: Value, index: u16) -> bool {
+    type_of_value(vm, value) == usize::from(index)
+}
+
+#[inline(always)]
+pub(super) fn type_of_value(vm: &Vm, value: Value) -> usize {
+    let Some(id) = value.as_object().filter(|_| value.is_detectable_object()) else {
+        return type_index(value);
+    };
+    let (kind, _, flags) = vm.heap.callee_words(id);
+    match kind {
+        ObjectKind::Closure | ObjectKind::NativeFn => FUNCTION_TYPE,
+        ObjectKind::Host | ObjectKind::Proxy => host_type(flags),
+        _ => OBJECT_TYPE,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn host_type(flags: u16) -> usize {
+    if flags & FLAG_CALLABLE != 0 {
+        FUNCTION_TYPE
+    } else {
+        OBJECT_TYPE
+    }
+}
+
+/// Scripts compare the type of a value far more often than they keep it, so every result is
+/// the same string instead of a new one, and most comparisons see equal ids.
+fn type_name(vm: &mut Vm, index: usize) -> Value {
+    if let Some(value) = vm.type_names[index] {
+        return value;
+    }
+    let text: Vec<u16> = TYPE_NAMES[index].encode_utf16().collect();
+    let value = Value::from_string(vm.heap.strings.literal(&text));
+    vm.type_names[index] = Some(value);
+    value
+}
+
+pub(crate) const TYPE_NAMES: [&str; 8] = [
+    "undefined",
+    "object",
+    "boolean",
+    "number",
+    "string",
+    "symbol",
+    "bigint",
+    "function",
+];
+const OBJECT_TYPE: usize = 1;
+const FUNCTION_TYPE: usize = 7;
+
 pub(crate) fn type_of(value: Value) -> &'static str {
+    TYPE_NAMES[type_index(value)]
+}
+
+fn type_index(value: Value) -> usize {
     if value.is_undefined() {
+        return 0;
     }
     if value.is_bool() {
+        return 2;
     }
     if value.is_number() {
+        return 3;
     }
     if value.is_string() {
+        return 4;
     }
     if value.is_symbol() {
+        return 5;
     }
     if value.is_bigint() {
+        return 6;
     }
+    if value.is_undetectable() {
+        return 0;
+    }
+    OBJECT_TYPE
 }
 
 #[cfg(test)]

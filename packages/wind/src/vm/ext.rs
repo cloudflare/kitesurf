@@ -7,11 +7,16 @@
 //! runs the rest of what finishes inside the running frame, and the cold family helpers below
 //! run everything that allocates a root scope, calls the host or throws.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
 use crate::builtins::describe::value_text;
 use crate::compiler::bytecode::{DEFINE_FUNCTION_NAME, ExtOp, KnownError};
 use crate::error::{ErrorKind, JsError};
+use crate::heap::{FLAG_IS_PROTO, ObjectKind, PromiseState};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, Value};
@@ -24,8 +29,16 @@ use super::{
 };
 
 mod call_spread;
+pub(super) use call_spread::dispatch_window;
+pub(super) mod data_script;
 mod define;
+mod globals;
+mod iteration;
+pub(super) use globals::{read_global, write_global};
+use iteration::{iterator_op, unpack_array_op, yield_op};
 mod fast;
+mod helpers;
+pub(super) use helpers::{await_value, holder_array_values, set_proto, template_object};
 
 #[path = "direct_eval.rs"]
 mod direct_eval;
@@ -36,8 +49,12 @@ mod global_declarations;
 #[path = "with_env.rs"]
 mod with_env;
 
+pub(super) use with_env::skip_empty_scope_step;
+
+use define::{define_accessor_prop, define_class, define_computed_prop, define_data_prop};
 
 pub(super) use direct_eval::{
+    GlobalLookup, clear_global_identifier, is_global_object, sync_global_write,
 };
 pub(crate) use direct_eval::{indirect_eval, sync_global_definition};
 pub(crate) use global_declarations::define_on_window;
@@ -107,9 +124,11 @@ fn put_bool(vm: &mut Vm, base: usize, reg: u8, value: bool) -> ExtOutcome {
     put(vm, base, reg, bool_value(value))
 }
 fn top_chunk(vm: &Vm) -> Option<ChunkId> {
+    vm.frames.last().map(|frame| frame.chunk())
 }
 fn chunk_atom(vm: &mut Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
     let body = vm.chunk_body(chunk)?;
+    body.atoms()
         .get(usize::from(index))
         .copied()
         .ok_or_else(|| crate::error::error(ErrorKind::InternalError, "atom index out of range"))
@@ -149,6 +168,10 @@ fn top_frame_or_unhandled(vm: &Vm) -> Step<crate::vm::frame::CallFrame> {
 }
 
 /// What `exec` returns when the frames have changed, and when the loop has to end. No jump is
+/// as long as either.
+pub(super) const MOVED: i32 = i32::MIN;
+pub(super) const UNHANDLED: i32 = i32::MAX;
+
 /// Runs one extended instruction the interpreter loop did not take itself. Returns the distance
 /// to the next instruction, or `MOVED`/`UNHANDLED`. `pin` is passed by value so nothing here
 /// leaves a register address in memory.
@@ -162,7 +185,16 @@ pub(crate) fn exec(
     payload: u32,
 ) -> i32 {
     let op_byte = (header >> 8) as u8;
+    if let Some(step) = fast::fast_step(vm, pin, op_byte, header, payload, instr_pc) {
+        return step;
+    }
+    let args = ExtArgs {
+        arg0: (header >> 16) as u16,
+        payload,
+    };
     let mut pc = instr_pc + 2;
+    let base = vm.top_reg_base();
+    let outcome = cold_step(vm, host, op_byte, args, instr_pc, &mut pc, base);
     distance(pc, instr_pc, outcome)
 }
 
@@ -182,11 +214,19 @@ fn distance(pc: u32, instr_pc: u32, outcome: ExtOutcome) -> i32 {
 fn cold_step(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
+    op_byte: u8,
     args: ExtArgs,
     instr_pc: u32,
     pc: &mut u32,
     base: usize,
 ) -> ExtOutcome {
+    let Some(op) = decode_extop(op_byte) else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            crate::error::error(ErrorKind::InternalError, "unknown ext opcode"),
+        );
+    };
     if op == ExtOp::Yield {
         let source = base + usize::from(args.b0());
         if let Some(outcome) = iter::yield_plain(vm, source, args.arg0, instr_pc) {
@@ -196,13 +236,31 @@ fn cold_step(
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
     }
     if op == ExtOp::Await && iter::is_async_fn_frame(vm) {
+        super::call::store_pc(vm, *pc);
+        return iter::await_in_async_fn(
+            vm,
+            host,
+            base,
+            args.b0(),
+            args.reg0(),
             (args.payload >> 8) as u8,
+            instr_pc,
+        );
+    }
     super::call::store_pc(vm, *pc);
     if op == ExtOp::IterStep {
+        return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
+    }
     if op == ExtOp::AsyncIterStep {
         return iter::async_iter_step_op(vm, host, args.arg0, args.payload, instr_pc);
+    }
+    // With a payload it makes the error itself, and the register only holds what that is about.
     if op == ExtOp::Throw
         && args.payload == 0
+        && exception::throw_to_own_catch(vm, instr_pc, read_reg(vm, base, args.reg0()))
+    {
+        return ExtOutcome::Caught;
+    }
     let base_roots = vm.enter_roots();
     let outcome = run_ext_step(vm, host, op, args, instr_pc, pc, base);
     vm.exit_roots(base_roots);
@@ -210,6 +268,8 @@ fn cold_step(
 }
 
 /// Stays out of `exec`, which would otherwise set up this large frame even for the few
+/// instructions that it handles itself.
+#[inline(never)]
 fn run_ext_step(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -223,6 +283,7 @@ fn run_ext_step(
         ExtOp::Nop
         | ExtOp::Debugger
         | ExtOp::Pow
+        | ExtOp::MulMod
         | ExtOp::BitNot
         | ExtOp::Pos
         | ExtOp::TypeOf
@@ -239,6 +300,10 @@ fn run_ext_step(
         | ExtOp::JmpIfNullish
         | ExtOp::JmpIfNotNullish
         | ExtOp::ToPropertyKey
+        | ExtOp::ToAddPrim
+        | ExtOp::ToObject
+        | ExtOp::AppendLocal
+        | ExtOp::SealTail => run_family(vm, instr_pc, run_ops, host, op, args, pc, base),
         ExtOp::DeleteProp
         | ExtOp::DeleteElem
         | ExtOp::DefineDataProp
@@ -268,6 +333,7 @@ fn run_ext_step(
         ExtOp::NewClosure
         | ExtOp::CloseUpvals
         | ExtOp::CreateClass
+        | ExtOp::DefineClass
         | ExtOp::SetHomeObject
         | ExtOp::CreatePrivateKey
         | ExtOp::GetPrivateKey
@@ -283,6 +349,9 @@ fn run_ext_step(
         | ExtOp::IterStep
         | ExtOp::IterSkipClose
         | ExtOp::IterStepPair
+        | ExtOp::AsyncIterOpen
+        | ExtOp::AsyncIterStep
+        | ExtOp::UnpackArray
         | ExtOp::Yield
         | ExtOp::YieldStar
         | ExtOp::Await => run_family(vm, instr_pc, run_iter, host, op, args, pc, base),
@@ -290,6 +359,7 @@ fn run_ext_step(
         | ExtOp::ConstructSpread
         | ExtOp::NewArray
         | ExtOp::NewArrayWithSpread
+        | ExtOp::NewConstArray
         | ExtOp::NewRegExp
         | ExtOp::LoadConstWide
         | ExtOp::NewRegExpRegs
@@ -299,6 +369,7 @@ fn run_ext_step(
         | ExtOp::CreateArguments
         | ExtOp::RestParams
         | ExtOp::TemplateConcat
+        | ExtOp::AddJoin
         | ExtOp::GetTemplate
         | ExtOp::GetWideLocal
         | ExtOp::SetWideLocal => run_family(vm, instr_pc, run_args, host, op, args, pc, base),
@@ -360,6 +431,24 @@ fn run_ops(
         ExtOp::Pow => {
             let (left, right) = read_pair(vm, base, args);
             let result = ops::pow_slow(vm, host, left, right, instr_pc);
+            Ok(apply_result(vm, result, base, reg))
+        }
+        ExtOp::MulMod => {
+            let a = read_reg(vm, base, args.b0());
+            let b = read_reg(vm, base, args.b1());
+            let m = read_reg(vm, base, args.b2());
+            let result = super::bigint_fast::mul_mod(vm, host, a, b, m, args.b3() != 0, instr_pc);
+            Ok(apply_result(vm, result, base, reg))
+        }
+        ExtOp::SealTail => {
+            vm.heap.strings.seal_tail();
+            Ok(ExtOutcome::Continue)
+        }
+        ExtOp::AppendLocal => {
+            let left = read_reg(vm, base, reg);
+            let right = read_reg(vm, base, args.b0());
+            vm.heap.strings.seal_tail();
+            let result = ops::add_slow(vm, host, left, right, instr_pc);
             Ok(apply_result(vm, result, base, reg))
         }
         ExtOp::BitNot => {
@@ -427,6 +516,13 @@ fn run_ops(
             };
             if let Some(found) = super::keyed::has(vm, id, key) {
                 return Ok(put_bool(vm, base, reg, found));
+            }
+            if vm.heap.kind_of(id) == ObjectKind::Proxy {
+                vm.safe_point(host);
+                if let Some(result) = super::call::enter_has(vm, target, key, instr_pc) {
+                    return Ok(apply_result(vm, result, base, reg));
+                }
+            }
             let result = vm.with_root(target, |vm| {
                 let atom = ops::value_to_atom(vm, host, key)?;
                 property_cold::has_property_full(vm, host, target, atom)
@@ -466,7 +562,17 @@ fn run_ops(
         }
         ExtOp::ToPropertyKey => {
             let value = read_reg(vm, base, args.b0());
+            let key = if args.b1() != 0 {
+                ops::to_string_value_with_host(vm, host, value)?
+            } else {
+                ops::to_property_key(vm, host, value)?
+            };
             Ok(put(vm, base, reg, key))
+        }
+        ExtOp::ToAddPrim => {
+            let value = read_reg(vm, base, args.b0());
+            let text = ops::to_add_string(vm, host, value)?;
+            Ok(put(vm, base, reg, text))
         }
         ExtOp::ToObject => {
             let value = read_reg(vm, base, args.b0());
@@ -494,8 +600,11 @@ fn run_property(
             let atom = atom_or_unhandled(vm, (args.payload >> 8) as u16)?;
             let target = read_reg(vm, base, args.b0());
             let global = is_global_object(vm, target);
+            let deleted = if super::keyed::delete_named(vm, target, atom) {
                 true
+            } else {
                 property::delete_property(vm, host, target, atom)?
+            };
             Ok(delete_result(vm, deleted, global, atom, base, reg))
         }
         ExtOp::DeleteElem => {
@@ -520,8 +629,24 @@ fn run_property(
             Ok(put_bool(vm, base, reg, result))
         }
         ExtOp::CopyDataProps => {
+            let mode = (args.arg0 >> 8) as u8;
             let source = read_reg(vm, base, args.b0());
             let excluded = (args.b1() != 0).then(|| read_reg(vm, base, args.b1()));
+            if mode != 0 {
+                let class = crate::heap::SlabClass::from_u8(mode - 1)
+                    .unwrap_or(crate::heap::SlabClass::Class2);
+                let roots = vm.enter_roots();
+                vm.root_temp(source);
+                let new_obj =
+                    Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
+                vm.root_temp(new_obj);
+                let res = property::copy_data_properties(vm, host, new_obj, source, excluded);
+                vm.exit_roots(roots);
+                res?;
+                write_reg(vm, base, reg, new_obj);
+                return Ok(ExtOutcome::Continue);
+            }
+            let dest = read_reg(vm, base, reg);
             property::copy_data_properties(vm, host, dest, source, excluded)?;
             Ok(ExtOutcome::Continue)
         }
@@ -556,6 +681,7 @@ fn run_scope(
     op: ExtOp,
     args: ExtArgs,
     instr_pc: u32,
+    pc: &mut u32,
     base: usize,
 ) -> Step {
     let reg = args.reg0();
@@ -576,6 +702,8 @@ fn run_scope(
                         direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)
                     }
                 });
+            // A lexical declaration can take over a name that was a property until then.
+            vm.forget_place(atom);
             declared?;
             Ok(ExtOutcome::Continue)
         }
@@ -597,6 +725,7 @@ fn run_scope(
         | ExtOp::ScopeThis
         | ExtOp::ScopeDelete
         | ExtOp::GlobalDelete
+        | ExtOp::VariableScope => with_env::scope_op(vm, host, base, op, args, instr_pc, pc),
         ExtOp::GetImportMeta => {
             let error =
                 crate::error::error(ErrorKind::InternalError, "import.meta is not supported yet");
@@ -627,6 +756,7 @@ fn run_class(
         }
         ExtOp::CloseUpvals => {
             let frame = top_frame_or_unhandled(vm)?;
+            upvalue::close_scope_upvalues(vm, frame.reg_base(), reg, args.payload);
             Ok(ExtOutcome::Continue)
         }
         ExtOp::CreateClass => {
@@ -634,8 +764,16 @@ fn run_class(
             super::call::create_class(vm, host, base, reg, args.atom16(), heritage, instr_pc)?;
             Ok(ExtOutcome::Continue)
         }
+        ExtOp::DefineClass => {
+            let heritage = (args.payload >> 16) as u16;
+            define_class(vm, host, base, reg, args.atom16(), heritage)?;
+            Ok(ExtOutcome::Continue)
+        }
+        ExtOp::SetHomeObject => {
+            let home = read_reg(vm, base, args.b0());
             upvalue::set_closure_home(vm, read_reg(vm, base, reg), home);
             Ok(ExtOutcome::Continue)
+        }
         ExtOp::CreatePrivateKey
         | ExtOp::GetPrivateKey
         | ExtOp::SetPrivateKey
@@ -651,7 +789,14 @@ fn run_class(
             } else {
                 iter::collect_window_values(vm, base, args.b0(), args.b1())
             };
+            let new_target = read_reg(vm, base, args.b3());
+            let captured = super::super_construct::Captured::new(args.arg0 >> 8, new_target);
             let value = super::super_construct::super_construct(
+                vm,
+                host,
+                frame.closure(),
+                &values,
+                captured,
             )?;
             Ok(put(vm, base, reg, value))
         }
@@ -661,6 +806,7 @@ fn run_class(
                 .frames
                 .last()
                 .copied()
+                .map_or(Value::UNDEFINED, |frame| vm.new_target_of(&frame));
             Ok(put(vm, base, reg, value))
         }
         _ => unhandled(),
@@ -680,6 +826,10 @@ fn run_iter(
 ) -> Step {
     let reg = args.reg0();
     match op {
+        ExtOp::ForInStart => {
+            let source = read_reg(vm, base, args.b0());
+            iter::for_in_start_register(vm, host, source, base + usize::from(reg), instr_pc)?;
+            Ok(ExtOutcome::Continue)
         }
         ExtOp::ForInNext => {
             let site = iter::IterSite {
@@ -695,6 +845,8 @@ fn run_iter(
         ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose | ExtOp::IterStepPair => {
             Ok(iterator_op(vm, host, op, args, instr_pc, pc, base))
         }
+        ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep => Ok(ExtOutcome::Continue),
+        ExtOp::UnpackArray => Ok(unpack_array_op(vm, host, args, instr_pc, pc, base)),
         ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {
             Ok(yield_op(vm, host, op, args, instr_pc, base))
         }
@@ -726,8 +878,22 @@ fn run_args(
             };
             Ok(put(vm, base, reg, value))
         }
+        ExtOp::NewConstArray => {
+            let chunk = chunk_or_unhandled(vm)?;
+            let value = iter::array_from_const(vm, chunk, args.payload as usize)?;
+            Ok(put(vm, base, reg, value))
+        }
         ExtOp::NewRegExp => {
             let chunk = chunk_or_unhandled(vm)?;
+            Ok(super::wide_ops::new_regexp_cold(
+                vm,
+                host,
+                chunk,
+                base,
+                args.arg0,
+                args.payload,
+                instr_pc,
+            )?)
         }
         ExtOp::LoadConstWide | ExtOp::NewRegExpRegs => {
             if op == ExtOp::LoadConstWide {
@@ -737,9 +903,17 @@ fn run_args(
             }
             Ok(ExtOutcome::Continue)
         }
+        ExtOp::GetArgumentsLength => {
+            let result =
+                super::arguments::get_length(vm, host, base, args.arg0, args.payload, instr_pc);
+            Ok(apply_result(vm, result, base, reg))
+        }
+        ExtOp::GetArgument => {
+            let list_reg = (args.arg0 >> 8) as u8;
             let result =
                 super::arguments::get_element(vm, host, base, list_reg, args.payload, instr_pc);
             Ok(apply_result(vm, result, base, reg))
+        }
         ExtOp::DynamicImport => {
             let spec = read_reg(vm, base, args.b0());
             let opts = if args.b1() > 1 {
@@ -758,16 +932,29 @@ fn run_args(
         }
         ExtOp::RestParams => {
             let frame = top_frame_or_unhandled(vm)?;
+            let argc = usize::from(frame.argc());
+            let value = if args.payload & (1 << 31) != 0 {
                 let leading = (args.payload & 0xFF) as usize;
+                let arguments = read_reg(vm, base, (args.payload >> 8) as u8);
+                let values = arguments.as_object().map_or_else(Vec::new, |arguments_id| {
                     (leading..argc)
                         .map(|index| crate::builtins::array_get(vm, arguments_id, index as u32))
                         .collect()
+                });
+                iter::array_from_values(vm, &values)
             } else {
+                let end = base + 1 + argc;
+                let start = base + 1 + args.payload as usize;
+                iter::array_from_registers(vm, start.min(end)..end)
             };
             Ok(put(vm, base, reg, value))
         }
         ExtOp::TemplateConcat => {
             let value = iter::template_concat_window(vm, host, base, args.b0(), args.b1())?;
+            Ok(put(vm, base, reg, value))
+        }
+        ExtOp::AddJoin => {
+            let value = iter::add_join_window(vm, host, base, args.b0(), args.b1())?;
             Ok(put(vm, base, reg, value))
         }
         ExtOp::GetTemplate => {
@@ -790,6 +977,8 @@ fn run_args(
             vm.exit_roots(roots);
             let id = built?;
             let value = Value::from_object(id);
+            if let Some(body) = vm.chunks.get_mut(chunk).and_then(|e| e.as_verified_mut()) {
+                body.cache_template_const(first, value);
             }
             vm.chunks.renew_constants(chunk);
             Ok(put(vm, base, reg, value))

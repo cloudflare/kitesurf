@@ -6,6 +6,7 @@
 
 use super::gen_impl::*;
 use super::*;
+use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_AWAITING, GEN_FLAG_YIELDSTAR, GEN_PHASE_SHIFT};
 
 /// What an async delegation is waiting for while the generator is suspended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,6 +20,7 @@ pub(super) enum DelegatePhase {
 }
 
 impl DelegatePhase {
+    pub(super) fn code(self) -> u8 {
         match self {
             Self::None => 0,
             Self::NextResult => 2,
@@ -29,6 +31,7 @@ impl DelegatePhase {
         }
     }
 
+    pub(super) fn from_code(code: u8) -> Self {
         match code {
             2 => Self::NextResult,
             3 => Self::ReturnResult,
@@ -146,13 +149,24 @@ pub(super) fn suspend_await(
     phase: DelegatePhase,
     value: Value,
 ) -> Result<Result<Value, Value>, JsError> {
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        data.state = GeneratorState::SuspendedYield;
+        data.flags = (data.flags & GEN_FLAG_ASYNC)
+            | (phase.code() << GEN_PHASE_SHIFT)
+            | GEN_FLAG_AWAITING
+            | GEN_FLAG_YIELDSTAR;
+        data.extra_mut().yielded = value;
+    }
+    Ok(Ok(Value::UNDEFINED))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inject_error(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     gen_id: ObjectId,
     payload: u32,
+    body: GenBody,
     meta: GenMeta,
     error: StepError,
 ) -> Result<Result<Value, Value>, JsError> {
@@ -161,6 +175,7 @@ fn inject_error(
         host,
         gen_id,
         payload,
+        body,
         meta,
         None,
         Some(error),
@@ -169,11 +184,13 @@ fn inject_error(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resume_with_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     gen_id: ObjectId,
     payload: u32,
+    body: GenBody,
     meta: GenMeta,
     value: Value,
 ) -> Result<Result<Value, Value>, JsError> {
@@ -182,6 +199,7 @@ fn resume_with_value(
         host,
         gen_id,
         payload,
+        body,
         meta,
         Some(value),
         None,
@@ -190,18 +208,22 @@ fn resume_with_value(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_return(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     gen_id: ObjectId,
     payload: u32,
+    body: GenBody,
     mut meta: GenMeta,
     value: Value,
 ) -> Result<Result<Value, Value>, JsError> {
     if meta.reg & YIELD_RETURN_PATH == 0 {
         complete_generator(vm, payload);
+        return Ok(Ok(value));
     }
     meta.pc += 1;
+    resume_with_value(vm, host, gen_id, payload, body, meta, value)
 }
 
 fn yield_delegate(
@@ -209,6 +231,12 @@ fn yield_delegate(
     payload: u32,
     value: Value,
 ) -> Result<Result<Value, Value>, JsError> {
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        data.state = GeneratorState::SuspendedYield;
+        data.flags = (data.flags & GEN_FLAG_ASYNC) | GEN_FLAG_YIELDSTAR;
+        data.extra_mut().yielded = value;
+    }
+    Ok(Ok(Value::UNDEFINED))
 }
 
 fn process_result(
@@ -230,6 +258,7 @@ pub(super) fn resume_phase(
     host: &mut dyn HostHooks<Vm>,
     gen_id: ObjectId,
     payload: u32,
+    body: GenBody,
     mut meta: GenMeta,
     op: GenOp,
     sent: Value,
@@ -246,6 +275,7 @@ pub(super) fn resume_phase(
                 host,
                 gen_id,
                 payload,
+                body,
                 meta,
                 StepError::Thrown(sent),
             );
@@ -255,6 +285,7 @@ pub(super) fn resume_phase(
                 match process_result(vm, host, sent) {
                     Ok(StepResult::Done(value)) => {
                         vm.root_temp(value);
+                        resume_with_value(vm, host, gen_id, payload, body, meta, value)
                     }
                     Ok(StepResult::Yield(value)) => yield_delegate(vm, payload, value),
                     Ok(StepResult::Raw(_)) => Err(fail_generator(
@@ -262,11 +293,13 @@ pub(super) fn resume_phase(
                         payload,
                         "async delegation result is raw",
                     )),
+                    Err(error) => inject_error(vm, host, gen_id, payload, body, meta, error),
                 }
             }
             DelegatePhase::ReturnResult => match process_result(vm, host, sent) {
                 Ok(StepResult::Done(value)) => {
                     vm.root_temp(value);
+                    finish_return(vm, host, gen_id, payload, body, meta, value)
                 }
                 Ok(StepResult::Yield(value)) => yield_delegate(vm, payload, value),
                 Ok(StepResult::Raw(_)) => Err(fail_generator(
@@ -274,8 +307,10 @@ pub(super) fn resume_phase(
                     payload,
                     "async delegation result is raw",
                 )),
+                Err(error) => inject_error(vm, host, gen_id, payload, body, meta, error),
             },
             DelegatePhase::ReturnMissing => {
+                finish_return(vm, host, gen_id, payload, body, meta, sent)
             }
             DelegatePhase::ThrowCloseResult => {
                 let message = if sent.is_object() {
@@ -288,6 +323,7 @@ pub(super) fn resume_phase(
                     host,
                     gen_id,
                     payload,
+                    body,
                     meta,
                     StepError::Error(type_error(message)),
                 )

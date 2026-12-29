@@ -4,6 +4,8 @@
 
 //! Cold `Vm` clone used when a realm snapshot is copied.
 
+use alloc::vec::Vec;
+
 use super::Vm;
 
 impl Clone for Vm {
@@ -21,6 +23,7 @@ impl Clone for Vm {
             "cannot clone Vm with a parked generator"
         );
         Self {
+            call_cache: self.call_cache.clone(),
             heap: self.heap.clone(),
             atoms: self.atoms.clone(),
             pinned_atoms_end: self.pinned_atoms_end,
@@ -34,6 +37,9 @@ impl Clone for Vm {
             lazy_compiled_bytes: self.lazy_compiled_bytes,
             bigint_scratch: self.bigint_scratch.clone(),
             scratch: super::ScratchPool::default(),
+            active_sort: None,
+            active_replace: None,
+            active_joins: smallvec::SmallVec::new(),
             intrinsics: self.intrinsics,
             atom_prototype: self.atom_prototype,
             atom_constructor: self.atom_constructor,
@@ -41,6 +47,7 @@ impl Clone for Vm {
             intact_promise_protocol: self.intact_promise_protocol,
             array_iteration: self.array_iteration,
             regs: self.regs.clone(),
+            regs_limit: self.regs_limit,
             parked_gen: super::iter::ParkedSlot::empty(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
@@ -49,6 +56,7 @@ impl Clone for Vm {
             kept_targets: self.kept_targets.clone(),
             job_epoch: self.job_epoch,
             global_object: self.global_object,
+            symbol_registry: self.symbol_registry,
             globals: self.globals.clone(),
             global_index: self.global_index.clone(),
             hidden_globals: self.hidden_globals.clone(),
@@ -60,6 +68,7 @@ impl Clone for Vm {
             global_cache: self.global_cache.clone(),
             open_upvals: self.open_upvals.clone(),
             open_upvals_top: self.open_upvals_top,
+            open_for_slot: self.open_for_slot.clone(),
             natives: self.natives.clone(),
             native_objects: self.native_objects.clone(),
             host_roots: self.host_roots.clone(),
@@ -67,9 +76,12 @@ impl Clone for Vm {
             shared_natives: self.shared_natives.clone(),
             microtasks: self.microtasks.clone(),
             host_microtasks: self.host_microtasks.clone(),
+            active_job: self.active_job,
             skip_host_microtask: false,
+            await_suspend: 0,
             pending_error: self.pending_error.clone(),
             pending_throw: self.pending_throw,
+            pending_rejection: self.pending_rejection,
             pending_thrown_value: self.pending_thrown_value,
             pending_thrown_error: self.pending_thrown_error.clone(),
             terminated: None,
@@ -86,9 +98,12 @@ impl Clone for Vm {
             name_lists: self.name_lists.clone(),
             constructor_shapes: self.constructor_shapes.clone(),
             type_names: self.type_names,
+            to_string_tags: self.to_string_tags,
             private_names: self.private_names.clone(),
             proposals: self.proposals,
             can_block: self.can_block,
+            has_dynamic_binding: self.has_dynamic_binding,
+            suspended_exec_depth: 0,
         }
     }
 }

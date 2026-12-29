@@ -7,6 +7,7 @@
 use crate::atom::Atom;
 use crate::builtins::proxy;
 use crate::error::JsError;
+use crate::heap::{ObjHeader, ObjectKind};
 use crate::host::HostHooks;
 use crate::shape::DictEntry;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -45,6 +46,13 @@ fn set_on_host_proto(
     if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? {
         if desc.get.is_some() || desc.set.is_some() {
             if let Some(setter) = desc.set.filter(|&s| is_callable(vm, s)) {
+                vm.call_value_weighted(
+                    setter,
+                    recv,
+                    &[value],
+                    host,
+                    super::property_cold::ACCESSOR_STACK_WEIGHT,
+                )?;
                 return Ok(Some(Inherited::Handled));
             }
             if !is_window_of_global {
@@ -77,6 +85,7 @@ pub(super) fn set_on_proto(
 ) -> Result<Inherited, JsError> {
     let mut current = vm.heap.header(id).proto;
     while let Some(proto) = current {
+        let header = vm.heap.header(proto);
         if header.kind == ObjectKind::Host {
             if let Some(handled) =
                 set_on_host_proto(vm, host, (id, proto), recv, atom, value, strict)?
@@ -108,7 +117,9 @@ pub(super) fn set_on_proto(
                 Inherited::Handled
             });
         }
+        if let Some(writable) = unnamed_property(vm, proto, header, atom) {
             return shadow(vm, recv, atom, writable, strict);
+        }
         if header.shape == ShapeId::DICT {
             if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
                 && let Some(entry) = dict.get(atom).copied()
@@ -116,6 +127,17 @@ pub(super) fn set_on_proto(
                 return invoke_proto_setter(vm, host, entry, atom, recv, value, strict);
             }
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+            if slot.flags.is_accessor() {
+                let raw = super::property::read_own_slot(vm, proto, header, slot.offset);
+                let (get, set) = super::property::read_shaped_accessor(vm, slot.flags, raw);
+                let entry = DictEntry {
+                    atom,
+                    flags: slot.flags.without_accessor_pair(),
+                    value: get,
+                    setter: set,
+                };
+                return invoke_proto_setter(vm, host, entry, atom, recv, value, strict);
+            }
             return shadow(vm, recv, atom, slot.flags.is_writable(), strict);
         }
         current = header.proto;
@@ -123,10 +145,42 @@ pub(super) fn set_on_proto(
     Ok(Inherited::Absent)
 }
 
+/// What an inherited data property means for the assignment: the receiver gets a property of its
+/// own, unless the inherited one is read-only.
+fn shadow(
     vm: &Vm,
     recv: Value,
     atom: Atom,
+    writable: bool,
+    strict: bool,
+) -> Result<Inherited, JsError> {
+    if writable {
+        return Ok(Inherited::Absent);
+    }
+    if strict {
         return Err(property_errors::read_only(vm, recv, atom));
+    }
+    Ok(Inherited::Refused)
+}
+
+/// Whether an element, or the length of an array, is writable. Neither is in the shape or the
+/// dictionary, and `None` leaves everything else to those.
+fn unnamed_property(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<bool> {
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
+        return Some(super::reflect_api::is_array_length_writable(vm, header));
+    }
+    let elements = header.elements;
+    if elements.is_none() && header.kind != ObjectKind::Arguments {
+        return None;
+    }
+    let index = atom_index(vm, atom)?;
+    if let Some((flags, _)) = super::arguments::mapped_props(vm, id, index) {
+        return Some(flags.is_writable());
+    }
+    let element = vm.heap.elements.get_elem(elements?, index)?;
+    (!element.is_empty()).then(|| element_flags(header).is_writable())
+}
+
 fn invoke_proto_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -141,6 +195,13 @@ fn invoke_proto_setter(
             return Ok(Inherited::Handled);
         }
         if is_callable(vm, entry.setter) {
+            vm.call_value_weighted(
+                entry.setter,
+                recv,
+                &[value],
+                host,
+                super::property_cold::ACCESSOR_STACK_WEIGHT,
+            )?;
             return Ok(Inherited::Handled);
         }
         return shadow(vm, recv, atom, false, strict);
@@ -202,7 +263,13 @@ pub(super) fn set_on_primitive(
 }
 
 #[cfg(test)]
+#[path = "inherited_index_tests.rs"]
+mod index_tests;
+
+#[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use crate::eval_fresh;
 
     #[test]

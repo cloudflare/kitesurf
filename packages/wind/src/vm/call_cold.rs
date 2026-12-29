@@ -3,26 +3,38 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Cold class creation, super-call, Rust-invoked construct, and unwind helpers.
 use crate::atom::Atom;
+use crate::builtins::function::{FLAG_BOUND, FLAG_BOUND_ARGS};
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, generator::iterator_proto, with_roots};
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError};
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
+use crate::value::{ChunkId, ObjectId, Value};
 use super::call::{
+    CallSite, ERR_MAX_STACK, body_of, bound_function, chunk_is_derived_ctor, closure_flags,
+    fail_call, fail_callee, fast_prototype, instance, is_bound_value, is_default_derived_ctor,
     is_host_callable, pop_frame_cleanup, push_from_rust, read_call_args, resolve_bound_new_target,
     settle_code, store_pc, unwind_bound_chain,
 };
 use super::frame::{
+    CLEAR_ON_RETURN, CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
+    FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST, NO_RESULT,
+    PROMISE_EXEC_DST, PendingCompletion,
 };
+use super::indexed_ops::Ran;
 use super::Vm;
 use super::property_errors;
+use super::{CallOutcome, OpResult, ReturnOutcome, exception, property, upvalue};
 const NEW_TARGET_ATOM: &str = "\0ks_new_target";
 const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
 const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
 const PROTOTYPE_GETTER_ATOM: &str = "\0ks_new_target_getter";
 pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
+pub(crate) const BOUND_CHUNK_FLAG: u16 = ChunkFlags::BOUND;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
+type Hooks<'a> = &'a mut dyn HostHooks<Vm>;
 pub(super) fn fail<T>(message: &str) -> Result<T, JsError> {
     Err(property::type_error(message))
 }
@@ -51,6 +63,8 @@ fn bound_target(vm: &Vm, header: ObjHeader) -> Option<Value> {
     vm.heap
         .closures
         .get_raw(header.payload as u32)
+        .and_then(|data| data.env)
+        .map(Value::from_object)
 }
 pub(crate) fn closure_is_constructor(vm: &mut Vm, id: ObjectId) -> Result<bool, JsError> {
     value_is_constructor(vm, Value::from_object(id))
@@ -79,13 +93,16 @@ pub(crate) fn value_is_constructor(vm: &mut Vm, value: Value) -> Result<bool, Js
                 if header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
                     return Ok(false);
                 }
+                if header.flags & FLAG_BOUND != 0 {
                     let Some(target) = bound_target(vm, header) else {
                         return Ok(false);
                     };
                     current = target;
                     continue;
                 }
+                let Some(flags) = closure_flags(vm, header) else {
                     return Ok(false);
+                };
                 const NON_CTOR: u16 = ChunkFlags::ARROW
                     | ChunkFlags::GENERATOR
                     | ChunkFlags::ASYNC
@@ -111,6 +128,7 @@ pub(crate) fn value_is_constructor(vm: &mut Vm, value: Value) -> Result<bool, Js
     }
 }
 fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> ReturnOutcome {
+    upvalue::close_upvalues(vm, frame.reg_base());
     pop_frame_cleanup(vm, frame);
     let boundary = frame.is_entry() || frame.is_invoke();
     if let Some(caller) = vm.frames.last().copied() {
@@ -118,6 +136,7 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
             vm.pending_error = Some(error);
             return ReturnOutcome::Finished(Value::UNDEFINED);
         }
+        if let OpResult::Caught = exception::raise_error(vm, caller.pc().saturating_sub(1), error) {
             return ReturnOutcome::Resumed;
         }
     } else {
@@ -125,12 +144,53 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
     }
     ReturnOutcome::Finished(Value::UNDEFINED)
 }
+fn finish_return(vm: &mut Vm, host: Hooks<'_>, i: usize, f: CallFrame, v: Value) -> ReturnOutcome {
+    let caller = (!f.is_entry() && !f.is_invoke()).then(|| vm.frames[i.saturating_sub(1)]);
+    pop_frame_cleanup(vm, f);
+    if let Some(caller) = caller {
+        let ret_dst = f.ret_dst() & !CLEAR_ON_RETURN;
+        if ret_dst & METHOD_GET_DST != 0 {
+            let slot = caller.reg_base() as usize + usize::from(ret_dst as u8);
+            vm.regs[slot] = v;
+            return match super::call::finish_method_call(vm, host, ret_dst as u8) {
+                Ran::Unhandled => ReturnOutcome::Finished(Value::UNDEFINED),
+                _ => ReturnOutcome::Resumed,
+            };
+        }
+        if ret_dst != NO_RESULT && ret_dst & PROMISE_EXEC_DST == 0 {
+            vm.regs[caller.reg_base() as usize + usize::from(ret_dst)] = v;
+        }
+        if f.has_flag(FRAME_IS_SUPER) {
+            vm.regs[caller.reg_base() as usize] = v;
         }
     }
+    if f.is_entry() {
+        ReturnOutcome::Finished(v)
+    } else if f.is_invoke() {
+        ReturnOutcome::Invoked(v)
     } else {
         ReturnOutcome::Resumed
     }
 }
+/// Returns from frames that `fast_return` leaves alone. The interpreter loop is the only caller,
+/// so without the attribute the compiler could copy all of this into it.
+#[inline(never)]
+pub(crate) fn return_value(vm: &mut Vm, host: Hooks<'_>, value: Value) -> ReturnOutcome {
+    if let Some(outcome) = super::call::finish_round(vm, host, value) {
+        return outcome;
+    }
+    if let Some(outcome) = super::iter::finish_inline_async(vm, host, value) {
+        return outcome;
+    }
+    return_unusual(vm, host, value)
+}
+/// Ends generators, traps and whatever else has something to do before it returns. Callbacks return
+/// all the time and must not pay for the registers that this needs.
+#[inline(never)]
+fn return_unusual(vm: &mut Vm, host: Hooks<'_>, mut value: Value) -> ReturnOutcome {
+    if let Some(outcome) = super::iter::finish_generator(vm, value) {
+        return outcome;
+    }
     let pending = vm
         .frames
         .len()
@@ -146,9 +206,11 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
     if frame.has_flag(FRAME_IS_CONSTRUCT) {
         let instance = vm
             .regs
+            .get(frame.reg_base() as usize)
             .copied()
             .unwrap_or_default();
         if !value.is_object() {
+            if chunk_is_derived_ctor(vm, frame.chunk()) {
                 if !value.is_undefined() {
                     let e = JsError::new(
                         ErrorKind::TypeError,
@@ -162,7 +224,18 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
             }
             value = instance;
         }
+        if frame.has_flag(FRAME_IS_SAMPLED) {
+            instance::learn(vm, instance);
+        }
     }
+    if frame.has_flag(FRAME_IS_TRAP) {
+        value = match super::call::finish_trap(vm, frame, value) {
+            Ok(answer) => answer,
+            Err(error) => return construct_return_error(vm, frame, error),
+        };
+    }
+    upvalue::close_upvalues(vm, frame.reg_base());
+    finish_return(vm, host, frame_index, frame, value)
 }
 pub(crate) fn construct_default_derived(
     vm: &mut Vm,
@@ -187,6 +260,7 @@ pub(crate) fn create_class(
     dest_reg: u8,
     child_index: u16,
     heritage_reg: u16,
+    instr_pc: u32,
 ) -> Result<(), JsError> {
     let ctor = upvalue::create_closure(
         vm,
@@ -195,10 +269,24 @@ pub(crate) fn create_class(
     )?;
     let ctor_value = Value::from_object(ctor);
     vm.root_temp(ctor_value);
+    // A constructor that the class does not have itself was compiled with the span of the class,
+    // and that is also the span of this instruction.
+    let ctor_chunk = upvalue::closure_chunk(vm.heap.header(ctor));
+    let ctor_span = ctor_chunk.and_then(|chunk| {
+        if matches!(
+            vm.chunks.get(chunk)?.storage,
+            crate::compiler::bytecode::ChunkStorage::Lazy(_)
+        ) {
+            return None;
+        }
+        vm.chunk_body(chunk).ok().map(|body| body.source_span)
+    });
     let implicit = ctor_span.is_some_and(|span| {
         vm.frames
             .last()
             .copied()
+            .and_then(|frame| vm.chunk_body(frame.chunk()).ok())
+            .is_some_and(|body| body.span_at(instr_pc as usize) == Some(span))
     });
     let mut null_heritage = false;
     let parent = if heritage_reg == 0xFFFF {
@@ -248,6 +336,7 @@ pub(crate) fn create_class(
     }
     vm.heap.set_header(ctor, &ctor_header);
     let proto_value = Value::from_object(proto_id);
+    upvalue::set_closure_home(vm, ctor_value, proto_value);
     property::define_data_property(vm, host, ctor, proto_atom, proto_value, PropertyFlags::NONE)?;
     upvalue::materialize_closure_meta(vm, ctor)?;
     let ctor_atom = Atom::CONSTRUCTOR;
@@ -336,6 +425,9 @@ fn construct_with_target(
             if !closure_is_constructor(vm, id)? {
                 return Err(super::call_text::not_constructible(vm, callee));
             }
+            if header.flags & FLAG_BOUND != 0 {
+                return construct_bound(vm, host, id, args, new_target, existing);
+            }
             construct_closure(vm, host, id, args, new_target, existing)
         }
         ObjectKind::NativeFn => construct_native(vm, host, callee, header, args, new_target),
@@ -348,6 +440,24 @@ fn construct_with_target(
         _ => Err(super::call_text::not_constructible(vm, callee)),
     }
 }
+/// Unwinds one or more bound functions before constructing the underlying target.
+/// Avoids allocating a throwaway instance or reading `new_target.prototype` twice.
+fn construct_bound(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    args: &[Value],
+    new_target: Value,
+    existing: Option<Value>,
+) -> Result<Value, JsError> {
+    let header = vm.heap.header(id);
+    if header.flags & FLAG_BOUND_ARGS == 0
+        && let Some(target) = bound_target(vm, header)
+        && !is_bound_value(vm, target)
+    {
+        vm.charge_work(1)?;
+        let effective = if new_target.as_object() == Some(id) {
+            target
         } else if is_bound_value(vm, new_target) {
             let Some(first) = bound_function(vm, id) else {
                 return Err(JsError::new(
@@ -356,6 +466,41 @@ fn construct_with_target(
                 ));
             };
             resolve_bound_new_target(vm, id, &first, new_target)?
+        } else {
+            new_target
+        };
+        return with_roots(vm, |vm| {
+            vm.root_temp(target);
+            vm.root_temp(effective);
+            construct_with_target(vm, host, target, args, effective, existing)
+        });
+    }
+    let Some(first) = bound_function(vm, id) else {
+        return Err(JsError::new(
+            ErrorKind::InternalError,
+            "bound function is missing",
+        ));
+    };
+    let unwound = unwind_bound_chain(vm, first, id, new_target, args.len(), |_vm, out| {
+        out.extend_from_slice(args);
+        Ok(())
+    })?;
+    with_roots(vm, |vm| {
+        vm.root_temp(unwound.target);
+        vm.root_temp(unwound.new_target);
+        for &arg in &unwound.args {
+            vm.root_temp(arg);
+        }
+        construct_with_target(
+            vm,
+            host,
+            unwound.target,
+            &unwound.args,
+            unwound.new_target,
+            existing,
+        )
+    })
+}
 /// Reading `prototype` can revoke a Proxy. The default prototype then has no realm to come from.
 fn check_function_realm(vm: &Vm, mut function: Value) -> Result<(), JsError> {
     while let Some(id) = function.as_object()
@@ -413,6 +558,7 @@ fn new_target_prototype_getter_value(vm: &mut Vm) -> Value {
         return value;
     }
     let getter = vm.register_native(atom, new_target_prototype_getter);
+    vm.declare_hidden(atom, getter);
     getter
 }
 /// Builds the constructor receiver a native constructor reads `prototype` from.
@@ -434,6 +580,7 @@ fn new_target_context(
     let mut context_header = ObjHeader::new(ObjectKind::NativeFn);
     context_header.proto = header.proto;
     context_header.payload = header.payload;
+    context_header.flags = header.flags & !crate::heap::FLAG_IS_PROTO;
     context_header.aux_u32 = header.aux_u32;
     let id = vm.rooted_alloc_object(SlabClass::Class2, context_header);
     let context = Value::from_object(id);
@@ -552,6 +699,7 @@ fn apply_new_target_prototype(
             if header.proto != Some(proto_id) {
                 header.proto = Some(proto_id);
                 vm.heap.set_header(result_id, &header);
+                property::bump_proto_if_needed(vm, result_id);
             }
             return Ok(());
         }
@@ -561,6 +709,7 @@ fn apply_new_target_prototype(
     outcome
 }
 fn closure_chunk_of(vm: &Vm, callee: ObjectId) -> Result<ChunkId, JsError> {
+    upvalue::closure_chunk(vm.heap.header(callee))
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))
 }
 fn construct_closure(
@@ -581,6 +730,8 @@ fn construct_closure(
             return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
         };
         let parent = Value::from_object(parent_id);
+        let parent_header = vm.heap.header(parent_id);
+        if parent_header.kind != ObjectKind::Closure || parent_header.flags & FLAG_BOUND != 0 {
             return construct_with_target(vm, host, parent, args, new_target, existing);
         }
         if !closure_is_constructor(vm, parent_id)? {
@@ -590,13 +741,19 @@ fn construct_closure(
         chunk = closure_chunk_of(vm, callee)?;
     }
     let header = vm.heap.header(callee);
+    let dynamic = crate::heap::FLAG_DYNAMIC_CTOR;
+    let dynamic_ctor = header.flags & (dynamic | crate::builtins::function::FLAG_BOUND) == dynamic;
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(
             ErrorKind::RangeError,
             "Maximum call stack size exceeded",
         ));
     }
+    let derived = body_of(vm, chunk)?.flags.has(ChunkFlags::DERIVED_CTOR);
+    let (this, sampled) = if derived {
+        (existing.unwrap_or(Value::EMPTY), FRAME_IS_SAMPLED)
     } else if let Some(existing) = existing {
+        (existing, FRAME_IS_SAMPLED)
     } else {
         let proto_atom = vm.atom_prototype;
         let resolved = if !dynamic_ctor && new_target.is_object() {
@@ -609,12 +766,17 @@ fn construct_closure(
             None
         };
         let proto = resolved.or_else(|| iterator_proto(vm, callee).or(vm.intrinsics.object_proto));
+        instance::create(vm, proto)
     };
+    let flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_IS_GUARDED | sampled;
+    push_from_rust(vm, chunk, callee, flags, this, args)?;
+    if new_target.as_object() != Some(callee) {
         let Some(index) = exception::ensure_cold_frame(vm, vm.frames.len() - 1) else {
             return Err(crate::error::range_error(
                 "Maximum call stack size exceeded",
             ));
         };
+        vm.cold_frames[usize::from(index)].new_target = new_target;
     }
     vm.run_to_completion_guarded(host)
 }
@@ -630,6 +792,10 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     let Some(frame) = vm.frames.last().copied() else {
         return;
     };
+    super::iter::abandon_generator(vm, frame);
+    if frame.has_flag(FRAME_IS_TRAP) {
+        super::call::drop_note(vm);
+    }
     pop_frame_tail(vm, frame);
 }
 /// Pops the top frame after a Rust panic caught by the unwind guard.
@@ -639,9 +805,43 @@ pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {
     };
     pop_frame_tail(vm, frame);
 }
+#[cold]
+#[inline(never)]
+pub(super) fn call_unusual(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    called: Value,
+    site: CallSite,
+) -> u32 {
+    let header = vm.heap.header(callee);
+    store_pc(vm, site.resume_pc);
+    let this = vm.regs.get(site.window() + 1).copied().unwrap_or_default();
+    let args = read_call_args(vm, site.window() + 2, site.argc);
+    let result = match header.kind {
+        ObjectKind::Host if is_host_callable(&header) => {
+            host.host_call(vm, header.host_handle(), this, &args)
+        }
+        ObjectKind::Proxy if header.flags & FLAG_CALLABLE != 0 => {
+            crate::builtins::proxy::proxy_apply(vm, host, callee, this, &args)
+        }
+        _ => {
+            let outcome = fail_callee(vm, site.instr_pc, called);
+            return settle_code(vm, site.window(), outcome);
+        }
+    };
+    match result {
+        Ok(value) => settle_code(vm, site.window(), CallOutcome::Value(value)),
+        Err(error) => {
+            let outcome = fail_call(vm, site.instr_pc, error);
+            settle_code(vm, site.window(), outcome)
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
     use crate::heap::ObjectKind;
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))

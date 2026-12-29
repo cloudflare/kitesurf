@@ -3,14 +3,25 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Ordinary object [[Get]], [[Set]], [[Has]], [[Delete]] and element operations.
 use crate::atom::Atom;
+use crate::builtins::boxed_string;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, ObjHeader};
 use crate::host::HostHooks;
+use crate::platform::math;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
+pub(super) mod array_set_length;
+pub(super) mod spread;
+mod store;
+pub(crate) use store::{
+    add_computed, add_property, alloc_accessor_pair, change_attributes, close_gap,
+    pack_accessor_pair, read_shaped_accessor, store_in_shape,
+};
 #[cfg(test)]
 mod assignment_tests;
+#[cfg(test)]
+mod large_shape_tests;
 use super::inherited_set::{Inherited, set_on_proto};
 use super::property_cold::{atom_index, get_on_object, get_primitive_property, try_set_own};
 pub(crate) use super::property_cold::{define_accessor_property, define_data_property, delete_index};
@@ -18,14 +29,45 @@ pub use super::property_cold::{delete_property, get_own_property_desc, own_enume
 pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
+pub(crate) use super::ic::element_value_to_index as index_of_key;
 use super::property_errors;
 use super::reflect_api::nullish_error;
 pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
         return Value::from_symbol(symbol);
     }
+    if let Some(id) = atom.static_text() {
+        return Value::from_string(id);
+    }
+    let slot = (atom.0 as usize) & 15;
+    if vm.proto_cache.key_cache_gc == vm.heap.gc_count() {
+        let entry = vm.proto_cache.key_cache[slot];
+        if entry != 0 && entry as u32 == atom.0 {
+            return Value::from_string(crate::value::StringId((entry >> 32) as u32));
+        }
+    }
+    atom_key_value_slow(vm, atom, slot)
+}
+
+#[inline(never)]
+fn atom_key_value_slow(vm: &mut Vm, atom: Atom, slot: usize) -> Value {
+    let gc = vm.heap.gc_count();
+    if vm.proto_cache.key_cache_gc != gc {
+        vm.proto_cache.key_cache.fill(0);
+        vm.proto_cache.key_cache_gc = gc;
+    }
     let id = if let Some(id) = crate::heap::key_string(&vm.heap.key_strings, atom) {
+        id
+    } else {
+        let text = vm.atoms.resolve(atom).unwrap_or("");
+        let id = vm.heap.strings.intern_name(text);
+        vm.heap.strings.remember_key(id, atom);
         crate::heap::set_key_string(&mut vm.heap.key_strings, atom, id);
+        id
+    };
+    if id.0 != 0 {
+        vm.proto_cache.key_cache[slot] = u64::from(atom.0) | (u64::from(id.0) << 32);
+    }
     Value::from_string(id)
 }
 /// Reads an own data property at `offset` from an ordinary object.
@@ -39,6 +81,10 @@ pub(super) fn own_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Entry> {
     }
     let s = vm.heap.shapes.lookup(h.shape, atom)?;
     let v = read_own_slot(vm, id, h, s.offset);
+    if s.flags.is_accessor() {
+        let (get, set) = read_shaped_accessor(vm, s.flags, v);
+        return Some((s.flags.without_accessor_pair(), get, set));
+    }
     Some((s.flags, v, Value::UNDEFINED))
 }
 pub(super) fn find_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
@@ -73,11 +119,19 @@ pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u1
     if offset < u16::from(header.inline_cap) {
         return vm.heap.inline_value(id, offset as u8);
     }
+    let index = u32::from(offset) - u32::from(header.inline_cap);
+    vm.heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 pub(crate) use super::is_callable_inner as is_callable;
 /// Returns the numeric value when `atom` is a canonical numeric index string.
 pub(crate) fn canonical_numeric_index(vm: &Vm, atom: Atom) -> Option<f64> {
     let text = vm.atoms.resolve(atom)?;
+    // Every name used on a typed array gets here, and converting it to a number and back takes
+    // longer than the access. No other text comes back the same: `Infinity` and `NaN` do.
+    let numeric = |first: char| first.is_ascii_digit() || matches!(first, '-' | 'I' | 'N');
+    if !text.starts_with(numeric) {
+        return None;
+    }
     if text == "-0" {
         return Some(-0.0);
     }
@@ -96,6 +150,7 @@ pub(crate) fn typed_numeric_index_valid(
     index: f64,
 ) -> bool {
     if !index.is_finite()
+        || math::fract(index) != 0.0
         || (index == 0.0 && index.is_sign_negative())
         || index < 0.0
         || index > f64::from(u32::MAX)
@@ -142,6 +197,8 @@ pub(crate) fn is_window_backed(vm: &Vm, global: ObjectId, atom: Atom) -> bool {
     proto.is_some_and(|proto| vm.heap.header(proto).kind == ObjectKind::Host)
         && own_private(vm, global, atom).is_none()
 }
+/// Tells whether an assignment to an own property has to fail. That includes accessors without a
+/// setter, because `Reflect.set` reports the failure even where sloppy code ignores it.
 fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {
@@ -150,21 +207,57 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
             .dicts
             .get_raw(header.aux)
             .and_then(|dict| dict.get(atom).copied())
+            .is_some_and(|entry| {
+                if entry.flags.is_accessor() {
+                    !is_callable(vm, entry.setter)
+                } else {
+                    !entry.flags.is_writable()
+                }
+            });
     }
     vm.heap
         .shapes
         .lookup(header.shape, atom)
+        .is_some_and(|slot| {
+            if slot.flags.is_accessor() {
+                let raw = read_own_slot(vm, id, header, slot.offset);
+                let (_, setter) = read_shaped_accessor(vm, slot.flags, raw);
+                !is_callable(vm, setter)
+            } else {
+                !slot.flags.is_writable()
+            }
+        })
 }
+/// Writes an own data property at `offset` and makes room for it if there is none yet. That can
+/// move the cells, so whoever points at them has to look again.
 pub(crate) fn write_own_slot(
     vm: &mut Vm,
     id: ObjectId,
     offset: u16,
     value: Value,
 ) -> Result<(), JsError> {
+    let inline_cap = u16::from(vm.heap.inline_cap(id));
+    let Some(index) = offset.checked_sub(inline_cap) else {
         vm.heap.set_inline_value(id, offset as u8, value);
         return Ok(());
     };
+    let room = vm.heap.outside_room(id);
+    if usize::from(index) >= room {
+        if inline_cap == 0 {
+            super::upvalue::note_closure_overflow(vm, id);
+        }
+        let (expected, exact) = super::call::instance::outgrown(vm, id, offset + 1);
+        let count = usize::from(expected - inline_cap);
+        let reserved = if exact {
+            vm.heap.reserve_outside_exact(id, count)
+        } else {
+            vm.heap.reserve_outside(id, count)
+        };
+        if reserved.is_none() {
+            return Err(type_error("invalid property overflow buffer"));
+        }
     }
+    vm.heap.set_outside_value(id, u32::from(index), value);
     Ok(())
 }
 pub(crate) fn bump_proto_if_needed(vm: &mut Vm, id: ObjectId) {
@@ -188,6 +281,7 @@ pub fn get_property(
         return Err(nullish_error(recv, property, false));
     }
     if super::call_cold::is_private_atom(atom) {
+        return super::private_members::get_private(vm, host, recv, atom);
     }
     let Some(id) = recv.as_object() else {
         return get_primitive_property(vm, host, recv, atom);
@@ -213,15 +307,38 @@ pub fn set_property(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
+    let written = store_property(vm, host, target, atom, value, strict)?;
+    // Code reads globals from a copy, and built-ins can write to the global object as well.
+    // Here they all pass, so none of them has to think of that copy.
+    if let Some(id) = vm
+        .global_object
+        .filter(|&id| written && target.as_object() == Some(id))
+    {
+        super::sync_global_definition(vm, id, atom);
+    }
+    Ok(written)
+}
+fn store_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+    value: Value,
+    strict: bool,
+) -> Result<bool, JsError> {
     if target.is_nullish() {
         let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
         return Err(nullish_error(target, property, true));
     }
     if super::call_cold::is_private_atom(atom) {
+        return super::private_members::set_private(vm, host, target, atom, value);
     }
     let Some(id) = target.as_object() else {
         return super::inherited_set::set_on_primitive(vm, host, target, atom, value, strict);
     };
+    if super::plain_object::assign(vm, id, atom, value) {
+        return Ok(true);
+    }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         let result = host.host_set_prop(vm, header.host_handle(), target, atom, value)?;
@@ -247,6 +364,7 @@ pub fn set_property(
         }
         return Ok(written);
     }
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         let wrote = array_set_length::set_array_length(vm, host, id, value)?;
         if !wrote && strict {
             return Err(property_errors::read_only(vm, target, atom));
@@ -296,8 +414,10 @@ pub fn has_property(
     atom: Atom,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_private_atom(atom) {
+        return super::private_members::has_private(vm, value, atom);
     }
     let Some(mut current) = value.as_object() else {
+        if value.is_string() && atom == Atom::LENGTH {
             return Ok(true);
         }
         return Ok(false);
@@ -336,6 +456,7 @@ pub fn has_property(
         } else if vm.heap.shapes.lookup(header.shape, atom).is_some() {
             return Ok(true);
         }
+        if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
             return Ok(true);
         }
         let Some(proto) = header.proto else {
@@ -369,10 +490,21 @@ pub fn get_element(
     recv: Value,
     key: Value,
 ) -> Result<Value, JsError> {
+    if recv.is_nullish() {
+        let label = super::reflect_api::nullish_key_label(vm, key);
+        return Err(nullish_error(recv, &label, false));
+    }
     if let Some(index) = index_of_key(vm, key) {
         return get_index(vm, host, recv, index);
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
+    let plain = recv
+        .as_object()
+        .and_then(|id| super::plain_object::read(vm, id, atom));
+    match plain {
+        Some(found) => Ok(found.unwrap_or(Value::UNDEFINED)),
+        None => get_property(vm, host, recv, atom),
+    }
 }
 #[inline]
 pub(crate) fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArrayData> {
@@ -421,6 +553,12 @@ pub(crate) fn typed_array_get_with_host(
         }
         read_element_bytes(view.kind, &bytes[..size])?
     } else {
+        crate::builtins::typed_array::bytes::read_typed_element_local(
+            vm,
+            header.payload as u32,
+            &view,
+            index,
+        )?
     };
     match element {
         TypedElement::Number(number) => Some(Value::from_number(number)),
@@ -444,6 +582,7 @@ fn to_bigint_set(
     let result = (|| {
         let mut primitive = value;
         if primitive.is_object() {
+            for atom in [Atom::VALUE_OF, Atom::TO_STRING] {
                 let method = get_property(vm, host, primitive, atom)?;
                 if is_callable(vm, method) {
                     vm.root_temp(method);
@@ -538,6 +677,13 @@ pub(crate) fn typed_array_set_numeric(
         }
         return Ok(true);
     }
+    crate::builtins::typed_array::bytes::write_typed_element_local(
+        vm,
+        header.payload as u32,
+        &view,
+        index as u32,
+        element,
+    )?;
     Ok(true)
 }
 fn get_index(
@@ -565,6 +711,7 @@ fn get_index(
     if let Some(id) = recv.as_string() {
         let length = vm.heap.strings.len(id);
         if index < length {
+            return Ok(crate::builtins::object::str_idx(vm, id, index));
         }
     }
     let mut buf = [0u8; 10];
@@ -648,6 +795,9 @@ pub fn set_element(
         return set_index(vm, host, target, index, value, strict);
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
+    if let Some(id) = target.as_object() {
+        store::leave_shape_of_map(vm, id, atom)?;
+    }
     set_property(vm, host, target, atom, value, strict)
 }
 fn set_index(
@@ -710,9 +860,11 @@ fn set_ordinary_index(
         return Ok(true);
     }
     if let Some(elements_id) = header.elements
+        && let Some(current) = vm
             .heap
             .elements
             .get_elem(elements_id, index)
+            .filter(|current| !current.is_empty())
     {
         if header.flags & crate::heap::FLAG_FROZEN != 0 {
             if strict {
@@ -720,6 +872,14 @@ fn set_ordinary_index(
                 return Err(property_errors::read_only(vm, recv, atom));
             }
             return Ok(false);
+        }
+        if header.flags & crate::heap::FLAG_SHARED_ELEMENTS != 0
+            && crate::heap::Heap::same_element_value(current, value)
+        {
+            return Ok(true);
+        }
+        if let Some(owned) = vm.heap.own_elements(id) {
+            vm.heap.elements.set_elem(owned, index, value);
         }
         bump_proto_if_needed(vm, id);
         return Ok(true);
@@ -740,11 +900,31 @@ fn set_ordinary_index(
         Inherited::Absent => {}
     }
     let header = vm.heap.header(id);
+    let grows = header.kind == ObjectKind::Array && index >= array_length(vm, id);
+    if !header.is_extensible() || grows && !super::reflect_api::is_array_length_writable(vm, header)
+    {
         if strict {
             return Err(property_errors::not_extensible(vm, atom));
         }
         return Ok(false);
     }
+    store_element(vm, id, index, value);
+    Ok(true)
+}
+/// Stores an element that the object may have, and that no named property stands for.
+pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) {
+    let header = vm.heap.header(id);
+    let stored = vm
+        .heap
+        .own_elements(id)
+        .is_some_and(|elements| vm.heap.elements.set_elem(elements, index, value));
+    if !stored {
+        let mut kind = crate::heap::ElementsKind::Empty;
+        kind.set(index, value);
+        let elements_id: ElementsId = vm.heap.alloc_elements(kind);
+        let mut next = header;
+        next.elements = Some(elements_id);
+        vm.heap.set_header(id, &next);
     }
     bump_proto_if_needed(vm, id);
 }
@@ -773,22 +953,66 @@ pub(crate) fn copy_data_properties(
     host: &mut dyn HostHooks<Vm>,
     dest: Value,
     source: Value,
+    excluded: Option<Value>,
 ) -> Result<(), JsError> {
+    use crate::builtins::reflect::{is_proxy, object_get_own_descriptor, object_own_keys};
+    let excluded = excluded.and_then(Value::as_object);
     let Some(dest_id) = dest.as_object() else {
         return Err(type_error("not an object"));
     };
+    let flags = PropertyFlags::DEFAULT;
+    if let Some(text) = source.as_string() {
+        let len = vm.heap.strings.len(text);
+        vm.charge_work(u64::from(len) * 8)?;
+        for index in 0..len {
             let atom = vm.atoms.intern_u32(index);
+            if spread::excludes(vm, excluded, atom) {
+                continue;
+            }
+            let value = Value::from_string(vm.heap.strings.slice(text, index, 1));
+            define_data_property(vm, host, dest_id, atom, value, flags)?;
         }
+        return Ok(());
+    }
+    let Some(id) = source.as_object() else {
+        return Ok(());
+    };
     let copied = if excluded.is_none() {
         spread::copy_plain(vm, dest_id, id)
     } else {
         spread::copy_plain_excluding(vm, dest_id, id, excluded)
     };
     if copied || spread::copy_listed(vm, host, dest_id, id, excluded)? {
+        return Ok(());
+    }
+    let exotic = is_proxy(vm, id) || vm.heap.header(id).kind == ObjectKind::Host;
+    crate::builtins::with_roots(vm, |vm| {
+        let keys = object_own_keys(vm, host, source)?;
+        for &key in &keys {
             vm.root_temp(key);
+        }
+        // A getter may delete a later key or change its enumerability.
+        // Only the list of keys is a snapshot, not their descriptors.
+        for key in keys {
+            let atom = super::ops::value_to_atom(vm, host, key)?;
+            if spread::excludes(vm, excluded, atom) {
                 continue;
             }
+            let Some(desc) = object_get_own_descriptor(vm, host, source, atom)? else {
+                continue;
+            };
+            if desc.enumerable != Some(true) {
+                continue;
+            }
+            let value = if exotic || desc.is_accessor() {
+                get_property(vm, host, source, atom)?
+            } else {
+                desc.value.unwrap_or(Value::UNDEFINED)
+            };
+            define_data_property(vm, host, dest_id, atom, value, flags)?;
         }
+        Ok(())
+    })
 }
 #[cfg(test)]
 #[rustfmt::skip]

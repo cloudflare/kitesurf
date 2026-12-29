@@ -4,6 +4,9 @@
 
 //! Errors for a write or delete that an object refuses, in the words that V8 uses.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
 use crate::atom::Atom;
 use crate::builtins::describe::{source_text, value_text};
 use crate::builtins::object::own_entry;

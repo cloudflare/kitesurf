@@ -6,6 +6,9 @@
 //! whose header was rewritten to a dictionary by a private field or named accessor still answers
 //! by its kind.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+
 fn eval(source: &str) -> String {
     crate::eval_fresh(source).unwrap_or_else(|error| error.to_string())
 }

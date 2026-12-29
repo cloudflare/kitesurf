@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::string::String;
+
 use crate::error::ErrorKind;
 fn eval(source: &str) -> String {
     crate::eval_fresh(source).expect("eval")
@@ -272,4 +274,110 @@ fn typed_array_canonical_numeric_index_follows_exotic_rules() {
 fn array_string_index_assignment_updates_dense_elements() {
     let source = r#"(() => { const a = [1, 2]; a["0"] = 9; a["4"] = 5; const r = [a[0], a["0"], a.length, Object.keys(a).join()]; const o = {}; o["0"] = "named"; r.push(o["0"], a["x"] = 3, a.x); return r.join(); })()"#;
     assert_eq!(eval(source), "9,9,5,0,1,4,named,3,3");
+}
+
+#[test]
+fn object_rest_destructure_fast_path_and_bailouts() {
+    let source = r#"(() => {
+        const user = { id: 1, name: "Ann", email: "a@b", age: 41, admin: false, tags: [1, 2] };
+        let lastId, lastRole, lastRest;
+        for (let i = 0; i < 4; i++) {
+            const { id, role = "guest", ...rest } = user;
+            lastId = id;
+            lastRole = role;
+            lastRest = rest;
+        }
+        const wide = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 };
+        const { a: wa, b: wb, c: wc, d: wd, e: we, f: wf, g: wg, h: wh, i: wi, ...wrest } = wide;
+        const order = [];
+        const src = {
+            get a() { order.push("get:a"); return 1; },
+            get b() { order.push("get:b"); delete this.c; return 2; },
+            c: 3,
+            get d() { order.push("get:d"); return 4; },
+        };
+        const { a, ...afterDel } = src;
+        const s1 = Symbol("s1");
+        const s2 = Symbol("s2");
+        const symSrc = { [s1]: 10, [s2]: 20, x: 30, y: 40 };
+        const { [s1]: v1, x: vx, ...symRest } = symSrc;
+        const plog = [];
+        const psrc = new Proxy(
+            { id: 1, keep: 2, more: 3 },
+            {
+                get(t, k, r) { plog.push("get:" + String(k)); return Reflect.get(t, k, r); },
+                ownKeys(t) { plog.push("ownKeys"); return Reflect.ownKeys(t); },
+                getOwnPropertyDescriptor(t, k) {
+                    plog.push("gopd:" + String(k));
+                    return Reflect.getOwnPropertyDescriptor(t, k);
+                },
+            }
+        );
+        const { id: pid, ...prest } = psrc;
+        const { 0: ch0, ...strRest } = "abc";
+        const { ...numRest } = 42;
+        return [
+            lastId,
+            lastRole,
+            Object.keys(lastRest).join(":"),
+            lastRest.tags[1],
+            Object.hasOwn(lastRest, "id"),
+            Object.keys(wrest).join(":") + "=" + wrest.j + ":" + (wa + wi),
+            a + ":" + Object.keys(afterDel).join(":") + ":" + (afterDel.b + afterDel.d)
+                + ":" + Object.hasOwn(afterDel, "c") + ":" + order.join(","),
+            v1 + ":" + vx + ":" + Object.hasOwn(symRest, s1) + ":" + symRest[s2]
+                + ":" + symRest.y + ":" + Object.hasOwn(symRest, "x"),
+            pid + ":" + Object.keys(prest).join(":") + ":" + (prest.keep + prest.more)
+                + ":" + plog.join(","),
+            ch0 + ":" + Object.keys(strRest).join(":") + ":" + strRest[1] + strRest[2]
+                + ":" + Object.keys(numRest).length,
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        concat!(
+            "1|guest|name:email:age:admin:tags|2|false|j=10:10|",
+            "1:b:d:6:false:get:a,get:b,get:d|10:30:false:20:40:false|",
+            "1:keep:more:5:get:id,ownKeys,gopd:keep,get:keep,gopd:more,get:more|",
+            "a:1:2:bc:0"
+        )
+    );
+}
+
+#[test]
+fn define_computed_prop_fast_path_and_bailouts() {
+    let source = r#"(() => {
+        const k1 = "alpha", k2 = "beta", pk = "__proto__";
+        let o, dup, po;
+        for (let i = 0; i < 4; i++) {
+            o = { [k1]: i, [k2]: i + 1 };
+            dup = { [k1]: 1, [k1]: 2 };
+            po = { [pk]: { tag: 9 }, x: 1 };
+        }
+        let calls = 0;
+        const objKey = { toString() { calls++; return "dyn"; } };
+        const sym = Symbol("k");
+        const mixed = { [objKey]: 7, [sym]: 8 };
+        const gk = "val";
+        let box = 5;
+        const acc = { get [gk]() { return box; }, set [gk](v) { box = v; } };
+        acc.val = 12;
+        let protoSets = 0;
+        Object.defineProperty(Object.prototype, "alpha", {
+            configurable: true,
+            set() { protoSets++; },
+        });
+        const own = { [k1]: 99 };
+        delete Object.prototype.alpha;
+        return [
+            o.alpha + ":" + o.beta,
+            dup.alpha + ":" + Object.keys(dup).join(","),
+            Object.hasOwn(po, "__proto__") + ":" + po.__proto__.tag
+                + ":" + (Object.getPrototypeOf(po) === Object.prototype),
+            mixed.dyn + ":" + mixed[sym] + ":" + calls,
+            acc.val,
+            own.alpha + ":" + Object.hasOwn(own, "alpha") + ":" + protoSets,
+        ].join("|");
+    })()"#;
+    assert_eq!(eval(source), "3:4|2:alpha|true:9:true|7:8:1|12|99:true:0");
 }
