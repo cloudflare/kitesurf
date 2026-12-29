@@ -1797,13 +1797,9 @@ fn expand_webkit_perspective(
         return None;
     }
     let token = tokens[0];
-    let number = crate::values::calc::parse_css_number(token)
+    let rewritten = crate::values::calc::parse_css_number(token)
         .filter(|number| *number >= 0.0 && number.is_finite())
-        .or_else(|| {
-            crate::values::calc::eval_number_constant(token, limits).filter(|number| *number >= 0.0)
-        })
-        .filter(|number| (*number as f32).is_finite());
-    let rewritten = number.map(|number| crate::computed::serialize::fmt_px(number as f32));
+        .map(|_| format!("{token}px"));
     let value = rewritten.as_deref().unwrap_or(token);
     if !longhand_accepts(Perspective, value, limits) {
         return None;
