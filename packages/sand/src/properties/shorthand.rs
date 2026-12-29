@@ -2121,10 +2121,10 @@ macro_rules! origin_axis_shorthand {
         }
     };
 }
-origin_axis_shorthand!(webkit_origin_px, PerspectiveOrigin, &["top", "bottom"]);
-origin_axis_shorthand!(webkit_origin_py, PerspectiveOrigin, &["left", "right"]);
-origin_axis_shorthand!(webkit_origin_tx, TransformOrigin, &["top", "bottom"]);
-origin_axis_shorthand!(webkit_origin_ty, TransformOrigin, &["left", "right"]);
+origin_axis_shorthand!(webkit_origin_px, PerspectiveOriginXAxis, &["top", "bottom"]);
+origin_axis_shorthand!(webkit_origin_py, PerspectiveOriginYAxis, &["left", "right"]);
+origin_axis_shorthand!(webkit_origin_tx, TransformOriginXAxis, &["top", "bottom"]);
+origin_axis_shorthand!(webkit_origin_ty, TransformOriginYAxis, &["left", "right"]);
 fn expand_webkit_transform_origin_z(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -2133,16 +2133,10 @@ fn expand_webkit_transform_origin_z(
     let [token] = tokens else {
         return None;
     };
-    let numeric = token
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.'))
-        || token.contains('(');
-    if token.contains('%') || !numeric || !longhand_accepts(TransformOrigin, token, limits) {
+    if token.contains('%') || !longhand_accepts(TransformOriginZAxis, token, limits) {
         return None;
     }
-    let value = format!("50% 50% {token}");
-    push_decl(out, TransformOrigin, &value);
+    push_decl(out, TransformOriginZAxis, token);
     Some(())
 }
 fn expand_slots(

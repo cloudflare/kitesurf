@@ -56,14 +56,35 @@ impl StylePool {
             None => prop,
         };
         if let Some((_, physical)) = prop_id {
+            if matches!(
+                physical,
+                PropertyId::WebkitBorderHorizontalSpacing | PropertyId::WebkitBorderVerticalSpacing
+            ) {
+                let rare = self.rare_layout(base_style.rare_layout);
+                let px = if physical == PropertyId::WebkitBorderHorizontalSpacing {
+                    rare.border_spacing.0
+                } else {
+                    rare.border_spacing.1
+                };
+                return Some(fmt_px(unzoom_f32(px, inv_zoom)));
+            }
             if property_meta(physical).grammar == ValueGrammar::Ext {
                 let stored = self.ext_value(base_style.ext, physical);
                 let from_row = stored.is_some();
+                if physical == PropertyId::WebkitBoxReflect && stored.is_none() {
+                    return Some("none".to_owned());
+                }
                 let mut value = stored
                     .cloned()
                     .or_else(|| crate::properties::ext::initial_value(self, physical))?;
                 if from_row && inv_zoom != 1.0 {
                     crate::cascade::apply::scale_ext_value(&mut value, inv_zoom);
+                }
+                if from_row
+                    && physical == PropertyId::AppRegion
+                    && matches!(value, crate::properties::ext::ExtValue::Keyword("none"))
+                {
+                    return Some("no-drag".to_owned());
                 }
                 let paint = self.paint(base_style.paint);
                 let current = paint.color;

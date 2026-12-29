@@ -7,7 +7,7 @@
 use super::backgrounds::{
     BORDER_IMAGE_OUTSET, BORDER_IMAGE_REPEAT, BORDER_IMAGE_SLICE, BORDER_IMAGE_WIDTH,
 };
-use super::syntax::{parse_part, rows, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
+use super::syntax::{parse_part, rows, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
 use super::{
     ExtRow, ExtValue, Sep, AUTO, COLOR, IMAGE, LENGTH_NON_NEGATIVE, LENGTH_PCT, NUMBER_ANY, NONE,
 };
@@ -79,17 +79,25 @@ fn ext_list(sep: Sep, items: Vec<ExtValue>) -> ExtValue {
     }
 }
 
+fn origin_axis(h: bool, i: &mut Input<'_>, p: &mut StylePool, c: &ExtCtx<'_>) -> Option<ExtValue> {
+    let part = super::syntax::parse_pos_part(h, false, i, p, c)?;
+    Some(ExtValue::LengthPct(super::syntax::position_value(part, p)))
+}
+fn parse_origin_x(i: &mut Input<'_>, p: &mut StylePool, c: &ExtCtx<'_>) -> Option<ExtValue> {
+    origin_axis(true, i, p, c)
+}
+fn parse_origin_y(i: &mut Input<'_>, p: &mut StylePool, c: &ExtCtx<'_>) -> Option<ExtValue> {
+    origin_axis(false, i, p, c)
+}
+static ORIGIN_X_AXIS: Syntax = Syntax::Custom(parse_origin_x);
+static ORIGIN_Y_AXIS: Syntax = Syntax::Custom(parse_origin_y);
+
 /// `-webkit-box-reflect`: direction, offset, and an optional mask nine-piece image.
 fn parse_box_reflect(
     input: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let first = input.peek()?;
-    if first.kind() == ComponentKind::Ident && crate::ascii::eq_ci(first.text(), "none") {
-        input.next_component()?;
-        return input.peek().is_none().then_some(ExtValue::Keyword("none"));
-    }
     let direction = parse_part(&REFLECT_DIRECTION, input, pool, ctx)?;
     let mark = input.save();
     let offset = match parse_part(&LENGTH_PCT, input, pool, ctx) {
@@ -150,12 +158,17 @@ pub static ROWS: &[ExtRow] = rows! {
     WebkitMaskBoxImageSlice => "0 fill", BORDER_IMAGE_SLICE;
     WebkitMaskBoxImageSource => "none", IMAGE;
     WebkitMaskBoxImageWidth => "auto", BORDER_IMAGE_WIDTH;
+    PerspectiveOriginXAxis => "50%", ORIGIN_X_AXIS;
+    PerspectiveOriginYAxis => "50%", ORIGIN_Y_AXIS;
     WebkitRtlOrdering => "logical", Syntax::Keywords(&["logical", "visual"]);
     WebkitTapHighlightColor => "rgba(0, 0, 0, 0.18)", COLOR;
     WebkitTextCombine => "none", Syntax::Keywords(&["none", "horizontal"]);
     WebkitTextDecorationsInEffect => "none", TEXT_DECORATIONS_IN_EFFECT;
     WebkitTextStrokeColor => "currentcolor", COLOR;
     WebkitTextStrokeWidth => "0px", TEXT_STROKE_WIDTH;
+    TransformOriginXAxis => "50%", ORIGIN_X_AXIS;
+    TransformOriginYAxis => "50%", ORIGIN_Y_AXIS;
+    TransformOriginZAxis => "0px", super::LENGTH_ANY;
     WebkitUserDrag => "auto", Syntax::Keywords(&["auto", "none", "element"]);
     WebkitUserModify => "read-only", Syntax::Keywords(&["read-only", "read-write", "read-write-plaintext-only"]);
 };

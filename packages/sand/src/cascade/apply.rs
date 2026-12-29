@@ -499,7 +499,15 @@ impl<'s> ApplyState<'s> {
             .get_or_insert_with(|| pool.ext_style(id).0.to_vec())
     }
 
-    fn set_ext(&mut self, prop: PropertyId, value: ext::ExtValue, pool: &mut StylePool) {
+    fn current_ext(&self, prop: PropertyId, pool: &StylePool) -> Option<ext::ExtValue> {
+        let Some(rows) = self.cold.ext.as_ref() else {
+            return pool.ext_value(self.box_style.ext, prop).cloned();
+        };
+        let index = rows.binary_search_by_key(&prop, |(id, _)| *id).ok()?;
+        rows.get(index).map(|entry| entry.1.clone())
+    }
+
+    fn set_ext(&mut self, prop: PropertyId, value: ext::ExtValue, pool: &StylePool) {
         if ext::initial_value(pool, prop).is_some_and(|initial| initial == value) {
             self.clear_ext(prop, pool);
             return;
@@ -878,7 +886,7 @@ fn apply_with_state<'a>(
         return state.finish(pool);
     }
     let mut early_indices: EarlyIndices = InlineVec::new();
-    let (has_custom_winner, sorted) = scan_winners(winners, &mut early_indices);
+    let (has_custom_winner, sorted, has_component) = scan_winners(winners, &mut early_indices);
     let has_early = !early_indices.is_empty();
     if !sorted {
         sort_winners(winners);
@@ -917,9 +925,9 @@ fn apply_with_state<'a>(
     }
     let env = state.effective_env(env);
     if state.effective_zoom != 1.0 {
-        apply_main_pass::<true>(state, set, env, limits, pool, scratch);
+        apply_main_pass::<true>(state, set, env, limits, pool, scratch, has_component);
     } else {
-        apply_main_pass::<false>(state, set, env, limits, pool, scratch);
+        apply_main_pass::<false>(state, set, env, limits, pool, scratch, has_component);
     }
     state.finish(pool)
 }
@@ -951,6 +959,61 @@ const BORDER_IMAGE_MASK: u64 = {
     mask
 };
 
+fn is_special_base(prop: PropertyId) -> bool {
+    use PropertyId::*;
+    matches!(prop, BorderSpacing | TransformOrigin | PerspectiveOrigin)
+}
+
+fn component_slot(prop: PropertyId) -> Option<(PropertyId, usize)> {
+    use PropertyId::*;
+    Some(match prop {
+        WebkitBorderHorizontalSpacing => (BorderSpacing, 0),
+        WebkitBorderVerticalSpacing => (BorderSpacing, 1),
+        TransformOriginXAxis => (TransformOrigin, 0),
+        TransformOriginYAxis => (TransformOrigin, 1),
+        TransformOriginZAxis => (TransformOrigin, 2),
+        PerspectiveOriginXAxis => (PerspectiveOrigin, 0),
+        PerspectiveOriginYAxis => (PerspectiveOrigin, 1),
+        _ => return None,
+    })
+}
+
+fn write_component(
+    s: &mut ApplyState,
+    base: PropertyId,
+    index: usize,
+    value: ext::ExtValue,
+    pool: &StylePool,
+) -> bool {
+    if base == PropertyId::BorderSpacing {
+        let ext::ExtValue::Px(px) = value else {
+            return false;
+        };
+        let (mut x, mut y) = s.rare_ref(pool).border_spacing;
+        let slot = if index == 0 { &mut x } else { &mut y };
+        *slot = px;
+        s.rare_mut(pool).border_spacing = (x, y);
+        return true;
+    }
+    let current = s
+        .current_ext(base, pool)
+        .or_else(|| ext::initial_value(pool, base));
+    let Some(ext::ExtValue::List { items, .. }) = current else {
+        return false;
+    };
+    let mut items = items.to_vec();
+    let Some(slot) = items.get_mut(index) else {
+        return false;
+    };
+    *slot = value;
+    let list = ext::ExtValue::List {
+        sep: ext::Sep::Space,
+        items: items.into_boxed_slice(),
+    };
+    s.set_ext(base, list, pool);
+    true
+}
+
 /// Apply winners that survived the custom and early passes, in priority order.
 /// Outlined so the main loop keeps its locals apart from the other passes.
 #[inline(never)]
@@ -961,6 +1024,7 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
+    has_component: bool,
 ) {
     let mut ctx = MainPass {
         state,
@@ -975,6 +1039,7 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
     let mut seen = [0u64; SEEN_WORD_COUNT];
     let mut border_unseen = 0u64;
     let mut deferred: Option<Vec<(WinnerEntry, PropertyId)>> = None;
+    let mut specials: Vec<(WinnerEntry, PropertyId)> = Vec::new();
     // Writing mode and direction are settled by the early pass, so hoist them.
     let writing_mode = ctx.state.box_style.writing_mode;
     let direction = ctx.state.box_style.direction;
@@ -982,6 +1047,10 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
         use CompiledValue::{Raw, RawNoVar, Wide};
         let property = entry.property;
         if property == PropertyId::Custom || is_early_prop(property) {
+            continue;
+        }
+        if has_component && (is_special_base(property) || component_slot(property).is_some()) {
+            specials.push((*entry, property));
             continue;
         }
         if entry.border_image_reset {
@@ -1038,6 +1107,12 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
                 .push((*entry, physical));
         }
         seen[slot] |= bit;
+    }
+    for &(entry, physical) in specials.iter().rev() {
+        if ctx.apply_cold(&entry, physical, 0) {
+            let index = physical as usize;
+            seen[index >> 6] |= 1u64 << (index & 63);
+        }
     }
     let color_settled = ctx.state.color_settled;
     if let Some(deferred) = deferred.filter(|_| color_settled) {
@@ -1390,13 +1465,15 @@ fn collect_early(winners: &[WinnerEntry], early: &mut EarlyIndices) {
     }
 }
 
-fn scan_winners(winners: &[WinnerEntry], early: &mut EarlyIndices) -> (bool, bool) {
+fn scan_winners(winners: &[WinnerEntry], early: &mut EarlyIndices) -> (bool, bool, bool) {
     let mut has_custom = false;
     let mut sorted = true;
+    let mut has_component = false;
     let mut prev: Option<CascadeKey> = None;
     early.clear();
     for (idx, entry) in winners.iter().enumerate() {
         has_custom |= entry.property == PropertyId::Custom;
+        has_component |= component_slot(entry.property).is_some();
         if is_early_prop(entry.property) {
             early.push(idx as u32);
         }
@@ -1405,7 +1482,7 @@ fn scan_winners(winners: &[WinnerEntry], early: &mut EarlyIndices) -> (bool, boo
         }
         prev = Some(entry.key);
     }
-    (has_custom, sorted)
+    (has_custom, sorted, has_component)
 }
 
 fn sort_winners(winners: &mut [WinnerEntry]) {
@@ -4407,7 +4484,11 @@ fn apply_one(
     let (ctx, env, limits) = (&vc.eval, &vc.env, vc.limits);
     use PropertyId::*;
     if property_meta(prop).grammar == ValueGrammar::Ext {
-        if ext::row(prop).is_some_and(|row| row.initial == v) {
+        let component = component_slot(prop);
+        if component.is_none()
+            && prop != WebkitBoxReflect
+            && ext::row(prop).is_some_and(|row| row.initial == v)
+        {
             s.clear_ext(prop, pool);
             return true;
         }
@@ -4431,6 +4512,9 @@ fn apply_one(
         let Some(value) = ext::parse(syntax, v, pool, &ext_ctx) else {
             return false;
         };
+        if let Some((base, index)) = component {
+            return write_component(s, base, index, value, pool);
+        }
         s.set_ext(prop, value, pool);
         return true;
     }

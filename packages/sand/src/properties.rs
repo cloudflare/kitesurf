@@ -209,6 +209,8 @@ properties! {
     WebkitMaskBoxImageSlice "-webkit-mask-box-image-slice" false Ext;
     WebkitMaskBoxImageSource "-webkit-mask-box-image-source" false Ext;
     WebkitMaskBoxImageWidth "-webkit-mask-box-image-width" false Ext;
+    PerspectiveOriginXAxis "-webkit-perspective-origin-x" false Ext;
+    PerspectiveOriginYAxis "-webkit-perspective-origin-y" false Ext;
     WebkitRtlOrdering "-webkit-rtl-ordering" true Ext;
     WebkitTapHighlightColor "-webkit-tap-highlight-color" true Ext;
     WebkitTextCombine "-webkit-text-combine" true Ext;
@@ -217,6 +219,9 @@ properties! {
     WebkitTextSecurity "-webkit-text-security" true Ext;
     WebkitTextStrokeColor "-webkit-text-stroke-color" true Ext;
     WebkitTextStrokeWidth "-webkit-text-stroke-width" true Ext;
+    TransformOriginXAxis "-webkit-transform-origin-x" false Ext;
+    TransformOriginYAxis "-webkit-transform-origin-y" false Ext;
+    TransformOriginZAxis "-webkit-transform-origin-z" false Ext;
     WebkitUserDrag "-webkit-user-drag" false Ext;
     WebkitUserModify "-webkit-user-modify" true Ext;
     AccentColor "accent-color" true Ext;
@@ -994,6 +999,8 @@ fn alias_property_id(lower: &str) -> Option<PropertyId> {
         "-webkit-mask-box-image-slice" => WebkitMaskBoxImageSlice,
         "-webkit-mask-box-image-source" => WebkitMaskBoxImageSource,
         "-webkit-mask-box-image-width" => WebkitMaskBoxImageWidth,
+        "-webkit-perspective-origin-x" => PerspectiveOriginXAxis,
+        "-webkit-perspective-origin-y" => PerspectiveOriginYAxis,
         "-webkit-rtl-ordering" => WebkitRtlOrdering,
         "-webkit-tap-highlight-color" => WebkitTapHighlightColor,
         "-webkit-text-combine" => WebkitTextCombine,
@@ -1002,6 +1009,9 @@ fn alias_property_id(lower: &str) -> Option<PropertyId> {
         "-webkit-text-security" => WebkitTextSecurity,
         "-webkit-text-stroke-color" => WebkitTextStrokeColor,
         "-webkit-text-stroke-width" => WebkitTextStrokeWidth,
+        "-webkit-transform-origin-x" => TransformOriginXAxis,
+        "-webkit-transform-origin-y" => TransformOriginYAxis,
+        "-webkit-transform-origin-z" => TransformOriginZAxis,
         "-webkit-user-drag" => WebkitUserDrag,
         "-webkit-user-modify" => WebkitUserModify,
         _ => return None,
@@ -1140,13 +1150,13 @@ shorthands! {
     WebkitMaskBoxImage "-webkit-mask-box-image" => [WebkitMaskBoxImageSource, WebkitMaskBoxImageSlice, WebkitMaskBoxImageWidth, WebkitMaskBoxImageOutset, WebkitMaskBoxImageRepeat];
     WebkitMaskPosition "-webkit-mask-position" => [MaskPositionX, MaskPositionY];
     WebkitPerspective "-webkit-perspective" => [Perspective];
-    WebkitPerspectiveOriginX "-webkit-perspective-origin-x" => [PerspectiveOrigin];
-    WebkitPerspectiveOriginY "-webkit-perspective-origin-y" => [PerspectiveOrigin];
+    WebkitPerspectiveOriginX "-webkit-perspective-origin-x" => [PerspectiveOriginXAxis];
+    WebkitPerspectiveOriginY "-webkit-perspective-origin-y" => [PerspectiveOriginYAxis];
     WebkitTextStroke "-webkit-text-stroke" => [WebkitTextStrokeWidth, WebkitTextStrokeColor];
     WebkitTransform "-webkit-transform" => [Transform];
-    WebkitTransformOriginX "-webkit-transform-origin-x" => [TransformOrigin];
-    WebkitTransformOriginY "-webkit-transform-origin-y" => [TransformOrigin];
-    WebkitTransformOriginZ "-webkit-transform-origin-z" => [TransformOrigin];
+    WebkitTransformOriginX "-webkit-transform-origin-x" => [TransformOriginXAxis];
+    WebkitTransformOriginY "-webkit-transform-origin-y" => [TransformOriginYAxis];
+    WebkitTransformOriginZ "-webkit-transform-origin-z" => [TransformOriginZAxis];
     All "all" => [];
     Animation "animation" => [AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationName, AnimationTimeline, AnimationRangeStart, AnimationRangeEnd];
     AnimationRange "animation-range" => [AnimationRangeStart, AnimationRangeEnd];
