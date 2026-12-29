@@ -1924,7 +1924,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !oof(style))
             .ink_overflow(ink)
-            .clips_overflow(style.overflow_x != crate::style_extract::OverflowMode::Visible || style.overflow_y != crate::style_extract::OverflowMode::Visible || style.clips_paint_contain())
+            .clips_overflow(crate::fc::clips_own_overflow(ctx, box_id, style) || style.clips_paint_contain())
             .payload(payload),
     );
     // Text with lines can lose them later, once it is far from the screen. Who asks for all rows
@@ -2026,7 +2026,7 @@ fn replay_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, node_id: Option<NodeId>
         .padding(edges.padding).border(edges.border).margin(edges.margin).scroll_overflow(PhysicalSize { width: border_inline, height: border_block })
         .baselines(baseline(record.first_baseline), baseline(record.last_baseline)).z_index(style.z_index()).stacking_context(stacking)
         .positioned(style.position != PositionKind::Static).float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !oof(style))
-        .ink_overflow(border).clips_overflow(style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible || style.clips_paint_contain())
+        .ink_overflow(border).clips_overflow(crate::fc::clips_own_overflow(ctx, box_id, style) || style.clips_paint_contain())
         .payload(FragmentPayload::EvictedInline { line_count: record.line_count }));
     if space.keep_inline_band.0 > f32::NEG_INFINITY { ctx.fragments.keep_evicted_layout(fragment, space, border_block - edges.logical.block_end); }
     if ctx.boxes.has_ruby() { ctx.fragments.set_inline_bottom_gap(fragment, 0.0); } for node in seen { ctx.fragments.register_inline_node(node, fragment); }

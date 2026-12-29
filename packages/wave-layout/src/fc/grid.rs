@@ -1029,9 +1029,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .positioned(style.position != PositionKind::Static)
             .float(style.float != crate::style_extract::FloatSide::None && !is_placed)
             .clips_overflow(
-                style.overflow_x != crate::style_extract::OverflowMode::Visible
-                    || style.overflow_y != crate::style_extract::OverflowMode::Visible
-                    || style.clips_paint_contain(),
+                crate::fc::clips_own_overflow(ctx, id, style) || style.clips_paint_contain(),
             ),
     );
     if extra.is_empty() {

@@ -22,7 +22,7 @@ use crate::geometry::{
 use crate::sort::sort_keyed;
 use crate::style_extract::{
     AlignValue, BorderCollapse, BoxSizing, BoxStyle, CaptionSide, DisplayMode, FloatSide,
-    LengthPctAuto, OverflowMode, PositionKind, TableLayoutMode, VerticalAlign,
+    LengthPctAuto, PositionKind, TableLayoutMode, VerticalAlign,
 };
 use crate::{BoxId, FragmentId};
 use rustc_hash::FxHashMap;
@@ -1522,9 +1522,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         }
     }
     let r0 = rect(0.0, 0.0, border_box_width, 0.0);
-    let clips = !matches!(style.overflow_x, OverflowMode::Visible)
-        || !matches!(style.overflow_y, OverflowMode::Visible)
-        || style.clips_paint_contain();
+    let clips = crate::fc::clips_own_overflow(run.ctx, table_id, style) || style.clips_paint_contain();
     let has_captions = !st.top_caps.is_empty() || !st.bottom_caps.is_empty();
     let mut table_init = FragmentInit::new(table_id, table.node_id, r0)
         .margin(pe(margin))
@@ -3071,7 +3069,7 @@ pub(crate) fn cell_border(style: &BoxStyle, collapsed: Option<&Collapsed>, cell:
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests {
-    use super::*; use crate::box_tree::BoxNode;
+    use super::*; use crate::box_tree::BoxNode; use crate::style_extract::OverflowMode;
     #[test]
     fn occ_grid_refuses_overflowing_allocation() {
         let mut occ = OccGrid::default();

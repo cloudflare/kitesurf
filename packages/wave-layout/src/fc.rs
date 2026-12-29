@@ -28,6 +28,8 @@ mod split_inline;
 pub mod table;
 pub(crate) mod text_box;
 pub(crate) mod text_sizes;
+#[cfg(test)]
+mod viewport_overflow_tests;
 pub(crate) mod waiting;
 
 use wave_dom::Document;
@@ -1623,6 +1625,22 @@ pub(crate) fn body_overflow_propagates(ctx: &LayoutCtx<'_>, node: &BoxNode) -> b
     }
     let style = ctx.boxes.style_by_id(parent_node.style_id);
     style.overflow_x == OverflowMode::Visible && style.overflow_y == OverflowMode::Visible
+}
+
+/// Whether the box cuts its own overflow. That of the root element, and of a `body` below a root
+/// without any, belongs to the viewport, however small their boxes are.
+pub(crate) fn clips_own_overflow(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {
+    if style.overflow_x == OverflowMode::Visible && style.overflow_y == OverflowMode::Visible {
+        return false;
+    }
+    let Some(node) = ctx.boxes.get(box_id) else {
+        return true;
+    };
+    let is_root_element = node.node_id.zip(ctx.doc).is_some_and(|(id, doc)| {
+        let links = doc.links(id);
+        links.is_some_and(|links| links.parent == Some(doc.root()))
+    });
+    !is_root_element && !body_overflow_propagates(ctx, node)
 }
 
 #[derive(Clone, Copy, Default)]

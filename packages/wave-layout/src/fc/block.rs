@@ -2184,11 +2184,7 @@ mod inner {
     }
 
     fn clips_overflow_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {
-        if body_overflow_propagates(ctx, box_id) {
-            style.clips_paint_contain() || style.has_contain_cb()
-        } else {
-            clips_overflow(style)
-        }
+        crate::fc::clips_own_overflow(ctx, box_id, style) || style.clips_paint_contain() || style.has_contain_cb()
     }
 
     // The overflow of the root and of the body can belong to the viewport. That scrolls over all of
@@ -2245,7 +2241,6 @@ mod inner {
         (mode, dir)
     }
 
-    fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible || style.clips_paint_contain() || style.has_contain_cb() }
     pub(crate) fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
     fn height_basis(space: &ConstraintSpace) -> Option<f32> { if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block } }
 

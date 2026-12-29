@@ -678,7 +678,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             .stacking_context(ctx.creates_stacking_context(box_id))
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_out_of_flow(style))
-            .clips_overflow(!matches!(style.overflow_x, OverflowMode::Visible) || !matches!(style.overflow_y, OverflowMode::Visible) || style.clips_paint_contain()),
+            .clips_overflow(crate::fc::clips_own_overflow(ctx, box_id, style) || style.clips_paint_contain()),
     );
     let scroll_end = crate::fc::ScrollEnd::new(style, padding[1], padding[2]);
     let (mut ink, mut max_x, mut max_y) = (border_rect, 0.0f32, 0.0f32);
