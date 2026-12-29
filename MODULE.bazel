@@ -170,7 +170,6 @@ cargo_workspaces.workspace(
         "packages/wave-layout": "//packages/wave-layout:Cargo.toml",
         "packages/wave-paint": "//packages/wave-paint:Cargo.toml",
         "packages/sand": "//packages/sand:Cargo.toml",
-        "packages/sand-oracle": "//packages/sand-oracle:Cargo.toml",
         "packages/wave-text": "//packages/wave-text:Cargo.toml",
     },
 )

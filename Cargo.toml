@@ -24,7 +24,6 @@ members = [
   "packages/wave-layout",
   "packages/wave-paint",
   "packages/sand",
-  "packages/sand-oracle",
   "packages/wave-text",
   "packages/renderer-core",
   "packages/scene-host-wasm",
