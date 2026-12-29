@@ -297,7 +297,7 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         return PackedResume::NONE;
     }
     if marks & FLAG_BOUND != 0 {
-        return bound::push_construct_bound_slot(vm, g1[0] as u32, marks, site);
+        return bound::push_construct_bound_slot(vm, callee, g1[0] as u32, marks, site);
     }
     let Some(caller) = vm.frames.last() else {
         return PackedResume::NONE;

@@ -279,6 +279,16 @@ fn push_js_frame(
         if header.flags & crate::builtins::function::FLAG_BOUND != 0 {
             return super_call::construct_bound_slow(vm, host, callee, site);
         }
+    } else if header.flags & crate::builtins::function::FLAG_BOUND != 0 {
+        store_pc(vm, resume_pc);
+        let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
+        return match forward::invoke_bound(vm, host, callee, &args) {
+            Ok(value) => {
+                set_reg(vm, caller_base + usize::from(a), value);
+                CallOutcome::Value(value)
+            }
+            Err(error) => fail_call(vm, instr_pc, error),
+        };
     } else if header.flags & FLAG_CTOR != 0 {
         let error = call_text::class_without_new(vm, callee, chunk);
         return fail_call(vm, instr_pc, error);

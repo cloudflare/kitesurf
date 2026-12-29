@@ -167,6 +167,14 @@ pub(super) fn scan_closure_fast(
         return;
     }
     let upval_id = if word3 & u64::from(FLAG_INLINE_UPVALS) != 0 {
+        if word3 & u64::from(crate::builtins::function::FLAG_BOUND) != 0 {
+            push_obj_raw(marks, &mut work.gray, next, slot);
+            if let Some(&[this_bits, arg0_bits]) = cells.get(index + 2) {
+                push_slot_words(marks, str_clean, str_compound, work, next, Value(this_bits));
+                push_slot_words(marks, str_clean, str_compound, work, next, Value(arg0_bits));
+            }
+            return;
+        }
         let Some(id) = UpvalListId::from_raw(slot) else {
             return;
         };
