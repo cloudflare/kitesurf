@@ -176,6 +176,139 @@ impl LiteralBuf {
     }
 }
 
+fn finish_vec(strings: &mut StringArena, out: Vec<u8>, both_ascii: bool) -> Sid {
+    if both_ascii && out.len() <= SHORT_ASCII {
+        let mut short = [0u8; SHORT_ASCII];
+        short[..out.len()].copy_from_slice(&out);
+        return strings.alloc_short_ascii(short, out.len() as u8);
+    }
+    if both_ascii {
+        strings.adopt_ascii(out)
+    } else {
+        strings.adopt_latin1(out)
+    }
+}
+
+enum ReplaceGlobal {
+    Miss,
+    Vec {
+        out: Vec<u8>,
+        last_start: usize,
+        out_len: usize,
+    },
+    Buf {
+        buf: LiteralBuf,
+        last_start: usize,
+        out_len: usize,
+    },
+}
+
+fn replace_global_iter(
+    haystack: &[u8],
+    with: &[u8],
+    pat_len: usize,
+    mut iter: impl Iterator<Item = usize>,
+) -> R<ReplaceGlobal> {
+    let input_len = haystack.len();
+    let Some(first) = iter.next() else {
+        return Ok(ReplaceGlobal::Miss);
+    };
+    if input_len > 64 && with.len() <= pat_len {
+        if input_len > MAX_STRING_UNITS as usize {
+            return Err(err(ErrorKind::RangeError, "Invalid string length"));
+        }
+        let mut out = Vec::new();
+        if out.try_reserve_exact(input_len).is_err() {
+            return Err(err(ErrorKind::RangeError, "Invalid string length"));
+        }
+        out.extend_from_slice(&haystack[..first]);
+        let mut from = first + pat_len;
+        let mut last_start = first;
+        if with.is_empty() {
+            for pos in iter {
+                out.extend_from_slice(&haystack[from..pos]);
+                last_start = pos;
+                from = pos + pat_len;
+            }
+        } else {
+            out.extend_from_slice(with);
+            for pos in iter {
+                out.extend_from_slice(&haystack[from..pos]);
+                out.extend_from_slice(with);
+                last_start = pos;
+                from = pos + pat_len;
+            }
+        }
+        out.extend_from_slice(&haystack[from..]);
+        let out_len = out.len();
+        return Ok(ReplaceGlobal::Vec {
+            out,
+            last_start,
+            out_len,
+        });
+    }
+    let mut buf = LiteralBuf::new(input_len)?;
+    buf.push(&haystack[..first])?;
+    buf.push(with)?;
+    let mut from = first + pat_len;
+    let mut last_start = first;
+    for pos in iter {
+        buf.push(&haystack[from..pos])?;
+        buf.push(with)?;
+        last_start = pos;
+        from = pos + pat_len;
+    }
+    buf.push(&haystack[from..])?;
+    let out_len = buf.len;
+    Ok(ReplaceGlobal::Buf {
+        buf,
+        last_start,
+        out_len,
+    })
+}
+
+fn finish_replace_global(
+    vm: &mut Vm,
+    input: Sid,
+    template: Sid,
+    pat_len: usize,
+    input_len: usize,
+    built: ReplaceGlobal,
+) -> R<LiteralOutcome> {
+    match built {
+        ReplaceGlobal::Miss => {
+            vm.charge_work(input_len as u64)?;
+            Ok(LiteralOutcome::Miss)
+        }
+        ReplaceGlobal::Vec {
+            out,
+            last_start,
+            out_len,
+        } => {
+            vm.charge_work((input_len + out_len) as u64)?;
+            let both_ascii = vm.heap.strings.is_ascii(input) && vm.heap.strings.is_ascii(template);
+            let result = finish_vec(&mut vm.heap.strings, out, both_ascii);
+            Ok(LiteralOutcome::Hit {
+                result,
+                last: last_start as u32..(last_start + pat_len) as u32,
+            })
+        }
+        ReplaceGlobal::Buf {
+            buf,
+            last_start,
+            out_len,
+        } => {
+            vm.charge_work((input_len + out_len) as u64)?;
+            let both_ascii = vm.heap.strings.is_ascii(input) && vm.heap.strings.is_ascii(template);
+            let result = buf.finish(&mut vm.heap.strings, both_ascii);
+            Ok(LiteralOutcome::Hit {
+                result,
+                last: last_start as u32..(last_start + pat_len) as u32,
+            })
+        }
+    }
+}
+
 fn find_lit(hay: &[u8], pat: &[u8]) -> Option<usize> {
     if pat.len() == 1 && hay.len() < 32 {
         return hay.iter().position(|&b| b == pat[0]);
@@ -264,6 +397,32 @@ fn replace_literal_general(
     let pat = decode_ascii_literal(pat, &mut pat_buf)?;
     let input_len = haystack.len();
     let pat_len = pat.len();
+    if global && pat_len == 1 && input_len >= 32 {
+        let built = match replace_global_iter(
+            haystack,
+            with,
+            pat_len,
+            memchr::memchr_iter(pat[0], haystack),
+        ) {
+            Ok(built) => built,
+            Err(error) => return Some(Err(error)),
+        };
+        return Some(finish_replace_global(
+            vm, input, template, pat_len, input_len, built,
+        ));
+    }
+    if global && pat_len > 1 && input_len >= 64 {
+        let built = {
+            let finder = memchr::memmem::Finder::new(pat);
+            match replace_global_iter(haystack, with, pat_len, finder.find_iter(haystack)) {
+                Ok(built) => built,
+                Err(error) => return Some(Err(error)),
+            }
+        };
+        return Some(finish_replace_global(
+            vm, input, template, pat_len, input_len, built,
+        ));
+    }
     let Some(first) = find_lit(haystack, pat) else {
         if let Err(error) = vm.charge_work(input_len as u64) {
             return Some(Err(error));
