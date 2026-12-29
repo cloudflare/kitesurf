@@ -1156,8 +1156,8 @@ fn parse_plain_number(text: &str) -> Option<f32> {
     if !first.is_ascii_digit() && !matches!(first, b'.' | b'+' | b'-') {
         return None;
     }
-    let num = crate::values::calc::parse_css_number(text)? as f32;
-    num.is_finite().then_some(num)
+    let num = crate::values::calc::parse_css_number(text)?;
+    Some(crate::values::calc::normalize_number(num) as f32)
 }
 
 pub(crate) fn font_weight_keyword(v: &str) -> Option<f32> {
@@ -1587,8 +1587,7 @@ pub(super) fn parse_px_non_neg(v: &str, ctx: &EvalContext, limits: &StyleLimits)
 
 pub(super) fn parse_number(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
     let num = eval_number(v, ctx, limits)?;
-    let narrowed = num as f32;
-    narrowed.is_finite().then_some(narrowed)
+    Some(crate::values::calc::normalize_number(num) as f32)
 }
 
 #[inline(never)]
@@ -1983,6 +1982,12 @@ mod tests {
         );
         let size = parse_font_size("clamp(12px, 80%, 20px)", 16.0, &c, &l).unwrap();
         assert!((size - 12.8).abs() < 1e-3, "{size}");
+        assert_eq!(
+            parse_line_height("1e40", 1000.0, &c, &l),
+            Some(LineHeightValue::Number(f32::MAX))
+        );
+        assert_eq!(parse_number("1e40", &c, &l), Some(f32::MAX));
+        assert_eq!(parse_number("-1e40", &c, &l), Some(f32::MIN));
     }
 
     #[test]

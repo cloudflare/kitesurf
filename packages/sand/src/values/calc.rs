@@ -732,7 +732,7 @@ fn eval_calc_tree_anchors_at_depth(
     into_calc_length(value)
 }
 
-fn normalize_number(v: f64) -> f64 {
+pub(crate) fn normalize_number(v: f64) -> f64 {
     let v = if v.is_nan() { 0.0 } else { v };
     v.clamp(f64::from(f32::MIN), f64::from(f32::MAX))
 }
@@ -1333,7 +1333,14 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     } else {
         crate::ascii::parse_css_f64(s.get(..consumed)?)?
     };
-    num.is_finite().then_some((num, s.get(consumed..)?))
+    if num.is_finite() {
+        return Some((num, s.get(consumed..)?));
+    }
+    if num.is_nan() {
+        return None;
+    }
+    let clamped = if num < 0.0 { f64::MIN } else { f64::MAX };
+    Some((clamped, s.get(consumed..)?))
 }
 
 #[inline(never)]
@@ -3062,6 +3069,8 @@ mod tests {
         assert_eq!(eval_time("5", &c, &l), None);
         assert_eq!(parse_css_number("1."), None);
         assert_eq!(parse_css_number("nan"), None);
+        assert_eq!(parse_css_number("1e400"), Some(f64::MAX));
+        assert_eq!(parse_css_number("-1e400"), Some(f64::MIN));
         assert_eq!(eval_number("nan", &c, &l), None);
         assert_eq!(eval_number("calc(1em / 1px)", &c, &l), Some(16.0));
         let wide = EvalContext {

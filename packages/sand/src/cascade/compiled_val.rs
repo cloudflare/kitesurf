@@ -367,8 +367,8 @@ fn compile_positive_int(text: &str, max: u32) -> CompiledValue {
 }
 
 fn parse_finite_f32(text: &str) -> Option<f32> {
-    let value = crate::values::calc::parse_css_number(text)? as f32;
-    value.is_finite().then_some(value)
+    let value = crate::values::calc::parse_css_number(text)?;
+    Some(crate::values::calc::normalize_number(value) as f32)
 }
 
 #[cold]
@@ -619,6 +619,14 @@ mod tests {
         assert_eq!(
             compile_value(P::FlexGrow, "calc(-1)"),
             CompiledValue::Num(0.0)
+        );
+        assert_eq!(
+            compile_value(P::FlexGrow, "1e40"),
+            CompiledValue::Num(f32::MAX)
+        );
+        assert_eq!(
+            compile_value(P::LineHeight, "1e40"),
+            CompiledValue::Num(f32::MAX)
         );
     }
 
