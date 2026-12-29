@@ -1,0 +1,20 @@
+
+index 65b4f1c..3daf08d 100644
+
+
+
+
+
+
+@@ -1097,11 +1085,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
+
+@@ -1261,8 +1252,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
+
+@@ -1274,10 +1264,10 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
+@@ -1381,17 +1371,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+
+
+

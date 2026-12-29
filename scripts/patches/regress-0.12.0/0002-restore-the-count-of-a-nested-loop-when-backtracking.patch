@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 12:58:33 +0000
+Subject: [PATCH] restore the count of a nested loop when backtracking
+
+Entering a loop reset its count without saving it, so backtracking into an earlier round of an outer
+loop started the inner loop again. Such patterns never finished or missed matches.
+---
+ src/classicalbacktrack.rs | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index a533458..981c1f9 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -992,7 +992,13 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+                         if !self.charge(1) {
+                             return None;
+                         }
+-                        // Entering a loop, not re-entering it.
++                        // Entering a loop, not re-entering it. Backtracking into an earlier round of
++                        // an outer loop needs the count that this loop had there.
++                        let data = *self.s.loops.mat(fields.loop_id as usize);
++                        self.push_backtrack(BacktrackInsn::SetLoopData {
++                            id: fields.loop_id,
++                            data,
++                        });
+                         self.s.loops.mat(fields.loop_id as usize).iters = 0;
+                         match self.run_loop(fields, pos, ip) {
+                             Some(next_ip) => {

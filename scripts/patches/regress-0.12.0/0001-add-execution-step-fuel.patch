@@ -1,0 +1,534 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 11:35:51 +0000
+Subject: [PATCH] add execution step fuel
+
+Add budgeted find methods for UTF-8, UTF-16 and UCS-2 input. Charge matching work by scanned input, backreference length, and lookaround group copies, stopping once the budget is spent. Skip starts inside a failed leading one-character loop run and sort string-set alternatives longest first. Existing find APIs use no limit.
+---
+ src/api.rs                | 128 ++++++++++++++++++++++++++++---
+ src/classicalbacktrack.rs | 155 ++++++++++++++++++++++++++++++--------
+ src/emit.rs               |   1 +
+ src/insn.rs               |   4 +
+ src/parse.rs              |  13 +++-
+ 5 files changed, 257 insertions(+), 44 deletions(-)
+
+diff --git a/src/api.rs b/src/api.rs
+index c8815c7..804c335 100644
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -1,17 +1,71 @@
+-use crate::classicalbacktrack;
++use crate::classicalbacktrack::{self, BacktrackExecutor, MatchAttempter};
+ use crate::emit;
+-use crate::exec;
+-use crate::indexing;
+-use crate::insn::CompiledRegex;
++use crate::exec::{self, MatchProducer};
++use crate::indexing::{self, InputIndexer, Utf8Input};
++use crate::insn::{CompiledRegex, Insn};
++use crate::ir;
+ use crate::optimizer;
+ use crate::parse;
+ use crate::types::MAX_CAPTURE_GROUPS;
+
+ #[cfg(feature = "utf16")]
+-use crate::{
+-    classicalbacktrack::MatchAttempter,
+-    indexing::{InputIndexer, Ucs2Input, Utf16Input},
+-};
++use crate::indexing::{Ucs2Input, Utf16Input};
++
++type BudgetedMatch = (Option<Match>, u64, bool);
++
++fn contains_backref(node: &ir::Node) -> bool {
++    match node {
++        ir::Node::BackRef { .. } => true,
++        ir::Node::Cat(nodes) => nodes.iter().any(contains_backref),
++        ir::Node::Alt(left, right) => contains_backref(left) || contains_backref(right),
++        ir::Node::CaptureGroup { contents, .. }
++        | ir::Node::LookaroundAssertion { contents, .. } => contains_backref(contents),
++        ir::Node::Loop { loopee, .. } | ir::Node::Loop1CharBody { loopee, .. } => {
++            contains_backref(loopee)
++        }
++        _ => false,
++    }
++}
++
++fn is_skippable_char_loop(loopee: &ir::Node, quant: ir::Quantifier) -> bool {
++    quant.max.is_none() && loopee.matches_exactly_one_char()
++}
++
++fn leading_char_loop_skip(node: &ir::Node, flags: Flags) -> bool {
++    if flags.sticky || flags.no_opt || contains_backref(node) {
++        return false;
++    }
++    let mut first = node;
++    while let ir::Node::Cat(nodes) = first {
++        match nodes.first() {
++            Some(next) => first = next,
++            None => return false,
++        }
++    }
++    match first {
++        ir::Node::Loop {
++            loopee,
++            quant,
++            enclosed_groups,
++        } => enclosed_groups.start >= enclosed_groups.end && is_skippable_char_loop(loopee, *quant),
++        _ => false,
++    }
++}
++
++fn budgeted_match<Input: InputIndexer>(
++    re: &CompiledRegex,
++    input: Input,
++    start: usize,
++    budget: u64,
++) -> BudgetedMatch {
++    let matcher = MatchAttempter::new(re, input.left_end()).with_budget(budget);
++    let mut executor = BacktrackExecutor::new(input, matcher);
++    let matched = executor
++        .initial_position(start)
++        .and_then(|pos| executor.next_match(pos, &mut None));
++    let (used, exhausted) = executor.budget_used(budget);
++    (matched, used, exhausted)
++}
+
+ #[cfg(feature = "backend-pikevm")]
+ use crate::pikevm;
+@@ -53,6 +107,9 @@ pub struct Flags {
+     /// If set, the regex is interpreted as a UnicodeSets regex.
+     /// Equivalent to the 'v' flag in JavaScript.
+     pub unicode_sets: bool,
++
++    /// If set, the caller enforces sticky start positions; skip optimization is disabled.
++    pub sticky: bool,
+ }
+
+ impl Flags {
+@@ -109,6 +166,7 @@ impl fmt::Display for Flags {
+             no_opt: _,
+             unicode,
+             unicode_sets,
++            sticky: _,
+         } = *self;
+         if multiline {
+             f.write_str("m")?;
+@@ -426,10 +484,16 @@ impl Regex {
+     {
+         let flags = flags.into();
+         let mut ire = parse::try_parse(pattern, flags)?;
++        let skip_leading_loop = leading_char_loop_skip(&ire.node, flags);
+         if !flags.no_opt {
+             optimizer::optimize(&mut ire);
+         }
+-        let cr = emit::emit(&ire);
++        let mut cr = emit::emit(&ire);
++        if skip_leading_loop {
++            cr.leading_loop_ip = cr.insns.iter().position(|insn| {
++                matches!(insn, Insn::Loop1CharBody { max_iters, .. } if *max_iters == usize::MAX)
++            });
++        }
+         Ok(Regex { cr })
+     }
+
+@@ -475,6 +539,20 @@ impl Regex {
+         backends::find(self, text, start)
+     }
+
++    /// Searches `text` from `start` within `budget` backtracking steps.
++    pub fn find_from_with_budget(&self, text: &str, start: usize, budget: u64) -> BudgetedMatch {
++        assert!(
++            start >= text.len() || text.is_char_boundary(start),
++            "start index is not on a char boundary"
++        );
++        budgeted_match(
++            &self.cr,
++            Utf8Input::new(text, self.cr.flags.unicode),
++            start,
++            budget,
++        )
++    }
++
+     /// Searches `text` to find the first match.
+     /// The input text is expected to be ascii-only: only ASCII case-folding is
+     /// supported.
+@@ -533,6 +611,38 @@ impl Regex {
+         )
+     }
+
++    /// Searches UTF-16 `text` from `start` within `budget` backtracking steps.
++    #[cfg(feature = "utf16")]
++    pub fn find_from_utf16_with_budget(
++        &self,
++        text: &[u16],
++        start: usize,
++        budget: u64,
++    ) -> BudgetedMatch {
++        budgeted_match(
++            &self.cr,
++            Utf16Input::new(text, self.cr.flags.unicode),
++            start,
++            budget,
++        )
++    }
++
++    /// Searches UCS-2 `text` from `start` within `budget` backtracking steps.
++    #[cfg(feature = "utf16")]
++    pub fn find_from_ucs2_with_budget(
++        &self,
++        text: &[u16],
++        start: usize,
++        budget: u64,
++    ) -> BudgetedMatch {
++        budgeted_match(
++            &self.cr,
++            Ucs2Input::new(text, self.cr.flags.unicode),
++            start,
++            budget,
++        )
++    }
++
+     /// Replaces the first match of the regex in `text` with the replacement string.
+     ///
+     /// The replacement string may contain capture group references in the form `$1`, `$2`, etc.,
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index d1e4d26..a533458 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -73,6 +73,9 @@ pub(crate) struct MatchAttempter<'a, Input: InputIndexer> {
+     re: &'a CompiledRegex,
+     bts: Vec<BacktrackInsn<Input>>,
+     s: State<Input::Position>,
++    steps_left: u64,
++    exhausted: bool,
++    leading_loop_end: Option<Input::Position>,
+ }
+
+ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+@@ -84,9 +87,28 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+                 loops: vec![LoopData::new(entry); re.loops as usize],
+                 groups: vec![GroupData::new(); re.groups as usize],
+             },
++            steps_left: u64::MAX,
++            exhausted: false,
++            leading_loop_end: None,
+         }
+     }
+
++    pub(crate) fn with_budget(mut self, budget: u64) -> Self {
++        self.steps_left = budget;
++        self
++    }
++
++    #[inline(always)]
++    fn charge(&mut self, units: u64) -> bool {
++        if self.steps_left < units {
++            self.steps_left = 0;
++            self.exhausted = true;
++            return false;
++        }
++        self.steps_left -= units;
++        true
++    }
++
+     #[inline(always)]
+     fn push_backtrack(&mut self, bt: BacktrackInsn<Input>) {
+         self.bts.push(bt)
+@@ -179,7 +201,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+     }
+
+     // Drive the loop up to \p max times.
+-    // \return the position (min, max), or None on failure.
++    // \return the position (min, max), or the last position reached on failure.
+     #[inline(always)]
+     fn run_scm_loop_impl<Dir: Direction, Scm: SingleCharMatcher<Input, Dir>>(
+         input: &Input,
+@@ -188,13 +210,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         max: usize,
+         dir: Dir,
+         matcher: Scm,
+-    ) -> Option<(Input::Position, Input::Position)> {
++    ) -> Result<(Input::Position, Input::Position), Input::Position> {
+         debug_assert!(min <= max, "min should be <= max");
+         // Drive the iteration min times.
+         // That tells us the min position.
+         for _ in 0..min {
++            let saved = pos;
+             if !matcher.matches(input, dir, &mut pos) {
+-                return None;
++                return Err(saved);
+             }
+         }
+         let min_pos = pos;
+@@ -208,7 +231,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+             }
+         }
+         let max_pos = pos;
+-        Some((min_pos, max_pos))
++        Ok((min_pos, max_pos))
+     }
+
+     // Compute the maximum position from a starting position, up to a limit.
+@@ -240,10 +263,12 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         max: usize,
+         dir: Dir,
+         ip: IP,
+-    ) -> Option<(Input::Position, Input::Position)> {
++    ) -> Result<(Input::Position, Input::Position), Input::Position> {
+         match re.insns.iat(ip + 1) {
+             &Insn::Char(c) => {
+-                let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
++                let Some(c) = <<Input as InputIndexer>::Element as ElementType>::try_from(c) else {
++                    return Err(pos);
++                };
+                 Self::run_scm_loop_impl(input, pos, min, max, dir, scm::Char { c })
+             }
+             &Insn::Bracket(idx) => {
+@@ -387,24 +412,50 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         ip: IP,
+         greedy: bool,
+     ) -> Option<IP> {
+-        // For non-greedy loops, we can avoid computing the maximum match eagerly.
+-        // We'll only compute it when we need to set up backtracking.
+-        let (min_pos, max_pos) = if greedy {
+-            // For greedy loops, compute both min and max positions
+-            Self::with_scm_loop_impl(self.re, input, *pos, min, max, dir, ip)?
+-        } else {
+-            // For non-greedy loops, initially only compute the minimum position
+-            let (min_pos, _) = Self::with_scm_loop_impl(self.re, input, *pos, min, min, dir, ip)?;
+-
+-            // For non-greedy loops, we only compute the max position if we need to set up backtracking
+-            let max_pos = if min < max {
+-                // We need to compute the max for backtracking purposes
+-                Self::with_scm_compute_max(self.re, input, min_pos, max - min, dir, ip)?
++        let start_offset = input.pos_to_offset(*pos);
++        let scan = (|| -> Result<(Input::Position, Input::Position), Input::Position> {
++            // For non-greedy loops, we can avoid computing the maximum match eagerly.
++            // We'll only compute it when we need to set up backtracking.
++            if greedy {
++                // For greedy loops, compute both min and max positions
++                Self::with_scm_loop_impl(self.re, input, *pos, min, max, dir, ip)
+             } else {
+-                min_pos
+-            };
+-            (min_pos, max_pos)
++                // For non-greedy loops, initially only compute the minimum position
++                let (min_pos, _) =
++                    Self::with_scm_loop_impl(self.re, input, *pos, min, min, dir, ip)?;
++
++                // For non-greedy loops, we only compute the max position if we need to set up backtracking
++                let max_pos = if min < max {
++                    // We need to compute the max for backtracking purposes
++                    match Self::with_scm_compute_max(self.re, input, min_pos, max - min, dir, ip) {
++                        Some(max_pos) => max_pos,
++                        None => return Err(min_pos),
++                    }
++                } else {
++                    min_pos
++                };
++                Ok((min_pos, max_pos))
++            }
++        })();
++        let is_leading_loop = self.re.leading_loop_ip == Some(ip);
++        let (min_pos, max_pos) = match scan {
++            Ok(positions) => positions,
++            Err(reached) => {
++                if is_leading_loop {
++                    self.leading_loop_end = Some(reached);
++                }
++                let scanned = start_offset.abs_diff(input.pos_to_offset(reached)) as u64;
++                self.charge(1 + scanned / 8);
++                return None;
++            }
+         };
++        let scanned = start_offset.abs_diff(input.pos_to_offset(max_pos)) as u64;
++        if !self.charge(1 + scanned / 8) {
++            return None;
++        }
++        if is_leading_loop {
++            self.leading_loop_end = Some(max_pos);
++        }
+
+         debug_assert!(
+             if Dir::FORWARD {
+@@ -455,9 +506,13 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         end_group: CaptureGroupID,
+         negate: bool,
+     ) -> bool {
++        let groups = end_group.saturating_sub(start_group) as u64;
+         // Copy capture groups, because if the match fails (or if we are inverted)
+         // we need to restore these.
+         let range = (start_group as usize)..(end_group as usize);
++        if !self.charge(1 + groups / 8) {
++            return false;
++        }
+         // TODO: consider retaining storage here?
+         // Temporarily defeat backtracking.
+         let saved_groups = self.s.groups.iat(range.clone()).to_vec();
+@@ -476,6 +531,9 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         // If we are a positive lookahead that successfully matched, retain the
+         // capture groups (but we need to set up backtracking). Otherwise restore
+         // them.
++        if !self.charge(1 + groups / 8) {
++            return false;
++        }
+         if matched && !negate {
+             for (idx, cg) in saved_groups.iter().enumerate() {
+                 debug_assert!(idx + (start_group as usize) < MAX_CAPTURE_GROUPS);
+@@ -854,12 +912,19 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+                         group: cg_idx,
+                         icase,
+                     } => {
+-                        let cg = self.s.groups.mat(cg_idx as usize);
++                        let orig_range = self.s.groups.mat(cg_idx as usize).as_range();
+                         // Backreferences to a capture group that did not match always succeed (ES5
+                         // 15.10.2.9).
+                         // Note we may be in the capture group we are examining, e.g. /(abc\1)/.
+                         let matched;
+-                        if let Some(orig_range) = cg.as_range() {
++                        if let Some(orig_range) = orig_range {
++                            let length = input
++                                .pos_to_offset(orig_range.start)
++                                .abs_diff(input.pos_to_offset(orig_range.end))
++                                as u64;
++                            if !self.charge(1 + length / 8) {
++                                return None;
++                            }
+                             if icase {
+                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
+                             } else {
+@@ -924,6 +989,9 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+                     }
+
+                     Insn::EnterLoop(fields) => {
++                        if !self.charge(1) {
++                            return None;
++                        }
+                         // Entering a loop, not re-entering it.
+                         self.s.loops.mat(fields.loop_id as usize).iters = 0;
+                         match self.run_loop(fields, pos, ip) {
+@@ -980,13 +1048,18 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
+             // This after the backtrack loop.
+             // A break 'backtrack will jump here.
+-            if self.try_backtrack(input, &mut ip, &mut pos, dir) {
+-                continue 'nextinsn;
+-            } else {
++            if !self.try_backtrack(input, &mut ip, &mut pos, dir) {
+                 // We have exhausted the backtracking stack.
+-                debug_assert!(self.bts.len() == 1, "Should have exhausted backtrack stack");
++                debug_assert!(
++                    self.bts.len() == 1 || self.exhausted,
++                    "Should have exhausted backtrack stack"
++                );
+                 return None;
+             }
++            if !self.charge(1) {
++                return None;
++            }
++            continue 'nextinsn;
+         }
+
+         // This is outside the nextinsn loop.
+@@ -1005,11 +1078,17 @@ pub struct BacktrackExecutor<'r, Input: InputIndexer> {
+     matcher: MatchAttempter<'r, Input>,
+ }
+
+-#[cfg(feature = "utf16")]
+ impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
+     pub(crate) fn new(input: Input, matcher: MatchAttempter<'r, Input>) -> Self {
+         Self { input, matcher }
+     }
++
++    pub(crate) fn budget_used(&self, budget: u64) -> (u64, bool) {
++        (
++            budget.saturating_sub(self.matcher.steps_left),
++            self.matcher.exhausted,
++        )
++    }
+ }
+
+ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+@@ -1077,6 +1156,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+             if Input::CODE_UNITS_ARE_BYTES {
+                 pos = inp.find_bytes(pos, prefix_search)?;
+             }
++            self.matcher.leading_loop_end = None;
+             if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
+                 // If we matched the empty string, we have to increment.
+                 if end != pos {
+@@ -1086,8 +1166,21 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+                 }
+                 return Some(self.successful_match(pos, end));
+             }
+-            // Didn't find it at this position, try the next one.
+-            pos = inp.next_right_pos(pos)?;
++            if !self.matcher.charge(1) {
++                return None;
++            }
++            // Didn't find it at this position, try the next one. If a leading char loop
++            // failed, every start inside the run it scanned has the same possible end
++            // positions, so resume past that run.
++            let mut next = inp.next_right_pos(pos)?;
++            if self.matcher.re.leading_loop_ip.is_some() {
++                if let Some(run_end) = self.matcher.leading_loop_end {
++                    if run_end > next {
++                        next = run_end;
++                    }
++                }
++            }
++            pos = next;
+         }
+     }
+ }
+diff --git a/src/emit.rs b/src/emit.rs
+index 04577e5..22c46f1 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -454,6 +454,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
+             group_names: Box::new([]),
+             flags: n.flags,
+             start_pred: startpredicate::predicate_for_re(n),
++            leading_loop_ip: None,
+         },
+     };
+     emitter.emit_node(&n.node);
+diff --git a/src/insn.rs b/src/insn.rs
+index 003e1ee..b4b3868 100644
+--- a/src/insn.rs
++++ b/src/insn.rs
+@@ -197,6 +197,10 @@ pub struct CompiledRegex {
+     // Predicate to rapidly find the first potential match.
+     pub start_pred: StartPredicate,
+
++    // Instruction of the leading unbounded one-character loop when a failed attempt may skip its
++    // character run, or None when that optimization is ineligible.
++    pub leading_loop_ip: Option<usize>,
++
+     // Number of loops, used to populate loop data.
+     pub loops: u32,
+
+diff --git a/src/parse.rs b/src/parse.rs
+index 40e1701..075d417 100644
+--- a/src/parse.rs
++++ b/src/parse.rs
+@@ -1647,9 +1647,14 @@ where
+                         }
+                     }
+                     PropertyEscapeKind::StringSet(_) if negate => error("Invalid character escape"),
+-                    PropertyEscapeKind::StringSet(strings) => Ok(ir::Node::StringSet {
+-                        alternatives: strings.iter().map(|s| Box::from(*s)).collect(),
+-                        icase: self.flags.icase,
+-                    }),
++                    PropertyEscapeKind::StringSet(strings) => {
++                        let mut alternatives: Vec<Box<[u32]>> =
++                            strings.iter().map(|s| Box::from(*s)).collect();
++                        alternatives.sort_by(|a, b| b.len().cmp(&a.len()));
++                        Ok(ir::Node::StringSet {
++                            alternatives,
++                            icase: self.flags.icase,
++                        })
++                    }
+                 }
+             }

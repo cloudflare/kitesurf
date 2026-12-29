@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 02:33:42 +0000
+Subject: [PATCH] join alternatives into a balanced tree
+
+Later passes recurse over the tree. Nested to the right it was as deep as the number of alternatives, and a pattern with thousands of them overflowed the stack.
+---
+ src/parse.rs | 20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/src/parse.rs b/src/parse.rs
+index 2235f4b..276b01d 100644
+--- a/src/parse.rs
++++ b/src/parse.rs
+@@ -298,15 +298,21 @@ fn make_cat(nodes: ir::NodeList) -> ir::Node {
+     }
+ }
+
+-fn make_alt(nodes: ir::NodeList) -> ir::Node {
+-    let mut mright = None;
+-    for node in nodes.into_iter().rev() {
+-        match mright {
+-            None => mright = Some(node),
+-            Some(right) => mright = Some(ir::Node::Alt(Box::new(node), Box::new(right))),
++/// Joins alternatives, in order, into a balanced tree. Later passes recurse over the tree, and a
++/// page can have a pattern with thousands of alternatives.
++fn make_alt(mut nodes: ir::NodeList) -> ir::Node {
++    while nodes.len() > 1 {
++        let mut pairs = Vec::with_capacity(nodes.len().div_ceil(2));
++        let mut rest = nodes.into_iter();
++        while let Some(left) = rest.next() {
++            pairs.push(match rest.next() {
++                Some(right) => ir::Node::Alt(Box::new(left), Box::new(right)),
++                None => left,
++            });
+         }
++        nodes = pairs;
+     }
+-    mright.unwrap_or(ir::Node::Empty)
++    nodes.pop().unwrap_or(ir::Node::Empty)
+ }
+
+ /// \return a CodePointSet for a given character escape (positive or negative).

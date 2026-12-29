@@ -1,0 +1,12 @@
+
+
+
+index 857fce8..a953847 100644
+@@ -1151,6 +1151,24 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+
+@@ -1167,6 +1185,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+@@ -1177,7 +1199,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+
+
+
+
