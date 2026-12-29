@@ -89,7 +89,7 @@ pub fn flipped_rules(sheets: &[(&str, Option<&str>)], old: Env, new: Env) -> Opt
 }
 
 fn uses_viewport_units(styles: &DocumentStyles, node: NodeId) -> bool {
-    let style = styles.style_for(node.index());
+    let style = styles.style_for(node.index() as usize);
     if style != StyleId::INITIAL && styles.pool.uses_viewport_units(style) {
         return true;
     }
@@ -110,7 +110,7 @@ pub fn invalidate_viewport_unit_styles(doc: &Document, styles: &DocumentStyles) 
 pub fn recascade_styles(doc: &Document, styles: &DocumentStyles) -> Vec<NodeId> {
     doc.iter_nodes()
         .filter(|&(node, links)| {
-            links.kind == NodeKind::Element && styles.style_for(node.index()) != StyleId::INITIAL
+            links.kind == NodeKind::Element && styles.style_for(node.index() as usize) != StyleId::INITIAL
         })
         .map(|(node, _)| node)
         .collect()
@@ -140,7 +140,7 @@ fn elements_matching(
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        if styles.style_for(id.index()) == StyleId::INITIAL {
+        if styles.style_for(id.index() as usize) == StyleId::INITIAL {
             continue;
         }
         let sand_id = SandNodeId(id.index());
