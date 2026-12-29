@@ -12,6 +12,7 @@ pub mod effects;
 pub mod filters_text;
 pub mod host_geometry;
 pub mod host_paint;
+pub mod inline_boxes;
 pub mod inline_text;
 pub mod interaction;
 pub mod masks;
