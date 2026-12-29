@@ -7,16 +7,15 @@
 
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::context::{ConstraintSpace, SharedSpaces};
-use crate::fragment::Look;
+use crate::fragment::{ChunkedMap, Look};
 use crate::{BoxId, DenseBits};
 
 /// Boxes whose questions are kept. Each takes about 50 bytes, and a page where containers measure
 /// more boxes than this needs the memory for other things.
-const MAX_BOXES: usize = 28_672; // As many as a hash table with 32,768 slots takes.
+const MAX_BOXES: usize = 28_672; // 112 chunks of 256 boxes.
 /// A box that gets more questions than this has a container that keeps changing its size, and then
 /// an edit in it would have to answer all of them.
 const MAX_QUESTIONS: usize = 16;
@@ -89,9 +88,9 @@ impl Marks {
 
 /// Questions count from the pass that asked them, like the answers in the measure cache. They hold
 /// until something in the box is dirty, because then all boxes around it ask again.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(super) struct Requests {
-    by_box: FxHashMap<BoxId, SmallVec<[Request; 1]>>,
+    by_box: ChunkedMap<SmallVec<[Request; 1]>, BoxId>,
     lost: Marks, // Boxes with a question that is not here.
     spaces: SharedSpaces,
 }
@@ -106,12 +105,12 @@ impl Requests {
     }
 
     pub(super) fn note(&mut self, id: BoxId, question: Question, space: &ConstraintSpace) {
-        if self.by_box.len() >= MAX_BOXES && !self.by_box.contains_key(&id) {
+        if self.by_box.len() >= MAX_BOXES && !self.by_box.contains_key(id) {
             self.lose(id);
             return;
         }
         let space = self.spaces.share_without_place(space);
-        let asked = self.by_box.entry(id).or_default();
+        let asked = self.by_box.get_or_default(id);
         asked.retain(|old| !old.is_repeated_by(&question, &space));
         if asked.len() >= MAX_QUESTIONS {
             asked.clear();
@@ -134,34 +133,37 @@ impl Requests {
     }
 
     pub(super) fn of(&self, id: BoxId) -> Vec<Request> {
-        let asked = self.by_box.get(&id).into_iter().flatten();
+        let asked = self.by_box.get(id).into_iter().flatten();
         asked.cloned().collect()
     }
 
     /// Drop the questions of a box whose validity has moved.
     pub(super) fn drop_box(&mut self, id: BoxId) {
-        self.by_box.remove(&id);
+        self.by_box.remove(id);
     }
 
-    /// Give back SmallVec slack and shrink the map when it holds too much room for its entries.
+    /// Give back SmallVec slack.
     pub(super) fn finish_pass(&mut self) {
-        for asked in self.by_box.values_mut() {
+        for (_, asked) in self.by_box.iter_mut() {
             if asked.capacity() > 1 && asked.capacity() > asked.len() {
                 asked.shrink_to_fit();
             }
         }
-        super::shrink_map(&mut self.by_box);
     }
 
     /// Move the questions of boxes to their new ids. A box without one is laid out again, and so
     /// are those around it.
     pub(super) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
         let old = std::mem::take(&mut self.by_box);
-        self.by_box = old
-            .into_iter()
-            .filter_map(|(id, asked)| Some((new_id(id)?, asked)))
-            .filter(|(_, asked)| !asked.is_empty())
-            .collect();
+        for (id, asked) in old.into_entries() {
+            let Some(kept) = new_id(id) else {
+                continue;
+            };
+            if asked.is_empty() {
+                continue;
+            }
+            self.by_box.insert(kept, asked);
+        }
         self.lost.keep_boxes(&new_id);
     }
 }

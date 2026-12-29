@@ -1304,6 +1304,8 @@ impl ArenaId for BoxId {
 #[derive(Debug)]
 pub(crate) struct ChunkedMap<V, K = FragmentId> {
     chunks: Vec<Option<Box<Chunk<V>>>>,
+    /// How many entries are held, so `len` costs no walk over the chunks.
+    len: usize,
     key: std::marker::PhantomData<K>,
 }
 
@@ -1311,6 +1313,7 @@ impl<V, K> Default for ChunkedMap<V, K> {
     fn default() -> Self {
         Self {
             chunks: Vec::new(),
+            len: 0,
             key: std::marker::PhantomData,
         }
     }
@@ -1343,10 +1346,11 @@ impl<V> Chunk<V> {
         Some(self.index[slot] as usize)
     }
 
-    fn insert(&mut self, slot: u8, value: V) {
+    /// Insert an entry, returning whether the slot was empty before.
+    fn insert(&mut self, slot: u8, value: V) -> bool {
         if let Some(at) = self.position(slot as usize) {
             self.entries[at] = value;
-            return;
+            return false;
         }
         let at = self.entries.len();
         grow_small(&mut self.entries, 1);
@@ -1355,6 +1359,7 @@ impl<V> Chunk<V> {
         self.slots.push(slot);
         self.index[slot as usize] = at as u8;
         self.present[(slot as usize) >> 6] |= 1u64 << (slot & 63);
+        true
     }
 
     fn remove(&mut self, slot: u8) -> Option<V> {
@@ -1371,6 +1376,20 @@ impl<V> Chunk<V> {
     fn iter(&self) -> impl Iterator<Item = (u8, &V)> {
         self.slots.iter().copied().zip(self.entries.iter())
     }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (u8, &mut V)> {
+        self.slots.iter().copied().zip(self.entries.iter_mut())
+    }
+}
+
+/// The chunk at `chunk_index`, made when it is missing.
+fn chunk_mut<V>(chunks: &mut Vec<Option<Box<Chunk<V>>>>, chunk_index: usize) -> &mut Chunk<V> {
+    if chunk_index >= chunks.len() {
+        let extra = chunk_index + 1 - chunks.len();
+        grow_small(chunks, extra);
+        chunks.resize_with(chunk_index + 1, || None);
+    }
+    chunks[chunk_index].get_or_insert_with(|| Box::new(Chunk::new()))
 }
 
 impl<V, K: ArenaId> ChunkedMap<V, K> {
@@ -1392,16 +1411,31 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
         self.get(id).is_some()
     }
 
+    /// The value of `id`, made with `V::default` when the map has none for it.
+    pub(crate) fn get_or_default(&mut self, id: K) -> &mut V
+    where
+        V: Default,
+    {
+        let slot = id.slot();
+        let slot_in_chunk = (slot & 255) as u8;
+        let chunk = chunk_mut(&mut self.chunks, (slot >> 8) as usize);
+        if chunk.position(slot_in_chunk as usize).is_none() {
+            chunk.insert(slot_in_chunk, V::default());
+            self.len += 1;
+        }
+        let at = chunk
+            .position(slot_in_chunk as usize)
+            .expect("the slot is there");
+        &mut chunk.entries[at]
+    }
+
     pub(crate) fn insert(&mut self, id: K, value: V) {
         let slot = id.slot();
-        let chunk_index = (slot >> 8) as usize;
-        if chunk_index >= self.chunks.len() {
-            let extra = chunk_index + 1 - self.chunks.len();
-            grow_small(&mut self.chunks, extra);
-            self.chunks.resize_with(chunk_index + 1, || None);
+        let added =
+            chunk_mut(&mut self.chunks, (slot >> 8) as usize).insert((slot & 255) as u8, value);
+        if added {
+            self.len += 1;
         }
-        let chunk = self.chunks[chunk_index].get_or_insert_with(|| Box::new(Chunk::new()));
-        chunk.insert((slot & 255) as u8, value);
     }
 
     pub(crate) fn remove(&mut self, id: K) -> Option<V> {
@@ -1412,6 +1446,7 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
         if chunk.entries.is_empty() {
             self.chunks[chunk_index] = None;
         }
+        self.len -= 1;
         Some(removed)
     }
 
@@ -1432,12 +1467,33 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
             })
     }
 
+    /// Every entry, in chunk order, with its value to change.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (K, &mut V)> + '_ {
+        self.chunks
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(chunk_index, chunk)| {
+                let base = (chunk_index as u32) << 8;
+                chunk.iter_mut().flat_map(move |chunk| {
+                    chunk.iter_mut().map(move |(slot, value)| {
+                        let index = base + u32::from(slot);
+                        let id = K::from_slot(index).expect("a stored slot has an id");
+                        (id, value)
+                    })
+                })
+            })
+    }
+
     pub(crate) fn keys(&self) -> impl Iterator<Item = K> + '_ {
         self.iter().map(|(id, _)| id)
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.chunks.iter().all(Option::is_none)
+        self.len == 0
     }
 
     #[cfg(test)]
@@ -1471,6 +1527,7 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
 
     /// Keep only the entries that `keep` accepts, freeing a chunk that it empties.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(K, &mut V) -> bool) {
+        let mut removed = 0;
         for chunk_index in 0..self.chunks.len() {
             let base = (chunk_index as u32) << 8;
             let Some(chunk) = self.chunks[chunk_index].as_mut() else {
@@ -1486,11 +1543,13 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
                     continue;
                 }
                 chunk.remove(slot);
+                removed += 1;
             }
             if chunk.entries.is_empty() {
                 self.chunks[chunk_index] = None;
             }
         }
+        self.len -= removed;
     }
 }
 
@@ -3758,6 +3817,36 @@ mod tests {
         let entries: Vec<_> = map.iter().map(|(id, &value)| (id.index(), value)).collect();
         assert_eq!(entries, vec![(1, 2), (255, 256)]);
         assert!(map.chunks[1].is_none());
+    }
+
+    #[test]
+    fn chunked_map_counts_defaults_edits_and_retains_entries() {
+        let mut map: super::ChunkedMap<u32> = super::ChunkedMap::default();
+        assert_eq!(map.len(), 0);
+        for index in [1u32, 300, 600] {
+            map.insert(fragment_id(index), index);
+        }
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.chunk_count(), 3);
+        let entry = map.get_or_default(fragment_id(301));
+        assert_eq!(*entry, 0);
+        *entry = 7;
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.get(fragment_id(301)), Some(&7));
+        for (_, value) in map.iter_mut() {
+            *value += 1;
+        }
+        let entries: Vec<_> = map.iter().map(|(id, &value)| (id.index(), value)).collect();
+        assert_eq!(entries, vec![(1, 2), (300, 301), (301, 8), (600, 601)]);
+        map.retain(|_, value| *value < 100);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.chunk_count(), 2);
+        assert_eq!(map.remove(fragment_id(1)), Some(2));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.chunk_count(), 1);
+        assert!(map
+            .iter_mut()
+            .all(|(id, &mut value)| id.index() == 301 && value == 8));
     }
 
     #[test]

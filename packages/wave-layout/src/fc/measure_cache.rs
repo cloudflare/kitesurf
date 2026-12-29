@@ -13,6 +13,7 @@ use wave_dom::Document;
 use super::probe::Probed;
 use crate::box_tree::BoxTree;
 use crate::context::ConstraintSpace;
+use crate::fragment::ChunkedMap;
 use crate::geometry::IntrinsicSizes;
 use crate::BoxId;
 use requests::{Marks, Requests};
@@ -22,7 +23,7 @@ pub(crate) use requests::{Question, Request};
 pub(crate) const MAX_PROBE_ENTRIES_PER_BOX: usize = 8;
 
 /// Intrinsic sizes and trial layouts of boxes, kept across passes while the box stays clean.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct MeasureCache {
     pass: u32,
     /// By box index: the first pass whose measurements of that box still hold.
@@ -47,15 +48,15 @@ struct Stamped<T> {
 }
 
 /// Measurements of one kind, keyed by box and constraint hash.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct StampMap<T> {
-    entries: FxHashMap<BoxId, SmallVec<[(u64, Stamped<T>); 1]>>,
+    entries: ChunkedMap<SmallVec<[(u64, Stamped<T>); 1]>, BoxId>,
 }
 
 impl<T: Copy> StampMap<T> {
     fn get(&mut self, box_id: BoxId, hash: u64, pass: u32, valid_from: &[u32]) -> Option<T> {
         let from = valid_from_at(valid_from, box_id);
-        let list = self.entries.get_mut(&box_id)?;
+        let list = self.entries.get_mut(box_id)?;
         let (_, entry) = list.iter_mut().find(|(known, _)| *known == hash)?;
         if entry.measured < from {
             return None;
@@ -70,7 +71,7 @@ impl<T: Copy> StampMap<T> {
             measured: pass,
             used: pass,
         };
-        let list = self.entries.entry(box_id).or_default();
+        let list = self.entries.get_or_default(box_id);
         if let Some((_, entry)) = list.iter_mut().find(|(known, _)| *known == hash) {
             *entry = stamped;
             return false;
@@ -80,28 +81,28 @@ impl<T: Copy> StampMap<T> {
     }
 
     fn take(&mut self, box_id: BoxId, hash: u64, valid_from: &[u32]) -> Option<T> {
-        let list = self.entries.get_mut(&box_id)?;
+        let list = self.entries.get_mut(box_id)?;
         let at = list.iter().position(|(known, _)| *known == hash)?;
         let (_, entry) = list.remove(at);
         let is_empty = list.is_empty();
         if is_empty {
-            self.entries.remove(&box_id);
+            self.entries.remove(box_id);
         }
         (entry.measured >= valid_from_at(valid_from, box_id)).then_some(entry.value)
     }
 
     fn remove_box(&mut self, box_id: BoxId) {
-        self.entries.remove(&box_id);
+        self.entries.remove(box_id);
     }
 
     fn len(&self) -> usize {
-        self.entries.values().map(SmallVec::len).sum()
+        self.entries.iter().map(|(_, list)| list.len()).sum()
     }
 
     fn values_mut(&mut self) -> impl Iterator<Item = &mut Stamped<T>> {
         self.entries
-            .values_mut()
-            .flat_map(|list| list.iter_mut().map(|(_, entry)| entry))
+            .iter_mut()
+            .flat_map(|(_, list)| list.iter_mut().map(|(_, entry)| entry))
     }
 
     fn is_empty(&self) -> bool {
@@ -109,7 +110,7 @@ impl<T: Copy> StampMap<T> {
     }
 
     fn prune(&mut self, pass: u32, valid_from: &[u32]) {
-        self.entries.retain(|&box_id, list| {
+        self.entries.retain(|box_id, list| {
             let from = valid_from_at(valid_from, box_id);
             list.retain(|(_, entry)| entry.used + 1 >= pass && entry.measured >= from);
             !list.is_empty()
@@ -118,12 +119,12 @@ impl<T: Copy> StampMap<T> {
 
     fn keep_boxes(&mut self, new_id: &impl Fn(BoxId) -> Option<BoxId>, valid_from: &[u32]) {
         let old = std::mem::take(&mut self.entries);
-        for (box_id, list) in old {
+        for (box_id, list) in old.into_entries() {
             let Some(kept) = new_id(box_id) else {
                 continue;
             };
             let from = valid_from_at(valid_from, box_id);
-            let kept_list = self.entries.entry(kept).or_default();
+            let kept_list = self.entries.get_or_default(kept);
             for (hash, entry) in list {
                 if entry.measured >= from {
                     kept_list.push((hash, entry));
@@ -135,7 +136,7 @@ impl<T: Copy> StampMap<T> {
 
     /// Drop the entries whose box was invalidated since they were made, without copying the map.
     fn drop_stale(&mut self, valid_from: &[u32]) {
-        self.entries.retain(|&box_id, list| {
+        self.entries.retain(|box_id, list| {
             let from = valid_from_at(valid_from, box_id);
             list.retain(|(_, entry)| entry.measured >= from);
             !list.is_empty()
@@ -143,12 +144,11 @@ impl<T: Copy> StampMap<T> {
     }
 
     fn shrink(&mut self) {
-        for list in self.entries.values_mut() {
+        for (_, list) in self.entries.iter_mut() {
             if list.capacity() > 1 && list.capacity() > list.len() {
                 list.shrink_to_fit();
             }
         }
-        shrink_map(&mut self.entries);
     }
 }
 
@@ -181,25 +181,6 @@ impl ProbedPool {
 
     fn get(&self, at: u32) -> Probed {
         self.values.get(at as usize).copied().unwrap_or_default()
-    }
-}
-
-/// Smallest hashbrown capacity that holds `len` entries.
-fn min_capacity(len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let mut buckets = 8usize;
-    while buckets - buckets / 8 < len {
-        buckets *= 2;
-    }
-    buckets - buckets / 8
-}
-
-/// Give back the buckets that a map no longer needs.
-pub(super) fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>) {
-    if map.capacity() > min_capacity(map.len()) {
-        map.shrink_to_fit();
     }
 }
 
@@ -236,7 +217,7 @@ impl MeasureCache {
         if valid_from_at(&self.valid_from, box_id) > self.pass {
             return;
         }
-        let entries = self.probed.entries.get(&box_id);
+        let entries = self.probed.entries.get(box_id);
         let count = entries.map_or(0, |list| list.len());
         let has = entries.is_some_and(|list| list.iter().any(|(known, _)| *known == hash));
         if count >= MAX_PROBE_ENTRIES_PER_BOX && !has {
@@ -294,7 +275,7 @@ impl MeasureCache {
     }
     #[cfg(test)]
     pub(crate) fn has_box_answers(&self, box_id: BoxId) -> bool {
-        self.intrinsic.entries.contains_key(&box_id) || self.probed.entries.contains_key(&box_id)
+        self.intrinsic.entries.contains_key(box_id) || self.probed.entries.contains_key(box_id)
     }
 
     pub(crate) fn requests_of(&self, box_id: BoxId) -> Vec<Request> {
