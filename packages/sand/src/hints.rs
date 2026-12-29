@@ -573,7 +573,7 @@ fn legacy_color(value: &str) -> String {
             digits.push('0');
         }
     }
-    while digits.len() % 3 != 0 {
+    while !digits.len().is_multiple_of(3) {
         digits.push('0');
     }
     let length = digits.len() / 3;
