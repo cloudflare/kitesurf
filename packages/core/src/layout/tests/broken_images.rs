@@ -294,7 +294,7 @@ fn unfetched_lazy_image_reserves_attribute_box_and_zero_without_sizes() {
 #[test]
 fn pending_image_without_both_sizes_has_zero_height() {
     let dom = laid_out(concat!(
-        "<img id=w src='/slow.png' width=120 alt='some words here'>",
+        "<img id=w src='/slow.png' width=120 alt='hi'>",
         "<img id=wh src='/slow2.png' width=120 height=60 alt='some words here'>",
         "<svg id=icon></svg>",
         "<canvas id=cv></canvas>",
