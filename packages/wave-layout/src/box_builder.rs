@@ -58,8 +58,6 @@ const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
 const COLOR_SIZE: (f32, f32) = (50.0, 27.0);
 pub(crate) const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
-/// The parser keeps 512 levels of elements, as Chrome does, and the last one can hold text.
-const MAX_BOX_DEPTH: usize = 514;
 
 pub(crate) use children::{build_children, number_before_first, NewChildren};
 pub(crate) use ordinals::list_around;
@@ -153,7 +151,6 @@ struct Builder<'a> {
     saw_ruby_text: bool,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
-    depth: usize,
     child_stack: Vec<BoxId>,
     /// Inline run bounds of `wrap_runs`, kept to reuse its capacity across calls.
     run_scratch: Vec<(usize, usize)>,
@@ -216,7 +213,6 @@ impl<'a> Builder<'a> {
             saw_ruby_text: false,
             anonymous_style_cache: FxHashMap::default(),
             default_display_cache: FxHashMap::default(),
-            depth: 0,
             child_stack: Vec::new(),
             run_scratch: Vec::new(),
             counters: CounterResolver::new(),
@@ -261,13 +257,13 @@ impl Builder<'_> {
     }
 
     fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
-        if self.depth >= MAX_BOX_DEPTH {
+        // A page that scripts build can be deeper than one from the parser.
+        if crate::fc::stack_is_low() {
             return;
         }
         let Some(node_kind) = self.doc.links(node).map(|links| links.kind) else {
             return;
         };
-        self.depth += 1;
         match node_kind {
             NodeKind::Element => {
                 let el = self.doc.element(node);
@@ -315,7 +311,6 @@ impl Builder<'_> {
             NodeKind::Document | NodeKind::ShadowRoot => self.build_children(node, style, kind),
             NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
         }
-        self.depth -= 1;
     }
 
     /// Note what an element changed for the boxes after it, by its box. A counter that it resets is

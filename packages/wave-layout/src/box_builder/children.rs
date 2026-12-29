@@ -5,7 +5,6 @@
 //! Boxes for some children of a block that has its box already. Counters, quotes and first letters
 //! can depend on the page in front of them, so the caller has to look out for those.
 
-use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_text::fonts::FontRegistry;
 
@@ -52,9 +51,6 @@ pub(crate) fn build_children(
     // one for it.
     tree.clear_computed_style_cache();
     let mut builder = Builder::new(doc, fonts, std::mem::take(tree));
-    let parent = |&node: &NodeId| flat_parent(doc, node);
-    let around = std::iter::successors(block.node_id, parent);
-    builder.depth = around.filter(|&node| doc.element(node).is_some()).count();
     if let Some((list, number)) = list {
         builder.ordinals.go_on_in(list, number);
     }

@@ -6,6 +6,8 @@
 
 use crate::geometry::PhysicalRect;
 use crate::LayoutEngine;
+use markup5ever::LocalName;
+use wave_dom::element::NamespaceId;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
@@ -45,6 +47,33 @@ impl Page {
             .ensure_skipped_descendant_laid_out(doc, text, node);
         self.rect(selector).map(|rect| rect.height)
     }
+
+    /// Run the incremental layout that the next geometry read runs.
+    fn lay_out_again(&mut self) {
+        let Self { doc, text, engine } = self;
+        let _ = engine.layout_document_incremental(doc, text);
+    }
+
+    /// Replace the content of `selector` after a layout, as a page script does.
+    fn set_content(&mut self, selector: &str, html: &str) {
+        let node = self.node(selector);
+        self.doc.set_inner_html(node, html);
+        self.doc.resolve_styles();
+        self.lay_out_again();
+    }
+}
+
+/// The markup of `depth` nested divs around a leaf, with the outer one named `#outer-{name}`.
+fn nested_divs(name: &str, depth: usize, style: &str, text: &str) -> String {
+    let mut html = format!("<div id='outer-{name}'>");
+    for _ in 1..depth {
+        html.push_str("<div>");
+    }
+    html.push_str(&format!("<div style='{style}'>{text}</div>"));
+    for _ in 0..depth {
+        html.push_str("</div>");
+    }
+    html
 }
 
 const SKIP: &str = "section{content-visibility:auto;contain-intrinsic-size:0 100px;\
@@ -171,6 +200,70 @@ fn a_read_opens_a_skipped_box_from_any_depth() {
     let thread = std::thread::Builder::new().stack_size(256 << 20);
     let height = thread.spawn(read).expect("a thread").join();
     assert_eq!(height.expect("no panic"), Some(70.0));
+}
+
+#[test]
+fn a_script_builds_deep_content_in_a_skipped_box_for_a_read() {
+    let read = || {
+        let css = "section{content-visibility:auto;contain-intrinsic-size:0 100px;\
+            position:absolute;left:0;width:300px}";
+        let body = "<section id=a style='top:2000px'></section>\
+            <section id=b style='top:3000px'></section>";
+        let mut page = Page::new(css, body);
+        page.lay_out_again();
+        page.set_content("#a", &nested_divs("a", 520, "height:100px", ""));
+        page.set_content("#b", &nested_divs("b", 400, "height:100px", ""));
+        let (lim, ctl) = (page.read_height("#outer-a"), page.read_height("#outer-b"));
+        (lim, ctl)
+    };
+    // Unoptimized frames are large.
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    let heights = thread.spawn(read).expect("a thread").join();
+    assert_eq!(heights.expect("no panic"), (Some(100.0), Some(100.0)));
+}
+
+#[test]
+fn a_script_builds_deep_content_in_a_skipped_box_and_an_edit_keeps_its_height() {
+    let read = || {
+        let css = "section{content-visibility:auto;contain-intrinsic-size:0 100px;\
+            position:absolute;left:0;width:300px}";
+        let body = "<section id=a style='top:2000px'></section>\
+            <section id=b style='top:3000px'></section>";
+        let mut page = Page::new(css, body);
+        page.lay_out_again();
+        page.set_content("#a", &nested_divs("a", 520, "height:50px", "x"));
+        page.set_content("#b", &nested_divs("b", 400, "height:50px", "x"));
+        let before_lim = page.read_height("#outer-a");
+        let before_ctl = page.read_height("#outer-b");
+        let parents = ["#outer-a", "#outer-b"].map(|selector| {
+            let node = page.node(selector);
+            page.doc
+                .links(node)
+                .and_then(|links| links.parent)
+                .expect("parent")
+        });
+        for parent in parents {
+            let child = page
+                .doc
+                .create_element(LocalName::from("div"), NamespaceId::Html, None);
+            let style = LocalName::from("style");
+            assert!(page
+                .doc
+                .set_attr(child, style, NamespaceId::None, None, "height:30px"));
+            assert!(page.doc.append_child(parent, child));
+        }
+        page.lay_out_again();
+        let after_lim = page.read_height("#outer-a");
+        let after_ctl = page.read_height("#outer-b");
+        ([before_lim, after_lim], [before_ctl, after_ctl])
+    };
+    // Unoptimized frames are large.
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    let heights = thread.spawn(read).expect("a thread").join();
+    assert_eq!(
+        heights.expect("no panic"),
+        ([Some(50.0), Some(50.0)], [Some(50.0), Some(50.0)])
+    );
 }
 
 #[test]
