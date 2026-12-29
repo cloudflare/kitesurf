@@ -6653,6 +6653,7 @@ mod tests {
         let (styles, id, boxed) =
             style("div { --self: var(--self, 10px); width: var(--self, 20px) }");
         assert_eq!(boxed.width, LengthPctAuto::Px(20.0));
+        assert!(custom_prop(&styles, id, "--self").is_none());
     }
 
     #[test]
