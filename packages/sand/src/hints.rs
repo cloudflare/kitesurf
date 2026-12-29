@@ -431,10 +431,10 @@ fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         validate_dimension
     };
     if supported {
-        push_dimension_with(dom, node, out, "width", &[Width], validate);
+        push_dimension(dom, node, out, "width", &[Width], validate);
     }
     if tag != "hr" && (supported || HEIGHT_EXTRA_TAGS.contains(&tag)) {
-        push_dimension_with(dom, node, out, "height", &[Height], validate);
+        push_dimension(dom, node, out, "height", &[Height], validate);
     }
     if image_input || RATIO_TAGS.contains(&tag) {
         let width = dom.attr_value(node, "width").and_then(absolute_dimension);
@@ -450,12 +450,12 @@ fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
 }
 
 fn canvas_dimensions<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
-    let width = dom
-        .attr_value(node, "width")
-        .and_then(parse_html_nonnegative_integer);
-    let height = dom
-        .attr_value(node, "height")
-        .and_then(parse_html_nonnegative_integer);
+    let parse = |attr: &str| {
+        dom.attr_value(node, attr)
+            .and_then(parse_html_nonnegative_integer)
+    };
+    let width = parse("width");
+    let height = parse("height");
     if let Some(width) = width {
         push_hint(out, Width, &px_u32(width));
     }
@@ -523,16 +523,6 @@ fn push_dimension<D: DomView>(
     out: &mut Hints,
     attr: &str,
     props: &[PropertyId],
-) {
-    push_dimension_with(dom, node, out, attr, props, validate_dimension);
-}
-
-fn push_dimension_with<D: DomView>(
-    dom: &D,
-    node: NodeId,
-    out: &mut Hints,
-    attr: &str,
-    props: &[PropertyId],
     validate: fn(&str) -> Option<String>,
 ) {
     let Some(value) = dom.attr_value(node, attr).and_then(validate) else {
@@ -576,19 +566,17 @@ fn validate_dimension(raw: &str) -> Option<String> {
 #[inline(never)]
 fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     if SPACED_TAGS.contains(&tag) {
-        push_dimension(dom, node, out, "hspace", &MARGIN_X);
-        push_dimension(dom, node, out, "vspace", &MARGIN_Y);
+        push_dimension(dom, node, out, "hspace", &MARGIN_X, validate_dimension);
+        push_dimension(dom, node, out, "vspace", &MARGIN_Y, validate_dimension);
     }
     if tag == "body" {
         for &(attr, props) in &BODY_MARGINS {
-            push_dimension_with(
-                dom,
-                node,
-                out,
-                attr,
-                props,
-                validate_html_nonnegative_integer_px,
-            );
+            if let Some(value) = dom
+                .attr_value(node, attr)
+                .and_then(parse_html_nonnegative_integer)
+            {
+                push_all(out, props, &px_u32(value));
+            }
         }
     }
     if is_image_input(dom, node, tag) || BORDER_TAGS.contains(&tag) {
@@ -623,19 +611,8 @@ fn colors<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
 
 fn validate_background_image(raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
-    if value.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(value.len() + 8);
-    out.push_str("url(\"");
-    for ch in value.chars() {
-        if matches!(ch, '"' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push_str("\")");
-    Some(out)
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    (!value.is_empty()).then(|| format!("url(\"{escaped}\")"))
 }
 
 fn validate_color(raw: &str) -> Option<String> {
@@ -793,9 +770,7 @@ fn hidden_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     };
     if tag == "embed" {
         push_all(out, &[Width, Height], "0px");
-        return;
-    }
-    if crate::ascii::eq_ci(raw.trim_ascii(), "until-found") {
+    } else if crate::ascii::eq_ci(raw.trim_ascii(), "until-found") {
         push_hint(out, ContentVisibility, "hidden");
     } else {
         push_hint(out, Display, "none");
@@ -816,9 +791,9 @@ fn direction<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
             return;
         }
         let plaintext = tag == "input"
-            && dom
-                .attr_value(node, "type")
-                .is_some_and(|kind| ci_pick(kind, &["search", "tel", "url", "email"]).is_some());
+            && dom.attr_value(node, "type").is_some_and(|kind| {
+                crate::ascii::eq_ci_any(kind, &["search", "tel", "url", "email"])
+            });
         let bidi = if plaintext { "plaintext" } else { "isolate" };
         push_hint(out, UnicodeBidi, bidi);
         return;
@@ -839,21 +814,21 @@ fn table_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     }
     let framed = dom.attr_value(node, "frame");
     let framed = framed.is_some_and(|value| push_frame(out, value));
-    let rules = is_rules_keyword_attr(dom, node);
-    if rules {
+    if is_rules_keyword_attr(dom, node) {
         push_hint(out, BorderCollapse, "collapse");
+        if !framed && width == 0 {
+            push_all(out, &BORDER_STYLES, "hidden");
+        }
     }
-    if !framed && width == 0 && rules {
-        push_all(out, &BORDER_STYLES, "hidden");
-    }
-    if let Some(raw) = dom.attr_value(node, "bordercolor") {
-        if !raw.is_empty() {
-            if width > 0 && !framed {
-                push_all(out, &BORDER_STYLES, "solid");
-            }
-            if let Some(color) = validate_color(raw) {
-                push_all(out, &BORDER_COLORS, &color);
-            }
+    if let Some(raw) = dom
+        .attr_value(node, "bordercolor")
+        .filter(|raw| !raw.is_empty())
+    {
+        if width > 0 && !framed {
+            push_all(out, &BORDER_STYLES, "solid");
+        }
+        if let Some(color) = validate_color(raw) {
+            push_all(out, &BORDER_COLORS, &color);
         }
     }
     if let Some(value) = dom
@@ -1337,59 +1312,41 @@ fn parse_leading_integer(raw: &str) -> u32 {
     value[..end].parse().unwrap_or(0)
 }
 
-fn parse_html_nonnegative_integer(raw: &str) -> Option<u32> {
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
+fn parse_html_integer(raw: &str) -> Option<(u64, bool)> {
+    let value = raw.trim_ascii_start();
+    let (negative, digits) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let end = digits
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(digits.len());
+    if end == 0 {
+        return None;
     }
-    if bytes.get(i) == Some(&b'+') {
-        i += 1;
+    let mut number: u64 = 0;
+    for &byte in &digits.as_bytes()[..end] {
+        number = number
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'));
     }
-    let start = i;
-    let mut value: u32 = 0;
-    while let Some(&byte) = bytes.get(i) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
-        i += 1;
-    }
-    (i > start).then_some(value)
+    Some((number, negative))
 }
 
-fn validate_html_nonnegative_integer_px(raw: &str) -> Option<String> {
-    parse_html_nonnegative_integer(raw).map(px_u32)
+fn parse_html_nonnegative_integer(raw: &str) -> Option<u32> {
+    let (value, negative) = parse_html_integer(raw)?;
+    (!negative && value <= u64::from(u32::MAX)).then_some(value as u32)
 }
 
 fn parse_string_to_int_loose(raw: &str) -> u32 {
     if raw.is_empty() {
         return 1;
     }
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
+    match parse_html_integer(raw) {
+        Some((value, false)) => value.min(65535) as u32,
+        _ => 0,
     }
-    let negative = bytes.get(i) == Some(&b'-');
-    if matches!(bytes.get(i), Some(b'+' | b'-')) {
-        i += 1;
-    }
-    let start = i;
-    let mut value: u64 = 0;
-    while let Some(&byte) = bytes.get(i) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        value = value
-            .saturating_mul(10)
-            .saturating_add(u64::from(byte - b'0'));
-        i += 1;
-    }
-    if negative || i == start {
-        return 0;
-    }
-    value.min(65535) as u32
 }
 #[cfg(test)]
 mod tests {
