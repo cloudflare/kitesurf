@@ -2040,6 +2040,11 @@ fn atan2_quantity(args: &[Quantity]) -> Option<Quantity> {
         {
             (*y, *x)
         }
+        (Quantity::Len { px: y, pct: p1, .. }, Quantity::Len { px: x, pct: p2, .. })
+            if *y == 0.0 && *x == 0.0 =>
+        {
+            (*p1, *p2)
+        }
         _ => return None,
     };
     scalar(Dim::Angle, y.atan2(x).to_degrees())
@@ -2059,7 +2064,16 @@ fn binary_map(a: &Quantity, b: &Quantity, f: impl Fn(f64, f64) -> Option<f64>) -
                 pct: q,
                 prov: v2,
             },
-        ) if *p == 0.0 && *q == 0.0 => len_with(f(*x, *y)?, 0.0, v1.union(*v2)),
+        ) => {
+            let prov = v1.union(*v2);
+            if *p == 0.0 && *q == 0.0 {
+                len_with(f(*x, *y)?, 0.0, prov)
+            } else if *x == 0.0 && *y == 0.0 {
+                len_with(0.0, f(*p, *q)?, prov)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -2080,20 +2094,30 @@ fn hypot_quantity(args: &[Quantity]) -> Option<Quantity> {
             })?;
             scalar(*dim, sum.sqrt())
         }
-        Quantity::Len { prov, .. } => {
-            let mut prov = *prov;
+        Quantity::Len { .. } => {
+            let all_px = args
+                .iter()
+                .all(|q| matches!(q, Quantity::Len { pct: 0.0, .. }));
+            let all_pct = args
+                .iter()
+                .all(|q| matches!(q, Quantity::Len { px: 0.0, .. }));
+            if !all_px && !all_pct {
+                return None;
+            }
+            let mut prov = Provenance(0);
             let sum = args.iter().try_fold(0.0, |acc, q| match q {
-                Quantity::Len {
-                    px,
-                    pct: 0.0,
-                    prov: p,
-                } => {
+                Quantity::Len { px, pct, prov: p } => {
+                    let value = if all_px { *px } else { *pct };
                     prov = prov.union(*p);
-                    Some(acc + px * px)
+                    Some(acc + value * value)
                 }
                 _ => None,
             })?;
-            len_with(sum.sqrt(), 0.0, prov)
+            if all_px {
+                len_with(sum.sqrt(), 0.0, prov)
+            } else {
+                len_with(0.0, sum.sqrt(), prov)
+            }
         }
         Quantity::Expr(_) => None,
     }
@@ -2321,11 +2345,7 @@ pub(crate) fn eval_angle_at_depth(
     depth: usize,
 ) -> Option<f64> {
     let trimmed = input.trim_ascii();
-    let first = *trimmed.as_bytes().first()?;
-    if !matches!(first, b'0'..=b'9' | b'.' | b'+' | b'-') && !is_math_function(trimmed) {
-        return None;
-    }
-    match eval_quantity_at_depth(trimmed, ctx, limits, false, depth)? {
+    match eval_quantity_at_depth(trimmed, ctx, limits, true, depth)? {
         Quantity::Scalar(Dim::Angle, deg) => Some(normalize_number(deg)),
         _ => None,
     }
@@ -3074,6 +3094,11 @@ mod tests {
             eval_number("calc(100 + (sign(20cqw - 10px) * 5))", &container, &l),
             Some(95.0)
         );
+        assert_eq!(eval_angle("/* c */45deg", &c, &l), Some(45.0));
+        assert_eq!(eval_calc("mod(100%, 30%)", &c, &l), pct(10.0));
+        assert_eq!(eval_calc("rem(100%, 30%)", &c, &l), pct(10.0));
+        assert_eq!(eval_calc("hypot(30%, 40%)", &c, &l), pct(50.0));
+        assert_eq!(eval_angle("atan2(100%, 100%)", &c, &l), Some(45.0));
     }
 
     #[test]
