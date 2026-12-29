@@ -444,6 +444,7 @@ pub struct Vm {
     constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
     pub(crate) to_string_tags: [Option<Value>; 12],
+    pub(crate) date_cache: crate::builtins::date::cache::DatePartsCache,
     pub(crate) private_names: private_ops::PrivateNames,
     /// Whether proposal builtins and syntax are available in this realm.
     pub proposals: bool,
@@ -627,6 +628,7 @@ impl Vm {
             constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],
             to_string_tags: [None; 12],
+            date_cache: crate::builtins::date::cache::DatePartsCache::empty(),
             private_names: private_ops::PrivateNames::default(),
             proposals: false,
             can_block: true,

@@ -427,6 +427,7 @@ pub struct VmRunGuard<'a> {
 
 impl<'a> VmRunGuard<'a> {
     pub(super) fn new(vm: &'a mut Vm, frames_len: usize) -> Self {
+        vm.date_cache.invalidate();
         let handle_len = vm.handle_stack.len();
         let root_len = vm.heap.roots.len();
         let root_frames = vm.heap.roots.frame_len();

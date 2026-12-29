@@ -280,6 +280,7 @@ fn empty_placeholder() -> Vm {
         constructor_shapes: super::instance_of::ConstructorShapes::default(),
         type_names: [None; super::ops::TYPE_NAMES.len()],
         to_string_tags: [None; 12],
+        date_cache: crate::builtins::date::cache::DatePartsCache::empty(),
         private_names: super::private_ops::PrivateNames::default(),
         proposals: false,
         can_block: true,

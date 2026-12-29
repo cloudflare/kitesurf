@@ -210,7 +210,7 @@ fn finish_str_unit_leaf(sc: u32, unit: Option<u16>) -> Value {
     }
 }
 
-/// Runs pure zero-call leaf shortcuts `0x80..=0x93` directly from the caller's register window.
+/// Runs pure zero-call leaf shortcuts `0x80..=0x9B` directly from the caller's register window.
 /// Shares `number()` across math arms so `call_leaf_slot` stays small with zero spills.
 #[inline(always)]
 pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value {
@@ -389,6 +389,29 @@ pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value
                 Value::EMPTY
             }
         }
+        Shortcut::DATE_GET_FULL_YEAR
+        | Shortcut::DATE_GET_MONTH
+        | Shortcut::DATE_GET_DATE
+        | Shortcut::DATE_GET_DAY
+        | Shortcut::DATE_GET_HOURS
+        | Shortcut::DATE_GET_MINUTES
+        | Shortcut::DATE_GET_SECONDS
+        | Shortcut::DATE_GET_MILLISECONDS => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            let Some(id) = this.as_object() else {
+                return Value::EMPTY;
+            };
+            let Some(&[payload, word]) = vm.heap.cells.get(id.raw() as usize + 1) else {
+                return Value::EMPTY;
+            };
+            if (word >> 16) & 0xFF != ObjectKind::Date as u64 {
+                return Value::EMPTY;
+            }
+            vm.date_cache
+                .get_field(payload, sc - Shortcut::DATE_GET_FULL_YEAR.0)
+        }
         _ => Value::EMPTY,
     }
 }
@@ -478,7 +501,17 @@ fn run_hot_direct(vm: &mut Vm, window: usize, argc: u8, sc: u32) -> HotOutcome {
                 .map_or(Value::from_f64(f64::NAN), |u| Value::from_i32(i32::from(u)));
             HotOutcome::Done(Packed::from_bits(val.to_bits()))
         }
-        Shortcut::CHAR_AT | Shortcut::CODE_POINT_AT | Shortcut::FROM_CHAR_CODE => HotOutcome::Rest,
+        Shortcut::CHAR_AT
+        | Shortcut::CODE_POINT_AT
+        | Shortcut::FROM_CHAR_CODE
+        | Shortcut::DATE_GET_FULL_YEAR
+        | Shortcut::DATE_GET_MONTH
+        | Shortcut::DATE_GET_DATE
+        | Shortcut::DATE_GET_DAY
+        | Shortcut::DATE_GET_HOURS
+        | Shortcut::DATE_GET_MINUTES
+        | Shortcut::DATE_GET_SECONDS
+        | Shortcut::DATE_GET_MILLISECONDS => HotOutcome::Rest,
         Shortcut::PUSH if argc != 1 => HotOutcome::Rest,
         _ => {
             let packed_sc = u32::from(argc) | (sc << 8);
@@ -718,7 +751,7 @@ pub(in crate::vm::call) fn run_hot(
     }
 }
 
-/// Runs mutating and map shortcuts `0xC0..=0xD2` without host or frame-site parameters.
+/// Runs mutating and map shortcuts `0xC0..=0xD3` without host or frame-site parameters.
 /// Keeps collection calls off `call_known_slot`'s large frame while preserving one-hop speed.
 #[inline(always)]
 pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
@@ -855,6 +888,12 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
                 return Value::EMPTY;
             };
             crate::builtins::json::json_parse_shortcut(vm, id)
+        }
+        Shortcut::DATE_SET_TIME if argc == 1 => {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            super::date_string::date_set_time(vm, this, first)
         }
         _ => Value::EMPTY,
     }
