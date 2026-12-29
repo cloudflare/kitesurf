@@ -575,7 +575,7 @@ fn result_of(matched: bool) -> MatchResult {
 }
 
 /// Compound matching for a node the caller already knows is an element.
-#[inline]
+#[inline(always)]
 fn match_compound<D: DomView>(
     dom: &D,
     node: NodeId,
