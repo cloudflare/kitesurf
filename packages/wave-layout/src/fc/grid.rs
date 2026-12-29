@@ -3498,17 +3498,6 @@ fn insert_span(spans: &mut RowSpans, start: usize, end: usize) {
 }
 
 impl Occupancy {
-    fn fits(&self, r: usize, c: usize, rs: usize, cs: usize) -> bool {
-        let re = r.saturating_add(rs).min(self.spans.len());
-        let ce = c.saturating_add(cs);
-        if r >= re || c >= ce {
-            return true;
-        }
-        self.spans[r..re].iter().all(|spans| {
-            let idx = spans.partition_point(|&(_, span_end)| span_end <= c);
-            spans.get(idx).is_none_or(|&(start, _)| start >= ce)
-        })
-    }
     fn mark(&mut self, r: usize, c: usize, rs: usize, cs: usize) {
         let (re, ce) = (r.saturating_add(rs), c.saturating_add(cs));
         if r >= re || c >= ce {
@@ -3524,78 +3513,91 @@ impl Occupancy {
         }
     }
 
-    /// End of the furthest span blocking `[c, c + cs)` in rows `[r, r + rs)`.
-    fn block_end(&self, r: usize, c: usize, rs: usize, cs: usize) -> usize {
+    /// The rows of `[r, r + rs)` with a span in `[c, c + cs)`, and where the last one in each ends.
+    fn blocked(
+        &self,
+        (r, c): (usize, usize),
+        (rs, cs): (usize, usize),
+    ) -> impl DoubleEndedIterator<Item = (usize, usize)> + '_ {
         let re = r.saturating_add(rs).min(self.spans.len());
-        let ce = c.saturating_add(cs);
-        let mut end = c;
-        for spans in &self.spans[r.min(re)..re] {
-            let idx = spans.partition_point(|&(_, span_end)| span_end <= c);
-            for &(start, span_end) in &spans[idx..] {
-                if start >= ce {
-                    break;
-                }
-                end = end.max(span_end);
-            }
-        }
-        end
+        let (r, ce) = (r.min(re), c.saturating_add(cs));
+        let rows = self.spans[r..re].iter().enumerate();
+        rows.filter_map(move |(row, spans)| {
+            let &(_, end) = spans[..spans.partition_point(|&(start, _)| start < ce)].last()?;
+            (end > c && ce > c).then_some((r + row, end))
+        })
     }
 }
 
+/// The first free slot from `start` on. What blocks one slot blocks all up to its own end too, so
+/// the search goes on from there.
 fn find_slot(occ: &Occupancy, input: SlotSearch) -> Option<(usize, usize)> {
     let SlotSearch {
-        fixed_row: fr,
-        fixed_column: fc,
+        fixed_row,
+        fixed_column,
         row_span: rs,
         column_span: cs,
-        column_flow: col_flow,
+        column_flow,
         start,
         origin,
         minor,
     } = input;
+    let size = (rs, cs);
     let (lr, lc) = (usize::MAX.saturating_sub(rs), usize::MAX.saturating_sub(cs));
-    if let Some(r) = fr {
+    if let Some(r) = fixed_row {
         let r = r.min(lr);
         let mut c = start.1.min(lc);
         while c <= lc {
-            if occ.fits(r, c, rs, cs) {
+            let Some(end) = occ.blocked((r, c), size).map(|(_, end)| end).max() else {
                 return Some((r, c));
-            }
-            c = occ.block_end(r, c, rs, cs).max(c.saturating_add(1));
+            };
+            c = end;
         }
         return None;
     }
-    if let Some(c) = fc {
+    if let Some(c) = fixed_column {
         let c = c.min(lc);
-        for r in start.0.min(lr)..=lr {
-            if occ.fits(r, c, rs, cs) {
+        let mut r = start.0.min(lr);
+        while r <= lr {
+            let Some((row, _)) = occ.blocked((r, c), size).next_back() else {
                 return Some((r, c));
-            }
+            };
+            r = row + 1;
         }
         return None;
     }
-    if col_flow {
-        let end = minor.saturating_sub(rs).min(lr).max(origin.0.min(lr));
-        for c in start.1.min(lc)..=lc {
-            let first = if c == start.1 { start.0 } else { origin.0 };
-            for r in first.min(end)..=end {
-                if occ.fits(r, c, rs, cs) {
+    if column_flow {
+        let last = minor.saturating_sub(rs).min(lr).max(origin.0.min(lr));
+        let (mut r, mut c) = (start.0.min(last), start.1.min(lc));
+        while c <= lc {
+            let is_whole = r <= origin.0;
+            let mut next = usize::MAX;
+            while r <= last {
+                let Some((row, end)) = occ.blocked((r, c), size).next_back() else {
                     return Some((r, c));
-                }
+                };
+                next = next.min(end);
+                r = row + 1;
             }
+            c = if is_whole { next } else { c + 1 };
+            r = origin.0.min(last);
         }
-    } else {
-        let end = minor.saturating_sub(cs).min(lc).max(origin.1.min(lc));
-        for r in start.0.min(lr)..=lr {
-            let first = if r == start.0 { start.1 } else { origin.1 };
-            let mut c = first.min(end);
-            while c <= end {
-                if occ.fits(r, c, rs, cs) {
-                    return Some((r, c));
-                }
-                c = occ.block_end(r, c, rs, cs).max(c.saturating_add(1));
-            }
+        return None;
+    }
+    let last = minor.saturating_sub(cs).min(lc).max(origin.1.min(lc));
+    let (mut r, mut c) = (start.0.min(lr), start.1.min(last));
+    while r <= lr {
+        let is_whole = c <= origin.1;
+        let mut next = usize::MAX;
+        while c <= last {
+            let Some((row, end)) = occ.blocked((r, c), size).max_by_key(|&(_, end)| end) else {
+                return Some((r, c));
+            };
+            next = next.min(row + 1);
+            c = end;
         }
+        r = if is_whole { next } else { r + 1 };
+        c = origin.1.min(last);
     }
     None
 }
@@ -8756,13 +8758,109 @@ mod tests {
             cols: 27_500_000,
         };
         occ.mark(10_000, 27_500_000, 1, 1);
-        assert!(!occ.fits(10_000, 27_500_000, 1, 1));
-        assert!(occ.fits(10_000, 27_500_001, 1, 1));
-        assert!(occ.fits(10_000, 27_499_999, 1, 1));
-        assert!(occ.fits(9_999, 27_500_000, 1, 1));
-        assert!(occ.fits(10_000, 27_500_000, 1, 0));
+        let is_free = |at, size| occ.blocked(at, size).next().is_none();
+        assert!(!is_free((10_000, 27_500_000), (1, 1)));
+        assert!(is_free((10_000, 27_500_001), (1, 1)));
+        assert!(is_free((10_000, 27_499_999), (1, 1)));
+        assert!(is_free((9_999, 27_500_000), (1, 1)));
+        assert!(is_free((10_000, 27_500_000), (1, 0)));
         assert_eq!(occ.rows, 10_001);
         assert_eq!(occ.cols, 27_500_001);
+    }
+
+    #[test]
+    fn a_slot_search_finds_the_first_free_slot() {
+        let mut state = 7_u64;
+        let mut next = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % below
+        };
+        for _ in 0..20_000 {
+            let mut occ = Occupancy {
+                spans: Vec::new(),
+                rows: 0,
+                cols: 0,
+            };
+            let mut taken = [[false; 40]; 40];
+            for _ in 0..next(14) {
+                let (r, c, rs, cs) = (next(6), next(6), next(4) + 1, next(4) + 1);
+                occ.mark(r, c, rs, cs);
+                for row in &mut taken[r..r + rs] {
+                    row[c..c + cs].fill(true);
+                }
+            }
+            let (rs, cs, column_flow) = (next(4) + 1, next(4) + 1, next(2) == 0);
+            let start = (next(6), next(6));
+            let minor = next(12) + 1;
+            let is_free = |&(r, c): &(usize, usize)| {
+                taken[r..r + rs]
+                    .iter()
+                    .all(|row| !row[c..c + cs].contains(&true))
+            };
+            let (fixed_row, fixed_column, expected) = match next(3) {
+                0 => {
+                    let found = (start.1..20).map(|c| (start.0, c)).find(is_free);
+                    (Some(start.0), None, found)
+                }
+                1 => {
+                    let found = (start.0..20).map(|r| (r, start.1)).find(is_free);
+                    (None, Some(start.1), found)
+                }
+                _ => {
+                    let (major, along, span) = if column_flow {
+                        (start.1, start.0, rs)
+                    } else {
+                        (start.0, start.1, cs)
+                    };
+                    let last = minor.saturating_sub(span);
+                    let slots = (major..20).flat_map(|line| {
+                        let first = if line == major { along.min(last) } else { 0 };
+                        (first..=last).map(move |at| (line, at))
+                    });
+                    let found = slots
+                        .map(|(line, at)| if column_flow { (at, line) } else { (line, at) })
+                        .find(is_free);
+                    (None, None, found)
+                }
+            };
+            let search = SlotSearch {
+                fixed_row,
+                fixed_column,
+                row_span: rs,
+                column_span: cs,
+                column_flow,
+                start,
+                origin: (0, 0),
+                minor,
+            };
+            assert_eq!(find_slot(&occ, search), expected);
+        }
+    }
+
+    #[test]
+    fn a_tall_item_is_passed_in_one_step() {
+        let mut occ = Occupancy {
+            spans: Vec::new(),
+            rows: 0,
+            cols: 0,
+        };
+        for index in 0..200 {
+            let search = SlotSearch {
+                fixed_row: None,
+                fixed_column: None,
+                row_span: MAX_GRID_LINE,
+                column_span: 1,
+                column_flow: false,
+                start: (0, 0),
+                origin: (0, 0),
+                minor: 1,
+            };
+            let slot = find_slot(&occ, search);
+            assert_eq!(slot, Some((index * MAX_GRID_LINE, 0)));
+            occ.mark(index * MAX_GRID_LINE, 0, MAX_GRID_LINE, 1);
+        }
     }
 
     #[test]
