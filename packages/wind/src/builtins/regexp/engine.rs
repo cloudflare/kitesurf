@@ -348,6 +348,132 @@ impl CompiledPattern {
         }
         Ok(result)
     }
+
+    /// Collects split matches from index zero, excluding matches at the end of the text.
+    pub(super) fn exec_split_fuel(&self, vm: &mut Vm, input: StringId) -> R<GlobalMatches> {
+        if let Some(fast) = self.fast_ascii
+            && fast.supports_capture_free()
+            && let Some((len, ranges)) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
+                let slice = bytes.as_bytes();
+                (slice.len(), fast.find_all(slice))
+            })
+        {
+            vm.charge_work(len.max(1) as u64)?;
+            if let Some(last) = ranges.last() {
+                super::legacy::record_match_only(vm, input, last.start, last.end);
+                return Ok(GlobalMatches::Ranges(ranges));
+            }
+            return Ok(GlobalMatches::Empty);
+        }
+        if self.own.is_some() || !self.simple {
+            let found = self.exec_all_fuel(vm, input)?;
+            let size = vm.heap.strings.len(input);
+            let tried = found.partition_point(|matched| matched.range.start < size);
+            let kept = &found[..tried];
+            if let Some(last) = kept.last() {
+                super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+            }
+            return Ok(if kept.is_empty() {
+                GlobalMatches::Empty
+            } else {
+                GlobalMatches::Full(kept.to_vec())
+            });
+        }
+        let size = vm.heap.strings.len(input);
+        const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
+        let unicode = self.regress.flags().0 & UNICODE != 0;
+        let mut steps = Steps::of(vm);
+        let mut guard = ScratchGuard::take();
+        let scratch = guard.get_mut();
+        let result = with_view_fallible(&mut vm.heap, input, false, |text| {
+            let Some(first) = self.regress.exec_view_into(text, 0, &mut steps, scratch) else {
+                return GlobalMatches::Empty;
+            };
+            if first.start as u32 >= size {
+                return GlobalMatches::Empty;
+            }
+            let mut from = first.end as u32;
+            if first.is_empty() {
+                from = text.after_empty(from, unicode);
+            }
+            if scratch.captures().is_empty() {
+                let mut ranges = Vec::new();
+                ranges.push(first.start as u32..first.end as u32);
+                if let TextView::Ascii(ascii) = text {
+                    let re = &self.regress.regex;
+                    let bytes = ascii.as_bytes();
+                    while from < size {
+                        let Some(r) = steps.run(|budget| {
+                            re.find_from_ascii_bytes_with_scratch(
+                                bytes,
+                                from as usize,
+                                budget,
+                                scratch,
+                            )
+                        }) else {
+                            break;
+                        };
+                        if r.start as u32 >= size {
+                            break;
+                        }
+                        from = r.end as u32;
+                        if r.is_empty() {
+                            from += 1;
+                        }
+                        ranges.push(r.start as u32..r.end as u32);
+                    }
+                } else {
+                    while from < size {
+                        let Some(r) = self.regress.exec_view_into(text, from, &mut steps, scratch)
+                        else {
+                            break;
+                        };
+                        if r.start as u32 >= size {
+                            break;
+                        }
+                        from = r.end as u32;
+                        if r.is_empty() {
+                            from = text.after_empty(from, unicode);
+                        }
+                        ranges.push(r.start as u32..r.end as u32);
+                    }
+                }
+                return GlobalMatches::Ranges(ranges);
+            }
+            let mut found = Vec::new();
+            found.push(self.regress.build_from_scratch(first, scratch.captures()));
+            while from < size {
+                let Some(matched) = self.exec_view_with_scratch(text, from, &mut steps, scratch)
+                else {
+                    break;
+                };
+                if matched.range.start >= size {
+                    break;
+                }
+                from = matched.range.end;
+                if matched.range.is_empty() {
+                    from = text.after_empty(from, unicode);
+                }
+                found.push(matched);
+            }
+            GlobalMatches::Full(found)
+        })?;
+        steps.charge(vm)?;
+        match &result {
+            GlobalMatches::Empty => {}
+            GlobalMatches::Ranges(ranges) => {
+                if let Some(last) = ranges.last() {
+                    super::legacy::record_match_only(vm, input, last.start, last.end);
+                }
+            }
+            GlobalMatches::Full(found) => {
+                if let Some(last) = found.last() {
+                    super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 
 fn collect_ranges(
