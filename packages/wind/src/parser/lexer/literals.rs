@@ -7,7 +7,7 @@
 use smallvec::SmallVec;
 
 use super::ident::{hex_val, is_ascii_ident_start, is_ident_start_char};
-use super::swar::ascii_ident_continue_len;
+use super::ascii_ident_continue_len;
 use super::syntax_at;
 use super::{is_line_terminator_char, Lexer, Token, TokenKind};
 use crate::error::Span;

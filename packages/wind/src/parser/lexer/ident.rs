@@ -6,7 +6,7 @@
 
 use alloc::string::String;
 
-use super::swar::ascii_ident_continue_len;
+use super::ascii_ident_continue_len;
 use super::syntax_at;
 use super::{Kw, TokenKind};
 use crate::error::Span;

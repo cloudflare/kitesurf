@@ -7,7 +7,7 @@
 #![no_std]
 #![feature(optimize_attribute)]
 #![cfg_attr(target_arch = "wasm32", feature(core_float_math))]
-#![cfg_attr(target_arch = "x86_64", feature(hint_prefetch))]
+#![cfg_attr(target_arch = "x86_64", feature(hint_prefetch, portable_simd))]
 #![deny(unsafe_code)]
 
 extern crate alloc;
