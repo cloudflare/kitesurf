@@ -501,7 +501,7 @@ fn bg_layer(layer: &str, env: &Env, in_image_set: bool, pool: &mut StylePool) ->
             return None;
         };
         let deeper = Env(env.0, env.1, env.2, env.3.saturating_add(1));
-        let image = |part: &str| bg_layer(part, &deeper, false, pool);
+        let mut image = |part: &str| bg_layer(part, &deeper, false, pool);
         let images = vec![image(first)?, image(second)?];
         let progress = number_or_percentage(progress, env)?.clamp(0.0, 1.0);
         return Some(BgImage::CrossFade(images, progress));
