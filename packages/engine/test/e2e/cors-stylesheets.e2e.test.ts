@@ -111,6 +111,18 @@ test("cross-origin sheet without ACAO is opaque", async ({ page }) => {
   expect((await readSheet(page)).count).toBe(0);
 });
 
+test("a page that replaces built-in methods cannot read a cross-origin sheet", async ({ page }) => {
+  await page.evaluateOnNewDocument(() => {
+    const startsWith = String.prototype.startsWith;
+    String.prototype.startsWith = function (this: string, search: string, at?: number) {
+      return search === "data:" || startsWith.call(this, search, at);
+    };
+  });
+  await gotoFixture(page, FIXTURES.noAcao);
+  expect(await waitOpaqueSheet(page)).toBe("SecurityError");
+  expect((await readSheet(page)).count).toBe(0);
+});
+
 test("cross-origin sheet with ACAO but no crossorigin attr is opaque", async ({ page }) => {
   await gotoFixture(page, FIXTURES.noAttr);
   expect(await waitOpaqueSheet(page)).toBe("SecurityError");

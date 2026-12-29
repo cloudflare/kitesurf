@@ -47,6 +47,8 @@ import {
   coreStripsAuthorFonts,
 } from "./font-loader.ts";
 
+// The page can replace this method, and it must not decide what is same-origin.
+const nativeStartsWith = String.prototype.startsWith;
 const fontKeyUrls = new Map<string, string>();
 const fontUrlKeys = new Map<string, string>();
 const STORED_FONT_HOST = "http://kitesurf-fonts/__stored/";
@@ -695,7 +697,8 @@ async function doRealFetch(
     // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
     // itself and cannot carry the engine's marker, so it must not be recorded as opaque.
     const cors =
-      url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
+      nativeApply(nativeStartsWith, url, ["data:"]) ||
+      responseHeaderGet(response, "x-kitesurf-cors") === "clean"
         ? ("clean" as const)
         : ("opaque" as const);
     let bytes: Uint8Array = new NativeUint8Array(await responseArrayBuffer(response));

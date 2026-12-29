@@ -6,6 +6,12 @@
 
 const NativeTextDecoder = TextDecoder;
 const NativeTextEncoder = TextEncoder;
+// The page can replace these methods, and must not see the bytes of a cross-origin stylesheet.
+const nativeApply = Reflect.apply;
+const nativeDecode = TextDecoder.prototype.decode;
+const nativeEncode = TextEncoder.prototype.encode;
+const nativeExec = RegExp.prototype.exec;
+const nativeSubarray = Uint8Array.prototype.subarray;
 const META_CHARSET_SNIFF_BYTES = 1024;
 const REPLACEMENT_LABELS = new Set([
   "csiso2022kr",
@@ -96,13 +102,16 @@ export function stylesheetUtf8Bytes(
   contentType: string,
   environment: string,
 ): Uint8Array {
-  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return bytes.subarray(3);
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return nativeApply(nativeSubarray, bytes, [3]);
+  }
   const encoding = stylesheetEncoding(bytes, contentType, environment);
   if (encoding === "utf-8") return bytes;
   if (encoding === "replacement") {
     return new NativeTextEncoder().encode(bytes.length ? "\uFFFD" : "");
   }
-  return new NativeTextEncoder().encode(new NativeTextDecoder(encoding).decode(bytes));
+  const text = nativeApply(nativeDecode, new NativeTextDecoder(encoding), [bytes]);
+  return nativeApply(nativeEncode, new NativeTextEncoder(), [text]);
 }
 
 function stylesheetEncoding(bytes: Uint8Array, contentType: string, environment: string): string {
@@ -113,8 +122,9 @@ function stylesheetEncoding(bytes: Uint8Array, contentType: string, environment:
   if (protocol) return protocol;
   let fallback = environment.toLowerCase();
   if (bytes[0] === 0x40 && bytes[1] === 0x63) {
-    const prefix = new NativeTextDecoder("latin1").decode(bytes.subarray(0, 1024));
-    const label = /^@charset "([^"]+)";/.exec(prefix)?.[1];
+    const head = nativeApply(nativeSubarray, bytes, [0, 1024]);
+    const prefix = nativeApply(nativeDecode, new NativeTextDecoder("latin1"), [head]);
+    const label = nativeApply(nativeExec, /^@charset "([^"]+)";/, [prefix])?.[1];
     if (label) fallback = getEncoding(label) ?? fallback;
   }
   return fallback === "utf-16le" || fallback === "utf-16be" ? "utf-8" : fallback;
