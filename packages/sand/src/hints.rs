@@ -216,6 +216,7 @@ const DIMENSION_TAGS: &[&str] = &[
     "object", "marquee",
 ];
 const HEIGHT_EXTRA_TAGS: &[&str] = &["tr", "thead", "tbody", "tfoot"];
+const ZERO_REJECT_TAGS: &[&str] = &["table", "td", "th", "tr", "thead", "tbody", "tfoot"];
 const RATIO_TAGS: &[&str] = &["img", "video", "canvas"];
 const SPACED_TAGS: &[&str] = &[
     "img", "table", "embed", "object", "iframe", "input", "marquee",
@@ -423,11 +424,16 @@ fn is_image_input<D: DomView>(dom: &D, node: NodeId, tag: &str) -> bool {
 fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     let image_input = is_image_input(dom, node, tag);
     let supported = image_input || DIMENSION_TAGS.contains(&tag);
+    let validate = if ZERO_REJECT_TAGS.contains(&tag) {
+        validate_dimension_nonzero
+    } else {
+        validate_dimension
+    };
     if supported {
-        push_dimension(dom, node, out, "width", &[Width]);
+        push_dimension_with(dom, node, out, "width", &[Width], validate);
     }
     if supported || HEIGHT_EXTRA_TAGS.contains(&tag) {
-        push_dimension(dom, node, out, "height", &[Height]);
+        push_dimension_with(dom, node, out, "height", &[Height], validate);
     }
     if image_input || RATIO_TAGS.contains(&tag) {
         let width = dom.attr_value(node, "width").and_then(absolute_dimension);
@@ -499,10 +505,30 @@ fn push_dimension<D: DomView>(
     attr: &str,
     props: &[PropertyId],
 ) {
-    let Some(value) = dom.attr_value(node, attr).and_then(validate_dimension) else {
+    push_dimension_with(dom, node, out, attr, props, validate_dimension);
+}
+
+fn push_dimension_with<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    out: &mut Hints,
+    attr: &str,
+    props: &[PropertyId],
+    validate: fn(&str) -> Option<String>,
+) {
+    let Some(value) = dom.attr_value(node, attr).and_then(validate) else {
         return;
     };
     push_all(out, props, &value);
+}
+
+fn validate_dimension_nonzero(raw: &str) -> Option<String> {
+    let value = validate_dimension(raw)?;
+    let number = value
+        .strip_suffix("px")
+        .or_else(|| value.strip_suffix('%'))?;
+    let nonzero = crate::ascii::parse_css_f32(number).is_some_and(|v| v != 0.0);
+    nonzero.then_some(value)
 }
 
 fn validate_dimension(raw: &str) -> Option<String> {
@@ -722,24 +748,38 @@ fn direction<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
 
 #[inline(never)]
 fn table_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
-    if let Some(raw) = dom.attr_value(node, "border") {
-        let width = parse_border_width(raw);
-        if width > 0 {
-            let value = px_u32(width);
-            push_all(out, &BORDER_WIDTHS, &value);
-            push_all(out, &BORDER_STYLES, "outset");
-        }
-    }
-    if let Some(color) = dom.attr_value(node, "bordercolor").and_then(validate_color) {
-        push_all(out, &BORDER_STYLES, "solid");
-        push_all(out, &BORDER_COLORS, &color);
+    let border = dom.attr_value(node, "border");
+    let width = border.map(parse_border_width).unwrap_or(0);
+    if width > 0 {
+        let value = px_u32(width);
+        push_all(out, &BORDER_WIDTHS, &value);
+        push_all(out, &BORDER_STYLES, "outset");
     }
     let framed = dom.attr_value(node, "frame");
     let framed = framed.is_some_and(|value| push_frame(out, value));
-    if !framed && !dom.has_attr(node, "border") && is_rules_keyword_attr(dom, node) {
+    let rules = is_rules_keyword_attr(dom, node);
+    if rules {
+        push_hint(out, BorderCollapse, "collapse");
+    }
+    if !framed && width == 0 && rules {
         push_all(out, &BORDER_STYLES, "hidden");
     }
-    push_dimension(dom, node, out, "cellspacing", &[BorderSpacing]);
+    if let Some(raw) = dom.attr_value(node, "bordercolor") {
+        if !raw.is_empty() {
+            if width > 0 && !framed {
+                push_all(out, &BORDER_STYLES, "solid");
+            }
+            if let Some(color) = validate_color(raw) {
+                push_all(out, &BORDER_COLORS, &color);
+            }
+        }
+    }
+    if let Some(value) = dom
+        .attr_value(node, "cellspacing")
+        .and_then(validate_cellspacing)
+    {
+        push_all(out, &[BorderSpacing], &value);
+    }
 }
 
 fn push_frame(out: &mut Hints, raw: &str) -> bool {
@@ -760,12 +800,11 @@ fn is_rules_keyword_attr<D: DomView>(dom: &D, node: NodeId) -> bool {
 }
 
 fn parse_border_width(raw: &str) -> u32 {
-    let first = raw.trim_ascii_start().as_bytes().first().copied();
-    if first.is_some_and(|byte| byte.is_ascii_digit()) {
-        parse_leading_integer(raw)
-    } else {
-        1
-    }
+    parse_html_nonnegative_integer(raw).unwrap_or(1)
+}
+
+fn validate_cellspacing(raw: &str) -> Option<String> {
+    validate_dimension(raw).filter(|value| !value.ends_with('%'))
 }
 
 fn push_white_space(out: &mut Hints, collapse: &str, mode: &str) {
@@ -776,9 +815,10 @@ fn cell_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     if dom.has_attr(node, "nowrap") {
         push_white_space(out, "collapse", "nowrap");
     }
-    let Some(padding) = table_cellpadding(dom, node).and_then(validate_dimension) else {
+    let Some(raw) = table_cellpadding(dom, node) else {
         return;
     };
+    let padding = px_u32(parse_string_to_int_loose(raw));
     push_all(out, &PADDING_SIDES, &padding);
 }
 
@@ -1215,6 +1255,57 @@ fn parse_leading_integer(raw: &str) -> u32 {
         .unwrap_or(value.len());
     value[..end].parse().unwrap_or(0)
 }
+
+fn parse_html_nonnegative_integer(raw: &str) -> Option<u32> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'+') {
+        i += 1;
+    }
+    let start = i;
+    let mut value: u32 = 0;
+    while let Some(&byte) = bytes.get(i) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+        i += 1;
+    }
+    (i > start).then_some(value)
+}
+
+fn parse_string_to_int_loose(raw: &str) -> u32 {
+    if raw.is_empty() {
+        return 1;
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    let negative = bytes.get(i) == Some(&b'-');
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let start = i;
+    let mut value: u64 = 0;
+    while let Some(&byte) = bytes.get(i) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'));
+        i += 1;
+    }
+    if negative || i == start {
+        return 0;
+    }
+    value.min(65535) as u32
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1295,6 +1386,52 @@ mod tests {
         assert_hint(&dom, table, BackgroundColor, "#ff0000");
         assert_hint(&dom, cell, Width, "50%");
         assert_hint(&dom, cell, PaddingLeft, "7px");
+    }
+
+    #[test]
+    fn table_and_cell_parsers() {
+        check("table", &[("border", "+5")], &[(BorderTopWidth, "5px")]);
+        check("table", &[("border", " 5 ")], &[(BorderTopWidth, "5px")]);
+        check(
+            "table",
+            &[("rules", "rows")],
+            &[(BorderCollapse, "collapse"), (BorderTopStyle, "hidden")],
+        );
+        check(
+            "table",
+            &[("border", "0"), ("rules", "rows")],
+            &[(BorderTopStyle, "hidden")],
+        );
+        check(
+            "table",
+            &[("border", "5"), ("rules", "rows")],
+            &[(BorderTopWidth, "5px"), (BorderTopStyle, "outset")],
+        );
+        check(
+            "table",
+            &[("border", "1"), ("bordercolor", "transparent")],
+            &[(BorderTopStyle, "solid")],
+        );
+        check("table", &[("width", "0")], &[]);
+        check("table", &[("cellspacing", "5%")], &[]);
+        check("td", &[("width", "0")], &[]);
+        check("td", &[("height", "0%")], &[]);
+        let mut dom = TestDom::new();
+        let table = element(&mut dom, "table", &[("bordercolor", "red")]);
+        assert_eq!(hint(&dom, table, BorderTopStyle), None);
+        assert_hint(&dom, table, BorderTopColor, "red");
+        for (value, expected) in [
+            ("", "1px"),
+            ("1.5", "1px"),
+            ("+5", "5px"),
+            ("bogus", "0px"),
+            ("5%", "5px"),
+        ] {
+            let parent = element(&mut dom, "table", &[("cellpadding", value)]);
+            let cell = element(&mut dom, "td", &[]);
+            dom.append_child(parent, cell);
+            assert_hint(&dom, cell, PaddingLeft, expected);
+        }
     }
 
     #[test]
