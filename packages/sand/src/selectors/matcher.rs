@@ -309,6 +309,17 @@ fn match_complex<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> MatchResult {
+    if dom.has_shadow_roots() {
+        let split = ops.iter().position(is_combinator).unwrap_or(ops.len());
+        if let Some((prefix, rest)) = ops.split_at_checked(split) {
+            let part_at = prefix
+                .iter()
+                .position(|op| matches!(op, SelectorOp::Part(_)));
+            if let Some(part_at) = part_at {
+                return match_part_complex(dom, node, prefix, part_at, rest, ctx, cache);
+            }
+        }
+    }
     loop {
         if !dom.is_element(node) {
             return MatchResult::Failed;
@@ -670,27 +681,82 @@ fn eq_ascii_icase_slow(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// Matches a compound with `::part()`: its other ops test the shadow host, the ops after
+/// `::part()` and the part names test the element in the shadow tree.
+#[cold]
+#[inline(never)]
+fn match_part_complex<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    prefix: &[SelectorOp],
+    part_at: usize,
+    rest: &[SelectorOp],
+    ctx: &Ctx,
+    cache: &mut MatchCache,
+) -> MatchResult {
+    if !dom.is_element(node) {
+        return MatchResult::Failed;
+    }
+    let Some(host) = shadow_part_host(dom, node) else {
+        return MatchResult::Failed;
+    };
+    let Some((host_ops, tail)) = prefix.split_at_checked(part_at) else {
+        return MatchResult::Failed;
+    };
+    let Some((SelectorOp::Part(part), after)) = tail.split_first() else {
+        return MatchResult::Failed;
+    };
+    if !match_part(dom, node, part)
+        || match_compound(dom, node, after, ctx, cache) != MatchResult::Matched
+    {
+        return MatchResult::Failed;
+    }
+    if match_compound(dom, host, host_ops, ctx, cache) != MatchResult::Matched {
+        return MatchResult::Failed;
+    }
+    match_complex(dom, host, rest, ctx, cache)
+}
+
 /// Cold: `::part()` selectors are rare, so the part scan stays out of `match_op`.
 #[cold]
 #[inline(never)]
 fn match_part<D: DomView>(dom: &D, node: NodeId, part: &str) -> bool {
-    dom.has_part(node, part) && in_shadow_tree(dom, node)
+    part.split_ascii_whitespace()
+        .all(|name| dom.has_part(node, name))
+        && in_shadow_tree(dom, node)
 }
 
-/// A part is exposed only when its element sits in a shadow tree, not the document tree.
+/// A part is exposed only when its element sits in a shadow tree whose host is in the
+/// document tree; deeper trees need `exportparts`, which Sand does not model.
 fn in_shadow_tree<D: DomView>(dom: &D, node: NodeId) -> bool {
+    shadow_part_host(dom, node).is_some()
+}
+
+/// The host of the shadow tree `node` sits in directly, when that host is in the document tree.
+fn shadow_part_host<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
     if !dom.has_shadow_roots() {
-        return false;
+        return None;
     }
     let mut current = node;
-    loop {
-        let Some(parent) = dom.parent(current) else {
-            return current != dom.root();
-        };
-        if !dom.is_element(parent) {
-            return parent != dom.root();
+    let host = loop {
+        match dom.parent(current) {
+            Some(parent) if dom.is_element(parent) => current = parent,
+            Some(parent) if parent != dom.root() => break dom.parent(parent)?,
+            Some(_) => return None,
+            None if current == dom.root() => return None,
+            None => break dom.flat_parent(current)?,
         }
-        current = parent;
+    };
+    if !dom.is_element(host) {
+        return None;
+    }
+    let mut ancestor = host;
+    loop {
+        match dom.parent(ancestor) {
+            Some(parent) if dom.is_element(parent) => ancestor = parent,
+            Some(parent) => return (parent == dom.root()).then_some(host),
+            None => return (ancestor == dom.root()).then_some(host),
+        }
     }
 }
 
@@ -2009,8 +2075,10 @@ mod tests {
         assert!(!matches_with(&view, shadow_child, ".outer .secret"));
         assert!(!matches_with(&view, host, ":host-context(.outer)"));
         assert!(!matches_with(&view, light_span, ":host-context(.outer)"));
-        assert!(!matches_with(&view, light_span, "span::part(p)"));
-        assert!(matches_with(&view, shadow_child, "span::part(p)"));
+        assert!(!matches_with(&view, light_span, "x-host::part(p)"));
+        assert!(!matches_with(&view, shadow_child, "span::part(p)"));
+        assert!(matches_with(&view, shadow_child, "x-host::part(p)"));
+        assert!(matches_with(&view, shadow_child, "::part(p)"));
         assert!(matches_with(&view, light_span, ".outer > .secret"));
     }
 

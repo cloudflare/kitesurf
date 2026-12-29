@@ -66,6 +66,9 @@ struct RestyleCache {
     inline_cache: TextMap<String, Vec<IndexedDecl>>,
     tag_bucket_cache: Vec<(u32, u32)>,
     class_bucket_cache: Vec<(u32, u32)>,
+    /// Rule indexes whose subject compound has `::part()`, the only document rules that
+    /// reach into a shadow tree.
+    part_rules: Vec<u32>,
     class_buf_a: String,
     class_buf_b: String,
     candidates: Candidates,
@@ -158,6 +161,7 @@ impl RestyleCache {
             clear_cached_vec(&mut self.tag_bucket_cache, limit);
             clear_cached_vec(&mut self.class_bucket_cache, limit);
             self.index_sibling_values = index_uses_sibling_values(index);
+            self.part_rules = collect_part_rules(index);
         }
         self.index_id = index.id;
         self.class_buf_a.clear();
@@ -2904,6 +2908,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     .get(idx as usize)
                     .is_none_or(|m| m.origin != Origin::Author)
             });
+            if !PSEUDO {
+                candidates.extend_from_slice(&self.cache.part_rules);
+            }
         }
         for &idx in candidates.iter() {
             let rule_idx = idx as usize;
@@ -2913,7 +2920,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             if (node_state.0 & rule_filter.requires_state.0) != rule_filter.requires_state.0 {
                 continue;
             }
-            if rule_filter.flags & RuleFilter::ANCESTOR != 0
+            // A part rule's ancestor keys belong to the shadow host, not to this element.
+            let part_rule = in_shadow_tree && self.cache.part_rules.binary_search(&idx).is_ok();
+            if !part_rule
+                && rule_filter.flags & RuleFilter::ANCESTOR != 0
                 && !filter.matches_mask(rule_filter.ancestor_mask)
             {
                 continue;
@@ -4259,6 +4269,26 @@ fn shell_sort<T: Ord + Copy>(slice: &mut [T]) {
             slice[j] = val;
         }
     }
+}
+
+/// Rule indexes whose subject compound has `::part()`, the only document rules that reach
+/// into a shadow tree.
+fn collect_part_rules(index: &RuleIndex) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (idx, rule) in index.rules.iter().enumerate() {
+        let subject = rule
+            .selector
+            .ops
+            .iter()
+            .take_while(|op| !matches!(op, SelectorOp::Combinator(_)));
+        if subject
+            .into_iter()
+            .any(|op| matches!(op, SelectorOp::Part(_)))
+        {
+            out.push(idx as u32);
+        }
+    }
+    out
 }
 
 /// Canonical matched order: ascending rule index with duplicates removed, so the post-match
@@ -8661,6 +8691,9 @@ mod tests {
         fn inline_style(&self, n: NodeId) -> Option<&str> {
             self.inner.inline_style(n)
         }
+        fn has_part(&self, n: NodeId, part: &str) -> bool {
+            self.inner.has_part(n, part)
+        }
     }
 
     fn shadow_view(shadow_first: bool) -> ShadowDom {
@@ -8758,6 +8791,40 @@ mod tests {
         // The host keeps the initial style here, as the document root's parent style is.
         let styles = resolve_shadow(&view, "", &[]);
         assert_eq!(computed(&styles, light).width, LengthPctAuto::Px(16.0));
+    }
+
+    #[test]
+    fn part_rules_reach_a_part_through_its_host_only() {
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let host = element(&mut inner, root, "x-card", &[]);
+        let shadow_root = inner.create_element("shadow-root");
+        inner.append_child(host, shadow_root);
+        let part = inner.create_element("span");
+        inner.set_attr(part, "part", "title");
+        inner.append_child(shadow_root, part);
+        let inner_host = inner.create_element("x-card");
+        inner.append_child(shadow_root, inner_host);
+        let inner_root = inner.create_element("shadow-root");
+        inner.append_child(inner_host, inner_root);
+        let deep = inner.create_element("span");
+        inner.set_attr(deep, "part", "title");
+        inner.append_child(inner_root, deep);
+        let view = ShadowDom {
+            inner,
+            host,
+            shadow_root,
+            shadow_child: part,
+            light_child: NodeId(0),
+        };
+        let css = "x-card::part(title) { color: rgb(255, 0, 0) } \
+                   span::part(title) { width: 40px } \
+                   .nope x-card::part(title) { height: 7px }";
+        let styles = resolve_shadow(&view, "", &[css]);
+        assert_eq!(color_of(&styles, part), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(computed(&styles, part).width, LengthPctAuto::Auto);
+        assert_eq!(computed(&styles, part).height, LengthPctAuto::Auto);
+        assert_ne!(color_of(&styles, deep), Rgba8::rgba(255, 0, 0, 255));
     }
 
     #[test]
