@@ -1013,19 +1013,24 @@ fn object_tags_follow_the_value_and_its_prototype() {
 
 #[test]
 fn rope_string_key_lists_pass_the_old_limit() {
-    let make = "const s = 'a'.repeat(1048577); ";
+    let length = if cfg!(feature = "gc_zeal") {
+        300
+    } else {
+        1_048_577
+    };
+    let make = format!("const s = 'a'.repeat({length}); ");
     for (body, expected) in [
-        ("Object.keys(s).length", "1048577"),
-        ("Object.getOwnPropertyNames(s).length", "1048578"),
+        ("Object.keys(s).length", length),
+        ("Object.getOwnPropertyNames(s).length", length + 1),
         (
             "(() => { let n = 0; for (const k in s) n++; return n; })()",
-            "1048577",
+            length,
         ),
     ] {
         let source = format!("(() => {{ {make} return {body}; }})()");
         assert_eq!(
             crate::eval_fresh(&source).expect(&source),
-            expected,
+            expected.to_string(),
             "{source}"
         );
     }

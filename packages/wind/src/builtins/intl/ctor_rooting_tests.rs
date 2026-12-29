@@ -24,7 +24,12 @@ const CONSTRUCTORS: &[(&str, &str, &str)] = &[
 
 #[test]
 fn constructors_keep_the_prototype_new_target_gave_while_a_getter_collects() {
-    let collect = "for (let i = 0; i < 100000; i++) ({});";
+    let rounds = if cfg!(feature = "gc_zeal") {
+        10
+    } else {
+        100_000
+    };
+    let collect = &format!("for (let i = 0; i < {rounds}; i++) ({{}});");
     for (ctor, tag, options) in CONSTRUCTORS {
         let options = options.replace('$', collect);
         let source = format!(

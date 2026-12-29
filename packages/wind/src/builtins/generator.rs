@@ -992,10 +992,12 @@ arrayIteratorProto|proto=Iterator.prototype|extensible=true|names=next:data:w1e0
 
     #[test]
     fn async_generator_queued_requests_all_succeed_and_settle_in_order() {
-        let mut engine = crate::Engine::new().expect("engine");
-        engine
-            .eval_script(
-                r#"
+        let requests = if cfg!(feature = "gc_zeal") {
+            300
+        } else {
+            262_150
+        };
+        let source = r#"
                 var settled = 0;
                 var outOfOrder = 0;
                 var failed = 0;
@@ -1004,8 +1006,8 @@ arrayIteratorProto|proto=Iterator.prototype|extensible=true|names=next:data:w1e0
                   async function* seq(n) {
                     for (var i = 0; i < n; i++) yield i;
                   }
-                  var g = seq(262150);
-                  for (var i = 0; i < 262150; i++) {
+                  var g = seq(REQUESTS);
+                  for (var i = 0; i < REQUESTS; i++) {
                     g.next().then(function (r) {
                       if (r.done || r.value !== settled) outOfOrder++;
                       settled++;
@@ -1014,14 +1016,15 @@ arrayIteratorProto|proto=Iterator.prototype|extensible=true|names=next:data:w1e0
                   async function* normal() { yield 10; yield 20; yield 12; }
                   for await (var v of normal()) { normalSum += v; }
                 })();
-                "#,
-            )
-            .expect("async gen queue test");
+                "#
+        .replace("REQUESTS", &requests.to_string());
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.eval_script(&source).expect("async gen queue test");
         assert_eq!(
             engine
                 .eval_script("failed + '|' + outOfOrder + '|' + settled + '|' + normalSum")
                 .expect("result"),
-            "0|0|262150|42"
+            format!("0|0|{requests}|42")
         );
     }
 }

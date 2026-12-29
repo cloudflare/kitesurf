@@ -724,16 +724,21 @@ mod tests {
 
     #[test]
     fn a_large_promise_queue_drains() {
+        let jobs = if cfg!(feature = "gc_zeal") {
+            300
+        } else {
+            300_000
+        };
         let mut realm = Realm::new().expect("realm");
         let host = &mut DefaultHost;
         realm
             .vm
             .eval_source(
-                "for (let i = 0; i < 300000; i++) Promise.resolve(i).then(() => {});",
+                &format!("for (let i = 0; i < {jobs}; i++) Promise.resolve(i).then(() => {{}});"),
                 host,
             )
             .expect("queue jobs");
         let ran = drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
-        assert_eq!(ran, 300_000);
+        assert_eq!(ran, jobs);
     }
 }

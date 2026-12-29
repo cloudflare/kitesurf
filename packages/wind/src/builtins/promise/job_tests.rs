@@ -884,20 +884,26 @@ fn the_microtask_queue_has_no_length_limit() {
 
 #[test]
 fn promise_jobs_never_vanish_when_the_queue_is_long() {
+    let (jobs, pending, raced) = if cfg!(feature = "gc_zeal") {
+        (300, 100, 200)
+    } else {
+        (300_000, 100_000, 2_000_000)
+    };
     let mut engine = Engine::new().expect("engine");
     engine
-        .eval_script(
-            "var ran = 0; for (let i = 0; i < 300000; i++) Promise.resolve(i).then(() => { ran++; });",
-        )
+        .eval_script(&format!(
+            "var ran = 0; for (let i = 0; i < {jobs}; i++) \
+             Promise.resolve(i).then(() => {{ ran++; }});"
+        ))
         .expect("long queue");
-    assert_eq!(engine.eval_script("ran").expect("ran"), "300000");
+    assert_eq!(engine.eval_script("ran").expect("ran"), jobs.to_string());
     let mut engine = Engine::new().expect("engine");
     engine
-        .eval_script(
-            "var raced = 0; const p = new Promise(() => {}); \
-             Promise.all(new Array(100000).fill(p)); \
-             Promise.race(new Array(2000000).fill(1)).then(v => { raced = v; });",
-        )
+        .eval_script(&format!(
+            "var raced = 0; const p = new Promise(() => {{}}); \
+             Promise.all(new Array({pending}).fill(p)); \
+             Promise.race(new Array({raced}).fill(1)).then(v => {{ raced = v; }});"
+        ))
         .expect("pending and race");
     assert_eq!(engine.eval_script("raced").expect("raced"), "1");
 }
