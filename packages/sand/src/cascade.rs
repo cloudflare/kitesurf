@@ -71,6 +71,8 @@ struct RestyleCache {
     /// Rule indexes whose subject compound has `::part()`, the only document rules that
     /// reach into a shadow tree.
     part_rules: Vec<u32>,
+    /// Bit per `PseudoElement` that some rule in `part_rules` targets.
+    part_pseudo_bits: u32,
     class_buf_a: String,
     class_buf_b: String,
     candidates: Candidates,
@@ -163,7 +165,9 @@ impl RestyleCache {
             clear_cached_vec(&mut self.tag_bucket_cache, limit);
             clear_cached_vec(&mut self.class_bucket_cache, limit);
             self.index_sibling_values = index_uses_sibling_values(index);
-            self.part_rules = collect_part_rules(index);
+            let (part_rules, part_pseudo_bits) = collect_part_rules(index);
+            self.part_rules = part_rules;
+            self.part_pseudo_bits = part_pseudo_bits;
         }
         self.index_id = index.id;
         self.class_buf_a.clear();
@@ -1712,7 +1716,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 let style = styles.style_for(node.as_usize());
                 self.push_container(node, &styles.pool, style);
                 if self.has_scopes {
-                    self.set_path_node(node, depth);
+                    if chain_in_shadow {
+                        self.set_path_node(node, depth);
+                    }
                     self.enter_scopes(node, depth, filter, chain_in_shadow);
                 }
                 let scan = self.scan_node_classes(node, filter, AncestorFilter::new(), false);
@@ -1956,7 +1962,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return self.visit_non_element(node, stack, styles);
         }
         if self.has_scopes {
-            self.begin_scoped_node(node, depth);
+            self.current_depth = depth;
+            if in_shadow_tree {
+                self.set_path_node(node, depth);
+            }
         }
         let raw_state = self.dom.element_state(node);
         // Visited links match and share work as plain links.
@@ -2194,14 +2203,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
             count_element_siblings(self.dom, child),
             in_shadow_tree,
         );
-    }
-
-    /// Starts scope tracking for an element; cold, scoped rules are rare.
-    #[cold]
-    #[inline(never)]
-    fn begin_scoped_node(&mut self, node: NodeId, depth: u32) {
-        self.current_depth = depth;
-        self.set_path_node(node, depth);
     }
 
     /// Language hash for `:lang()` matching; called only when a sheet uses it.
@@ -2987,6 +2988,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let doc_state_mask = self.doc_state_mask;
         let doc_bloom = self.doc_bloom;
         let quirks = self.quirks;
+        // Part rules carry their host's ancestor keys, so skip the prefilter in a shadow tree.
+        let filter = if in_shadow_tree {
+            AncestorFilter::saturated()
+        } else {
+            filter
+        };
         let ctx = MatchContext {
             scope_root: None,
             ancestor_filter: Some(filter),
@@ -3007,12 +3014,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             } else {
                 Some(PseudoElement::Part)
             };
-            for &idx in &self.cache.part_rules {
-                if rules
-                    .get(idx as usize)
-                    .is_some_and(|rule| rule.selector.pseudo_element == want)
-                {
-                    candidates.push(idx);
+            let bits = want.map_or(0, |pseudo| 1u32 << (pseudo as u32));
+            if self.cache.part_pseudo_bits & bits != 0 {
+                for &idx in &self.cache.part_rules {
+                    if rules
+                        .get(idx as usize)
+                        .is_some_and(|rule| rule.selector.pseudo_element == want)
+                    {
+                        candidates.push(idx);
+                    }
                 }
             }
         }
@@ -3024,10 +3034,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             if (node_state.0 & rule_filter.requires_state.0) != rule_filter.requires_state.0 {
                 continue;
             }
-            // A part rule's ancestor keys belong to the shadow host, not to this element.
             if rule_filter.flags & RuleFilter::ANCESTOR != 0
                 && !filter.matches_mask(rule_filter.ancestor_mask)
-                && !(in_shadow_tree && self.cache.part_rules.binary_search(&idx).is_ok())
             {
                 continue;
             }
@@ -3313,15 +3321,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .scopes
                 .get(sid as usize)
                 .is_some_and(|scope| scope.parent.is_some());
-            let live = if nested {
-                stack
+            let stack = if nested {
+                let live = stack
                     .iter()
                     .position(|&entry| self.scope_parents_active(sid, entry))
-                    .unwrap_or(stack.len())
+                    .unwrap_or(stack.len());
+                stack.get(live..).unwrap_or(&[])
             } else {
-                0
+                stack
             };
-            let stack = stack.get(live..).unwrap_or(&[]);
             let mut scoped = ctx.clone();
             if !meta.uses_scope() {
                 let entry = *stack.last()?;
@@ -3502,13 +3510,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let slot = pseudo as usize;
         let index = self.index;
         let buckets = &index.pseudo_buckets[slot];
-        let part_pseudo = in_shadow_tree
-            && self.cache.part_rules.iter().any(|&idx| {
-                index
-                    .rules
-                    .get(idx as usize)
-                    .is_some_and(|rule| rule.selector.pseudo_element == Some(pseudo))
-            });
+        let part_pseudo =
+            in_shadow_tree && self.cache.part_pseudo_bits & (1u32 << (pseudo as u32)) != 0;
         if buckets.is_empty() && !part_pseudo {
             drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
@@ -4455,8 +4458,9 @@ fn shell_sort<T: Ord + Copy>(slice: &mut [T]) {
 
 /// Rule indexes whose subject compound has `::part()`, the only document rules that reach
 /// into a shadow tree.
-fn collect_part_rules(index: &RuleIndex) -> Vec<u32> {
+fn collect_part_rules(index: &RuleIndex) -> (Vec<u32>, u32) {
     let mut out = Vec::new();
+    let mut pseudo_bits = 0u32;
     for (idx, rule) in index.rules.iter().enumerate() {
         let subject = rule
             .selector
@@ -4468,9 +4472,12 @@ fn collect_part_rules(index: &RuleIndex) -> Vec<u32> {
             .any(|op| matches!(op, SelectorOp::Part(_)))
         {
             out.push(idx as u32);
+            if let Some(pseudo) = rule.selector.pseudo_element {
+                pseudo_bits |= 1u32 << (pseudo as u32);
+            }
         }
     }
-    out
+    (out, pseudo_bits)
 }
 
 /// Canonical matched order: ascending rule index with duplicates removed, so the post-match
