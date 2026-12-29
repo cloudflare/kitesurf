@@ -1181,6 +1181,16 @@ pub(super) fn find_ci(table: &[&'static str], name: &str) -> Option<&'static str
         .find(|entry| crate::ascii::eq_ci(entry, name))
 }
 
+/// Clamp a <number> or <percentage> to the [0, 1] range.
+pub(super) fn clamp_unit(value: ExtValue) -> Option<ExtValue> {
+    let number = match value {
+        ExtValue::Number(number) => number,
+        ExtValue::Percent(percent) => percent / 100.0,
+        _ => return None,
+    };
+    Some(ExtValue::Number(number.clamp(0.0, 1.0)))
+}
+
 /// Two items collapsed to one when the second equals the first.
 pub(super) fn pair_dedup(first: ExtValue, second: Option<ExtValue>) -> ExtValue {
     match second {

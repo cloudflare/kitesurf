@@ -15,7 +15,7 @@ const BENCH_CSS: &str = r#"
 @layer base { .card { --gap: 4px; --pad: var(--gap) calc(var(--gap) * 2); padding: var(--pad); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); } }
 @layer theme { .card { color: oklch(60% 0.1 240); transform: translateX(1px); } } @media (min-width: 10px) { .card.open { background: color-mix(in oklch, red, white 30%); } }
 . grid { display : grid ; gap : 2px ; }
-.btn:hover { transform: rotate(calc(1turn / 8)) scale(1.1); }
+.grid > .item { clip-path: polygon(0 0, 100% 0, 50% 100%); } .btn:hover { transform: rotate(calc(1turn / 8)) scale(1.1); }
 "#;
 
 const ROLES: [(&str, &str); 6] = [

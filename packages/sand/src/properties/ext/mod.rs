@@ -10,6 +10,8 @@ pub mod basic;
 pub mod containment;
 pub mod fonts;
 pub mod interface;
+pub mod motion;
+pub mod shapes;
 pub mod svg;
 pub mod syntax;
 pub mod text;
@@ -60,6 +62,7 @@ pub(crate) static NUMBER_NON_NEGATIVE: Syntax = Syntax::Number {
     min: 0.0,
     max: f32::MAX,
 };
+pub(crate) static PERCENT_ANY: Syntax = Syntax::Percent { min: f32::MIN };
 pub(crate) static PERCENT_UNBOUNDED: Syntax = Syntax::Percent {
     min: f32::NEG_INFINITY,
 };
@@ -93,6 +96,8 @@ pub static FAMILIES: &[&[ExtRow]] = &[
     containment::ROWS,
     fonts::ROWS,
     interface::ROWS,
+    motion::ROWS,
+    shapes::ROWS,
     svg::ROWS,
     text::ROWS,
     transforms::ROWS,

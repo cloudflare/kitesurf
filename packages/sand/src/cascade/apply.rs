@@ -22,6 +22,9 @@ use crate::cascade::rule_index::IndexedDecl;
 use crate::computed::bg_filters::{
     parse_background_images, parse_filter_list, BgImage, GradientStop, StopPos,
 };
+use crate::computed::shapes::{
+    parse_clip_path, ClipPathSpec, OffsetPathValue, ShapeCommand, ShapeControl, ShapeRadius,
+};
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::types::{clamp_length_px, clamp_zoom, finite, MAX_FONT_SIZE_PX};
 use crate::computed::{
@@ -1094,10 +1097,108 @@ pub(crate) fn scale_ext_value(value: &mut ext::ExtValue, zoom: f32) {
         }
         ext::ExtValue::Func { args, .. } => scale_ext_value(args, zoom),
         ext::ExtValue::Image(image) => scale_image(image, zoom),
+        ext::ExtValue::ShapeOutside(value) => scale_shape(&mut value.shape, zoom),
+        ext::ExtValue::OffsetPath(value) => scale_offset_path(value, zoom),
         _ => {}
     }
 }
 
+fn scale_pair(x: &mut LengthPct, y: &mut LengthPct, zoom: f32) {
+    *x = scale_lp(*x, zoom);
+    *y = scale_lp(*y, zoom);
+}
+fn scale_control(control: &mut ShapeControl, zoom: f32) {
+    match control {
+        ShapeControl::Absolute(x, y) | ShapeControl::Relative(x, y, _) => scale_pair(x, y, zoom),
+    }
+}
+fn scale_command(command: &mut ShapeCommand, zoom: f32) {
+    use ShapeCommand::*;
+    match command {
+        Move(_, x, y) | Line(_, x, y) | SmoothQuad(_, x, y) => scale_pair(x, y, zoom),
+        HLine(_, x) | VLine(_, x) => *x = scale_lp(*x, zoom),
+        CubicCurve(_, x, y, first, second) => {
+            scale_pair(x, y, zoom);
+            scale_control(first, zoom);
+            scale_control(second, zoom);
+        }
+        QuadCurve(_, x, y, control) | SmoothCubic(_, x, y, control) => {
+            scale_pair(x, y, zoom);
+            scale_control(control, zoom);
+        }
+        Arc(_, x, y, rx, ry, ..) => {
+            scale_pair(x, y, zoom);
+            *rx = scale_lp(*rx, zoom);
+            if let Some(ry) = ry {
+                *ry = scale_lp(*ry, zoom);
+            }
+        }
+        Close => {}
+    }
+}
+fn scale_shape(spec: &mut ClipPathSpec, zoom: f32) {
+    use ClipPathSpec::*;
+    match spec {
+        Inset { edges, round, .. } => {
+            edges.iter_mut().for_each(|v| *v = scale_lp(*v, zoom));
+            if let Some(round) = round {
+                round
+                    .widths
+                    .iter_mut()
+                    .for_each(|v| *v = scale_lp(*v, zoom));
+                round
+                    .heights
+                    .iter_mut()
+                    .for_each(|v| *v = scale_lp(*v, zoom));
+            }
+        }
+        Circle {
+            radius, position, ..
+        } => {
+            if let ShapeRadius::Length(lp) = radius {
+                *lp = scale_lp(*lp, zoom);
+            }
+            if let Some((x, y)) = position {
+                scale_pair(x, y, zoom);
+            }
+        }
+        Ellipse {
+            rx, ry, position, ..
+        } => {
+            if let ShapeRadius::Length(lp) = rx {
+                *lp = scale_lp(*lp, zoom);
+            }
+            if let ShapeRadius::Length(lp) = ry {
+                *lp = scale_lp(*lp, zoom);
+            }
+            if let Some((x, y)) = position {
+                scale_pair(x, y, zoom);
+            }
+        }
+        Polygon { points, .. } => {
+            for (x, y) in points {
+                scale_pair(x, y, zoom);
+            }
+        }
+        Path { commands, .. } | Shape { commands, .. } => {
+            for command in commands {
+                scale_command(command, zoom);
+            }
+        }
+        None | Box(_) | Url(_) => {}
+    }
+}
+fn scale_offset_path(value: &mut OffsetPathValue, zoom: f32) {
+    match value {
+        OffsetPathValue::Ray(ray, _) => {
+            if let Some((x, y)) = &mut ray.position {
+                scale_pair(x, y, zoom);
+            }
+        }
+        OffsetPathValue::Shape(shape, _) => scale_shape(shape, zoom),
+        OffsetPathValue::Url(..) => {}
+    }
+}
 fn scale_image(image: &mut BgImage, zoom: f32) {
     let stops = match image {
         BgImage::LinearGradient { stops, .. }
@@ -3286,6 +3387,12 @@ fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &mut StylePoo
             |fx| fx.background_images.is_empty(),
             |fx| fx.background_images.clear(),
         ),
+        ClipPath => clear_effects(
+            s,
+            pool,
+            |fx| fx.clip_path.is_none(),
+            |fx| fx.clip_path = None,
+        ),
         _ => false,
     }
 }
@@ -3974,6 +4081,7 @@ fn copy_extras(
         Transform => s.effects_mut(pool).transforms = fx.transforms.clone(),
         Filter => s.effects_mut(pool).filters = fx.filters.clone(),
         BackgroundImage => s.effects_mut(pool).background_images = fx.background_images.clone(),
+        ClipPath => s.effects_mut(pool).clip_path = fx.clip_path.clone(),
         _ => {}
     }
 }
@@ -4151,6 +4259,7 @@ fn apply_one(
             }
             None => false,
         },
+        ClipPath => apply_clip_path(s, v, ctx, limits, pool),
         _ => apply_rare_or_paint(s, prop, v, vc, pool),
     }
 }
@@ -4448,6 +4557,30 @@ fn apply_extras(
         }
         _ => false,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_clip_path(
+    s: &mut ApplyState,
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> bool {
+    let Some(shape) = parse_clip_path(v, ctx, limits, pool) else {
+        return false;
+    };
+    if matches!(shape, ClipPathSpec::None) {
+        return clear_effects(
+            s,
+            pool,
+            |fx| fx.clip_path.is_none(),
+            |fx| fx.clip_path = None,
+        );
+    }
+    s.effects_mut(pool).clip_path = Some(shape);
+    true
 }
 
 /// Parse a border width and store it as the specified width for one slot.
@@ -6291,6 +6424,10 @@ mod tests {
 
     #[test]
     fn compiled_and_raw_none_values_match() {
+        let css = "div { --c: none; clip-path: circle(50%); clip-path: var(--c) }";
+        let (styles, _, b) = style(css);
+        let paint = styles.pool.paint(b.paint);
+        assert!(styles.pool.effects(paint.effects).clip_path.is_none());
         let css = "div { --b: none; background-image: linear-gradient(red, blue); \
                    background-image: var(--b) }";
         let (styles, _, b) = style(css);
@@ -6716,6 +6853,16 @@ mod tests {
             ("column-rule-width", "column-rule-width:5px", "5px"),
             ("column-height", "column-height:150px", "150px"),
             ("border-image-outset", "border-image-outset:5px", "5px"),
+            (
+                "shape-outside",
+                "shape-outside:circle(10px at 20px 30px)",
+                "circle(10px at 20px 30px)",
+            ),
+            (
+                "offset-path",
+                "offset-path:circle(10px at 20px 30px)",
+                "circle(10px at 20px 30px)",
+            ),
             (
                 "mask-image",
                 "mask-image:linear-gradient(black 10px, white 20px)",
@@ -7833,13 +7980,13 @@ mod tests {
         let mut cold = ColdApplyState::default();
         let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
         let big = format!("\"{}\"", "a".repeat(5_000));
-        assert!(apply_one(
-            &mut state,
-            PropertyId::Content,
-            big.as_str(),
-            &ctx,
-            &mut pool
-        ));
+        let shape = "shape(from 0px 0px, line to 10px 10px)";
+        for (prop, value) in [
+            (PropertyId::Content, big.as_str()),
+            (PropertyId::ClipPath, shape),
+        ] {
+            assert!(apply_one(&mut state, prop, value, &ctx, &mut pool));
+        }
     }
 
     #[test]
@@ -7852,6 +7999,7 @@ mod tests {
             "background-image",
             "letter-spacing",
             "aspect-ratio",
+            "clip-path",
         ];
         let cases = [
             ("line-height: normal", "line-height: \\6e ormal"),
@@ -7873,6 +8021,14 @@ mod tests {
             (
                 "aspect-ratio: 1 / calc(1 + 1)",
                 "aspect-ratio: 1 /**// calc(1 + 1)",
+            ),
+            (
+                "clip-path: polygon(0 0, 1px 1px)",
+                "clip-path: polygon(0 /**/0, 1px 1px)",
+            ),
+            (
+                "clip-path: ellipse(1px 2px)",
+                "clip-path: ellipse(/**/1px 2px)",
             ),
         ];
         for (plain, rewritten) in cases {

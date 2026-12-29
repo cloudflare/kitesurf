@@ -4,9 +4,9 @@
 
 //! Corner shape and shape longhands.
 
-use super::syntax::{rows, Syntax};
+use super::syntax::{clamp_unit, rows, Syntax};
 use super::value::ExtValue;
-use super::{ExtRow, NUMBER_ANY};
+use super::{ExtRow, LENGTH_PCT_NON_NEGATIVE, NUMBER_ANY, PERCENT_ANY};
 
 /// `corner-*-shape` keywords and the `superellipse(K)` argument each computes to.
 static CORNER_KEYWORDS: &[(&str, ExtValue)] = &[
@@ -25,6 +25,8 @@ static CORNER_SHAPE: Syntax = Syntax::OneOf(&[
     Syntax::Map(&CORNER_KEYWORD, corner_keyword),
     CORNER_SUPERELLIPSE,
 ]);
+static THRESHOLD_INPUT: Syntax = Syntax::OneOf(&[PERCENT_ANY, NUMBER_ANY]);
+static SHAPE_IMAGE_THRESHOLD: Syntax = Syntax::Map(&THRESHOLD_INPUT, clamp_unit);
 
 /// Wrap a corner keyword's computed argument in `superellipse(K)` (computed/corner_shape.rs).
 fn corner_keyword(value: ExtValue) -> Option<ExtValue> {
@@ -44,6 +46,8 @@ pub static ROWS: &[ExtRow] = rows! {
     CornerStartEndShape => "superellipse(1)", CORNER_SHAPE;
     CornerEndStartShape => "superellipse(1)", CORNER_SHAPE;
     CornerEndEndShape => "superellipse(1)", CORNER_SHAPE;
+    ShapeImageThreshold => "0", SHAPE_IMAGE_THRESHOLD;
+    ShapeMargin => "0px", LENGTH_PCT_NON_NEGATIVE;
 };
 
 #[cfg(test)]
@@ -120,6 +124,22 @@ mod tests {
                 None,
             ),
             ("corner-bottom-right-shape", "squircle()", None),
+            ("shape-image-threshold", "0.5", Some("0.5")),
+            ("shape-image-threshold", "12.5", Some("1")),
+            ("shape-image-threshold", "50%", Some("0.5")),
+            ("shape-image-threshold", "300%", Some("1")),
+            ("shape-image-threshold", "-7", Some("0")),
+            ("shape-image-threshold", "-100%", Some("0")),
+            ("shape-image-threshold", "auto", None),
+            ("shape-image-threshold", "10px", None),
+            ("shape-margin", "10px", Some("10px")),
+            ("shape-margin", "20em", Some("320px")),
+            ("shape-margin", "37.5%", Some("37.5%")),
+            ("shape-margin", "0", Some("0px")),
+            ("shape-margin", "calc(10px - 20px)", Some("0px")),
+            ("shape-margin", "none", None),
+            ("shape-margin", "10", None),
+            ("shape-margin", "-10px", None),
         ];
         check_cases(ROWS, cases);
     }

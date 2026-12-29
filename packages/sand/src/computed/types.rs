@@ -13,6 +13,7 @@ use crate::values::calc::ResolvedLengthPct;
 use crate::values::color::{Color, ColorSpace};
 
 use super::bg_filters::{BgImage, FilterOp, GradientStop, InterpMethod, LineDir, SideDir, StopPos};
+use super::shapes::{BorderRadius, ClipPathSpec, ShapeCommand, ShapeControl, ShapeRadius};
 use super::shadows_transforms::{BoxShadow, TextShadow, TransformOp};
 
 /// Canonical float for structural hashing: -0.0 becomes +0.0 and NaN becomes 0.0.
@@ -766,6 +767,35 @@ field_hash!(BgImage;
     BgImage::RadialGradient { prelude, stops, repeating, interp } =>
         [prelude, stops, repeating, interp],
 );
+field_hash!(ShapeRadius;
+    ShapeRadius::ClosestSide | ShapeRadius::FarthestSide | ShapeRadius::ClosestCorner
+        | ShapeRadius::FarthestCorner => [],
+    ShapeRadius::Length(v) => [v]);
+field_hash!(struct BorderRadius; BorderRadius { widths, heights } => [widths, heights]);
+field_hash!(ShapeControl;
+    ShapeControl::Absolute(x, y) => [x, y],
+    ShapeControl::Relative(x, y, r) => [x, y, r],
+);
+field_hash!(ShapeCommand;
+    ShapeCommand::Move(a, x, y) | ShapeCommand::Line(a, x, y)
+        | ShapeCommand::SmoothQuad(a, x, y) => [a, x, y],
+    ShapeCommand::HLine(a, x) | ShapeCommand::VLine(a, x) => [a, x],
+    ShapeCommand::CubicCurve(a, x, y, c1, c2) => [a, x, y, c1, c2],
+    ShapeCommand::QuadCurve(a, x, y, c1) => [a, x, y, c1],
+    ShapeCommand::SmoothCubic(a, x, y, c2) => [a, x, y, c2],
+    ShapeCommand::Arc(a, x, y, rx, ry, cw, large, rot) => [a, x, y, rx, ry, cw, large, rot],
+    ShapeCommand::Close => [],
+);
+field_hash!(ClipPathSpec;
+    ClipPathSpec::None => [],
+    ClipPathSpec::Inset { edges, round, box_ } => [edges, round, box_],
+    ClipPathSpec::Circle { radius, position, box_ } => [radius, position, box_],
+    ClipPathSpec::Ellipse { rx, ry, position, box_ } => [rx, ry, position, box_],
+    ClipPathSpec::Polygon { fill, points, box_ } => [fill, points, box_],
+    ClipPathSpec::Path { fill, commands, box_ } => [fill, commands, box_],
+    ClipPathSpec::Shape { fill, commands, box_ } => [fill, commands, box_],
+    ClipPathSpec::Box(box_) => [box_], ClipPathSpec::Url(url) => [url],
+);
 
 macro_rules! keyword_enum {
     (
@@ -946,6 +976,7 @@ impl FieldOps for crate::values::calc::CalcNode {
 /// Visual effects stored in the pool's effects table.
 #[derive(Clone, Debug, Default)]
 pub struct EffectsStyle {
+    pub clip_path: Option<ClipPathSpec>,
     pub box_shadows: Vec<BoxShadow>,
     pub text_shadows: Vec<TextShadow>,
     pub transforms: Vec<TransformOp>,
@@ -964,6 +995,7 @@ impl PartialEq for EffectsStyle {
             && self.transforms == other.transforms
             && self.filters == other.filters
             && self.background_images == other.background_images
+            && self.clip_path == other.clip_path
     }
 }
 
@@ -978,6 +1010,7 @@ impl FieldOps for EffectsStyle {
         let _ = self.transforms.hash_field(state);
         let _ = self.filters.hash_field(state);
         let _ = self.background_images.hash_field(state);
+        let _ = self.clip_path.hash_field(state);
         true
     }
 }
@@ -1349,7 +1382,7 @@ const _: () = assert!(std::mem::size_of::<LengthPctAuto>() == 12);
 const _: () = assert!(std::mem::size_of::<CustomPropsEntry>() == 16);
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<EffectsStyle>() == 120);
+const _: () = assert!(std::mem::size_of::<EffectsStyle>() == 272);
 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(std::mem::size_of::<EffectsStyle>() <= 224);

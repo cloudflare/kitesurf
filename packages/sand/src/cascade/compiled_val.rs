@@ -196,7 +196,7 @@ fn compile_none(text: &str) -> CompiledValue {
 fn compile_raw(prop: PropertyId, trimmed: &str) -> CompiledValue {
     use PropertyId::*;
     match prop {
-        Transform | Filter | BackgroundImage => compile_none(trimmed),
+        Transform | Filter | BackgroundImage | ClipPath => compile_none(trimmed),
         Content => compile_content(trimmed),
         _ => CompiledValue::Raw,
     }

@@ -6943,7 +6943,8 @@ mod tests {
         );
         let decls = "list-style-image: url(var(--u)); \
             border-image-source: url(var(--u)); mask-image: url(var(--u)); \
-            cursor: url(var(--u)), auto; filter: url(var(--u))";
+            cursor: url(var(--u)), auto; filter: url(var(--u)); \
+            clip-path: url(var(--u)); offset-path: url(var(--u))";
         let css = format!(
             ".bad {{ --u: attr(data-x type(*)); {decls} }} \
              .good {{ --u: \"a.png\"; {decls} }} \
@@ -6956,6 +6957,7 @@ mod tests {
             PropertyId::BorderImageSource,
             PropertyId::MaskImage,
             PropertyId::Cursor,
+            PropertyId::OffsetPath,
         ];
         for prop in props {
             assert!(has_ext(&styles, good, prop), "control {prop:?}");
@@ -6966,6 +6968,7 @@ mod tests {
             let paint = styles.pool.paint(boxed.paint);
             let effects = styles.pool.effects(paint.effects);
             assert_eq!(!effects.filters.is_empty(), valid, "filter");
+            assert_eq!(effects.clip_path.is_some(), valid, "clip-path");
         }
         assert_eq!(content_of(&styles, bad, PseudoElement::Before), "");
         assert!(content_of(&styles, good, PseudoElement::Before).contains("a.png"));

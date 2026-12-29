@@ -24,6 +24,7 @@ pub(crate) mod serialize;
 mod serialize_safety;
 pub mod shadows_transforms;
 pub mod shapes;
+mod svg_path;
 pub(crate) mod types;
 
 pub use types::*;
@@ -94,6 +95,7 @@ pub(crate) fn only_transforms(fx: &EffectsStyle) -> bool {
         && fx.text_shadows.is_empty()
         && fx.filters.is_empty()
         && fx.background_images.is_empty()
+        && fx.clip_path.is_none()
 }
 
 /// Current value of every custom property at one chain head, indexed by name.

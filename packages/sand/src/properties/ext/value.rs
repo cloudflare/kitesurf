@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::computed::bg_filters::{write_stop_color, BgImage, GradientStop, InterpMethod, StopPos};
 use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
+use crate::computed::shapes::{self, OffsetPathValue, ShapeOutsideShape};
 use crate::computed::types::{canon_f32, ColorRef, FieldOps, LengthPct};
 use crate::computed::StylePool;
 
@@ -43,6 +44,8 @@ pub enum ExtValue {
         name: &'static str,
         args: Box<ExtValue>,
     },
+    ShapeOutside(Box<ShapeOutsideShape>),
+    OffsetPath(Box<OffsetPathValue>),
 }
 
 impl PartialEq for ExtValue {
@@ -84,6 +87,8 @@ impl PartialEq for ExtValue {
             (Self::Func { name: an, args: aa }, Self::Func { name: bn, args: ba }) => {
                 an == bn && aa == ba
             }
+            (Self::ShapeOutside(a), Self::ShapeOutside(b)) => a == b,
+            (Self::OffsetPath(a), Self::OffsetPath(b)) => a == b,
             _ => false,
         }
     }
@@ -120,6 +125,8 @@ impl Hash for ExtValue {
                 name.hash(state);
                 args.hash(state);
             }
+            Self::ShapeOutside(value) => shapes::hash_shape_outside(value, state),
+            Self::OffsetPath(value) => shapes::hash_offset_path(value, state),
         }
     }
 }
@@ -395,6 +402,8 @@ impl ExtValue {
                 args.write_value(pool, current, out);
                 out.push(')');
             }
+            Self::ShapeOutside(value) => shapes::write_shape_outside(pool, value, out),
+            Self::OffsetPath(value) => shapes::write_offset_path(pool, value, out),
         }
     }
 }

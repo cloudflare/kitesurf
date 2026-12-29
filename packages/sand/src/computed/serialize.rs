@@ -7,6 +7,7 @@
 use crate::computed::bg_filters::{
     write_filter_list, write_stop_color, BgImage, FilterOp, GradientStop, InterpMethod, StopPos,
 };
+use crate::computed::shapes::write_clip_path;
 use crate::computed::shadows_transforms::{
     write_box_shadows, write_text_shadows, write_transform, TransformOp,
 };
@@ -151,6 +152,7 @@ impl StylePool {
             "border-spacing" => fmt_border_spacing(rare.border_spacing),
             "box-shadow" => write_box_shadows(&effects.box_shadows, paint.color, self),
             "caption-side" => rare.caption_side.as_str().to_owned(),
+            "clip-path" => write_clip_path(self, effects.clip_path.as_ref()),
             "color-scheme" => fmt_color_scheme(style.flags),
             "column-count" => {
                 if rare.column_count == 0 {
@@ -496,10 +498,23 @@ fn write_calc_node_mode(node: &CalcNode, out: &mut String, sub_neg: bool) {
     }
 }
 
+pub(crate) fn write_calc_node(node: &CalcNode, out: &mut String) {
+    write_calc_node_mode(node, out, false);
+}
+
 pub(crate) fn fmt_calc(node: &CalcNode) -> String {
     let mut out = String::new();
     write_calc_node_mode(node, &mut out, true);
     out
+}
+
+pub(crate) fn write_length(pool: &StylePool, value: LengthPct, out: &mut String) {
+    match value {
+        LengthPct::Px(px) => push_num_suffix(out, px, "px"),
+        LengthPct::Pct(pct) => push_num_suffix(out, pct, "%"),
+        LengthPct::Calc { px, pct } => write_calc_lp(px, pct, out),
+        LengthPct::Expr(id) => write_calc_node(pool.calc_expr(id), out),
+    }
 }
 
 fn fmt_linear(px: f32, pct: f32) -> String {

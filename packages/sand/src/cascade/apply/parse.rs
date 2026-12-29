@@ -2344,7 +2344,8 @@ mod tests {
         for &(prop, input, expected, at_zero) in cases {
             let mut pool = StylePool::new();
             let value = parse_length_pct(input, &c, &l, &mut pool, prop).unwrap();
-            let out = crate::computed::serialize::fmt_lp(&pool, value);
+            let mut out = String::new();
+            crate::computed::serialize::write_length(&pool, value, &mut out);
             assert_eq!(out, expected, "{prop:?}: {input}");
             let resolved = match value {
                 LengthPct::Px(px) => px,

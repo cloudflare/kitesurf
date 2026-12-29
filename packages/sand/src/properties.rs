@@ -275,6 +275,7 @@ properties! {
     CaretColor "caret-color" true Ext;
     Clear "clear" false Keyword;
     Clip "clip" false Ext;
+    ClipPath "clip-path" false Raw;
     Color "color" true Color;
     ColorScheme "color-scheme" true Keyword;
     ColumnCount "column-count" false Integer;
@@ -376,6 +377,7 @@ properties! {
     MixBlendMode "mix-blend-mode" false Keyword;
     ObjectFit "object-fit" false Ext;
     ObjectPosition "object-position" false Ext;
+    OffsetPath "offset-path" false Ext;
     Opacity "opacity" false Number;
     Order "order" false Integer;
     Orphans "orphans" true Integer;
@@ -419,6 +421,9 @@ properties! {
     ScrollbarColor "scrollbar-color" true Ext;
     ScrollbarGutter "scrollbar-gutter" false Ext;
     ScrollbarWidth "scrollbar-width" false Ext;
+    ShapeImageThreshold "shape-image-threshold" false Ext;
+    ShapeMargin "shape-margin" false Ext;
+    ShapeOutside "shape-outside" false Ext;
     Size "size" false Pending;
     TabSize "tab-size" true Number;
     TableLayout "table-layout" false Keyword;
@@ -637,7 +642,7 @@ packed_names!(
     "background-clip", "background-origin", "background-size",
     "border-bottom-left-radius", "border-bottom-right-radius", "border-image",
     "border-radius", "border-top-left-radius", "border-top-right-radius",
-    "box-shadow", "box-sizing", "filter", "flex", "flex-basis",
+    "box-shadow", "box-sizing", "clip-path", "filter", "flex", "flex-basis",
     "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap",
     "font-feature-settings", "justify-content", "mask", "mask-clip",
     "mask-composite", "mask-image", "mask-origin", "mask-position",
@@ -1009,6 +1014,7 @@ mod tests {
         for (name, id) in [
             ("background-image", BackgroundImage),
             ("box-shadow", BoxShadow),
+            ("clip-path", ClipPath),
             ("content", Content),
             ("filter", Filter),
         ] {
