@@ -702,13 +702,17 @@ export function sourceDoctypeOf(html: string): LeadingDoctype | null {
   return parseLeadingDoctype(html);
 }
 
-/** Frees `source`'s bytes now rather than at the next GC. Its scans stay readable. */
-export function releaseNavigateSource(source: NavigateSource): void {
-  const { buffer, byteLength } = source.utf8;
-  // Detach only a buffer the view owns whole; another view may share a larger one.
-  if (buffer instanceof ArrayBuffer && !buffer.detached && buffer.byteLength === byteLength) {
+/** Frees `bytes` now when the view owns its whole buffer; a shared buffer is left alone. */
+export function releaseNavigateBytes(bytes: Uint8Array): void {
+  const buffer = bytes.buffer;
+  if (buffer instanceof ArrayBuffer && !buffer.detached && buffer.byteLength === bytes.byteLength) {
     buffer.transfer(0);
   }
+}
+
+/** Frees `source`'s bytes now rather than at the next GC. Its scans stay readable. */
+export function releaseNavigateSource(source: NavigateSource): void {
+  releaseNavigateBytes(source.utf8);
 }
 
 export type NavigateSourceScan = Omit<NavigateSource, "utf8">;

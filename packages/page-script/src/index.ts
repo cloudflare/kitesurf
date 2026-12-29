@@ -265,7 +265,7 @@ import {
   upgradePendingPromise,
   upgradeToFullFonts,
 } from "./font-loader.ts";
-import { navigateSourceOf, releaseNavigateSource } from "./source-scan.ts";
+import { navigateSourceOf, releaseNavigateBytes, releaseNavigateSource } from "./source-scan.ts";
 
 // The UA stylesheet text, cached by the first enumerateStyleSheets query;
 // it never changes within an isolate.
@@ -3974,8 +3974,11 @@ function parseScriptedUtf8(
     for (let offset = 0; offset < bytes.byteLength; offset += PARSE_FEED_BYTES) {
       parse.feed(bytes.subarray(offset, offset + PARSE_FEED_BYTES));
     }
+    // Every piece is copied into wasm; free the source bytes before finish and layout.
+    releaseNavigateBytes(bytes);
     return parse.finish();
   } finally {
+    releaseNavigateBytes(bytes);
     parse.free();
   }
 }

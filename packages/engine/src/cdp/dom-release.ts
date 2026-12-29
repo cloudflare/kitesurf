@@ -6,7 +6,7 @@
 
 import type { FrameState, TargetState } from "./types.ts";
 import type { DomHandle } from "../wasm.ts";
-import { readRetainedText, retainText } from "../text-store.ts";
+import { isCompressedText, readRetainedText, retainText } from "../text-store.ts";
 
 // wasm.ts registers the factory so this widely imported release path stays wasm-free.
 let domFactory: ((html: string, baseUrl: string) => DomHandle) | null = null;
@@ -76,17 +76,32 @@ export function releaseAllDomHandles(target: TargetState): void {
 export const MAX_RETAINED_FALLBACK_HTML_CHARS = 1 << 20;
 const FALLBACK_HTML_COMPRESS_MIN_CHARS = 16 * 1024;
 
+// Replaces a large source string with its compressed form while the engine may still serve it.
+export function compactFallbackHtml(target: TargetState): void {
+  if (typeof target.html !== "string") return;
+  target.html = retainText(target.html, FALLBACK_HTML_COMPRESS_MIN_CHARS);
+}
+
 export function releaseFallbackHtml(target: TargetState): void {
   // Only the navigation reads the scan, which has the text of every inline script and srcdoc. The
   // page runs those from its own copy.
   target.docScan = null;
-  if (typeof target.html !== "string") return;
-  if (target.html.length > MAX_RETAINED_FALLBACK_HTML_CHARS) {
-    target.html = "";
-    target.fallbackHtmlReleased = true;
+  if (typeof target.html === "string") {
+    if (target.html.length > MAX_RETAINED_FALLBACK_HTML_CHARS) {
+      target.html = "";
+      target.fallbackHtmlReleased = true;
+      return;
+    }
+    target.html = retainText(target.html, FALLBACK_HTML_COMPRESS_MIN_CHARS);
     return;
   }
-  target.html = retainText(target.html, FALLBACK_HTML_COMPRESS_MIN_CHARS);
+  if (
+    isCompressedText(target.html) &&
+    target.html.maxUtf8Bytes > MAX_RETAINED_FALLBACK_HTML_CHARS * 3
+  ) {
+    target.html = "";
+    target.fallbackHtmlReleased = true;
+  }
 }
 
 // The explanation every read gives once the source is gone, so a released document is never

@@ -45,7 +45,11 @@ import {
   DEFAULT_TTY_CELL_HEIGHT_PX,
   DEFAULT_TTY_CELL_WIDTH_PX,
 } from "../tty/nav-params.ts";
-import { navigateSourceFromScan, navigateSourceOf } from "@kitesurf/page-script/source-scan";
+import {
+  navigateSourceFromScan,
+  navigateSourceOf,
+  releaseNavigateBytes,
+} from "@kitesurf/page-script/source-scan";
 import { ttyFocusStylesheet, ttyUaStylesheet } from "../tty/stylesheet.ts";
 import { deliverEarlyScene, earlySceneRequest, wakeSceneStream } from "./scene-stream.ts";
 import {
@@ -220,6 +224,7 @@ import {
   recycleRenderer,
 } from "./target.ts";
 import {
+  compactFallbackHtml,
   ensureTargetDom,
   freeDetachedDom,
   releaseFallbackHtml,
@@ -2372,7 +2377,12 @@ async function navigatePage(
         scanInput.byteLength === scanInput.buffer.byteLength
       ) {
         pageUtf8 = scanInput;
+      } else {
+        // Nothing reads the read buffer again; the page gets the source from the string.
+        releaseNavigateBytes(buf);
       }
+      decoded.html = "";
+      decoded.utf8Bytes = undefined;
     } else {
       const read = await readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId);
       if (!read.ok) {
@@ -2415,6 +2425,7 @@ async function navigatePage(
       body: networkBody?.body ?? pageHtml,
       bodyBase64Encoded: networkBody !== null,
     });
+    networkBody = null;
     // Drain Network completion before Page.frameNavigated for the main frame.
     ctx.browser.networkEvents.drain();
     // The tab can close as the last bytes arrive, too late for its abort to fail the read. The
@@ -2467,12 +2478,7 @@ async function navigatePage(
     }
 
     const armedIframeGate = navigateOwesIframeInstalls(target);
-    const {
-      console: capturedConsole,
-      cdpMutations,
-      exceptions,
-      sameDocumentNavigations,
-    } = await pushNavigateToPageScript(
+    const navigatePush = pushNavigateToPageScript(
       ctx,
       target,
       pageHtml,
@@ -2481,6 +2487,15 @@ async function navigatePage(
       pageUtf8,
       earlyStylesheetPrefetch,
     );
+    // The navigate call has its own source copy; drop this frame's references now.
+    pageHtml = "";
+    pageUtf8 = undefined;
+    const {
+      console: capturedConsole,
+      cdpMutations,
+      exceptions,
+      sameDocumentNavigations,
+    } = await navigatePush;
     earlyStylesheetPrefetch = null;
     if (!isOpen(ctx, target)) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
     replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
@@ -2569,7 +2584,7 @@ async function pushNavigateToPageScript(
   const gate = new Promise<void>((r) => (release = r));
   target.blankReady = gate;
   try {
-    return await pushNavigateToPageScriptInner(
+    const pending = pushNavigateToPageScriptInner(
       ctx,
       target,
       html,
@@ -2578,6 +2593,9 @@ async function pushNavigateToPageScript(
       htmlUtf8,
       earlyStylesheetPrefetch,
     );
+    html = "";
+    htmlUtf8 = undefined;
+    return await pending;
   } finally {
     if (target.blankReady === gate) target.blankReady = null;
     release();
@@ -2620,7 +2638,8 @@ async function pushNavigateToPageScriptInner(
   htmlUtf8?: Uint8Array,
   earlyStylesheetPrefetch?: EarlyStylesheetPrefetch | null,
 ): Promise<NavigatePushResult> {
-  const docScan = target.docScan ?? scanDocument(html, isXhtmlType(target.docContentType));
+  let docScan: DocScan | null =
+    target.docScan ?? scanDocument(html, isXhtmlType(target.docContentType));
   const scriptBaseUrl = documentBaseUrl(url, docScan.baseHref);
   const preloadSeeds = modulePreloadSeeds(docScan.modulePreloads, scriptBaseUrl);
   target.wheelTeardownDepth += 1;
@@ -3233,7 +3252,7 @@ async function pushNavigateToPageScriptInner(
             pixelFree: ctx.browser.skipSpeculativeRaster,
             fontDefer: ctx.browser.fontDefer,
             fontProfile: ctx.browser.fontProfile,
-            fontScan: docScan.source?.fonts ?? null,
+            fontScan: docScan?.source?.fonts ?? null,
             userAgent: target.userAgentOverride || null,
             referrerPolicy: target.docReferrerPolicy ?? null,
             referrer: target.docReferrer ?? null,
@@ -3325,7 +3344,7 @@ async function pushNavigateToPageScriptInner(
         );
       }
       const navPromise = ps.navigate(
-        docScan.source
+        docScan?.source
           ? navigateSourceFromScan(htmlUtf8 ?? html, docScan.source)
           : navigateSourceOf(html),
         url,
@@ -3385,7 +3404,12 @@ async function pushNavigateToPageScriptInner(
         },
       );
       ps.armAwaitLoad?.();
-
+      // The page owns the source now; compact the fallback before layout.
+      html = "";
+      htmlUtf8 = undefined;
+      compactFallbackHtml(target);
+      docScan = null;
+      target.docScan = null;
       const sum = await navPromise;
       const ph = sum.phases;
       if (s && ph && typeof ph === "object") {
@@ -6689,7 +6713,7 @@ async function loadChildFrame(
   let html: string;
   let docBytes: number;
   let defaultStyle: string | undefined;
-  const srcdoc = frame.srcdoc;
+  let srcdoc = frame.srcdoc;
   if (srcdoc !== null) {
     // srcdoc wins over src and has no network document; relative URLs use the embedder's base.
     frame.url = "about:srcdoc";
@@ -6811,6 +6835,7 @@ async function loadChildFrame(
     }
   }
   const docBaseUrl = srcdoc !== null ? (frame.baseUrl ?? target.url) : frame.url;
+  srcdoc = null;
   childFrameDoctypes.set(frame, leadingDoctypeOf(html));
   const strip = stripIframeScripts(html, frame.url);
   html = strip.html;
@@ -6856,6 +6881,9 @@ async function loadChildFrame(
   }
   try {
     frame.dom = createDom(html, docBaseUrl, false, xml, defaultStyle);
+    // The frame DOM owns the tree now; release the source before grandchildren load.
+    html = "";
+    strip.html = "";
     budget.bytes += docBytes;
     frame.domBytes = docBytes;
     frame.domBudget = budget;
