@@ -305,19 +305,32 @@ pub(crate) fn stored_word(body: &ChunkBody, word: u32, globals: &[GlobalBinding]
     try_stored_word(body, word, globals).unwrap_or(word)
 }
 
+/// Rewrites a global instruction word to `op` with `operand` in bx, keeping its register.
+/// Pure so the Kani dispatch proof checks every word without a Chunk or heap.
+#[inline(always)]
+pub(crate) fn rewrite_global_word(word: u32, op: Opcode, operand: u16) -> u32 {
+    let reg = if decode_op(word) == Opcode::Ext {
+        decode_bx(word) as u8
+    } else {
+        decode_a(word)
+    };
+    let (a, bx) = if op == Opcode::Ext {
+        (ExtOp::SetGlobalIc as u8, u16::from(reg))
+    } else {
+        (reg, operand)
+    };
+    encode_abx(op, a, bx)
+}
+
 /// Fallible form of `stored_word` that never rewrites a global to atom zero.
 pub(crate) fn try_stored_word(
     body: &ChunkBody,
     word: u32,
     globals: &[GlobalBinding],
 ) -> Result<u32, JsError> {
-    let (op, reg) = (decode_op(word), decode_a(word));
+    let op = decode_op(word);
     if op == Opcode::SetGlobalSlot {
-        Ok(encode_abx(
-            Opcode::Ext,
-            ExtOp::SetGlobalIc as u8,
-            u16::from(reg),
-        ))
+        Ok(rewrite_global_word(word, Opcode::Ext, 0))
     } else if op == Opcode::GetGlobalSlot {
         let binding = globals
             .get(usize::from(decode_bx(word)))
@@ -328,7 +341,7 @@ pub(crate) fn try_stored_word(
             .position(|&atom| atom == binding.atom)
             .ok_or_else(|| corrupt("global atom missing from chunk"))?;
         let index = u16::try_from(index).map_err(|_| corrupt("global atom index out of range"))?;
-        Ok(encode_abx(Opcode::GetGlobalIc, reg, index))
+        Ok(rewrite_global_word(word, Opcode::GetGlobalIc, index))
     } else {
         Ok(word)
     }

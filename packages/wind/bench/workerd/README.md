@@ -55,7 +55,12 @@ bazel test --config=bazelflare //packages/wind/bench/native:octane
 
 The native binary (`//packages/wind/bench:wind_bench_native`) is built with `opt-level=3`, fat LTO,
 one codegen unit, plain x86-64 and the system allocator instead of Wasm with bounds checks and
-`SwapAlloc`.
+`SwapAlloc`. Standalone native x86-64 LTO builds should pass
+`-Cllvm-args=-tail-dup-pred-size=2000`, `-Cllvm-args=-tail-dup-succ-size=2000`,
+`-Cllvm-args=-tail-dup-indirect-size=40` and `-Cllvm-args=-tail-dup-size=20` so LLVM copies the
+dispatch block into the handlers instead of one shared jump for every opcode.
+`bazel test --config=bazelflare //packages/wind/bench:dispatch_test` checks that the built binary
+keeps those per-handler indirect jumps.
 
 - There is no `--warm` mode: there is no compiler to warm up, and every workload runs in a fresh
   process.

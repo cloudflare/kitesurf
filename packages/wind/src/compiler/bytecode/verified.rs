@@ -11,7 +11,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::decode::instruction_words;
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, IcKind, InlineCache, Opcode, PicTable, decode_a, decode_bx,
-    decode_op, encode_abx,
+    decode_op,
 };
 use crate::compiler::verify::{verify_chunk, verify_chunk_inner};
 use crate::error::{JsError, Span};
@@ -326,7 +326,7 @@ impl VerifiedChunkBody {
             if !matches {
                 return false;
             }
-            *word = encode_abx(op, reg, slot);
+            *word = crate::compiler::swap::rewrite_global_word(prev, op, slot);
             true
         })
     }

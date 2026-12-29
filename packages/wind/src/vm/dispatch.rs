@@ -1111,8 +1111,8 @@ impl Vm {
                 _ => return ENDED,
                 #[cfg(not(target_arch = "wasm32"))]
                 _ => {
-                    // SAFETY: `VerifiedChunkBody` rejects `Opcode::Invalid` and bytes above 71,
-                    // and jumps and fallthroughs only land on verified instruction boundaries.
+                    // SAFETY: `VerifiedChunkBody` rejects bytes 56 and 72+; jumps land on
+                    // starts; `rewrite_global_word` keeps words valid (Kani: verify_dispatch).
                     unsafe { core::hint::unreachable_unchecked() }
                 }
             }

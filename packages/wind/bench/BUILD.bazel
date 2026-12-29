@@ -53,13 +53,12 @@ rust_binary(
         ":lto_manual": [
             "-Clto=fat",
             "-Ccodegen-units=1",
-            # Duplicate the single native interpreter dispatch block into its handlers
-            # so each opcode keeps its own indirect-branch prediction entry.
+            # One shared dispatch block costs every opcode an extra taken jump, which stalls
+            # instruction fetch; these options copy the block into the handlers instead.
             "-Cllvm-args=-tail-dup-pred-size=2000",
             "-Cllvm-args=-tail-dup-succ-size=2000",
             "-Cllvm-args=-tail-dup-indirect-size=40",
             "-Cllvm-args=-tail-dup-size=20",
-            "-Cllvm-args=-tail-dup-placement-aggressive-threshold=20",
         ],
         "//conditions:default": [],
     }),
@@ -296,6 +295,31 @@ js_test(
     entry_point = "native.test.mjs",
     exec_properties = RUST,
     tags = ["manual"],
+)
+
+js_test(
+    name = "dispatch_test",
+    size = "small",
+    args = [
+        "$(rootpath :wind_bench_native)",
+        "$(rootpath @kitesurf_clang_x86_64//:nm)",
+        "$(rootpath @kitesurf_clang_x86_64//:objdump)",
+    ],
+    data = [
+        ":wind_bench_native",
+        "@kitesurf_clang_x86_64//:nm",
+        "@kitesurf_clang_x86_64//:objdump",
+    ],
+    entry_point = "dispatch.test.mjs",
+    exec_properties = RUST,
+    no_copy_to_bin = [
+        "@kitesurf_clang_x86_64//:nm",
+        "@kitesurf_clang_x86_64//:objdump",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
 )
 
 rust_nesting_test(
