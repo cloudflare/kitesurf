@@ -129,10 +129,11 @@ pub struct LayoutCtx<'a> {
 
 /// Whether too little stack is left to lay out one more level of boxes. The linker puts the stack
 /// at the start of the memory and it grows down, so an address in it is the number of bytes left.
+/// V8 has a stack of its own for the calls, which layout fills long before this one of 2 MiB.
 #[cfg(target_arch = "wasm32")]
 #[inline]
 pub(crate) fn stack_is_low() -> bool {
-    const RESERVE: usize = 64 * 1024;
+    const RESERVE: usize = 1648 * 1024;
     let marker = 0u8;
     (std::hint::black_box(&raw const marker) as usize) < RESERVE
 }
