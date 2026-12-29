@@ -5307,6 +5307,17 @@ mod tests {
         }
         let css = "@scope (:host) { :scope { color: rgb(255, 0, 0) } }";
         assert_eq!(color_of(&resolve(&dom, "", &[css]), a), Rgba8::BLACK);
+
+        // Document sheets have no shadow-tree scope, so :host() and ::slotted() match nothing.
+        let css = ":host(.dark) { color: rgb(255, 0, 0) } \
+                   ::slotted(.b) { color: rgb(255, 0, 0) } \
+                   ::slotted(.b)::before { content: \"x\" }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, a), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, b), Rgba8::BLACK);
+        assert!(styles
+            .pseudo_style_for(a.as_usize(), PseudoElement::Before)
+            .is_none());
     }
 
     #[test]
