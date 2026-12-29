@@ -89,7 +89,8 @@ const FAR_BELOW: &str = "<!DOCTYPE html><style>\
     body { margin: 0; font: 16px/18px serif } p { margin: 0 }\
     .columns { columns: 2; column-gap: 0; column-fill: auto; width: 200px; height: 50px }\
     .narrow { width: 60px } span { display: block }</style><div style='height: 5000px'></div>\
-    <div class=columns><p id=cut>some words that wrap in a column and <b id=bold>bold</b> ones \
+    <div class=columns><span style='position:absolute;width:0;height:0'></span>\
+    <p id=cut>some words that wrap in a column and <b id=bold>bold</b> ones \
     before <a id=cut-link>a link that is on several lines</a> of it</p><p id=after>after it</p>\
     <div id=box><p>nested</p></div></div>\
     <p class=narrow>see <a id=wrapped>a link on <i id=nested>many lines</i> of text</a> here</p>\

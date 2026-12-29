@@ -6,7 +6,7 @@ use super::*;
 use crate::box_builder::build_box_tree;
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineItem};
 use crate::round_grid::LAYOUT_UNIT;
-use crate::LayoutEngine;
+use crate::{FragmentId, LayoutEngine};
 use markup5ever::LocalName;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use wave_dom::element::{NamespaceId, ShadowRootMode};
@@ -127,7 +127,15 @@ impl Page {
     }
 
     fn assert_fresh(&self, label: &str) {
-        let (live, fresh) = (describe(&self.engine), describe(&self.fresh_layout()));
+        let (mut fresh, mut text) = (self.fresh_layout(), TextContext::new());
+        text.fonts = self.text.fonts.clone();
+        fresh.ensure_all_blocks_materialized(&self.doc, &mut text);
+        // Only what the live page has freed cannot be compared.
+        let skip = freed_nodes(&self.engine);
+        let (live, fresh) = (
+            describe_skipping(&self.engine, &skip),
+            describe_skipping(&fresh, &skip),
+        );
         let different = live.iter().zip(&fresh).find(|(a, b)| a != b);
         assert!(different.is_none(), "{label}: {different:#?}");
         assert_eq!(live.len(), fresh.len(), "{label}");
@@ -148,6 +156,29 @@ fn text_with_font() -> TextContext {
 /// Box ids stay out of this, as they only follow the order in which the boxes were built. That is
 /// not the order of the tree once a list got new boxes.
 fn describe(engine: &LayoutEngine) -> Vec<String> {
+    describe_skipping(engine, &[])
+}
+
+fn freed_nodes(engine: &LayoutEngine) -> Vec<NodeId> {
+    let tree = engine.fragments();
+    let mut found = Vec::new();
+    let mut stack: Vec<FragmentId> = tree.root().into_iter().collect();
+    while let Some(id) = stack.pop() {
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        if fragment.is_freed_block() {
+            if let Some(node) = fragment.node_id {
+                found.push(node);
+            }
+            continue;
+        }
+        stack.extend(tree.children(id));
+    }
+    found
+}
+
+fn describe_skipping(engine: &LayoutEngine, skip: &[NodeId]) -> Vec<String> {
     let (tree, boxes) = (engine.fragments(), engine.boxes());
     let mut out = Vec::new();
     let mut stack = vec![(tree.root().expect("root"), 0)];
@@ -185,7 +216,10 @@ fn describe(engine: &LayoutEngine) -> Vec<String> {
             let items = tree.line_items(line).iter();
             out.extend(items.map(|item| describe_item(boxes, item)));
         }
-        stack.extend(tree.children(id).map(|child| (child, depth + 1)));
+        let skip_below = fragment.node_id.is_some_and(|node| skip.contains(&node));
+        if !skip_below {
+            stack.extend(tree.children(id).map(|child| (child, depth + 1)));
+        }
     }
     out
 }

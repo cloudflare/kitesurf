@@ -5022,7 +5022,8 @@ mod tests {
              #spacer{height:3500px} #wrap{margin-top:-1600px;height:1000px} \
              #inner{height:600px} p{margin:0;height:20px}</style></head><body>\
              <div id='spacer'></div><div id='wrap'><div id='inner'></div>\
-             <p id='p'>hello visible text</p></div></body></html>",
+             <p id='p'>hello visible text</p>\
+             <div style='position:absolute;width:0;height:0'></div></div></body></html>",
         );
         let p = node_id(&doc, "p");
         let p_frag = engine.fragments().fragments_for_node(p)[0];

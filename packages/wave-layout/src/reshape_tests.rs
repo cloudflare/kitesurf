@@ -10,8 +10,61 @@ use std::rc::Rc;
 use crate::fragment::{FragmentInit, FragmentPayload};
 use crate::geometry::{PhysicalPoint, PhysicalRect, WritingMode};
 use crate::{lookup_steps, FragmentId, LayoutEngine};
+use markup5ever::LocalName;
+use wave_dom::element::NamespaceId;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
+
+const BLOCK_CHILDREN: &str = " blockquote dd details div dl dt fieldset figcaption figure \
+    footer form h1 h2 h3 h4 h5 h6 header li main nav ol p pre section summary table ul ";
+
+const INLINE_OR_TABLE: &str = " a abbr b bdi bdo br caption cite code col colgroup data del dfn \
+    em font i img input ins kbd label mark q rb rp rt rtc ruby s samp small span strong sub \
+    sup table tbody td tfoot th thead time tr u var wbr ";
+
+/// A block with a child block far from the screen would free its children and take the evicted
+/// text in them out of the tree. One zero-size out-of-flow box keeps its block open.
+fn keep_blocks_open(doc: &mut Document) {
+    let nodes = doc
+        .query_selector_all(doc.root(), "body *")
+        .expect("valid selector");
+    let keep: Vec<NodeId> = nodes
+        .into_iter()
+        .filter(|&node| needs_keep_open(doc, node))
+        .collect();
+    for node in keep {
+        let child = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let style = LocalName::from("style");
+        let value = "position:absolute;width:0;height:0";
+        assert!(doc.set_attr(child, style, NamespaceId::None, None, value));
+        assert!(doc.append_child(node, child));
+    }
+}
+
+fn needs_keep_open(doc: &Document, node: NodeId) -> bool {
+    let Some(element) = doc.element(node) else {
+        return false;
+    };
+    let tag = &**doc.tag_name(element);
+    if INLINE_OR_TABLE.split(' ').any(|name| name == tag) {
+        return false;
+    }
+    let class = doc.attr(node, &LocalName::from("class")).unwrap_or("");
+    if class.split_whitespace().any(|name| name == "columns") {
+        return true;
+    }
+    let style = doc.attr(node, &LocalName::from("style")).unwrap_or("");
+    if style.contains("columns:") {
+        return true;
+    }
+    doc.children(node).into_iter().any(|child| {
+        doc.element(child).is_some_and(|element| {
+            BLOCK_CHILDREN
+                .split(' ')
+                .any(|name| name == &**doc.tag_name(element))
+        })
+    })
+}
 
 const HEAD: &str = "<!doctype html><html><head><style>\
     body { margin: 0; } p { margin: 0; } b { display: inline-block; text-align: center; }\
@@ -42,6 +95,7 @@ struct Page {
 impl Page {
     fn new(body: &str, evict: bool) -> Self {
         let mut doc = Document::from_html(&format!("{HEAD}{body}</body></html>"));
+        keep_blocks_open(&mut doc);
         doc.resolve_styles();
         let (mut text, mut engine) = (TextContext::new(), LayoutEngine::new());
         engine.set_inline_eviction_enabled(evict);

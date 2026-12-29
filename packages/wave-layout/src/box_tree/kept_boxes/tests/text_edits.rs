@@ -482,7 +482,8 @@ fn check_random_edits(name: &str, page: &mut Page) {
 #[test]
 fn a_copy_of_text_in_columns_does_not_look_at_the_text_of_other_columns() {
     let [small, large] = [20, 200].map(|count| {
-        let section = "<section><p>some words that need several lines in a column</p></section>";
+        let section = "<section><p>some words that need several lines in a column</p>\
+            <div style='position:absolute;width:0;height:0'></div></section>";
         // A block with a float in it needs a pass if anything in it moves, and only a pass copies
         // the text in the columns.
         let css = "section{columns:2;width:120px} #x{width:60px}\
