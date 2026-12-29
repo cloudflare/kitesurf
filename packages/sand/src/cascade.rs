@@ -4283,6 +4283,21 @@ mod tests {
     }
 
     #[test]
+    fn emphasis_style_inherits_parent_shape() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let vertical = element(&mut dom, root, "div", &[("class", "v")]);
+        let inherited = element(&mut dom, vertical, "span", &[("class", "h")]);
+        let own = element(&mut dom, vertical, "span", &[("class", "own")]);
+        let css = ".v { writing-mode: vertical-rl; text-emphasis-style: filled } .h { writing-mode: horizontal-tb } .own { writing-mode: horizontal-tb; text-emphasis-style: filled }";
+        let styles = resolve(&dom, "", &[css]);
+        let emphasis = |node| ext_text(&styles, node, "text-emphasis-style");
+        assert_eq!(emphasis(vertical).as_deref(), Some("sesame"));
+        assert_eq!(emphasis(inherited).as_deref(), Some("sesame"));
+        assert_eq!(emphasis(own).as_deref(), Some("circle"));
+    }
+
+    #[test]
     fn attributes_share_by_the_tests_they_pass() {
         let mut css = String::from("[class^=\"x-\"] b { color: red } ");
         for i in 0..80 {

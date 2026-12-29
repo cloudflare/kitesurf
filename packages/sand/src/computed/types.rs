@@ -1424,14 +1424,20 @@ mod tests {
     fn non_finite_interned_ext_values_are_canonical_and_dedup() {
         let mut pool = StylePool::new();
         let nan = ExtStyle(Box::new([(
-            PropertyId::BoxShadowBlur,
+            PropertyId::TextUnderlineOffset,
             ExtValue::Px(f32::NAN),
         )]));
         let first = pool.intern_ext(nan.clone());
         assert_eq!(first, pool.intern_ext(nan));
-        let zero = ExtStyle(Box::new([(PropertyId::BoxShadowBlur, ExtValue::Px(0.0))]));
+        let zero = ExtStyle(Box::new([(
+            PropertyId::TextUnderlineOffset,
+            ExtValue::Px(0.0),
+        )]));
         assert_eq!(first, pool.intern_ext(zero));
-        let one = ExtStyle(Box::new([(PropertyId::BoxShadowBlur, ExtValue::Px(1.0))]));
+        let one = ExtStyle(Box::new([(
+            PropertyId::TextUnderlineOffset,
+            ExtValue::Px(1.0),
+        )]));
         assert_ne!(first, pool.intern_ext(one));
     }
 

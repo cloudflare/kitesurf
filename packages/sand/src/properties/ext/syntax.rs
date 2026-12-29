@@ -499,6 +499,8 @@ fn alias_lookup(table: &[(&'static str, &'static str)], ident: &str) -> Option<&
 /// How `parse_flag_set` serializes its matched flags.
 #[derive(Clone, Copy)]
 pub(super) enum FlagOutput {
+    /// Space-separated keywords, collapsing one flag to a keyword.
+    SpaceList,
     /// Space-separated keyword list, even for one flag.
     List,
     /// Bitmask table: the matched bits select a row's keyword list.
@@ -540,6 +542,10 @@ impl FlagSpec {
     }
     pub(super) const fn required(mut self, required: u32) -> Self {
         self.required = required;
+        self
+    }
+    pub(super) const fn keep(mut self, keep: u32) -> Self {
+        self.keep = keep;
         self
     }
 }
@@ -590,6 +596,7 @@ fn parse_flag_set(spec: &FlagSpec, input: &mut Input<'_>) -> Option<ExtValue> {
     }
     match spec.output {
         FlagOutput::Table { rows, default } => Some(table_words(rows, default, bits)),
+        FlagOutput::SpaceList => Some(super::space_list(flag_items(spec, bits))),
         FlagOutput::List => Some(ExtValue::List {
             sep: Sep::Space,
             items: flag_items(spec, bits).into_boxed_slice(),
@@ -1920,6 +1927,7 @@ fn static_flag(spec: &FlagSpec, ident: &str) -> Option<ExtValue> {
     }
     match spec.output {
         FlagOutput::Table { rows, default } => Some(table_words(rows, default, bit)),
+        FlagOutput::SpaceList => Some(ExtValue::Keyword(spec.names[index])),
         FlagOutput::List => Some(ExtValue::List {
             sep: Sep::Space,
             items: vec![ExtValue::Keyword(spec.names[index])].into_boxed_slice(),

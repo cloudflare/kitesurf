@@ -305,6 +305,8 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         BorderImage => Spec::Fn(expand_border_image),
         ContainIntrinsicSize => Spec::Fn(expand_contain_intrinsic_size),
         Columns => Spec::Fn(expand_columns),
+        TextBox => Spec::Fn(expand_text_box),
+        TextEmphasis => Spec::Fn(expand_text_emphasis),
         TextDecoration => Spec::Fn(expand_text_decoration),
         WhiteSpace => Spec::Fn(expand_white_space),
         ListStyle => Spec::Fn(expand_list_style),
@@ -1189,6 +1191,72 @@ fn expand_columns(
             (ColumnCount, count.unwrap_or("auto")),
             (ColumnHeight, height),
             (ColumnWrap, wrap.unwrap_or("auto")),
+        ],
+    );
+    Some(())
+}
+const TEXT_BOX_TRIM: &[&str] = &["none", "trim-start", "trim-end", "trim-both"];
+#[inline(never)]
+fn expand_text_box(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "normal") {
+        push_decls(out, &[(TextBoxTrim, "none"), (TextBoxEdge, "auto")]);
+        return Some(());
+    }
+    if tokens.is_empty() || tokens.len() > 3 {
+        return None;
+    }
+    let (trim, edge_toks) = if keyword_in(tokens[0], TEXT_BOX_TRIM) {
+        (tokens[0], &tokens[1..])
+    } else if keyword_in(tokens[tokens.len() - 1], TEXT_BOX_TRIM) {
+        (tokens[tokens.len() - 1], &tokens[..tokens.len() - 1])
+    } else {
+        ("trim-both", tokens)
+    };
+    let edge = if edge_toks.is_empty() {
+        "auto".to_owned()
+    } else {
+        edge_toks.join(" ")
+    };
+    if !longhand_accepts(TextBoxEdge, &edge, limits) {
+        return None;
+    }
+    push_decls(out, &[(TextBoxTrim, trim), (TextBoxEdge, &edge)]);
+    Some(())
+}
+#[inline(never)]
+fn expand_text_emphasis(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.is_empty() || tokens.len() > 3 {
+        return None;
+    }
+    let (mut color, mut style): (Option<&str>, Vec<&str>) = (None, Vec::new());
+    for &tok in tokens {
+        if color.is_none() && longhand_accepts(TextEmphasisColor, tok, limits) {
+            color = Some(tok);
+        } else {
+            style.push(tok);
+        }
+    }
+    let style_s = if style.is_empty() {
+        "none".to_owned()
+    } else {
+        style.join(" ")
+    };
+    if !longhand_accepts(TextEmphasisStyle, &style_s, limits) {
+        return None;
+    }
+    push_decls(
+        out,
+        &[
+            (TextEmphasisStyle, &style_s),
+            (TextEmphasisColor, color.unwrap_or("currentcolor")),
         ],
     );
     Some(())
@@ -2622,7 +2690,7 @@ fn expand_text_decoration(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let (mut lines, mut color, mut i) = (None, None, 0);
+    let (mut lines, mut style, mut color, mut thickness, mut i) = (None, None, None, None, 0);
     while i < tokens.len() {
         let tok = tokens[i];
         if lines.is_none() && longhand_accepts(TextDecorationLine, tok, limits) {
@@ -2637,8 +2705,14 @@ fn expand_text_decoration(
             }
             lines = Some(candidate);
             i = end;
+        } else if style.is_none() && longhand_accepts(TextDecorationStyle, tok, limits) {
+            style = Some(tok);
+            i += 1;
         } else if color.is_none() && longhand_accepts(TextDecorationColor, tok, limits) {
             color = Some(tok);
+            i += 1;
+        } else if thickness.is_none() && longhand_accepts(TextDecorationThickness, tok, limits) {
+            thickness = Some(tok);
             i += 1;
         } else {
             return None;
@@ -2648,7 +2722,9 @@ fn expand_text_decoration(
         out,
         &[
             (TextDecorationLine, lines.as_deref().unwrap_or("initial")),
+            (TextDecorationStyle, style.unwrap_or("initial")),
             (TextDecorationColor, color.unwrap_or("initial")),
+            (TextDecorationThickness, thickness.unwrap_or("initial")),
         ],
     );
     Some(())
@@ -2911,8 +2987,11 @@ mod tests {
     fn background_decoration_list_and_wide() {
         let bg = values(Background, "url(x.png) no-repeat #fff");
         assert_eq!(bg, ["#fff", "url(x.png)"]);
-        let decoration = ["underline", "red"];
-        assert_eq!(values(TextDecoration, "underline red"), decoration);
+        let decoration = ["underline", "solid", "red", "2px"];
+        assert_eq!(
+            values(TextDecoration, "underline solid red 2px"),
+            decoration
+        );
         assert_eq!(
             values(ListStyle, "square inside"),
             ["square", "inside", "initial"]
@@ -3516,9 +3595,18 @@ mod tests {
         // WPT css-text-decor/parsing/text-decoration-valid.html and invalid.html.
         assert_eq!(
             values(TextDecoration, "underline overline line-through blink red"),
-            ["underline overline line-through blink", "red"]
+            [
+                "underline overline line-through blink",
+                "initial",
+                "red",
+                "initial"
+            ]
         );
         assert!(expanded(TextDecoration, "overline blue underline").is_empty());
+        assert_eq!(
+            values(TextDecoration, "from-font"),
+            ["initial", "initial", "initial", "from-font"]
+        );
         // WPT css-ui/parsing/outline-valid.html.
         assert_eq!(values(Outline, "auto"), ["initial", "auto", "initial"]);
         // WPT css-box/parsing/padding-invalid.html and margin-invalid.html.

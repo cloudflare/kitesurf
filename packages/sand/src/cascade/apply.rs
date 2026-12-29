@@ -3749,6 +3749,7 @@ fn set_length_auto(
         Top | Right | Bottom | Left | MinWidth | MinHeight | MaxWidth | MaxHeight | FlexBasis => {
             set_rare_auto(s, pool, prop, value)
         }
+        TextDecorationThickness => true,
         _ => false,
     }
 }
@@ -4552,6 +4553,11 @@ fn apply_paint(
                 Some(color) => set_paint!(s, pool, text_decoration_color, color),
                 None => false,
             }
+        }
+
+        TextDecorationThickness => {
+            crate::ascii::eq_ci(v.trim_ascii(), "from-font")
+                || parse::parse_length_pct_auto(v, ctx, limits, pool, prop).is_some()
         }
 
         _ => apply_extras(s, prop, v, vc, pool),
@@ -6901,6 +6907,13 @@ mod tests {
                 "rgb(255, 0, 0) 10px 0px 0px",
                 "rgb(255, 0, 0) 20px 0px 0px",
             ),
+            (
+                "text-underline-offset",
+                "text-underline-offset:10px",
+                "text-underline-offset:20px",
+                "10px",
+                "20px",
+            ),
         ];
         for &(prop, parent, declared, inherited_out, declared_out) in rows {
             let parent_css = format!("zoom:2;{parent}");
@@ -6926,6 +6939,11 @@ mod tests {
                 "text-shadow",
                 "text-shadow:10px 0 0 red",
                 "rgb(255, 0, 0) 10px 0px 0px",
+            ),
+            (
+                "text-underline-offset",
+                "text-underline-offset:10px",
+                "10px",
             ),
         ];
         for (prop, decl, expected) in inherited {

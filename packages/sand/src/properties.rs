@@ -194,6 +194,8 @@ macro_rules! properties {
 properties! {
     BoxOrient "-webkit-box-orient" false Keyword;
     LineClamp "-webkit-line-clamp" false Integer;
+    WebkitTextFillColor "-webkit-text-fill-color" true Ext;
+    WebkitTextSecurity "-webkit-text-security" true Ext;
     AccentColor "accent-color" true Ext;
     AlignContent "align-content" false Keyword;
     AlignItems "align-items" false Keyword;
@@ -355,6 +357,8 @@ properties! {
     GridTemplateColumns "grid-template-columns" false Raw;
     GridTemplateRows "grid-template-rows" false Raw;
     Height "height" false LengthPctAuto;
+    HyphenateCharacter "hyphenate-character" true Ext;
+    HyphenateLimitChars "hyphenate-limit-chars" true Ext;
     Hyphens "hyphens" true Ext;
     ImageOrientation "image-orientation" true Ext;
     ImageRendering "image-rendering" true Ext;
@@ -446,6 +450,9 @@ properties! {
     Right "right" false LengthPctAuto;
     Rotate "rotate" false Ext;
     RowGap "row-gap" false LengthPct;
+    RubyAlign "ruby-align" true Ext;
+    RubyOverhang "ruby-overhang" true Ext;
+    RubyPosition "ruby-position" true Ext;
     Scale "scale" false Ext;
     ScrollBehavior "scroll-behavior" false Ext;
     ScrollbarColor "scrollbar-color" true Ext;
@@ -458,12 +465,32 @@ properties! {
     TabSize "tab-size" true Number;
     TableLayout "table-layout" false Keyword;
     TextAlign "text-align" true Keyword;
+    TextAlignAll "text-align-all" true Ext;
     TextAlignLast "text-align-last" true Ext;
+    TextAutospace "text-autospace" true Ext;
+    TextBoxEdge "text-box-edge" true Ext;
+    TextBoxTrim "text-box-trim" false Ext;
+    TextCombineUpright "text-combine-upright" true Ext;
     TextDecorationColor "text-decoration-color" false Color;
+    TextDecorationInset "text-decoration-inset" false Ext;
     TextDecorationLine "text-decoration-line" false Keyword;
+    TextDecorationSkipInk "text-decoration-skip-ink" true Ext;
+    TextDecorationStyle "text-decoration-style" false Ext;
+    TextDecorationThickness "text-decoration-thickness" false Ext;
+    TextEmphasisColor "text-emphasis-color" true Ext;
+    TextEmphasisPosition "text-emphasis-position" true Ext;
+    TextEmphasisStyle "text-emphasis-style" true Ext;
+    TextGroupAlign "text-group-align" true Ext;
     TextIndent "text-indent" true LengthPct;
+    TextJustify "text-justify" true Ext;
     TextOrientation "text-orientation" true Keyword;
+    TextOverflow "text-overflow" false Ext;
+    TextRendering "text-rendering" true Ext;
     TextShadow "text-shadow" true Shadow;
+    TextSpacingTrim "text-spacing-trim" true Ext;
+    TextTransform "text-transform" true Ext;
+    TextUnderlineOffset "text-underline-offset" true Ext;
+    TextUnderlinePosition "text-underline-position" true Ext;
     TextWrapMode "text-wrap-mode" true Keyword;
     TextWrapStyle "text-wrap-style" true Keyword;
     Top "top" false LengthPctAuto;
@@ -473,6 +500,7 @@ properties! {
     TransformOrigin "transform-origin" false Ext;
     TransformStyle "transform-style" false Ext;
     Translate "translate" false Ext;
+    UnicodeBidi "unicode-bidi" false Ext;
     UserSelect "user-select" false Ext;
     Visibility "visibility" true Keyword;
     WhiteSpaceCollapse "white-space-collapse" true Keyword;
@@ -572,7 +600,10 @@ const fn meta_name_bytes(meta: &PropertyMeta) -> &'static [u8] {
 }
 
 const fn is_excluded_from_all(name: &[u8]) -> bool {
-    name_contains(name, b"block") || name_contains(name, b"inline") || name_eq(name, b"direction")
+    name_contains(name, b"block")
+        || name_contains(name, b"inline")
+        || name_eq(name, b"direction")
+        || name_eq(name, b"unicode-bidi")
 }
 
 const fn is_all_reset(meta: &PropertyMeta) -> bool {
@@ -728,6 +759,8 @@ fn alias_property_id(lower: &str) -> Option<PropertyId> {
         "-webkit-box-orient" | "-moz-box-orient" => BoxOrient,
         "-webkit-line-clamp" => LineClamp,
         "-webkit-perspective" => Perspective,
+        "-webkit-text-fill-color" => WebkitTextFillColor,
+        "-webkit-text-security" => WebkitTextSecurity,
         "-webkit-transform" => Transform,
         _ => return None,
     };
@@ -941,7 +974,9 @@ shorthands! {
     PlaceContent "place-content" => [AlignContent, JustifyContent];
     PlaceItems "place-items" => [AlignItems, JustifyItems];
     PlaceSelf "place-self" => [AlignSelf, JustifySelf];
-    TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationColor];
+    TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
+    TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
+    TextEmphasis "text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
     VerticalAlign "vertical-align" => [AlignmentBaseline, BaselineShift, BaselineSource];
     WhiteSpace "white-space" => [TextWrapMode, WhiteSpaceCollapse];

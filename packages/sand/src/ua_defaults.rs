@@ -27,7 +27,7 @@ pub static DEFAULT_HTML_UA_CSS: &str = concat!(
     r#"ght:bolder}optgroup{font-weight:bold}option{padding:0 2px 1px;min-height:1.2em;white-space"#,
     r#":nowrap}optgroup>option{padding-left:20px}i,em,cite,dfn,var,address{font-style:italic}u,in"#,
     r#"s{text-decoration-line:underline}s,strike,del{text-decoration-line:line-through}abbr[title"#,
-    r#"],acronym[title]{text-decoration-line:underline}a:link{color:"#,
+    r#"],acronym[title]{text-decoration-line:underline;text-decoration-style:dotted}a:link{color:"#,
     r#"#0000EE;text-decoration-line:underline}nobr{white-space:nowrap}mark{background-color:yello"#,
     r#"w;color:black}small{font-size:smaller}big{font-size:larger}sub{vertical-align:sub;font-siz"#,
     r#"e:smaller}sup{vertical-align:super;font-size:smaller}code,kbd,samp,tt,pre,listing,plaintex"#,

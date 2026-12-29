@@ -1666,6 +1666,9 @@ mod tests {
             ("background-image", "url(\"a\\\"b.png\")", "none"),
             ("background-image", "url(\"a\\a b.png\")", "none"),
             ("background-image", "url(\"a\\\nb.png\")", "none"),
+            ("hyphenate-character", "\"a\\\"b\"", "auto"),
+            ("hyphenate-character", "\"a\\a b\"", "auto"),
+            ("hyphenate-character", "\"a\\\nb\"", "auto"),
         ];
         for (prop, input, initial) in cases {
             let ser = serialize(prop, input);
