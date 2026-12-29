@@ -41,12 +41,13 @@ use crate::selectors::{
     SelectorFeatureFlags as Flags, SelectorList, SelectorOp, Specificity,
 };
 use crate::selectors::dependencies::{visit_op_dependencies, Dependency};
+use crate::syntax::fast_scan::stream::StagedChunk;
 use crate::syntax::fast_scan::{is_valid_decl_name, skip_opaque};
 use crate::syntax::tokenizer::{unescape_css, with_tokens};
 use crate::syntax::{
     parse_declaration_list, parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
-    scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
-    Stylesheet, Token, TokenKind,
+    scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, SheetIndex, Span,
+    StyleRule, Stylesheet, Token, TokenKind,
 };
 
 use super::at_rule_index::{parse_at_rule, AtRuleValue, CollectedAtRule};
@@ -915,6 +916,36 @@ impl RuleIndex {
         self.append_sheet_with(css, origin, owner, media, limits, None, Context::default())
     }
 
+    /// Appends a sheet whose rules were scanned from chunks by a `SheetBuilder`.
+    pub fn append_sheet_index(
+        &mut self,
+        sheet: SheetIndex,
+        origin: Origin,
+        owner: Option<NodeId>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> Option<u16> {
+        let position = self.sheet_order.len();
+        self.insert_sheet_index(position, sheet, origin, owner, media, limits)
+    }
+
+    /// Inserts a chunk-scanned sheet at `position` among the active sheets.
+    pub fn insert_sheet_index(
+        &mut self,
+        position: usize,
+        sheet: SheetIndex,
+        origin: Origin,
+        owner: Option<NodeId>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> Option<u16> {
+        let slot = self.new_sheet(origin, owner)?;
+        let pos = position.min(self.sheet_order.len());
+        self.sheet_order.insert(pos, slot);
+        self.parse_index_into(slot, sheet, media, limits, None, Context::default());
+        Some(slot)
+    }
+
     pub fn insert_sheet(
         &mut self,
         position: usize,
@@ -1017,22 +1048,79 @@ impl RuleIndex {
         if u32::try_from(src.len()).is_err() {
             return;
         }
+        let decls = scan_leading_namespaces(src, limits)
+            .into_iter()
+            .map(|prelude| prelude.slice(src).to_owned())
+            .collect();
+        self.parse_with(
+            slot,
+            decls,
+            SheetInput::Text(src),
+            media,
+            limits,
+            presence,
+            ctx,
+        );
+    }
+
+    fn parse_index_into(
+        &mut self,
+        slot: u16,
+        sheet: SheetIndex,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+        presence: Option<&DocPresence>,
+        ctx: Context<'_>,
+    ) {
+        let SheetIndex {
+            chunks,
+            namespaces,
+            len,
+        } = sheet;
+        if u32::try_from(len).is_err() {
+            return;
+        }
+        self.parse_with(
+            slot,
+            namespaces,
+            SheetInput::Staged(chunks, len),
+            media,
+            limits,
+            presence,
+            ctx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_with(
+        &mut self,
+        slot: u16,
+        decls: Vec<String>,
+        input: SheetInput<'_>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+        presence: Option<&DocPresence>,
+        ctx: Context<'_>,
+    ) {
         self.limits = *limits;
         let mut namespaces = NamespaceMap::default();
         let (origin, owner) = {
             let Some(sheet) = self.sheets.get_mut(slot as usize) else {
                 return;
             };
-            for prelude in scan_leading_namespaces(src, limits) {
-                sheet.namespace_decls.push(prelude.slice(src).to_owned());
-            }
+            sheet.namespace_decls.extend(decls);
             for decl in &sheet.namespace_decls {
                 namespaces.declare(decl);
             }
             (sheet.origin, sheet.owner)
         };
         let mut builder = Builder::new_for(self, media, limits, presence, namespaces, slot, ctx);
-        builder.add_sheet(src, owner, origin);
+        match input {
+            SheetInput::Text(src) => builder.add_sheet(src, owner, origin),
+            SheetInput::Staged(chunks, len) => {
+                builder.add_sheet_index(chunks, owner, origin, len);
+            }
+        }
         builder.end_parse();
         self.end_run(slot);
     }
@@ -2781,6 +2869,65 @@ impl BucketBuilder {
     }
 }
 
+/// A sheet source for `RuleIndex::parse_with`: raw text or scanned chunks.
+enum SheetInput<'a> {
+    Text(&'a str),
+    Staged(Vec<StagedChunk>, usize),
+}
+
+/// Applies the at-rule prefilter with the media query verdict cache.
+fn keep_at_with_media(
+    name: &str,
+    prelude: &str,
+    depth: u16,
+    media: &dyn MediaEnv,
+    limits: &StyleLimits,
+    media_cache: &mut TextMap<String, (u16, bool)>,
+) -> bool {
+    let here = limits.reduced_by(depth);
+    if !trim_css(name)
+        .trim_start_matches('@')
+        .eq_ignore_ascii_case("media")
+    {
+        return keep_at_rule(name, prelude, media, &here);
+    }
+    let key = trim_css(prelude);
+    match media_cache.get(key) {
+        Some(&(cached_depth, verdict)) if cached_depth == depth => return verdict,
+        _ => {}
+    }
+    let verdict = keep_at_rule(name, prelude, media, &here);
+    media_cache.insert(key.to_owned(), (depth, verdict));
+    verdict
+}
+
+/// Drops staged at-rules that the media prefilter rejects, at every nesting depth.
+fn keep_staged_rules(
+    rules: Vec<FastRule>,
+    src: &str,
+    depth: u16,
+    keep_at: &mut dyn FnMut(&str, &str, u16) -> bool,
+) -> Vec<FastRule> {
+    let mut out = Vec::with_capacity(rules.len());
+    for mut rule in rules {
+        if let FastRule::At {
+            name,
+            prelude,
+            block: Some(_),
+            nested,
+        } = &mut rule
+        {
+            if !keep_at(name.slice(src), prelude.slice(src), depth) {
+                continue;
+            }
+            let inner = std::mem::take(nested).into_vec();
+            *nested = keep_staged_rules(inner, src, depth + 1, keep_at).into_boxed_slice();
+        }
+        out.push(rule);
+    }
+    out
+}
+
 /// At-rule prefilter for the fast stylesheet scanner.
 #[inline(never)]
 fn keep_at_rule(name: &str, prelude: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> bool {
@@ -2906,21 +3053,7 @@ impl Builder<'_, '_> {
         let limits = self.limits;
         let mut media_cache: TextMap<String, (u16, bool)> = TextMap::default();
         let mut keep_at = |name: &str, prelude: &str, depth: u16| {
-            let here = limits.reduced_by(depth);
-            if !trim_css(name)
-                .trim_start_matches('@')
-                .eq_ignore_ascii_case("media")
-            {
-                return keep_at_rule(name, prelude, media, &here);
-            }
-            let key = trim_css(prelude);
-            match media_cache.get(key) {
-                Some(&(cached_depth, verdict)) if cached_depth == depth => return verdict,
-                _ => {}
-            }
-            let verdict = keep_at_rule(name, prelude, media, &here);
-            media_cache.insert(key.to_owned(), (depth, verdict));
-            verdict
+            keep_at_with_media(name, prelude, depth, media, limits, &mut media_cache)
         };
         self.reserve_sheet(src.len());
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
@@ -2939,6 +3072,29 @@ impl Builder<'_, '_> {
             scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
                 self.add_fast_rule_checked(&rule, src, &ctx, 0);
             });
+        }
+    }
+
+    fn add_sheet_index(
+        &mut self,
+        chunks: Vec<StagedChunk>,
+        owner: Option<NodeId>,
+        origin: Origin,
+        src_len: usize,
+    ) {
+        let media = self.media;
+        let limits = self.limits;
+        let mut media_cache: TextMap<String, (u16, bool)> = TextMap::default();
+        let mut keep_at = |name: &str, prelude: &str, depth: u16| {
+            keep_at_with_media(name, prelude, depth, media, limits, &mut media_cache)
+        };
+        self.reserve_sheet(src_len);
+        let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
+        for chunk in chunks {
+            let rules = keep_staged_rules(chunk.rules, &chunk.text, 0, &mut keep_at);
+            for rule in &rules {
+                self.add_fast_rule_checked(rule, &chunk.text, &ctx, 0);
+            }
         }
     }
 

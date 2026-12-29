@@ -9,6 +9,7 @@ pub mod parser;
 pub(crate) mod sheet_cutter;
 pub mod tokenizer;
 
+pub use fast_scan::stream::{SheetBuilder, SheetIndex};
 pub use fast_scan::{
     scan_leading_namespaces, scan_stylesheet_fast, scan_stylesheet_fast_streaming,
     scan_stylesheet_fast_streaming_filtered, FastRule,
