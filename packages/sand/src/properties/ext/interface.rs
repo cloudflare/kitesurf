@@ -1,0 +1,455 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Interface, overflow, overscroll and scrollbar longhands.
+
+use super::syntax::{comma_repeat, rows, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input};
+use super::{
+    ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, LENGTH_NON_NEGATIVE, NUMBER_ANY, URL,
+};
+use crate::computed::bg_filters::{parse_background_images, BgImage};
+use crate::computed::shapes::{split_tokens, Sep as ListSep};
+use crate::computed::StylePool;
+use crate::limits::StyleLimits;
+use crate::values::calc::strip_prefix_ci;
+
+const CURSOR_KEYWORDS: &[&str] = &[
+    "none",
+    "default",
+    "pointer",
+    "context-menu",
+    "help",
+    "progress",
+    "wait",
+    "cell",
+    "crosshair",
+    "text",
+    "vertical-text",
+    "alias",
+    "copy",
+    "move",
+    "no-drop",
+    "not-allowed",
+    "grab",
+    "grabbing",
+    "e-resize",
+    "n-resize",
+    "ne-resize",
+    "nw-resize",
+    "s-resize",
+    "se-resize",
+    "sw-resize",
+    "w-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "col-resize",
+    "row-resize",
+    "all-scroll",
+    "zoom-in",
+    "zoom-out",
+    "auto",
+];
+
+const CURSOR_ALIASES: &[(&str, &str)] = &[
+    ("-moz-grab", "grab"),
+    ("-moz-grabbing", "grabbing"),
+    ("-moz-zoom-in", "zoom-in"),
+    ("-moz-zoom-out", "zoom-out"),
+];
+
+const CURSOR_KIND: Syntax = Syntax::OneOf(&[
+    Syntax::Keywords(CURSOR_KEYWORDS),
+    Syntax::Alias(CURSOR_ALIASES),
+]);
+
+static CURSOR_HOTSPOT: Syntax = Syntax::Seq(Sep::Space, &[NUMBER_ANY, NUMBER_ANY]);
+
+/// True for an image-set() whose options are all URLs.
+fn is_url_image_set(image: &BgImage, limits: &StyleLimits) -> bool {
+    let BgImage::Raw(raw) = image else {
+        return false;
+    };
+    raw.strip_prefix("image-set(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|options| split_tokens(options, ListSep::Comma, limits, false))
+        .is_some_and(|options| {
+            options
+                .iter()
+                .all(|option| strip_prefix_ci(option.trim_ascii(), "url(").is_some())
+        })
+}
+
+/// Stylo's CursorImage accepts only url() and image-set(), never gradients.
+fn parse_cursor_image_set(
+    input: &mut Input<'_>,
+    _pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let component = input.peek()?;
+    if component.kind() != ComponentKind::Function {
+        return None;
+    }
+    let images = parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits)?;
+    let mut images = images.into_iter();
+    let image = images.next()?;
+    if images.next().is_some() || !is_url_image_set(&image, ctx.limits) {
+        return None;
+    }
+    input.next_component()?;
+    Some(ExtValue::Image(Box::new(image)))
+}
+static CURSOR_IMAGE_SET: Syntax = Syntax::Custom(parse_cursor_image_set);
+static CURSOR_IMAGE_SOURCE: Syntax = Syntax::OneOf(&[URL, CURSOR_IMAGE_SET]);
+static CURSOR_IMAGE: Syntax = Syntax::Seq(
+    Sep::Space,
+    &[CURSOR_IMAGE_SOURCE, Syntax::Opt(&CURSOR_HOTSPOT)],
+);
+static CURSOR: Syntax = Syntax::OneOf(&[
+    CURSOR_KIND,
+    Syntax::Seq(
+        Sep::Comma,
+        &[comma_repeat(&CURSOR_IMAGE, usize::MAX), CURSOR_KIND],
+    ),
+]);
+
+static AUTO_OR_COLOR: Syntax = Syntax::OneOf(&[AUTO, COLOR]);
+
+const CLIP_MARGIN_BOX: Syntax = Syntax::Keywords(&["content-box", "padding-box", "border-box"]);
+
+static OVERFLOW_CLIP_MARGIN: Syntax = Syntax::Map(
+    &Syntax::AnyOrder(&[CLIP_MARGIN_BOX, LENGTH_NON_NEGATIVE]),
+    clip_margin,
+);
+
+static OVERSCROLL_BEHAVIOR: Syntax = Syntax::Keywords(&["auto", "contain", "chain", "none"]);
+
+static SCROLLBAR_COLOR: Syntax = Syntax::OneOf(&[AUTO, Syntax::Seq(Sep::Space, &[COLOR, COLOR])]);
+
+// Stylo ScrollbarGutter: both-edges requires stable (specified/ui.rs
+// validate_mixed); the list form keeps a one-flag value as a list.
+static SCROLLBAR_GUTTER_FLAGS: FlagSpec =
+    FlagSpec::new(&["stable", "both-edges"], FlagOutput::List).required(0b01);
+static SCROLLBAR_GUTTER: Syntax = Syntax::OneOf(&[AUTO, Syntax::FlagSet(&SCROLLBAR_GUTTER_FLAGS)]);
+
+static APPEARANCE: Syntax = Syntax::Keywords(&[
+    "none",
+    "auto",
+    "searchfield",
+    "textarea",
+    "checkbox",
+    "radio",
+    "menulist",
+    "listbox",
+    "meter",
+    "progress-bar",
+    "button",
+    "textfield",
+    "menulist-button",
+    "base",
+    "base-select",
+]);
+
+static POINTER_EVENTS: Syntax = Syntax::Keywords(&[
+    "auto",
+    "none",
+    "visiblepainted",
+    "visiblefill",
+    "visiblestroke",
+    "visible",
+    "painted",
+    "fill",
+    "stroke",
+    "all",
+]);
+
+static TOUCH_ACTION: Syntax = Syntax::OneOf(&[
+    Syntax::Keywords(&["none", "auto", "manipulation"]),
+    Syntax::AnyOrder(&[
+        Syntax::Keywords(&["pan-x"]),
+        Syntax::Keywords(&["pan-y"]),
+        Syntax::Keywords(&["pinch-zoom"]),
+    ]),
+]);
+
+/// Canonical text: padding-box is the default box and omits its keyword.
+fn clip_margin(value: ExtValue) -> Option<ExtValue> {
+    let ExtValue::List { items, .. } = value else {
+        return None;
+    };
+    let mut box_keyword: Option<&'static str> = None;
+    let mut offset: Option<f32> = None;
+    for item in items.iter() {
+        match item {
+            ExtValue::Keyword(name) => box_keyword = Some(*name),
+            ExtValue::Px(px) => offset = Some(*px),
+            _ => return None,
+        }
+    }
+    match (box_keyword, offset) {
+        (Some(name), Some(px)) if name != "padding-box" => {
+            if px == 0.0 {
+                Some(ExtValue::Keyword(name))
+            } else {
+                Some(ExtValue::List {
+                    sep: Sep::Space,
+                    items: vec![ExtValue::Keyword(name), ExtValue::Px(px)].into_boxed_slice(),
+                })
+            }
+        }
+        (_, Some(px)) => Some(ExtValue::Px(px)),
+        (Some("padding-box"), None) => Some(ExtValue::Px(0.0)),
+        (Some(name), None) => Some(ExtValue::Keyword(name)),
+        (None, None) => None,
+    }
+}
+
+pub static ROWS: &[ExtRow] = rows! {
+    AccentColor => "auto", AUTO_OR_COLOR;
+    Appearance => "none", APPEARANCE;
+    CaretColor => "auto", AUTO_OR_COLOR;
+    Cursor => "auto", CURSOR;
+    FieldSizing => "fixed", Syntax::Keywords(&["fixed", "content"]);
+    ForcedColorAdjust => "auto", AUTO_NONE;
+    Interactivity => "auto", Syntax::Keywords(&["auto", "inert"]);
+    OverflowClipMargin => "0px", OVERFLOW_CLIP_MARGIN;
+    OverscrollBehaviorX => "auto", OVERSCROLL_BEHAVIOR;
+    OverscrollBehaviorY => "auto", OVERSCROLL_BEHAVIOR;
+    PointerEvents => "auto", POINTER_EVENTS;
+    ScrollbarColor => "auto", SCROLLBAR_COLOR;
+    ScrollbarGutter => "auto", SCROLLBAR_GUTTER;
+    ScrollbarWidth => "auto", Syntax::Keywords(&["auto", "thin", "none"]);
+    TouchAction => "auto", TOUCH_ACTION;
+};
+
+#[cfg(test)]
+mod tests {
+    use super::ROWS;
+    use crate::properties::ext::check_id_cases;
+    use crate::properties::PropertyId;
+
+    #[test]
+    fn computed_text_matches_stylo() {
+        let cases: &[(PropertyId, &str, Option<&str>)] = &[
+            (PropertyId::AccentColor, "red", Some("rgb(255, 0, 0)")),
+            (PropertyId::AccentColor, "blue", Some("rgb(0, 0, 255)")),
+            (PropertyId::AccentColor, "#fff", Some("rgb(255, 255, 255)")),
+            (PropertyId::AccentColor, "auto", Some("auto")),
+            (PropertyId::AccentColor, "auto auto", None),
+            (PropertyId::AccentColor, "red blue", None),
+            (PropertyId::AccentColor, "12px", None),
+            (PropertyId::Appearance, "auto", Some("auto")),
+            (PropertyId::Appearance, "none", Some("none")),
+            (
+                PropertyId::Appearance,
+                "menulist-button",
+                Some("menulist-button"),
+            ),
+            (PropertyId::Appearance, "progress-bar", Some("progress-bar")),
+            (PropertyId::Appearance, "base-select", Some("base-select")),
+            (PropertyId::Appearance, "menupopup", None),
+            (PropertyId::Appearance, "auto none", None),
+            (PropertyId::Appearance, "bogus", None),
+            (PropertyId::CaretColor, "red", Some("rgb(255, 0, 0)")),
+            (
+                PropertyId::CaretColor,
+                "transparent",
+                Some("rgba(0, 0, 0, 0)"),
+            ),
+            (
+                PropertyId::CaretColor,
+                "rgba(10, 20, 30, 0.4)",
+                Some("rgba(10, 20, 30, 0.4)"),
+            ),
+            (PropertyId::CaretColor, "auto", Some("auto")),
+            (PropertyId::CaretColor, "red blue", None),
+            (PropertyId::CaretColor, "12px", None),
+            (PropertyId::Cursor, "default", Some("default")),
+            (PropertyId::Cursor, "auto", Some("auto")),
+            (
+                PropertyId::Cursor,
+                "url(\"https://example.com/\"), alias",
+                Some("url(\"https://example.com/\"), alias"),
+            ),
+            (
+                PropertyId::Cursor,
+                "url(\"https://example.com/\") 1 calc(2 + 0), copy",
+                Some("url(\"https://example.com/\") 1 2, copy"),
+            ),
+            (
+                PropertyId::Cursor,
+                "url(\"https://example.com/\") 3 -4, move",
+                Some("url(\"https://example.com/\") 3 -4, move"),
+            ),
+            (PropertyId::Cursor, "en-resize", None),
+            (
+                PropertyId::Cursor,
+                "url(\"https://example.com/\") alias",
+                None,
+            ),
+            (
+                PropertyId::Cursor,
+                "url(\"https://example.com/\") 1, pointer",
+                None,
+            ),
+            (
+                PropertyId::Cursor,
+                "image-set(url(\"https://example.com/\") 1x), grab",
+                Some("image-set(url(\"https://example.com/\") 1dppx), grab"),
+            ),
+            (
+                PropertyId::Cursor,
+                "image-set(\"https://example.com/\" 1x) 5 6, grab",
+                Some("image-set(url(\"https://example.com/\") 1dppx) 5 6, grab"),
+            ),
+            (PropertyId::FieldSizing, "fixed", Some("fixed")),
+            (PropertyId::FieldSizing, "content", Some("content")),
+            (PropertyId::FieldSizing, "CONTENT", Some("content")),
+            (PropertyId::FieldSizing, "none", None),
+            (PropertyId::FieldSizing, "auto", None),
+            (PropertyId::FieldSizing, "100%", None),
+            (PropertyId::ForcedColorAdjust, "auto", Some("auto")),
+            (PropertyId::ForcedColorAdjust, "none", Some("none")),
+            (PropertyId::ForcedColorAdjust, "NONE", Some("none")),
+            (PropertyId::ForcedColorAdjust, "normal", None),
+            (PropertyId::ForcedColorAdjust, "auto none", None),
+            (PropertyId::Interactivity, "auto", Some("auto")),
+            (PropertyId::Interactivity, "inert", Some("inert")),
+            (PropertyId::Interactivity, "INERT", Some("inert")),
+            (PropertyId::Interactivity, "none", None),
+            (PropertyId::Interactivity, "auto inert", None),
+            (PropertyId::OverflowClipMargin, "10px", Some("10px")),
+            (
+                PropertyId::OverflowClipMargin,
+                "content-box",
+                Some("content-box"),
+            ),
+            (
+                PropertyId::OverflowClipMargin,
+                "content-box 0px",
+                Some("content-box"),
+            ),
+            (
+                PropertyId::OverflowClipMargin,
+                "10px content-box",
+                Some("content-box 10px"),
+            ),
+            (
+                PropertyId::OverflowClipMargin,
+                "padding-box 10px",
+                Some("10px"),
+            ),
+            (
+                PropertyId::OverflowClipMargin,
+                "border-box calc(0.5em - 100px)",
+                Some("border-box"),
+            ),
+            (
+                PropertyId::OverflowClipMargin,
+                "calc(0.5em + 100px)",
+                Some("108px"),
+            ),
+            (
+                PropertyId::OverflowClipMargin,
+                "calc(100px - 150px)",
+                Some("0px"),
+            ),
+            (PropertyId::OverflowClipMargin, "-5px", None),
+            (
+                PropertyId::OverflowClipMargin,
+                "content-box border-box",
+                None,
+            ),
+            (PropertyId::OverflowClipMargin, "10px 20px", None),
+            (PropertyId::OverscrollBehaviorX, "auto", Some("auto")),
+            (PropertyId::OverscrollBehaviorX, "contain", Some("contain")),
+            (PropertyId::OverscrollBehaviorX, "chain", Some("chain")),
+            (PropertyId::OverscrollBehaviorX, "none", Some("none")),
+            (PropertyId::OverscrollBehaviorX, "contain none", None),
+            (PropertyId::OverscrollBehaviorX, "bogus", None),
+            (PropertyId::OverscrollBehaviorY, "auto", Some("auto")),
+            (PropertyId::OverscrollBehaviorY, "contain", Some("contain")),
+            (PropertyId::OverscrollBehaviorY, "chain", Some("chain")),
+            (PropertyId::OverscrollBehaviorY, "none", Some("none")),
+            (PropertyId::OverscrollBehaviorY, "contain none", None),
+            (PropertyId::OverscrollBehaviorY, "bogus", None),
+            (PropertyId::PointerEvents, "auto", Some("auto")),
+            (PropertyId::PointerEvents, "none", Some("none")),
+            (
+                PropertyId::PointerEvents,
+                "visiblepainted",
+                Some("visiblepainted"),
+            ),
+            (PropertyId::PointerEvents, "visible", Some("visible")),
+            (PropertyId::PointerEvents, "all", Some("all")),
+            (PropertyId::PointerEvents, "auto none", None),
+            (PropertyId::PointerEvents, "bogus", None),
+            (PropertyId::ScrollbarColor, "auto", Some("auto")),
+            (
+                PropertyId::ScrollbarColor,
+                "red green",
+                Some("rgb(255, 0, 0) rgb(0, 128, 0)"),
+            ),
+            (
+                PropertyId::ScrollbarColor,
+                "#FF0000 #00FF00",
+                Some("rgb(255, 0, 0) rgb(0, 255, 0)"),
+            ),
+            (
+                PropertyId::ScrollbarColor,
+                "rgba(10, 20, 30, 0.4) blue",
+                Some("rgba(10, 20, 30, 0.4) rgb(0, 0, 255)"),
+            ),
+            (PropertyId::ScrollbarColor, "red", None),
+            (PropertyId::ScrollbarColor, "auto auto", None),
+            (PropertyId::ScrollbarColor, "auto currentcolor", None),
+            (PropertyId::ScrollbarColor, "red green blue", None),
+            (PropertyId::ScrollbarGutter, "auto", Some("auto")),
+            (PropertyId::ScrollbarGutter, "stable", Some("stable")),
+            (
+                PropertyId::ScrollbarGutter,
+                "stable both-edges",
+                Some("stable both-edges"),
+            ),
+            (
+                PropertyId::ScrollbarGutter,
+                "both-edges stable",
+                Some("stable both-edges"),
+            ),
+            (PropertyId::ScrollbarGutter, "both-edges", None),
+            (PropertyId::ScrollbarGutter, "auto stable", None),
+            (PropertyId::ScrollbarGutter, "stable stable", None),
+            (PropertyId::ScrollbarWidth, "auto", Some("auto")),
+            (PropertyId::ScrollbarWidth, "thin", Some("thin")),
+            (PropertyId::ScrollbarWidth, "none", Some("none")),
+            (PropertyId::ScrollbarWidth, "THIN", Some("thin")),
+            (PropertyId::ScrollbarWidth, "bogus", None),
+            (PropertyId::ScrollbarWidth, "auto thin", None),
+            (PropertyId::TouchAction, "auto", Some("auto")),
+            (PropertyId::TouchAction, "none", Some("none")),
+            (
+                PropertyId::TouchAction,
+                "manipulation",
+                Some("manipulation"),
+            ),
+            (PropertyId::TouchAction, "pan-x pan-y", Some("pan-x pan-y")),
+            (PropertyId::TouchAction, "pan-y pan-x", Some("pan-x pan-y")),
+            (
+                PropertyId::TouchAction,
+                "pinch-zoom pan-x",
+                Some("pan-x pinch-zoom"),
+            ),
+            (
+                PropertyId::TouchAction,
+                "pan-x pan-y pinch-zoom",
+                Some("pan-x pan-y pinch-zoom"),
+            ),
+            (PropertyId::TouchAction, "auto pan-x", None),
+            (PropertyId::TouchAction, "pan-x pan-x", None),
+            (PropertyId::TouchAction, "manipulation pan-x", None),
+        ];
+        check_id_cases(ROWS, cases);
+    }
+}

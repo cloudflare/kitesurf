@@ -1,0 +1,342 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use super::syntax::{parse, ComponentKind, ExtCtx, Input, Syntax};
+use super::value::{ExtValue, Sep};
+use crate::computed::types::{ColorRef, LengthPct, Rgba8};
+use crate::computed::StylePool;
+use crate::limits::StyleLimits;
+use crate::values::calc::EvalContext;
+
+fn leak(syntax: Syntax) -> &'static Syntax {
+    Box::leak(Box::new(syntax))
+}
+fn list<T>(values: Vec<T>) -> &'static [T] {
+    Box::leak(values.into_boxed_slice())
+}
+fn kw(words: &'static [&'static str]) -> &'static Syntax {
+    leak(Syntax::Keywords(words))
+}
+fn num(min: f32, max: f32) -> &'static Syntax {
+    leak(Syntax::Number { min, max })
+}
+fn repeat(item: &'static Syntax, sep: Sep, min: usize, max: usize) -> &'static Syntax {
+    leak(Syntax::Repeat {
+        item,
+        sep,
+        min,
+        max,
+    })
+}
+
+fn run(syntax: &'static Syntax, text: &str, limits: &StyleLimits) -> Option<(ExtValue, StylePool)> {
+    let eval = EvalContext::default();
+    let ctx = ExtCtx {
+        eval: &eval,
+        dark_mode: false,
+        limits,
+        writing_mode: crate::computed::WritingMode::HorizontalTb,
+    };
+    let mut pool = StylePool::new();
+    let value = parse(syntax, text, &mut pool, &ctx)?;
+    Some((value, pool))
+}
+
+fn value(syntax: &'static Syntax, text: &str) -> Option<ExtValue> {
+    run(syntax, text, &StyleLimits::default()).map(|(value, _)| value)
+}
+
+fn write_text(syntax: &'static Syntax, text: &str) -> Option<String> {
+    let (value, pool) = run(syntax, text, &StyleLimits::default())?;
+    let mut out = String::new();
+    value.write(&pool, &mut out);
+    Some(out)
+}
+
+fn hash_of(value: &ExtValue) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn custom_ident(
+    input: &mut Input<'_>,
+    _pool: &mut StylePool,
+    _ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let component = input.next_component()?;
+    if component.kind() != ComponentKind::Ident {
+        return None;
+    }
+    Some(ExtValue::Keyword("custom"))
+}
+
+fn rewrite_normal(value: ExtValue) -> Option<ExtValue> {
+    match value {
+        ExtValue::Keyword("normal") => Some(ExtValue::Keyword("none")),
+        _ => None,
+    }
+}
+
+#[test]
+fn combinators_accept_and_refuse() {
+    // Stylo keywords/ident rules: values/specified/position.rs ObjectFit ToCss.
+    let keywords = kw(list(vec!["fill", "contain"]));
+    assert_eq!(value(keywords, "FILL"), Some(ExtValue::Keyword("fill")));
+    assert_eq!(value(keywords, "cover"), None);
+    let alias = leak(Syntax::Alias(list(vec![("start", "flex-start")])));
+    assert_eq!(value(alias, "START"), Some(ExtValue::Keyword("flex-start")));
+    assert_eq!(value(alias, "end"), None);
+    // Stylo lengths/numbers: values/computed/length.rs, percentage.rs.
+    let integer = leak(Syntax::Integer { min: -2, max: 2 });
+    assert_eq!(value(integer, "2"), Some(ExtValue::Integer(2)));
+    assert_eq!(value(integer, "3"), None);
+    let number = num(0.0, 1.0);
+    assert_eq!(value(number, "0.5"), Some(ExtValue::Number(0.5)));
+    assert_eq!(value(number, "1.5"), None);
+    let percent = leak(Syntax::Percent { min: 0.0 });
+    assert_eq!(value(percent, "50%"), Some(ExtValue::Percent(50.0)));
+    assert_eq!(value(percent, "-1%"), None);
+    let length = leak(Syntax::Length { min: 0.0 });
+    assert_eq!(value(length, "10px"), Some(ExtValue::Px(10.0)));
+    assert_eq!(value(length, "0"), Some(ExtValue::Px(0.0)));
+    assert_eq!(value(length, "-1px"), None);
+    let length_pct = leak(Syntax::LengthPct { min: 0.0 });
+    assert_eq!(
+        value(length_pct, "50%"),
+        Some(ExtValue::LengthPct(LengthPct::Pct(50.0)))
+    );
+    assert_eq!(value(length_pct, "-10px"), None);
+    // Stylo angles/times: values/computed/angle.rs, time.rs.
+    let angle = leak(Syntax::Angle);
+    assert_eq!(value(angle, "0.25turn"), Some(ExtValue::Angle(90.0)));
+    assert_eq!(value(angle, "10"), None);
+    let time = leak(Syntax::Time { min: 0.0 });
+    assert_eq!(value(time, "500ms"), Some(ExtValue::Time(0.5)));
+    assert_eq!(value(time, "-1s"), None);
+    // Stylo colors/images: values/computed/color.rs, values/generics/image.rs.
+    let color = leak(Syntax::Color);
+    assert_eq!(
+        value(color, "red"),
+        Some(ExtValue::Color(ColorRef::from_rgba8(Rgba8([
+            255, 0, 0, 255
+        ]))))
+    );
+    assert_eq!(
+        value(color, "currentColor"),
+        Some(ExtValue::Color(ColorRef::CURRENT))
+    );
+    assert_eq!(value(color, "notacolor"), None);
+    let image = leak(Syntax::Image);
+    assert_eq!(write_text(image, "NONE").as_deref(), Some("none"));
+    assert_eq!(value(image, "not-an-image"), None);
+    let url = leak(Syntax::Url);
+    assert_eq!(
+        write_text(url, "url(a.png)").as_deref(),
+        Some("url(\"a.png\")")
+    );
+    assert_eq!(value(url, "url(a b)"), None);
+    let string = leak(Syntax::Str);
+    assert_eq!(value(string, "'a b'"), Some(ExtValue::Str("a b".into())));
+    assert_eq!(value(string, "a"), None);
+    let ident = leak(Syntax::Ident {
+        not: list(vec!["foo"]),
+    });
+    assert_eq!(value(ident, "bar"), Some(ExtValue::Ident("bar".into())));
+    assert_eq!(value(ident, "foo"), None);
+    assert_eq!(value(ident, "initial"), None);
+    assert_eq!(value(ident, "default"), None);
+    let seq = leak(Syntax::Seq(
+        Sep::Space,
+        list(vec![
+            *num(0.0, 10.0),
+            Syntax::Opt(kw(list(vec!["solid"]))),
+            *kw(list(vec!["red", "blue"])),
+        ]),
+    ));
+    assert_eq!(write_text(seq, "1 /*x*/ red").as_deref(), Some("1 red"));
+    assert_eq!(
+        write_text(seq, "1   solid   blue").as_deref(),
+        Some("1 solid blue")
+    );
+    assert_eq!(value(seq, "1 solid"), None);
+    let one_of = leak(Syntax::OneOf(list(vec![
+        *kw(list(vec!["auto"])),
+        *num(0.0, 10.0),
+    ])));
+    assert_eq!(write_text(one_of, "AUTO").as_deref(), Some("auto"));
+    assert_eq!(write_text(one_of, "2").as_deref(), Some("2"));
+    assert_eq!(value(one_of, "nope"), None);
+    let rep = repeat(num(0.0, 10.0), Sep::Comma, 1, 2);
+    assert_eq!(write_text(rep, "1, 2").as_deref(), Some("1, 2"));
+    assert_eq!(value(rep, "1, 2, 3"), None);
+    assert_eq!(value(rep, ""), None);
+    let func = leak(Syntax::Func("foo", leak(Syntax::Length { min: 0.0 })));
+    assert_eq!(write_text(func, "FOO(1px)").as_deref(), Some("foo(1px)"));
+    assert_eq!(value(func, "bar(1px)"), None);
+    let map = leak(Syntax::Map(
+        kw(list(vec!["normal", "auto"])),
+        rewrite_normal,
+    ));
+    assert_eq!(write_text(map, "normal").as_deref(), Some("none"));
+    assert_eq!(value(map, "auto"), None);
+    let custom = leak(Syntax::Custom(custom_ident));
+    assert_eq!(value(custom, "x"), Some(ExtValue::Keyword("custom")));
+    assert_eq!(value(custom, "1"), None);
+    let opt = leak(Syntax::Opt(num(0.0, 1.0)));
+    assert_eq!(value(opt, ""), None);
+}
+
+#[test]
+fn calc_clamps_while_plain_out_of_range_is_refused() {
+    // Stylo calc range clamping: values/specified/number.rs, wpt calc-length.html.
+    let number = num(0.0, 10.0);
+    assert_eq!(value(number, "calc(20)"), Some(ExtValue::Number(10.0)));
+    assert_eq!(value(number, "20"), None);
+    let integer = leak(Syntax::Integer { min: 0, max: 10 });
+    assert_eq!(value(integer, "calc(3.6)"), Some(ExtValue::Integer(4)));
+    assert_eq!(value(integer, "11"), None);
+    let length = leak(Syntax::Length { min: 0.0 });
+    assert_eq!(value(length, "calc(10px - 20px)"), Some(ExtValue::Px(0.0)));
+    assert_eq!(value(length, "-5px"), None);
+    let time = leak(Syntax::Time { min: 0.0 });
+    assert_eq!(value(time, "calc(1s - 2s)"), Some(ExtValue::Time(0.0)));
+    assert_eq!(value(time, "calc(500ms + 1s)"), Some(ExtValue::Time(1.5)));
+}
+
+#[test]
+fn any_order_writes_in_table_order() {
+    // Stylo TextDecorationLine order: values/specified/text.rs mixed flags line 285.
+    let flags = leak(Syntax::AnyOrder(list(vec![
+        *kw(list(vec!["underline"])),
+        *kw(list(vec!["overline"])),
+        *kw(list(vec!["line-through"])),
+        *kw(list(vec!["blink"])),
+    ])));
+    assert_eq!(
+        write_text(flags, "blink OVERLINE underline").as_deref(),
+        Some("underline overline blink")
+    );
+    assert_eq!(value(flags, "underline underline"), None);
+    assert_eq!(value(flags, "underline unknown"), None);
+}
+
+#[test]
+fn identifier_and_string_escapes_match_cssparser() {
+    // Expected text from cssparser-0.38.0/src/serializer.rs serialize_identifier/string.
+    let mut out = String::new();
+    ExtValue::Ident("a b".into()).write(&StylePool::new(), &mut out);
+    assert_eq!(out, "a\\ b");
+    out.clear();
+    ExtValue::Ident("1a".into()).write(&StylePool::new(), &mut out);
+    assert_eq!(out, "\\31 a");
+    out.clear();
+    ExtValue::Str("a\"b\n\0".into()).write(&StylePool::new(), &mut out);
+    assert_eq!(out, "\"a\\\"b\\a \u{FFFD}\"");
+    out.clear();
+    ExtValue::Url("a b\"c".into()).write(&StylePool::new(), &mut out);
+    assert_eq!(out, "url(\"a b\\\"c\")");
+    let string = leak(Syntax::Str);
+    assert_eq!(
+        write_text(string, "\"a\\\"b\"").as_deref(),
+        Some("\"a\\\"b\"")
+    );
+}
+
+#[test]
+fn huge_comma_list_is_refused_quickly() {
+    // Hostile input bounded by Repeat max.
+    let rep = repeat(num(0.0, 10.0), Sep::Comma, 1, 8);
+    let text = vec!["1"; 100_000].join(",");
+    assert_eq!(value(rep, &text), None);
+}
+
+#[test]
+fn deep_function_nesting_does_not_overflow() {
+    // Nesting is bounded by StyleLimits::max_nesting_depth (limits.rs).
+    let mut syntax = kw(list(vec!["ok"]));
+    for _ in 0..1_000 {
+        syntax = leak(Syntax::Func("f", syntax));
+    }
+    let text = format!("{}ok{}", "f(".repeat(1_000), ")".repeat(1_000));
+    assert_eq!(value(syntax, &text), None);
+    let shallow = leak(Syntax::Func(
+        "f",
+        leak(Syntax::Func("f", kw(list(vec!["ok"])))),
+    ));
+    assert_eq!(write_text(shallow, "f(F(OK))").as_deref(), Some("f(f(ok))"));
+}
+
+#[test]
+fn equal_values_hash_equal_with_canonical_zero() {
+    // canon_f32 in computed/types.rs maps -0.0 and NaN to 0.0.
+    let list0 = |sep: Sep| ExtValue::List {
+        sep,
+        items: vec![ExtValue::Number(0.0)].into_boxed_slice(),
+    };
+    let listn = |sep: Sep| ExtValue::List {
+        sep,
+        items: vec![ExtValue::Number(-0.0)].into_boxed_slice(),
+    };
+    let pairs = [
+        (ExtValue::Number(-0.0), ExtValue::Number(0.0)),
+        (ExtValue::Percent(-0.0), ExtValue::Percent(0.0)),
+        (ExtValue::Px(-0.0), ExtValue::Px(0.0)),
+        (ExtValue::Angle(-0.0), ExtValue::Angle(0.0)),
+        (ExtValue::Time(-0.0), ExtValue::Time(0.0)),
+        (
+            ExtValue::LengthPct(LengthPct::Px(-0.0)),
+            ExtValue::LengthPct(LengthPct::Px(0.0)),
+        ),
+        (listn(Sep::Space), list0(Sep::Space)),
+    ];
+    for (left, right) in pairs {
+        assert_eq!(left, right);
+        assert_eq!(hash_of(&left), hash_of(&right));
+    }
+    assert_ne!(list0(Sep::Comma), list0(Sep::Space));
+}
+
+fn row_syntax(id: crate::properties::PropertyId) -> &'static Syntax {
+    super::row(id).expect("ext row").syntax
+}
+
+#[test]
+fn logical_contain_intrinsic_sizes_use_physical_rows() {
+    use crate::computed::{Direction, WritingMode};
+    use crate::properties::PropertyId::*;
+    use crate::properties::{lookup_property, resolve_logical_property};
+    assert!(lookup_property("contain-intrinsic-inline-size").is_some());
+    assert!(lookup_property("contain-intrinsic-block-size").is_some());
+    let check = |mode, inline, block| {
+        let ids = (
+            resolve_logical_property(ContainIntrinsicInlineSize, mode, Direction::Ltr),
+            resolve_logical_property(ContainIntrinsicBlockSize, mode, Direction::Ltr),
+        );
+        assert_eq!(ids, (inline, block));
+        for (input, expected) in [
+            ("1px", Some("1px")),
+            ("2em", Some("32px")),
+            ("auto 1px", Some("auto 1px")),
+            ("auto none", Some("auto none")),
+            ("auto", None),
+        ] {
+            assert_eq!(write_text(row_syntax(inline), input).as_deref(), expected);
+            assert_eq!(write_text(row_syntax(block), input).as_deref(), expected);
+        }
+    };
+    check(
+        WritingMode::HorizontalTb,
+        ContainIntrinsicWidth,
+        ContainIntrinsicHeight,
+    );
+    check(
+        WritingMode::VerticalRl,
+        ContainIntrinsicHeight,
+        ContainIntrinsicWidth,
+    );
+}

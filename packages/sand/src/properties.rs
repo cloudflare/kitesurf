@@ -1,0 +1,1063 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Data-driven property table, shorthand expansion, and CSS-wide keywords.
+
+pub mod ext;
+pub mod logical;
+pub mod shorthand;
+
+pub use logical::resolve_logical_property;
+pub use shorthand::{expand_shorthand, expand_shorthand_into, shorthand_longhands};
+
+/// Builds a packed table of concatenated names plus parallel offset and length arrays.
+macro_rules! packed_names {
+    ($names:ident, $offsets:ident, $lens:ident; $($name:literal),* $(,)?) => {
+        const $names: &str = concat!($($name,)*);
+        const $lens: [u8; { let mut count = 0usize; $(let _ = $name; count += 1;)* count }] =
+            [$($name.len() as u8,)*];
+        const $offsets: [u16; $lens.len()] =
+            $crate::properties::packed_offsets($lens);
+    };
+}
+
+/// Builds a packed name table plus a parallel array of values.
+macro_rules! packed_values {
+    ($names:ident, $offsets:ident, $lens:ident, $values:ident: $ty:ty;
+        $($name:literal => $value:expr),* $(,)?) => {
+        $crate::properties::packed_names!($names, $offsets, $lens; $($name),*);
+        const $values: [$ty; $lens.len()] = [$($value,)*];
+    };
+}
+
+pub(crate) use packed_names;
+pub(crate) use packed_values;
+
+/// Offsets of concatenated names given their lengths.
+pub(crate) const fn packed_offsets<const N: usize>(lens: [u8; N]) -> [u16; N] {
+    let mut offsets = [0u16; N];
+    let mut offset = 0usize;
+    let mut index = 0usize;
+    while index < N {
+        offsets[index] = offset as u16;
+        offset += lens[index] as usize;
+        index += 1;
+    }
+    offsets
+}
+
+#[inline]
+fn packed_bytes<'a>(
+    names: &'a [u8],
+    offsets: &[u16],
+    lens: &[u8],
+    index: usize,
+) -> Option<&'a [u8]> {
+    let start = *offsets.get(index)? as usize;
+    let len = *lens.get(index)? as usize;
+    names.get(start..start + len)
+}
+
+/// Returns the name at `index` from a packed table.
+#[cfg(test)]
+pub(crate) fn packed_get<'a>(
+    names: &'a str,
+    offsets: &[u16],
+    lens: &[u8],
+    index: usize,
+) -> Option<&'a str> {
+    let start = *offsets.get(index)? as usize;
+    let len = *lens.get(index)? as usize;
+    names.get(start..start + len)
+}
+
+/// Case-insensitive linear search over a packed name table.
+#[inline(never)]
+pub(crate) fn packed_find_ci(
+    names: &str,
+    offsets: &[u16],
+    lens: &[u8],
+    needle: &str,
+) -> Option<usize> {
+    let bytes = names.as_bytes();
+    let needle = needle.as_bytes();
+    let mut index = 0usize;
+    while index < lens.len() {
+        let matched = packed_bytes(bytes, offsets, lens, index)
+            .is_some_and(|entry| entry.eq_ignore_ascii_case(needle));
+        if matched {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Bytewise binary search over a packed, sorted name table.
+#[inline(never)]
+pub(crate) fn packed_binary_search(
+    names: &str,
+    offsets: &[u16],
+    lens: &[u8],
+    needle: &str,
+) -> Option<usize> {
+    let bytes = names.as_bytes();
+    let needle = needle.as_bytes();
+    let mut low = 0usize;
+    let mut high = lens.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let entry = packed_bytes(bytes, offsets, lens, mid).unwrap_or(&[]);
+        match entry.cmp(needle) {
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+            std::cmp::Ordering::Equal => return Some(mid),
+        }
+    }
+    None
+}
+
+/// Static metadata for one longhand property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PropertyMeta {
+    pub id: PropertyId,
+    name_off: u16,
+    name_len: u8,
+    pub inherited: bool,
+    pub grammar: ValueGrammar,
+}
+
+impl PropertyMeta {
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        let names: &'static str = PROP_NAMES;
+        let start = self.name_off as usize;
+        names
+            .get(start..start + self.name_len as usize)
+            .unwrap_or("")
+    }
+}
+
+macro_rules! properties {
+    ($($id:ident $name:literal $inherited:literal $grammar:ident;)*) => {
+        /// Identifier of every supported longhand property, in table order.
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        #[repr(u16)]
+        pub enum PropertyId { $($id,)* Custom }
+
+        /// All property names concatenated, addressed by offsets in the table.
+        const PROP_NAMES: &str = concat!("--*", $($name,)*);
+
+        const PROP_CUSTOM_NAME_LEN: u8 = "--*".len() as u8;
+
+        const PROPERTY_COUNT: usize = PropertyId::Custom as usize;
+
+        const PROP_NAME_LENS: [u8; PROPERTY_COUNT] = [$($name.len() as u8,)*];
+
+        const PROP_IDS: [PropertyId; PROPERTY_COUNT] = [$(PropertyId::$id,)*];
+
+        const PROP_INHERITED: [bool; PROPERTY_COUNT] = [$($inherited,)*];
+
+        const PROP_GRAMMARS: [ValueGrammar; PROPERTY_COUNT] =
+            [$(ValueGrammar::$grammar,)*];
+
+        const fn build_property_table() -> [PropertyMeta; PROPERTY_COUNT] {
+            let mut table = [PropertyMeta {
+                id: PropertyId::Custom,
+                name_off: 0,
+                name_len: 0,
+                inherited: false,
+                grammar: ValueGrammar::Pending,
+            }; PROPERTY_COUNT];
+            let mut i = 0usize;
+            let mut off = PROP_CUSTOM_NAME_LEN as usize;
+            while i < PROPERTY_COUNT {
+                let len = PROP_NAME_LENS[i];
+                table[i] = PropertyMeta {
+                    id: PROP_IDS[i],
+                    name_off: off as u16,
+                    name_len: len,
+                    inherited: PROP_INHERITED[i],
+                    grammar: PROP_GRAMMARS[i],
+                };
+                off += len as usize;
+                i += 1;
+            }
+            table
+        }
+
+        static PROPERTY_TABLE: [PropertyMeta; PROPERTY_COUNT] = build_property_table();
+    };
+}
+
+properties! {
+    BoxOrient "-webkit-box-orient" false Keyword;
+    LineClamp "-webkit-line-clamp" false Integer;
+    AccentColor "accent-color" true Ext;
+    AlignContent "align-content" false Keyword;
+    AlignItems "align-items" false Keyword;
+    AlignSelf "align-self" false Keyword;
+    AlignmentBaseline "alignment-baseline" false Ext;
+    Appearance "appearance" false Ext;
+    AspectRatio "aspect-ratio" false AspectRatio;
+    BackfaceVisibility "backface-visibility" false Ext;
+    BackgroundColor "background-color" false Color;
+    BaselineShift "baseline-shift" false Ext;
+    BaselineSource "baseline-source" false Ext;
+    BlockSize "block-size" false LengthPctAuto;
+    BlockStepAlign "block-step-align" false Ext;
+    BlockStepInsert "block-step-insert" false Ext;
+    BlockStepRound "block-step-round" false Ext;
+    BlockStepSize "block-step-size" false Ext;
+    BorderBlockEndColor "border-block-end-color" false Color;
+    BorderBlockEndStyle "border-block-end-style" false Keyword;
+    BorderBlockEndWidth "border-block-end-width" false BorderWidth;
+    BorderBlockStartColor "border-block-start-color" false Color;
+    BorderBlockStartStyle "border-block-start-style" false Keyword;
+    BorderBlockStartWidth "border-block-start-width" false BorderWidth;
+    BorderBottomColor "border-bottom-color" false Color;
+    BorderBottomLeftRadius "border-bottom-left-radius" false LengthPct;
+    BorderBottomRightRadius "border-bottom-right-radius" false LengthPct;
+    BorderBottomStyle "border-bottom-style" false Keyword;
+    BorderBottomWidth "border-bottom-width" false BorderWidth;
+    BorderCollapse "border-collapse" true Keyword;
+    BorderEndEndRadius "border-end-end-radius" false LengthPct;
+    BorderEndStartRadius "border-end-start-radius" false LengthPct;
+    BorderInlineEndColor "border-inline-end-color" false Color;
+    BorderInlineEndStyle "border-inline-end-style" false Keyword;
+    BorderInlineEndWidth "border-inline-end-width" false BorderWidth;
+    BorderInlineStartColor "border-inline-start-color" false Color;
+    BorderInlineStartStyle "border-inline-start-style" false Keyword;
+    BorderInlineStartWidth "border-inline-start-width" false BorderWidth;
+    BorderLeftColor "border-left-color" false Color;
+    BorderLeftStyle "border-left-style" false Keyword;
+    BorderLeftWidth "border-left-width" false BorderWidth;
+    BorderRightColor "border-right-color" false Color;
+    BorderRightStyle "border-right-style" false Keyword;
+    BorderRightWidth "border-right-width" false BorderWidth;
+    BorderSpacing "border-spacing" true LengthPct;
+    BorderStartEndRadius "border-start-end-radius" false LengthPct;
+    BorderStartStartRadius "border-start-start-radius" false LengthPct;
+    BorderTopColor "border-top-color" false Color;
+    BorderTopLeftRadius "border-top-left-radius" false LengthPct;
+    BorderTopRightRadius "border-top-right-radius" false LengthPct;
+    BorderTopStyle "border-top-style" false Keyword;
+    BorderTopWidth "border-top-width" false BorderWidth;
+    Bottom "bottom" false LengthPctAuto;
+    BoxDecorationBreak "box-decoration-break" false Ext;
+    BoxShadow "box-shadow" false Shadow;
+    BoxShadowBlur "box-shadow-blur" false Ext;
+    BoxShadowColor "box-shadow-color" false Ext;
+    BoxShadowOffset "box-shadow-offset" false Ext;
+    BoxShadowPosition "box-shadow-position" false Ext;
+    BoxShadowSpread "box-shadow-spread" false Ext;
+    BoxSizing "box-sizing" false Keyword;
+    BreakAfter "break-after" false Ext;
+    BreakBefore "break-before" false Ext;
+    BreakInside "break-inside" false Ext;
+    CaptionSide "caption-side" true Keyword;
+    CaretColor "caret-color" true Ext;
+    Clear "clear" false Keyword;
+    Clip "clip" false Ext;
+    Color "color" true Color;
+    ColorScheme "color-scheme" true Keyword;
+    ColumnCount "column-count" false Integer;
+    ColumnFill "column-fill" false Ext;
+    ColumnGap "column-gap" false LengthPct;
+    ColumnHeight "column-height" false Ext;
+    ColumnRuleColor "column-rule-color" false Ext;
+    ColumnRuleStyle "column-rule-style" false Ext;
+    ColumnRuleWidth "column-rule-width" false Ext;
+    ColumnSpan "column-span" false Ext;
+    ColumnWidth "column-width" false LengthPct;
+    ColumnWrap "column-wrap" false Ext;
+    Contain "contain" false Ext;
+    ContainIntrinsicBlockSize "contain-intrinsic-block-size" false Ext;
+    ContainIntrinsicHeight "contain-intrinsic-height" false Ext;
+    ContainIntrinsicInlineSize "contain-intrinsic-inline-size" false Ext;
+    ContainIntrinsicWidth "contain-intrinsic-width" false Ext;
+    Content "content" false Raw;
+    ContentVisibility "content-visibility" false Ext;
+    CornerBottomLeftShape "corner-bottom-left-shape" false Ext;
+    CornerBottomRightShape "corner-bottom-right-shape" false Ext;
+    CornerEndEndShape "corner-end-end-shape" false Ext;
+    CornerEndStartShape "corner-end-start-shape" false Ext;
+    CornerStartEndShape "corner-start-end-shape" false Ext;
+    CornerStartStartShape "corner-start-start-shape" false Ext;
+    CornerTopLeftShape "corner-top-left-shape" false Ext;
+    CornerTopRightShape "corner-top-right-shape" false Ext;
+    CounterIncrement "counter-increment" false Ext;
+    CounterReset "counter-reset" false Ext;
+    CounterSet "counter-set" false Ext;
+    Cursor "cursor" true Ext;
+    Direction "direction" true Keyword;
+    Display "display" false Keyword;
+    EmptyCells "empty-cells" true Ext;
+    FieldSizing "field-sizing" false Ext;
+    FitTolerance "fit-tolerance" false Pending;
+    FlexBasis "flex-basis" false LengthPctAuto;
+    FlexDirection "flex-direction" false Keyword;
+    FlexGrow "flex-grow" false Number;
+    FlexLineCount "flex-line-count" false Ext;
+    FlexShrink "flex-shrink" false Number;
+    FlexWrap "flex-wrap" false Keyword;
+    Float "float" false Keyword;
+    FontFamily "font-family" true FontFamily;
+    FontSize "font-size" true FontSize;
+    FontStyle "font-style" true Keyword;
+    FontWeight "font-weight" true FontWeight;
+    FontWidth "font-width" true Ext;
+    ForcedColorAdjust "forced-color-adjust" true Ext;
+    Height "height" false LengthPctAuto;
+    Hyphens "hyphens" true Ext;
+    ImageOrientation "image-orientation" true Ext;
+    ImageRendering "image-rendering" true Ext;
+    InitialLetter "initial-letter" false Pending;
+    InlineSize "inline-size" false LengthPctAuto;
+    InsetBlockEnd "inset-block-end" false LengthPctAuto;
+    InsetBlockStart "inset-block-start" false LengthPctAuto;
+    InsetInlineEnd "inset-inline-end" false LengthPctAuto;
+    InsetInlineStart "inset-inline-start" false LengthPctAuto;
+    Interactivity "interactivity" true Ext;
+    Isolation "isolation" false Ext;
+    JustifyContent "justify-content" false Keyword;
+    JustifyItems "justify-items" false Keyword;
+    JustifySelf "justify-self" false Keyword;
+    Left "left" false LengthPctAuto;
+    LetterSpacing "letter-spacing" true LengthPct;
+    LineBreak "line-break" true Keyword;
+    LineHeight "line-height" true LineHeight;
+    ListStyleImage "list-style-image" true Ext;
+    ListStylePosition "list-style-position" true Ext;
+    ListStyleType "list-style-type" true Keyword;
+    MarginBlockEnd "margin-block-end" false LengthPctAuto;
+    MarginBlockStart "margin-block-start" false LengthPctAuto;
+    MarginBottom "margin-bottom" false LengthPctAuto;
+    MarginInlineEnd "margin-inline-end" false LengthPctAuto;
+    MarginInlineStart "margin-inline-start" false LengthPctAuto;
+    MarginLeft "margin-left" false LengthPctAuto;
+    MarginRight "margin-right" false LengthPctAuto;
+    MarginTop "margin-top" false LengthPctAuto;
+    MaxBlockSize "max-block-size" false LengthPctAuto;
+    MaxHeight "max-height" false LengthPctAuto;
+    MaxInlineSize "max-inline-size" false LengthPctAuto;
+    MaxWidth "max-width" false LengthPctAuto;
+    MinBlockSize "min-block-size" false LengthPctAuto;
+    MinHeight "min-height" false LengthPctAuto;
+    MinInlineSize "min-inline-size" false LengthPctAuto;
+    MinWidth "min-width" false LengthPctAuto;
+    MixBlendMode "mix-blend-mode" false Keyword;
+    ObjectFit "object-fit" false Ext;
+    ObjectPosition "object-position" false Ext;
+    Opacity "opacity" false Number;
+    Order "order" false Integer;
+    Orphans "orphans" true Integer;
+    OutlineColor "outline-color" false Color;
+    OutlineOffset "outline-offset" false LengthPct;
+    OutlineStyle "outline-style" false Keyword;
+    OutlineWidth "outline-width" false BorderWidth;
+    OverflowBlock "overflow-block" false Keyword;
+    OverflowClipMargin "overflow-clip-margin" false Ext;
+    OverflowInline "overflow-inline" false Keyword;
+    OverflowWrap "overflow-wrap" true Keyword;
+    OverflowX "overflow-x" false Keyword;
+    OverflowY "overflow-y" false Keyword;
+    OverscrollBehaviorBlock "overscroll-behavior-block" false Ext;
+    OverscrollBehaviorInline "overscroll-behavior-inline" false Ext;
+    OverscrollBehaviorX "overscroll-behavior-x" false Ext;
+    OverscrollBehaviorY "overscroll-behavior-y" false Ext;
+    PaddingBlockEnd "padding-block-end" false LengthPct;
+    PaddingBlockStart "padding-block-start" false LengthPct;
+    PaddingBottom "padding-bottom" false LengthPct;
+    PaddingInlineEnd "padding-inline-end" false LengthPct;
+    PaddingInlineStart "padding-inline-start" false LengthPct;
+    PaddingLeft "padding-left" false LengthPct;
+    PaddingRight "padding-right" false LengthPct;
+    PaddingTop "padding-top" false LengthPct;
+    Page "page" false Ext;
+    PageOrientation "page-orientation" false Pending;
+    Perspective "perspective" false Ext;
+    PerspectiveOrigin "perspective-origin" false Ext;
+    PointerEvents "pointer-events" true Ext;
+    Position "position" false Keyword;
+    Quotes "quotes" true Ext;
+    ReadingFlow "reading-flow" false Ext;
+    ReadingOrder "reading-order" false Ext;
+    Resize "resize" false Ext;
+    Right "right" false LengthPctAuto;
+    Rotate "rotate" false Ext;
+    RowGap "row-gap" false LengthPct;
+    Scale "scale" false Ext;
+    ScrollBehavior "scroll-behavior" false Ext;
+    ScrollbarColor "scrollbar-color" true Ext;
+    ScrollbarGutter "scrollbar-gutter" false Ext;
+    ScrollbarWidth "scrollbar-width" false Ext;
+    Size "size" false Pending;
+    TabSize "tab-size" true Number;
+    TableLayout "table-layout" false Keyword;
+    TextAlign "text-align" true Keyword;
+    TextAlignLast "text-align-last" true Ext;
+    TextDecorationColor "text-decoration-color" false Color;
+    TextDecorationLine "text-decoration-line" false Keyword;
+    TextIndent "text-indent" true LengthPct;
+    TextOrientation "text-orientation" true Keyword;
+    TextShadow "text-shadow" true Shadow;
+    TextWrapMode "text-wrap-mode" true Keyword;
+    TextWrapStyle "text-wrap-style" true Keyword;
+    Top "top" false LengthPctAuto;
+    TouchAction "touch-action" false Ext;
+    Transform "transform" false Raw;
+    TransformBox "transform-box" false Ext;
+    TransformOrigin "transform-origin" false Ext;
+    TransformStyle "transform-style" false Ext;
+    Translate "translate" false Ext;
+    UserSelect "user-select" false Ext;
+    Visibility "visibility" true Keyword;
+    WhiteSpaceCollapse "white-space-collapse" true Keyword;
+    Widows "widows" true Integer;
+    Width "width" false LengthPctAuto;
+    WordBreak "word-break" true Keyword;
+    WordSpacing "word-spacing" true LengthPct;
+    WritingMode "writing-mode" true Keyword;
+    ZIndex "z-index" false ZIndex;
+    Zoom "zoom" false Ext;
+}
+
+use self::PropertyId::*;
+
+/// CSS-wide keywords accepted by every property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CssWideKeyword {
+    Initial,
+    Inherit,
+    Unset,
+    Revert,
+    RevertLayer,
+    RevertRule,
+}
+
+/// Value grammar family used for validation and computed-value storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValueGrammar {
+    Keyword,
+    LengthPct,
+    LengthPctAuto,
+    Color,
+    Number,
+    Integer,
+    LineHeight,
+    FontSize,
+    FontWeight,
+    FontFamily,
+    AspectRatio,
+    ZIndex,
+    BorderWidth,
+    Shadow,
+    Raw,
+    /// A row of the `ext` value engine.
+    Ext,
+    /// Known to Stylo but not supported yet: acts like an unknown property.
+    Pending,
+}
+
+/// Number of longhand ids, with `Custom` as the last one.
+pub(crate) const PROPERTY_ID_COUNT: usize = PropertyId::Custom as usize + 1;
+
+static CUSTOM_META: PropertyMeta = PropertyMeta {
+    id: PropertyId::Custom,
+    name_off: 0,
+    name_len: PROP_CUSTOM_NAME_LEN,
+    inherited: true,
+    grammar: ValueGrammar::Raw,
+};
+
+/// Bytewise substring test, usable during const evaluation.
+const fn name_contains(bytes: &[u8], needle: &[u8]) -> bool {
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        let mut j = 0;
+        while j < needle.len() && bytes[i + j] == needle[j] {
+            j += 1;
+        }
+        if j == needle.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Bytewise equality test, usable during const evaluation.
+const fn name_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn meta_name_bytes(meta: &PropertyMeta) -> &'static [u8] {
+    let names: &'static str = PROP_NAMES;
+    let bytes = names.as_bytes();
+    let start = meta.name_off as usize;
+    bytes.split_at(start).1.split_at(meta.name_len as usize).0
+}
+
+const fn is_excluded_from_all(name: &[u8]) -> bool {
+    name_contains(name, b"block") || name_contains(name, b"inline") || name_eq(name, b"direction")
+}
+
+const fn is_all_reset(meta: &PropertyMeta) -> bool {
+    let pending = matches!(meta.grammar, ValueGrammar::Pending);
+    !pending && !is_excluded_from_all(meta_name_bytes(meta))
+}
+
+const fn count_all_reset_props() -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < PROPERTY_TABLE.len() {
+        if is_all_reset(&PROPERTY_TABLE[i]) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+const fn build_all_reset_props() -> [PropertyId; ALL_RESET_PROPS_LEN] {
+    let mut props = [PropertyId::Custom; ALL_RESET_PROPS_LEN];
+    let mut next = 0;
+    let mut i = 0;
+    while i < PROPERTY_TABLE.len() {
+        let meta = PROPERTY_TABLE[i];
+        if is_all_reset(&meta) {
+            props[next] = meta.id;
+            next += 1;
+        }
+        i += 1;
+    }
+    props
+}
+
+/// Physical longhands reset by the `all` shorthand, built at compile time.
+const ALL_RESET_PROPS_LEN: usize = count_all_reset_props();
+const ALL_RESET_PROPS: [PropertyId; ALL_RESET_PROPS_LEN] = build_all_reset_props();
+
+/// Longhand properties reset by `all`, excluding logical properties and `direction`.
+pub(crate) fn all_reset_props() -> &'static [PropertyId] {
+    &ALL_RESET_PROPS
+}
+
+const MAX_STACK_PROPERTY_LEN: usize = 64;
+
+/// Lowercase ASCII into `buf`, returning `None` when `input` exceeds its capacity.
+fn lower_ascii<'a>(input: &str, buf: &'a mut [u8; MAX_STACK_PROPERTY_LEN]) -> Option<&'a str> {
+    let bytes = input.as_bytes();
+    if bytes.len() > buf.len() {
+        return None;
+    }
+    for (slot, byte) in buf.iter_mut().zip(bytes) {
+        *slot = byte.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
+/// Index where the first name byte passes `target`, exclusive or inclusive.
+const fn bucket_bound(target: u8, inclusive: bool) -> usize {
+    let mut i = 0;
+    while i < PROPERTY_TABLE.len() {
+        let first = meta_name_bytes(&PROPERTY_TABLE[i])[0];
+        let advance = if inclusive {
+            first <= target
+        } else {
+            first < target
+        };
+        if !advance {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+const fn build_property_buckets() -> [(usize, usize); 26] {
+    let mut buckets = [(0usize, 0usize); 26];
+    let mut letter = 0;
+    while letter < 26 {
+        let target = b'a' + letter as u8;
+        buckets[letter] = (bucket_bound(target, false), bucket_bound(target, true));
+        letter += 1;
+    }
+    buckets
+}
+
+/// Per-letter ranges into the sorted property table, built at compile time.
+const PROPERTY_BUCKETS: [(usize, usize); 26] = build_property_buckets();
+
+fn property_buckets() -> &'static [(usize, usize); 26] {
+    &PROPERTY_BUCKETS
+}
+
+packed_names!(
+    WEBKIT_ALIAS_NAMES, WEBKIT_ALIAS_OFFSETS, WEBKIT_ALIAS_LENS;
+    "align-content", "align-items", "align-self", "appearance", "backface-visibility",
+    "border-bottom-left-radius", "border-bottom-right-radius",
+    "border-radius", "border-top-left-radius", "border-top-right-radius",
+"box-shadow" , "box-sizing" , "flex" , "flex-basis" ,
+    "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap",
+    "font-feature-settings", "justify-content", "order",
+    "perspective-origin", "transform-origin", "transform-style", "user-select",
+);
+
+packed_names!(
+    MOZ_ALIAS_NAMES, MOZ_ALIAS_OFFSETS, MOZ_ALIAS_LENS;
+"appearance" , "backface-visibility" , "box-sizing" , "font-feature-settings" ,
+    "font-language-override", "hyphens", "perspective", "perspective-origin",
+    "transform", "transform-origin", "transform-style", "user-select",
+);
+
+#[inline]
+fn is_known(id: PropertyId) -> bool {
+    property_meta(id).grammar != ValueGrammar::Pending
+}
+
+#[cold]
+fn prefixed_alias_base<'a>(
+    lower: &'a str,
+    prefix: &str,
+    names: &str,
+    offsets: &[u16],
+    lens: &[u8],
+) -> Option<&'a str> {
+    let base = lower.strip_prefix(prefix)?;
+    packed_binary_search(names, offsets, lens, base).map(|_| base)
+}
+
+#[cold]
+fn alias_property_id(lower: &str) -> Option<PropertyId> {
+    if let Some(base) = prefixed_alias_base(
+        lower,
+        "-webkit-",
+        WEBKIT_ALIAS_NAMES,
+        &WEBKIT_ALIAS_OFFSETS,
+        &WEBKIT_ALIAS_LENS,
+    )
+    .or_else(|| {
+        prefixed_alias_base(
+            lower,
+            "-moz-",
+            MOZ_ALIAS_NAMES,
+            &MOZ_ALIAS_OFFSETS,
+            &MOZ_ALIAS_LENS,
+        )
+    }) {
+        return property_id_for_lower(base).filter(|id| is_known(*id));
+    }
+    let id = match lower {
+        "-webkit-box-orient" | "-moz-box-orient" => BoxOrient,
+        "-webkit-line-clamp" => LineClamp,
+        "-webkit-perspective" => Perspective,
+        "-webkit-transform" => Transform,
+        _ => return None,
+    };
+    Some(id).filter(|id| is_known(*id))
+}
+
+#[inline]
+fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
+    if lower.starts_with('-') {
+        return alias_property_id(lower);
+    }
+    match lower {
+        "word-wrap" => return Some(OverflowWrap),
+        "line-clamp" => return Some(LineClamp),
+        "font-stretch" => return Some(FontWidth).filter(|id| is_known(*id)),
+        "grid-column-gap" => return Some(ColumnGap),
+        "grid-row-gap" => return Some(RowGap),
+        _ => {}
+    }
+    let first = *lower.as_bytes().first()?;
+    if !first.is_ascii_lowercase() {
+        return None;
+    }
+    let (start, end) = property_buckets()[(first - b'a') as usize];
+    let bucket = PROPERTY_TABLE.get(start..end)?;
+    let idx = bucket
+        .binary_search_by(|m| cmp_name(m.name(), lower))
+        .ok()?;
+    let meta = bucket.get(idx)?;
+    (meta.grammar != ValueGrammar::Pending).then_some(meta.id)
+}
+
+// Bytewise name order without a memcmp call: property names are short.
+#[inline]
+fn cmp_name(left: &str, right: &str) -> std::cmp::Ordering {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    for (&a, &b) in left.iter().zip(right) {
+        if a != b {
+            return a.cmp(&b);
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+/// Look up a longhand or custom property name.
+pub fn lookup_property(name: &str) -> Option<PropertyId> {
+    let trimmed = name.trim_ascii();
+    let bytes = trimmed.as_bytes();
+    if bytes.starts_with(b"--") {
+        return Some(Custom);
+    }
+    if !(1..=40).contains(&bytes.len()) {
+        return None;
+    }
+    if !bytes.iter().any(|b| b.is_ascii_uppercase()) {
+        return property_id_for_lower(trimmed);
+    }
+    let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
+    lower_ascii(trimmed, &mut buf).and_then(property_id_for_lower)
+}
+
+fn alias_shorthand(lower: &str) -> Option<ShorthandId> {
+    match lower {
+        "-webkit-perspective" => return Some(ShorthandId::WebkitPerspective),
+        "-webkit-transform" => return Some(ShorthandId::WebkitTransform),
+        _ => {}
+    }
+    let base = prefixed_alias_base(
+        lower,
+        "-webkit-",
+        WEBKIT_ALIAS_NAMES,
+        &WEBKIT_ALIAS_OFFSETS,
+        &WEBKIT_ALIAS_LENS,
+    )
+    .or_else(|| {
+        prefixed_alias_base(
+            lower,
+            "-moz-",
+            MOZ_ALIAS_NAMES,
+            &MOZ_ALIAS_OFFSETS,
+            &MOZ_ALIAS_LENS,
+        )
+    })?;
+    lookup_shorthand(base)
+}
+
+/// Builds the shorthand id enum, packed name table, and longhand table from one list.
+macro_rules! shorthands {
+    ($($id:ident $name:literal => [$($longhand:ident),*];)*) => {
+        /// Identifier of every supported shorthand property, in table order.
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        #[repr(u16)]
+        pub enum ShorthandId { $($id,)* }
+
+        const SHORTHAND_COUNT: usize =
+            { let mut count = 0usize; $(let _ = $name; count += 1;)* count };
+
+        const SHORTHAND_NAMES: &str = concat!($($name,)*);
+
+        const SHORTHAND_LENS: [u8; SHORTHAND_COUNT] = [$($name.len() as u8,)*];
+
+        const SHORTHAND_OFFSETS: [u16; SHORTHAND_COUNT] =
+            $crate::properties::packed_offsets(SHORTHAND_LENS);
+
+        const SHORTHAND_VALUES: [ShorthandId; SHORTHAND_COUNT] = [$(ShorthandId::$id,)*];
+
+        const SHORTHAND_LONGHANDS: [&'static [PropertyId]; SHORTHAND_COUNT] =
+            [$(&[$(PropertyId::$longhand),*],)*];
+
+        /// Longhands a shorthand expands to; `all` resets every supported physical longhand.
+        pub(crate) fn longhands_for(shorthand: ShorthandId) -> &'static [PropertyId] {
+            if matches!(shorthand, ShorthandId::All) {
+                all_reset_props()
+            } else {
+                SHORTHAND_LONGHANDS[shorthand as usize]
+            }
+        }
+
+        /// Canonical lowercase name of a shorthand id.
+        pub(crate) fn shorthand_name(shorthand: ShorthandId) -> &'static str {
+            let index = shorthand as usize;
+            let start = SHORTHAND_OFFSETS[index] as usize;
+            SHORTHAND_NAMES
+                .get(start..start + SHORTHAND_LENS[index] as usize)
+                .unwrap_or("")
+        }
+    };
+}
+
+shorthands! {
+    WebkitPerspective "-webkit-perspective" => [Perspective];
+    WebkitTransform "-webkit-transform" => [Transform];
+    All "all" => [];
+    Background "background" => [BackgroundColor];
+    BlockStep "block-step" => [BlockStepSize, BlockStepInsert, BlockStepAlign, BlockStepRound];
+    Border "border" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    BorderBlock "border-block" => [BorderBlockStartWidth, BorderBlockEndWidth, BorderBlockStartStyle, BorderBlockEndStyle, BorderBlockStartColor, BorderBlockEndColor];
+    BorderBlockColor "border-block-color" => [BorderBlockStartColor, BorderBlockEndColor];
+    BorderBlockEnd "border-block-end" => [BorderBlockEndWidth, BorderBlockEndStyle, BorderBlockEndColor];
+    BorderBlockEndRadius "border-block-end-radius" => [BorderEndStartRadius, BorderEndEndRadius];
+    BorderBlockStart "border-block-start" => [BorderBlockStartWidth, BorderBlockStartStyle, BorderBlockStartColor];
+    BorderBlockStartRadius "border-block-start-radius" => [BorderStartStartRadius, BorderStartEndRadius];
+    BorderBlockStyle "border-block-style" => [BorderBlockStartStyle, BorderBlockEndStyle];
+    BorderBlockWidth "border-block-width" => [BorderBlockStartWidth, BorderBlockEndWidth];
+    BorderBottom "border-bottom" => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor];
+    BorderBottomRadius "border-bottom-radius" => [BorderBottomLeftRadius, BorderBottomRightRadius];
+    BorderColor "border-color" => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    BorderInline "border-inline" => [BorderInlineStartWidth, BorderInlineEndWidth, BorderInlineStartStyle, BorderInlineEndStyle, BorderInlineStartColor, BorderInlineEndColor];
+    BorderInlineColor "border-inline-color" => [BorderInlineStartColor, BorderInlineEndColor];
+    BorderInlineEnd "border-inline-end" => [BorderInlineEndWidth, BorderInlineEndStyle, BorderInlineEndColor];
+    BorderInlineEndRadius "border-inline-end-radius" => [BorderStartEndRadius, BorderEndEndRadius];
+    BorderInlineStart "border-inline-start" => [BorderInlineStartWidth, BorderInlineStartStyle, BorderInlineStartColor];
+    BorderInlineStartRadius "border-inline-start-radius" => [BorderStartStartRadius, BorderEndStartRadius];
+    BorderInlineStyle "border-inline-style" => [BorderInlineStartStyle, BorderInlineEndStyle];
+    BorderInlineWidth "border-inline-width" => [BorderInlineStartWidth, BorderInlineEndWidth];
+    BorderLeft "border-left" => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor];
+    BorderLeftRadius "border-left-radius" => [BorderTopLeftRadius, BorderBottomLeftRadius];
+    BorderRadius "border-radius" => [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius];
+    BorderRight "border-right" => [BorderRightWidth, BorderRightStyle, BorderRightColor];
+    BorderRightRadius "border-right-radius" => [BorderTopRightRadius, BorderBottomRightRadius];
+    BorderStyle "border-style" => [BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle];
+    BorderTop "border-top" => [BorderTopWidth, BorderTopStyle, BorderTopColor];
+    BorderTopRadius "border-top-radius" => [BorderTopLeftRadius, BorderTopRightRadius];
+    BorderWidth "border-width" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth];
+    ColumnRule "column-rule" => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
+    Columns "columns" => [ColumnWidth, ColumnCount, ColumnHeight, ColumnWrap];
+    ContainIntrinsicSize "contain-intrinsic-size" => [ContainIntrinsicWidth, ContainIntrinsicHeight];
+    CornerBlockEndShape "corner-block-end-shape" => [CornerEndStartShape, CornerEndEndShape];
+    CornerBlockStartShape "corner-block-start-shape" => [CornerStartStartShape, CornerStartEndShape];
+    CornerBottomShape "corner-bottom-shape" => [CornerBottomLeftShape, CornerBottomRightShape];
+    CornerInlineEndShape "corner-inline-end-shape" => [CornerStartEndShape, CornerEndEndShape];
+    CornerInlineStartShape "corner-inline-start-shape" => [CornerStartStartShape, CornerEndStartShape];
+    CornerLeftShape "corner-left-shape" => [CornerTopLeftShape, CornerBottomLeftShape];
+    CornerRightShape "corner-right-shape" => [CornerTopRightShape, CornerBottomRightShape];
+    CornerShape "corner-shape" => [CornerTopLeftShape, CornerTopRightShape, CornerBottomRightShape, CornerBottomLeftShape];
+    CornerTopShape "corner-top-shape" => [CornerTopLeftShape, CornerTopRightShape];
+    Flex "flex" => [FlexGrow, FlexShrink, FlexBasis];
+    FlexFlow "flex-flow" => [FlexDirection, FlexWrap];
+    Font "font" => [FontStyle, FontWeight, FontWidth, FontSize, LineHeight, FontFamily];
+    Gap "gap" => [RowGap, ColumnGap];
+    GridGap "grid-gap" => [RowGap, ColumnGap];
+    Inset "inset" => [Top, Right, Bottom, Left];
+    InsetBlock "inset-block" => [InsetBlockStart, InsetBlockEnd];
+    InsetInline "inset-inline" => [InsetInlineStart, InsetInlineEnd];
+    ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
+    Margin "margin" => [MarginTop, MarginRight, MarginBottom, MarginLeft];
+    MarginBlock "margin-block" => [MarginBlockStart, MarginBlockEnd];
+    MarginInline "margin-inline" => [MarginInlineStart, MarginInlineEnd];
+    Outline "outline" => [OutlineWidth, OutlineStyle, OutlineColor];
+    Overflow "overflow" => [OverflowX, OverflowY];
+    OverscrollBehavior "overscroll-behavior" => [OverscrollBehaviorX, OverscrollBehaviorY];
+    Padding "padding" => [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft];
+    PaddingBlock "padding-block" => [PaddingBlockStart, PaddingBlockEnd];
+    PaddingInline "padding-inline" => [PaddingInlineStart, PaddingInlineEnd];
+    PageBreakAfter "page-break-after" => [BreakAfter];
+    PageBreakBefore "page-break-before" => [BreakBefore];
+    PageBreakInside "page-break-inside" => [BreakInside];
+    PlaceContent "place-content" => [AlignContent, JustifyContent];
+    PlaceItems "place-items" => [AlignItems, JustifyItems];
+    PlaceSelf "place-self" => [AlignSelf, JustifySelf];
+    TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationColor];
+    TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
+    VerticalAlign "vertical-align" => [AlignmentBaseline, BaselineShift, BaselineSource];
+    WhiteSpace "white-space" => [TextWrapMode, WhiteSpaceCollapse];
+}
+
+/// Look up a shorthand property name.
+pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
+    let trimmed = name.trim_ascii();
+    let bytes = trimmed.as_bytes();
+    if !(3..=30).contains(&bytes.len()) {
+        return None;
+    }
+    if bytes[0] == b'-' {
+        let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
+        let lower = lower_ascii(trimmed, &mut buf)?;
+        return alias_shorthand(lower);
+    }
+    let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
+    let lower = if bytes.iter().any(|byte| byte.is_ascii_uppercase()) {
+        lower_ascii(trimmed, &mut buf)?
+    } else {
+        trimmed
+    };
+    let index = packed_binary_search(SHORTHAND_NAMES, &SHORTHAND_OFFSETS, &SHORTHAND_LENS, lower)?;
+    SHORTHAND_VALUES.get(index).copied()
+}
+
+/// All longhand metadata rows, in property id order.
+#[cfg(test)]
+pub(crate) fn property_table() -> &'static [PropertyMeta] {
+    &PROPERTY_TABLE
+}
+
+/// Metadata for a longhand property id.
+pub fn property_meta(id: PropertyId) -> &'static PropertyMeta {
+    if id == Custom {
+        return &CUSTOM_META;
+    }
+    PROPERTY_TABLE.get(id as usize).unwrap_or(&CUSTOM_META)
+}
+
+packed_values!(
+    CSS_WIDE_NAMES,
+    CSS_WIDE_OFFSETS,
+    CSS_WIDE_LENS,
+    CSS_WIDE_VALUES: CssWideKeyword;
+    "initial" => CssWideKeyword::Initial,
+    "inherit" => CssWideKeyword::Inherit,
+    "unset" => CssWideKeyword::Unset,
+    "revert" => CssWideKeyword::Revert,
+    "revert-layer" => CssWideKeyword::RevertLayer,
+    "revert-rule" => CssWideKeyword::RevertRule,
+);
+
+/// Parse a CSS-wide keyword such as initial, inherit, unset, revert, or revert-layer.
+pub fn parse_css_wide(value: &str) -> Option<CssWideKeyword> {
+    let trimmed = value.trim_ascii();
+    let index = packed_find_ci(CSS_WIDE_NAMES, &CSS_WIDE_OFFSETS, &CSS_WIDE_LENS, trimmed)?;
+    CSS_WIDE_VALUES.get(index).copied()
+}
+
+/// One longhand declaration produced by expanding a shorthand.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpandedDecl {
+    pub property: PropertyId,
+    pub value: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_and_lookup() {
+        assert!(PROPERTY_TABLE.windows(2).all(|w| w[0].name() < w[1].name()));
+        for (i, meta) in PROPERTY_TABLE.iter().enumerate() {
+            assert_eq!(meta.id as usize, i);
+            let supported = meta.grammar != ValueGrammar::Pending;
+            assert_eq!(lookup_property(meta.name()), supported.then_some(meta.id));
+            assert_eq!(property_meta(meta.id).name(), meta.name());
+        }
+        assert_eq!(lookup_property("--brand"), Some(Custom));
+        assert_eq!(property_meta(Custom).name(), "--*");
+        assert_eq!(lookup_property("Color"), Some(Color));
+        assert_eq!(parse_css_wide(" Inherit "), Some(CssWideKeyword::Inherit));
+        assert_eq!(
+            parse_css_wide("revert-layer"),
+            Some(CssWideKeyword::RevertLayer)
+        );
+        assert_eq!(parse_css_wide("10px"), None);
+        assert_eq!(lookup_shorthand("GRID-GAP"), Some(ShorthandId::GridGap));
+        assert_eq!(lookup_shorthand("margin-top"), None);
+    }
+
+    #[test]
+    fn lookup_orders_prefix_and_long_names() {
+        assert_eq!(lookup_property("color-scheme"), Some(ColorScheme));
+        assert_eq!(lookup_property("colour"), None);
+        assert_eq!(lookup_property("background-colour"), None);
+        assert_eq!(lookup_property("border-top-widths"), None);
+        assert_eq!(lookup_property("word-wrap"), Some(OverflowWrap));
+        assert_eq!(lookup_property("q"), None);
+    }
+
+    #[test]
+    fn grid_effects_and_content_properties() {
+        for (name, id) in [("box-shadow", BoxShadow), ("content", Content)] {
+            assert_eq!(lookup_property(name), Some(id));
+        }
+    }
+
+    #[test]
+    fn case_insensitive_lookup_matches_lowercase() {
+        for meta in &PROPERTY_TABLE {
+            let upper = meta.name().to_ascii_uppercase();
+            let supported = meta.grammar != ValueGrammar::Pending;
+            assert_eq!(lookup_property(meta.name()), supported.then_some(meta.id));
+            assert_eq!(lookup_property(&upper), supported.then_some(meta.id));
+        }
+        for (index, &id) in SHORTHAND_VALUES.iter().enumerate() {
+            let name = packed_get(SHORTHAND_NAMES, &SHORTHAND_OFFSETS, &SHORTHAND_LENS, index)
+                .unwrap_or("");
+            let upper = name.to_ascii_uppercase();
+            assert_eq!(lookup_shorthand(name), Some(id));
+            assert_eq!(lookup_shorthand(&upper), Some(id));
+        }
+        assert_eq!(lookup_property("--BRAND"), Some(Custom));
+        assert_eq!(lookup_property("--"), Some(Custom));
+    }
+
+    #[test]
+    fn prefixed_aliases_resolve_and_unknown_prefix_fails() {
+        assert_eq!(
+            lookup_property("-webkit-transform-style"),
+            Some(TransformStyle)
+        );
+        assert_eq!(
+            lookup_property("-moz-transform-style"),
+            Some(TransformStyle)
+        );
+        assert_eq!(lookup_property("-webkit-box-shadow"), Some(BoxShadow));
+        assert_eq!(lookup_property("-webkit-user-select"), Some(UserSelect));
+        assert_eq!(lookup_property("-webkit-overscroll-behavior-block"), None);
+        assert_eq!(lookup_property("-webkit-transform"), Some(Transform));
+        assert_eq!(lookup_property("-ms-transform"), None);
+        assert_eq!(lookup_property("-o-transform"), None);
+        assert_eq!(lookup_property("-webkit-unknown"), None);
+        assert_eq!(lookup_shorthand("-webkit-flex"), Some(ShorthandId::Flex));
+        assert_eq!(
+            lookup_shorthand("-webkit-border-radius"),
+            Some(ShorthandId::BorderRadius)
+        );
+        assert_eq!(lookup_shorthand("-ms-flex"), None);
+    }
+
+    #[test]
+    fn legacy_aliases_and_logical_edge_shorthands() {
+        assert_eq!(lookup_property("word-wrap"), Some(OverflowWrap));
+        assert_eq!(lookup_property("WORD-WRAP"), Some(OverflowWrap));
+        assert_eq!(lookup_property("grid-column-gap"), Some(ColumnGap));
+        assert_eq!(lookup_property("grid-row-gap"), Some(RowGap));
+        assert_eq!(lookup_shorthand("grid-gap"), Some(ShorthandId::GridGap));
+        assert_eq!(lookup_shorthand("text-wrap"), Some(ShorthandId::TextWrap));
+        assert_eq!(lookup_property("line-clamp"), Some(LineClamp));
+        assert_eq!(lookup_property("-webkit-line-clamp"), Some(LineClamp));
+        assert_eq!(lookup_property("-moz-box-orient"), Some(BoxOrient));
+        let edges = [
+            ("border-block-start", ShorthandId::BorderBlockStart),
+            ("border-block-end", ShorthandId::BorderBlockEnd),
+            ("border-inline-start", ShorthandId::BorderInlineStart),
+            ("border-inline-end", ShorthandId::BorderInlineEnd),
+        ];
+        for (name, id) in edges {
+            assert_eq!(lookup_shorthand(name), Some(id));
+        }
+    }
+
+    #[test]
+    fn prefixed_and_legacy_aliases_accept_values() {
+        use crate::cascade::apply::longhand_accepts;
+        let limits = crate::limits::StyleLimits::default();
+        let cases: &[(&str, PropertyId, &str, &str)] = &[
+            ("-moz-appearance", Appearance, "auto", "bogus"),
+            ("-webkit-line-clamp", LineClamp, "2", "bogus"),
+            ("-webkit-perspective", Perspective, "10px", "bogus"),
+            ("-webkit-transform", Transform, "rotate(1deg)", "bogus"),
+        ];
+        for &(name, id, normal, invalid) in cases {
+            assert_eq!(lookup_property(name), Some(id), "{name}");
+            assert!(longhand_accepts(id, normal, &limits), "{name} {normal}");
+            assert!(longhand_accepts(id, "inherit", &limits), "{name}");
+            assert!(longhand_accepts(id, "var(--x)", &limits), "{name}");
+            assert!(!longhand_accepts(id, invalid, &limits), "{name} {invalid}");
+        }
+    }
+}

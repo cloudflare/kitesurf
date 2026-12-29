@@ -1,0 +1,92 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+_DEPS = [
+    "@crates//:rustc-hash",
+    "@crates//:smallvec",
+]
+
+rust_library(
+    name = "sand",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "sand",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+    deps = _DEPS,
+)
+
+rust_test(
+    name = "sand_test",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "sand",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    exec_properties = RUST,
+    deps = _DEPS,
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = ["sand", "sand_test"],
+)
+
+rust_shared_library(
+    name = "sand_wasm",
+    srcs = ["examples/sand_wasm.rs"],
+    crate_name = "sand_wasm",
+    edition = "2021",
+    platform = "//bazel/rust:wasm32_unwind",
+    rustc_flags = ["-Copt-level=2"],
+    tags = ["manual"],
+    deps = [":sand"],
+)
+
+rust_library(
+    name = "sand_oz",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "sand",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    rustc_flags = ["-Copt-level=z"],
+    tags = ["manual"],
+    deps = _DEPS,
+)
+
+rust_shared_library(
+    name = "sand_wasm_oz",
+    srcs = ["examples/sand_wasm.rs"],
+    crate_name = "sand_wasm_oz",
+    edition = "2021",
+    platform = "//bazel/rust:wasm32_unwind",
+    rustc_flags = ["-Copt-level=z", "-Clto=fat"],
+    tags = ["manual"],
+    deps = [":sand_oz"],
+)
+
+genrule(
+    name = "sand_wasm_opt",
+    srcs = [":sand_wasm_oz"],
+    outs = ["sand_wasm_opt.wasm"],
+    cmd = "$(location //bazel:wasm_opt) -Oz --converge --low-memory-unused --strip-debug --strip-producers --memory-packing --one-caller-inline-max-function-size=150 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext $< -o $@",
+    tags = ["manual"],
+    tools = [
+        "//bazel:wasm_opt",
+        "//bazel:wasm_opt_runtime",
+    ],
+)

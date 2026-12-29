@@ -1,0 +1,508 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Randomized tests of each parser and of the whole cascade, run from fixed seeds.
+
+use crate::atom::AtomId;
+use crate::cascade::{resolve_document, DocumentStyles};
+use crate::computed::{
+    ComputedBox, CustomPropsId, EffectsStyleId, ExtId, FontFamilyId, PaintStyle, PaintStyleId,
+    RareLayout, RareLayoutId, StyleId, StylePool,
+};
+use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, ElementState, NodeId, TestDom};
+use crate::limits::{SandConfig, StyleLimits};
+use crate::selectors::{matches_selector, parse_selector_list, AncestorFilter, MatchContext};
+use crate::syntax::{parse_declaration_list, parse_stylesheet};
+use crate::values::{eval_calc, substitute_vars, EvalContext, ResolvedLengthPct, VarError};
+
+const FUZZ_LIMITS: StyleLimits = StyleLimits {
+    max_nesting_depth: 24,
+    max_selector_depth: 16,
+    max_var_depth: 16,
+    max_var_bytes: 1024,
+};
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn from_bytes(data: &[u8]) -> Self {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in data {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self::new(hash)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut value = self.0;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        self.0 = value;
+        value
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.next_u64() % limit as u64) as usize
+    }
+
+    fn chance(&mut self, numerator: usize, denominator: usize) -> bool {
+        self.below(denominator) < numerator
+    }
+}
+
+pub fn fuzz_css_parser(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let sheet = parse_stylesheet(&text, &FUZZ_LIMITS);
+    check_decl_spans(&text, &sheet.decls);
+    let decls = parse_declaration_list(&text, &FUZZ_LIMITS);
+    check_decl_spans(&text, &decls);
+}
+
+fn check_decl_spans(src: &str, decls: &[crate::syntax::RawDecl]) {
+    for decl in decls {
+        let _ = decl.name_span.slice(src);
+        let _ = decl.value_span.slice(src);
+    }
+}
+
+const TAGS: [&str; 8] = ["div", "p", "span", "ul", "li", "a", "section", "input"];
+const CLASSES: [&str; 3] = ["a", "b", "c"];
+const IDS: [&str; 2] = ["n0", "n1"];
+const ATTR_VALUES: [&str; 3] = ["v", "vv", "v v"];
+
+struct BuiltDom {
+    dom: TestDom,
+}
+
+fn random_classes(rng: &mut Rng) -> String {
+    let count = rng.below(3);
+    let names: Vec<&str> = (0..count)
+        .map(|_| CLASSES[rng.below(CLASSES.len())])
+        .collect();
+    names.join(" ")
+}
+
+fn random_parent(rng: &mut Rng, root: NodeId, elements: &[NodeId]) -> NodeId {
+    let pick = rng.below(elements.len() + 1);
+    elements.get(pick).copied().unwrap_or(root)
+}
+
+fn random_dom(rng: &mut Rng, max_elements: usize) -> BuiltDom {
+    let mut dom = TestDom::new();
+    let mut elements = Vec::new();
+    let count = 1 + rng.below(max_elements);
+    for _ in 0..count {
+        let element = dom.create_element(TAGS[rng.below(TAGS.len())]);
+        let parent = random_parent(rng, dom.root(), &elements);
+        dom.append_child(parent, element);
+        if rng.chance(1, 4) {
+            let text = dom.create_text("x");
+            dom.append_child(element, text);
+        }
+        let classes = random_classes(rng);
+        if !classes.is_empty() {
+            dom.set_attr(element, "class", &classes);
+        }
+        if rng.chance(1, 3) {
+            dom.set_attr(element, "id", IDS[rng.below(IDS.len())]);
+        }
+        if rng.chance(1, 2) {
+            dom.set_attr(element, "data-k", ATTR_VALUES[rng.below(ATTR_VALUES.len())]);
+        }
+        if rng.chance(1, 4) {
+            dom.set_state(element, ElementState::HOVER);
+        }
+        elements.push(element);
+    }
+    BuiltDom { dom }
+}
+
+const COMBINATORS: [&str; 4] = [" ", " > ", " + ", " ~ "];
+
+fn random_selector(rng: &mut Rng) -> String {
+    let count = 1 + rng.below(2);
+    let mut out = String::new();
+    for index in 0..count {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&random_complex_selector(rng));
+    }
+    out
+}
+
+fn random_complex_selector(rng: &mut Rng) -> String {
+    let parts = 1 + rng.below(3);
+    let mut out = String::new();
+    for index in 0..parts {
+        if index > 0 {
+            out.push_str(COMBINATORS[rng.below(COMBINATORS.len())]);
+        }
+        out.push_str(&random_compound_selector(rng));
+    }
+    out
+}
+
+fn random_compound_selector(rng: &mut Rng) -> String {
+    let mut out = String::new();
+    let tag_choice = rng.below(TAGS.len() + 1);
+    if tag_choice < TAGS.len() {
+        out.push_str(TAGS[tag_choice]);
+    }
+    let extras = rng.below(3);
+    for _ in 0..extras {
+        out.push_str(&random_simple_selector(rng));
+    }
+    if out.is_empty() {
+        out.push('*');
+    }
+    out
+}
+
+fn random_simple_selector(rng: &mut Rng) -> String {
+    match rng.below(11) {
+        0 => format!(".{}", CLASSES[rng.below(CLASSES.len())]),
+        1 => format!("#{}", IDS[rng.below(IDS.len())]),
+        2 => "[data-k]".to_owned(),
+        3 => format!("[data-k={}]", ATTR_VALUES[rng.below(2)]),
+        4 => "[data-k^=v]".to_owned(),
+        5 => ":hover".to_owned(),
+        6 => ":first-child".to_owned(),
+        7 => ":nth-child(2n+1)".to_owned(),
+        8 => ":is(.a, .b)".to_owned(),
+        9 => ":not(.c)".to_owned(),
+        _ => ":root".to_owned(),
+    }
+}
+
+fn ancestor_filter(dom: &TestDom, node: NodeId) -> AncestorFilter {
+    let mut filter = AncestorFilter::new();
+    let mut current = dom.parent(node);
+    while let Some(ancestor) = current {
+        if let Some(tag) = dom.tag_name(ancestor) {
+            filter.push_str(tag);
+        }
+        if let Some(id) = dom.id_str(ancestor) {
+            filter.push_str(id);
+        }
+        dom.for_each_class(ancestor, &mut |class| filter.push_str(class));
+        if dom.has_attr(ancestor, "data-k") {
+            filter.push_str("data-k");
+        }
+        current = dom.parent(ancestor);
+    }
+    filter
+}
+
+pub fn fuzz_selector_match(data: &[u8]) {
+    let mut rng = Rng::from_bytes(data);
+    let built = random_dom(&mut rng, 12);
+    let text = random_selector(&mut rng);
+    let Ok(list) = parse_selector_list(&text, &FUZZ_LIMITS) else {
+        return;
+    };
+    let plain = MatchContext::default();
+    for index in 0..built.dom.node_count() {
+        let node = NodeId(index as u32);
+        let filtered = MatchContext {
+            ancestor_filter: Some(ancestor_filter(&built.dom, node)),
+            ..MatchContext::default()
+        };
+        for selector in &list.selectors {
+            let expected = matches_selector(&built.dom, node, selector, &plain);
+            let actual = matches_selector(&built.dom, node, selector, &filtered);
+            assert_eq!(actual, expected, "filter {text} node {index}");
+        }
+    }
+}
+
+const CALC_ATOMS: [&str; 10] = [
+    "0px", "10px", "2em", "5vw", "50%", "1rem", "3.5px", "-4px", "1e30px", "1e-30px",
+];
+
+fn random_calc(rng: &mut Rng, depth: u32) -> String {
+    if depth == 0 || rng.chance(1, 2) {
+        return CALC_ATOMS[rng.below(CALC_ATOMS.len())].to_owned();
+    }
+    let left = random_calc(rng, depth - 1);
+    let right = random_calc(rng, depth - 1);
+    match rng.below(4) {
+        0 => format!("calc({left} + {right})"),
+        1 => format!("min({left}, {right})"),
+        2 => format!("max({left}, {right})"),
+        _ => format!("clamp({left}, {}, {right})", random_calc(rng, depth - 1)),
+    }
+}
+
+fn check_calc(expr: &str, ctx: &EvalContext) {
+    if let Some(value) = eval_calc(expr, ctx, &FUZZ_LIMITS) {
+        match value {
+            ResolvedLengthPct::Px(px) => assert!(px.is_finite()),
+            ResolvedLengthPct::Pct(pct) => assert!(pct.is_finite()),
+            ResolvedLengthPct::Calc { px, pct } => assert!(px.is_finite() && pct.is_finite()),
+        }
+    }
+}
+
+fn var_props(levels: usize) -> Vec<(String, String)> {
+    let mut props = vec![
+        ("--base".to_owned(), "4px".to_owned()),
+        ("--cycle-a".to_owned(), "var(--cycle-b)".to_owned()),
+        ("--cycle-b".to_owned(), "var(--cycle-a)".to_owned()),
+        ("--self".to_owned(), "var(--self)".to_owned()),
+        ("--pad".to_owned(), "var(--base) var(--base)".to_owned()),
+    ];
+    let mut previous = "--base".to_owned();
+    for level in 0..levels {
+        let name = format!("--laugh{level}");
+        props.push((name.clone(), format!("var({previous}) var({previous})")));
+        previous = name;
+    }
+    props
+}
+
+fn lookup_in<'a>(props: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    props
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn check_var_result(text: &str, result: &Result<String, VarError>) {
+    let limit = text.len() + FUZZ_LIMITS.max_var_bytes;
+    let over = result.as_ref().is_ok_and(|out| out.len() > limit);
+    assert!(!over, "var() expansion exceeded the byte budget");
+}
+
+fn fuzz_vars(input: &str) {
+    let props = var_props(10);
+    let lookup = |name: &str| lookup_in(&props, name);
+    let inputs = [
+        input,
+        "var(--self)",
+        "var(--cycle-a)",
+        "var(--laugh9)",
+        "var(--pad)",
+        "var(--missing, var(--base))",
+    ];
+    for text in inputs {
+        let result = substitute_vars(text, &lookup, &FUZZ_LIMITS);
+        check_var_result(text, &result);
+    }
+}
+
+pub fn fuzz_calc_and_var(data: &[u8]) {
+    let mut rng = Rng::from_bytes(data);
+    let ctx = EvalContext::default();
+    let expr = random_calc(&mut rng, 4);
+    check_calc(&expr, &ctx);
+    let capped = &data[..data.len().min(512)];
+    let text = String::from_utf8_lossy(capped);
+    check_calc(&text, &ctx);
+    fuzz_vars(&text);
+}
+
+fn custom_names(css: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    for token in css.split(|c: char| !is_name(c)) {
+        if token.starts_with("--") && !out.iter().any(|existing: &String| existing == token) {
+            out.push(token.to_owned());
+        }
+    }
+    out
+}
+
+fn strip_pool_ids(mut boxed: ComputedBox) -> ComputedBox {
+    boxed.rare_layout = RareLayoutId(0);
+    boxed.paint = PaintStyleId(0);
+    boxed.custom_props = CustomPropsId(0);
+    boxed.ext = ExtId(0);
+    boxed.font_family = FontFamilyId(0);
+    boxed
+}
+
+fn strip_rare_ids(mut rare: RareLayout) -> RareLayout {
+    rare.content = AtomId(0);
+    rare
+}
+
+fn strip_paint_ids(mut paint: PaintStyle) -> PaintStyle {
+    paint.effects = EffectsStyleId(0);
+    paint
+}
+
+fn custom_value<'a>(pool: &'a StylePool, id: CustomPropsId, name: &str) -> Option<&'a str> {
+    let atom = pool.lookup_atom(name)?;
+    pool.get_custom_prop(id, atom)
+}
+
+fn assert_style_equal(
+    left: &StylePool,
+    left_id: StyleId,
+    right: &StylePool,
+    right_id: StyleId,
+    custom_names: &[String],
+    context: &str,
+) {
+    let (left_box, right_box) = (left.get(left_id), right.get(right_id));
+    let (left_rare, right_rare) = (
+        left.rare_layout(left_box.rare_layout),
+        right.rare_layout(right_box.rare_layout),
+    );
+    let (left_paint, right_paint) = (left.paint(left_box.paint), right.paint(right_box.paint));
+    let expected = (
+        strip_pool_ids(*left_box),
+        strip_rare_ids(*left_rare),
+        strip_paint_ids(*left_paint),
+        left.effects(left_paint.effects),
+    );
+    let actual = (
+        strip_pool_ids(*right_box),
+        strip_rare_ids(*right_rare),
+        strip_paint_ids(*right_paint),
+        right.effects(right_paint.effects),
+    );
+    assert_eq!(expected, actual, "{context} differs");
+    assert_eq!(
+        left.font_families(left_box.font_family),
+        right.font_families(right_box.font_family),
+        "{context} font family differs"
+    );
+    assert_eq!(
+        left.ext_style(left_box.ext),
+        right.ext_style(right_box.ext),
+        "{context} ext values differ"
+    );
+    assert_eq!(
+        left.atom_text(left_rare.content),
+        right.atom_text(right_rare.content),
+        "{context} content differs"
+    );
+    for name in custom_names {
+        assert_eq!(
+            custom_value(left, left_box.custom_props, name),
+            custom_value(right, right_box.custom_props, name),
+            "{context} custom property {name} differs"
+        );
+    }
+}
+
+fn assert_styles_equal(
+    dom: &TestDom,
+    styles: &DocumentStyles,
+    fresh: &DocumentStyles,
+    custom_names: &[String],
+) {
+    for index in 0..dom.node_count() {
+        let context = format!("node {index}");
+        assert_style_equal(
+            &styles.pool,
+            styles.style_for(index),
+            &fresh.pool,
+            fresh.style_for(index),
+            custom_names,
+            &context,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(seed: u64, len: usize) -> Vec<u8> {
+        let mut rng = Rng::new(seed);
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            out.extend_from_slice(&rng.next_u64().to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn run_all(data: &[u8]) {
+        fuzz_css_parser(data);
+        fuzz_selector_match(data);
+        fuzz_calc_and_var(data);
+    }
+
+    #[test]
+    fn xorshift_streams_cover_all_targets() {
+        for seed in 1..=256u64 {
+            let len = 32 + (seed as usize % 224);
+            run_all(&stream(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), len));
+        }
+    }
+
+    fn billion_laughs_css() -> Vec<u8> {
+        let mut css = String::from(":root { --a0: x;");
+        for level in 1..12 {
+            let previous = level - 1;
+            let rule = format!("--a{level}: var(--a{previous}) var(--a{previous});");
+            css.push_str(&rule);
+        }
+        css.push_str("} .x { width: var(--a11); }");
+        css.into_bytes()
+    }
+
+    #[test]
+    fn adversarial_seeds_do_not_panic() {
+        let mut cases: Vec<Vec<u8>> = vec![
+            vec![b'{'; 1000],
+            vec![b'}'; 1000],
+            billion_laughs_css(),
+            vec![0u8; 64],
+            b"a { content: \"unterminated".to_vec(),
+            b"a { content: 'unterminated".to_vec(),
+            b"a { width: calc(1px + (2px".to_vec(),
+            b"\xff\xfe\x00{color:red}".to_vec(),
+        ];
+        for depth in [10u16, 100, 1000] {
+            let open = ".a{".repeat(depth as usize);
+            let close = "}".repeat(depth as usize);
+            cases.push(format!("{open}{close}").into_bytes());
+        }
+        for data in &cases {
+            run_all(data);
+        }
+    }
+
+    #[test]
+    fn billion_laughs_var_is_bounded() {
+        let props = var_props(20);
+        let lookup = |name: &str| lookup_in(&props, name);
+        let input = "var(--laugh19)";
+        let result = substitute_vars(input, &lookup, &FUZZ_LIMITS);
+        check_var_result(input, &result);
+        assert!(matches!(result, Err(VarError::LimitExceeded)));
+    }
+
+    #[test]
+    fn restyle_oracle_compares_custom_properties_and_pseudo_styles() {
+        let mut dom = TestDom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root(), div);
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let cfg = SandConfig::default();
+        let names = custom_names("div { --x: 1; }");
+        let one = resolve_document(&dom, &media, &fonts, &cfg, &["div { --x: 1; }"]);
+        let two = resolve_document(&dom, &media, &fonts, &cfg, &["div { --x: 2; }"]);
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_styles_equal(&dom, &one, &two, &names)
+        }))
+        .is_err();
+        assert!(
+            rejected,
+            "restyle oracle accepted styles with different custom properties"
+        );
+    }
+}
