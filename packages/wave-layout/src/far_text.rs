@@ -71,9 +71,8 @@ impl LayoutEngine {
                 let Some(fragment) = self.fragments.get(id) else {
                     continue;
                 };
-                let height = self.height_with_overflow(fragment);
                 let is_moving = self.frame_moves_at(id, frame, is_complex);
-                cache.insert_entry(id, frame.y, height, is_complex, is_moving, &self.fragments);
+                cache.insert_entry(id, frame.y, is_complex, is_moving, &self.fragments);
             }
         }
         self.evicted_inlines = cache;

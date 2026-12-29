@@ -201,12 +201,11 @@ struct TextView {
     is_eviction_disabled: bool,
 }
 
-/// An evicted inline fragment that only the root scroll moves, with its layout y and height.
+/// An evicted inline fragment that only the root scroll moves, with its layout y.
 #[derive(Clone, Copy, Debug)]
 struct SimpleEvicted {
     id: FragmentId,
     y: f32,
-    height: f32,
 }
 
 /// Evicted inline fragments of the current tree, checked without a walk when only the root scroll
@@ -214,7 +213,6 @@ struct SimpleEvicted {
 #[derive(Debug, Default)]
 struct EvictedInlines {
     simple: Vec<SimpleEvicted>,
-    simple_max_height: f32,
     /// Whether a push left `simple` out of ascending `y` order.
     simple_unsorted: bool,
     /// Queries served from this cache, saturating. Bands pay only on repeated views.
@@ -235,39 +233,20 @@ struct EvictedInlines {
     complex_subtrees: DenseBits,
 }
 
-/// Push an entry into one banded list, keeping its max height and whether it stays sorted.
-fn push_banded(
-    entries: &mut Vec<SimpleEvicted>,
-    unsorted: &mut bool,
-    max_height: &mut f32,
-    entry: SimpleEvicted,
-) {
-    *max_height = max_height.max(entry.height);
+/// Push an entry into one banded list, keeping whether it stays sorted.
+fn push_banded(entries: &mut Vec<SimpleEvicted>, unsorted: &mut bool, entry: SimpleEvicted) {
     if entries.last().is_some_and(|last| entry.y < last.y) {
         *unsorted = true;
     }
     entries.push(entry);
 }
 
-/// Drop the entries of freed fragments from one banded list, fixing its max height.
-fn retain_banded(entries: &mut Vec<SimpleEvicted>, max_height: &mut f32, removed: &DenseBits) {
+/// Drop the entries of freed fragments from one banded list.
+fn retain_banded(entries: &mut Vec<SimpleEvicted>, removed: &DenseBits) {
     if entries.is_empty() {
         return;
     }
-    let old_max = *max_height;
-    let mut lost_max = false;
-    entries.retain(|entry| {
-        let keep = !removed.contains(entry.id.index());
-        if !keep && entry.height >= old_max {
-            lost_max = true;
-        }
-        keep
-    });
-    if lost_max {
-        *max_height = entries
-            .iter()
-            .fold(0.0, |max, entry| max.max(entry.height.max(0.0)));
-    }
+    entries.retain(|entry| !removed.contains(entry.id.index()));
 }
 
 /// The first `y` and the greatest `y + height` of one `BAND_BLOCK` of the sorted banded list.
@@ -308,7 +287,6 @@ impl EvictedInlines {
         &mut self,
         id: FragmentId,
         y: f32,
-        height: f32,
         is_complex: bool,
         is_moving: bool,
         fragments: &FragmentTree,
@@ -318,7 +296,7 @@ impl EvictedInlines {
             Some(FragmentPayload::LineRange { .. })
         ) && fragments.evicted_layout(id).is_some()
             && fragments.partial_lines(id).is_some();
-        let entry = SimpleEvicted { id, y, height };
+        let entry = SimpleEvicted { id, y };
         if is_partial {
             self.partials.push(entry);
             return;
@@ -330,19 +308,21 @@ impl EvictedInlines {
             self.insert_moving(id, fragments);
             return;
         }
-        let (unsorted, max) = (&mut self.simple_unsorted, &mut self.simple_max_height);
-        push_banded(&mut self.simple, unsorted, max, entry);
+        push_banded(&mut self.simple, &mut self.simple_unsorted, entry);
         self.band_valid = false;
     }
 
     /// Rebuild the prefix max bottom and block envelopes of `simple`, which is sorted by `y`.
-    fn rebuild_band_index(&mut self) {
+    fn rebuild_band_index(&mut self, fragments: &FragmentTree) {
         self.band_prefix.clear();
         self.band_blocks.clear();
         let mut max_bottom = f32::NEG_INFINITY;
         for (index, entry) in self.simple.iter().enumerate() {
+            let height = fragments
+                .get(entry.id)
+                .map_or(0.0, |fragment| height_with_overflow(fragment, fragments));
             // A NaN bottom is never near, and `f32::max` ignores it, so it bounds nothing.
-            let bottom = entry.y + entry.height;
+            let bottom = entry.y + height;
             max_bottom = max_bottom.max(bottom);
             self.band_prefix.push(max_bottom);
             if index.is_multiple_of(BAND_BLOCK) {
@@ -380,7 +360,7 @@ impl EvictedInlines {
         for id in removed {
             gone.insert(id.index());
         }
-        retain_banded(&mut self.simple, &mut self.simple_max_height, &gone);
+        retain_banded(&mut self.simple, &gone);
         self.band_valid = false;
         self.partials
             .retain(|entry| !gone.contains(entry.id.index()));
@@ -393,7 +373,6 @@ impl EvictedInlines {
     /// Drop what a walk recorded, keeping the room `simple` and the bitsets grew for.
     fn reset(&mut self) {
         self.simple.clear();
-        self.simple_max_height = 0.0;
         self.simple_unsorted = false;
         self.simple_queries = 0;
         self.band_valid = false;
@@ -738,6 +717,11 @@ const BAND_BLOCK: usize = 64;
 
 fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
     y + height >= range.0 && y <= range.1
+}
+
+fn height_with_overflow(fragment: &Fragment, fragments: &FragmentTree) -> f32 {
+    let overflow = fragment.scroll_overflow(fragments).height;
+    fragment.border_rect.height.max(overflow)
 }
 
 /// Append the `[lo, hi)` entry ranges whose block envelope reaches `row`, merging the last.
@@ -1973,9 +1957,8 @@ impl LayoutEngine {
                 let Some(fragment) = self.fragments.get(id) else {
                     continue;
                 };
-                let height = self.height_with_overflow(fragment);
                 let is_moving = self.frame_moves_at(id, frame, is_complex);
-                cache.insert_entry(id, frame.y, height, is_complex, is_moving, &self.fragments);
+                cache.insert_entry(id, frame.y, is_complex, is_moving, &self.fragments);
             }
         }
         (reshaped, is_valid, pending)
@@ -2067,7 +2050,7 @@ impl LayoutEngine {
                 continue;
             }
             let rect = crate::query::absolute_border_rect(&self.fragments, id, &self.scroll);
-            let height = self.height_with_overflow(f);
+            let height = height_with_overflow(f, &self.fragments);
             // The page that prints next keeps its rows, or it would have to shape them again.
             let is_kept = |y: f32| {
                 crate::intersects_range(y, height, band)
@@ -2306,17 +2289,12 @@ impl LayoutEngine {
         let parent = parent.and_then(|id| self.fragments.get(id));
         let (start, end) = parent.map_or(ALL_ROWS, |parent| {
             let start = top - fragment.border_rect.y;
-            (start, start + self.height_with_overflow(parent))
+            (start, start + height_with_overflow(parent, &self.fragments))
         });
         let highest = sticky.bottom.map_or(top, |_| top.min(start));
         let lowest = sticky.top.map_or(top, |_| top.max(end));
-        let bottom = lowest + self.height_with_overflow(fragment);
+        let bottom = lowest + height_with_overflow(fragment, &self.fragments);
         highest <= frame.band.1 && bottom >= frame.band.0
-    }
-
-    fn height_with_overflow(&self, fragment: &Fragment) -> f32 {
-        let overflow = fragment.scroll_overflow(&self.fragments).height;
-        fragment.border_rect.height.max(overflow)
     }
 
     fn band_frame_inside(
@@ -2511,7 +2489,7 @@ impl LayoutEngine {
     /// Whether text has to have its lines where it is now. They can reach out of its box, as those
     /// of a whole page do if it is only as tall as the screen.
     fn is_near(&self, text: &Fragment, frame: BandFrame) -> bool {
-        let height = self.height_with_overflow(text);
+        let height = height_with_overflow(text, &self.fragments);
         self.is_near_at(frame.y, height, frame.scroll, frame.band)
     }
 
@@ -2547,9 +2525,8 @@ impl LayoutEngine {
         if !self.is_evicted_fragment(id, fragment) {
             return false;
         }
-        let height = self.height_with_overflow(fragment);
         let is_moving = self.frame_moves_at(id, frame, is_complex);
-        cache.insert_entry(id, frame.y, height, is_complex, is_moving, &self.fragments);
+        cache.insert_entry(id, frame.y, is_complex, is_moving, &self.fragments);
         self.is_near_candidate(id, fragment, frame)
     }
 
@@ -2679,7 +2656,7 @@ impl LayoutEngine {
                 cache.band_valid = false;
             }
             if !cache.band_valid {
-                cache.rebuild_band_index();
+                cache.rebuild_band_index(&self.fragments);
             }
         }
         let mut rows = [(0.0f32, 0.0f32); 2];
@@ -2770,14 +2747,15 @@ impl LayoutEngine {
             for entry in &entries[lo..hi] {
                 #[cfg(test)]
                 crate::lookup_steps::record();
-                let near = intersects_range(entry.y, entry.height, first_row)
-                    || intersects_range(entry.y, entry.height, second_row);
-                if !near {
-                    continue;
-                }
                 let Some(fragment) = self.fragments.get(entry.id) else {
                     continue;
                 };
+                let height = height_with_overflow(fragment, &self.fragments);
+                let near = intersects_range(entry.y, height, first_row)
+                    || intersects_range(entry.y, height, second_row);
+                if !near {
+                    continue;
+                }
                 let is_complex = complex_ids.contains(entry.id.index());
                 let frame = if is_complex {
                     let Some((frame, _)) = self.frame_of(entry.id) else {
@@ -2886,7 +2864,7 @@ impl LayoutEngine {
             None => self.fragments.text_fragment(old_id).unwrap_or(old_id),
         };
         let layout = self.fragments.evicted_layout(layout_id);
-        let shift = layout.map_or((0.0, 0.0), |layout| layout.shift);
+        let shift = self.fragments.evicted_shift(layout_id).unwrap_or_default();
         let space = layout.map(|layout| ConstraintSpace::clone(&layout.space));
         let Some(mut space) = space.or_else(|| self.space_of_cut_text(doc, old_id)) else {
             return false;
@@ -3329,6 +3307,41 @@ mod tests {
         assert_eq!(size_of::<FragmentId>(), 4);
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
         assert_eq!(size_of::<LayoutCacheEntry>(), 24);
+    }
+
+    #[test]
+    fn band_query_finds_the_same_texts_as_a_full_scan() {
+        let paragraphs: String = (0..400)
+            .map(|i| format!("<p style='height:{}px'>para {i}</p>", 12 + (i % 7) * 8))
+            .collect();
+        let html = format!("<!doctype html><style>body,p{{margin:0}}</style>{paragraphs}");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let (mut text, mut engine) = (TextContext::new(), LayoutEngine::new());
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let (mut cut, mut candidates) = (rustc_hash::FxHashSet::default(), Vec::new());
+        let mut cache = engine.collect_tree_evicted(None, &mut cut, &mut candidates);
+        let first = cache.simple.first().expect("entries").id;
+        let height = |id| {
+            let tree = engine.fragments();
+            super::height_with_overflow(tree.get(id).expect("fragment"), tree)
+        };
+        assert!(cache.simple.len() > super::BAND_MIN_ENTRIES);
+        assert!(cache
+            .simple
+            .iter()
+            .any(|entry| height(entry.id) != height(first)));
+        let (mut full, mut banded) = (Vec::new(), Vec::new());
+        engine.collect_cached_candidates(&mut cache, &mut cut, &mut full);
+        cache.simple_queries = super::BAND_QUERY_MIN;
+        engine.collect_cached_candidates(&mut cache, &mut cut, &mut banded);
+        let ids = |list: &[super::ReshapeCandidate]| {
+            let mut ids: Vec<FragmentId> = list.iter().map(|candidate| candidate.id).collect();
+            ids.sort();
+            ids
+        };
+        assert!(cache.band_valid);
+        assert_eq!(ids(&full), ids(&banded));
     }
 
     #[test]

@@ -155,7 +155,8 @@ impl FragmentTree {
         }
         let lines = self.lines_for(fragment).iter();
         let end = lines.map(|line| line.rect.y + line.rect.height);
-        Some(end.fold(0.0, f32::max) - layout.shift.1)
+        let shift = self.evicted_shift(id).map_or(0.0, |shift| shift.1);
+        Some(end.fold(0.0, f32::max) - shift)
     }
 
     /// Where the first line of a text starts. The marker of a list item around the text goes there
@@ -180,8 +181,9 @@ impl FragmentTree {
     /// Give `old` the text of `new`, which was laid out after `before` and looks the same. Unlike
     /// text that gets its lines back, it can be without lines again.
     pub(crate) fn swap_text(&mut self, old: FragmentId, new: FragmentId, before: &FragmentMark) {
-        let shift = self.evicted_layout(old).map(|layout| layout.shift);
+        let shift = self.evicted_shift(old);
         let layout = self.evicted_layouts.remove(new);
+        self.evicted_shifts.remove(&new);
         let partial = self.partial_lines.remove(&new);
         let overflow = self.get(old).map(|fragment| {
             let ink = fragment.ink_overflow(self);
@@ -203,9 +205,9 @@ impl FragmentTree {
                 stand_in.parent = Some(old);
             }
         }
-        if let Some(mut layout) = layout {
-            layout.shift = shift.unwrap_or_default();
+        if let Some(layout) = layout {
             self.evicted_layouts.insert(old, layout);
+            self.set_evicted_shift(old, shift.unwrap_or_default());
             match partial {
                 Some(partial) => {
                     self.partial_lines.insert(old, partial);

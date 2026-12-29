@@ -233,7 +233,8 @@ impl LayoutEngine {
         let look = self.fragments.look_of(id)?;
         let look = look.with_size(entry.width, entry.height);
         let is_cut = layout.space.fragmentainer_block_size.is_some();
-        let has_lost_shift = fragment.has_moved_content() && layout.shift == (0.0, 0.0);
+        let has_lost_shift =
+            fragment.has_moved_content() && self.fragments.evicted_shift(id).is_none();
         if is_cut || has_lost_shift || !look.has_lines {
             return None;
         }

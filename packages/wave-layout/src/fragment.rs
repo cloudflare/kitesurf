@@ -1050,14 +1050,13 @@ pub(crate) struct PartialLines {
 }
 
 /// What a container cannot ask text without lines for, or give it again: the space it was laid out
-/// in, where its last line ends (only set without them), and how far the container moved them.
+/// in and where its last line ends (only set without them).
 #[derive(Clone, Debug)]
 pub(crate) struct EvictedLayout {
     /// Text mostly has the same space as the text around it, so they share this one. A long page
     /// would otherwise need more memory for the spaces than for the fragments.
     pub(crate) space: Rc<ConstraintSpace>,
     pub(crate) lines_end: f32,
-    pub(crate) shift: (f32, f32),
 }
 
 /// The latest record of cold data for one hash of it. Its owner may still change it, until another
@@ -1414,6 +1413,8 @@ pub struct FragmentTree {
     evicted_text: FxHashMap<FragmentId, EvictedText>,
     slices: FxHashMap<FragmentId, SmallVec<[(usize, NodeId); 1]>>, // With the place in the text.
     pub(crate) evicted_layouts: ChunkedMap<EvictedLayout>,
+    /// How far a container moved the content of an evicted layout, only when it is not zero.
+    evicted_shifts: FxHashMap<FragmentId, (f32, f32)>,
     /// Empty space below the last line, for each box that holds lines on a page with ruby.
     inline_bottom_gaps: ChunkedMap<f32>,
     flows: ChunkedMap<BlockFlow>,
@@ -1467,6 +1468,7 @@ impl FragmentTree {
         trim(&mut self.inline_log);
         self.extras.shrink_to_fit();
         self.partial_lines.shrink_to_fit();
+        self.evicted_shifts.shrink_to_fit();
         self.node_first_fragment.shrink_to_fit();
         self.node_extra_fragments.shrink_to_fit();
         self.inline_node_fragment.shrink_to_fit();
@@ -1964,9 +1966,9 @@ impl FragmentTree {
         let layout = EvictedLayout {
             space: self.spaces.share_without_position(space),
             lines_end,
-            shift: (0.0, 0.0),
         };
         self.evicted_layouts.insert(id, layout);
+        self.evicted_shifts.remove(&id);
         if !self.partial_lines.is_empty() {
             self.partial_lines.remove(&id);
         }
@@ -1974,6 +1976,18 @@ impl FragmentTree {
 
     pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {
         self.evicted_layouts.get(id)
+    }
+
+    pub(crate) fn evicted_shift(&self, id: FragmentId) -> Option<(f32, f32)> {
+        self.evicted_shifts.get(&id).copied()
+    }
+
+    fn set_evicted_shift(&mut self, id: FragmentId, shift: (f32, f32)) {
+        if shift == (0.0, 0.0) {
+            self.evicted_shifts.remove(&id);
+        } else {
+            self.evicted_shifts.insert(id, shift);
+        }
     }
 
     /// The kept rows of a text that has only some of its lines.
@@ -1999,6 +2013,7 @@ impl FragmentTree {
     fn copy_evicted_layout(&mut self, src: &FragmentTree, src_id: FragmentId, id: FragmentId) {
         if let Some(layout) = src.evicted_layouts.get(src_id) {
             self.evicted_layouts.insert(id, layout.clone());
+            self.set_evicted_shift(id, src.evicted_shift(src_id).unwrap_or_default());
             if let Some(partial) = src.partial_lines(src_id) {
                 self.partial_lines.insert(id, partial);
             }
@@ -2288,6 +2303,7 @@ impl FragmentTree {
                 self.drop_extras(id);
                 self.split_blocks.remove(&id);
                 self.evicted_layouts.remove(id);
+                self.evicted_shifts.remove(&id);
                 self.partial_lines.remove(&id);
                 self.flows.remove(id);
                 self.pending_oofs.remove(&id);
@@ -2811,9 +2827,9 @@ impl FragmentTree {
             return;
         };
         fragment.set_flag(FLAG_CONTENT_MOVED, true);
-        if let Some(layout) = self.evicted_layouts.get_mut(frag_id) {
-            layout.shift.0 += dx;
-            layout.shift.1 += dy;
+        if self.evicted_layouts.contains_key(frag_id) {
+            let (x, y) = self.evicted_shift(frag_id).unwrap_or_default();
+            self.set_evicted_shift(frag_id, (x + dx, y + dy));
         }
         self.shift_content(frag_id, (dx, dy));
     }
@@ -2925,6 +2941,7 @@ impl FragmentTree {
         self.remove_perspective(new_id);
         self.split_blocks.remove(&new_id);
         self.evicted_layouts.remove(new_id);
+        self.evicted_shifts.remove(&new_id);
         self.partial_lines.remove(&new_id);
         self.left_floats.remove(&new_id);
         self.replaced.insert(new_id, Some(old_id));
@@ -2952,6 +2969,7 @@ impl FragmentTree {
             self.remove_perspective(id);
             self.split_blocks.remove(&id);
             self.evicted_layouts.remove(id);
+            self.evicted_shifts.remove(&id);
             self.partial_lines.remove(&id);
             self.flows.remove(id);
             self.clear_extras(id, |record| record.field_text = None);

@@ -7,8 +7,8 @@ mod far_text;
 
 use std::rc::Rc;
 
-use crate::fragment::FragmentPayload;
-use crate::geometry::{PhysicalPoint, PhysicalRect};
+use crate::fragment::{FragmentInit, FragmentPayload};
+use crate::geometry::{PhysicalPoint, PhysicalRect, WritingMode};
 use crate::{lookup_steps, FragmentId, LayoutEngine};
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
@@ -95,6 +95,47 @@ impl Page {
         let content = content.expect("content");
         [node, content].map(|node| self.engine.client_rects(node))
     }
+}
+
+#[test]
+fn shifted_evicted_text_keeps_its_lines_after_compaction_and_rollback() {
+    let body = format!(
+        "{}<table style='width:400px'><tr>\
+         <td style='height:150px;vertical-align:bottom'>one <b>two</b> three four\
+         <td style='width:300px'>five</table>",
+        containers::STYLE
+    );
+    let (mut page, mut kept) = (Page::new(&body, true), Page::new(&body, false));
+    let cell = page.select("td")[0];
+    let id = page.fragment(cell);
+    assert!(page.is_evicted(cell));
+    let space = page
+        .engine
+        .fragments()
+        .evicted_layout(id)
+        .expect("layout")
+        .space
+        .clone();
+    let Page { engine, .. } = &mut page;
+    let mark = engine.fragments.mark();
+    let box_id = engine.fragments.get(id).expect("cell").box_id;
+    let f = &mut engine.fragments;
+    let dummy = f.alloc_fragment(FragmentInit::new(box_id, None, Default::default()));
+    f.keep_evicted_layout(dummy, &space, 0.0);
+    f.shift_lines_and_items(dummy, 10.0, WritingMode::HorizontalTb);
+    assert!(f.evicted_shift(dummy).is_some() && f.evicted_shift(id).is_some());
+    f.rollback(mark);
+    assert!(f.get(dummy).is_none() && f.evicted_shift(dummy).is_none());
+    assert!(f.evicted_shift(id).is_some());
+    engine.compact_line_storage();
+    page.scroll_to(5000.0);
+    kept.scroll_to(5000.0);
+    let kept_cell = kept.select("td")[0];
+    let kept_lines = containers::describe_lines(kept.engine.fragments(), kept.fragment(kept_cell));
+    assert_eq!(
+        containers::describe_lines(page.engine.fragments(), id),
+        kept_lines
+    );
 }
 
 #[test]

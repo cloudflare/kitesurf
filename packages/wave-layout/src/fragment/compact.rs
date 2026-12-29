@@ -143,9 +143,10 @@ impl FragmentTree {
             items.filter_map(inline_piece).collect();
         // A table cell places its content by this when only the rest of its row changes. It asks
         // before it moves the lines.
-        if let Some(layout) = self.evicted_layouts.get_mut(id) {
-            if partial.is_none() {
-                layout.lines_end = lines_end - layout.shift.1;
+        if partial.is_none() {
+            let shift_y = self.evicted_shift(id).map_or(0.0, |shift| shift.1);
+            if let Some(layout) = self.evicted_layouts.get_mut(id) {
+                layout.lines_end = lines_end - shift_y;
             }
         }
         self.partial_lines.remove(&id);
@@ -257,6 +258,7 @@ impl FragmentTree {
             });
             if is_same_text {
                 self.evicted_layouts.insert(copy, layout.clone());
+                self.set_evicted_shift(copy, old.evicted_shift(id).unwrap_or_default());
                 if let Some(&partial) = old.partial_lines.get(&id) {
                     self.partial_lines.insert(copy, partial);
                 }
@@ -347,6 +349,7 @@ impl FragmentTree {
         self.pending_oofs.remove(&id);
         self.left_floats.remove(&id);
         self.flows.remove(id);
+        self.evicted_shifts.remove(&id);
         self.fragments.free(id.index());
     }
 
