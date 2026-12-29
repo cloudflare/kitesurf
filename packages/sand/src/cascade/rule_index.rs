@@ -3446,32 +3446,27 @@ impl Builder<'_> {
         if tests.by_value {
             return;
         }
-        if attr.op == AttrOp::Substring && attr.case_insensitive {
+        let substring_ci = attr.op == AttrOp::Substring && attr.case_insensitive;
+        let duplicate = !substring_ci
+            && tests.preds.iter().any(|&idx| {
+                known.get(idx as usize).is_some_and(|pred| {
+                    pred.op == attr.op
+                        && pred.case_insensitive == attr.case_insensitive
+                        && pred.value == value
+                })
+            });
+        if substring_ci || tests.preds.len() >= MAX_TESTS_PER_ATTR {
             tests.by_value = true;
-            return;
+        } else if !duplicate {
+            tests.preds.push(known.len() as u32);
+            known.push(AttrPredicate {
+                attr: atom,
+                op: attr.op,
+                value: value.to_owned(),
+                case_insensitive: attr.case_insensitive,
+            });
         }
-        let duplicate = tests.preds.iter().any(|&idx| {
-            known.get(idx as usize).is_some_and(|pred| {
-                pred.op == attr.op
-                    && pred.case_insensitive == attr.case_insensitive
-                    && pred.value == value
-            })
-        });
-        if duplicate {
-            return;
-        }
-        if tests.preds.len() >= MAX_TESTS_PER_ATTR {
-            tests.by_value = true;
-            return;
-        }
-        tests.preds.push(known.len() as u32);
-        known.push(AttrPredicate {
-            attr: atom,
-            op: attr.op,
-            value: value.to_owned(),
-            case_insensitive: attr.case_insensitive,
-        });
-        self.index.attr_key_hashed = known.len() > 64;
+        self.index.attr_key_hashed = known.len() > 64 || tests.by_value;
     }
 
     #[inline(never)]
@@ -5141,6 +5136,8 @@ mod tests {
         assert_eq!(by_value("data-k"), Some(true));
         assert_eq!(by_value("DATA-J"), Some(false));
         assert_eq!(by_value("data-x"), None);
+        let index = index_for("[data-a=\"1\"]{color:red} [data-b*=\"foo\" i]{color:blue}");
+        assert!(index.attr_key_hashed);
         let index = index_for("[data-k=\"v0\"]{color:red} [data-k=\"v1\"]{color:blue}");
         assert!(!index.attr_key_hashed);
         let tests = index.attr_tests_for_name("data-k").expect("two tests");
