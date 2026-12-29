@@ -798,6 +798,8 @@ pub struct Document {
     pub(crate) elements: ElementArena<ElementData>,
     // Stylo's per-element data lives beside `elements`, at the same payload index.
     pub(crate) element_styles: Box<ElementArena<ElementDataWrapper>>,
+    /// Whether an SVG element was ever made, attached or not. Pages without one skip SVG walks.
+    has_svg_elements: bool,
     pub(crate) shadows: ChunkedArena<ShadowRootData>,
     pub(crate) attr_pool: Box<AttrPool>,
     pub(crate) text_buf: TextBuffer,
@@ -950,6 +952,7 @@ impl Document {
             nodes,
             elements: ElementArena::new(),
             element_styles: Box::new(ElementArena::new()),
+            has_svg_elements: false,
             shadows: ChunkedArena::new(),
             attr_pool: Box::new(AttrPool::new()),
             text_buf: TextBuffer::new(),
@@ -1970,6 +1973,7 @@ impl Document {
 
     /// Store an element payload and its style slot, which share one index.
     fn alloc_element_payload(&mut self, data: ElementData) -> u32 {
+        self.has_svg_elements |= data.ns().is_svg();
         let payload_idx = self.elements.alloc(data);
         let styles_idx = self.element_styles.alloc(ElementDataWrapper::default());
         debug_assert_eq!(payload_idx, styles_idx);
@@ -8662,6 +8666,11 @@ impl Document {
             let id = NodeId::from_parts(index, links.generation)?;
             Some((id, links))
         })
+    }
+
+    #[inline]
+    pub fn has_svg_elements(&self) -> bool {
+        self.has_svg_elements
     }
 
     /// Return the number of live nodes.

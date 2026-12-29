@@ -420,8 +420,6 @@ pub struct WaveDoc {
     /// `None` until a flush with faces on hold reads the page, and after a change that no restyle
     /// told about.
     font_needs: Option<FontNeeds>,
-    /// Whether an inline SVG element has been seen, so pages without one skip SVG walks.
-    has_inline_svg: bool,
     pub loaded_stylesheets: FxHashMap<NodeId, usize>,
     pub loaded_stylesheet_media: FxHashMap<NodeId, Option<String>>,
     pub pending_link_stylesheets: FxHashMap<NodeId, (String, bool)>,
@@ -670,7 +668,6 @@ impl WaveDoc {
             declared_font_faces: Vec::new(),
             seen_font_faces: FxHashSet::default(),
             font_needs: None,
-            has_inline_svg: false,
             loaded_stylesheets: FxHashMap::default(),
             loaded_stylesheet_media: FxHashMap::default(),
             pending_link_stylesheets: FxHashMap::default(),
@@ -1180,9 +1177,6 @@ impl WaveDoc {
                 };
                 if el.ns().is_svg() {
                     let root = inline_svg_root(&self.dom, id);
-                    if root.is_some() {
-                        self.has_inline_svg = true;
-                    }
                     if root.is_some_and(|root| root != id) {
                         continue;
                     }
@@ -2590,7 +2584,6 @@ impl WaveDoc {
         let Some(root) = inline_svg_root(&self.dom, node) else {
             return;
         };
-        self.has_inline_svg = true;
         self.svg_measurements.forget(&self.dom, root, node);
         let parent = self.dom.links(node).and_then(|links| links.parent);
         self.svg_changes.extend(parent.into_iter().chain([node]));
@@ -2759,7 +2752,7 @@ impl WaveDoc {
         if update == SvgUpdate::None {
             // This flush clears the marks of `style_dirty`, while those of `mutated` stay until
             // the next layout.
-            if self.has_inline_svg {
+            if self.dom.has_svg_elements() {
                 for &(node, _) in restyled {
                     if self.dom.element(node).is_some_and(|el| el.ns().is_svg())
                         && inline_svg_root(&self.dom, node).is_some()
@@ -2801,7 +2794,7 @@ impl WaveDoc {
     }
 
     fn forget_restyled_svg_elements(&mut self, restyled: &[(NodeId, ElementStyles)]) {
-        if self.svg_measurements.is_empty() || !self.has_inline_svg {
+        if self.svg_measurements.is_empty() || !self.dom.has_svg_elements() {
             return;
         }
         for &(node, _) in restyled {
@@ -2817,7 +2810,7 @@ impl WaveDoc {
         &self,
         restyled: &[(NodeId, ElementStyles)],
     ) -> Vec<(NodeId, ElementStyles)> {
-        if !self.has_inline_svg {
+        if !self.dom.has_svg_elements() {
             return Vec::new();
         }
         let is_redrawn = |(node, old): &&(NodeId, ElementStyles)| {
@@ -2827,10 +2820,9 @@ impl WaveDoc {
         restyled.iter().filter(is_redrawn).cloned().collect()
     }
 
-    fn all_svg_roots(&mut self) -> Vec<NodeId> {
+    fn all_svg_roots(&self) -> Vec<NodeId> {
         count_visits(self.dom.node_count());
-        let roots: Vec<NodeId> = self
-            .dom
+        self.dom
             .iter_nodes()
             .filter_map(|(id, links)| {
                 if links.kind != NodeKind::Element {
@@ -2838,9 +2830,7 @@ impl WaveDoc {
                 }
                 is_inline_svg_root(&self.dom, id).then_some(id)
             })
-            .collect();
-        self.has_inline_svg |= !roots.is_empty();
-        roots
+            .collect()
     }
 
     /// The inline SVGs around everything that has another style, attribute, text or child list,
@@ -2851,7 +2841,7 @@ impl WaveDoc {
         mutated: &[NodeId],
         style_dirty: &[NodeId],
     ) -> Vec<NodeId> {
-        if !self.has_inline_svg {
+        if !self.dom.has_svg_elements() {
             return Vec::new();
         }
         let restyled = restyled.iter().map(|&(node, _)| node);
@@ -3428,9 +3418,6 @@ impl WaveDoc {
                 )
             });
             let in_svg = ancestor_svg || tag.as_ref().is_some_and(|(_, svg, _)| *svg);
-            if in_svg {
-                self.has_inline_svg = true;
-            }
             if self
                 .dom
                 .links(id)

@@ -343,6 +343,25 @@ fn an_svg_that_was_just_added_can_be_measured() {
 }
 
 #[test]
+fn an_svg_in_a_shadow_tree_built_before_its_host_is_added_is_drawn() {
+    let dom = page("<!DOCTYPE html><body></body>");
+    dom.resolve_layout();
+    let snapshots = SERIALIZATIONS.get();
+    let host = dom.create_element("div");
+    let shadow = u32::try_from(dom.attach_shadow(host, "open")).expect("shadow root");
+    add(
+        &dom,
+        shadow,
+        "svg",
+        &[("width", "20"), ("height", "10")],
+        "",
+    );
+    assert!(dom.append_child_node(query_selector_id(&dom, "body"), host));
+    dom.resolve_layout();
+    assert_eq!(SERIALIZATIONS.get() - snapshots, 1);
+}
+
+#[test]
 fn labels_cost_the_same_however_many_there_are() {
     const LABELS: usize = 500;
     let dom = svg("<g id=axis></g>");
