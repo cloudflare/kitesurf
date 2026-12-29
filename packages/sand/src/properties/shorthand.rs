@@ -138,6 +138,9 @@ fn validate_vec(
     if out.is_empty() || is_hot_box(shorthand, raw_value) {
         return;
     }
+    if parse_css_wide(raw_value.trim_ascii()).is_some() {
+        return;
+    }
     if !longhands_accept(out, limits) {
         out.clear();
     }
@@ -4329,6 +4332,8 @@ mod tests {
         assert!(all_props.contains(&Color));
         assert!(expanded(All, "red").is_empty());
         assert_eq!(values(All, "inherit")[0], "inherit");
+        assert_eq!(values(GridTemplate, "inherit"), ["inherit"; 3]);
+        assert_eq!(values(Grid, "inherit"), ["inherit"; 6]);
     }
 
     #[test]
