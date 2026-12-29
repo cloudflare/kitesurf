@@ -534,6 +534,19 @@ pub(super) fn check_random_lists(name: &str, page: &mut Page, items: &[(&str, &s
     in_place
 }
 
+/// Generated text alone makes a line, and goes into anonymous blocks once there is a block. The
+/// text in the new block has one too, which a change of styles alone keeps.
+#[test]
+fn a_first_block_next_to_generated_text_wraps_it() {
+    let css = ".list::before{content:'start'} .list::after{content:'end'}";
+    let mut page = Page::new(css, &format!("<div class='list'></div>{PASS}"));
+    let list = page.select(".list")[0];
+    let new = page.create("div", "item", "<p>one</p>text");
+    assert!(page.doc.append_child(list, new));
+    page.work_of_layout();
+    page.assert_same_as_fresh("a first block");
+}
+
 #[test]
 fn random_changes_of_lists_match_a_fresh_page() {
     for (name, css, body) in LISTS {

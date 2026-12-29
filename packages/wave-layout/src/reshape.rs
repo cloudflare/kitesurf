@@ -162,11 +162,10 @@ impl LayoutEngine {
         if is_valid {
             cache.remove_ids(&removed);
             for (id, frame, is_complex) in partials {
-                let Some(fragment) = self.fragments.get(id) else {
+                if self.fragments.get(id).is_none() {
                     continue;
-                };
-                let is_moving = self.frame_moves_at(id, frame, is_complex);
-                cache.insert_entry(id, frame.y, is_complex, is_moving, &self.fragments);
+                }
+                self.insert_evicted(cache, id, frame, is_complex);
             }
         }
         (reshaped, is_valid, pending)

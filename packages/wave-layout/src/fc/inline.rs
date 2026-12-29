@@ -622,7 +622,7 @@ impl<'a> LanguageCache<'a> {
     }
     #[inline]
     fn get(&self, node: NodeId) -> Option<Option<&'a str>> {
-        if let Some((last, answer)) = self.last.filter(|(last, _)| *last == node) {
+        if let Some((_, answer)) = self.last.filter(|(last, _)| *last == node) {
             return Some(answer);
         }
         let (last, answer) = self.slots[node.index() as usize & 7]?;

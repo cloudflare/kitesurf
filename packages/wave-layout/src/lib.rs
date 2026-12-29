@@ -181,6 +181,8 @@ pub struct LayoutEngine {
     auto_materialized: FxHashSet<NodeId>,
     /// Whether the boxes must be rebuilt for `auto_materialized`.
     auto_boxes_dirty: bool,
+    /// Whether the boxes lay out the content of closed `<details>` after a geometry read.
+    details_opened: bool,
     /// Whether `auto_skipped` differs from `auto_skipped_applied`.
     auto_pending: bool,
     /// Reusable buffer for `compute_auto_skipped`.
@@ -189,6 +191,8 @@ pub struct LayoutEngine {
     auto_band: AutoBandCache,
     laid_out_with: Option<restyle::LayoutInputs>,
     text_left: usize,
+    /// Bytes of lines in the largest block that a read laid out again since the last drop.
+    largest_thaw: usize,
     /// Dead line storage that print eviction has not compacted yet.
     print_dead_text: usize,
     /// Where no text near the screen lacked its lines when a frame last looked for some. All that

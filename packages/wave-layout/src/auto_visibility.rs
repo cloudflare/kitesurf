@@ -6,13 +6,16 @@
 
 use rustc_hash::FxHashSet;
 
+use wave_dom::flat_tree::for_each_flat_child;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
-use crate::box_builder::element_box_style;
+use crate::box_builder::{build_children, element_box_style};
 use crate::fragment::FragmentTree;
+use crate::in_place::is_plain_parent;
 use crate::query::ScrollState;
-use crate::style_extract::FLAG_SKIPS_CONTENTS;
+use crate::box_tree::BoxKind;
+use crate::style_extract::{PositionKind, FLAG_SKIPS_CONTENTS};
 use crate::BoxId;
 use crate::FragmentId;
 use crate::LayoutEngine;
@@ -184,37 +187,278 @@ impl LayoutEngine {
         text: &mut TextContext,
         node: NodeId,
     ) -> bool {
+        let opened_details = self.open_closed_details_content(doc, text, node);
         let mut opened = FxHashSet::default();
         // A skipped box in another one is only known once that one is laid out.
-        while self.open_skipped_ancestors(doc, node, &mut opened) {
+        while let Some(open) = self.open_skipped_ancestor(doc, node, &mut opened) {
             if self.sync_style_skips(doc) {
                 doc.resolve_unlocked_styles();
             }
-            self.auto_boxes_dirty = true;
-            self.layout_pass(doc, text, true);
+            let in_place = self.has_laid_out
+                && self.round_grid.is_none()
+                && !self.boxes.uses_anchors()
+                && self.build_auto_children(doc, text, open)
+                && self.auto_children_plain(open)
+                && self.lay_out_auto_box(doc, text, open)
+                && !self.refresh_auto_skipped();
+            if !in_place {
+                // Built children already in the old boxes, so their cached layouts no longer match.
+                if let Some(box_id) = self.auto_box_of(open) {
+                    self.cache.prepared.forget_around(&self.boxes, box_id);
+                    let mut current = Some(box_id);
+                    while let Some(id) = current {
+                        self.cache.invalidate_box(id);
+                        current = self.boxes.get(id).and_then(|node| node.parent);
+                    }
+                }
+                self.auto_boxes_dirty = true;
+                self.layout_pass(doc, text, true);
+            }
         }
-        !opened.is_empty()
+        let opened_late = self.open_closed_details_content(doc, text, node);
+        opened_details || opened_late || !opened.is_empty()
     }
 
-    /// Mark the skipped boxes around `node` to be laid out. A box in `opened` is not marked again.
-    fn open_skipped_ancestors(
+    /// Lay out every closed `<details>` when `node` is in content that the boxes left out.
+    fn open_closed_details_content(
+        &mut self,
+        doc: &mut Document,
+        text: &mut TextContext,
+        node: NodeId,
+    ) -> bool {
+        let is_missing = self.boxes.skipped_details
+            && !self.details_opened
+            && self.fragments.fragments_for_node(node).is_empty()
+            && crate::box_builder::in_closed_details_content(doc, node);
+        if !is_missing {
+            return false;
+        }
+        self.details_opened = true;
+        self.auto_boxes_dirty = true;
+        self.layout_pass(doc, text, true);
+        true
+    }
+
+    /// Mark the skipped box around `node` to be laid out. A box in `opened` is not marked again.
+    fn open_skipped_ancestor(
         &mut self,
         doc: &Document,
         node: NodeId,
         opened: &mut FxHashSet<NodeId>,
-    ) -> bool {
+    ) -> Option<NodeId> {
         if self.auto_skipped.is_empty() || !self.fragments.fragments_for_node(node).is_empty() {
+            return None;
+        }
+        let mut found = None;
+        let mut cur = doc.links(node).and_then(|l| l.parent);
+        while let Some(id) = cur {
+            let is_new = self.auto_skipped.contains(&id) && !opened.contains(&id);
+            if is_new && self.auto_materialized.insert(id) {
+                opened.insert(id);
+                found = Some(id);
+            }
+            cur = doc.links(id).and_then(|l| l.parent);
+        }
+        found
+    }
+
+    /// Build the children of a skipped `auto` element whose box exists without them, and link
+    /// them into the box tree. Returns false when that cannot be done in place.
+    pub(super) fn build_auto_children(
+        &mut self,
+        doc: &Document,
+        text: &TextContext,
+        node: NodeId,
+    ) -> bool {
+        let Some(box_id) = self.auto_box_of(node) else {
+            return false;
+        };
+        let Some(box_node) = self.boxes.get(box_id) else {
+            return false;
+        };
+        if box_node.kind != BoxKind::Block {
             return false;
         }
-        let before = opened.len();
-        let mut cur = doc.links(node).and_then(|links| links.parent);
-        while let Some(id) = cur {
-            if self.auto_skipped.contains(&id) && self.auto_materialized.insert(id) {
-                opened.insert(id);
-            }
-            cur = doc.links(id).and_then(|links| links.parent);
+        if box_node.first_child.is_some() {
+            // Generated children alone do not mean the DOM children are there.
+            return self
+                .boxes
+                .children(box_id)
+                .any(|id| self.boxes.made_by(id).is_none());
         }
-        opened.len() > before
+        if doc.has_unplaced_change()
+            || !is_plain_parent(doc, node)
+            || doc.may_have_pseudo_rules(&style::selector_parser::PseudoElement::FirstLetter)
+            || doc.may_have_pseudo_rules(&style::selector_parser::PseudoElement::FirstLine)
+        {
+            return false;
+        }
+        let (mut added_skipped, mut added_applied) = (Vec::new(), Vec::new());
+        let mut stack = vec![node];
+        while let Some(parent) = stack.pop() {
+            for_each_flat_child(doc, parent, |id| {
+                if doc.element(id).is_none() {
+                    return;
+                }
+                let state = doc.with_computed_style(id, |cv| {
+                    let is_auto = *cv.get_content_visibility()
+                        == style::values::computed::ContentVisibility::Auto;
+                    (is_auto, cv.get_box().display.is_none())
+                });
+                let (is_auto, is_none) = state.unwrap_or((false, true));
+                if is_auto {
+                    if self.auto_skipped.insert(id) {
+                        added_skipped.push(id);
+                    }
+                    if self.auto_skipped_applied.insert(id) {
+                        added_applied.push(id);
+                    }
+                } else if !is_none {
+                    stack.push(id);
+                }
+            });
+        }
+        self.boxes.set_auto_skipped(self.auto_skipped.clone());
+        self.boxes
+            .set_auto_materialized(self.auto_materialized.clone());
+        self.boxes.details_opened = self.details_opened;
+        let mut nodes = Vec::new();
+        for_each_flat_child(doc, node, |child| nodes.push(child));
+        let fonts = Some(&text.fonts);
+        let new = build_children(&mut self.boxes, doc, fonts, box_id, &nodes, None);
+        let fit = new.filter(|new| {
+            let changed = self.boxes.changed_by_boxes(&new.boxes);
+            !new.reads_outside
+                && !new.has_loose_items
+                && !new.has_loose_numbers
+                && !self.boxes.counters().are_read(changed)
+                && !self.boxes.has_ruby()
+                && !self.boxes.has_split_inlines()
+                && self.auto_children_fit(box_id, &new.boxes)
+        });
+        let Some(new) = fit else {
+            self.restore_auto_skips(&added_skipped, &added_applied);
+            return false;
+        };
+        if new.boxes.is_empty() {
+            return true;
+        }
+        self.boxes.replace_between(box_id, None, None, &new.boxes);
+        true
+    }
+
+    fn auto_box_of(&self, node: NodeId) -> Option<BoxId> {
+        let &[frag] = self.fragments.fragments_for_node(node) else {
+            return None;
+        };
+        let box_id = self.fragments.get(frag)?.box_id;
+        (self.boxes.get(box_id)?.node_id == Some(node)).then_some(box_id)
+    }
+
+    /// Whether `boxes` match the children a full build gives `box_id`. `build_children` wraps
+    /// inline runs even when the block holds no block, and a full build leaves them unwrapped.
+    fn auto_children_fit(&self, box_id: BoxId, boxes: &[BoxId]) -> bool {
+        if boxes.is_empty() || self.boxes.style(box_id).is_some_and(|s| s.is_multicol()) {
+            return true;
+        }
+        let is_run_or_oof = |&id: &BoxId| {
+            self.boxes.get(id).is_some_and(|node| {
+                let style = self.boxes.style_by_id(node.style_id);
+                let is_oof = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
+                is_oof
+                    || (node.kind == BoxKind::AnonymousBlock
+                        && node.node_id.is_none()
+                        && self.boxes.made_by(id).is_none())
+            })
+        };
+        !boxes.iter().all(is_run_or_oof)
+    }
+
+    /// Undo the `auto` entries that a refused build added, so the following full build skips
+    /// only what the old boxes did.
+    fn restore_auto_skips(&mut self, skipped: &[NodeId], applied: &[NodeId]) {
+        for &node in skipped {
+            self.auto_skipped.remove(&node);
+        }
+        for &node in applied {
+            self.auto_skipped_applied.remove(&node);
+        }
+        self.boxes.set_auto_skipped(self.auto_skipped.clone());
+        self.boxes
+            .set_auto_materialized(self.auto_materialized.clone());
+    }
+
+    /// Whether the children of the `auto` box of `node` are plain blocks in flow, which an
+    /// in-place layout of the box can place without a full pass.
+    fn auto_children_plain(&self, node: NodeId) -> bool {
+        let Some(box_id) = self.auto_box_of(node) else {
+            return false;
+        };
+        let mut cur = self.boxes.get(box_id).and_then(|b| b.first_child);
+        let (mut count, mut any_node) = (0usize, false);
+        while let Some(id) = cur {
+            if !self.boxes.is_made_of_nodes(id) || !self.is_block_in_flow(id) {
+                return false;
+            }
+            any_node |= self.boxes.get(id).is_some_and(|n| n.node_id.is_some());
+            count += 1;
+            cur = self.boxes.get(id).and_then(|n| n.next_sibling);
+        }
+        count == 0 || any_node
+    }
+
+    /// Lay out the `auto` box around `node` whose children were just built, in the space it had,
+    /// and move the new content into its fragment. Returns false when the result reaches outside.
+    fn lay_out_auto_box(&mut self, doc: &Document, text: &mut TextContext, node: NodeId) -> bool {
+        let parent = |id: NodeId| doc.links(id).and_then(|l| l.parent);
+        let Some(target) = std::iter::successors(Some(node), |&id| parent(id)).find(|&id| {
+            self.fragments
+                .fragments_for_node(id)
+                .iter()
+                .any(|&f| self.fragments.flow(f).is_some())
+        }) else {
+            return false;
+        };
+        let &[frag] = self.fragments.fragments_for_node(target) else {
+            return false;
+        };
+        let Some(old) = self.fragments.get(frag).copied() else {
+            return false;
+        };
+        let Some(flow) = self.fragments.flow(frag) else {
+            return false;
+        };
+        let abs_y = self.cumulative_origins(frag).1;
+        let mut space = flow.space_at(abs_y);
+        let parent_origin = old
+            .parent
+            .map_or((0.0, 0.0, 0.0, 0.0), |p| self.cumulative_origins(p));
+        let reach = old.border_rect.height + space.top_strut.sum().abs() + 1.0;
+        let band = space.keep_inline_band;
+        space.keep_inline_band = (band.0.min(abs_y - reach), band.1.max(abs_y + reach));
+        let before = self.fragments.mark();
+        let laid = self.lay_out_with_sizes(doc, text, old.box_id, &space, &mut Box::default());
+        let (new_id, is_complete) = laid;
+        let ok = is_complete
+            && self
+                .fragments
+                .get(new_id)
+                .is_some_and(|f| f.border_size() == old.border_size());
+        if !ok {
+            self.fragments.rollback(before);
+            return false;
+        }
+        // The new fragment starts at its own origin, and the size is the same.
+        let rect = old.border_rect;
+        self.fragments.replace_fragment_content(frag, new_id);
+        self.fragments
+            .lined_fragments_since(&before, frag, &mut self.shaped_text);
+        let grid = self.round_grid.unwrap_or(crate::round_grid::LAYOUT_UNIT);
+        let (tree, boxes, backup) = (&mut self.fragments, &self.boxes, &mut self.round_backup);
+        crate::round_grid::round_subtree(tree, boxes, grid, backup, frag, rect, parent_origin);
+        self.cache.forget_layout(old.box_id);
+        self.places.take();
+        true
     }
 
     /// Keep the `auto` elements around the focused `node` laid out while it holds focus.

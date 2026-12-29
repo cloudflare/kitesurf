@@ -24,6 +24,17 @@ pub(super) struct BandFrame {
     pub(super) band: (f32, f32),
 }
 
+/// How the frame of an evicted inline moves when a scroll offset changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FrameMotion {
+    /// It stays in the same rows for the root scroll, so a band query finds it.
+    Still,
+    /// Only a non-root scroll moves it, so its stored y follows that scroll.
+    Scrolled,
+    /// A sticky, fixed or anchored frame moves it past the root's scroll.
+    Moving,
+}
+
 impl BandFrame {
     fn at_root(viewport_height: f32) -> Self {
         let vh = viewport_height.max(1.0);
@@ -322,21 +333,59 @@ impl LayoutEngine {
         frame.scroll != root_scroll
     }
 
-    /// Whether the frame of `id` scrolls past the root's at some scroll, so a band query cannot
-    /// place it. A box that is sticky or fixed, or that is inside one or inside a scroller, moves.
-    pub(super) fn frame_moves_at(
+    /// The fragments that hold a transformed box, for the clipping boxes that scroll for one.
+    pub(super) fn transformed_ancestors(&self) -> DenseBits {
+        let mut bits = DenseBits::default();
+        if !self.fragments.has_transforms() {
+            return bits;
+        }
+        for index in 0..self.fragments.slot_count() {
+            let Some(id) = FragmentId::from_index(index as u32) else {
+                continue;
+            };
+            if self.fragments.transform(id).is_some() {
+                self.mark_ancestors(id, &mut bits);
+            }
+        }
+        bits
+    }
+
+    /// Add the fragments that hold `id` to `bits`, up to the first one that is there already.
+    pub(super) fn mark_ancestors(&self, id: FragmentId, bits: &mut DenseBits) {
+        let parent_of = |id| self.fragments.get(id).and_then(|fragment| fragment.parent);
+        let mut current = parent_of(id);
+        while let Some(step) = current {
+            if !bits.insert(step.index()) {
+                break;
+            }
+            current = parent_of(step);
+        }
+    }
+
+    /// Whether a box that clips its overflow scrolls up and down, as `scroll_metrics` reports it.
+    /// Scrolling it sideways leaves everything in the same rows.
+    fn clip_scrolls(&self, id: FragmentId, fragment: &Fragment, transformed: &DenseBits) -> bool {
+        let border = fragment.border(&self.fragments);
+        let overflow = fragment.scroll_overflow(&self.fragments);
+        let client_height = (fragment.border_rect.height - border.top - border.bottom).max(0.0);
+        overflow.height > client_height || transformed.contains(id.index())
+    }
+
+    /// How the frame of `id` moves when a scroll offset changes. A box that is sticky, fixed,
+    /// anchored or inside one moves with the root scroll. A clipping box that scrolls moves its
+    /// contents only when that box scrolls, and a transformed box keeps its own offset.
+    fn frame_motion_at(
         &self,
         id: FragmentId,
         frame: BandFrame,
         is_complex: bool,
-    ) -> bool {
-        if self.frame_moves(frame) {
-            return true;
-        }
+        transformed: &DenseBits,
+    ) -> FrameMotion {
         if !is_complex {
-            return false;
+            return FrameMotion::Still;
         }
         let root = self.fragments.root();
+        let mut scrolled = false;
         let mut current = Some(id);
         while let Some(step) = current {
             let Some(fragment) = self.fragments.get(step) else {
@@ -344,15 +393,23 @@ impl LayoutEngine {
             };
             let sticky = matches!(fragment.payload(), FragmentPayload::Sticky(_));
             if sticky || fragment.is_anchored() || fragment.is_fixed_position() {
-                return true;
+                return FrameMotion::Moving;
             }
             // Only the entry's ancestors can scroll it, and the root's scroll moves every entry.
-            if step != id && Some(step) != root && fragment.clips_overflow() {
-                return true;
+            if step != id
+                && Some(step) != root
+                && fragment.clips_overflow()
+                && self.clip_scrolls(step, fragment, transformed)
+            {
+                scrolled = true;
             }
             current = fragment.parent;
         }
-        false
+        if scrolled || self.frame_moves(frame) {
+            FrameMotion::Scrolled
+        } else {
+            FrameMotion::Still
+        }
     }
 
     /// The frame and complex flag that the walk gives `id`, found through its ancestors alone.
@@ -496,9 +553,28 @@ impl LayoutEngine {
         if !self.is_evicted_fragment(id, fragment) {
             return false;
         }
-        let is_moving = self.frame_moves_at(id, frame, is_complex);
-        cache.insert_entry(id, frame.y, is_complex, is_moving, &self.fragments);
+        self.insert_evicted(cache, id, frame, is_complex);
         self.is_near_candidate(id, fragment, frame)
+    }
+
+    /// Add an evicted inline to `cache`, which has to follow the current scroll already.
+    pub(super) fn insert_evicted(
+        &self,
+        cache: &mut EvictedInlines,
+        id: FragmentId,
+        frame: BandFrame,
+        is_complex: bool,
+    ) {
+        let motion = self.frame_motion_at(id, frame, is_complex, &cache.transformed);
+        let rows = (frame.y, self.root_row(frame));
+        cache.insert_entry(id, rows, is_complex, motion, &self.fragments);
+    }
+
+    /// Where a frame is in the rows that the root scrolls. Only another scroll changes that.
+    pub(super) fn root_row(&self, frame: BandFrame) -> f32 {
+        let root = self.fragments.root();
+        let root_scroll = root.map_or(0.0, |root| self.scroll.get(root).y);
+        frame.y - (frame.scroll - root_scroll)
     }
 
     /// Whether a partial text needs its lines laid out again for the current view.

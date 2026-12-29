@@ -20,6 +20,7 @@ use crate::fc::anchor::AnchorMap;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentTree};
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
+use crate::in_place::InPlaceOutcome;
 use crate::query::ScrollState;
 use crate::round_grid;
 use crate::BoxId;
@@ -69,11 +70,10 @@ impl LayoutEngine {
             doc.resolve_unlocked_styles();
         }
         let _ = self.layout_pass(doc, text, true);
-        // A pass can reveal another `auto` element; its subtree needs styles before the boxes
-        // that hold it are built.
+        // A pass can reveal another `auto` element; its subtree needs styles before its boxes
+        // restyle in place.
         if self.sync_style_skips(doc) {
             doc.resolve_unlocked_styles();
-            self.auto_boxes_dirty = true;
             let _ = self.layout_pass(doc, text, true);
         }
         doc.clear_all_layout_dirty();
@@ -176,6 +176,8 @@ impl LayoutEngine {
         self.fragments.invalidate_child_index();
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
+        let old_terminal = self.laid_out_with.as_ref().map(|old| old.is_terminal);
+        let terminal_changed = old_terminal.is_some_and(|old| old != doc.is_terminal_mode());
         self.laid_out_with = Some(inputs);
         #[cfg(test)]
         PANIC_IN_PASS.with(|flag| {
@@ -193,8 +195,9 @@ impl LayoutEngine {
             || metadata_changed;
         let viewport_size_changed = self.has_laid_out && self.last_viewport != viewport_key;
         let quirks_changed = self.has_laid_out && self.last_quirks != quirks;
-        let style_epoch = doc.style_epoch();
-        let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
+        let style_epoch = doc.layout_style_epoch();
+        let style_epoch_changed =
+            self.has_laid_out && (style_epoch != self.last_style_epoch || terminal_changed);
         let font_generation = text.fonts.generation();
         let font_generation_changed = self.has_laid_out
             && font_generation != self.last_font_generation
@@ -217,9 +220,20 @@ impl LayoutEngine {
             && !doc.damage().contains(Damage::CONSTRUCT_BOX)
             && !doc.damage().contains(Damage::COUNTERS);
         // A box skipped when the boxes were built has no children, so leaving the skip set needs
-        // a rebuild; entering it can still restyle in place.
+        // a rebuild, unless its children can be built in place before the restyle.
         let auto_unskips = self.auto_unskips();
-        let auto_in_place = auto_clean && self.boxes.root().is_some() && !auto_unskips;
+        let opens_in_place = auto_clean && auto_unskips && self.boxes.root().is_some() && {
+            let nodes: Vec<NodeId> = self
+                .auto_skipped_applied
+                .difference(&self.auto_skipped)
+                .copied()
+                .collect();
+            nodes.into_iter().all(|node| {
+                self.auto_materialized.contains(&node) || self.build_auto_children(doc, text, node)
+            })
+        };
+        let auto_in_place =
+            auto_clean && self.boxes.root().is_some() && (!auto_unskips || opens_in_place);
         if auto_clean
             && !auto_unskips
             && self.boxes.root().is_none()
@@ -244,18 +258,24 @@ impl LayoutEngine {
             needs_boxes |= doc.damage().contains(Damage::CONSTRUCT_BOX)
                 || doc.damage().contains(Damage::COUNTERS);
         }
+        let mut patched = false;
         if !needs_boxes || has_known_changes {
             self.boxes.rename_texts(doc.replaced_texts());
             let can_stay =
                 incremental && has_same_inputs && !font_generation_changed && !auto_changed;
             let changes = changes.unwrap_or(&[]);
-            if can_stay && self.lay_out_in_place(doc, text, &dirty, changes) {
-                return &self.fragments;
+            if can_stay {
+                match self.lay_out_in_place(doc, text, &dirty, changes) {
+                    InPlaceOutcome::Done => return &self.fragments,
+                    InPlaceOutcome::Patched => patched = true,
+                    InPlaceOutcome::Refused => {}
+                }
             }
-            // The attempt can put new boxes in the tree before it gives up.
-            needs_boxes |= std::mem::take(&mut self.in_place_changed);
+            // A refusal after the attempt patched boxes needs all of them built again.
+            let changed = std::mem::take(&mut self.in_place_changed);
+            needs_boxes |= changed && !patched;
         }
-        if !needs_boxes && has_known_changes && doc.child_changes_make_boxes() {
+        if !needs_boxes && has_known_changes && !patched && doc.child_changes_make_boxes() {
             needs_boxes = true;
         }
         let mut added_text = self.added_text();
@@ -474,6 +494,7 @@ impl LayoutEngine {
             &self.auto_skipped,
             &self.auto_sizes,
             &self.auto_materialized,
+            self.details_opened,
         );
         self.auto_skipped_applied = self.auto_skipped.clone();
         self.auto_pending = false;

@@ -99,6 +99,10 @@ impl FragmentTree {
     }
 
     fn index_evicted_text(&mut self) {
+        if !self.has_evicted {
+            self.evicted_text.clear();
+            return;
+        }
         let mut index: FxHashMap<FragmentId, EvictedText> = FxHashMap::default();
         // Until its text has lines, everything in a sticky box is linked to the box itself, and not
         // to the child that says the text is evicted.
@@ -258,8 +262,10 @@ impl FragmentTree {
             FragmentPayload::None => {}
             FragmentPayload::EvictedInline { line_count } => {
                 self.has_evicted = true;
+                let text_count = src.get(src_id).map_or(0, Fragment::evicted_text_count);
                 if let Some(f) = self.get_mut(new_id) {
                     f.set_payload(FragmentPayload::EvictedInline { line_count });
+                    f.set_evicted_text_count(text_count);
                 }
                 self.copy_evicted_text(src, src_id, new_id);
                 self.copy_evicted_layout(src, src_id, new_id);

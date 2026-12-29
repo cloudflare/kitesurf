@@ -353,6 +353,77 @@ fn a_growing_list_leaves_what_follows_it_alone() {
 }
 
 #[test]
+fn a_new_row_leaves_ruby_and_split_inlines_elsewhere_alone() {
+    let elsewhere = "<p>elsewhere <ruby>a<rt>b</rt></ruby></p>\
+                     <div><span>before <p>middle</p> after</span></div>";
+    for place in [None, Some(0), Some(30)] {
+        let mut page = Page::new("", &format!("{}{elsewhere}", thin_rows(64)));
+        let rows = page.select(".row");
+        let row = page.create("p", "row", "another");
+        let list = page.parent(rows[0]);
+        assert!(match place {
+            Some(index) => page.doc.insert_before(rows[index], row),
+            None => page.doc.append_child(list, row),
+        });
+        let (builds, laid_out) = page.work_of_layout();
+        assert_eq!(builds, 0, "at {place:?}");
+        assert!(laid_out <= 5, "{laid_out} boxes at {place:?}");
+        page.assert_fresh("ruby and a split inline elsewhere");
+    }
+}
+
+#[test]
+fn a_growing_list_leaves_ruby_and_split_inlines_elsewhere_alone() {
+    let body = "<div id='list'><p>row</p></div><div><p>one</p><p>two</p></div>\
+                <p><ruby>a<rt>b</rt></ruby></p>\
+                <div><span>before <p>middle</p> after</span></div>";
+    let mut page = Page::new("", body);
+    let list = page.select("#list")[0];
+    let row = page.create("p", "", "another");
+    assert!(page.doc.append_child(list, row));
+    let (builds, laid_out) = page.work_of_layout();
+    assert_eq!(builds, 0);
+    assert!(laid_out <= 4, "{laid_out} boxes, none after the list");
+    page.assert_fresh("ruby and a split inline after the list");
+}
+
+/// Most scripts append to the body, which has all ruby and split inlines of the page in it.
+#[test]
+fn a_block_added_to_the_body_leaves_ruby_and_split_inlines_deeper_in_it_alone() {
+    let body = "<div><p>first</p></div><p><ruby>a<rt>b</rt></ruby></p>\
+                <div><span>before <p>middle</p> after</span></div>";
+    let mut page = Page::new("", body);
+    let body = page.select("body")[0];
+    let first = page.select("body > div")[0];
+    for before in [None, Some(first)] {
+        let block = page.create("p", "", "another");
+        assert!(match before {
+            Some(next) => page.doc.insert_before(next, block),
+            None => page.doc.append_child(body, block),
+        });
+        let (builds, _) = page.work_of_layout();
+        assert_eq!(builds, 0, "before {before:?}");
+        page.assert_fresh("ruby and a split inline deeper in the body");
+    }
+}
+
+/// Ruby takes the space under the last line above it, which an edit there changes.
+#[test]
+fn an_edit_above_ruby_gives_its_annotation_the_same_space_as_a_fresh_page() {
+    let body = "<p id='above' style='width:60px;line-height:30px'>one</p>\
+                <p><ruby>a<rt>b</rt></ruby></p><p>after</p>";
+    let mut page = Page::new("", body);
+    let above = page.select("#above")[0];
+    let text = page.doc.links(above).and_then(|links| links.first_child());
+    let text = text.expect("text");
+    for value in ["one two three four five", "one", ""] {
+        assert!(page.doc.set_text(text, value));
+        page.layout();
+        page.assert_fresh(value);
+    }
+}
+
+#[test]
 fn text_out_of_sight_keeps_the_boxes_of_its_inline_elements() {
     let count = 200;
     let row = "<p class='row'><b>name</b> and <i>text</i></p>";
@@ -617,6 +688,31 @@ const CASES: &[Case] = &[
         tags: ("div", "p"),
         html: "row #",
     },
+    Case {
+        name: "split inline and ruby next to the list",
+        css: "#after{display:inline} #after::before{content:'';display:block}\
+            #after::after{content:'';display:block-ruby}",
+        tags: ("div", "p"),
+        html: "row #",
+    },
+    Case {
+        name: "split inline around the list",
+        css: "",
+        tags: ("span", "p"),
+        html: "row #",
+    },
+    Case {
+        name: "ruby around the list",
+        css: "#list,#other{display:block-ruby}",
+        tags: ("div", "p"),
+        html: "row #",
+    },
+    Case {
+        name: "split inline inside the rows",
+        css: "",
+        tags: ("div", "div"),
+        html: "<span>before <p>row #</p> after</span>",
+    },
 ];
 
 fn rows_of(case: &Case, ids: std::ops::Range<usize>) -> String {
@@ -776,5 +872,79 @@ fn changed_slots_match_a_fresh_page() {
         page.doc.remove_node(row);
         page.layout();
         page.assert_fresh("remove a slotted row");
+    }
+}
+
+fn direct_text(doc: &Document, parent: NodeId) -> NodeId {
+    doc.children(parent)
+        .into_iter()
+        .find(|&child| doc.text(child).is_some())
+        .expect("a text child")
+}
+
+#[test]
+fn a_space_between_words_rebuilds_only_its_parent() {
+    let rows = "<p class='row'> </p>".repeat(300);
+    let mut page = Page::new("", &format!("<div id='list'>{rows}</div>"));
+    let row = page.select(".row")[150];
+    let text = direct_text(&page.doc, row);
+    let check = |page: &mut Page, label: &str| {
+        let (builds, laid_out) = page.work_of_layout();
+        assert_eq!(builds, 0, "{label}");
+        assert!(laid_out <= 8, "{laid_out} boxes for {label}");
+        page.assert_same_as_fresh(label);
+    };
+    for edit in [text_edits::Edit::Set, text_edits::Edit::Append] {
+        let is_set = matches!(edit, text_edits::Edit::Set);
+        assert!(if is_set {
+            page.doc.set_text(text, "words")
+        } else {
+            page.doc.append_text_in_place(text, "words")
+        });
+        check(&mut page, &format!("{edit:?} to words"));
+        assert!(page.doc.set_text(text, " "));
+        check(&mut page, &format!("{edit:?} back to space"));
+    }
+    assert!(page.doc.set_text(text, "words"));
+    assert!(page.doc.set_text(text, " "));
+    check(&mut page, "two edits before one layout");
+}
+
+#[test]
+fn a_space_in_a_structural_parent_matches_a_fresh_page() {
+    // Few enough rows that none is so far away that its text is dropped.
+    let rows = "<p>row</p>".repeat(100);
+    let css = ".f{display:flex} i{display:inline-block} #x:empty{display:none}";
+    let cases = [
+        ("between inlines", "<p id=x><b>a</b> <i>b</i></p>"),
+        ("flex item", "<div class=f><p id=x> </p></div>"),
+        ("inline block", "<p>a <i id=x> </i></p>"),
+        ("table cell", "<table><tr><td id=x> </td></tr></table>"),
+        ("empty rule", "<p id=x> </p>"),
+    ];
+    for (name, html) in cases {
+        let mut page = Page::new(css, &format!("<div>{html}{rows}</div>"));
+        let element = page.only("#x");
+        let text = direct_text(&page.doc, element);
+        for value in ["words", " "] {
+            assert!(page.doc.set_text(text, value));
+            let (builds, _) = page.work_of_layout();
+            assert!(builds <= 1, "{name} {value:?}: {builds}");
+            page.assert_same_as_fresh(&format!("{name}: {value:?}"));
+        }
+    }
+}
+
+#[test]
+fn a_space_directly_in_the_body_matches_a_fresh_page() {
+    let rows = "<p>row</p>".repeat(100);
+    let mut page = Page::new("", &format!("<div>a</div> <div>b</div>{rows}"));
+    let body = page.only("body");
+    let text = direct_text(&page.doc, body);
+    for value in ["words", " "] {
+        assert!(page.doc.set_text(text, value));
+        let (builds, _) = page.work_of_layout();
+        assert!(builds <= 1, "body {value:?}: {builds}");
+        page.assert_same_as_fresh(&format!("body text {value:?}"));
     }
 }

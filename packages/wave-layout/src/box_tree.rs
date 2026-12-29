@@ -506,6 +506,10 @@ pub struct BoxTree {
     auto_materialized: FxHashSet<NodeId>,
     /// Last rendered content size of the `auto` elements that were rendered.
     auto_sizes: FxHashMap<NodeId, (f32, f32)>,
+    /// Whether the builder lays out the content of closed `<details>` elements.
+    pub(crate) details_opened: bool,
+    /// Whether the last build left out the content of a closed `<details>` element.
+    pub(crate) skipped_details: bool,
     counters: splice::CounterUse,
     dropped: usize,
     root: Option<BoxId>,

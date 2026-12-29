@@ -469,19 +469,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     if has_inline_baseline(ctx, &items, &extra, style) {
         grow_columns_for_baselines(ctx, &mut items, &mut extra, style, space);
     }
-    let min_tracks = tracks(
-        style.grid_template_columns(),
-        col_auto_tracks,
-        size.cols,
-        co,
-        nc,
-        basis,
-        col_max_basis,
-        col_min_basis,
-        inherited.as_ref(),
-        gap,
-    );
-    let max_tracks = tracks(
+    let col_tracks = tracks(
         style.grid_template_columns(),
         col_auto_tracks,
         size.cols,
@@ -494,7 +482,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         gap,
     );
     let min = size_tracks(
-        min_tracks,
+        col_tracks.clone(),
         ItemSet {
             items: &items,
             extra: &extra,
@@ -506,7 +494,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         style.justify_content(),
     );
     let max = size_tracks(
-        max_tracks,
+        col_tracks,
         ItemSet {
             items: &items,
             extra: &extra,

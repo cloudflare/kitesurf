@@ -117,6 +117,42 @@ fn built_tree_drops_computed_style_addresses() {
     assert_eq!(tree.style_id_for_computed(key), None);
 }
 
+fn sync_after_attr_change(html: &str, id: &str, name: &str, value: &str) -> Option<Vec<BoxId>> {
+    let mut doc = parse_resolved(html);
+    let mut tree = build_box_tree(&doc);
+    doc.clear_all_layout_dirty();
+    let node = find_by_id(&doc, id);
+    assert!(doc.set_attr(
+        node,
+        LocalName::from(name),
+        wave_dom::element::NamespaceId::None,
+        None,
+        value
+    ));
+    doc.resolve_styles();
+    doc.mark_node_dirty(node, true, true);
+    sync_dirty_styles(&mut tree, &doc)
+}
+
+#[test]
+fn sync_dirty_outline_change_keeps_anonymous_block() {
+    let html = "<div id=\"host\"><p>block</p>text</div>";
+    assert!(sync_after_attr_change(html, "host", "style", "outline:2px solid").is_some());
+}
+
+#[test]
+fn sync_dirty_inherited_box_style_change_refuses_anonymous_block() {
+    let html = "<div id=\"host\"><p>block</p>text</div>";
+    assert!(sync_after_attr_change(html, "host", "style", "font-size:30px").is_none());
+}
+
+#[test]
+fn sync_dirty_pseudo_style_change_refuses_pseudo_box() {
+    let html = "<style>#host::before{content:\"B\"} \
+                #host[data-x]::before{font-size:30px}</style><div id=\"host\">x</div>";
+    assert!(sync_after_attr_change(html, "host", "data-x", "").is_none());
+}
+
 #[test]
 fn mixed_block_and_inline_children_get_anonymous_block_wrappers() {
     let doc = parse_resolved(
@@ -165,6 +201,26 @@ fn display_none_omits_subtree_and_contents_hoists_children() {
     assert_eq!(child_kinds(&tree, wrapper), [BoxKind::Inline]);
 }
 
+fn build_opened_details(doc: &Document) -> BoxTree {
+    build_box_tree_with_skips(
+        doc,
+        None,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        true,
+    )
+}
+
+fn laid_out_with_details(html: &str, opened: bool) -> (Document, crate::LayoutEngine) {
+    let doc = parse_resolved(html);
+    let mut text = wave_text::TextContext::new();
+    let mut engine = crate::LayoutEngine::new();
+    engine.details_opened = opened;
+    engine.layout_document(&doc, &mut text);
+    (doc, engine)
+}
+
 #[test]
 fn closed_details_keeps_content_boxes_in_a_hidden_wrapper() {
     let doc = parse_resolved(
@@ -176,7 +232,7 @@ fn closed_details_keeps_content_boxes_in_a_hidden_wrapper() {
              <details id=\"open\" open><div style=\"display:contents\">\
              <span id=\"shown\">shown</span></div></details>",
     );
-    let tree = build_box_tree(&doc);
+    let tree = build_opened_details(&doc);
     let subtree_text = |id: &str| {
         let mut text = String::new();
         let mut stack = vec![box_for(&tree, &doc, id)];
@@ -1060,6 +1116,111 @@ fn a_closed_details_still_hides_its_content() {
     assert!(tree
         .children(closed)
         .any(|id| tree.style(id).is_some_and(|style| style.skips_contents())));
+}
+
+/// A closed `<details>` with 200 paragraphs builds far fewer boxes than an open one, and the
+/// block after it starts right after the summary, as it did when its content was laid out.
+#[test]
+fn closed_details_skips_its_content_and_keeps_the_next_block_place() {
+    let paragraphs = "<p>para</p>".repeat(200);
+    let page = |open: &str| {
+        format!(
+            "<style>body{{margin:0}} summary{{height:10px}} #after{{height:5px}}</style>\
+             <details id='d'{open}><summary>s</summary>{paragraphs}</details><div id='after'></div>"
+        )
+    };
+    let boxes = |open: &str| build_box_tree(&parse_resolved(&page(open))).len();
+    assert!(boxes("") + 100 < boxes(" open"));
+    let (doc, engine) = laid_out_with_details(&page(""), false);
+    let after = find_by_id(&doc, "after");
+    let y = engine.bounding_client_rect(after).expect("after").y;
+    assert_eq!(y, 10.0, "the block after the closed details");
+}
+
+/// A geometry read of a paragraph in a closed `<details>` gives the size it has when the
+/// content was built from the start, and a second read in another closed `<details>` builds no
+/// boxes.
+#[test]
+fn a_geometry_read_of_closed_details_content_opens_every_details_once() {
+    let html = "<!doctype html><style>body{margin:0} p{margin:0;height:20px}</style>\
+        <details><summary>s1</summary><p id='p1'>one</p></details>\
+        <details><summary>s2</summary><p id='p2'>two</p></details>";
+    let (fresh_doc, fresh) = laid_out_with_details(html, true);
+    let want = |id: &str| fresh.bounding_client_rect(find_by_id(&fresh_doc, id));
+    let (mut doc, mut text, mut engine) = crate::tests::incremental_layout(html);
+    let (p1, p2) = (find_by_id(&doc, "p1"), find_by_id(&doc, "p2"));
+    assert_eq!(
+        engine.bounding_client_rect(p1),
+        None,
+        "no box before the read"
+    );
+    assert!(engine.ensure_skipped_descendant_laid_out(&mut doc, &mut text, p1));
+    assert_eq!(engine.bounding_client_rect(p1), want("p1"));
+    let builds = TREE_BUILDS.with(std::cell::Cell::get);
+    assert!(!engine.ensure_skipped_descendant_laid_out(&mut doc, &mut text, p2));
+    assert_eq!(TREE_BUILDS.with(std::cell::Cell::get), builds);
+    assert_eq!(engine.bounding_client_rect(p2), want("p2"));
+}
+
+/// The first summary of a closed `<details>` is laid out without opening its content.
+#[test]
+fn the_first_summary_of_a_closed_details_lays_out_without_opening() {
+    let html = "<!doctype html><style>body{margin:0} summary{height:12px}</style>\
+        <details><summary id='s'>s</summary><p>body</p></details>";
+    let (mut doc, mut text, mut engine) = crate::tests::incremental_layout(html);
+    let summary = find_by_id(&doc, "s");
+    assert_eq!(
+        engine
+            .bounding_client_rect(summary)
+            .expect("summary")
+            .height,
+        12.0
+    );
+    assert!(!engine.ensure_skipped_descendant_laid_out(&mut doc, &mut text, summary));
+    assert!(!engine.details_opened);
+}
+
+/// Controls: an open `<details>` builds its content, opening the attribute shows it after the
+/// next layout, and one in a flex container with `gap` leaves the item after it in place.
+#[test]
+fn closed_details_controls_match_the_old_behavior() {
+    let open = parse_resolved("<details open><summary>s</summary><p id='p'>x</p></details>");
+    assert!(find_box(&build_box_tree(&open), find_by_id(&open, "p")).is_some());
+    let closed = parse_resolved("<details><summary>s</summary><p id='p'>x</p></details>");
+    assert!(find_box(&build_box_tree(&closed), find_by_id(&closed, "p")).is_none());
+    let html = "<!doctype html><style>body{margin:0} p{margin:0;height:20px}</style>\
+        <details id='d'><summary>s</summary><p id='p'>x</p></details>";
+    let (mut doc, mut text, mut engine) = crate::tests::incremental_layout(html);
+    let p = find_by_id(&doc, "p");
+    assert_eq!(engine.bounding_client_rect(p), None);
+    let open = markup5ever::LocalName::from("open");
+    let details = find_by_id(&doc, "d");
+    assert!(doc.set_attr(
+        details,
+        open,
+        wave_dom::element::NamespaceId::None,
+        None,
+        ""
+    ));
+    doc.resolve_styles();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    assert_eq!(engine.bounding_client_rect(p).expect("opened").height, 20.0);
+    let flex = |open: &str| {
+        format!(
+            "<style>body{{margin:0}} summary{{height:10px}} #after{{width:5px;height:5px}}</style>\
+             <div style='display:flex;gap:10px'><details{open}><summary>s</summary>\
+             <p style='height:30px'>x</p></details><span id='after'></span></div>"
+        )
+    };
+    let place = |opened: bool| {
+        let (doc, engine) = laid_out_with_details(&flex(""), opened);
+        engine.bounding_client_rect(find_by_id(&doc, "after"))
+    };
+    assert_eq!(
+        place(false),
+        place(true),
+        "the item after the closed details"
+    );
 }
 
 #[test]

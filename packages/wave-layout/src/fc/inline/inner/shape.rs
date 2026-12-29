@@ -327,13 +327,8 @@ fn joinable_text(boxes: &BoxTree, s: &InlineScratch, ri: usize) -> Option<RawTex
     (next.start as usize == end && shapes_alike(style(own), style(next))).then_some(next)
 }
 fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
-    let plain = |s: &BoxStyle| {
-        !(s.text_transform_uppercase()
-            || s.text_transform_lowercase()
-            || s.text_transform_capitalize())
-    };
-    plain(a)
-        && plain(b)
+    !has_case_transform(a)
+        && !has_case_transform(b)
         && a.font_size.to_bits() == b.font_size.to_bits()
         && a.font_style == b.font_style
         && a.letter_spacing().to_bits() == b.letter_spacing().to_bits()
@@ -1118,7 +1113,16 @@ fn set_tab_space(parts: &mut [Part], index: usize) {
         }
     }
 }
+#[inline]
+fn has_case_transform(style: &BoxStyle) -> bool {
+    style.text_transform_uppercase()
+        || style.text_transform_lowercase()
+        || style.text_transform_capitalize()
+}
 fn previous_is_word_boundary(input: &ShapeInput<'_, '_>, start: usize) -> bool {
+    if !has_case_transform(input.style) {
+        return false;
+    }
     let bytes = input.source.as_bytes();
     if start > bytes.len() {
         return !input.continues_word;
@@ -1139,13 +1143,16 @@ fn transform_text_for_style(
     style: &BoxStyle,
     word_start: bool,
 ) -> Option<(String, Option<Vec<(u32, u32)>>)> {
-    let uppercase = style.text_transform_uppercase();
-    let lowercase = style.text_transform_lowercase();
-    let capitalize = style.text_transform_capitalize();
-    if !uppercase && !lowercase && !capitalize {
+    if !has_case_transform(style) {
         return None;
     }
-    transform_text_cold(text, uppercase, lowercase, capitalize, word_start)
+    transform_text_cold(
+        text,
+        style.text_transform_uppercase(),
+        style.text_transform_lowercase(),
+        style.text_transform_capitalize(),
+        word_start,
+    )
 }
 #[cold]
 #[inline(never)]

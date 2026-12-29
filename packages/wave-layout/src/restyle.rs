@@ -61,7 +61,7 @@ pub(crate) fn is_same_style(a: &BoxStyle, b: &BoxStyle) -> bool {
 pub(crate) struct LayoutInputs {
     viewport: (f32, f32),
     is_quirky: bool,
-    is_terminal: bool,
+    pub(crate) is_terminal: bool,
     style_epoch: u32,
     font_generation: u32,
     round_grid: Option<(f32, f32)>,
@@ -83,7 +83,7 @@ impl LayoutEngine {
             viewport: (viewport.width, viewport.height),
             is_quirky: doc.quirks_mode() == style::context::QuirksMode::Quirks,
             is_terminal: doc.is_terminal_mode(),
-            style_epoch: doc.style_epoch(),
+            style_epoch: doc.layout_style_epoch(),
             font_generation: text.fonts.generation(),
             round_grid: self.round_grid,
             inline_keep_extent: self.inline_keep_extent,

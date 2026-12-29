@@ -68,8 +68,7 @@ impl FragmentTree {
     /// The sizes of an inline root that needs no shaping to be laid out again.
     pub(crate) fn inline_size_of(&self, id: FragmentId) -> Option<InlineSize> {
         let fragment = *self.get(id)?;
-        if fragment.is_freed_block() || fragment.node_id.is_none() || fragment.first_child.is_some()
-        {
+        if fragment.is_freed_block() || fragment.first_child.is_some() {
             return None;
         }
         let FragmentPayload::EvictedInline { line_count } = fragment.payload() else {
@@ -86,6 +85,7 @@ impl FragmentTree {
         Some(InlineSize {
             box_id: fragment.box_id,
             line_count,
+            text_count: fragment.evicted_text_count(),
             height: fragment.border_rect.height,
             first_baseline: fragment.first_baseline().unwrap_or(f32::NAN),
             last_baseline: fragment.last_baseline().unwrap_or(f32::NAN),

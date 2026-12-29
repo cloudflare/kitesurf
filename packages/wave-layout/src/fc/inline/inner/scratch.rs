@@ -354,10 +354,14 @@ impl InlineScratch {
     // A collapsed piece adds nothing to the buffer, so the next one starts at the same offset.
     // The later piece is then the one that has the text.
     pub(super) fn text_piece(&self, node: Option<NodeId>, start: u32) -> Option<&TextPiece> {
-        self.text_pieces
+        let end = self
+            .text_pieces
+            .partition_point(|piece| piece.start <= start);
+        self.text_pieces[..end]
             .iter()
             .rev()
-            .find(|piece| piece.start == start && Some(piece.node) == node)
+            .take_while(|piece| piece.start == start)
+            .find(|piece| Some(piece.node) == node)
     }
     pub(super) fn source_offset(&self, start: u32) -> u32 {
         let index = self

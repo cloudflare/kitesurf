@@ -8,6 +8,7 @@ use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
 use crate::band::{BandFrame, FrameWalk};
+use crate::bits::DenseBits;
 use crate::context::ConstraintSpace;
 use crate::fragment::Fragment;
 use crate::round_grid;
@@ -137,8 +138,15 @@ impl LayoutEngine {
         if self.fragments.freed_blocks.is_empty() {
             return false;
         }
+        // Few boxes hold a freed block, so the walk goes only to those.
+        let mut on_path = DenseBits::default();
+        for &id in self.fragments.freed_blocks.keys() {
+            on_path.insert(id.index());
+            self.mark_ancestors(id, &mut on_path);
+        }
         struct NearFreed<'a> {
             engine: &'a LayoutEngine,
+            on_path: DenseBits,
             near: Vec<FragmentId>,
         }
         impl FrameWalk for NearFreed<'_> {
@@ -161,12 +169,13 @@ impl LayoutEngine {
                 true
             }
 
-            fn descend(&mut self, _: FragmentId) -> bool {
-                true
+            fn descend(&mut self, id: FragmentId) -> bool {
+                self.on_path.contains(id.index())
             }
         }
         let mut walk = NearFreed {
             engine: self,
+            on_path,
             near: Vec::new(),
         };
         self.visit_frames_where(&mut walk);
@@ -212,6 +221,7 @@ impl LayoutEngine {
         let band = space.keep_inline_band;
         space.keep_inline_band = (band.0.min(abs_y - reach), band.1.max(abs_y + reach));
         let before = self.fragments.mark();
+        let text_before = self.fragments.text_bytes();
         let (new_id, is_complete) = self.lay_out_with_sizes(doc, text, box_id, &space, &mut sizes);
         if !is_complete || self.fragments.get(new_id).is_none() {
             self.fragments.rollback(before);
@@ -232,6 +242,8 @@ impl LayoutEngine {
             self.fragments.get(new_id).and_then(Fragment::last_baseline),
             record.last_baseline
         );
+        let thawed = self.fragments.text_bytes().saturating_sub(text_before);
+        self.largest_thaw = self.largest_thaw.max(thawed);
         self.fragments.put_freed_inline_sizes(block, sizes);
         self.fragments.remove_freed_block(block);
         self.fragments.replace_fragment_content(block, new_id);

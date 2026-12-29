@@ -965,6 +965,18 @@ pub(super) fn collect_line_oofs(
     oof_before.reserve(count);
     let mut used = plan.indent;
     let mut before = None;
+    let trailing_from = if trims {
+        trailing_only_from(
+            items,
+            parts_pool,
+            atomics_pool,
+            edges_pool,
+            plan.start,
+            plan.end,
+        )
+    } else {
+        plan.end + 1
+    };
     for i in plan.start..plan.end {
         match items.get(i).copied() {
             Some(Item::Oof(..) | Item::OofBlock(..)) => {
@@ -975,15 +987,7 @@ pub(super) fn collect_line_oofs(
             Some(item) => {
                 // The space at the end of a line has no width, so a box behind it is where the text
                 // ends. Every other space is as wide as justification makes it.
-                let ends_line = trims
-                    && trailing_only_items(
-                        items,
-                        parts_pool,
-                        atomics_pool,
-                        edges_pool,
-                        i + 1,
-                        plan.end,
-                    );
+                let ends_line = i + 1 >= trailing_from;
                 let hidden = if ends_line { item.trailing() } else { 0.0 };
                 let extra = if share > 0.0 {
                     share * justify::count_in_text(gaps, i) as f32
@@ -1156,31 +1160,49 @@ fn trim_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, vertical: bool)
         }
     }
 }
+fn is_trailing_only(
+    item: Option<&Item>,
+    pool: &[Part],
+    atomics: &[Atomic],
+    edges: &[Edge],
+) -> bool {
+    match item {
+        Some(
+            Item::Edge(_)
+            | Item::Oof(..)
+            | Item::OofBlock(..)
+            | Item::PendingFloat(..)
+            | Item::Float(_),
+        ) => true,
+        Some(item) if item.is_bidi_marker(pool) || item.is_break_chance() => true,
+        Some(item) => item.keeps_trailing(item.width(0.0, pool, atomics, edges)),
+        None => false,
+    }
+}
 #[inline]
 pub(super) fn trailing_only_items(
     items: &[Item],
     pool: &[Part],
     atomics: &[Atomic],
     edges: &[Edge],
-    mut index: usize,
+    index: usize,
     end: usize,
 ) -> bool {
-    while index < end {
-        match items.get(index) {
-            Some(
-                Item::Edge(_)
-                | Item::Oof(..)
-                | Item::OofBlock(..)
-                | Item::PendingFloat(..)
-                | Item::Float(_),
-            ) => {}
-            Some(item) if item.is_bidi_marker(pool) || item.is_break_chance() => {}
-            Some(item) if item.keeps_trailing(item.width(0.0, pool, atomics, edges)) => {}
-            _ => return false,
-        }
-        index += 1;
+    (index..end).all(|j| is_trailing_only(items.get(j), pool, atomics, edges))
+}
+fn trailing_only_from(
+    items: &[Item],
+    pool: &[Part],
+    atomics: &[Atomic],
+    edges: &[Edge],
+    start: usize,
+    end: usize,
+) -> usize {
+    let mut from = end;
+    while from > start && is_trailing_only(items.get(from - 1), pool, atomics, edges) {
+        from -= 1;
     }
-    true
+    from
 }
 /// `trims`: spaces at the end of the line lose their width. Preserved ones keep it and hang.
 /// Each of the gaps in the text takes `share` when the line is justified.
@@ -1197,6 +1219,11 @@ pub(super) fn build_visuals(
 ) {
     out.clear();
     let mut logical = plan.indent;
+    let trailing_from = if trims {
+        trailing_only_from(items, pool, atomics, edges, plan.start, plan.end)
+    } else {
+        plan.end + 1
+    };
     for i in plan.start..plan.end {
         match items.get(i) {
             Some(Item::Text(text)) => {
@@ -1211,10 +1238,8 @@ pub(super) fn build_visuals(
                     {
                         continue;
                     }
-                    let trim_trailing = trims
-                        && trailing_only_items(items, pool, atomics, edges, i + 1, plan.end)
-                        && plan.trailing > 0.0
-                        && part.trailing_width > 0.0;
+                    let trim_trailing =
+                        i + 1 >= trailing_from && plan.trailing > 0.0 && part.trailing_width > 0.0;
                     let trimmed = if trim_trailing {
                         part.trailing_width
                     } else {

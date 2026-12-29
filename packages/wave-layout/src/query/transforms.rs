@@ -145,10 +145,10 @@ pub(crate) fn fragment_to_viewport(
     fragment_to_viewport_inner(tree, frag_id, scroll, true)
 }
 
-/// A fragment-to-viewport transform: affine, or projective with whether a perspective step ran.
+/// A fragment-to-viewport transform: affine, or projective when a perspective step ran.
 enum ViewportTransform {
     Affine(Mat),
-    Projective([f32; 16], bool),
+    Projective([f32; 16]),
 }
 
 /// Walk from `frag_id` to the root, composing transforms, sticky shifts and scroll offsets.
@@ -184,12 +184,10 @@ fn viewport_walk(
                 matrix = mul_mat4(&step, &matrix);
             } else if let Some(transform) = tree.transform(id) {
                 let origin = tree.transform_origin_pct(id);
-                let step = mat4_from_affine(transform_about(
-                    transform,
-                    rect.width * origin[0],
-                    rect.height * origin[1],
-                ));
-                matrix = mul_mat4(&step, &matrix);
+                let step =
+                    transform_about(transform, rect.width * origin[0], rect.height * origin[1]);
+                matrix = mul_mat4(&mat4_from_affine(step), &matrix);
+                affine = mat_mul(step, affine);
             }
         } else if let Some(transform) = tree.transform(id) {
             let origin = tree.transform_origin_pct(id);
@@ -208,9 +206,8 @@ fn viewport_walk(
         let y = fragment.border_rect.y + shift.y;
         if projective {
             matrix = mul_mat4(&translate_mat4(x, y, 0.0), &matrix);
-        } else {
-            affine = mat_mul(mat_translate(x, y), affine);
         }
+        affine = mat_mul(mat_translate(x, y), affine);
         let mut scroll_step = |scroll_id: FragmentId| {
             let Some(scroll) = scroll else {
                 return;
@@ -218,9 +215,8 @@ fn viewport_walk(
             let offset = scroll.get(scroll_id);
             if projective {
                 matrix = mul_mat4(&translate_mat4(-offset.x, -offset.y, 0.0), &matrix);
-            } else {
-                affine = mat_mul(mat_translate(-offset.x, -offset.y), affine);
             }
+            affine = mat_mul(mat_translate(-offset.x, -offset.y), affine);
         };
         if id == frag_id && tree.root() == Some(id) && !fixed_below {
             scroll_step(id);
@@ -233,8 +229,8 @@ fn viewport_walk(
             }
         }
     }
-    Some(if projective {
-        ViewportTransform::Projective(matrix, saw_perspective)
+    Some(if projective && saw_perspective {
+        ViewportTransform::Projective(matrix)
     } else {
         ViewportTransform::Affine(affine)
     })
@@ -248,7 +244,7 @@ fn fragment_to_viewport_inner(
 ) -> Option<Mat> {
     match viewport_walk(tree, frag_id, scroll, apply_sticky, false)? {
         ViewportTransform::Affine(m) => Some(m),
-        ViewportTransform::Projective(..) => None,
+        ViewportTransform::Projective(_) => None,
     }
 }
 
@@ -282,28 +278,10 @@ pub(super) fn fragment_to_viewport_for_rect(
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
 ) -> Option<RectTransform> {
-    if !tree.has_perspective() {
-        return Some(RectTransform::Affine(fragment_to_viewport(
-            tree, frag_id, scroll,
-        )?));
-    }
-    let (matrix, saw_perspective) = fragment_to_viewport_projective(tree, frag_id, scroll)?;
-    if !saw_perspective {
-        return Some(RectTransform::Affine(fragment_to_viewport(
-            tree, frag_id, scroll,
-        )?));
-    }
-    Some(RectTransform::Projective(matrix))
-}
-
-fn fragment_to_viewport_projective(
-    tree: &FragmentTree,
-    frag_id: FragmentId,
-    scroll: Option<&ScrollState>,
-) -> Option<([f32; 16], bool)> {
-    match viewport_walk(tree, frag_id, scroll, true, true)? {
-        ViewportTransform::Projective(m, saw_perspective) => Some((m, saw_perspective)),
-        ViewportTransform::Affine(_) => None,
+    let projective = tree.has_perspective();
+    match viewport_walk(tree, frag_id, scroll, true, projective)? {
+        ViewportTransform::Affine(matrix) => Some(RectTransform::Affine(matrix)),
+        ViewportTransform::Projective(matrix) => Some(RectTransform::Projective(matrix)),
     }
 }
 

@@ -285,8 +285,8 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
         return Some(Vec::new());
     };
     let mut updates: Vec<(BoxId, StyleId)> = Vec::new();
-    let mut stack = vec![(root, false, false)];
-    while let Some((id, ancestor_dirty, dirty_subtree)) = stack.pop() {
+    let mut stack = vec![(root, false, false, false)];
+    while let Some((id, ancestor_dirty, dirty_subtree, ancestor_restyled)) = stack.pop() {
         let Some(node) = tree.get(id) else {
             continue;
         };
@@ -297,6 +297,7 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
         let mut descend = node_id.is_none();
         let mut child_dirty = ancestor_dirty;
         let mut child_subtree = dirty_subtree;
+        let mut child_restyled = ancestor_restyled;
         if let Some(nid) = node_id {
             let dirty = doc.is_layout_dirty(nid);
             let dirty_desc = doc.has_dirty_layout_descendants(nid);
@@ -314,6 +315,7 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                 return None;
             }
             if restyled && kind == BoxKind::Text {
+                child_restyled |= dirty;
                 let base_id = flat_parent(doc, nid)
                     .and_then(|parent| computed_style_id(tree, doc, parent))
                     .or(parent_style);
@@ -341,6 +343,7 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                     return None;
                 }
                 let sid = computed_style_id(tree, doc, nid);
+                child_restyled |= sid != Some(style_id);
                 // Columns need boxes for inline content, which other blocks lay out directly.
                 let was_multicol = tree.style_by_id(style_id).is_multicol();
                 if sid.is_some_and(|sid| was_multicol != tree.style_by_id(sid).is_multicol()) {
@@ -348,7 +351,10 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                 }
                 updates.extend(sid.map(|sid| (id, sid)));
             }
-        } else if ancestor_dirty || (dirty_subtree && kind.is_anonymous_table_box()) {
+        } else if (ancestor_dirty
+            && (ancestor_restyled || !anonymous_takes_parent_style(tree, id, kind)))
+            || (dirty_subtree && kind.is_anonymous_table_box())
+        {
             return None;
         } else if tree
             .split_block_node(id)
@@ -361,11 +367,19 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
         if descend {
             stack.extend(
                 tree.children(id)
-                    .map(|child| (child, child_dirty, child_subtree)),
+                    .map(|child| (child, child_dirty, child_subtree, child_restyled)),
             );
         }
     }
     Some(tree.restyle_boxes(updates))
+}
+
+/// Whether an anonymous box is an inline wrapper whose style is the parent's with its own
+/// display. Pseudo boxes, table boxes and every other anonymous kind keep a rebuild.
+fn anonymous_takes_parent_style(tree: &BoxTree, id: BoxId, kind: BoxKind) -> bool {
+    kind == BoxKind::AnonymousBlock
+        && tree.split_block_node(id).is_none()
+        && tree.generating_pseudo(id).is_none()
 }
 
 /// Whether `node` is a select that has boxes inside or gets them. They follow from its style.

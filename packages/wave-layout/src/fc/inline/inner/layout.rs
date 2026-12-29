@@ -401,7 +401,6 @@ pub fn layout_inline(
             direction,
             inline,
             pb_inline,
-            pb_block,
             is_root_box,
             definite_block,
             establishes_bfc,
@@ -1099,11 +1098,14 @@ pub fn layout_inline(
         };
         ink = union_rect(ink, ink_parent);
     }
+    let mut text_count = 0;
     if !retain_lines {
         // No line names these texts, and an edit or a caret still has to find where they are.
+        let mut last = None;
         for index in 0..s.parts_pool.len() {
             if let Some(node) = s.parts_pool[index].node_id {
                 mark_seen(&mut s, node);
+                text_count += u32::from(last.replace(node) != Some(node));
             }
         }
     }
@@ -1165,6 +1167,9 @@ pub fn layout_inline(
             )
             .payload(payload),
     );
+    if let Some(fragment) = ctx.fragments.get_mut(fragment) {
+        fragment.set_evicted_text_count(text_count);
+    }
     // Text with lines can lose them later, once it is far from the screen. Who asks for all rows
     // needs the lines wherever they are, and so does text that a float narrows.
     let can_lose_lines = !needs_lines && space.keep_inline_band.0 > f32::NEG_INFINITY;

@@ -185,8 +185,7 @@ pub(super) fn calc_expr_parts(index: u32) -> (f32, f32) {
     .unwrap_or((0.0, 0.0))
 }
 
-fn calc_matches_line(sample: &impl Fn(f32) -> f32, px: f32, pct: f32, basis: f32) -> bool {
-    let actual = sample(basis);
+fn calc_matches_line(actual: f32, px: f32, pct: f32, basis: f32) -> bool {
     let predicted = px + pct * basis;
     let tolerance = 1.0e-3 * actual.abs().max(predicted.abs()).max(1.0);
     (actual - predicted).abs() <= tolerance || (actual - predicted.max(0.0)).abs() <= tolerance
@@ -263,16 +262,15 @@ pub(super) fn fit_length_pct(
     (px, pct): (f32, f32),
     intern: impl FnOnce() -> Option<u32>,
 ) -> LengthPct {
-    if [0.0, 1.0, 100.0, 1000.0, 1.0e6]
-        .into_iter()
-        .any(|basis| !sample(basis).is_finite())
-    {
-        return intern().map_or(LengthPct::Calc { px, pct }, LengthPct::CalcExpr);
+    let mut all_line = true;
+    for basis in [0.0, 1.0, 100.0, 1000.0, 1.0e6] {
+        let actual = sample(basis);
+        if !actual.is_finite() {
+            return intern().map_or(LengthPct::Calc { px, pct }, LengthPct::CalcExpr);
+        }
+        all_line &= calc_matches_line(actual, px, pct, basis);
     }
-    if [0.0, 1.0, 100.0, 1000.0, 1.0e6]
-        .into_iter()
-        .all(|basis| calc_matches_line(sample, px, pct, basis))
-    {
+    if all_line {
         return LengthPct::Calc { px, pct };
     }
     if let Some((const_px, pct, min)) = calc_fit_minmax(sample) {

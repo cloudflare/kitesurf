@@ -29,7 +29,6 @@ pub(super) struct ReplayInline<'a> {
     pub(super) direction: Direction,
     pub(super) inline: f32,
     pub(super) pb_inline: f32,
-    pub(super) pb_block: f32,
     pub(super) is_root_box: bool,
     pub(super) definite_block: Option<f32>,
     pub(super) establishes_bfc: bool,
@@ -51,15 +50,13 @@ pub(super) fn replay_inline(
         direction,
         inline,
         pb_inline,
-        pb_block,
         is_root_box,
         definite_block,
         establishes_bfc,
         edges,
     } = input;
     let record = crate::fc::text_sizes::lookup(&ctx.text_sizes, box_id)?;
-    if node_id.is_none()
-        || ctx.columns_depth > 0
+    if ctx.columns_depth > 0
         || ctx.column_trial.is_some()
         || mode.is_vertical()
         || style.writing_mode.is_vertical()
@@ -120,21 +117,19 @@ pub(super) fn replay_inline(
     if band.0 > own_band.0 + FIT_SLACK || band.1 < own_band.1 - FIT_SLACK {
         return None;
     }
-    let mut seen: SmallVec<[NodeId; 8]> = SmallVec::new();
+    let mut texts = ReplayTexts::default();
     let root = ctx.boxes.get(box_id).copied()?;
     if root.kind == BoxKind::Text {
-        let nid = root.node_id?;
-        if !has_text_content(ctx.box_text(box_id), style.white_space) {
-            return None;
-        }
-        seen.push(nid);
+        let is_blank = !has_text_content(ctx.box_text(box_id), style.white_space);
+        texts.push_text(root.node_id?, is_blank);
     } else if root.is_inline_dom_direct() {
         let root_space = ctx.boxes.style_by_id(root.style_id).white_space;
         let doc = ctx.doc?;
-        replay_dom_nodes(ctx, doc, node_id?, root_space, &mut seen)?;
+        replay_dom_nodes(ctx, doc, node_id?, root_space, &mut texts)?;
     } else {
-        replay_box_nodes(ctx, box_id, &mut seen)?;
+        replay_box_nodes(ctx, box_id, &mut texts)?;
     }
+    let seen = texts.into_seen(record.text_count)?;
     let mut rect = PhysicalRect {
         x: 0.0,
         y: 0.0,
@@ -191,6 +186,9 @@ pub(super) fn replay_inline(
                 line_count: record.line_count,
             }),
     );
+    if let Some(fragment) = ctx.fragments.get_mut(fragment) {
+        fragment.set_evicted_text_count(record.text_count);
+    }
     if space.keep_inline_band.0 > f32::NEG_INFINITY {
         ctx.fragments
             .keep_evicted_layout(fragment, space, border_block - edges.logical.block_end);
@@ -204,6 +202,41 @@ pub(super) fn replay_inline(
     Some(fragment)
 }
 
+/// The nodes of an inline root that is laid out from its sizes. A space between two elements can
+/// be a part of a line or collapse, and only the number of texts in the old layout tells which.
+#[derive(Default)]
+struct ReplayTexts {
+    seen: SmallVec<[NodeId; 8]>,
+    blank: SmallVec<[NodeId; 8]>,
+    shown: u32,
+}
+
+impl ReplayTexts {
+    fn push_text(&mut self, node: NodeId, is_blank: bool) {
+        if is_blank {
+            self.blank.push(node);
+            return;
+        }
+        self.seen.push(node);
+        self.shown += 1;
+    }
+
+    /// Every node that shows up in the text, or `None` if only some of the blank ones do.
+    fn into_seen(mut self, text_count: u32) -> Option<SmallVec<[NodeId; 8]>> {
+        if self.blank.is_empty() {
+            return Some(self.seen);
+        }
+        if text_count == 0 {
+            return None;
+        }
+        if text_count == self.shown + self.blank.len() as u32 {
+            self.seen.extend(self.blank);
+            return Some(self.seen);
+        }
+        (text_count == self.shown).then_some(self.seen)
+    }
+}
+
 fn has_text_content(text: &str, white_space: WhiteSpaceMode) -> bool {
     text.chars()
         .any(|c| !is_collapsible_space(c) && !is_bidi_control_char(c))
@@ -213,10 +246,9 @@ fn has_text_content(text: &str, white_space: WhiteSpaceMode) -> bool {
 fn replay_box_nodes(
     ctx: &mut LayoutCtx<'_>,
     box_id: BoxId,
-    seen: &mut SmallVec<[NodeId; 8]>,
+    texts: &mut ReplayTexts,
 ) -> Option<()> {
     let mut stack: SmallVec<[BoxId; 8]> = ctx.boxes.children(box_id).collect();
-    let (mut inline_pieces, mut brs): (bool, SmallVec<[NodeId; 4]>) = (false, SmallVec::new());
     while let Some(id) = stack.pop() {
         let node = ctx.boxes.get(id).copied()?;
         let style = ctx.boxes.style_by_id(node.style_id);
@@ -233,10 +265,8 @@ fn replay_box_nodes(
         match node.kind {
             BoxKind::Text => {
                 if let Some(nid) = node.node_id {
-                    if !has_text_content(ctx.box_text(id), style.white_space) {
-                        return None;
-                    }
-                    seen.push(nid);
+                    let is_blank = !has_text_content(ctx.box_text(id), style.white_space);
+                    texts.push_text(nid, is_blank);
                 }
             }
             BoxKind::Inline => {
@@ -250,7 +280,7 @@ fn replay_box_nodes(
                     return None;
                 }
                 if node.node_id.is_some_and(|n| is_element(ctx, Some(n), "br")) {
-                    brs.extend(node.node_id);
+                    texts.seen.extend(node.node_id);
                     continue;
                 }
                 if node
@@ -264,16 +294,12 @@ fn replay_box_nodes(
                     if inline_needs_stand_in(ctx, Some(nid), style, plain) {
                         return None;
                     }
-                    inline_pieces = true;
-                    seen.push(nid);
+                    texts.seen.push(nid);
                 }
                 stack.extend(ctx.boxes.children(id));
             }
             _ => return None,
         }
-    }
-    if inline_pieces {
-        seen.extend(brs);
     }
     Some(())
 }
@@ -283,7 +309,7 @@ fn replay_dom_nodes(
     doc: &wave_dom::Document,
     root: NodeId,
     white_space: WhiteSpaceMode,
-    seen: &mut SmallVec<[NodeId; 8]>,
+    texts: &mut ReplayTexts,
 ) -> Option<()> {
     let mut stack: SmallVec<[(NodeId, WhiteSpaceMode); 8]> = SmallVec::new();
     for_each_flat_child(doc, root, |child| stack.push((child, white_space)));
@@ -291,11 +317,9 @@ fn replay_dom_nodes(
         let links = doc.links(nid)?;
         match links.kind {
             NodeKind::Text => {
-                let Some(text) = doc.text(nid) else { continue };
-                if !has_text_content(text, white_space) {
-                    return None;
-                }
-                seen.push(nid);
+                let text = doc.text(nid).filter(|text| !text.is_empty());
+                let Some(text) = text else { continue };
+                texts.push_text(nid, !has_text_content(text, white_space));
             }
             NodeKind::Element => {
                 let el = doc.element(nid)?;
@@ -304,7 +328,7 @@ fn replay_dom_nodes(
                     continue;
                 }
                 if tag == "br" {
-                    seen.push(nid);
+                    texts.seen.push(nid);
                     continue;
                 }
                 let style = doc.with_computed_style(nid, extract_box_style)?;
@@ -323,7 +347,7 @@ fn replay_dom_nodes(
                 if inline_needs_stand_in(ctx, Some(nid), &style, plain) {
                     return None;
                 }
-                seen.push(nid);
+                texts.seen.push(nid);
                 for_each_flat_child(doc, nid, |child| stack.push((child, style.white_space)));
             }
             NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}

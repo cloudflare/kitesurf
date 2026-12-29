@@ -6,7 +6,7 @@
 
 use rustc_hash::FxHashSet;
 
-use crate::band::{BandFrame, CachedComplexWalk, EvictedWalk, NearSink};
+use crate::band::{BandFrame, CachedComplexWalk, EvictedWalk, FrameMotion, NearSink};
 use crate::bits::DenseBits;
 use crate::child_index::branchless_partition_point;
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree};
@@ -33,6 +33,15 @@ pub(super) struct SimpleEvicted {
     y: f32,
 }
 
+/// An evicted inline that a scroll other than the root's, or a transform, shows in other rows than
+/// those it has in the layout.
+#[derive(Clone, Copy, Debug)]
+struct DisplacedEvicted {
+    id: FragmentId,
+    y: f32,
+    row: f32,
+}
+
 /// Evicted inline fragments of the current tree, checked without a walk when only the root scroll
 /// changes. Frames that a sticky, transform or scrolled box moves are found by a pruned walk.
 #[derive(Debug, Default)]
@@ -55,7 +64,14 @@ pub(super) struct EvictedInlines {
     complex_ids: DenseBits,
     /// Complex fragments whose frame scrolls past the root's, so only a walk finds them.
     moving_ids: DenseBits,
+    /// Entries in boxes with a scroll of their own, which are in `simple` until one displaces them.
+    /// `scroll_state` is the scroll that both lists follow.
+    scrolled: DenseBits,
+    displaced: Vec<DisplacedEvicted>,
+    scroll_state: ScrollState,
     complex_subtrees: DenseBits,
+    /// Fragments with a transformed descendant, which a clipping box scrolls for.
+    pub(super) transformed: DenseBits,
 }
 
 /// Push an entry into one banded list, keeping whether it stays sorted.
@@ -107,13 +123,13 @@ pub(super) struct ReshapeCandidate {
 
 impl EvictedInlines {
     /// Record an evicted inline fragment and, for a frame that scrolls past the root's, the
-    /// ancestors to walk to it.
+    /// ancestors to walk to it. `y` is in the layout and `row` is where the root scrolls it.
     pub(super) fn insert_entry(
         &mut self,
         id: FragmentId,
-        y: f32,
+        (y, row): (f32, f32),
         is_complex: bool,
-        is_moving: bool,
+        motion: FrameMotion,
         fragments: &FragmentTree,
     ) {
         let is_partial = matches!(
@@ -121,18 +137,32 @@ impl EvictedInlines {
             Some(FragmentPayload::LineRange { .. })
         ) && fragments.evicted_layout(id).is_some()
             && fragments.partial_lines(id).is_some();
-        let entry = SimpleEvicted { id, y };
         if is_partial {
-            self.partials.push(entry);
+            self.partials.push(SimpleEvicted { id, y });
             return;
         }
         if is_complex {
             self.complex_ids.insert(id.index());
         }
-        if is_complex && is_moving {
-            self.insert_moving(id, fragments);
+        match motion {
+            FrameMotion::Still => {}
+            FrameMotion::Scrolled => {
+                self.scrolled.insert(id.index());
+            }
+            FrameMotion::Moving => {
+                self.insert_moving(id, fragments);
+                return;
+            }
+        }
+        self.place(id, y, row);
+    }
+
+    fn place(&mut self, id: FragmentId, y: f32, row: f32) {
+        if row != y {
+            self.displaced.push(DisplacedEvicted { id, y, row });
             return;
         }
+        let entry = SimpleEvicted { id, y };
         push_banded(&mut self.simple, &mut self.simple_unsorted, entry);
         self.band_valid = false;
     }
@@ -189,10 +219,14 @@ impl EvictedInlines {
         self.band_valid = false;
         self.partials
             .retain(|entry| !gone.contains(entry.id.index()));
+        self.displaced
+            .retain(|entry| !gone.contains(entry.id.index()));
         for &id in removed {
             self.complex_ids.remove(id.index());
             self.moving_ids.remove(id.index());
+            self.scrolled.remove(id.index());
         }
+        self.scroll_state.forget(removed);
     }
 
     /// Drop what a walk recorded, keeping the room `simple` and the bitsets grew for.
@@ -204,7 +238,11 @@ impl EvictedInlines {
         self.partials.clear();
         self.complex_ids.clear();
         self.moving_ids.clear();
+        self.scrolled.clear();
+        self.displaced.clear();
+        self.scroll_state = ScrollState::default();
         self.complex_subtrees.clear();
+        self.transformed.clear();
     }
 
     pub(super) fn shrink(&mut self) {
@@ -214,7 +252,10 @@ impl EvictedInlines {
         self.partials.shrink_to_fit();
         self.complex_ids.shrink();
         self.moving_ids.shrink();
+        self.scrolled.shrink();
+        self.displaced.shrink_to_fit();
         self.complex_subtrees.shrink();
+        self.transformed.shrink();
     }
 }
 
@@ -266,6 +307,7 @@ impl LayoutEngine {
         if !self.fragments.has_evicted() {
             return cache;
         }
+        cache.transformed = self.transformed_ancestors();
         let mut walk = EvictedWalk {
             engine: self,
             cache: &mut cache,
@@ -275,6 +317,7 @@ impl LayoutEngine {
             },
         };
         self.visit_frames_where(&mut walk);
+        cache.scroll_state = self.scroll.clone();
         cache
     }
 
@@ -304,6 +347,34 @@ impl LayoutEngine {
         }
     }
 
+    /// Move the entries in scrolled boxes to where they are now. The root's scroll moves none.
+    pub(super) fn follow_scroll(&self, cache: &mut EvictedInlines) {
+        let changed = self.scroll.changed_since(&cache.scroll_state);
+        if changed.is_empty() {
+            return;
+        }
+        cache.scroll_state = self.scroll.clone();
+        let root = self.fragments.root();
+        if cache.scrolled.is_empty() || changed.iter().all(|&id| Some(id) == root) {
+            return;
+        }
+        let mut moved: Vec<FragmentId> = cache.displaced.drain(..).map(|entry| entry.id).collect();
+        let scrolled = &cache.scrolled;
+        cache.simple.retain(|entry| {
+            let is_scrolled = scrolled.contains(entry.id.index());
+            if is_scrolled {
+                moved.push(entry.id);
+            }
+            !is_scrolled
+        });
+        cache.band_valid = false;
+        for id in moved {
+            if let Some((frame, _)) = self.frame_of(id) {
+                cache.place(id, frame.y, self.root_row(frame));
+            }
+        }
+    }
+
     /// Check the cached evicted fragments of a new view. Simple ones need no walk; the rest are
     /// found by a walk pruned to their ancestors.
     #[inline(never)]
@@ -317,6 +388,7 @@ impl LayoutEngine {
             return;
         };
         let root_scroll = self.scroll.get(root).y;
+        self.follow_scroll(cache);
         let root_band = self.root_frame().band;
         cache.simple_queries = cache.simple_queries.saturating_add(1);
         let use_bands =
@@ -346,24 +418,27 @@ impl LayoutEngine {
             root_band,
         };
         self.visit_banded(banded, cut_columns, candidates);
-        for entry in &cache.partials {
-            let Some(fragment) = self.fragments.get(entry.id) else {
+        // Kept rows are rows of the layout, so a displaced entry can be near in either place.
+        let is_displaced_near = |entry: &&DisplacedEvicted| {
+            self.fragments.get(entry.id).is_some_and(|fragment| {
+                let height = height_with_overflow(fragment, &self.fragments);
+                let scroll = root_scroll + (entry.y - entry.row);
+                self.is_near_at(entry.y, height, scroll, root_band)
+            })
+        };
+        let partials = cache.partials.iter().map(|entry| entry.id);
+        let displaced = cache.displaced.iter().filter(is_displaced_near);
+        for id in partials.chain(displaced.map(|entry| entry.id)) {
+            let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };
-            let Some((frame, complex)) = self.frame_of(entry.id) else {
+            let Some((frame, complex)) = self.frame_of(id) else {
                 continue;
             };
-            if !self.is_near_candidate(entry.id, fragment, frame) {
+            if !self.is_near_candidate(id, fragment, frame) {
                 continue;
             }
-            self.push_reshape_candidate(
-                entry.id,
-                fragment,
-                frame,
-                complex,
-                cut_columns,
-                candidates,
-            );
+            self.push_reshape_candidate(id, fragment, frame, complex, cut_columns, candidates);
         }
         if cache.moving_ids.is_empty() {
             return;
@@ -456,3 +531,6 @@ impl LayoutEngine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

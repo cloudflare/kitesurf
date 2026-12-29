@@ -578,6 +578,7 @@ impl Fragment {
 
     #[inline]
     pub fn set_payload(&mut self, payload: FragmentPayload) {
+        let text_count = self.evicted_text_count();
         self.flags &= !PAYLOAD_MASK;
         self.payload_a = 0;
         self.payload_b = 0;
@@ -590,6 +591,7 @@ impl Fragment {
             }
             FragmentPayload::EvictedInline { line_count } => {
                 self.payload_a = line_count;
+                self.payload_b = text_count;
                 PAYLOAD_EVICTED_INLINE
             }
             FragmentPayload::Sticky(index) => {
@@ -606,6 +608,22 @@ impl Fragment {
             }
         };
         self.flags |= kind << PAYLOAD_SHIFT;
+    }
+
+    /// How many texts are in text without lines, or 0 if that is not known.
+    #[inline]
+    pub(crate) fn evicted_text_count(&self) -> u32 {
+        match self.payload() {
+            FragmentPayload::EvictedInline { .. } => self.payload_b,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_evicted_text_count(&mut self, count: u32) {
+        if matches!(self.payload(), FragmentPayload::EvictedInline { .. }) {
+            self.payload_b = count;
+        }
     }
 
     #[inline]

@@ -20,6 +20,8 @@ const HEAD: &str = "<!doctype html><html><head><style>\
     .abs { position: absolute; top: 0; left: 0; width: 10px; height: 10px; }\
     #cnt { counter-reset: x 3; } #cnt span { counter-increment: x; }\
     #cnt p::before { content: counter(x); }\
+    #c { container-type: inline-size; width: 120px; }\
+    @container (min-width: 100px) { #c p { color: red; } }\
     </style></head><body>";
 
 const BODY: &str = "<div class='spacer'></div>\
@@ -86,12 +88,13 @@ impl Page {
         self.engine.fragments().is_freed_block(self.fragment(node))
     }
 
+    /// A block that was not freed can still have text without lines, and like for a script that
+    /// reads its rects, a text in an anonymous block needs those too.
     fn materialize(&mut self, node: NodeId) -> bool {
-        let Self { doc, text, engine } = self;
-        let changed = engine.ensure_block_materialized(doc, text, node);
-        // A block that was not freed can still have text without lines.
-        for id in engine.fragments().fragments_for_node(node).to_vec() {
-            engine.ensure_inline_shaped(doc, text, id);
+        let changed = self.materialize_block(node);
+        self.shape(node);
+        if let Some(text) = self.text_child(node) {
+            self.shape(text);
         }
         changed
     }
@@ -120,6 +123,28 @@ impl Page {
             if let (Some(text), Some(fresh_text)) = (text, fresh_text) {
                 assert_eq!(self.rects(text), fresh.rects(fresh_text), "{node:?}");
             }
+        }
+    }
+
+    fn settle_containers(&mut self) {
+        for _ in 0..8 {
+            let sizes: Vec<_> = self
+                .doc
+                .size_container_nodes()
+                .into_iter()
+                .filter_map(|node| {
+                    let tree = self.engine.fragments();
+                    let id = *tree.fragments_for_node(node).first()?;
+                    let rect = tree.get(id)?.content_rect(tree);
+                    Some((node, rect.width, rect.height))
+                })
+                .collect();
+            let changed = self.doc.set_container_sizes(&sizes);
+            if changed.is_empty() {
+                return;
+            }
+            self.doc.restyle_for_container_sizes(&changed);
+            self.relayout();
         }
     }
 
@@ -186,6 +211,49 @@ fn edits_inside_a_freed_block_match_a_fresh_layout() {
         .doc
         .set_attr(one, style, NamespaceId::None, None, "height:120px"));
     page.relayout();
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+}
+
+#[test]
+fn a_far_container_keeps_its_fragment_and_size() {
+    let paragraphs = "<p>line of text</p>".repeat(300);
+    let body = format!(
+        "<div id='top'>{paragraphs}</div>\
+         <section id='kept'>\
+         <div id='box'><div id='c'><p>inside</p><p>second</p></div><div><p>x</p><p>y</p></div></div>\
+         <div id='sib'><p>free</p><p>second</p></div></section>"
+    );
+    let mut page = Page::new(&body, true);
+    let container = page.node("c");
+    let holder = page.node("box");
+    let sib = page.node("sib");
+    assert!(!page.is_freed(container), "the container keeps its block");
+    assert!(
+        !page.is_freed(holder),
+        "the block holding it keeps its block"
+    );
+    assert!(page.is_freed(sib), "a block without a container is freed");
+    page.settle_containers();
+    let size = page.doc.container_size(container);
+    assert!(size.is_some(), "the container has a size");
+    let top = page.node("top");
+    let text = page
+        .doc
+        .query_selector(top, "p")
+        .expect("valid selector")
+        .and_then(|p| page.doc.links(p).and_then(|links| links.first_child()))
+        .expect("text");
+    assert!(page.doc.set_text(text, "edited line"));
+    page.relayout();
+    assert!(!page
+        .engine
+        .fragments()
+        .fragments_for_node(container)
+        .is_empty());
+    assert_eq!(page.doc.container_size(container), size);
+    assert!(!page.is_freed(holder));
+    assert!(page.is_freed(sib), "the plain sibling stays freed");
     page.materialize_all();
     page.assert_matches_fresh_layout();
 }
@@ -322,6 +390,25 @@ fn blocks_that_reads_laid_out_are_freed_again_and_read_the_same() {
     }
     page.materialize_all();
     page.assert_matches(&kept);
+}
+
+/// One block with more text than the budget stays while a script reads the nodes in it.
+#[test]
+fn reads_in_one_large_block_lay_it_out_once() {
+    let words = "lorem ipsum dolor sit amet ".repeat(40);
+    let rows = format!("<p>{words}</p>").repeat(1200);
+    let body = format!("<div class='spacer'></div><section id='far'>{rows}</section>");
+    let (mut page, kept) = (Page::new(&body, true), Page::new(&body, false));
+    let all = kept.engine.fragments().text_bytes();
+    assert!(all > 2 * crate::far_text::TEXT_BUDGET, "only {all} bytes");
+    assert!(page.is_freed(page.node("far")));
+    let mut layouts = 0;
+    for node in page.select("p").into_iter().step_by(40) {
+        page.engine.evict_far_text();
+        layouts += usize::from(page.materialize(node));
+        assert_eq!(page.rects(node), kept.rects(node), "{node:?}");
+    }
+    assert_eq!(layouts, 1);
 }
 
 #[test]
@@ -475,7 +562,8 @@ const FEATURE_STYLE: &str = "\
     .pad { padding: 2px 4px; border: 1px solid black; } .rel { position: relative; top: 2px; left: 3px; }\
     .sup { vertical-align: super; } .indent { text-indent: 14px; } .center { text-align: center; } .rtl { direction: rtl; }\
     .pre { white-space: pre; } .f { float: left; width: 30px; height: 30px; } .ib { display: inline-block; width: 24px; height: 18px; }\
-    ul { margin: 0; padding-left: 18px; } .first::first-letter { font-weight: bold; } .fl::first-line { font-weight: bold; }";
+    ul { margin: 0; padding-left: 18px; } .first::first-letter { font-weight: bold; } .fl::first-line { font-weight: bold; }\
+    .abs { position: absolute; top: 0; left: 0; }";
 
 fn feature_blocks() -> String {
     let w = "words that wrap over several lines of the paragraph ";
@@ -484,7 +572,12 @@ fn feature_blocks() -> String {
          <section><ul><li>one<ul><li>a</li><li>b</li></ul></li><li>two</li></ul></section><section><table><tr><td>a</td><td>b</td></tr></table></section><section><p>a <span class='ib'></span> <img width='12' height='12'> b</p><p>2</p></section><section><div class='f'></div><p>beside {w}</p></section>\
          <section><p><span class='pad'>padded {w}</span></p><p>2</p></section><section><p class='indent'>{w}{w}</p><p>2</p></section><section><p class='first'>first {w}</p><p>2</p></section><section><p class='fl'>fl {w}</p><p>2</p></section>\
          <section><p class='rtl'>שלום עולם {w}</p><p>2</p></section><section><p>a <span class='rel'>rel</span> b {w}</p><p>2</p></section><section><p>a <span class='sup'>sup</span> b {w}</p><p>2</p></section><section><p><ruby>kan<rt>kan</rt></ruby> {w}</p><p>2</p></section>\
-         <section><p class='pre'>pre  text\n  spaces</p><p>2</p></section><section><p class='center'>{w}{w}</p><p>2</p></section>"
+         <section><p class='pre'>pre  text\n  spaces</p><p>2</p></section><section><p class='center'>{w}{w}</p><p>2</p></section>\
+         <section>loose {w}<a href='#'>link</a> <b>b</b><p>block</p> tail {w}</section><section class='rel'>a <i class='abs'>abs</i> {w}<p>2</p></section>\
+         <section style='display:flex'>item {w}<p>2</p></section><section class='indent center'>{w}{w}<p>2</p><br>{w}</section>\
+         <section style='overflow:hidden;height:30px'>cut {w}{w}<p>2</p></section><section class='first'>first {w}<p>2</p></section>\
+         <section><div class='f'></div>beside {w}<p>2</p></section><section style='columns:2'>col {w}<p>2</p></section>\
+         <section><p><a>a</a> <b>b</b> <i>c</i></p><p><a>a </a> <b>b</b> <i>c</i></p><p><a>a</a> <br> <b>b</b> </p></section>"
     )
 }
 
@@ -508,7 +601,10 @@ impl Page {
 
     fn shape(&mut self, node: NodeId) {
         let Self { doc, text, engine } = self;
-        for id in engine.fragments().fragments_for_node(node).to_vec() {
+        let tree = engine.fragments();
+        let own = tree.fragments_for_node(node).iter().copied();
+        let ids: Vec<_> = own.chain(tree.inline_fragments_for_node(node)).collect();
+        for id in ids {
             engine.ensure_inline_shaped(doc, text, id);
         }
     }
@@ -578,11 +674,16 @@ fn replayed_far_blocks_match_an_engine_that_never_frees() {
 fn a_rect_read_in_a_far_block_shapes_no_text_that_its_records_cover() {
     let body = "<div class='spacer'></div>\
         <section id='plain'><p>one two three four five six seven eight nine ten</p><p>two</p></section>\
+        <section id='mixed'>loose text <a href='#'>link</a> more<p>block</p>tail text</section>\
         <section id='atomic'><p>a <span style='display:inline-block;width:20px;height:20px'></span> b</p>\
-        <p>two</p></section>";
+        <p>two</p></section>\
+        <section id='spaced'><p><a>one</a> <b>two</b> <i>three</i></p><p>two</p></section>\
+        <section id='partly'><p><a>one </a> <b>two</b> <i>three</i></p><p>two</p></section>";
     let mut page = build("", body, true, true);
     let (plain, atomic) = (page.node("plain"), page.node("atomic"));
+    let mixed = page.node("mixed");
     assert!(page.is_freed(plain) && page.is_freed(atomic), "freed");
+    assert!(page.is_freed(mixed), "freed");
     let reads = |page: &mut Page, selector: &str| {
         let p = page.select(selector)[0];
         reset_render_line_calls();
@@ -591,7 +692,30 @@ fn a_rect_read_in_a_far_block_shapes_no_text_that_its_records_cover() {
         render_line_calls()
     };
     assert_eq!(reads(&mut page, "#plain p"), 0, "the records cover it");
+    assert_eq!(reads(&mut page, "#mixed p"), 0, "and anonymous blocks");
     assert!(reads(&mut page, "#atomic p") > 0, "an atomic inline shapes");
+    let is_spaced_freed = page.is_freed(page.node("spaced")) && page.is_freed(page.node("partly"));
+    assert!(is_spaced_freed, "freed");
+    assert_eq!(reads(&mut page, "#spaced p"), 0, "spaces between elements");
+    assert!(reads(&mut page, "#partly p") > 0, "one space is gone");
+}
+
+#[test]
+fn a_space_between_elements_is_found_after_its_block_was_laid_out_from_its_sizes() {
+    let body = "<div class='spacer'></div>\
+        <section><p><a>one</a> <b>two</b> <i>three</i></p><p>two</p></section>";
+    let mut page = build("", body, true, true);
+    let mut kept = build("", body, true, false);
+    let (p, kept_p) = (page.select("p")[0], kept.select("p")[0]);
+    assert!(page.materialize_block(p), "freed before");
+    let pairs = page.doc.children(p).into_iter();
+    for (node, kept_node) in pairs.zip(kept.doc.children(kept_p)) {
+        page.shape(node);
+        kept.shape(kept_node);
+        let found = page.engine.client_rects(node);
+        assert_eq!(found, kept.engine.client_rects(kept_node), "{node:?}");
+        assert_eq!(found.len(), 1, "{node:?}");
+    }
 }
 
 #[test]

@@ -469,6 +469,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let mut scratch = ctx.take_flex_scratch();
     let FlexScratch { child_ids, items, lines } = &mut scratch;
     let mut oof_entries: Vec<(usize, BoxId)> = Vec::new();
+    let mut any_order = false;
     for child in boxes.children(box_id) {
         let Some(node) = boxes.get(child) else { continue };
         let child_style = boxes.style_by_id(node.style_id);
@@ -476,11 +477,16 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let index = ctx.oof_candidates.len();
             ctx.oof_candidates.push(OofCandidate::new(child, OofStaticPosition::default(), child_style.position == PositionKind::Fixed));
             oof_entries.push((index, child));
-        } else { child_ids.push(child); }
+        } else {
+            any_order |= child_style.order() != 0;
+            child_ids.push(child);
+        }
     }
-    sort_keyed(child_ids, &mut |&id| {
-        (ordered_i32(boxes.style(id).map_or(0, |s| s.order())), 0)
-    });
+    if any_order {
+        sort_keyed(child_ids, &mut |&id| {
+            (ordered_i32(boxes.style(id).map_or(0, |s| s.order())), 0)
+        });
+    }
     items.reserve(child_ids.len());
     let mut running_col_y = 0.0f32;
     for child in child_ids.iter().copied() { resolve_item(ctx, child, &cfg, &mut running_col_y, items); }

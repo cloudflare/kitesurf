@@ -80,11 +80,13 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
         &FxHashSet::default(),
         &FxHashMap::default(),
         &FxHashSet::default(),
+        false,
     )
 }
 
 /// Build a CSS box tree, skipping the contents of the `auto` elements in `auto_skipped`. The
-/// elements in `auto_materialized` keep their children, which a geometry read measured.
+/// elements in `auto_materialized` keep their children, which a geometry read measured. Closed
+/// `<details>` content is built only when `details_opened` is true.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn build_box_tree_with_skips(
     doc: &Document,
@@ -92,6 +94,7 @@ pub fn build_box_tree_with_skips(
     auto_skipped: &FxHashSet<NodeId>,
     auto_sizes: &FxHashMap<NodeId, (f32, f32)>,
     auto_materialized: &FxHashSet<NodeId>,
+    details_opened: bool,
 ) -> BoxTree {
     #[cfg(test)]
     TREE_BUILDS.with(|count| count.set(count.get() + 1));
@@ -99,6 +102,7 @@ pub fn build_box_tree_with_skips(
     tree.set_auto_skipped(auto_skipped.clone());
     tree.set_auto_materialized(auto_materialized.clone());
     tree.set_auto_sizes(auto_sizes.clone());
+    tree.details_opened = details_opened;
     let root_style = tree.push_style(BoxStyle {
         display: DisplayMode::Block,
         ..BoxStyle::default()
@@ -432,6 +436,14 @@ impl Builder<'_> {
             self.push_default_summary(node, style);
         }
         if is_closed_details(doc, node) {
+            if !light_children(doc, node).any(|child| Some(child) != summary) {
+                return;
+            }
+            if !self.tree.details_opened {
+                self.tree.skipped_details = true;
+                self.skip_children(self.child_stack.len(), style);
+                return;
+            }
             let mark = self.child_stack.len();
             for child in light_children(doc, node).filter(|&child| Some(child) != summary) {
                 self.build_node(child, style, kind);
@@ -1328,6 +1340,22 @@ fn is_editing_host(doc: &Document, node: NodeId) -> bool {
 pub(crate) fn is_closed_details(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
         .is_some_and(|el| closed_details_name(doc, node, el, doc.tag_name(el)))
+}
+
+/// Whether `node` is in the content of a closed `<details>`, outside its summary.
+pub(crate) fn in_closed_details_content(doc: &Document, node: NodeId) -> bool {
+    let is_summary = |id: NodeId| doc.html_tag(id).is_some_and(|tag| &**tag == "summary");
+    let mut child = node;
+    let mut cur = doc.links(node).and_then(|l| l.parent);
+    while let Some(id) = cur {
+        let first_summary = light_children(doc, id).find(|&c| is_summary(c));
+        if is_closed_details(doc, id) && (!is_summary(child) || first_summary != Some(child)) {
+            return true;
+        }
+        child = id;
+        cur = doc.links(id).and_then(|l| l.parent);
+    }
+    false
 }
 
 /// Whether `el` is a `<details>` without the `open` attribute, given its tag name.

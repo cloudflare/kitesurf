@@ -607,9 +607,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
             for &idx in &row_cells[r] {
                 let Some(frag) = laid[idx].frag else { continue };
                 let cell_id = laid[idx].cell.box_id;
-                let scroll = run.ctx.scroll_container_fragment(cell_id);
                 let cb_rect = table_padding_rect(border, border_box_width, grid_border_h);
                 if let Some(cs) = style_of(boxes, cell_id).filter(|s| s.position == PositionKind::Sticky) {
+                    let scroll = run.ctx.scroll_container_fragment(cell_id);
                     record_sticky(run.ctx, frag, cs, table_frag, cb_rect, scroll);
                 }
             }
