@@ -41,34 +41,73 @@ pub(crate) fn split_text(vm: &mut Vm, rx: V, input: V, limit: V) -> Option<R<V>>
     ok.then(|| split_plain(vm, plain, input))
 }
 
+fn make_single_string_array(vm: &mut Vm, input: Sid) -> V {
+    let value = sv(input);
+    #[cfg(feature = "gc_zeal")]
+    let id = vm.with_root(value, |vm| {
+        fresh_object(
+            vm,
+            ObjectKind::Array,
+            SlabClass::Class0,
+            ShapeId::DENSE_ARRAY,
+            vm.intrinsics.array_proto,
+        )
+    });
+    #[cfg(not(feature = "gc_zeal"))]
+    let id = fresh_object(
+        vm,
+        ObjectKind::Array,
+        SlabClass::Class0,
+        ShapeId::DENSE_ARRAY,
+        vm.intrinsics.array_proto,
+    );
+    let elements = vm.heap.alloc_elements(ElementsKind::InlineValue(value));
+    let mut header = vm.heap.header(id);
+    header.elements = Some(elements);
+    vm.heap.set_header(id, &header);
+    V::from_object(id)
+}
+
 fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
-        compiled.exec_all_fuel(vm, input)
+        compiled.exec_split_fuel(vm, input)
     })?;
     let size = vm.heap.strings.len(input);
-    // An empty match at the end of the text is never tried.
-    let tried = found.partition_point(|matched| matched.range.start < size);
-    let found = &found[..tried];
-    if let Some(last) = found.last() {
-        legacy::record_plain(vm, input, last.range.clone(), &last.captures);
-    }
-    let mut values = Vec::with_capacity(found.len() + 1);
-    let mut from = 0;
-    for matched in found {
-        if matched.range.end == from {
-            continue;
+    match found {
+        engine::GlobalMatches::Empty => Ok(make_single_string_array(vm, input)),
+        engine::GlobalMatches::Ranges(ranges) => {
+            let mut values = Vec::with_capacity(ranges.len() + 1);
+            let mut from = 0u32;
+            for range in &ranges {
+                if range.end == from {
+                    continue;
+                }
+                values.push(slice_value(vm, input, &(from..range.start)));
+                from = range.end;
+            }
+            values.push(slice_value(vm, input, &(from..size)));
+            make_array_owned(vm, values)
         }
-        values.push(slice_value(vm, input, &(from..matched.range.start)));
-        for capture in &matched.captures {
-            let value = capture
-                .as_ref()
-                .map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
-            values.push(value);
+        engine::GlobalMatches::Full(found) => {
+            let mut values = Vec::with_capacity(found.len() + 1);
+            let mut from = 0u32;
+            for matched in &found {
+                if matched.range.end == from {
+                    continue;
+                }
+                values.push(slice_value(vm, input, &(from..matched.range.start)));
+                for capture in &matched.captures {
+                    let value = capture
+                        .as_ref()
+                        .map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
+                    values.push(value);
+                }
+                from = matched.range.end;
+            }
+            values.push(slice_value(vm, input, &(from..size)));
+            make_array_owned(vm, values)
         }
-        from = matched.range.end;
     }
-    values.push(slice_value(vm, input, &(from..size)));
-    make_array_owned(vm, values)
 }
 
 /// Whether a plain RegExp makes its copy with the built-in constructor.
