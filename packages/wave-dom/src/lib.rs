@@ -4122,6 +4122,38 @@ impl Document {
         }
     }
 
+    /// Clear focus, hover and active state chains when `removed` holds their node, while the
+    /// ancestors of the removed subtree can still be walked.
+    fn clear_states_under(&mut self, removed: NodeId) {
+        let under = |doc: &Self, node: NodeId| {
+            let mut current = Some(node);
+            while let Some(id) = current {
+                if id == removed {
+                    return true;
+                }
+                current = doc.links(id).and_then(|links| links.parent);
+            }
+            false
+        };
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return;
+        };
+        let (focus, hover, active) = (rare.focus_node, rare.hover_node, rare.active_node);
+        if let Some(node) = focus.filter(|&node| under(self, node)) {
+            self.set_element_state(node, ElementState::FOCUS | ElementState::FOCUSRING, false);
+            self.update_state_chain(Some(node), None, ElementState::FOCUS_WITHIN);
+            self.rare_doc_mut().focus_node = None;
+        }
+        if let Some(node) = hover.filter(|&node| under(self, node)) {
+            self.update_state_chain(Some(node), None, ElementState::HOVER);
+            self.rare_doc_mut().hover_node = None;
+        }
+        if let Some(node) = active.filter(|&node| under(self, node)) {
+            self.update_state_chain(Some(node), None, ElementState::ACTIVE);
+            self.rare_doc_mut().active_node = None;
+        }
+    }
+
     /// Move focus to `node`, updating `:focus` and `:focus-within`.
     pub fn set_focus_to(&mut self, node: NodeId) -> bool {
         let Some(node) = self.nearest_element_ancestor(node) else {
@@ -7855,6 +7887,7 @@ impl Document {
         let removed_boxes = !leaves_field && self.node_makes_boxes(node);
         let (removed, emptied) = (self.removed_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
+        self.clear_states_under(node);
         self.invalidate_relative_selectors_for_removal(node);
         self.drop_style_snapshots_in_subtree(node);
         self.subtract_connected_styles(node);
@@ -14144,5 +14177,40 @@ a:link { color: rgb(2, 3, 4); }
         let fresh = "<form id=f><input required><fieldset id=s><div><input required></div></fieldset><input required></form>";
         assert_form_validity(&doc, "f", fresh, true);
         assert_form_validity(&doc, "s", fresh, true);
+    }
+    #[test]
+    fn removing_a_focused_subtree_clears_focus_within_on_its_ancestors() {
+        let mut doc = Document::from_html(
+            "<!doctype html><style>div:focus-within{color:rgb(255,0,0)}</style>\
+             <div id=d><input id=i><span id=s></span></div><div id=d2><input id=i2></div>",
+        );
+        doc.resolve_styles();
+        let d = doc.get_element_by_id("d").expect("d");
+        let i = doc.get_element_by_id("i").expect("i");
+        let s = doc.get_element_by_id("s").expect("s");
+        let d2 = doc.get_element_by_id("d2").expect("d2");
+        let i2 = doc.get_element_by_id("i2").expect("i2");
+        assert!(doc.set_focus_to(i));
+        doc.resolve_styles();
+        assert_eq!(computed_color(&doc, d), red());
+        doc.remove_node(s);
+        doc.resolve_styles();
+        assert_eq!(
+            computed_color(&doc, d),
+            red(),
+            "a sibling going keeps focus"
+        );
+        assert_eq!(doc.get_focussed_node_id(), Some(i));
+        doc.remove_node(i);
+        doc.resolve_styles();
+        assert_ne!(
+            computed_color(&doc, d),
+            red(),
+            "focus-within clears with its input"
+        );
+        assert_eq!(doc.get_focussed_node_id(), None);
+        assert!(doc.set_focus_to(i2));
+        doc.resolve_styles();
+        assert_eq!(computed_color(&doc, d2), red());
     }
 }
