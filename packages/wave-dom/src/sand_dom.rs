@@ -4,10 +4,11 @@
 
 //! Sand `DomView` and `MediaEnv` over a Wave document, with no per-node copies.
 
-use sand::cascade::AuthorSheet;
+use sand::cascade::{AuthorSheet, DocumentIndex, DocumentStyles};
 use sand::conditional::eval_media_query_list;
-use sand::dom::{DomView, ElementState, MediaEnv, NamespaceId, NodeId};
+use sand::dom::{DefaultFontMetrics, DomView, ElementState, MediaEnv, NamespaceId, NodeId};
 use sand::limits::StyleLimits;
+use sand::SandConfig;
 use stylo_dom::ElementState as StyloState;
 use crate::element::{ElementData, EL_HAS_ID, EL_HAS_PART, EL_HAS_STYLE_ATTR};
 use crate::{Document, NodeId as WaveNodeId, NodeKind};
@@ -262,6 +263,9 @@ impl DomView for SandDom<'_> {
     fn is_quirks_mode(&self) -> bool {
         self.doc.is_quirks_mode()
     }
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        self.doc.base_url().join(url).ok().map(String::from)
+    }
     fn lang_value(&self, node: NodeId) -> Option<&str> {
         self.attr_value(node, "lang")
     }
@@ -302,8 +306,26 @@ impl OwnedAuthorSheet {
         AuthorSheet {
             css: &self.css,
             owner: self.owner,
+            resolve_url: None,
         }
     }
+}
+
+/// `html` parsed and styled by both engines, for tests that compare their results.
+#[doc(hidden)]
+pub fn styled_by_both(html: &str) -> (Document, DocumentStyles) {
+    let mut doc = Document::from_html(html);
+    doc.resolve_styles();
+    let dom = SandDom::new(&doc);
+    let config = SandConfig {
+        ua_stylesheet: crate::ua_css::HTML_UA_CSS.to_owned(),
+        ..SandConfig::default()
+    };
+    let owned = collect_author_sheets(&doc);
+    let sheets: Vec<AuthorSheet<'_>> = owned.iter().map(OwnedAuthorSheet::as_sheet).collect();
+    let index = DocumentIndex::build_with_owners(&dom, &dom, &config, &sheets);
+    let styles = index.resolve(&DefaultFontMetrics);
+    (doc, styles)
 }
 
 /// Author sheets in cascade order: document sheets, then each shadow root's.

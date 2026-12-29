@@ -352,6 +352,7 @@ fn owner_scoped_sheet_restyles_from_below_owner() {
     let sheets = [AuthorSheet {
         css,
         owner: Some(ids[1]),
+        resolve_url: None,
     }];
     let (media, fonts, cfg) = (
         DefaultMediaEnv::default(),

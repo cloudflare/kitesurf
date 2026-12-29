@@ -5,6 +5,7 @@
 //! Host DOM, media, and font metric traits plus a standalone TestDom for tests and fuzzers.
 
 use crate::atom::{AtomId, AtomTable};
+use crate::computed::{FontStyle, WritingMode};
 use crate::inline_vec::InlineVec;
 
 /// Flat arena node index.
@@ -112,6 +113,41 @@ pub trait MediaEnv {
     }
 }
 
+/// Font fields a style needs to resolve its first available font.
+#[derive(Clone, Copy, Debug)]
+pub struct FontRequest<'a> {
+    /// Raw CSS family list entries, generic keywords included.
+    pub families: &'a [&'a str],
+    pub size: f32,
+    pub weight: f32,
+    /// Font stretch in percent, 100.0 for normal.
+    pub stretch: f32,
+    pub style: FontStyle,
+    pub writing_mode: WritingMode,
+}
+
+/// Metrics of the first available font, as ratios of the font size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontRelativeMetrics {
+    pub ch: f32,
+    pub ex: f32,
+    pub cap: f32,
+    pub ic: f32,
+    pub line_height: f32,
+}
+
+impl Default for FontRelativeMetrics {
+    fn default() -> Self {
+        Self {
+            ch: 0.5,
+            ex: 0.5,
+            cap: 0.7,
+            ic: 1.0,
+            line_height: 1.2,
+        }
+    }
+}
+
 /// Static-generic font metric hook for font-relative length units.
 pub trait FontMetrics {
     fn root_font_size(&self) -> f32 {
@@ -128,6 +164,16 @@ pub trait FontMetrics {
     }
     fn cap_ratio(&self) -> f32 {
         0.7
+    }
+    /// Metrics of `font`'s first available face; the default keeps today's ratios.
+    fn relative_metrics(&self, _font: FontRequest<'_>) -> FontRelativeMetrics {
+        FontRelativeMetrics {
+            ch: self.ch_ratio(),
+            ex: self.ex_ratio(),
+            cap: self.cap_ratio(),
+            ic: self.ic_ratio(),
+            line_height: 1.2,
+        }
     }
 }
 
@@ -273,6 +319,10 @@ pub trait DomView {
     fn is_quirks_mode(&self) -> bool {
         false
     }
+    /// Resolves `url` against the document base; `None` when it has no base.
+    fn resolve_url(&self, _url: &str) -> Option<String> {
+        None
+    }
     fn lang_value(&self, node: NodeId) -> Option<&str> {
         self.attr_value(node, "lang")
     }
@@ -313,6 +363,8 @@ pub struct TestDom {
     container_sizes: Vec<(NodeId, f32, f32)>,
     text_arena: String,
     pub quirks_mode: bool,
+    /// Base URL used by `resolve_url` in tests; `None` resolves nothing.
+    pub resolve_base: Option<String>,
     /// Elements that a test treats as shadow hosts.
     #[cfg(test)]
     pub(crate) test_hosts: Vec<NodeId>,
@@ -513,6 +565,7 @@ impl TestDom {
             container_sizes: Vec::new(),
             text_arena: String::new(),
             quirks_mode: false,
+            resolve_base: None,
             #[cfg(test)]
             test_hosts: Vec::new(),
         };
@@ -889,6 +942,14 @@ impl DomView for TestDom {
     }
     fn is_quirks_mode(&self) -> bool {
         self.quirks_mode
+    }
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        let base = self.resolve_base.as_deref()?;
+        Some(format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            url.trim_start_matches('/')
+        ))
     }
     fn scan_presence_hashes(
         &self,

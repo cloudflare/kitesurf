@@ -10,8 +10,10 @@ pub mod apply;
 pub mod chunked;
 pub mod damage;
 pub mod rule_index;
+mod value_rewrite;
 
 use rustc_hash::FxHashMap;
+use value_rewrite::Context;
 
 use crate::hash::TextMap;
 use crate::inline_vec::InlineVec;
@@ -23,7 +25,9 @@ use crate::cascade::apply::{
     apply_declarations_with_scratch, src_handle, ColdApplyState, CustomAtoms, ElementAttrs,
     ParentFacts, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE, SRC_LAZY,
 };
-pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_owners, AuthorSheet};
+pub use crate::cascade::rule_index::{
+    build_rule_index, build_rule_index_with_owners, AuthorSheet, UrlResolver,
+};
 use crate::cascade::rule_index::{
     build_rule_index_with_presence, decl_is_parent_dependent, expand_raw_decl_into,
     with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink, CustomNames,
@@ -504,6 +508,8 @@ fn boxed_rule_index<'a, M: MediaEnv, S: Copy + Into<AuthorSheet<'a>>>(
     media: &M,
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
+    quirks: bool,
+    fallback: Option<UrlResolver<'_>>,
 ) -> Box<RuleIndex> {
     Box::new(build_rule_index_with_presence(
         ua_css,
@@ -511,6 +517,8 @@ fn boxed_rule_index<'a, M: MediaEnv, S: Copy + Into<AuthorSheet<'a>>>(
         media,
         limits,
         presence,
+        quirks,
+        fallback,
     ))
 }
 
@@ -552,12 +560,16 @@ impl<'d, D: DomView, M: MediaEnv> DocumentIndex<'d, D, M> {
         author_sheets: &[S],
     ) -> Self {
         let presence = scan_doc_presence(dom);
+        let fallback = |url: &str| dom.resolve_url(url);
+        let fallback: UrlResolver<'_> = &fallback;
         let index = boxed_rule_index(
             &config.ua_stylesheet,
             author_sheets,
             media,
             &config.limits,
             Some(&presence),
+            dom.is_quirks_mode(),
+            Some(fallback),
         );
         Self {
             dom,
@@ -3541,6 +3553,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
         } else {
             match dom.inline_style(node) {
                 Some(style_text) => {
+                    let resolve = |url: &str| dom.resolve_url(url);
+                    let resolve: UrlResolver<'_> = &resolve;
+                    let ctx = Context {
+                        quirks: self.quirks,
+                        resolve_url: Some(resolve),
+                    };
                     let (decls, overflow) = inline_decls(
                         style_text,
                         limits,
@@ -3549,6 +3567,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                         &mut self.cache.lazy_custom_names,
                         &mut self.cache.decl_arena,
                         index.custom_names.len() as u32,
+                        ctx,
                     );
                     inline_overflow = overflow;
                     decls
@@ -4340,6 +4359,7 @@ fn parse_inline_decls(
     style_text: &str,
     limits: &StyleLimits,
     custom: &mut CustomNameSink<'_>,
+    ctx: Context<'_>,
 ) -> Vec<IndexedDecl> {
     let raw = parse_declaration_list(style_text, limits);
     let mut decls = Vec::new();
@@ -4355,6 +4375,7 @@ fn parse_inline_decls(
             &mut scratch,
             &mut decls,
             custom,
+            ctx,
         );
     }
     decls
@@ -4366,6 +4387,7 @@ const INLINE_CACHE_SLOTS: usize = 128;
 const INLINE_ARENA_CAP: usize = 64 * 1024;
 
 /// Parses and caches an inline style; the flag marks a parse that must be rolled back.
+#[allow(clippy::too_many_arguments)]
 fn inline_decls<'c>(
     style_text: &str,
     limits: &StyleLimits,
@@ -4374,10 +4396,11 @@ fn inline_decls<'c>(
     names: &mut Vec<TextSpan>,
     arena: &mut String,
     base: u32,
+    ctx: Context<'_>,
 ) -> (&'c [IndexedDecl], bool) {
     if !cache.contains_key(style_text) {
         let mut custom = CustomNameSink::new(names, base, arena);
-        let decls = parse_inline_decls(style_text, limits, &mut custom);
+        let decls = parse_inline_decls(style_text, limits, &mut custom, ctx);
         let entry_bytes = decls
             .len()
             .saturating_mul(std::mem::size_of::<IndexedDecl>())
@@ -5640,6 +5663,93 @@ mod tests {
         let css = "@scope (.Foo) { p { color: rgb(255, 0, 0) } }";
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(color_of(&styles, child), Rgba8([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn quirks_value_rewrites_apply_to_sheets_and_style_attributes() {
+        let css = "div { margin: 0 10; color: 123; border: 5 solid }";
+        let mut standards = TestDom::new();
+        let root = standards.root();
+        let sheet_node = element(&mut standards, root, "div", &[]);
+        let inline_node = element(
+            &mut standards,
+            root,
+            "p",
+            &[("style", "margin:0 10;color:123")],
+        );
+        let styles = resolve(&standards, "", &[css]);
+        assert_eq!(color_of(&styles, sheet_node), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, inline_node), Rgba8::BLACK);
+        assert_ne!(
+            computed(&styles, sheet_node).margin[1],
+            LengthPctAuto::Px(10.0)
+        );
+        assert_eq!(computed(&styles, sheet_node).border_width[0], 0.0);
+
+        let mut quirks = TestDom::new();
+        quirks.quirks_mode = true;
+        let root = quirks.root();
+        let sheet_node = element(&mut quirks, root, "div", &[]);
+        let inline_node = element(
+            &mut quirks,
+            root,
+            "p",
+            &[("style", "margin:0 10;color:123")],
+        );
+        let styles = resolve(&quirks, "", &[css]);
+        let expected = Rgba8([0, 1, 0x23, 255]);
+        assert_eq!(color_of(&styles, sheet_node), expected);
+        assert_eq!(color_of(&styles, inline_node), expected);
+        assert_eq!(
+            computed(&styles, sheet_node).margin[1],
+            LengthPctAuto::Px(10.0)
+        );
+        assert_eq!(
+            computed(&styles, inline_node).margin[1],
+            LengthPctAuto::Px(10.0)
+        );
+        assert_eq!(computed(&styles, sheet_node).border_width[0], 0.0);
+    }
+
+    #[test]
+    fn url_values_resolve_from_sheet_dom_and_custom_properties() {
+        let mut dom = TestDom::new();
+        dom.resolve_base = Some("https://ex.com".into());
+        let root = dom.root();
+        let from_sheet = element(&mut dom, root, "div", &[]);
+        let from_inline = element(
+            &mut dom,
+            root,
+            "p",
+            &[("style", "background-image: url(inline.png)")],
+        );
+        let from_var = element(&mut dom, root, "span", &[]);
+        let css = "div { background-image: url(a.png) } \
+                   span { --u: url(custom.png); background-image: var(--u) }";
+        let resolve_url = |url: &str| Some(format!("https://sheet.example/{url}"));
+        let resolve_url: UrlResolver<'_> = &resolve_url;
+        let sheets = [AuthorSheet {
+            css,
+            owner: None,
+            resolve_url: Some(resolve_url),
+        }];
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let styles =
+            resolve_document_with_owners(&dom, &media, &DefaultFontMetrics, &config, &sheets);
+        let image = |node| ext_text(&styles, node, "background-image");
+        assert_eq!(
+            image(from_sheet).as_deref(),
+            Some("url(\"https://sheet.example/a.png\")")
+        );
+        assert_eq!(
+            image(from_inline).as_deref(),
+            Some("url(\"https://ex.com/inline.png\")")
+        );
+        assert_eq!(
+            image(from_var).as_deref(),
+            Some("url(\"https://sheet.example/custom.png\")")
+        );
     }
 
     fn index_of(css: &str) -> RuleIndex {
@@ -7085,6 +7195,7 @@ mod tests {
         let sheets = [AuthorSheet {
             css,
             owner: Some(owner),
+            resolve_url: None,
         }];
         resolve_document_with_owners(dom, &media, &DefaultFontMetrics, &config, &sheets)
     }
@@ -7643,7 +7754,15 @@ mod tests {
         let fonts = DefaultFontMetrics;
         let limits = StyleLimits::default();
         let presence = scan_doc_presence(&dom);
-        let index = build_rule_index_with_presence("", &[css], &media, &limits, Some(&presence));
+        let index = build_rule_index_with_presence(
+            "",
+            &[css],
+            &media,
+            &limits,
+            Some(&presence),
+            false,
+            None,
+        );
         let mut resolver = Resolver::new_with_presence(
             &dom,
             &index,
@@ -8947,6 +9066,7 @@ mod tests {
                 &mut names,
                 &mut arena,
                 0,
+                Context::default(),
             );
             (decls.len(), overflowed)
         };
@@ -8972,6 +9092,7 @@ mod tests {
             &mut names,
             &mut arena,
             0,
+            Context::default(),
         );
         let bytes = std::mem::size_of_val(decls);
         assert!(overflow || bytes <= INLINE_ARENA_CAP);
@@ -8987,7 +9108,17 @@ mod tests {
         let pad = "x".repeat(INLINE_ARENA_CAP / 3);
         let full = (0..4).any(|i| {
             let t = format!("/*{i}{pad}*/");
-            inline_decls(&t, &l, &mut c, &mut o, &mut n, &mut a, 0).1
+            inline_decls(
+                &t,
+                &l,
+                &mut c,
+                &mut o,
+                &mut n,
+                &mut a,
+                0,
+                Context::default(),
+            )
+            .1
         });
         assert!(full && c.keys().map(String::len).sum::<usize>() <= INLINE_ARENA_CAP);
     }
@@ -9560,8 +9691,15 @@ mod tests {
         let media = DefaultMediaEnv::default();
         let config = SandConfig::default();
         let presence = scan_doc_presence(&dom);
-        let index =
-            build_rule_index_with_presence("", &[css], &media, &config.limits, Some(&presence));
+        let index = build_rule_index_with_presence(
+            "",
+            &[css],
+            &media,
+            &config.limits,
+            Some(&presence),
+            false,
+            None,
+        );
         let mut styles =
             resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
         assert_eq!(color_of(&styles, child), Rgba8::rgba(255, 0, 0, 255));
@@ -9878,10 +10016,12 @@ mod tests {
             AuthorSheet {
                 css: doc,
                 owner: None,
+                resolve_url: None,
             },
             AuthorSheet {
                 css: shadow,
                 owner: Some(view.shadow_root),
+                resolve_url: None,
             },
         ];
         let styles = resolve_shadow_owned(&view, &sheets);
@@ -9911,6 +10051,7 @@ mod tests {
         let sheet = AuthorSheet {
             css: ":host { color: rgb(255, 0, 0) }",
             owner: Some(view.shadow_root),
+            resolve_url: None,
         };
         let styles = resolve_shadow_owned(&view, &[sheet]);
         assert_eq!(color_of(&styles, view.host), Rgba8::rgba(255, 0, 0, 255));
@@ -9925,6 +10066,7 @@ mod tests {
         let host = AuthorSheet {
             css: ":host(.host) { color: rgb(255, 0, 0) }",
             owner: Some(view.shadow_root),
+            resolve_url: None,
         };
         let styles = resolve_shadow_owned(&view, &[host]);
         assert_eq!(color_of(&styles, view.host), red);
@@ -9932,6 +10074,7 @@ mod tests {
             AuthorSheet {
                 css: ".host { color: rgb(0, 0, 255) }",
                 owner: None,
+                resolve_url: None,
             },
             host,
         ];
@@ -9941,10 +10084,12 @@ mod tests {
             AuthorSheet {
                 css: "x-host.host { color: rgb(0, 0, 255) !important }",
                 owner: None,
+                resolve_url: None,
             },
             AuthorSheet {
                 css: ":host { color: rgb(255, 0, 0) !important }",
                 owner: Some(view.shadow_root),
+                resolve_url: None,
             },
         ];
         let styles = resolve_shadow_owned(&view, &sheets);
@@ -9957,6 +10102,7 @@ mod tests {
         let sheets = [AuthorSheet {
             css: ":host(.a) { width: 50px }",
             owner: Some(view.shadow_root),
+            resolve_url: None,
         }];
         let styles = resolve_shadow_owned(&view, &sheets);
         assert_eq!(computed(&styles, view.host).width, LengthPctAuto::Auto);
@@ -9992,6 +10138,7 @@ mod tests {
         let sheets = [AuthorSheet {
             css: "::slotted(p) { color: rgb(255, 0, 0) }",
             owner: Some(shadow_root),
+            resolve_url: None,
         }];
         let styles = resolve_shadow_owned(&view, &sheets);
         assert_eq!(color_of(&styles, slotted), Rgba8::rgba(255, 0, 0, 255));
@@ -10028,10 +10175,12 @@ mod tests {
                 css: "::slotted(p) { color: rgb(255, 0, 0); height: 5px } \
                       ::slotted(*) { height: 9px }",
                 owner: Some(shadow_root),
+                resolve_url: None,
             },
             AuthorSheet {
                 css: "::slotted(.a) { width: 40px }",
                 owner: Some(shadow_root),
+                resolve_url: None,
             },
         ];
         let styles = resolve_shadow_owned(&view, &sheets);
@@ -10074,10 +10223,12 @@ mod tests {
             AuthorSheet {
                 css: ".s { color: rgb(255, 0, 0) }",
                 owner: Some(root_a),
+                resolve_url: None,
             },
             AuthorSheet {
                 css: ".s { color: rgb(0, 0, 255) }",
                 owner: Some(root_b),
+                resolve_url: None,
             },
         ];
         let styles = resolve_shadow_owned(&view, &sheets);

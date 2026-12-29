@@ -49,6 +49,7 @@ use crate::syntax::{
     Stylesheet, Token, TokenKind,
 };
 
+use super::value_rewrite::{rewrite_block, rewrite_decl, Context};
 use super::{fold_bytes, scan_decl_funcs, FNV_START};
 
 #[path = "compiled_val.rs"]
@@ -896,7 +897,7 @@ impl RuleIndex {
         media: &dyn MediaEnv,
         limits: &StyleLimits,
     ) -> Option<u16> {
-        self.append_sheet_with(css, origin, owner, media, limits, None)
+        self.append_sheet_with(css, origin, owner, media, limits, None, Context::default())
     }
 
     pub fn insert_sheet(
@@ -911,7 +912,7 @@ impl RuleIndex {
         let slot = self.new_sheet(origin, owner)?;
         let pos = position.min(self.sheet_order.len());
         self.sheet_order.insert(pos, slot);
-        self.parse_into(slot, css, media, limits, None);
+        self.parse_into(slot, css, media, limits, None, Context::default());
         Some(slot)
     }
 
@@ -942,7 +943,7 @@ impl RuleIndex {
         {
             return false;
         }
-        self.parse_into(slot, css, media, limits, None);
+        self.parse_into(slot, css, media, limits, None, Context::default());
         true
     }
 
@@ -972,6 +973,7 @@ impl RuleIndex {
         Some(slot)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_sheet_with(
         &mut self,
         css: &str,
@@ -980,10 +982,11 @@ impl RuleIndex {
         media: &dyn MediaEnv,
         limits: &StyleLimits,
         presence: Option<&DocPresence>,
+        ctx: Context<'_>,
     ) -> Option<u16> {
         let slot = self.new_sheet(origin, owner)?;
         self.sheet_order.push(slot);
-        self.parse_into(slot, css, media, limits, presence);
+        self.parse_into(slot, css, media, limits, presence, ctx);
         Some(slot)
     }
 
@@ -994,6 +997,7 @@ impl RuleIndex {
         media: &dyn MediaEnv,
         limits: &StyleLimits,
         presence: Option<&DocPresence>,
+        ctx: Context<'_>,
     ) {
         if u32::try_from(src.len()).is_err() {
             return;
@@ -1012,7 +1016,7 @@ impl RuleIndex {
             }
             (sheet.origin, sheet.owner)
         };
-        let mut builder = Builder::new_for(self, media, limits, presence, namespaces, slot);
+        let mut builder = Builder::new_for(self, media, limits, presence, namespaces, slot, ctx);
         builder.add_sheet(src, owner, origin);
         builder.end_parse();
         self.end_run(slot);
@@ -1029,8 +1033,15 @@ impl RuleIndex {
         self.rebuild_decl_info();
         let limits = self.limits;
         let media = crate::dom::DefaultMediaEnv::default();
-        let mut builder =
-            Builder::new_for(self, &media, &limits, presence, NamespaceMap::default(), 0);
+        let mut builder = Builder::new_for(
+            self,
+            &media,
+            &limits,
+            presence,
+            NamespaceMap::default(),
+            0,
+            Context::default(),
+        );
         builder.rebuild_derived();
         builder.finish();
     }
@@ -1425,7 +1436,15 @@ impl RuleIndex {
             return;
         };
         let mut tokens = self.decl_tokens.borrow_mut();
-        parse_decl_block(slice, limits, &mut tokens, scratch, out, custom);
+        parse_decl_block(
+            slice,
+            limits,
+            &mut tokens,
+            scratch,
+            out,
+            custom,
+            Context::default(),
+        );
     }
 }
 
@@ -1557,19 +1576,29 @@ fn parse_declarations_fast(
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
+    ctx: Context<'_>,
 ) {
     let simple = !decl_text
         .bytes()
         .any(|b| DECL_FALLBACK_BYTES[b as usize] == 1);
     if simple {
-        scan_declarations_fast(decl_text, limits, scratch, out, custom);
+        scan_declarations_fast(decl_text, limits, scratch, out, custom, ctx);
         return;
     }
     let parsed = crate::syntax::parser::parse_declaration_list_into(decl_text, limits, tokens);
     for decl in &parsed {
         let name = decl.name_span.slice(decl_text);
         let value = decl.value_span.slice(decl_text);
-        expand_raw_decl_into(name, value, decl.important, limits, scratch, out, custom);
+        expand_raw_decl_into(
+            name,
+            value,
+            decl.important,
+            limits,
+            scratch,
+            out,
+            custom,
+            ctx,
+        );
     }
 }
 
@@ -1581,8 +1610,9 @@ fn parse_decl_block(
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
+    ctx: Context<'_>,
 ) {
-    parse_declarations_fast(decl_text, limits, tokens, scratch, out, custom);
+    parse_declarations_fast(decl_text, limits, tokens, scratch, out, custom, ctx);
     tokens.clear();
     if tokens.capacity() > MAX_RETAINED_TOKENS {
         tokens.shrink_to(SHRUNK_RETAINED_TOKENS);
@@ -1597,6 +1627,7 @@ fn scan_declarations_fast(
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
+    ctx: Context<'_>,
 ) {
     let bytes = decl_text.as_bytes();
     let mut name_start = 0usize;
@@ -1610,7 +1641,7 @@ fn scan_declarations_fast(
             if colon != usize::MAX {
                 let name = decl_text.get(name_start..colon).unwrap_or("");
                 let raw = decl_text.get(colon + 1..index).unwrap_or("");
-                emit_fast_decl(name, raw, limits, scratch, out, custom);
+                emit_fast_decl(name, raw, limits, scratch, out, custom, ctx);
             }
             name_start = index + 1;
             colon = usize::MAX;
@@ -1621,7 +1652,7 @@ fn scan_declarations_fast(
     if colon != usize::MAX {
         let name = decl_text.get(name_start..colon).unwrap_or("");
         let raw = decl_text.get(colon + 1..).unwrap_or("");
-        emit_fast_decl(name, raw, limits, scratch, out, custom);
+        emit_fast_decl(name, raw, limits, scratch, out, custom, ctx);
     }
 }
 
@@ -1633,17 +1664,18 @@ fn emit_fast_decl(
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
+    ctx: Context<'_>,
 ) {
     let name = trim_css(name);
     let (value, important) = strip_trailing_important(raw_value);
     if name.starts_with("--") {
         // The block has no bracket, quote, escape, comment or bang, so any value is balanced.
         if is_valid_decl_name(name.as_bytes(), 0, name.len()) {
-            push_custom_decl(name, trim_css(value), important, limits, out, custom);
+            push_custom_decl(name, trim_css(value), important, limits, out, custom, ctx);
         }
         return;
     }
-    expand_decoded_decl(name, value, important, limits, scratch, out, custom);
+    expand_decoded_decl(name, value, important, limits, scratch, out, custom, ctx);
 }
 
 /// CSS whitespace trim: ASCII fast path for slices that need no trimming.
@@ -1688,16 +1720,34 @@ fn strip_trailing_important(raw: &str) -> (&str, bool) {
     (trim_css(value), true)
 }
 
+/// Turns a URL of a sheet into an absolute one, or `None` to keep it as written.
+pub type UrlResolver<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// An author stylesheet, optionally with the element that owns its style or link node.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct AuthorSheet<'a> {
     pub css: &'a str,
     pub owner: Option<NodeId>,
+    pub resolve_url: Option<UrlResolver<'a>>,
+}
+
+impl std::fmt::Debug for AuthorSheet<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorSheet")
+            .field("css", &self.css)
+            .field("owner", &self.owner)
+            .field("resolve_url", &self.resolve_url.is_some())
+            .finish()
+    }
 }
 
 impl<'a> From<&'a str> for AuthorSheet<'a> {
     fn from(css: &'a str) -> Self {
-        Self { css, owner: None }
+        Self {
+            css,
+            owner: None,
+            resolve_url: None,
+        }
     }
 }
 
@@ -1716,7 +1766,7 @@ pub fn build_rule_index_with_owners<'a, M: MediaEnv, S: Copy + Into<AuthorSheet<
     media: &M,
     limits: &StyleLimits,
 ) -> RuleIndex {
-    build_rule_index_with_presence(ua_css, author_sheets, media, limits, None)
+    build_rule_index_with_presence(ua_css, author_sheets, media, limits, None, false, None)
 }
 
 pub(crate) fn build_rule_index_with_presence<'a, M: MediaEnv, S: Copy + Into<AuthorSheet<'a>>>(
@@ -1725,8 +1775,18 @@ pub(crate) fn build_rule_index_with_presence<'a, M: MediaEnv, S: Copy + Into<Aut
     media: &M,
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
+    quirks: bool,
+    fallback: Option<UrlResolver<'_>>,
 ) -> RuleIndex {
-    build_rule_index_dyn(ua_css, author_sheets, media, limits, presence)
+    build_rule_index_dyn(
+        ua_css,
+        author_sheets,
+        media,
+        limits,
+        presence,
+        quirks,
+        fallback,
+    )
 }
 
 fn build_rule_index_dyn<'a, S: Copy + Into<AuthorSheet<'a>>>(
@@ -1735,14 +1795,25 @@ fn build_rule_index_dyn<'a, S: Copy + Into<AuthorSheet<'a>>>(
     media: &dyn MediaEnv,
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
+    quirks: bool,
+    fallback: Option<UrlResolver<'_>>,
 ) -> RuleIndex {
     let mut index = RuleIndex {
         limits: *limits,
         ..RuleIndex::default()
     };
-    index.append_sheet_with(ua_css, Origin::UserAgent, None, media, limits, presence);
+    index.append_sheet_with(
+        ua_css,
+        Origin::UserAgent,
+        None,
+        media,
+        limits,
+        presence,
+        Context::default(),
+    );
     for sheet in author_sheets {
         let sheet: AuthorSheet<'_> = (*sheet).into();
+        let ctx = Context::new(quirks, sheet.resolve_url, fallback);
         index.append_sheet_with(
             sheet.css,
             Origin::Author,
@@ -1750,6 +1821,7 @@ fn build_rule_index_dyn<'a, S: Copy + Into<AuthorSheet<'a>>>(
             media,
             limits,
             presence,
+            ctx,
         );
     }
     index.publish_with(presence);
@@ -1765,7 +1837,16 @@ pub fn expand_raw_decl(
     custom: &mut CustomNameSink<'_>,
 ) {
     let mut scratch = Vec::new();
-    expand_raw_decl_into(name, value, important, limits, &mut scratch, out, custom);
+    expand_raw_decl_into(
+        name,
+        value,
+        important,
+        limits,
+        &mut scratch,
+        out,
+        custom,
+        Context::default(),
+    );
 }
 
 fn push_decl(
@@ -1934,6 +2015,7 @@ fn length_needs_raw_value(property: PropertyId, compiled: CompiledValue) -> bool
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_raw_decl_into(
     name: &str,
     value: &str,
@@ -1942,6 +2024,7 @@ pub(crate) fn expand_raw_decl_into(
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
+    ctx: Context<'_>,
 ) {
     #[cfg(test)]
     crate::test_support::bump_work(1);
@@ -1953,15 +2036,16 @@ pub(crate) fn expand_raw_decl_into(
         let Some(value) = crate::properties::ext::syntax::declaration_value(value, limits) else {
             return;
         };
-        push_custom_decl(name, value.as_ref(), important, limits, out, custom);
+        push_custom_decl(name, value.as_ref(), important, limits, out, custom, ctx);
         return;
     }
     let normalized = crate::syntax::normalize_value(value);
     let value = trim_css(normalized.as_ref());
-    expand_decoded_decl(name, value, important, limits, scratch, out, custom);
+    expand_decoded_decl(name, value, important, limits, scratch, out, custom, ctx);
 }
 
 /// Expands a trimmed declaration whose name and value hold no escape or comment.
+#[allow(clippy::too_many_arguments)]
 fn expand_decoded_decl(
     name: &str,
     value: &str,
@@ -1970,7 +2054,10 @@ fn expand_decoded_decl(
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
+    ctx: Context<'_>,
 ) {
+    let value = rewrite_decl(name, value, ctx);
+    let value = value.as_ref();
     if name.is_empty() || value.is_empty() {
         return;
     }
@@ -2009,13 +2096,15 @@ fn push_custom_decl(
     limits: &StyleLimits,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
+    ctx: Context<'_>,
 ) {
     if let Some(id) = custom.push(name) {
+        let value = rewrite_decl(name, value, ctx);
         push_decl(
             out,
             PropertyId::Custom,
             id,
-            value,
+            value.as_ref(),
             important,
             limits,
             custom,
@@ -2281,7 +2370,7 @@ impl MediaEnv for &dyn MediaEnv {
     );
 }
 
-struct Builder<'a> {
+struct Builder<'a, 'c> {
     media: &'a dyn MediaEnv,
     limits: &'a StyleLimits,
     /// `limits` reduced by the rule nesting depth already consumed.
@@ -2309,9 +2398,10 @@ struct Builder<'a> {
     /// Whether the block last passed to `push_raw_decl` calls var(), env() or attr().
     raw_may_call: bool,
     sheet_slot: u16,
+    ctx: Context<'c>,
 }
 
-impl<'a> Builder<'a> {
+impl<'a, 'c> Builder<'a, 'c> {
     fn new_for(
         index: &'a mut RuleIndex,
         media: &'a dyn MediaEnv,
@@ -2319,6 +2409,7 @@ impl<'a> Builder<'a> {
         presence: Option<&'a DocPresence>,
         namespaces: NamespaceMap,
         sheet_slot: u16,
+        ctx: Context<'c>,
     ) -> Self {
         let atoms = std::mem::take(&mut index.atoms);
         let layers = std::mem::take(&mut index.layers);
@@ -2349,6 +2440,7 @@ impl<'a> Builder<'a> {
             raw_reads_attr: false,
             raw_may_call: false,
             sheet_slot,
+            ctx,
         }
     }
 
@@ -2527,7 +2619,7 @@ enum DeclBlock<'s> {
     Text(&'s str),
 }
 
-impl Builder<'_> {
+impl Builder<'_, '_> {
     /// Expands one declaration block into `index.decls`, gated per declaration.
     /// Returns the pushed range and whether a kept declaration sets `content`.
     fn expand_decl_block(
@@ -2558,6 +2650,7 @@ impl Builder<'_> {
                         scratch,
                         out,
                         &mut custom,
+                        self.ctx,
                     );
                 }
                 (out.len() as u32).saturating_sub(start)
@@ -2573,6 +2666,7 @@ impl Builder<'_> {
                     scratch,
                     out,
                     &mut custom,
+                    self.ctx,
                 );
                 (out.len() as u32).saturating_sub(start)
             }
@@ -3156,6 +3250,8 @@ impl Builder<'_> {
     }
 
     fn push_raw_decl(&mut self, decl_text: &str) -> Option<(u16, u32, u32)> {
+        let rewritten = rewrite_block(decl_text, self.limits, self.ctx);
+        let decl_text = rewritten.as_ref();
         let mut hash = FNV_START;
         fold_bytes(&mut hash, decl_text.as_bytes());
         if self.raw_decl_dedup.is_empty() {
@@ -4226,7 +4322,15 @@ fn scan_non_inherited_inherit(
             let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
             custom.may_call = meta.may_call();
             let mut out = Vec::new();
-            parse_decl_block(text, limits, tokens, scratch, &mut out, &mut custom);
+            parse_decl_block(
+                text,
+                limits,
+                tokens,
+                scratch,
+                &mut out,
+                &mut custom,
+                Context::default(),
+            );
             #[cfg(test)]
             INHERIT_SCAN_DECLS.with(|count| count.set(count.get() + out.len()));
             if decls_parent_dependent(&out, &arena) {
@@ -5122,12 +5226,29 @@ mod tests {
         let mut tokens = Vec::new();
         let mut a = CustomNameSink::new(&mut fa, 0, &mut ra);
         let mut b = CustomNameSink::new(&mut fb, 0, &mut rb);
-        parse_declarations_fast(src, &limits, &mut tokens, &mut t, &mut fast, &mut a);
+        parse_declarations_fast(
+            src,
+            &limits,
+            &mut tokens,
+            &mut t,
+            &mut fast,
+            &mut a,
+            Context::default(),
+        );
         for decl in crate::syntax::parse_declaration_list(src, &limits) {
             let name = decl.name_span.slice(src);
             let value = decl.value_span.slice(src);
             let important = decl.important;
-            expand_raw_decl_into(name, value, important, &limits, &mut t, &mut slow, &mut b);
+            expand_raw_decl_into(
+                name,
+                value,
+                important,
+                &limits,
+                &mut t,
+                &mut slow,
+                &mut b,
+                Context::default(),
+            );
         }
         assert_eq!(decl_views(&fast, &ra), decl_views(&slow, &rb));
     }
@@ -5140,7 +5261,15 @@ mod tests {
         let mut names = Vec::new();
         let mut arena = String::new();
         let mut sink = CustomNameSink::new(&mut names, 0, &mut arena);
-        parse_declarations_fast(src, &limits, &mut tokens, &mut tmp, &mut out, &mut sink);
+        parse_declarations_fast(
+            src,
+            &limits,
+            &mut tokens,
+            &mut tmp,
+            &mut out,
+            &mut sink,
+            Context::default(),
+        );
         (out, arena)
     }
 
@@ -5152,7 +5281,15 @@ mod tests {
         let mut sink = CustomNameSink::new(&mut names, 0, &mut arena);
         let src = "--a: 1; --b: 2; width: calc(1px + 2px)";
         let mut tokens = Vec::new();
-        parse_declarations_fast(src, &limits, &mut tokens, &mut tmp, &mut out, &mut sink);
+        parse_declarations_fast(
+            src,
+            &limits,
+            &mut tokens,
+            &mut tmp,
+            &mut out,
+            &mut sink,
+            Context::default(),
+        );
         let ids: Vec<u32> = out.iter().take(2).map(|decl| decl.custom_id).collect();
         assert_eq!(ids, [0, 1]);
         let resolved: Vec<&str> = names
@@ -5199,7 +5336,14 @@ mod tests {
                 let value = decl.value_span.slice(src);
                 let important = decl.important;
                 expand_raw_decl_into(
-                    name, value, important, &limits, &mut tmp, &mut slow, &mut sink,
+                    name,
+                    value,
+                    important,
+                    &limits,
+                    &mut tmp,
+                    &mut slow,
+                    &mut sink,
+                    Context::default(),
                 );
             }
             assert_eq!(
@@ -5341,8 +5485,26 @@ mod tests {
         let (mut names, mut decls, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
         let mut arena = String::new();
         let mut sink = CustomNameSink::new(&mut names, 1, &mut arena);
-        expand_raw_decl_into("--a", "1", false, &limits, &mut tmp, &mut decls, &mut sink);
-        expand_raw_decl_into("--b", "2", false, &limits, &mut tmp, &mut decls, &mut sink);
+        expand_raw_decl_into(
+            "--a",
+            "1",
+            false,
+            &limits,
+            &mut tmp,
+            &mut decls,
+            &mut sink,
+            Context::default(),
+        );
+        expand_raw_decl_into(
+            "--b",
+            "2",
+            false,
+            &limits,
+            &mut tmp,
+            &mut decls,
+            &mut sink,
+            Context::default(),
+        );
         let resolved: Vec<&str> = names
             .iter()
             .map(|span| span.get(&arena).unwrap_or(""))
@@ -5411,6 +5573,8 @@ mod tests {
             &DefaultMediaEnv::default(),
             &StyleLimits::default(),
             Some(&presence),
+            false,
+            None,
         );
         assert_eq!(index.scopes.len(), 1);
         assert!(index.scopes[0].limit.is_none());
@@ -5421,6 +5585,8 @@ mod tests {
             &DefaultMediaEnv::default(),
             &StyleLimits::default(),
             Some(&presence),
+            false,
+            None,
         );
         assert!(index.scopes.is_empty());
         for prelude in [
@@ -5752,6 +5918,8 @@ mod tests {
             &DefaultMediaEnv::default(),
             &StyleLimits::default(),
             Some(&presence),
+            false,
+            None,
         );
         assert_eq!(index.rules.len(), 2);
         assert!(index.doc_presence_filtered);
@@ -6090,6 +6258,8 @@ mod tests {
             &DefaultMediaEnv::default(),
             &limits,
             Some(&presence),
+            false,
+            None,
         );
         assert_eq!(index.scopes.len(), 1);
         let deep = format!("{}.a{}", ":is(".repeat(4), ")".repeat(4));
