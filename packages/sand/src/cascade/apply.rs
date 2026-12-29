@@ -1539,10 +1539,18 @@ fn merge_sort_winners(winners: &mut [WinnerEntry]) {
     let mut width = 1;
     while width < len {
         for (chunk, out) in winners.chunks_mut(2 * width).zip(buf.chunks_mut(2 * width)) {
-            let (left, right) = chunk.split_at_mut(width.min(chunk.len()));
+            let (left, right) = chunk.split_at(width.min(chunk.len()));
+            // Expanded shorthands come in order, so most halves need no merge.
+            let in_order = match (left.last(), right.first()) {
+                (Some(last), Some(first)) => last.key <= first.key,
+                _ => true,
+            };
+            if in_order {
+                continue;
+            }
             merge_runs(left, right, out);
+            chunk.copy_from_slice(out);
         }
-        winners.copy_from_slice(&buf);
         width *= 2;
     }
 }
