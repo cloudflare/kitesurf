@@ -1591,7 +1591,7 @@ mod tests {
     fn custom_prop_parent_outside_the_pool_is_ignored() {
         let mut a = StylePool::new();
         let mut b = StylePool::new();
-        let (x, y) = (a.intern_atom("--x"), b.intern_atom("--y"));
+        let (x, y) = (b.intern_atom("--x"), b.intern_atom("--y"));
         let bad = a.set_custom_prop(CustomPropsId(0), x, "1");
         let head = b.set_custom_prop(bad, y, "2");
         assert_eq!(b.get_custom_prop(head, y), Some("2"));
