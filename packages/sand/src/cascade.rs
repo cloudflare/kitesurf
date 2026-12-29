@@ -1570,6 +1570,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
+    /// Whether `node` can match the `:root` and `:host` rules, which share a bucket.
+    fn reads_root_rules(&self, node: NodeId) -> bool {
+        let dom = self.dom;
+        dom.parent(node)
+            .is_none_or(|parent| !dom.is_element(parent))
+            || (!self.sheet_trees.is_empty() && dom.shadow_host(node).is_some())
+    }
+
     /// Whether an author rule of `rule_tree` may match `node` in `node_tree`.
     fn shadow_rule_matches(
         &self,
@@ -2217,7 +2225,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let sibling_values = self.saw_sibling_value;
         let shadow_isolated = !self.sheet_trees.is_empty()
-            && (in_shadow_tree || self.dom.assigned_slot(node).is_some());
+            && (in_shadow_tree
+                || self.dom.assigned_slot(node).is_some()
+                || self.dom.shadow_host(node).is_some());
         let base_shareable = !shadow_isolated
             && !scoped
             && !sibling_values
@@ -3092,7 +3102,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             buckets: &index.normal,
             node,
             filter,
-            is_root: dom.parent(node).is_none_or(|p| !dom.is_element(p)),
+            is_root: self.reads_root_rules(node),
         };
         gather_bucket_candidates(
             &query,
@@ -3856,10 +3866,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             buckets,
             node,
             filter,
-            is_root: self
-                .dom
-                .parent(node)
-                .is_none_or(|p| !self.dom.is_element(p)),
+            is_root: self.reads_root_rules(node),
         };
         gather_bucket_candidates(
             &query,
@@ -9711,7 +9718,8 @@ mod tests {
     fn shadow_view(shadow_first: bool) -> ShadowDom {
         let mut inner = TestDom::new();
         let root = inner.root();
-        let host = element(&mut inner, root, "x-host", &[("class", "host")]);
+        let body = element(&mut inner, root, "body", &[]);
+        let host = element(&mut inner, body, "x-host", &[("class", "host")]);
         let shadow_root = inner.create_element("shadow-root");
         let shadow_child = inner.create_element("span");
         inner.set_attr(shadow_child, "class", "secret");
@@ -9832,6 +9840,20 @@ mod tests {
             computed(&styles, view.light_child).width,
             LengthPctAuto::Auto
         );
+    }
+
+    #[test]
+    fn host_rules_do_not_reach_an_equal_sibling() {
+        let mut view = shadow_view(true);
+        let body = view.inner.parent(view.host).unwrap();
+        let plain = element(&mut view.inner, body, "x-host", &[("class", "host")]);
+        let sheet = AuthorSheet {
+            css: ":host { color: rgb(255, 0, 0) }",
+            owner: Some(view.shadow_root),
+        };
+        let styles = resolve_shadow_owned(&view, &[sheet]);
+        assert_eq!(color_of(&styles, view.host), Rgba8::rgba(255, 0, 0, 255));
+        assert_ne!(color_of(&styles, plain), color_of(&styles, view.host));
     }
 
     #[test]
@@ -10052,7 +10074,8 @@ mod tests {
         view.inner.set_attr(shadow, "style", "font-size: 40px");
         view.inner.set_attr(light, "style", "width: 1rem");
         let styles = resolve_shadow(&view, ":root { height: 5px }", &[]);
-        assert_eq!(computed(&styles, view.host).height, LengthPctAuto::Px(5.0));
+        let body = view.inner.parent(view.host).unwrap();
+        assert_eq!(computed(&styles, body).height, LengthPctAuto::Px(5.0));
         assert_eq!(computed(&styles, shadow).height, LengthPctAuto::Auto);
 
         // The host keeps the initial style here, as the document root's parent style is.
