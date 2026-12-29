@@ -14,8 +14,6 @@ use crate::bigint::{BigInt, Sign};
 use super::bigint_ops::round_shifted;
 use super::number_ops::decode_positive;
 
-const MAX_SAFE_INTEGER_PLUS_ONE: f64 = 9_007_199_254_740_992.0;
-
 /// Applies a kernel that is its own answer for NaN, zero and infinity.
 #[inline]
 fn keep_special(x: f64, kernel: impl Fn(f64) -> f64) -> f64 {
@@ -428,46 +426,8 @@ pub(crate) fn extreme<const MIN: bool>(a: f64, b: f64) -> f64 {
     a
 }
 
-fn is_integer(x: f64) -> bool {
-    x.is_finite() && x.fract() == 0.0
-}
-
-fn is_odd_integer(x: f64) -> bool {
-    if !is_integer(x) || x.abs() >= MAX_SAFE_INTEGER_PLUS_ONE {
-        return false;
-    }
-    ((x as i64) & 1) != 0
-}
-
 pub fn pow(base: f64, exponent: f64) -> f64 {
-    if exponent.is_nan() {
-        return f64::NAN;
-    }
-    if exponent == 0.0 {
-        return 1.0;
-    }
-    if base.is_nan() {
-        return f64::NAN;
-    }
-    if exponent.is_infinite() {
-        let magnitude = base.abs();
-        if magnitude == 1.0 {
-            return f64::NAN;
-        }
-        let large = (magnitude > 1.0) == exponent.is_sign_positive();
-        return if large { f64::INFINITY } else { 0.0 };
-    }
-    if base.is_infinite() || base == 0.0 {
-        let odd = is_odd_integer(exponent);
-        let negative = base.is_sign_negative() && odd;
-        let infinite_result = base.is_infinite() == (exponent > 0.0);
-        let value = if infinite_result { f64::INFINITY } else { 0.0 };
-        return if negative { -value } else { value };
-    }
-    if base < 0.0 && !is_integer(exponent) {
-        return f64::NAN;
-    }
-    base.powf(exponent)
+    super::pow::pow(base, exponent)
 }
 
 pub fn round(x: f64) -> f64 {
