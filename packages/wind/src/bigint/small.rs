@@ -8,7 +8,9 @@
 use core::cmp::Ordering;
 use alloc::boxed::Box;
 
-use super::arith::{mul_wide, mul_wide_split, sqr_wide};
+use super::arith::mul_wide;
+#[cfg(any(not(target_arch = "x86_64"), test))]
+use super::arith::{mul_wide_split, sqr_wide};
 use super::{BigInt, BigUint, Limbs, Sign, inline_u64};
 
 #[inline(always)]
@@ -72,6 +74,7 @@ fn negate_sign(sign: Sign) -> Sign {
     }
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(always)]
 fn mac(acc: u64, a_lo: u64, a_hi: u64, b: u64, carry: u64) -> (u64, u64) {
     let b_lo = b & 0xffff_ffff;
@@ -216,8 +219,9 @@ fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -
     }
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(never)]
-pub(crate) fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+pub(super) fn mul_4x4_portable(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r0) = mul_wide_split(b[0], a0_lo, a0_hi);
     let (r1, c) = mac(0, a0_lo, a0_hi, b[1], c);
@@ -241,8 +245,9 @@ pub(crate) fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
     [r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(never)]
-pub(crate) fn sqr_4(a: [u64; 4]) -> [u64; 8] {
+pub(super) fn sqr_4_portable(a: [u64; 4]) -> [u64; 8] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r1) = mul_wide_split(a[1], a0_lo, a0_hi);
     let (r2, c) = mac(0, a0_lo, a0_hi, a[2], c);
@@ -282,8 +287,9 @@ pub(crate) fn sqr_4(a: [u64; 4]) -> [u64; 8] {
     [r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(never)]
-pub(crate) fn mul_6x6(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
+pub(super) fn mul_6x6_portable(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r0) = mul_wide_split(b[0], a0_lo, a0_hi);
     let (r1, c) = mac(0, a0_lo, a0_hi, b[1], c);
@@ -321,7 +327,44 @@ pub(crate) fn mul_6x6(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
     out
 }
 
-fn sqr_small_slices(a: &[u64]) -> ([u64; 12], usize) {
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    mul_4x4_portable(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    super::wide::mul_4x4(a, b)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn sqr_4(a: [u64; 4]) -> [u64; 8] {
+    sqr_4_portable(a)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn sqr_4(a: [u64; 4]) -> [u64; 8] {
+    super::wide::sqr_4(a)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn mul_6x6(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
+    mul_6x6_portable(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn mul_6x6(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
+    super::wide::mul_6x6(a, b)
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(super) fn sqr_small_slices_portable(a: &[u64]) -> ([u64; 12], usize) {
     let mut out = [0u64; 12];
     let n = a.len();
     for i in 0..n - 1 {
@@ -359,7 +402,19 @@ fn sqr_small_slices(a: &[u64]) -> ([u64; 12], usize) {
     (out, 2 * n)
 }
 
-fn mul_small_slices(a: &[u64], b: &[u64]) -> ([u64; 12], usize) {
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn sqr_small_slices(a: &[u64]) -> ([u64; 12], usize) {
+    sqr_small_slices_portable(a)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn sqr_small_slices(a: &[u64]) -> ([u64; 12], usize) {
+    super::wide::sqr_small_slices(a)
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(super) fn mul_small_slices_portable(a: &[u64], b: &[u64]) -> ([u64; 12], usize) {
     let mut out = [0u64; 12];
     if let Some((&x, rest)) = a.split_first() {
         if x != 0 {
@@ -390,7 +445,19 @@ fn mul_small_slices(a: &[u64], b: &[u64]) -> ([u64; 12], usize) {
     (out, a.len() + b.len())
 }
 
-fn mul_small_by_u64(sign: Sign, limbs: &[u64], scalar: u64) -> BigInt {
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn mul_small_slices(a: &[u64], b: &[u64]) -> ([u64; 12], usize) {
+    mul_small_slices_portable(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn mul_small_slices(a: &[u64], b: &[u64]) -> ([u64; 12], usize) {
+    super::wide::mul_small_slices(a, b)
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(super) fn mul_small_by_u64_portable(sign: Sign, limbs: &[u64], scalar: u64) -> BigInt {
     let mut buf = [0u64; 7];
     let (s_lo, s_hi) = (scalar & 0xffff_ffff, scalar >> 32);
     let mut carry = 0u64;
@@ -413,6 +480,22 @@ fn mul_small_by_u64(sign: Sign, limbs: &[u64], scalar: u64) -> BigInt {
             carry = prod_hi + u64::from(c);
         }
     }
+    if carry != 0 {
+        buf[limbs.len()] = carry;
+    }
+    finish_bigint(sign, &buf, limbs.len() + usize::from(carry != 0))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn mul_small_by_u64(sign: Sign, limbs: &[u64], scalar: u64) -> BigInt {
+    mul_small_by_u64_portable(sign, limbs, scalar)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn mul_small_by_u64(sign: Sign, limbs: &[u64], scalar: u64) -> BigInt {
+    let mut buf = [0u64; 7];
+    let carry = super::wide::mul_by_u64_into(limbs, scalar, &mut buf[..limbs.len()]);
     if carry != 0 {
         buf[limbs.len()] = carry;
     }
@@ -503,6 +586,11 @@ impl BigInt {
                     if a.len() == 4 {
                         let buf = sqr_4([a[0], a[1], a[2], a[3]]);
                         return Some(finish_bigint(sign, &buf, 8));
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if a.len() == 6 {
+                        let buf = super::wide::sqr_6([a[0], a[1], a[2], a[3], a[4], a[5]]);
+                        return Some(finish_bigint(sign, &buf, 12));
                     }
                     let (buf, len) = sqr_small_slices(a);
                     return Some(finish_bigint(sign, &buf, len));

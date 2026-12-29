@@ -227,3 +227,192 @@ fn schoolbook_and_small_mul_sqr_match_u128_for_1_to_70_limbs() {
         );
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_wide_mul_and_sqr_match_portable() {
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    fn pattern(kind: usize, len: usize, rng: &mut Rng) -> Vec<u64> {
+        match kind {
+            0 => vec![0u64; len],
+            1 => vec![u64::MAX; len],
+            2 => (0..len)
+                .map(|i| if i % 2 == 0 { 0 } else { u64::MAX })
+                .collect(),
+            _ => (0..len).map(|_| rng.next()).collect(),
+        }
+    }
+
+    let edges = [
+        0u64,
+        1,
+        2,
+        u64::from(u32::MAX),
+        1u64 << 32,
+        (1u64 << 63) - 1,
+        1u64 << 63,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for &a in &edges {
+        assert_eq!(
+            super::arith::mul_wide(a, a),
+            super::arith::mul_wide_portable(a, a)
+        );
+        assert_eq!(super::wide::sqr_wide(a), super::arith::sqr_wide(a));
+        for &b in &edges {
+            assert_eq!(
+                super::arith::mul_wide(a, b),
+                super::arith::mul_wide_portable(a, b),
+                "mul_wide {a} {b}"
+            );
+            assert_eq!(
+                super::wide::mul_wide(a, b),
+                super::arith::mul_wide_portable(a, b),
+                "wide mul_wide {a} {b}"
+            );
+        }
+    }
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..500 {
+        let a = rng.next();
+        let b = rng.next();
+        assert_eq!(
+            super::arith::mul_wide(a, b),
+            super::arith::mul_wide_portable(a, b)
+        );
+        assert_eq!(
+            super::wide::mul_wide(a, b),
+            super::arith::mul_wide_portable(a, b)
+        );
+        assert_eq!(super::wide::sqr_wide(a), super::arith::sqr_wide(a));
+        assert_eq!(super::wide::sqr_wide(b), super::arith::sqr_wide(b));
+    }
+
+    let scalars = [
+        0u64,
+        1,
+        u64::from(u32::MAX),
+        1u64 << 32,
+        u64::MAX - 1,
+        u64::MAX,
+        rng.next(),
+    ];
+    for len in 1usize..=16 {
+        for kind in 0..4 {
+            let limbs = pattern(kind, len, &mut rng);
+            for &scalar in &scalars {
+                assert_eq!(
+                    super::arith::mul_by_u64(&limbs, scalar).unwrap(),
+                    super::arith::mul_by_u64_portable(&limbs, scalar).unwrap(),
+                    "mul_by_u64 len={len} kind={kind} scalar={scalar}"
+                );
+            }
+        }
+    }
+    for len in 1usize..=6 {
+        for kind in 0..4 {
+            let limbs = pattern(kind, len, &mut rng);
+            for &scalar in &scalars {
+                for sign in [Sign::Plus, Sign::Minus] {
+                    assert_eq!(
+                        super::small::mul_small_by_u64(sign, &limbs, scalar),
+                        super::small::mul_small_by_u64_portable(sign, &limbs, scalar),
+                        "mul_small_by_u64 len={len} kind={kind} scalar={scalar} sign={sign:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    for len in 0usize..=36 {
+        for kind in 0..4 {
+            let a = pattern(kind, len, &mut rng);
+            let b = pattern(kind, len, &mut rng);
+            let other_len = (len * 13) % 36 + 1;
+            let c = pattern(kind, other_len, &mut rng);
+            assert_eq!(
+                super::arith::mul_schoolbook(&a, &b).unwrap(),
+                super::arith::mul_schoolbook_portable(&a, &b).unwrap(),
+                "mul_schoolbook len={len} kind={kind}"
+            );
+            assert_eq!(
+                super::arith::sqr_schoolbook(&a).unwrap(),
+                super::arith::sqr_schoolbook_portable(&a).unwrap(),
+                "sqr_schoolbook len={len} kind={kind}"
+            );
+            for (x, y) in [(&a[..], &b[..]), (&a[..], &c[..]), (&c[..], &a[..])] {
+                let mut got = vec![0xDEAD_BEEF_DEAD_BEEF_u64; x.len() + y.len()];
+                let mut expected = got.clone();
+                let got_len = super::arith::mul_schoolbook_into(x, y, &mut got);
+                let expected_len = super::arith::mul_schoolbook_into_portable(x, y, &mut expected);
+                assert_eq!(got_len, expected_len);
+                assert_eq!(got, expected, "mul_schoolbook_into len={len} kind={kind}");
+            }
+            let mut got = vec![0xDEAD_BEEF_DEAD_BEEF_u64; 2 * len];
+            let mut expected = got.clone();
+            let got_len = super::arith::sqr_schoolbook_into(&a, &mut got);
+            let expected_len = super::arith::sqr_schoolbook_into_portable(&a, &mut expected);
+            assert_eq!(got_len, expected_len);
+            assert_eq!(got, expected, "sqr_schoolbook_into len={len} kind={kind}");
+        }
+    }
+
+    for len in 2usize..=6 {
+        for case in 0..54usize {
+            let kind = if case < 4 { case } else { 3 };
+            let a_vec = pattern(kind, len, &mut rng);
+            let b_vec = pattern(kind, len, &mut rng);
+            assert_eq!(
+                super::small::mul_small_slices(&a_vec, &b_vec),
+                super::small::mul_small_slices_portable(&a_vec, &b_vec),
+                "mul_small_slices len={len} case={case}"
+            );
+            assert_eq!(
+                super::small::sqr_small_slices(&a_vec),
+                super::small::sqr_small_slices_portable(&a_vec),
+                "sqr_small_slices len={len} case={case}"
+            );
+            if len == 4 {
+                let a: [u64; 4] = a_vec[..].try_into().unwrap();
+                let b: [u64; 4] = b_vec[..].try_into().unwrap();
+                assert_eq!(
+                    super::small::mul_4x4(a, b),
+                    super::small::mul_4x4_portable(a, b),
+                    "mul_4x4 case={case}"
+                );
+                assert_eq!(
+                    super::small::sqr_4(a),
+                    super::small::sqr_4_portable(a),
+                    "sqr_4 case={case}"
+                );
+            }
+            if len == 6 {
+                let a: [u64; 6] = a_vec[..].try_into().unwrap();
+                let b: [u64; 6] = b_vec[..].try_into().unwrap();
+                assert_eq!(
+                    super::small::mul_6x6(a, b),
+                    super::small::mul_6x6_portable(a, b),
+                    "mul_6x6 case={case}"
+                );
+                let got = super::wide::sqr_6(a);
+                let mut expected = [0u64; 12];
+                let expected_len = super::arith::sqr_schoolbook_into_portable(&a, &mut expected);
+                assert_eq!(expected_len, 12);
+                assert_eq!(got, expected, "sqr_6 case={case}");
+            }
+        }
+    }
+}

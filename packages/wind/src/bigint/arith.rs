@@ -104,11 +104,25 @@ pub(crate) fn trim_slice(limbs: &[u64]) -> &[u64] {
     }
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(always)]
-pub(crate) fn mul_wide(a: u64, b: u64) -> (u64, u64) {
+pub(super) fn mul_wide_portable(a: u64, b: u64) -> (u64, u64) {
     mul_wide_split(b, a & 0xffff_ffff, a >> 32)
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn mul_wide(a: u64, b: u64) -> (u64, u64) {
+    mul_wide_portable(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn mul_wide(a: u64, b: u64) -> (u64, u64) {
+    super::wide::mul_wide(a, b)
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(always)]
 pub(super) fn mul_wide_split(b: u64, a_lo: u64, a_hi: u64) -> (u64, u64) {
     let (b_lo, b_hi) = (b & 0xffff_ffff, b >> 32);
@@ -188,7 +202,8 @@ pub(super) fn sub_limbs(a: &[u64], b: &[u64]) -> Result<Vec<u64>, BigIntOverflow
     Ok(out)
 }
 
-pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntOverflow> {
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(super) fn mul_by_u64_portable(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntOverflow> {
     if scalar == 0 || limbs.is_empty() {
         return Ok(Vec::new());
     }
@@ -226,7 +241,33 @@ pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntO
     Ok(out)
 }
 
-pub(super) fn mul_schoolbook(outer: &[u64], inner: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntOverflow> {
+    mul_by_u64_portable(limbs, scalar)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntOverflow> {
+    if scalar == 0 || limbs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if scalar == 1 {
+        let mut out = try_vec_with_capacity(limbs.len())?;
+        out.extend_from_slice(limbs);
+        return Ok(out);
+    }
+    let may_carry = limbs[limbs.len() - 1].leading_zeros() + scalar.leading_zeros() < 64;
+    let mut out = try_vec_with_capacity(limbs.len() + usize::from(may_carry))?;
+    super::wide::mul_by_u64_push(limbs, scalar, &mut out);
+    Ok(out)
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(super) fn mul_schoolbook_portable(
+    outer: &[u64],
+    inner: &[u64],
+) -> Result<Vec<u64>, BigIntOverflow> {
     if outer.is_empty() || inner.is_empty() {
         return Ok(Vec::new());
     }
@@ -261,7 +302,26 @@ pub(super) fn mul_schoolbook(outer: &[u64], inner: &[u64]) -> Result<Vec<u64>, B
     Ok(out)
 }
 
-pub(super) fn sqr_schoolbook(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(super) fn mul_schoolbook(outer: &[u64], inner: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
+    mul_schoolbook_portable(outer, inner)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn mul_schoolbook(outer: &[u64], inner: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
+    if outer.is_empty() || inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let drop_top =
+        outer[outer.len() - 1].leading_zeros() + inner[inner.len() - 1].leading_zeros() >= 64;
+    let mut out = try_vec_zeroed(outer.len() + inner.len() - usize::from(drop_top))?;
+    super::wide::mul_schoolbook_vec(outer, inner, &mut out);
+    Ok(out)
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(super) fn sqr_schoolbook_portable(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
     if a.is_empty() {
         return Ok(Vec::new());
     }
@@ -303,12 +363,30 @@ pub(super) fn sqr_schoolbook(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
     Ok(out)
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(super) fn sqr_schoolbook(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
+    sqr_schoolbook_portable(a)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn sqr_schoolbook(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
+    if a.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = try_vec_zeroed(2 * a.len())?;
+    super::wide::sqr_schoolbook_into(a, &mut out);
+    Ok(out)
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[cold]
 #[inline(never)]
 fn zero_limbs(dst: &mut [u64]) {
     dst.fill(0);
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(always)]
 fn mul_first_half(slot: &mut u64, digit: u64, x_lo: u64, x_hi: u64, carry: u64) -> u64 {
     let d_lo = digit & 0xffff_ffff;
@@ -320,6 +398,7 @@ fn mul_first_half(slot: &mut u64, digit: u64, x_lo: u64, x_hi: u64, carry: u64) 
     d_hi * x_hi + (m1 >> 32) + (m2 >> 32)
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(always)]
 fn mac_half(slot: &mut u64, digit: u64, x_lo: u64, x_hi: u64, carry: u64) -> u64 {
     let d_lo = digit & 0xffff_ffff;
@@ -332,6 +411,7 @@ fn mac_half(slot: &mut u64, digit: u64, x_lo: u64, x_hi: u64, carry: u64) -> u64
     d_hi * x_hi + (m1 >> 32) + (m2 >> 32)
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(always)]
 pub(super) fn sqr_wide(x: u64) -> (u64, u64) {
     let lo = x & 0xffff_ffff;
@@ -345,7 +425,8 @@ pub(super) fn sqr_wide(x: u64) -> (u64, u64) {
     (out_hi, out_lo)
 }
 
-pub(crate) fn mul_schoolbook_into(outer: &[u64], inner: &[u64], out: &mut [u64]) -> usize {
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(super) fn mul_schoolbook_into_portable(outer: &[u64], inner: &[u64], out: &mut [u64]) -> usize {
     if outer.is_empty() || inner.is_empty() {
         return 0;
     }
@@ -377,7 +458,20 @@ pub(crate) fn mul_schoolbook_into(outer: &[u64], inner: &[u64], out: &mut [u64])
     len
 }
 
-pub(crate) fn sqr_schoolbook_into(a: &[u64], out: &mut [u64]) -> usize {
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn mul_schoolbook_into(outer: &[u64], inner: &[u64], out: &mut [u64]) -> usize {
+    mul_schoolbook_into_portable(outer, inner, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn mul_schoolbook_into(outer: &[u64], inner: &[u64], out: &mut [u64]) -> usize {
+    super::wide::mul_schoolbook_into(outer, inner, out)
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(super) fn sqr_schoolbook_into_portable(a: &[u64], out: &mut [u64]) -> usize {
     let n = a.len();
     if n == 0 {
         return 0;
@@ -435,6 +529,18 @@ pub(crate) fn sqr_schoolbook_into(a: &[u64], out: &mut [u64]) -> usize {
     }
     debug_assert_eq!(carry, 0);
     2 * n
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn sqr_schoolbook_into(a: &[u64], out: &mut [u64]) -> usize {
+    sqr_schoolbook_into_portable(a, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn sqr_schoolbook_into(a: &[u64], out: &mut [u64]) -> usize {
+    super::wide::sqr_schoolbook_into(a, out)
 }
 
 pub(super) fn mul_small_heap(a: &[u64], b: &[u64]) -> Box<[u64]> {

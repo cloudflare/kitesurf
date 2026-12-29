@@ -591,3 +591,126 @@ fn refine_quotient_fast_and_exact_paths_match_u128() {
         assert_eq!(got, expected, "{u1} {u0} {w2} {d_top} {d_next}");
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_wide_div_helpers_match_portable() {
+    let mut rng = XorShift(0x243f_6a88_85a3_08d3);
+    let divisors = [
+        1u64 << 63,
+        (1u64 << 63) + 1,
+        (1u64 << 63) + u64::from(u32::MAX),
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for &d in &divisors {
+        let v = reciprocal_u64(d);
+        for &u1 in &[0, 1, d - 1] {
+            for &u0 in &[0, 1, d - 1, d, u64::MAX] {
+                assert_eq!(
+                    div_by_reciprocal_u64(u1, u0, d, v),
+                    div_by_reciprocal_u64_portable(u1, u0, d, v),
+                    "div_by_reciprocal_u64 d={d} u1={u1} u0={u0}"
+                );
+            }
+        }
+    }
+    for _ in 0..5_000 {
+        let d = rng.next() | (1u64 << 63);
+        let u1 = rng.next() % d;
+        let u0 = rng.next();
+        let v = reciprocal_u64(d);
+        assert_eq!(
+            div_by_reciprocal_u64(u1, u0, d, v),
+            div_by_reciprocal_u64_portable(u1, u0, d, v),
+            "div_by_reciprocal_u64 d={d} u1={u1} u0={u0}"
+        );
+    }
+
+    let d_tops = [1u64 << 63, (1u64 << 63) + 1, u64::MAX - 1, u64::MAX];
+    let d_nexts = [
+        0,
+        1,
+        u64::from(u32::MAX),
+        1u64 << 32,
+        1u64 << 63,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let u0s = [0, 1, u64::from(u32::MAX), 1u64 << 63, u64::MAX];
+    let w2s = [0, 1, u64::MAX];
+    let mut tails = Vec::new();
+    for &u0 in &u0s {
+        for &w2 in &w2s {
+            tails.push((u0, w2));
+        }
+    }
+    for &d_top in &d_tops {
+        let reciprocal = reciprocal_u64(d_top);
+        let u1s = [0, 1, d_top - 1, d_top];
+        for &d_next in &d_nexts {
+            for &u1 in &u1s {
+                for &(u0, w2) in &tails {
+                    let rem = [!w2, !u0, !u1];
+                    assert_eq!(
+                        refine_quotient(u1, u0, &rem, 0, d_top, d_next, reciprocal),
+                        refine_quotient_portable(u1, u0, &rem, 0, d_top, d_next, reciprocal),
+                        "refine_quotient u1={u1} u0={u0} w2={w2} d_top={d_top} d_next={d_next}"
+                    );
+                }
+            }
+        }
+    }
+    for case in 0..5_000 {
+        let (d_top, d_next) = if case % 10 == 0 {
+            (1u64 << 63, u64::MAX)
+        } else {
+            (rng.next() | (1u64 << 63), rng.next())
+        };
+        let u1 = rng.next();
+        let u0 = rng.next();
+        let w2 = rng.next();
+        let rem = [!w2, !u0, !u1];
+        let reciprocal = reciprocal_u64(d_top);
+        assert_eq!(
+            refine_quotient(u1, u0, &rem, 0, d_top, d_next, reciprocal),
+            refine_quotient_portable(u1, u0, &rem, 0, d_top, d_next, reciprocal),
+            "refine_quotient case={case} u1={u1} u0={u0} w2={w2} d_top={d_top} d_next={d_next}"
+        );
+    }
+
+    fn pattern(kind: usize, len: usize, rng: &mut XorShift) -> Vec<u64> {
+        match kind {
+            0 => vec![0u64; len],
+            1 => vec![u64::MAX; len],
+            2 => (0..len)
+                .map(|i| if i % 2 == 0 { 0 } else { u64::MAX })
+                .collect(),
+            _ => (0..len).map(|_| rng.next()).collect(),
+        }
+    }
+
+    for len in 1usize..=36 {
+        for kind in 0..4 {
+            let divisor = pattern(kind, len, &mut rng);
+            let base = pattern(kind, len, &mut rng);
+            let qs = [
+                0,
+                1,
+                u64::from(u32::MAX),
+                1u64 << 32,
+                u64::MAX - 1,
+                u64::MAX,
+                rng.next(),
+            ];
+            for &q in &qs {
+                let mut got = base.clone();
+                let mut expected = base.clone();
+                let got_borrow = sub_mul_inverted(&mut got, &divisor, q);
+                let expected_borrow = sub_mul_inverted_portable(&mut expected, &divisor, q);
+                assert_eq!(got, expected, "len={len} kind={kind} q={q}");
+                assert_eq!(got_borrow, expected_borrow, "len={len} kind={kind} q={q}");
+            }
+        }
+    }
+}
