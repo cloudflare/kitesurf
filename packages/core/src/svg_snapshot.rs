@@ -8,7 +8,7 @@ use std::io::{Cursor, Read};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use html5ever::LocalName;
+use html5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 use kurbo::{Affine, Vec2};
 use wave_text::fonts::{FontFamilyRef, FontId, FontRegistry, FontStyle as WaveFontStyle, GenericFamily};
@@ -497,7 +497,7 @@ pub(crate) fn is_inline_svg_root(doc: &Document, node: NodeId) -> bool {
     let Some(element) = doc.element(node) else {
         return false;
     };
-    if !element.ns().is_svg() || &**doc.tag_name(element) != "svg" {
+    if !element.ns().is_svg() || *doc.tag_name(element) != local_name!("svg") {
         return false;
     }
     let mut current = doc.links(node).and_then(|links| links.parent);
@@ -580,7 +580,7 @@ pub(crate) fn inline_svg_root(doc: &Document, node: NodeId) -> Option<NodeId> {
     }
     let ancestors = std::iter::successors(Some(start), |&id| parent(id));
     let root = ancestors.filter(|&id| is_svg(id)).last()?;
-    (&**doc.tag_name(doc.element(root)?) == "svg").then_some(root)
+    (*doc.tag_name(doc.element(root)?) == local_name!("svg")).then_some(root)
 }
 
 /// What draws the tree. The page paints the CSS box of an inline `<svg>`, but nothing else paints

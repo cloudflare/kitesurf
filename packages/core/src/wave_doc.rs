@@ -1640,7 +1640,7 @@ impl WaveDoc {
                     return None;
                 }
                 let el = self.dom.element(id)?;
-                if !(el.ns().is_html() && &**self.dom.tag_name(el) == "img") {
+                if *self.dom.tag_name(el) != local_name!("img") || !el.ns().is_html() {
                     return None;
                 }
                 let has_srcset = self.dom.attr(id, &local_name!("srcset")).is_some();
@@ -1650,7 +1650,7 @@ impl WaveDoc {
                     .and_then(|links| links.parent)
                     .is_some_and(|parent| {
                         self.dom.element(parent).is_some_and(|el| {
-                            el.ns().is_html() && &**self.dom.tag_name(el) == "picture"
+                            *self.dom.tag_name(el) == local_name!("picture") && el.ns().is_html()
                         })
                     });
                 (has_srcset || in_picture).then_some(id)

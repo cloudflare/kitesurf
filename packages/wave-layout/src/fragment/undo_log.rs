@@ -61,11 +61,10 @@ const INLINE_LOG_KEEP: usize = 64;
 
 impl FragmentTree {
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
-        if self.node_fragments.get(SlotKind::Inline, &node) == Some(&fragment) {
-            return;
-        }
         let before = self.node_fragments.insert(SlotKind::Inline, node, fragment);
-        self.log_inline(InlineChange::Line(node, before));
+        if before != Some(fragment) {
+            self.log_inline(InlineChange::Line(node, before));
+        }
     }
 
     pub fn register_inline_node_extra(&mut self, node: NodeId, fragment: FragmentId) {

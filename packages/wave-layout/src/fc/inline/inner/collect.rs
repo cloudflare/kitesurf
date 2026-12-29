@@ -12,8 +12,8 @@ use crate::fc::ruby::BaseContent;
 use crate::fragment::{FragmentInit, LineItem, needs_stand_in};
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{
-    BoxStyle, DisplayMode, extract_box_style, FloatSide, is_filtered_inline, is_relative_inline,
-    LengthPct, PositionKind, VerticalAlign,
+    BoxStyle, DisplayMode, FloatSide, is_filtered_inline, is_relative_inline, LengthPct,
+    PositionKind, VerticalAlign,
 };
 use style::values::computed::UnicodeBidi;
 use super::{
@@ -1120,15 +1120,18 @@ pub(super) fn resolve_dom_style(
         if let Some(&id) = s.dom_styles_by_computed.get(&key) {
             return Some(id);
         }
-        let style = extract_box_style(cv);
-        if let Some(id) = boxes.style_id_for_computed(key) {
-            if boxes.style_by_id(id) == &style {
-                prepared.remember_computed_style(key, id);
-                s.dom_styles_by_computed.insert(key, id);
-                return Some(id);
+        let existing = boxes.style_id_for_computed(key);
+        let mut equal = false;
+        let id = BoxStyle::with_extracted(cv, |style| {
+            if let Some(id) = existing.filter(|&id| boxes.style_by_id(id) == style) {
+                equal = true;
+                return id;
             }
+            s.push_dom_style(boxes, style.clone())
+        });
+        if equal {
+            prepared.remember_computed_style(key, id);
         }
-        let id = s.push_dom_style(boxes, style);
         s.dom_styles_by_computed.insert(key, id);
         Some(id)
     })

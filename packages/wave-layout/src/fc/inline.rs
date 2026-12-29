@@ -39,6 +39,7 @@ use super::floats::LineFloat;
 use std::cell::Cell;
 use rustc_hash::FxHashMap;
 use wave_dom::flat_tree::flat_parent;
+use wave_dom::{text_buf::InternedStr, NamespaceId};
 use wave_text::bidi_segment::BidiRun;
 use wave_text::fonts::FontId;
 use wave_text::shape::{ShapedBuffer, ShapedGlyph, ShapedRun};
@@ -624,33 +625,42 @@ pub(crate) fn node_language(
     doc: Option<&wave_dom::Document>,
     node_id: Option<NodeId>,
 ) -> Option<&str> {
-    let mut cache = LanguageCache::new();
+    let mut cache = LanguageCache::default();
     find_language(doc, node_id, &markup5ever::LocalName::from("lang"), &mut cache)
 }
 /// Answers of the `lang` walk, by the element the walk starts from. The scratch owns one for
 /// a whole layout pass; the document is immutable during it, and the next pass starts a new one.
-#[derive(Default)]
 struct LanguageCache {
-    slots: [Option<(NodeId, Option<NodeId>)>; 8],
-    last: Option<(NodeId, Option<NodeId>)>,
+    slots: [Option<(NodeId, Option<InternedStr>)>; 64],
+    last: Option<(NodeId, Option<InternedStr>)>,
+}
+impl Default for LanguageCache {
+    fn default() -> Self {
+        Self { slots: [None; 64], last: None }
+    }
 }
 impl LanguageCache {
-    fn new() -> Self {
-        Self { slots: [None; 8], last: None }
-    }
     #[inline]
-    fn get(&self, node: NodeId) -> Option<Option<NodeId>> {
-        if let Some((_, owner)) = self.last.filter(|(last, _)| *last == node) {
-            return Some(owner);
+    fn get(&self, node: NodeId) -> Option<Option<InternedStr>> {
+        if let Some((_, answer)) = self.last.filter(|(last, _)| *last == node) {
+            return Some(answer);
         }
-        let (last, owner) = self.slots[node.index() as usize & 7]?;
-        (last == node).then_some(owner)
+        let (last, answer) = self.slots[node.index() as usize & 63]?;
+        (last == node).then_some(answer)
     }
     #[inline]
-    fn put(&mut self, node: NodeId, owner: Option<NodeId>) {
-        self.last = Some((node, owner));
-        self.slots[node.index() as usize & 7] = Some((node, owner));
+    fn put(&mut self, node: NodeId, answer: Option<InternedStr>) {
+        self.last = Some((node, answer));
+        self.slots[node.index() as usize & 63] = Some((node, answer));
     }
+}
+/// The interned no-namespace `lang` value of `node`, as `Document::attr` reads it.
+fn lang_interned(doc: &wave_dom::Document, node: NodeId, lang: &markup5ever::LocalName) -> Option<InternedStr> {
+    let pool = doc.attr_pool();
+    pool.attrs(doc.element(node)?)
+        .iter()
+        .find(|attr| attr.name.ns() == NamespaceId::None && pool.names.name(attr.name) == lang)
+        .map(|attr| attr.value)
 }
 /// The language of `node_id`. Every element the walk passes through gets the same answer.
 fn find_language<'a>(
@@ -665,10 +675,10 @@ fn find_language<'a>(
     } else {
         flat_parent(doc, node)?
     };
-    let mut walked = [None; 4];
+    let mut walked = [None; 32];
     let mut count = 0usize;
     let mut node = start;
-    let owner = loop {
+    let answer = loop {
         if let Some(known) = cache.get(node) {
             break known;
         }
@@ -676,8 +686,8 @@ fn find_language<'a>(
             *slot = Some(node);
             count += 1;
         }
-        if doc.attr(node, lang).is_some() {
-            break Some(node);
+        if let Some(value) = lang_interned(doc, node, lang) {
+            break Some(value);
         }
         match flat_parent(doc, node) {
             Some(parent) => node = parent,
@@ -686,11 +696,10 @@ fn find_language<'a>(
     };
     // The nearest nodes go in last: the next text is most likely to share one of them.
     for visited in walked.iter().take(count).rev().flatten() {
-        cache.put(*visited, owner);
+        cache.put(*visited, answer);
     }
-    owner
-        .and_then(|owner| doc.attr(owner, lang))
-        .map(str::trim)
+    answer
+        .map(|value| doc.strings().get(value).trim())
         .filter(|value| !value.is_empty())
 }
 fn lang_is_ja_zh_text(language: Option<&str>) -> bool {

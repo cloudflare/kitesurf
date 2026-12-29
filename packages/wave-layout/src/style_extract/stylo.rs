@@ -245,6 +245,27 @@ fn cache_style(key: StyleKey, cv: &ComputedValues, style: &BoxStyle) {
     });
 }
 
+impl BoxStyle {
+    /// Run `f` on the box style of `cv` without copying it out of the memo.
+    pub(crate) fn with_extracted<R>(cv: &ComputedValues, f: impl FnOnce(&BoxStyle) -> R) -> R {
+        let key = style_key(cv);
+        EXTRACTED.with(|cache| {
+            {
+                let cache = cache.borrow();
+                let slot = cache.get(slot_of(&key)).and_then(|slot| slot.as_deref());
+                if let Some(slot) = slot.filter(|slot| slot.key == key) {
+                    return f(&slot.style);
+                }
+            }
+            #[cfg(test)]
+            EXTRACTIONS.with(|count| count.set(count.get() + 1));
+            let style = extract_box_style_uncached(cv);
+            cache_style(key, cv, &style);
+            f(&style)
+        })
+    }
+}
+
 /// The box style of a computed style, reusing the last extraction of the same style structs.
 pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let key = style_key(cv);

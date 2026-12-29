@@ -290,17 +290,13 @@ impl BoxStyle {
             FontStyle::Italic => (1, 0.0),
             FontStyle::Oblique(degrees) => (2, degrees),
         };
-        let mut key =
-            0xcbf2_9ce4_8422_2325u64 ^ (slant | u64::from(self.generic_family as u8) << 8);
-        for word in [
-            u64::from(degrees.to_bits()),
-            u64::from(self.font_weight.to_bits()),
-            u64::from(self.font_stretch().to_bits()),
-            self.font_families.families_hash(),
-        ] {
-            key = (key ^ word).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        key
+        let key = u64::from(degrees.to_bits())
+            ^ u64::from(self.font_weight.to_bits()).rotate_left(17)
+            ^ u64::from(self.font_stretch().to_bits()).rotate_left(34)
+            ^ self.font_families.families_hash().rotate_left(51)
+            ^ slant
+            ^ (u64::from(self.generic_family as u8) << 8);
+        key.wrapping_mul(0x0000_0100_0000_01b3)
     }
 
     rare_flags! {

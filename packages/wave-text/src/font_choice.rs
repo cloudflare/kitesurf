@@ -17,8 +17,9 @@ const INLINE_LANG_BYTES: usize = 16;
 struct Slot {
     key: u64,
     font_key: u64,
-    text: [u8; INLINE_TEXT_BYTES],
-    lang: [u8; INLINE_LANG_BYTES],
+    /// The text bytes packed little-endian, so equal keys mean equal strings.
+    text: (u64, u64, u64),
+    lang: (u64, u64),
     /// Text length in bits 0..8, language length in bits 8..16.
     lens: u16,
     font: u32,
@@ -28,12 +29,30 @@ struct Slot {
 const EMPTY: Slot = Slot {
     key: 0,
     font_key: 0,
-    text: [0; INLINE_TEXT_BYTES],
-    lang: [0; INLINE_LANG_BYTES],
+    text: (0, 0, 0),
+    lang: (0, 0),
     lens: 0,
     font: NO_FONT,
     weight: 0.0,
 };
+
+/// Pack up to 24 bytes little-endian, with no string compare on a hit.
+fn pack_text(bytes: &[u8]) -> (u64, u64, u64) {
+    let mut words = [0u64; 3];
+    for (index, &byte) in bytes.iter().enumerate() {
+        words[index / 8] |= u64::from(byte) << ((index % 8) * 8);
+    }
+    (words[0], words[1], words[2])
+}
+
+/// Pack up to 16 bytes little-endian, with no string compare on a hit.
+fn pack_lang(bytes: &[u8]) -> (u64, u64) {
+    let mut words = [0u64; 2];
+    for (index, &byte) in bytes.iter().enumerate() {
+        words[index / 8] |= u64::from(byte) << ((index % 8) * 8);
+    }
+    (words[0], words[1])
+}
 
 /// Direct-mapped cache of font lookups, valid for one state of the registry.
 #[derive(Clone, Debug)]
@@ -71,11 +90,14 @@ impl FontChoices {
 
     /// Whether `slot` holds the answer for this key and text.
     #[inline]
-    fn matches(slot: &Slot, font_key: u64, text: &str, lang: &str, lens: u16) -> bool {
-        slot.font_key == font_key
-            && slot.lens == lens
-            && &slot.text[..text.len()] == text.as_bytes()
-            && &slot.lang[..lang.len()] == lang.as_bytes()
+    fn matches(
+        slot: &Slot,
+        font_key: u64,
+        text: (u64, u64, u64),
+        lang: (u64, u64),
+        lens: u16,
+    ) -> bool {
+        slot.font_key == font_key && slot.lens == lens && slot.text == text && slot.lang == lang
     }
 
     /// The font and weight for `text` in a style whose font selection hashes to `font_key`.
@@ -93,9 +115,11 @@ impl FontChoices {
             return resolve();
         }
         let lens = text.len() as u16 | ((lang.len() as u16) << 8);
+        let text_key = pack_text(text.as_bytes());
+        let lang_key = pack_lang(lang.as_bytes());
         if let Some(last) = self.last {
             let slot = &self.slots[last];
-            if Self::matches(slot, font_key, text, lang, lens) {
+            if Self::matches(slot, font_key, text_key, lang_key, lens) {
                 return FontId::from_index(slot.font).map(|font| (font, slot.weight));
             }
         }
@@ -106,21 +130,19 @@ impl FontChoices {
         let key = lookup_key(font_key, text, language) | 1;
         let index = (key >> 1) as usize & (SLOTS - 1);
         let slot = &self.slots[index];
-        if slot.key != key || !Self::matches(slot, font_key, text, lang, lens) {
+        if slot.key != key || !Self::matches(slot, font_key, text_key, lang_key, lens) {
             let found = resolve();
             let (font, weight) =
                 found.map_or((NO_FONT, 0.0), |(font, weight)| (font.index(), weight));
-            let mut entry = Slot {
+            let entry = Slot {
                 key,
                 font_key,
-                text: [0; INLINE_TEXT_BYTES],
-                lang: [0; INLINE_LANG_BYTES],
+                text: text_key,
+                lang: lang_key,
                 lens,
                 font,
                 weight,
             };
-            entry.text[..text.len()].copy_from_slice(text.as_bytes());
-            entry.lang[..lang.len()].copy_from_slice(lang.as_bytes());
             self.slots[index] = entry;
             self.last = Some(index);
             return found;

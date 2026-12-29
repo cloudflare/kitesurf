@@ -1,4 +1,4 @@
-use super::{lookup_key, FontChoices, EMPTY, SLOTS};
+use super::{lookup_key, pack_text, FontChoices, EMPTY, SLOTS};
 use crate::fonts::FontId;
 
 #[test]
@@ -31,6 +31,27 @@ fn repeated_style_and_text_reuses_the_last_answer() {
 }
 
 #[test]
+fn equal_prefix_with_different_tail_does_not_reuse() {
+    let mut choices = FontChoices::default();
+    let first = choices.get_or_resolve(1, "abcdefghA", None, || {
+        Some((FontId::from_index(0).expect("id"), 400.0))
+    });
+    assert_eq!(
+        first.map(|(font, weight)| (font.index(), weight)),
+        Some((0, 400.0))
+    );
+    let second = choices.get_or_resolve(1, "abcdefghB", None, || {
+        Some((FontId::from_index(1).expect("id"), 700.0))
+    });
+    assert_eq!(
+        second.map(|(font, weight)| (font.index(), weight)),
+        Some((1, 700.0))
+    );
+    assert!(choices
+        .get_or_resolve(1, "abcdefghA", Some("zh-Hans-CN"), || None)
+        .is_none());
+}
+#[test]
 fn colliding_key_does_not_reuse_another_text() {
     let mut choices = FontChoices::default();
     let first = choices.get_or_resolve(1, "a", None, || {
@@ -45,7 +66,7 @@ fn colliding_key_does_not_reuse_another_text() {
     let mut forged = EMPTY;
     forged.key = key;
     forged.font_key = 1;
-    forged.text[0] = b'a';
+    forged.text = pack_text(b"a");
     forged.lens = 1;
     forged.font = 0;
     forged.weight = 400.0;
