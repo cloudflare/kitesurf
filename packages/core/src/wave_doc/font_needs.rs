@@ -16,7 +16,7 @@ use wave_layout::marker_chars::MarkerChars;
 use wave_layout::style_extract::is_display_none;
 
 use super::font_demand::{
-    for_pseudo_text, font_demand_of, marker_demand, shows_text_element, CharSet, Hidden,
+    for_pseudo_text, font_demand_of, marker_demand, shows_text_element, CharSet, Demands, Hidden,
 };
 use super::{count_visits, face_covers_text, FontDemand, PendingFontFace, WaveDoc};
 
@@ -35,13 +35,19 @@ pub(super) struct FontNeeds {
 }
 
 impl FontNeeds {
-    fn of_page(dom: &Document) -> Self {
+    /// Reads the page once, returning the needs and how often the page makes each demand.
+    fn of_page(dom: &Document, count_demands: bool) -> (Self, Vec<(FontDemand, u32)>) {
         let mut needs = Self {
             sheets: sheets_of(dom),
             ..Self::default()
         };
-        Reader::new(dom, &[], &mut needs).read_page();
-        needs
+        let counts = {
+            let mut reader = Reader::new(dom, &[], &mut needs);
+            reader.collect_demands = count_demands;
+            reader.read_page();
+            std::mem::take(&mut reader.demands).into_found()
+        };
+        (needs, counts)
     }
 
     /// Whether another `@counter-style` can give the markers other characters. Their styles stay
@@ -136,6 +142,8 @@ struct Reader<'a> {
     marker_chars: Option<MarkerChars<'a>>,
     marker_scratch: FxHashSet<char>,
     hidden: Hidden,
+    collect_demands: bool,
+    demands: Demands,
 }
 
 impl<'a> Reader<'a> {
@@ -148,10 +156,12 @@ impl<'a> Reader<'a> {
             marker_chars: None,
             marker_scratch: FxHashSet::default(),
             hidden: Hidden::default(),
+            collect_demands: false,
+            demands: Demands::default(),
         }
     }
 
-    fn read_page(mut self) {
+    fn read_page(&mut self) {
         let dom = self.dom;
         let mut stack = vec![(dom.root(), false, false)];
         while let Some((id, reads_text, no_text)) = stack.pop() {
@@ -160,6 +170,9 @@ impl<'a> Reader<'a> {
                 continue;
             };
             if links.kind == NodeKind::Text {
+                if let Some(next) = links.next_sibling {
+                    stack.push((next, reads_text, no_text));
+                }
                 if reads_text && !no_text {
                     if let Some(text) = dom.text(id) {
                         self.add_chars(text);
@@ -167,29 +180,36 @@ impl<'a> Reader<'a> {
                 }
                 continue;
             }
-            let Some(element) = dom.element(id) else {
-                for child in children(dom, id) {
-                    stack.push((child, reads_text, no_text));
+            let element = dom.element(id);
+            let mut shadow = None;
+            let mut child_reads = reads_text;
+            let mut child_no_text = no_text;
+            if let Some(element) = element {
+                let is_hidden = dom.stylo_data(id).is_some_and(|data| {
+                    data.borrow()
+                        .styles
+                        .get_primary()
+                        .is_some_and(|style| is_display_none(style))
+                });
+                if is_hidden {
+                    if let Some(next) = links.next_sibling {
+                        stack.push((next, reads_text, no_text));
+                    }
+                    continue;
                 }
-                continue;
-            };
-            let is_hidden = dom.stylo_data(id).is_some_and(|data| {
-                data.borrow()
-                    .styles
-                    .get_primary()
-                    .is_some_and(|style| is_display_none(style))
-            });
-            if is_hidden {
-                continue;
+                let shows = shows_text_element(dom, element);
+                child_reads = shows && self.read_element_of(id, element, None, false);
+                child_no_text = no_text || !shows;
+                shadow = element.shadow_root();
             }
-            let shows = shows_text_element(dom, element);
-            let reads = shows && self.read_element_of(id, element, None, false);
-            let child_no_text = no_text || !shows;
-            if let Some(shadow) = element.shadow_root() {
-                stack.push((shadow, reads, false));
+            if let Some(shadow) = shadow {
+                stack.push((shadow, child_reads, false));
             }
-            for child in children(dom, id) {
-                stack.push((child, reads, child_no_text));
+            if let Some(next) = links.next_sibling {
+                stack.push((next, reads_text, no_text));
+            }
+            if let Some(first) = links.first_child() {
+                stack.push((first, child_reads, child_no_text));
             }
         }
     }
@@ -239,9 +259,10 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        if old.is_none_or(|(_, style)| style.get_list() != new.get_list())
-            && new.get_box().display.is_list_item()
-        {
+        let list_changed = old.is_none_or(|(_, style)| {
+            !std::ptr::eq(style.get_list(), new.get_list()) && style.get_list() != new.get_list()
+        });
+        if list_changed && new.get_box().display.is_list_item() {
             self.read_marker(id);
         }
         if read_new_texts && old.is_none() {
@@ -251,6 +272,9 @@ impl<'a> Reader<'a> {
     }
 
     fn read_font(&mut self, style: &ComputedValues) {
+        if self.collect_demands {
+            self.demands.add_cv(style);
+        }
         let font: *const Font = style.get_font();
         if !self.read_fonts.insert(font) {
             return;
@@ -261,15 +285,8 @@ impl<'a> Reader<'a> {
     }
 
     fn read_pseudo(&mut self, pseudo: &PseudoElement, style: &ComputedValues) {
-        if !for_pseudo_text(pseudo, style, |value| self.add_chars(value)) {
-            return;
-        }
-        let font: *const Font = style.get_font();
-        if !self.read_fonts.insert(font) {
-            return;
-        }
-        if let Some(font) = font_demand_of(style) {
-            self.needs.add_font(font);
+        if for_pseudo_text(pseudo, style, |value| self.add_chars(value)) {
+            self.read_font(style);
         }
     }
 
@@ -318,8 +335,14 @@ impl<'a> Reader<'a> {
     /// Only a character that a face on hold has can start one. Most new ones are in none, such as
     /// a letter of an alphabet whose face is there already.
     fn add_chars(&mut self, text: &str) {
+        #[cfg(test)]
+        super::FONT_TEXT_READS.set(super::FONT_TEXT_READS.get() + 1);
         let has_pending = !self.pending.is_empty();
         let mut is_on_hold = false;
+        if self.needs.chars.covers_ascii_text() && text.is_ascii() && is_ascii_text(text.as_bytes())
+        {
+            return;
+        }
         if text.is_ascii() {
             // A page is nearly all ASCII: one pass builds the bits, then only new ones are checked.
             let mut bits = [0u64; 2];
@@ -380,6 +403,26 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Whether every byte is ASCII graphic or space, eight bytes at a time.
+fn is_ascii_text(bytes: &[u8]) -> bool {
+    let high = 0x8080_8080_8080_8080u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let mut buffer = [0u8; 8];
+        buffer.copy_from_slice(chunk);
+        let word = u64::from_le_bytes(buffer);
+        let below_space = word.wrapping_sub(0x2020_2020_2020_2020) & high != 0;
+        let is_delete = word.wrapping_add(0x0101_0101_0101_0101) & high != 0;
+        if word & high != 0 || below_space || is_delete {
+            return false;
+        }
+    }
+    chunks
+        .remainder()
+        .iter()
+        .all(|&byte| (b' '..0x7f).contains(&byte))
+}
+
 impl WaveDoc {
     /// Start the faces that the page needs by now. Reading all of it to find them is only worth it
     /// if one of the fonts and characters that it had can still start a face.
@@ -389,20 +432,51 @@ impl WaveDoc {
             return;
         }
         let had_known = known.is_some();
-        let mut needs = known.unwrap_or_else(|| FontNeeds::of_page(&self.dom));
         let on_hold = self.pending_font_faces.len();
+        let (mut needs, counts) = match known {
+            Some(needs) => (needs, None),
+            None => {
+                let (needs, counts) = FontNeeds::of_page(&self.dom, true);
+                (needs, Some(counts))
+            }
+        };
         if self.can_start_face(&needs) {
             count_visits(self.dom.node_count());
-            self.flush_needed_font_faces();
+            match counts {
+                Some(counts) => self.flush_collected_font_faces(&needs, counts),
+                None => self.flush_needed_font_faces(),
+            }
             if had_known && self.pending_font_faces.len() == on_hold {
                 // What asked for the face is gone, and would ask again on every flush.
                 // The page as it is now does not.
-                needs = FontNeeds::of_page(&self.dom);
+                needs = FontNeeds::of_page(&self.dom, false).0;
             }
         }
         // While a face is on its way its text falls to the next family, which can start another.
         needs.set_checked(self.pending_font_faces.len() == on_hold);
         self.font_needs = Some(needs);
+    }
+
+    /// Starts the faces that a full read of the page found, without reading it again.
+    fn flush_collected_font_faces(&mut self, needs: &FontNeeds, counts: Vec<(FontDemand, u32)>) {
+        let active_text = needs.chars.to_text();
+        for ((families, style, weight, load_all), count) in &counts {
+            for _ in 0..*count {
+                let pending = self.pending_font_faces.len();
+                self.demand_families_in_order(families, *style, *weight, &active_text, *load_all);
+                if self.pending_font_faces.len() == pending {
+                    break;
+                }
+            }
+        }
+        for (font, chars, _) in &needs.markers {
+            if chars.is_empty() {
+                continue;
+            }
+            let (families, style, weight, load_all) = font;
+            let text = chars.to_text();
+            self.demand_families_in_order(families, *style, *weight, &text, *load_all);
+        }
     }
 
     /// Another family can be next after a face came, went or was started. The fonts and characters

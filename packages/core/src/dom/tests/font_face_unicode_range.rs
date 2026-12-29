@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::wave_doc::{PendingFontFace, WaveDoc};
+use crate::wave_doc::{PendingFontFace, WaveDoc, FONT_TEXT_READS};
 use html5ever::local_name;
 use wave_dom::{Document, NamespaceId, Viewport};
 
@@ -843,4 +843,110 @@ fn generated_text_counts_again_only_for_a_new_kind_of_face() {
         !doc.doc.text_uses_codepoints(HAN),
         "generated text leaves with its box"
     );
+}
+
+#[test]
+fn mixed_page_requests_the_same_faces() {
+    let css = r#"
+        @font-face { font-family: "Body"; src: url("/body-latin"); unicode-range: U+0-FF; }
+        @font-face { font-family: "Body"; src: url("/body-greek"); unicode-range: U+370-3FF; }
+        @font-face { font-family: "Display"; src: url("/display-latin"); unicode-range: U+0-FF; }
+        @font-face { font-family: "Hidden"; src: url("/hidden"); }
+        body { font-family: "Body"; }
+        h1 { font-family: "Display"; }
+        textarea { font-family: "Body"; }
+        .gone { display: none; font-family: "Hidden"; }
+        li::marker { font-family: "Body"; }
+        p::before { content: "\3A9"; font-family: "Body"; }
+    "#;
+    let body = "<h1>Title</h1><p>text</p><textarea>edit</textarea>\
+        <ul><li>item</li></ul><div class='gone'>secret</div>";
+    let mut doc = document_with_stylesheet(css, body);
+    doc.resolve(2);
+    let mut requests = doc.requests();
+    requests.sort();
+    assert_eq!(
+        requests,
+        [
+            "https://fonts.test/body-greek",
+            "https://fonts.test/body-latin",
+            "https://fonts.test/display-latin",
+        ]
+    );
+}
+
+#[test]
+fn a_face_added_after_first_layout_requests_only_with_its_characters() {
+    let cases: [(&str, &[&str]); 3] = [
+        ("<p>hello</p>", &[]),
+        ("<p>\u{3A9}</p>", &["https://fonts.test/late"]),
+        ("<p style='font-family: \"Other\"'>\u{3A9}</p>", &[]),
+    ];
+    for (body, expected) in cases {
+        let mut doc = document_with_stylesheet("p { font-family: \"Late\"; }", body);
+        doc.resolve(2);
+        let style = doc
+            .doc
+            .create_element(local_name!("style"), NamespaceId::Html, None);
+        let rule = doc.doc.create_text(
+            "@font-face { font-family: \"Late\"; src: url(\"/late\"); unicode-range: U+370-3FF; }",
+        );
+        doc.doc.append_child(style, rule);
+        let head = doc
+            .doc
+            .query_selector(doc.doc.root(), "head")
+            .expect("selector")
+            .expect("head");
+        doc.doc.append_child(head, style);
+        doc.resolve_style();
+        assert_eq!(doc.requests(), expected, "{body}");
+    }
+}
+
+#[test]
+fn added_text_requests_the_subset_that_holds_it() {
+    let css = r#"
+        @font-face { font-family: "Sub"; src: url("/greek"); unicode-range: U+370-3FF; }
+        @font-face { font-family: "Sub"; src: url("/cyrillic"); unicode-range: U+400-4FF; }
+        p { font-family: "Sub"; }
+    "#;
+    let mut doc = document_with_stylesheet(css, "<p id='p'>hello</p>");
+    doc.resolve(2);
+    assert!(doc.requests().is_empty());
+    let p = doc
+        .doc
+        .query_selector(doc.doc.root(), "#p")
+        .expect("selector")
+        .expect("#p");
+    let cyrillic = doc.doc.create_text("\u{416}");
+    doc.doc.append_child(p, cyrillic);
+    doc.resolve_style();
+    assert_eq!(doc.requests(), ["https://fonts.test/cyrillic"]);
+    let greek = doc.doc.create_text("\u{3A9}");
+    doc.doc.append_child(p, greek);
+    doc.resolve_style();
+    let mut requests = doc.requests();
+    requests.sort();
+    assert_eq!(
+        requests,
+        ["https://fonts.test/cyrillic", "https://fonts.test/greek"]
+    );
+}
+
+#[test]
+fn a_page_reads_its_text_once_only_with_faces_on_hold() {
+    let body = "<p>one</p><p>two</p><p>three</p>";
+    let mut plain = document_with_stylesheet("p { font-family: \"Unused\"; }", body);
+    FONT_TEXT_READS.set(0);
+    plain.resolve_style();
+    assert_eq!(FONT_TEXT_READS.get(), 0, "no pending face reads no text");
+
+    let css = r#"
+        @font-face { font-family: "Unused"; src: url("/unused"); unicode-range: U+E000-E0FF; }
+        p { font-family: "Unused"; }
+    "#;
+    let mut faced = document_with_stylesheet(css, body);
+    FONT_TEXT_READS.set(0);
+    faced.resolve_style();
+    assert_eq!(FONT_TEXT_READS.get(), 3, "each text is read once");
 }

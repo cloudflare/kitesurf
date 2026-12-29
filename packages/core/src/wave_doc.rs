@@ -420,6 +420,8 @@ pub struct WaveDoc {
     /// `None` until a flush with faces on hold reads the page, and after a change that no restyle
     /// told about.
     font_needs: Option<FontNeeds>,
+    /// Whether an inline SVG element has been seen, so pages without one skip SVG walks.
+    has_inline_svg: bool,
     pub loaded_stylesheets: FxHashMap<NodeId, usize>,
     pub loaded_stylesheet_media: FxHashMap<NodeId, Option<String>>,
     pub pending_link_stylesheets: FxHashMap<NodeId, (String, bool)>,
@@ -668,6 +670,7 @@ impl WaveDoc {
             declared_font_faces: Vec::new(),
             seen_font_faces: FxHashSet::default(),
             font_needs: None,
+            has_inline_svg: false,
             loaded_stylesheets: FxHashMap::default(),
             loaded_stylesheet_media: FxHashMap::default(),
             pending_link_stylesheets: FxHashMap::default(),
@@ -1159,41 +1162,33 @@ impl WaveDoc {
             let pending = &self.pending_font_faces;
             needs.read_changes(&self.dom, pending, &restyled, all_new, &layout_dirty_nodes);
         }
-        let redrawn = match had_font_invalidation {
-            true => self.redrawn_in_svgs(&restyled).into(),
-            false => Cow::Borrowed(&*restyled),
-        };
-        let svgs =
-            self.refresh_changed_svgs(&redrawn, all_new, &layout_dirty_nodes, &style_dirty, update);
-        let marker_images_changed = self.discover_css_images(&restyled, all_new);
-        let mut damage = self.dom.damage();
-        if replaced_dirty {
-            damage.insert(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        }
-        let mut changed_nodes = Vec::new();
-        let mut paint_nodes = Vec::new();
-        let mut ink_nodes = Vec::new();
-        let mut layout_style_changed = svgs.needs_layout || marker_images_changed;
-        let mut effects_need_layout = false;
-        let mut paints_outside_boxes = false;
         let mut has_untracked_mutation = false;
-        let mut moves = !svgs.repainted.is_empty();
+        let mut has_new_highlight = false;
         let shows_selection =
             self.dom.text_selection().is_some() || self.dom.get_focussed_node_id().is_some();
-        let mut has_new_highlight = false;
+        let mut all_new_svg_roots = None;
         if all_new {
             // Every element got its first style in this pass, and the list holds none of them.
             has_untracked_mutation = true;
+            let mut roots = Vec::new();
             for (id, links) in self.dom.iter_nodes() {
                 if links.kind != NodeKind::Element {
                     continue;
                 }
-                let in_svg = self.dom.element(id).is_some_and(|el| {
-                    el.ns().is_svg()
-                        && inline_svg_root(&self.dom, id).is_some_and(|root| root != id)
-                });
-                if in_svg {
+                let Some(el) = self.dom.element(id) else {
                     continue;
+                };
+                if el.ns().is_svg() {
+                    let root = inline_svg_root(&self.dom, id);
+                    if root.is_some() {
+                        self.has_inline_svg = true;
+                    }
+                    if root.is_some_and(|root| root != id) {
+                        continue;
+                    }
+                    if let Some(root) = root {
+                        roots.push(root);
+                    }
                 }
                 let Some(wrapper) = self.dom.stylo_data(id) else {
                     continue;
@@ -1206,7 +1201,7 @@ impl WaveDoc {
                 if shows_selection && !new_all.pseudos.is_empty() {
                     has_new_highlight |= highlight_changed(&ElementStyles::default(), new_all);
                 }
-                let reach = filter_reach(new_all);
+                let reach = styles_filter_reach(new_all);
                 if reach > 0.0 {
                     self.filter_reaches.insert(id, reach);
                     self.resource_nodes.insert(id);
@@ -1214,7 +1209,31 @@ impl WaveDoc {
                     self.filter_reaches.remove(&id);
                 }
             }
+            all_new_svg_roots = Some(roots);
         }
+        let redrawn = match had_font_invalidation {
+            true => self.redrawn_in_svgs(&restyled).into(),
+            false => Cow::Borrowed(&*restyled),
+        };
+        let svgs = self.refresh_changed_svgs(
+            &redrawn,
+            &layout_dirty_nodes,
+            &style_dirty,
+            update,
+            all_new_svg_roots,
+        );
+        let marker_images_changed = self.discover_css_images(&restyled, all_new);
+        let mut damage = self.dom.damage();
+        if replaced_dirty {
+            damage.insert(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
+        let mut changed_nodes = Vec::new();
+        let mut paint_nodes = Vec::new();
+        let mut ink_nodes = Vec::new();
+        let mut layout_style_changed = svgs.needs_layout || marker_images_changed;
+        let mut effects_need_layout = false;
+        let mut paints_outside_boxes = false;
+        let mut moves = !svgs.repainted.is_empty();
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
         let mut compared = NodeBits::default();
@@ -1253,7 +1272,7 @@ impl WaveDoc {
                 || old_primary
                     .is_none_or(|old| !std::ptr::eq(old.get_effects(), new.get_effects()));
             if effects_changed {
-                let reach = filter_reach(new_all);
+                let reach = styles_filter_reach(new_all);
                 if reach > 0.0 {
                     self.filter_reaches.insert(id, reach);
                     self.resource_nodes.insert(id);
@@ -2571,6 +2590,7 @@ impl WaveDoc {
         let Some(root) = inline_svg_root(&self.dom, node) else {
             return;
         };
+        self.has_inline_svg = true;
         self.svg_measurements.forget(&self.dom, root, node);
         let parent = self.dom.links(node).and_then(|links| links.parent);
         self.svg_changes.extend(parent.into_iter().chain([node]));
@@ -2727,45 +2747,41 @@ impl WaveDoc {
     fn refresh_changed_svgs(
         &mut self,
         restyled: &[(NodeId, ElementStyles)],
-        all_new: bool,
         mutated: &[NodeId],
         style_dirty: &[NodeId],
         update: SvgUpdate,
+        all_new_roots: Option<Vec<NodeId>>,
     ) -> SvgChanges {
         self.forget_restyled_svg_elements(restyled);
+        let viewport = self.dom.viewport();
+        let viewport = (viewport.width, viewport.height);
+        let same_viewport = self.svg_viewport.replace(viewport) == Some(viewport);
         if update == SvgUpdate::None {
             // This flush clears the marks of `style_dirty`, while those of `mutated` stay until
             // the next layout.
-            for &(node, _) in restyled {
-                if self.dom.element(node).is_some_and(|el| el.ns().is_svg())
-                    && inline_svg_root(&self.dom, node).is_some()
-                {
-                    self.svg_changes.insert(node);
-                }
-            }
-            if all_new {
-                // Every element got its first style in this pass, and the list holds none.
-                for (node, links) in self.dom.iter_nodes() {
-                    if links.kind == NodeKind::Element
-                        && self.dom.element(node).is_some_and(|el| el.ns().is_svg())
+            if self.has_inline_svg {
+                for &(node, _) in restyled {
+                    if self.dom.element(node).is_some_and(|el| el.ns().is_svg())
                         && inline_svg_root(&self.dom, node).is_some()
                     {
                         self.svg_changes.insert(node);
                     }
                 }
+                let in_svg = |node: &NodeId| inline_svg_root(&self.dom, *node).is_some();
+                self.svg_changes
+                    .extend(style_dirty.iter().copied().filter(in_svg));
             }
-            let in_svg = |node: &NodeId| inline_svg_root(&self.dom, *node).is_some();
-            self.svg_changes
-                .extend(style_dirty.iter().copied().filter(in_svg));
+            if let Some(roots) = all_new_roots {
+                self.svg_changes.extend(roots);
+            }
             return SvgChanges::default();
         }
         let noted = std::mem::take(&mut self.svg_changes).into_iter();
         let noted = noted.filter(|&node| self.dom.is_in_document(node));
         let mutated: Vec<NodeId> = mutated.iter().copied().chain(noted).collect();
-        let viewport = self.dom.viewport();
-        let viewport = (viewport.width, viewport.height);
-        let same_viewport = self.svg_viewport.replace(viewport) == Some(viewport);
-        let roots = if all_new || !same_viewport {
+        let roots = if let Some(roots) = all_new_roots {
+            roots
+        } else if !same_viewport {
             self.all_svg_roots()
         } else {
             self.changed_svg_roots(restyled, &mutated, style_dirty)
@@ -2785,7 +2801,7 @@ impl WaveDoc {
     }
 
     fn forget_restyled_svg_elements(&mut self, restyled: &[(NodeId, ElementStyles)]) {
-        if self.svg_measurements.is_empty() {
+        if self.svg_measurements.is_empty() || !self.has_inline_svg {
             return;
         }
         for &(node, _) in restyled {
@@ -2801,6 +2817,9 @@ impl WaveDoc {
         &self,
         restyled: &[(NodeId, ElementStyles)],
     ) -> Vec<(NodeId, ElementStyles)> {
+        if !self.has_inline_svg {
+            return Vec::new();
+        }
         let is_redrawn = |(node, old): &&(NodeId, ElementStyles)| {
             inline_svg_root(&self.dom, *node).is_some()
                 && element_styles(&self.dom, *node).is_none_or(|new| !draws_alike(old, &new))
@@ -2808,9 +2827,10 @@ impl WaveDoc {
         restyled.iter().filter(is_redrawn).cloned().collect()
     }
 
-    fn all_svg_roots(&self) -> Vec<NodeId> {
+    fn all_svg_roots(&mut self) -> Vec<NodeId> {
         count_visits(self.dom.node_count());
-        self.dom
+        let roots: Vec<NodeId> = self
+            .dom
             .iter_nodes()
             .filter_map(|(id, links)| {
                 if links.kind != NodeKind::Element {
@@ -2818,7 +2838,9 @@ impl WaveDoc {
                 }
                 is_inline_svg_root(&self.dom, id).then_some(id)
             })
-            .collect()
+            .collect();
+        self.has_inline_svg |= !roots.is_empty();
+        roots
     }
 
     /// The inline SVGs around everything that has another style, attribute, text or child list,
@@ -2829,6 +2851,9 @@ impl WaveDoc {
         mutated: &[NodeId],
         style_dirty: &[NodeId],
     ) -> Vec<NodeId> {
+        if !self.has_inline_svg {
+            return Vec::new();
+        }
         let restyled = restyled.iter().map(|&(node, _)| node);
         let changed = restyled.chain(mutated.iter().copied());
         let mut roots: FxHashSet<NodeId> = changed
@@ -3403,6 +3428,9 @@ impl WaveDoc {
                 )
             });
             let in_svg = ancestor_svg || tag.as_ref().is_some_and(|(_, svg, _)| *svg);
+            if in_svg {
+                self.has_inline_svg = true;
+            }
             if self
                 .dom
                 .links(id)
@@ -4006,6 +4034,22 @@ pub(crate) fn count_visits(nodes: usize) {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FONT_DEMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FONT_TEXT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The filter reach of styles, skipping the check for the many styles that carry no filter.
+fn styles_filter_reach(styles: &ElementStyles) -> f64 {
+    let Some(primary) = styles.get_primary() else {
+        return 0.0;
+    };
+    let effects = primary.get_effects();
+    let plain = effects.filter.0.is_empty()
+        && effects.backdrop_filter.0.is_empty()
+        && styles.pseudos.is_empty();
+    if plain {
+        return 0.0;
+    }
+    filter_reach(styles)
 }
 
 /// Whether an SVG root or anything inside it can be referenced from outside by id.

@@ -29,6 +29,9 @@ const NO_BOX: u8 = 1;
 const NO_TEXT: u8 = 1 << 1;
 const KNOWN: u8 = 1 << 7;
 
+/// ASCII graphic plus space, the characters of most text.
+const ASCII_TEXT: [u64; 2] = [0xFFFF_FFFF_0000_0000, 0x7FFF_FFFF_FFFF_FFFF];
+
 /// A set of characters with a byte fast path for ASCII, which is nearly all of a page.
 #[derive(Default)]
 pub(super) struct CharSet {
@@ -48,6 +51,12 @@ impl CharSet {
         } else {
             self.other.insert(ch)
         }
+    }
+
+    /// Whether the set has all of ASCII graphic plus space, so text of those adds nothing.
+    pub(super) fn covers_ascii_text(&self) -> bool {
+        (self.ascii[0] & ASCII_TEXT[0]) == ASCII_TEXT[0]
+            && (self.ascii[1] & ASCII_TEXT[1]) == ASCII_TEXT[1]
     }
 
     /// Adds the ASCII characters set in these bitmaps, and returns those that were not in it.
@@ -338,7 +347,7 @@ fn add_marker_demand(
 
 /// The demands of the page in the order it first makes them, and how often it makes each.
 #[derive(Default)]
-struct Demands {
+pub(super) struct Demands {
     /// By font style struct, which elements that inherit their font share. The pointers stay
     /// valid because styles do not change while demands are collected.
     by_font: FxHashMap<*const Font, Option<usize>>,
@@ -382,7 +391,7 @@ impl Demands {
         Some(index)
     }
 
-    fn add_cv(&mut self, cv: &ComputedValues) {
+    pub(super) fn add_cv(&mut self, cv: &ComputedValues) {
         let font: *const Font = cv.get_font();
         match self.by_font.get(&font) {
             Some(Some(index)) => self.found[*index].1 += 1,
@@ -392,6 +401,10 @@ impl Demands {
                 self.by_font.insert(font, index);
             }
         }
+    }
+
+    pub(super) fn into_found(self) -> Vec<(FontDemand, u32)> {
+        self.found
     }
 }
 
