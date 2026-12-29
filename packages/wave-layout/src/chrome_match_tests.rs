@@ -59,6 +59,35 @@ fn one_read_opens_every_skipped_box_around_an_element() {
     }
 }
 
+/// The left edge, width and height of each piece of `.x` in columns of this height.
+fn pieces_in_columns(height: &str, body: &str) -> Vec<(f32, f32, f32)> {
+    let css = format!(
+        "#c{{columns:2;column-gap:0;width:80px;column-fill:auto;height:{height}}}\
+         .tall{{height:3000px;contain:size}}"
+    );
+    let page = Page::new(&css, &format!("<div id=c>{body}</div>"));
+    let rects = page.engine.client_rects(page.node(".x"));
+    rects.iter().map(|r| (r.x, r.width, r.height)).collect()
+}
+
+#[test]
+fn a_column_is_at_least_a_pixel_high() {
+    let pieces = |range: std::ops::Range<u8>| -> Vec<_> {
+        range.map(|at| (f32::from(at) * 40.0, 40.0, 1.0)).collect()
+    };
+    for height in ["0px", "0.001px", "0.5px", "1px"] {
+        let split = pieces_in_columns(height, "<div class=x style='height:6px'></div>");
+        assert_eq!(split, pieces(0..6), "{height}");
+        let after = "<div class=tall></div><div class=x style='height:3px'></div>";
+        assert_eq!(pieces_in_columns(height, after), pieces(1..4), "{height}");
+    }
+    let lower = pieces_in_columns("2px", "<div class=x style='height:6px'></div>");
+    assert_eq!(
+        lower,
+        [(0.0, 40.0, 2.0), (40.0, 40.0, 2.0), (80.0, 40.0, 2.0)]
+    );
+}
+
 #[test]
 fn a_read_opens_a_skipped_box_from_any_depth() {
     let read = || {

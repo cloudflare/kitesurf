@@ -366,6 +366,10 @@ fn place_segment_columns(
             height = trial.height;
         }
     }
+    // A set height makes columns of at least a pixel, however low the box is.
+    if set_height.is_some() {
+        height = height.max(1.0);
+    }
     let mut source_of: FxHashMap<FragmentId, usize> = FxHashMap::default();
     let mut ordered: Vec<(usize, usize, FragmentId)> = Vec::with_capacity(remaining.len());
     let mut next_seq = remaining.len();
