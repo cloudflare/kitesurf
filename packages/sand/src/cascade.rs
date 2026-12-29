@@ -989,25 +989,23 @@ impl MatchTable {
     /// Returns the cached style when the entry, its flags and its arena span all match.
     #[inline(never)]
     fn lookup<D: DomView>(&self, dom: &D, key: &MatchKey<'_>) -> Option<StyleId> {
-        let entry = self.entries.get((key.hash as usize) & self.mask)?;
-        let start = entry.match_start as usize;
-        let end = start + entry.match_len as usize;
-        if entry.hash != key.hash
-            || entry.parent_style != key.parent_style
-            || entry.flags != key.flags
-            || entry.extra != key.extra
-            || entry.container_chain != key.container_chain
-            || self.arena.get(start..end) != Some(key.matched)
-        {
-            return None;
-        }
-        if key.flags & MATCH_FLAG_COMPARE_NODE != 0
-            && (dom.inline_style(entry.node) != dom.inline_style(key.node)
-                || !same_svg_hints(dom, entry.node, key.node))
-        {
-            return None;
-        }
-        Some(entry.style)
+        let slot = (key.hash as usize) & self.mask;
+        [slot, slot ^ 1].into_iter().find_map(|slot| {
+            let entry = self.entries.get(slot)?;
+            let start = entry.match_start as usize;
+            let end = start + entry.match_len as usize;
+            (entry.flags & MATCH_FLAG_EMPTY == 0
+                && entry.hash == key.hash
+                && entry.parent_style == key.parent_style
+                && entry.flags == key.flags
+                && entry.extra == key.extra
+                && entry.container_chain == key.container_chain
+                && self.arena.get(start..end) == Some(key.matched)
+                && (key.flags & MATCH_FLAG_COMPARE_NODE == 0
+                    || (dom.inline_style(entry.node) == dom.inline_style(key.node)
+                        && same_hint_attrs(dom, entry.node, key.node))))
+            .then_some(entry.style)
+        })
     }
 
     /// Stores the matched list and its style unless the arena or the slot is full.
@@ -1020,7 +1018,17 @@ impl MatchTable {
         let Ok(match_len) = u16::try_from(key.matched.len()) else {
             return;
         };
-        let Some(slot) = self.entries.get_mut((key.hash as usize) & self.mask) else {
+        let slot = (key.hash as usize) & self.mask;
+        let target = if self
+            .entries
+            .get(slot)
+            .is_some_and(|entry| entry.flags & MATCH_FLAG_EMPTY != 0)
+        {
+            slot
+        } else {
+            slot ^ 1
+        };
+        let Some(slot) = self.entries.get_mut(target) else {
             return;
         };
         let match_start = self.arena.len() as u32;
@@ -1998,7 +2006,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             && !has_referenced_id
             && !class_scan.structural;
         let hint_hash = if base_shareable && attr_scan.has_hints {
-            svg_hint_hash(self.dom, node)
+            hint_hash(self.dom, node)
         } else {
             0
         };
@@ -2495,7 +2503,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     None,
                 )
                 && self.same_hashed_attrs(key.ctx.attr_hash, entry.node, node)
-                && (!has_hints || same_svg_hints(self.dom, entry.node, node));
+                && (!has_hints || same_hint_attrs(self.dom, entry.node, node));
             if same {
                 let has_pseudos = entry.before != NO_STYLE
                     || entry.after != NO_STYLE
@@ -2892,11 +2900,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.saw_attr |= reads_attr;
         let container_chain = self.container_chain_id;
         let has_hints = !self.cache.hints.is_empty();
-        let hint_hash = if has_hints {
-            svg_hint_hash(dom, node)
-        } else {
-            0
-        };
+        let hint_hash = if has_hints { hint_hash(dom, node) } else { 0 };
         // The inline style and the hints are not in the matched list.
         let own_hash = inline_hash ^ hint_hash;
         let post_cacheable = !sibling_values
@@ -4727,16 +4731,13 @@ fn join_attr_keys(index: &RuleIndex, key: u64, other: u64) -> u64 {
     key | other
 }
 
-/// Hash of the hint attributes of an SVG element, which depend on nothing but its tag.
-/// Zero for other elements: HTML hints can come from the table around a cell.
+/// Hash of the hint inputs of an element: its hint attributes and the table padding of a cell.
+/// Zero when the element has none, so the hint-free caches stay untouched.
 #[cold]
 #[inline(never)]
-fn svg_hint_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
-    if dom.namespace(node) != crate::dom::NamespaceId::Svg {
-        return 0;
-    }
+fn hint_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
     let mut hash = 0;
-    let listed = dom.for_each_attr_name(node, |name| {
+    dom.for_each_attr_name(node, |name| {
         if is_presentational_hint_attr(name) {
             let value = dom.attr_value(node, name).unwrap_or("").as_bytes();
             // Path data is long; its ends and length tell most paths apart.
@@ -4748,23 +4749,30 @@ fn svg_hint_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
             mix_attr_hash(&mut hash, pair);
         }
     });
-    if listed {
-        hash
-    } else {
-        0
+    let tag = dom.tag_name(node);
+    let cell = dom.namespace(node) == crate::dom::NamespaceId::Html && tag.is_some_and(is_cell_tag);
+    let padding = cell
+        .then(|| crate::hints::table_cellpadding(dom, node))
+        .flatten();
+    if let Some(raw) = padding {
+        let pair = fnv_bytes(FNV_OFFSET, raw.as_bytes()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0x7061_6464_696E_6701;
+        mix_attr_hash(&mut hash, pair);
     }
+    if let Some(tag) = tag {
+        mix_attr_hash(&mut hash, fnv_str_lower(tag));
+    }
+    hash
 }
 
-/// Whether two elements get the same hints by `svg_hint_hash`, whatever the attribute order.
+/// Whether two elements get the same hints by `hint_hash`, whatever the attribute order.
 #[cold]
 #[inline(never)]
-fn same_svg_hints<D: DomView>(dom: &D, a: NodeId, b: NodeId) -> bool {
+fn same_hint_attrs<D: DomView>(dom: &D, a: NodeId, b: NodeId) -> bool {
     let namespace = dom.namespace(a);
-    if namespace != dom.namespace(b) {
+    let tag = dom.tag_name(a);
+    if namespace != dom.namespace(b) || tag != dom.tag_name(b) {
         return false;
-    }
-    if namespace != crate::dom::NamespaceId::Svg {
-        return true;
     }
     let subset = |from: NodeId, of: NodeId| {
         let mut same = true;
@@ -4774,7 +4782,13 @@ fn same_svg_hints<D: DomView>(dom: &D, a: NodeId, b: NodeId) -> bool {
                     || dom.attr_value(from, name) == dom.attr_value(of, name));
         }) && same
     };
-    dom.tag_name(a) == dom.tag_name(b) && subset(a, b) && subset(b, a)
+    if !subset(a, b) || !subset(b, a) {
+        return false;
+    }
+    if namespace == crate::dom::NamespaceId::Html && tag.is_some_and(is_cell_tag) {
+        return crate::hints::table_cellpadding(dom, a) == crate::hints::table_cellpadding(dom, b);
+    }
+    true
 }
 
 fn is_cell_tag(tag: &str) -> bool {
@@ -5003,6 +5017,44 @@ mod tests {
         for (circle, expected) in circles {
             assert_eq!(ext_text(&styles, circle, "r").as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn equal_html_hint_attributes_share_a_style() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let images = ["10", "10", "20"]
+            .map(|width| element(&mut dom, root, "img", &[("width", width), ("height", "10")]));
+        let styles = resolve(&dom, "", &["span:nth-child(even) { color: red }"]);
+        assert_eq!(
+            styles.style_for(images[0].as_usize()),
+            styles.style_for(images[1].as_usize())
+        );
+        assert_ne!(
+            styles.style_for(images[0].as_usize()),
+            styles.style_for(images[2].as_usize())
+        );
+        assert_eq!(
+            ext_text(&styles, images[0], "width").as_deref(),
+            Some("10px")
+        );
+        assert_eq!(
+            ext_text(&styles, images[2], "width").as_deref(),
+            Some("20px")
+        );
+        let cells = ["1", "9"].map(|padding| {
+            let table = element(&mut dom, root, "table", &[("cellpadding", padding)]);
+            element(&mut dom, table, "td", &[])
+        });
+        let styles = resolve(&dom, "", &["span:nth-child(even) { color: red }"]);
+        assert_eq!(
+            ext_text(&styles, cells[0], "padding-left").as_deref(),
+            Some("1px")
+        );
+        assert_eq!(
+            ext_text(&styles, cells[1], "padding-left").as_deref(),
+            Some("9px")
+        );
     }
 
     #[test]
