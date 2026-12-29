@@ -550,13 +550,13 @@ impl Heap {
             self.elements.free_owner(elements);
         }
         if let Some(dict) = self.dict_of(header) {
-            self.dicts.free_raw(dict.raw());
+            self.dicts.drop_raw(dict.raw());
         } else if let Some(buffer) = self.overflow_of(header) {
             self.free_overflow(buffer);
         }
         if let Some(slot) = self.stack_trace_of(id, header) {
             self.stack_trace_objects.remove(&id);
-            self.stack_traces.free_raw(slot);
+            self.stack_traces.drop_raw(slot);
         }
         if header.kind == ObjectKind::Closure {
             if header.flags & FLAG_INLINE_UPVALS != 0
@@ -571,7 +571,7 @@ impl Heap {
             self.array_buffers.free_raw(payload);
             return;
         }
-        with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
+        with_payload_arena!([&mut] self, header, |arena| { arena.drop_raw(payload); }, else {});
     }
 
     #[cold]
