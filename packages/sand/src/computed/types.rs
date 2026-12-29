@@ -13,6 +13,7 @@ use crate::values::calc::ResolvedLengthPct;
 use crate::values::color::{Color, ColorSpace};
 
 use super::bg_filters::{BgImage, FilterOp, GradientStop, InterpMethod, LineDir, SideDir, StopPos};
+use super::legacy_gradients::Legacy;
 use super::shapes::{BorderRadius, ClipPathSpec, ShapeCommand, ShapeControl, ShapeRadius};
 use super::shadows_transforms::{BoxShadow, TextShadow, TransformLength, TransformOp};
 
@@ -775,13 +776,15 @@ field_hash!(FilterOp;
     FilterOp::DropShadow { offset_x, offset_y, blur, color } => [offset_x, offset_y, blur, color],
     FilterOp::Url(url) => [url],
 );
+field_hash!(struct Legacy; Legacy { head, webkit } => [head, webkit]);
 field_hash!(BgImage;
     BgImage::None => [], BgImage::Url(url) => [url], BgImage::Raw(raw) => [raw],
-    BgImage::LinearGradient { dir, stops, repeating, interp } => [dir, stops, repeating, interp],
+    BgImage::LinearGradient { dir, stops, repeating, interp, legacy } =>
+        [dir, stops, repeating, interp, legacy],
     BgImage::ConicGradient { from_deg, pos, stops, repeating, interp } =>
         [from_deg, pos, stops, repeating, interp],
-    BgImage::RadialGradient { prelude, stops, repeating, interp } =>
-        [prelude, stops, repeating, interp],
+    BgImage::RadialGradient { prelude, stops, repeating, interp, legacy } =>
+        [prelude, stops, repeating, interp, legacy],
 );
 field_hash!(ShapeRadius;
     ShapeRadius::ClosestSide | ShapeRadius::FarthestSide | ShapeRadius::ClosestCorner

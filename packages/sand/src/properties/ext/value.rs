@@ -7,6 +7,7 @@
 use std::hash::{Hash, Hasher};
 
 use crate::computed::bg_filters::{write_stop_color, BgImage, GradientStop, InterpMethod, StopPos};
+use crate::computed::legacy_gradients;
 use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
 use crate::computed::shapes::{self, ClipPathSpec, OffsetPathValue, ShapeCommand, ShapeOutsideShape};
 use crate::computed::types::{canon_f32, finite, ColorRef, FieldOps, LengthPct};
@@ -315,7 +316,14 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
             stops,
             repeating,
             interp,
+            legacy,
         } => {
+            if let Some(legacy) = legacy {
+                out.push_str(&legacy_gradients::write_legacy(
+                    legacy, stops, current, pool,
+                ));
+                return;
+            }
             write_gradient_prefix("linear", *repeating, out);
             let mut head = String::new();
             if !dir.is_default() {
@@ -331,7 +339,14 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
             stops,
             repeating,
             interp,
+            legacy,
         } => {
+            if let Some(legacy) = legacy {
+                out.push_str(&legacy_gradients::write_legacy(
+                    legacy, stops, current, pool,
+                ));
+                return;
+            }
             write_gradient_prefix("radial", *repeating, out);
             let mut head = prelude.clone();
             write_head(&mut head, interp, stops);

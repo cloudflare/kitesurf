@@ -7,6 +7,7 @@
 use crate::computed::bg_filters::{
     write_filter_list, write_stop_color, BgImage, FilterOp, GradientStop, InterpMethod, StopPos,
 };
+use crate::computed::legacy_gradients;
 use crate::computed::grid::{
     GridLine, GridTrackBreadth, GridTrackList, TrackLength, TrackListItem, TrackRepeatCount,
     TrackSize, MAX_EXPANDED_TRACKS,
@@ -1042,7 +1043,11 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
             stops,
             repeating,
             interp,
+            legacy,
         } => {
+            if let Some(legacy) = legacy {
+                return legacy_gradients::write_legacy(legacy, stops, Some(current), pool);
+            }
             let prefix = pick_str(*repeating, "repeating-linear-gradient", "linear-gradient");
             let mut head = String::new();
             if !dir.is_default() {
@@ -1052,7 +1057,7 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
             let mut out = String::from(prefix);
             out.push('(');
             out.push_str(&head);
-            out.push_str(&fmt_stops(stops, current, pool));
+            out.push_str(&fmt_stops(stops, Some(current), pool));
             out.push(')');
             out
         }
@@ -1061,14 +1066,18 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
             stops,
             repeating,
             interp,
+            legacy,
         } => {
+            if let Some(legacy) = legacy {
+                return legacy_gradients::write_legacy(legacy, stops, Some(current), pool);
+            }
             let prefix = pick_str(*repeating, "repeating-radial-gradient", "radial-gradient");
             let mut head = prelude.clone();
             write_head(&mut head, interp, stops);
             let mut out = String::from(prefix);
             out.push('(');
             out.push_str(&head);
-            out.push_str(&fmt_stops(stops, current, pool));
+            out.push_str(&fmt_stops(stops, Some(current), pool));
             out.push(')');
             out
         }
@@ -1095,7 +1104,7 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
             let mut out = String::from(prefix);
             out.push('(');
             out.push_str(&head);
-            out.push_str(&fmt_stops(stops, current, pool));
+            out.push_str(&fmt_stops(stops, Some(current), pool));
             out.push(')');
             out
         }
@@ -1125,7 +1134,11 @@ fn fmt_stop_pos(position: StopPos, pool: &StylePool) -> String {
     }
 }
 
-fn fmt_stops(stops: &[GradientStop], current: ColorRef, pool: &StylePool) -> String {
+pub(crate) fn fmt_stops(
+    stops: &[GradientStop],
+    current: Option<ColorRef>,
+    pool: &StylePool,
+) -> String {
     stops
         .iter()
         .map(|stop| {
@@ -1133,7 +1146,7 @@ fn fmt_stops(stops: &[GradientStop], current: ColorRef, pool: &StylePool) -> Str
             match stop {
                 GradientStop::Hint(position) => out.push_str(&fmt_stop_pos(*position, pool)),
                 GradientStop::Stop { color, position } => {
-                    write_stop_color(*color, Some(current), pool, &mut out);
+                    write_stop_color(*color, current, pool, &mut out);
                     if let Some(position) = position {
                         out.push(' ');
                         out.push_str(&fmt_stop_pos(*position, pool));

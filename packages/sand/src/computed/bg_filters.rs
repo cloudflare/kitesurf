@@ -4,6 +4,7 @@
 
 //! Parsers and writers for CSS filter lists and background images.
 
+use super::legacy_gradients::Legacy;
 use super::serialize::write_length;
 use super::shapes::{
     function, parse_angle_deg, parse_angle_deg_at_depth, parse_px_length, parse_px_nonneg,
@@ -34,7 +35,12 @@ fn wrapped(prefix: &str, body: &str, suffix: &str) -> String {
     out
 }
 #[derive(Clone, Copy)]
-struct Env<'a>(&'a EvalContext, bool, &'a StyleLimits, u8);
+pub(crate) struct Env<'a>(
+    pub(crate) &'a EvalContext,
+    pub(crate) bool,
+    pub(crate) &'a StyleLimits,
+    pub(crate) u8,
+);
 #[derive(Clone, Debug, PartialEq)]
 pub enum FilterOp {
     Blur(f32),
@@ -79,7 +85,7 @@ pub enum SideDir {
     LeftTop,
 }
 impl SideDir {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Top => "to top",
             Self::Right => "to right",
@@ -175,12 +181,14 @@ pub enum BgImage {
         stops: Vec<GradientStop>,
         repeating: bool,
         interp: InterpMethod,
+        legacy: Option<Legacy>,
     },
     RadialGradient {
         prelude: String,
         stops: Vec<GradientStop>,
         repeating: bool,
         interp: InterpMethod,
+        legacy: Option<Legacy>,
     },
     ConicGradient {
         from_deg: f32,
@@ -482,6 +490,9 @@ fn bg_layer(layer: &str, env: &Env, in_image_set: bool, pool: &mut StylePool) ->
     if crate::ascii::eq_ci(name, "image") {
         return parse_image_fn(args, env, pool);
     }
+    if let Some(rest) = strip_prefix_ci(name, "-webkit-") {
+        return super::legacy_gradients::parse(rest, args, env, pool);
+    }
     let (repeating, base) = match strip_prefix_ci(name, "repeating-") {
         Some(rest) => (true, rest),
         None => (false, name),
@@ -744,7 +755,7 @@ static GRADIENT_SPECS: [GradientSpec; 3] = [
 ];
 #[cold]
 #[inline(never)]
-fn gradient(
+pub(crate) fn gradient(
     kind: &str,
     args: &str,
     repeating: bool,
@@ -785,12 +796,14 @@ fn gradient(
             stops,
             repeating,
             interp,
+            legacy: None,
         },
         GradientKind::Radial => BgImage::RadialGradient {
             prelude,
             stops,
             repeating,
             interp,
+            legacy: None,
         },
         GradientKind::Conic => BgImage::ConicGradient {
             from_deg,
@@ -842,7 +855,7 @@ fn gradient_items(
     }
     (seen_stop && !items.is_empty()).then_some(items)
 }
-fn stop_color(token: &str, env: &Env, pool: &mut StylePool) -> Option<Option<Color>> {
+pub(crate) fn stop_color(token: &str, env: &Env, pool: &mut StylePool) -> Option<Option<Color>> {
     Some(
         match parse_specified_color_at_depth(token, env.1, env.0, env.2, env.3)? {
             SpecifiedColor::CurrentColor => None,
@@ -986,7 +999,7 @@ const SIDE_DIRS: [(&str, SideDir); 4] = [
     ("bottom", SideDir::Bottom),
     ("left", SideDir::Left),
 ];
-fn side_dir(token: &str) -> Option<SideDir> {
+pub(crate) fn side_dir(token: &str) -> Option<SideDir> {
     SIDE_DIRS
         .iter()
         .find(|(name, _)| crate::ascii::eq_ci(token, name))
@@ -1001,7 +1014,7 @@ fn is_horiz(token: &str) -> bool {
 fn is_vert(token: &str) -> bool {
     matches!(side_dir(token), Some(SideDir::Top | SideDir::Bottom))
 }
-fn corner_dir(a: &str, b: &str) -> Option<SideDir> {
+pub(crate) fn corner_dir(a: &str, b: &str) -> Option<SideDir> {
     Some(match (side_dir(a)?, side_dir(b)?) {
         (SideDir::Top, SideDir::Right) | (SideDir::Right, SideDir::Top) => SideDir::RightTop,
         (SideDir::Bottom, SideDir::Right) | (SideDir::Right, SideDir::Bottom) => {
@@ -1094,7 +1107,7 @@ fn push_radial_lp(out: &mut String, lp: LengthPct, pool: &mut StylePool) {
 }
 #[cold]
 #[inline(never)]
-fn format_ending_shape(tokens: &[&str], env: &Env, pool: &mut StylePool) -> String {
+pub(crate) fn format_ending_shape(tokens: &[&str], env: &Env, pool: &mut StylePool) -> String {
     let (mut circle, mut extent, mut sizes) = (false, None, Vec::new());
     for &t in tokens {
         if is_shape(t) {
@@ -1224,7 +1237,7 @@ fn pos_val_axis(value: PosVal, pool: &mut StylePool) -> LengthPct {
 /// One computed axis pair of a gradient `at` position, as `background-position` computes it.
 #[cold]
 #[inline(never)]
-fn position_pair(
+pub(crate) fn position_pair(
     tokens: &[&str],
     env: &Env,
     pool: &mut StylePool,

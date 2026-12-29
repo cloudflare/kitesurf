@@ -20,6 +20,7 @@ use crate::values::color::Color;
 
 pub mod bg_filters;
 pub mod grid;
+pub(crate) mod legacy_gradients;
 pub(crate) mod serialize;
 #[cfg(test)]
 mod serialize_safety;
