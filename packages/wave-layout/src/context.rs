@@ -870,13 +870,10 @@ impl ConstraintSpace {
         Some(Box::new((style, space)))
     }
     /// These constraints without those that only say where the box is. They do not change how its
-    /// text is laid out, and text in many places can share the rest.
+    /// text is laid out, and text in many places can share the rest. The available block size
+    /// stays: a box in the text that runs down the page ends its lines there.
     pub(crate) fn without_position(&self) -> Self {
         let mut space = Self {
-            available: LogicalSize {
-                block: self.normalized_block(),
-                ..self.available
-            },
             top_strut: self.normalized_top_strut(false),
             abs_block_y: 0.0,
             keep_inline_band: self.normalized_band(false),
@@ -896,23 +893,6 @@ impl ConstraintSpace {
         };
         space.set_keep_inline_extent(self.normalized_extent(true));
         space
-    }
-    /// The block size of `without_position`: an auto block size does not change how text is laid
-    /// out, so clearing it lets paragraphs of the same width share one space.
-    fn normalized_block(&self) -> f32 {
-        let uses_block = self.definite_block
-            || self.quirks_mode
-            || self.writing_mode.is_vertical()
-            || self.orthogonal
-            || self.pct_block.is_some()
-            || self.fixed_block.is_some()
-            || self.replaced_block.is_some()
-            || self.content_sized.is_some();
-        if uses_block {
-            self.available.block
-        } else {
-            0.0
-        }
     }
     /// The fragmentainer offset of `without_position`: only a paginating box needs it.
     fn normalized_offset(&self) -> f32 {

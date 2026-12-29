@@ -738,7 +738,12 @@ fn visit_breaks(
             .get(&id)
             .map_or(&[][..], |lines| &lines[..])
     });
+    let is_crosswise = mode.is_vertical() != axis.vertical;
     let recorded = recorded.iter().map(|&(start, end)| {
+        // These lines run along the columns, so no cut goes between two of them.
+        if is_crosswise {
+            return (top, bottom);
+        }
         let (start, end) = (start + shift, end + shift);
         let reversed = axis.vertical && axis.reversed;
         let line_top = top + if reversed { height - end } else { start };

@@ -619,3 +619,24 @@ fn font_bytes() -> Vec<u8> {
     let read = std::fs::read(&path);
     read.or(fallback).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
+
+#[test]
+fn far_text_across_the_page_flow_keeps_its_size() {
+    let vertical = "<div style='writing-mode: vertical-rl'>sit narrow dolor lorem</div>";
+    let columns = "style='columns: 2; column-gap: 3px; width: 70px'";
+    for content in [
+        format!("<div>{vertical}<div></div></div>"),
+        format!("<p>a <span style='display: inline-block'>{vertical}</span></p>"),
+        format!("<div {columns}><span>{vertical}</span></div>"),
+        format!("<div {columns}><span>narrow lorem ipsum wide wide</span></div>"),
+    ] {
+        let body = format!("<div class='spacer'></div><section>{content}</section>");
+        let mut page = Page::new(&body, true);
+        let kept = Page::new(&body, false);
+        let far = page.select("section")[0];
+        let kept_far = kept.select("section")[0];
+        assert_eq!(page.rects(far), kept.rects(kept_far), "{content}");
+        page.materialize_all();
+        page.assert_matches(&kept);
+    }
+}
