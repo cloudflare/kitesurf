@@ -267,23 +267,6 @@ impl From<ResolvedLengthPct> for LengthPct {
     }
 }
 
-impl LengthPct {
-    /// Converts a resolved length-percentage, rejecting non-finite values and
-    /// negative lengths unless `clamp` clamps them to zero.
-    pub(crate) fn from_resolved_checked(value: ResolvedLengthPct, clamp: bool) -> Option<Self> {
-        let fix = |v: f32| if clamp { v.max(0.0) } else { v };
-        let length = |v: f32| (v.is_finite() && (clamp || v >= 0.0)).then_some(fix(v));
-        match Self::from(value) {
-            Self::Px(px) => length(px).map(Self::Px),
-            Self::Pct(pct) => length(pct).map(Self::Pct),
-            Self::Calc { px, pct } => {
-                (px.is_finite() && pct.is_finite()).then_some(Self::Calc { px, pct })
-            }
-            Self::Expr(id) => Some(Self::Expr(id)),
-        }
-    }
-}
-
 /// True when a computed length-percentage contributes no length or percentage.
 pub(crate) fn is_zero_len(value: LengthPct) -> bool {
     match value {
