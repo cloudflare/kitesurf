@@ -1465,7 +1465,7 @@ mod tests {
             ("-webkit-perspective", Perspective),
             ("-webkit-box-decoration-break", BoxDecorationBreak),
             ("-webkit-line-break", LineBreak),
-            ("-webkit-text-combine", TextCombineUpright),
+            ("-webkit-text-combine", WebkitTextCombine),
             ("-webkit-text-orientation", TextOrientation),
         ];
         for (name, id) in aliases {

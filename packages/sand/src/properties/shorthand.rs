@@ -1854,7 +1854,7 @@ fn expand_border_image(
         BorderImageSource,
         BorderImageWidth,
     ];
-    expand_nine_piece(tokens, limits, out, &ids, "100%", "1")
+    expand_nine_piece(tokens, limits, out, &ids, "100%", "1", false)
 }
 fn expand_mask_box_image(
     tokens: &[&str],
@@ -1868,7 +1868,7 @@ fn expand_mask_box_image(
         WebkitMaskBoxImageSource,
         WebkitMaskBoxImageWidth,
     ];
-    expand_nine_piece(tokens, limits, out, &ids, "0 fill", "auto")
+    expand_nine_piece(tokens, limits, out, &ids, "0 fill", "auto", true)
 }
 fn expand_nine_piece(
     tokens: &[&str],
@@ -1877,6 +1877,7 @@ fn expand_nine_piece(
     ids: &[PropertyId; 5],
     slice_default: &str,
     width_default: &str,
+    force_fill: bool,
 ) -> Option<()> {
     if tokens.is_empty() {
         return None;
@@ -1929,6 +1930,14 @@ fn expand_nine_piece(
     }
     let slice_s = if slice.is_empty() {
         slice_default.to_owned()
+    } else if force_fill {
+        let mut parts = slice
+            .iter()
+            .copied()
+            .filter(|token| !crate::ascii::eq_ci(token, "fill"))
+            .collect::<Vec<_>>();
+        parts.push("fill");
+        parts.join(" ")
     } else {
         slice.join(" ")
     };
