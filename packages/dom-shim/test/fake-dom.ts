@@ -332,9 +332,7 @@ export class FakeDom {
     if (this.shadowHostId(id) >= 0) return id;
     const own = this.shadowRootId(id);
     if (own >= 0) return own;
-    let root = this.parentId(id);
-    while (root >= 0 && this.shadowHostId(root) < 0) root = this.parentId(root);
-    return root;
+    return this.containingShadowRootId(id);
   }
   // The bits of the core: 1 for an element with an id, and 2 for one that loads or runs something
   // or has to hear that it left.

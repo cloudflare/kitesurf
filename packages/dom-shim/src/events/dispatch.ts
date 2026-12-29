@@ -554,36 +554,18 @@ function isShadowNodeKey(key: EventTargetKey | null): boolean {
   return typeof key === "number" && shadowRootOf(key) >= 0;
 }
 
-function retargetId(aId: number, bKey: EventTargetKey): number {
-  let a = aId;
-  while (true) {
-    const rootA = shadowRootOf(a);
-    if (rootA < 0) return a;
-    let contains = false;
-    if (typeof bKey === "number") {
-      let b = bKey;
-      while (true) {
-        const rootB = shadowRootOf(b);
-        if (rootB < 0) break;
-        if (rootB === rootA) {
-          contains = true;
-          break;
-        }
-        let host = -1;
-        try {
-          host = dom.shadowHostId(rootB);
-        } catch {}
-        if (host < 0) break;
-        b = host;
-      }
-    }
-    if (contains) return a;
+// `rootChain` is that of the node which will see the result.
+function retargetId(id: number, rootChain: ReadonlySet<number>): number {
+  let seen = id;
+  for (;;) {
+    const rootId = shadowRootOf(seen);
+    if (rootId < 0 || rootChain.has(rootId)) return seen;
     let host = -1;
     try {
-      host = dom.shadowHostId(rootA);
+      host = dom.shadowHostId(rootId);
     } catch {}
-    if (host < 0) return a;
-    a = host;
+    if (host < 0) return seen;
+    seen = host;
   }
 }
 
@@ -591,7 +573,7 @@ function nonNodeEntry(key: EventTargetKey, origRelatedId: number): PropagationEn
   return {
     key,
     target: key,
-    relatedTarget: origRelatedId >= 0 ? retargetId(origRelatedId, key) : null,
+    relatedTarget: origRelatedId >= 0 ? retargetId(origRelatedId, EMPTY_ROOT_CHAIN) : null,
     inShadowTree: false,
     rootChain: EMPTY_ROOT_CHAIN,
   };
@@ -629,15 +611,24 @@ export function propagationPath(
   // A non-composed event stops at the target's own shadow root.
   const stopAtRoot = composed === false ? targetRootId : -1;
 
-  const path: PropagationEntry[] = [
-    {
-      key: targetKey,
-      target: targetKey,
-      relatedTarget: origRelatedId >= 0 ? retargetId(origRelatedId, targetKey) : null,
-      inShadowTree: targetRootId >= 0,
-      rootChain: rootChainOf(targetKey),
-    },
-  ];
+  // What a node sees of the event depends only on the shadow root it is in.
+  const seenByRoot = new Map<number, Omit<PropagationEntry, "key">>();
+  const seenIn = (rootId: number): Omit<PropagationEntry, "key"> => {
+    let seen = seenByRoot.get(rootId);
+    if (seen === undefined) {
+      const rootChain = rootId >= 0 ? rootChainOf(rootId) : EMPTY_ROOT_CHAIN;
+      seen = {
+        target: retargetId(targetKey, rootChain),
+        relatedTarget: origRelatedId >= 0 ? retargetId(origRelatedId, rootChain) : null,
+        inShadowTree: rootId >= 0,
+        rootChain,
+      };
+      seenByRoot.set(rootId, seen);
+    }
+    return seen;
+  };
+
+  const path: PropagationEntry[] = [{ key: targetKey, ...seenIn(targetRootId) }];
   if (targetKey !== stopAtRoot) {
     let cur = flatParentId(targetKey);
     while (cur != null && cur >= 0) {
@@ -645,33 +636,17 @@ export function propagationPath(
       // form and everything above it out of the path, so a nested form's activation cannot run
       // the outer form's handlers. The target form itself is not in this loop.
       if ((eventType === "submit" || eventType === "reset") && isHtmlFormNode(cur)) break;
-      const curRootId = shadowRootOf(cur);
-      // A light-DOM hop encloses no shadow root, so it needs no chain and no allocation.
-      const curChain = curRootId >= 0 ? rootChainOf(cur) : EMPTY_ROOT_CHAIN;
-      const retargetedTarget = retargetId(targetKey, cur);
-      const retargetedRelated = origRelatedId >= 0 ? retargetId(origRelatedId, cur) : null;
+      const seen = seenIn(shadowRootOf(cur));
       // Step 5.9.5.3: stop when both target and relatedTarget retarget to this shadow host.
-      if (retargetedTarget === cur && retargetedRelated === cur) break;
-      path.push({
-        key: cur,
-        target: retargetedTarget,
-        relatedTarget: retargetedRelated,
-        inShadowTree: curRootId >= 0,
-        rootChain: curChain,
-      });
+      if (seen.target === cur && seen.relatedTarget === cur) break;
+      path.push({ key: cur, ...seen });
       if (cur === stopAtRoot) break;
       cur = flatParentId(cur);
     }
   }
   // Window is only in the path of a tree that reaches the page document.
   if (eventType !== "load" && path[path.length - 1].key === DOCUMENT_ID) {
-    path.push({
-      key: WINDOW_KEY,
-      target: retargetId(targetKey, WINDOW_KEY),
-      relatedTarget: origRelatedId >= 0 ? retargetId(origRelatedId, WINDOW_KEY) : null,
-      inShadowTree: false,
-      rootChain: EMPTY_ROOT_CHAIN,
-    });
+    path.push({ key: WINDOW_KEY, ...seenIn(-1) });
   }
   return path;
 }
