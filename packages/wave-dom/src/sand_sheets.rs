@@ -327,6 +327,8 @@ impl SandSheets {
     }
 }
 
+mod rule_change;
+
 #[cfg(test)]
 mod tests;
 pub(crate) mod at_rules;
