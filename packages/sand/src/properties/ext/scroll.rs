@@ -30,6 +30,28 @@ static SNAP_TYPE_SEQ: Syntax = Syntax::Seq(
 );
 static SCROLL_SNAP_TYPE: Syntax = Syntax::OneOf(&[NONE, Syntax::Map(&SNAP_TYPE_SEQ, snap_type)]);
 
+static MARKER_GROUP_POSITION: Syntax = Syntax::Keywords(&["before", "after"]);
+static MARKER_GROUP_TYPE: Syntax = Syntax::Keywords(&["links", "tabs"]);
+
+/// The computed value always names the marker type, defaulting to links.
+fn marker_group(value: ExtValue) -> Option<ExtValue> {
+    let mut items = match value {
+        ExtValue::List { items, .. } => items.into_vec(),
+        single => vec![single],
+    };
+    if items.len() == 1 {
+        items.push(ExtValue::Keyword("links"));
+    }
+    Some(super::space_list(items))
+}
+
+static MARKER_GROUP_SEQ: Syntax = Syntax::Seq(
+    Sep::Space,
+    &[MARKER_GROUP_POSITION, Syntax::Opt(&MARKER_GROUP_TYPE)],
+);
+static SCROLL_MARKER_GROUP: Syntax =
+    Syntax::OneOf(&[NONE, Syntax::Map(&MARKER_GROUP_SEQ, marker_group)]);
+
 static SNAP_ALIGN_KEYWORD: Syntax = Syntax::Keywords(&["none", "start", "end", "center"]);
 static SCROLL_SNAP_ALIGN: Syntax = Syntax::PairDedup(&SNAP_ALIGN_KEYWORD);
 
@@ -45,7 +67,7 @@ pub static ROWS: &[ExtRow] = rows! {
     ScrollMarginLeft => "0px", LENGTH_ANY;
     ScrollMarginRight => "0px", LENGTH_ANY;
     ScrollMarginTop => "0px", LENGTH_ANY;
-    ScrollMarkerGroup => "none", Syntax::Keywords(&["none", "before", "after"]);
+    ScrollMarkerGroup => "none", SCROLL_MARKER_GROUP;
     ScrollPaddingBlockEnd => "auto", SCROLL_PADDING_SIDE;
     ScrollPaddingBlockStart => "auto", SCROLL_PADDING_SIDE;
     ScrollPaddingBottom => "auto", SCROLL_PADDING_SIDE;
@@ -131,8 +153,34 @@ mod tests {
             (PropertyId::ScrollSnapStop, "always", Some("always")),
             (PropertyId::ScrollSnapStop, "foo", None),
             (PropertyId::ScrollMarkerGroup, "none", Some("none")),
-            (PropertyId::ScrollMarkerGroup, "before", Some("before")),
-            (PropertyId::ScrollMarkerGroup, "after", Some("after")),
+            (
+                PropertyId::ScrollMarkerGroup,
+                "before",
+                Some("before links"),
+            ),
+            (PropertyId::ScrollMarkerGroup, "after", Some("after links")),
+            (
+                PropertyId::ScrollMarkerGroup,
+                "before links",
+                Some("before links"),
+            ),
+            (
+                PropertyId::ScrollMarkerGroup,
+                "before tabs",
+                Some("before tabs"),
+            ),
+            (
+                PropertyId::ScrollMarkerGroup,
+                "after tabs",
+                Some("after tabs"),
+            ),
+            (
+                PropertyId::ScrollMarkerGroup,
+                "BEFORE TABS",
+                Some("before tabs"),
+            ),
+            (PropertyId::ScrollMarkerGroup, "links before", None),
+            (PropertyId::ScrollMarkerGroup, "before links tabs", None),
             (PropertyId::ScrollMarkerGroup, "none before", None),
             (PropertyId::ScrollTargetGroup, "none", Some("none")),
             (PropertyId::ScrollTargetGroup, "auto", Some("auto")),
