@@ -217,7 +217,7 @@ impl BoxTree {
     /// The pseudo-element that made a box. A box around generated text has none, although it holds
     /// more than the nodes in it.
     pub(crate) fn made_by(&self, id: BoxId) -> Option<PseudoElement> {
-        self.pseudo_sources.get(&id).map(|source| source.pseudo)
+        self.pseudo_source_of(id).map(|source| source.pseudo)
     }
 
     /// Link `added` between two children of `parent`, in the place of all that were there. Without
@@ -269,6 +269,12 @@ impl BoxTree {
                 self.counters.numbers.remove(&node);
             }
             self.counters.changed_by.remove(&id);
+            let synthetic = self
+                .get(id)
+                .and_then(|node| self.synthetic_text_index(id, node));
+            if let Some(entry) = synthetic.and_then(|index| self.synthetic_texts.get_mut(index)) {
+                entry.source = None;
+            }
             self.pseudo_sources.remove(&id);
             self.content_images.remove(&id);
             self.extra.remove(&id);
@@ -337,6 +343,8 @@ mod tests {
     use crate::box_tree::{BoxKind, BoxMetadata, BoxNode, BoxTree, NO_EXTRA};
     use crate::style_extract::BoxStyle;
     use crate::BoxId;
+    use style::selector_parser::PseudoElement;
+    use wave_dom::NodeId;
 
     #[test]
     fn a_counter_that_shares_its_bit_is_never_ruled_out() {
@@ -390,6 +398,44 @@ mod tests {
             assert_eq!(tree.extra_of(id, a), fresh.extra_of(id, b));
         }
         assert_eq!(tree.extra, fresh.extra);
+    }
+
+    #[test]
+    fn pseudo_sources_of_synthetic_text_and_boxes_are_found_and_cleared() {
+        let mut tree = BoxTree::new();
+        let style = tree.push_style(BoxStyle::default());
+        let origin = NodeId::from_index(1).expect("node id");
+        let marker = tree.alloc_synthetic_text("1.".to_owned(), style);
+        tree.set_pseudo_source(marker, origin, PseudoElement::Marker);
+        let before = tree.alloc_synthetic_text("x".to_owned(), style);
+        tree.set_pseudo_source(before, origin, PseudoElement::Before);
+        let block = tree.alloc_box(BoxNode::new(BoxKind::Block, None, style));
+        tree.set_pseudo_source(block, origin, PseudoElement::After);
+        assert_eq!(
+            tree.pseudo_source_of(marker).map(|source| source.pseudo),
+            Some(PseudoElement::Marker)
+        );
+        assert_eq!(tree.made_by(marker), Some(PseudoElement::Marker));
+        assert_eq!(
+            tree.pseudo_source_of(before).map(|source| source.pseudo),
+            Some(PseudoElement::Before)
+        );
+        assert_eq!(
+            tree.pseudo_source_of(block).map(|source| source.pseudo),
+            Some(PseudoElement::After)
+        );
+        assert_eq!(
+            tree.pseudo_box(block).map(|source| source.pseudo),
+            Some(PseudoElement::After)
+        );
+        assert!(tree.pseudo_box(marker).is_none());
+        assert!(!tree.pseudo_sources.contains_key(&marker));
+        assert!(tree.pseudo_sources.contains_key(&block));
+        tree.drop_boxes(&[marker, before, block]);
+        assert!(tree.pseudo_source_of(marker).is_none());
+        assert!(tree.pseudo_source_of(before).is_none());
+        assert!(tree.pseudo_source_of(block).is_none());
+        assert!(tree.pseudo_sources.is_empty());
     }
 
     #[test]

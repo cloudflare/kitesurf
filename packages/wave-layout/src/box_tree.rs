@@ -483,6 +483,13 @@ impl BoxArena {
     }
 }
 
+/// A synthetic text box's text and, when generated, the pseudo-element that made it.
+#[derive(Debug)]
+struct SyntheticText {
+    text: Box<str>,
+    source: Option<PseudoSource>,
+}
+
 /// Arena-allocated CSS box tree with deduplicated styles and zero-copy DOM text.
 #[derive(Debug, Default)]
 pub struct BoxTree {
@@ -493,7 +500,7 @@ pub struct BoxTree {
     style_is_ruby: Vec<u64>,
     computed_style_ids: FxHashMap<usize, StyleId>,
     meta_table: ThinVec<BoxMetadata>,
-    synthetic_texts: ThinVec<String>,
+    synthetic_texts: ThinVec<SyntheticText>,
     text_slices: ThinVec<TextSlice>,
     /// Side-table index of the boxes that have one, by box id. A box's flag says whether to look.
     extra: FxHashMap<BoxId, u32>,
@@ -913,7 +920,10 @@ impl BoxTree {
             self.synthetic_non_ascii
                 .extend(text.chars().filter(|ch| !ch.is_ascii()));
         }
-        self.synthetic_texts.push(text);
+        self.synthetic_texts.push(SyntheticText {
+            text: text.into_boxed_str(),
+            source: None,
+        });
         let node = BoxNode::new(BoxKind::Text, None, style_id);
         self.alloc_box_with_extra(node, idx)
     }
@@ -951,7 +961,40 @@ impl BoxTree {
             pseudo,
             parent: None,
         };
-        self.pseudo_sources.insert(id, source);
+        self.store_pseudo_source(id, source);
+    }
+
+    /// Record `source` in the side record of a synthetic text box, or in the map for other boxes.
+    fn store_pseudo_source(&mut self, id: BoxId, source: PseudoSource) {
+        let index = self
+            .get(id)
+            .and_then(|node| self.synthetic_text_index(id, node));
+        if let Some(entry) = index.and_then(|index| self.synthetic_texts.get_mut(index)) {
+            entry.source = Some(source);
+        } else {
+            self.pseudo_sources.insert(id, source);
+        }
+    }
+
+    /// The pseudo source of `id`, wherever the box keeps it.
+    fn pseudo_source_of(&self, id: BoxId) -> Option<&PseudoSource> {
+        let node = self.get(id)?;
+        if let Some(index) = self.synthetic_text_index(id, node) {
+            return self
+                .synthetic_texts
+                .get(index)
+                .and_then(|text| text.source.as_ref());
+        }
+        self.pseudo_sources.get(&id)
+    }
+
+    /// The index of `id` in `synthetic_texts`, if the box is a synthetic text box.
+    fn synthetic_text_index(&self, id: BoxId, node: &BoxNode) -> Option<usize> {
+        let is_synthetic = node.kind == BoxKind::Text && node.flags & BOX_FLAG_TEXT_SLICE == 0;
+        if !is_synthetic || node.flags & BOX_FLAG_HAS_EXTRA == 0 {
+            return None;
+        }
+        Some(self.extra_of(id, node) as usize)
     }
 
     /// Record the image URL of a generated replaced box, which has no DOM node to find it by.
@@ -973,7 +1016,7 @@ impl BoxTree {
         source: PseudoSource,
     ) -> BoxId {
         let id = self.alloc_box(BoxNode::new(kind, None, style_id));
-        self.pseudo_sources.insert(id, source);
+        self.store_pseudo_source(id, source);
         id
     }
 
@@ -983,7 +1026,7 @@ impl BoxTree {
             return id;
         }
         let id = self.alloc_box(BoxNode::new(BoxKind::Inline, None, style_id));
-        self.pseudo_sources.insert(
+        self.store_pseudo_source(
             id,
             PseudoSource {
                 origin,
@@ -1004,14 +1047,14 @@ impl BoxTree {
     /// node, so they need this to paint in the style of the letter.
     pub fn first_letter_box(&self, node: &BoxNode) -> Option<BoxId> {
         let parent = node.parent?;
-        let source = self.pseudo_sources.get(&parent)?;
+        let source = self.pseudo_source_of(parent)?;
         source.pseudo.is_first_letter().then_some(parent)
     }
 
     /// The pseudo-element whose principal box is `id`. Bare text boxes (text markers, and text of
     /// a `display: contents` pseudo) are not one: they have no background, border or effects.
     pub fn pseudo_box(&self, id: BoxId) -> Option<PseudoSource> {
-        let source = self.pseudo_sources.get(&id)?;
+        let source = self.pseudo_source_of(id)?;
         let is_text = self.get(id)?.kind == BoxKind::Text;
         (!is_text).then_some(*source)
     }
@@ -1026,7 +1069,7 @@ impl BoxTree {
             return false;
         }
         let is_marker = matches!(
-            self.pseudo_sources.get(&id).map(|source| source.pseudo),
+            self.pseudo_source_of(id).map(|source| source.pseudo),
             Some(PseudoElement::Marker | PseudoElement::PickerIcon)
         );
         is_marker
@@ -1052,7 +1095,7 @@ impl BoxTree {
     pub fn generating_pseudo(&self, id: BoxId) -> Option<PseudoSource> {
         let mut current = Some(id);
         while let Some(id) = current {
-            if let Some(source) = self.pseudo_sources.get(&id) {
+            if let Some(source) = self.pseudo_source_of(id) {
                 return Some(*source);
             }
             let node = self.get(id)?;
@@ -1084,9 +1127,9 @@ impl BoxTree {
         if !is_synthetic || node.flags & BOX_FLAG_HAS_EXTRA == 0 {
             return None;
         }
-        self.synthetic_texts
-            .get(self.extra_of(id, node) as usize)
-            .map(String::as_str)
+        self.synthetic_text_index(id, node)
+            .and_then(|index| self.synthetic_texts.get(index))
+            .map(|text| text.text.as_ref())
     }
 
     /// Borrow text for `node`, reading directly from `doc` for DOM text nodes.
@@ -1101,9 +1144,9 @@ impl BoxTree {
         }
         if node.flags & BOX_FLAG_HAS_EXTRA != 0 {
             return self
-                .synthetic_texts
-                .get(self.extra_of(id, node) as usize)
-                .map(String::as_str);
+                .synthetic_text_index(id, node)
+                .and_then(|index| self.synthetic_texts.get(index))
+                .map(|text| text.text.as_ref());
         }
         node.node_id.and_then(|nid| doc.text(nid))
     }
