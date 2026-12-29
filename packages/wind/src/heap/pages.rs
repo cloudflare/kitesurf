@@ -104,6 +104,7 @@ fn sweep_word_fast(
         {
             if masked == PLAIN_CLOSURE
                 && word3 & u64::from(FLAG_INLINE_UPVALS) != 0
+                && word3 & u64::from(crate::builtins::function::FLAG_BOUND) == 0
                 && let Some(id) = UpvalListId::from_raw(second[0] as u32)
             {
                 upval_lists.free(id);

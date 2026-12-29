@@ -462,12 +462,6 @@ pub(super) fn extended_shortcut(
     if shortcut == Shortcut::JSON_STRINGIFY {
         return crate::builtins::json::json_stringify_shortcut(vm, argc, first, second);
     }
-    if shortcut == Shortcut::BIND {
-        return crate::builtins::function::bind_plain_closure(
-            vm, window, argc, this, first, second,
-        )
-        .to_bits();
-    }
     if shortcut == Shortcut::OBJECT_DEFINE_PROPERTY {
         if argc >= 3
             && let Some(&desc) = vm.regs.get(window + 4)
