@@ -110,19 +110,17 @@ impl Document {
     pub(crate) fn finish_container_traversal(&mut self) {
         let found = TRAVERSAL.with(|state| std::mem::take(&mut *state.borrow_mut()));
         self.prune_size_containers();
-        if !found.containers.is_empty() {
-            let state = &mut self.rare_doc_mut().size_containers;
-            for node in found.containers {
-                if state.node_set.insert(node) {
-                    state.nodes.push(node);
-                }
+        if found.containers.is_empty() && found.dependents.is_empty() {
+            return;
+        }
+        let state = &mut self.rare_doc_mut().size_containers;
+        for node in found.containers {
+            if state.node_set.insert(node) {
+                state.nodes.push(node);
             }
-            state.new_containers.extend(found.new_containers);
         }
-        if !found.dependents.is_empty() {
-            let state = &mut self.rare_doc_mut().size_containers;
-            state.dependents.extend(found.dependents);
-        }
+        state.new_containers.extend(found.new_containers);
+        state.dependents.extend(found.dependents);
     }
 
     /// Drop recorded containers that are gone or no longer ask for a size.
@@ -147,6 +145,7 @@ impl Document {
         state.nodes = nodes;
         for node in gone {
             state.node_set.remove(&node);
+            state.sizes.remove(&node);
         }
     }
 
@@ -227,9 +226,13 @@ impl Document {
         let dependents: Vec<NodeId> = state.dependents.iter().copied().collect();
         let mut inside_known = FxHashSet::default();
         let mut restyles = false;
+        for node in new_containers {
+            self.set_restyle_hint(node, RestyleHint::restyle_subtree());
+            restyles = true;
+        }
         for &node in changed {
             let is_gone = self.container_size(node).is_none();
-            if is_unknown || is_gone || new_containers.contains(&node) {
+            if is_unknown || is_gone {
                 self.set_restyle_hint(node, RestyleHint::restyle_subtree());
                 restyles = true;
             } else {
@@ -305,5 +308,48 @@ mod tests {
         doc.append_child(body, again);
         doc.resolve_styles();
         assert_eq!(doc.size_container_nodes(), vec![again]);
+    }
+
+    #[test]
+    fn a_container_that_loses_and_regains_its_type_restyles_its_content() {
+        let mut doc = Document::from_html(
+            "<!doctype html><style>#box{width:100px;height:100px}\
+             #box.c{container-type:size}#child{color:rgb(0,0,0)}\
+             @container (min-width:0px){#child{color:rgb(255,0,0)}}</style>\
+             <div id=box class=c><span id=child>x</span></div>",
+        );
+        let red = style::color::AbsoluteColor::srgb_legacy(255, 0, 0, 1.0);
+        let color = |doc: &Document, node| *doc.computed_style(node).expect("style").get_color();
+        doc.resolve_styles();
+        let container = by_id(&doc, "box");
+        let child = by_id(&doc, "child");
+        let changed = doc.set_container_sizes(&[(container, 100.0, 100.0)]);
+        assert!(!changed.is_empty());
+        assert!(doc.restyle_for_container_sizes(&changed));
+        doc.resolve_styles();
+        assert_eq!(color(&doc, child), red);
+
+        assert!(doc.set_attr(
+            container,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            ""
+        ));
+        doc.resolve_styles();
+        assert_ne!(color(&doc, child), red);
+        assert!(doc.set_attr(
+            container,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "c"
+        ));
+        doc.resolve_styles();
+        let changed = doc.set_container_sizes(&[(container, 100.0, 100.0)]);
+        assert!(!changed.is_empty(), "regaining container-type is a change");
+        assert!(doc.restyle_for_container_sizes(&changed));
+        doc.resolve_styles();
+        assert_eq!(color(&doc, child), red);
     }
 }
