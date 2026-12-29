@@ -86,6 +86,34 @@ fn border_rect_effect_spec_matches_stylo() {
 }
 
 #[test]
+fn inline_effect_spec_matches_stylo() {
+    let border_rect = PhysicalRect {
+        x: 10.0,
+        y: 20.0,
+        width: 100.0,
+        height: 50.0,
+    };
+    let cases = [
+        "",
+        "opacity: .5",
+        "filter: blur(1px)",
+        "margin: 4px 8px 12px 16px; clip-path: circle(50%)",
+        "margin: 10% auto 5% 2%",
+        "mix-blend-mode: multiply; will-change: opacity",
+        "border: 2px solid red; border-radius: 6px",
+    ];
+    for css in cases {
+        with_layout(css, |doc, pool, style, _, _| {
+            let node = doc.query_selector(doc.root(), "div").unwrap().unwrap();
+            let cv = doc.computed_style(node).unwrap();
+            let expected = crate::style_extract::extract_inline_effect_spec(&cv, doc, border_rect);
+            let actual = extract_inline_effect_spec(pool, style, doc, border_rect);
+            assert!(spec_close(&actual, &expected), "{css}: {actual:?}");
+        });
+    }
+}
+
+#[test]
 fn plain_box_has_no_effects() {
     with_layout("", |doc, pool, style, view, piece| {
         let origin = PhysicalPoint { x: 0.0, y: 0.0 };

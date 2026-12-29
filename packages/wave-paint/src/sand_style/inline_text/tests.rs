@@ -7,25 +7,14 @@ use style::servo_arc::Arc as ServoArc;
 fn styled(
     html: &str,
     selector: &str,
-) -> (
-    StylePool,
-    StyleId,
-    Document,
-    NodeId,
-    ServoArc<ComputedValues>,
-) {
+) -> (DocumentStyles, Document, NodeId, ServoArc<ComputedValues>) {
     let (doc, styles) = wave_dom::sand_dom::styled_by_both(html);
     let node = doc
         .query_selector(doc.root(), selector)
         .expect("selector")
         .expect("node");
     let cv = doc.computed_style(node).expect("stylo style");
-    let style = styles.style_for(node.index() as usize);
-    (styles.pool, style, doc, node, cv)
-}
-
-fn close(a: f32, b: f32) -> bool {
-    (a - b).abs() < 1e-3
+    (styles, doc, node, cv)
 }
 
 #[test]
@@ -77,7 +66,9 @@ fn inline_style_reads_match_stylo() {
         left: 4.0,
     };
     for html in cases {
-        let (pool, style, doc, node, cv) = styled(html, "div");
+        let (styles, doc, node, cv) = styled(html, "div");
+        let style = styles.style_for(node.index() as usize);
+        let pool = &styles.pool;
         assert_eq!(
             has_effects_filter(&pool, style),
             bt::stylo::has_effects_filter(&cv),
@@ -143,43 +134,39 @@ fn inline_style_reads_match_stylo() {
         assert_eq!(edges.cut, expected_edges.cut, "{html}");
         assert_eq!(edges.border, expected_edges.border, "{html}");
         assert_eq!(edges.radii, expected_edges.radii, "{html}");
-        let mut reach = 0.0_f32;
-        for shadow in st::extract_text_shadows(&cv) {
-            reach = reach
-                .max(shadow.dx.hypot(shadow.dy) + LINE_CULL_SHADOW_REACH * shadow.blur.max(0.0));
-        }
-        if let Some(spec) = st::extract_text_decoration(&cv, 16.0) {
-            reach = reach.max(16.0 + 2.0 * spec.thickness);
-        }
-        assert!(
-            close(text_run_cull_reach(&pool, style, 16.0), reach),
-            "{html}"
-        );
-        let mut reach = 0.0_f32;
-        for shadow in st::extract_box_shadows(&cv, rect, [CornerRadius::ZERO; 4]) {
-            if !shadow.inset {
-                reach = reach.max(
-                    shadow.offset_x.hypot(shadow.offset_y)
-                        + shadow.spread_radius.max(0.0)
-                        + LINE_CULL_SHADOW_REACH * shadow.blur_radius.max(0.0),
-                );
-            }
-        }
-        if let Some(outline) = st::extract_outline(&cv) {
-            reach = reach.max(outline.width + outline.offset.abs());
-        }
-        let expected_border = st::computed_border_widths(&cv);
-        reach = reach.max(
-            expected_border
-                .top
-                .max(expected_border.right)
-                .max(expected_border.bottom)
-                .max(expected_border.left),
-        );
-        assert!(
-            close(decoration_cull_reach(&pool, style, rect), reach),
-            "{html}"
-        );
+        let ctx = bt::LinePaintContext {
+            doc: Some(&doc),
+            frag_node: None,
+            abs_origin: Default::default(),
+            scrolled: Default::default(),
+            text_color: Rgba8::BLACK,
+            opacity: 1.0,
+            decoration: None,
+            viewport_clip: crate::rect(-1000.0, -1000.0, 2000.0, 2000.0),
+            provider: None,
+            fragment_hidden: false,
+            inline_piece_totals: Default::default(),
+            selection: None,
+        };
+        let mut cache = bt::line_box::LineCullCache::default();
+        let actual = text_run_cull_reach(&ctx, &styles, &doc, Some(node), None, 16.0, &mut cache);
+        let expected =
+            bt::stylo::compute_run_cull_reach(&ctx, &doc, Some(node), None, 16.0, &mut cache);
+        assert_eq!(actual, expected, "{html}");
+        let decoration = wave_layout::fragment::LineItem::InlineBoxDecoration {
+            node_id: Some(node),
+            generated_by: None,
+            rect,
+            margin_offset_x: 0.0,
+            opacity: 1.0,
+            cut_start: false,
+            cut_end: false,
+            before: 0.0,
+            stand_in: true,
+        };
+        let actual = decoration_cull_reach(&ctx, &styles, &doc, &decoration, &mut cache);
+        let expected = bt::stylo::decoration_cull_reach(&ctx, &doc, &decoration, &mut cache);
+        assert_eq!(actual, expected, "{html}");
         let (visible, color, shadows, _) = resolved_run_style(None, &pool, style, &[], false);
         let expected_visible = matches!(
             cv.get_inherited_box().visibility,

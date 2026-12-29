@@ -21,6 +21,7 @@ pub mod stacking;
 pub mod svg;
 pub mod tables;
 pub mod text_clip;
+pub mod text_runs;
 
 use sand::computed::{ColorRef, LengthPct, StyleId, StylePool};
 
