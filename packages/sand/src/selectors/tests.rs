@@ -437,12 +437,12 @@ fn nth_integers_clamp() {
     let list = parse("div, li:nth-child(9999999999)");
     assert_eq!(list.selectors.len(), 2);
     let positive = compile("li:nth-child(9999999999)");
-    let SelectorOp::Pseudo(PseudoClass::Nth(nth)) = positive.ops.first().expect("op") else {
+    let SelectorOp::Pseudo(PseudoClass::Nth(nth)) = positive.ops.last().expect("op") else {
         panic!("expected nth");
     };
     assert_eq!(nth.anb.b, i32::MAX);
     let negative = compile("li:nth-child(-9999999999)");
-    let SelectorOp::Pseudo(PseudoClass::Nth(nth)) = negative.ops.first().expect("op") else {
+    let SelectorOp::Pseudo(PseudoClass::Nth(nth)) = negative.ops.last().expect("op") else {
         panic!("expected nth");
     };
     assert_eq!(nth.anb.b, i32::MIN);
