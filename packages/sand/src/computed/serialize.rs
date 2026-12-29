@@ -1896,7 +1896,7 @@ mod tests {
             ("\"-\"", "\"-\""),
             ("\"-1\"", "\"-1\""),
             ("\"- a\"", "\"- a\""),
-            ("\"Times New Roman\"", "Times New Roman"),
+            ("\"Times New Roman\"", "\"Times New Roman\""),
             ("Arial, sans-serif", "Arial, sans-serif"),
         ] {
             let mut dom = TestDom::new();
