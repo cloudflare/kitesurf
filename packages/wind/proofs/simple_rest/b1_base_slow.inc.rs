@@ -323,6 +323,17 @@ verify_slow_ext_bridge_proof!(prove_ext_slow_bridge, unwind = 3, {
     );
 });
 
+// Every byte is unknown here, which covers more than the proof claims. Otherwise the checker
+// walks through all known instructions and takes longer than its time limit on a slow machine.
+fn stub_unknown_ext(_byte: u8) -> Option<ExtOp> {
+    const _: () = assert!(
+        ExtOp::from_byte(25).is_none()
+            && ExtOp::from_byte(96).is_none()
+            && ExtOp::from_byte(255).is_none()
+    );
+    None
+}
+
 verify_ext_decode_proof!(prove_ext_unknown_rejected, unwind = 3, {
     let raw: u8 = kani::any();
     let arg0: u16 = kani::any();

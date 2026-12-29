@@ -77,12 +77,26 @@ verify_ext_proof!(
         let (word, payload, max_regs, body) = build_ext_body(ExtOp::CloseUpvals);
         let mut jumps = smallvec::SmallVec::new();
         kani::assume(super::verify_ext(&body, word, payload, 0, &mut jumps).is_ok());
-        let reg = usize::from(decode_bx(word) as u8);
+        let arg0 = decode_bx(word);
+        let reg = usize::from(arg0);
         let limit = usize::from(max_regs);
-        assert!(reg < limit, "CloseUpvals register out of bounds");
-        assert!(
-            payload == 0 || (u32::from(WIDE_SLOT_BASE)..=u32::from(u16::MAX)).contains(&payload),
-            "CloseUpvals wide start out of range"
+        let wide = (u32::from(WIDE_SLOT_BASE)..=u32::from(u16::MAX)).contains(&payload);
+        if arg0 == u16::from(NO_FAST_REG) {
+            assert!(
+                wide,
+                "CloseUpvals without a fast register needs a wide start"
+            );
+        } else {
+            assert!(
+                arg0 < u16::from(NO_FAST_REG),
+                "CloseUpvals register out of range"
+            );
+            assert!(reg < limit, "CloseUpvals register out of bounds");
+            assert!(payload == 0 || wide, "CloseUpvals wide start out of range");
+        }
+        kani::cover!(
+            arg0 == u16::from(NO_FAST_REG) && payload == u32::from(WIDE_SLOT_BASE) && limit == 1,
+            "CloseUpvals accepts no fast register with a wide start"
         );
         kani::cover!(
             payload == 0 && reg + 1 == limit,

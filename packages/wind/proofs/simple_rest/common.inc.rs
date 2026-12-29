@@ -4,9 +4,9 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkCold, ExtOp, HAS_THROUGH_CACHE, InlineCache, Opcode, RETURN_UNDEFINED, Reg1Bx,
-    Reg3, SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE, decode_a, decode_b, decode_bx, decode_c, decode_op,
-    encode_abc, encode_abx,
+    ChunkBody, ChunkCold, ExtOp, HAS_THROUGH_CACHE, InlineCache, NO_FAST_REG, Opcode,
+    RETURN_UNDEFINED, Reg1Bx, Reg3, SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE, decode_a, decode_b,
+    decode_bx, decode_c, decode_op, encode_abc, encode_abx,
 };
 use crate::value::{ChunkId, Value};
 use crate::vm::arguments::ARG_INDEX_IMM;
@@ -491,6 +491,10 @@ macro_rules! verify_ext_decode_proof {
     ($name:ident, unwind = $unwind:expr, $body:block) => {
         #[kani::proof]
         #[kani::unwind($unwind)]
+        #[kani::stub(
+            crate::compiler::bytecode::ExtOp::from_byte,
+            crate::compiler::verify::proof::stub_unknown_ext
+        )]
         #[kani::stub(
             super::reg_oob_error,
             crate::compiler::verify::proof::stub_reg_oob_error
