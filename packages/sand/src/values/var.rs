@@ -166,6 +166,10 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<(&'a str, Option
 /// Zero-alloc ASCII byte scan for a `var(`, `env(` or `attr(` call window. Inputs
 /// without one pass through unchanged, so the tokenizer and Expander are skipped.
 fn contains_call(s: &str) -> bool {
+    // Escaped names need the paren too, so most values stop at this one search.
+    if crate::cascade::find_byte(s.as_bytes(), b'(', 0).is_none() {
+        return false;
+    }
     if scan_call_window(s.as_bytes()) {
         return true;
     }

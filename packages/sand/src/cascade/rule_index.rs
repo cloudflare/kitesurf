@@ -1804,12 +1804,14 @@ pub(crate) fn contains_substitution(value: &str) -> bool {
     }
     #[cfg(test)]
     SUBSTITUTION_SCAN_BYTES.with(|scanned| scanned.set(scanned.get() + bytes.len()));
+    let mut has_paren = false;
     let mut pos = 3usize;
     let mut chunks = bytes[3..].chunks_exact(8);
     for chunk in &mut chunks {
         let mut buf = [0u8; 8];
         buf.copy_from_slice(chunk);
         let mut hits = match_byte(u64::from_le_bytes(buf), b'(');
+        has_paren |= hits != 0;
         while hits != 0 {
             let lane = (hits.trailing_zeros() >> 3) as usize;
             hits &= hits - 1;
@@ -1820,11 +1822,13 @@ pub(crate) fn contains_substitution(value: &str) -> bool {
         pos += 8;
     }
     for (offset, &byte) in chunks.remainder().iter().enumerate() {
+        has_paren |= byte == b'(';
         if byte == b'(' && substitution_at(bytes, pos + offset) {
             return true;
         }
     }
-    crate::cascade::has_either_byte(bytes, b'\\', 0)
+    has_paren
+        && crate::cascade::has_either_byte(bytes, b'\\', 0)
         && bytes.iter().enumerate().any(|(open, &byte)| {
             byte == b'(' && crate::values::var::escaped_call_at(bytes, open).is_some()
         })
