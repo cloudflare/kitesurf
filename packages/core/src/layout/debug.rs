@@ -316,7 +316,7 @@ impl DomHandle {
             let Some(node) = boxes.get(id) else {
                 continue;
             };
-            if let Some(text) = boxes.synthetic_text_of(node) {
+            if let Some(text) = boxes.synthetic_text_of(id, node) {
                 let _ = writeln!(out, "synthetic text: {:?}", text);
             }
         }

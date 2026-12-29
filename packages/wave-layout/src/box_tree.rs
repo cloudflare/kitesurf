@@ -43,7 +43,7 @@ pub static DEFAULT_META: BoxMetadata = BoxMetadata {
 };
 
 const _: () = assert!(size_of::<StyleId>() == 4);
-const _: () = assert!(size_of::<BoxNode>() == 32);
+const _: () = assert!(size_of::<BoxNode>() == 24);
 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(size_of::<BoxMetadata>() == 32);
@@ -324,45 +324,46 @@ pub struct BoxMetadata {
 }
 
 /// Flag on [`BoxNode::flags`] indicating its inline/text subtree is read directly from `Document`.
-pub const BOX_FLAG_INLINE_DOM_DIRECT: u8 = 1;
+pub const BOX_FLAG_INLINE_DOM_DIRECT: u16 = 1;
 
 /// Flag on [`BoxNode::flags`] marking the outside `::marker` box of its parent list item, which
 /// that item lays out against itself instead of handing it to an ancestor containing block.
-pub const BOX_FLAG_OUTSIDE_MARKER: u8 = 2;
+pub const BOX_FLAG_OUTSIDE_MARKER: u16 = 2;
 
 /// Flag on [`BoxNode::flags`] marking the replaced box of a `list-style-image`, which has no
 /// DOM node to find its image by and gets a default size from the font.
-pub const BOX_FLAG_MARKER_IMAGE: u8 = 4;
+pub const BOX_FLAG_MARKER_IMAGE: u16 = 4;
 
 /// Flag on [`BoxNode::flags`] for a text box that shows a [`TextSlice`] of its DOM node, whose
-/// index `extra_idx` then holds. Without it a text box shows the whole node.
-const BOX_FLAG_TEXT_SLICE: u8 = 8;
+/// index the box's side-table entry then holds. Without it a text box shows the whole node.
+const BOX_FLAG_TEXT_SLICE: u16 = 8;
 
 /// Flag on [`BoxNode::flags`] of an inline box that puts something on its line.
-pub const BOX_FLAG_INLINE_CONTENT: u8 = 16;
+pub const BOX_FLAG_INLINE_CONTENT: u16 = 16;
 
 /// Flag on [`BoxNode::flags`] for the anonymous text box that stands for the line of an empty
 /// editing host. It creates one line with the parent's strut and nothing visible.
-pub const BOX_FLAG_PLACEHOLDER_LINE: u8 = 128;
+pub const BOX_FLAG_PLACEHOLDER_LINE: u16 = 128;
 
 /// Flag on [`BoxNode::flags`] of a split inline piece that continues before its inline-start.
-pub const BOX_FLAG_PIECE_CUT_START: u8 = 32;
+pub const BOX_FLAG_PIECE_CUT_START: u16 = 32;
 
 /// Flag on [`BoxNode::flags`] of a split inline piece that continues past its inline-end.
-pub const BOX_FLAG_PIECE_CUT_END: u8 = 64;
+pub const BOX_FLAG_PIECE_CUT_END: u16 = 64;
 
-/// Compact 32-byte CSS layout box stored inside [`BoxTree`].
+/// Flag on [`BoxNode::flags`] for a box with a side-table index in the tree's `extra` map.
+const BOX_FLAG_HAS_EXTRA: u16 = 256;
+
+/// Compact 24-byte CSS layout box stored inside [`BoxTree`].
 #[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
     pub style_id: StyleId,
     pub node_id: Option<NodeId>,
-    pub extra_idx: u32,
     pub parent: Option<BoxId>,
     pub first_child: Option<BoxId>,
-    pub last_child: Option<BoxId>,
     pub next_sibling: Option<BoxId>,
     pub kind: BoxKind,
-    pub flags: u8,
+    pub flags: u16,
 }
 
 impl BoxNode {
@@ -372,10 +373,8 @@ impl BoxNode {
         Self {
             style_id,
             node_id,
-            extra_idx: NO_EXTRA,
             parent: None,
             first_child: None,
-            last_child: None,
             next_sibling: None,
             kind,
             flags: 0,
@@ -496,6 +495,8 @@ pub struct BoxTree {
     meta_table: ThinVec<BoxMetadata>,
     synthetic_texts: ThinVec<String>,
     text_slices: ThinVec<TextSlice>,
+    /// Side-table index of the boxes that have one, by box id. A box's flag says whether to look.
+    extra: FxHashMap<BoxId, u32>,
     pseudo_sources: FxHashMap<BoxId, PseudoSource>,
     content_images: FxHashMap<BoxId, String>,
     first_line_boxes: FxHashMap<NodeId, BoxId>,
@@ -777,35 +778,63 @@ impl BoxTree {
         idx
     }
 
-    /// Borrow metadata for `node`, falling back to [`DEFAULT_META`].
+    /// Borrow metadata for `id`, falling back to [`DEFAULT_META`].
     #[inline]
-    pub fn meta_of(&self, node: &BoxNode) -> &BoxMetadata {
-        if node.kind == BoxKind::Text || node.extra_idx == NO_EXTRA {
+    pub fn meta_of(&self, id: BoxId, node: &BoxNode) -> &BoxMetadata {
+        self.meta_at(node.kind, self.extra_of(id, node))
+    }
+
+    /// Borrow metadata at side-table index `extra`, which is [`NO_EXTRA`] for none.
+    #[inline]
+    fn meta_at(&self, kind: BoxKind, extra: u32) -> &BoxMetadata {
+        if kind == BoxKind::Text || extra == NO_EXTRA {
             return &DEFAULT_META;
         }
-        self.meta_table
-            .get(node.extra_idx as usize)
-            .unwrap_or(&DEFAULT_META)
+        self.meta_table.get(extra as usize).unwrap_or(&DEFAULT_META)
+    }
+
+    /// The side-table index of `id`, or [`NO_EXTRA`] when its box has none.
+    #[inline]
+    pub(crate) fn extra_of(&self, id: BoxId, node: &BoxNode) -> u32 {
+        if node.flags & BOX_FLAG_HAS_EXTRA == 0 {
+            return NO_EXTRA;
+        }
+        self.extra.get(&id).copied().unwrap_or(NO_EXTRA)
     }
 
     /// Borrow metadata for box `id`.
     #[inline]
     pub fn meta(&self, id: BoxId) -> &BoxMetadata {
         self.get(id)
-            .map_or(&DEFAULT_META, |node| self.meta_of(node))
+            .map_or(&DEFAULT_META, |node| self.meta_of(id, node))
     }
 
     /// Allocate a detached box and return its id.
     #[inline(always)]
     pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
+        self.alloc_box_with_extra(node, NO_EXTRA)
+    }
+
+    /// Allocate a detached box whose side-table index is `extra`, [`NO_EXTRA`] for none.
+    #[inline(always)]
+    pub fn alloc_box_with_extra(&mut self, mut node: BoxNode, extra: u32) -> BoxId {
         let style_index = node.style_id.0 as usize;
         let is_ruby = self
             .style_is_ruby
             .get(style_index >> 6)
             .is_some_and(|bits| bits & (1u64 << (style_index & 63)) != 0);
         self.has_ruby |= is_ruby;
-        let is_control = node.kind == BoxKind::Replaced && self.meta_of(&node).is_form_control;
+        let is_control =
+            node.kind == BoxKind::Replaced && self.meta_at(node.kind, extra).is_form_control;
+        if extra == NO_EXTRA {
+            node.flags &= !BOX_FLAG_HAS_EXTRA;
+        } else {
+            node.flags |= BOX_FLAG_HAS_EXTRA;
+        }
         let id = self.boxes.alloc(node);
+        if extra != NO_EXTRA {
+            self.extra.insert(id, extra);
+        }
         if is_control {
             self.form_controls.push(id);
         }
@@ -885,18 +914,17 @@ impl BoxTree {
                 .extend(text.chars().filter(|ch| !ch.is_ascii()));
         }
         self.synthetic_texts.push(text);
-        let mut node = BoxNode::new(BoxKind::Text, None, style_id);
-        node.extra_idx = idx;
-        self.alloc_box(node)
+        let node = BoxNode::new(BoxKind::Text, None, style_id);
+        self.alloc_box_with_extra(node, idx)
     }
 
     /// Allocate a text box that shows only `slice` of DOM text `node`. The box keeps the node,
     /// so hits, selections and ranges still land in the text that the page wrote.
     pub fn alloc_text_slice(&mut self, node: NodeId, style: StyleId, slice: TextSlice) -> BoxId {
         let mut text = BoxNode::new(BoxKind::Text, Some(node), style);
-        text.extra_idx = self.push_text_slice(slice);
         text.flags = BOX_FLAG_TEXT_SLICE;
-        self.alloc_box(text)
+        let extra = self.push_text_slice(slice);
+        self.alloc_box_with_extra(text, extra)
     }
 
     pub(crate) fn push_text_slice(&mut self, slice: TextSlice) -> u32 {
@@ -906,11 +934,13 @@ impl BoxTree {
     }
 
     #[inline]
-    pub fn text_slice(&self, node: &BoxNode) -> Option<TextSlice> {
+    pub fn text_slice(&self, id: BoxId, node: &BoxNode) -> Option<TextSlice> {
         if node.flags & BOX_FLAG_TEXT_SLICE == 0 {
             return None;
         }
-        self.text_slices.get(node.extra_idx as usize).copied()
+        self.text_slices
+            .get(self.extra_of(id, node) as usize)
+            .copied()
     }
 
     /// Record that `pseudo` of `origin` generated box `id`, since generated boxes carry no DOM
@@ -1044,35 +1074,35 @@ impl BoxTree {
     #[inline]
     pub fn text<'a>(&'a self, id: BoxId, doc: &'a Document) -> Option<&'a str> {
         let node = self.get(id)?;
-        self.text_of(node, doc)
+        self.text_of(id, node, doc)
     }
 
     /// Borrow synthetic text (if any) without needing a [`Document`].
     #[inline]
-    pub fn synthetic_text_of(&self, node: &BoxNode) -> Option<&str> {
+    pub fn synthetic_text_of(&self, id: BoxId, node: &BoxNode) -> Option<&str> {
         let is_synthetic = node.kind == BoxKind::Text && node.flags & BOX_FLAG_TEXT_SLICE == 0;
-        if !is_synthetic || node.extra_idx == NO_EXTRA {
+        if !is_synthetic || node.flags & BOX_FLAG_HAS_EXTRA == 0 {
             return None;
         }
         self.synthetic_texts
-            .get(node.extra_idx as usize)
+            .get(self.extra_of(id, node) as usize)
             .map(String::as_str)
     }
 
     /// Borrow text for `node`, reading directly from `doc` for DOM text nodes.
     #[inline]
-    pub fn text_of<'a>(&'a self, node: &BoxNode, doc: &'a Document) -> Option<&'a str> {
+    pub fn text_of<'a>(&'a self, id: BoxId, node: &BoxNode, doc: &'a Document) -> Option<&'a str> {
         if node.kind != BoxKind::Text {
             return None;
         }
-        if let Some(slice) = self.text_slice(node) {
+        if let Some(slice) = self.text_slice(id, node) {
             let text = node.node_id.and_then(|nid| doc.text(nid))?;
             return text.get(slice.start as usize..slice.end as usize);
         }
-        if node.extra_idx != NO_EXTRA {
+        if node.flags & BOX_FLAG_HAS_EXTRA != 0 {
             return self
                 .synthetic_texts
-                .get(node.extra_idx as usize)
+                .get(self.extra_of(id, node) as usize)
                 .map(String::as_str);
         }
         node.node_id.and_then(|nid| doc.text(nid))
@@ -1080,20 +1110,39 @@ impl BoxTree {
 
     /// Append `child` as the last child of `parent`.
     pub fn append_child(&mut self, parent: BoxId, child: BoxId) {
+        self.append_children(parent, [child]);
+    }
+
+    /// Append `children` in order after the last child of `parent`. The walk to that child is
+    /// done once, so a box that gets many children at once links them in one pass.
+    pub fn append_children(&mut self, parent: BoxId, children: impl IntoIterator<Item = BoxId>) {
+        let mut tail = self.last_child_of(parent);
+        for child in children {
+            self.link_child(parent, tail, child);
+            tail = Some(child);
+        }
+    }
+
+    /// The last child of `parent`, found by walking its children.
+    fn last_child_of(&self, parent: BoxId) -> Option<BoxId> {
+        let mut child = self.get(parent)?.first_child?;
+        while let Some(next) = self.get(child).and_then(|node| node.next_sibling) {
+            child = next;
+        }
+        Some(child)
+    }
+
+    /// Link `child` after `tail`, or as the first child of `parent` when `tail` is `None`.
+    fn link_child(&mut self, parent: BoxId, tail: Option<BoxId>, child: BoxId) {
         if parent == child {
             return;
         }
-        let prev_last = self.boxes.get(parent.index()).and_then(|b| b.last_child);
-        if let Some(prev) = prev_last {
-            if let Some(prev_box) = self.boxes.get_mut(prev.index()) {
-                prev_box.next_sibling = Some(child);
+        if let Some(tail) = tail {
+            if let Some(tail_box) = self.boxes.get_mut(tail.index()) {
+                tail_box.next_sibling = Some(child);
             }
-        }
-        if let Some(parent_box) = self.boxes.get_mut(parent.index()) {
-            if parent_box.first_child.is_none() {
-                parent_box.first_child = Some(child);
-            }
-            parent_box.last_child = Some(child);
+        } else if let Some(parent_box) = self.boxes.get_mut(parent.index()) {
+            parent_box.first_child = Some(child);
         }
         if let Some(child_box) = self.boxes.get_mut(child.index()) {
             child_box.parent = Some(parent);
@@ -1143,7 +1192,7 @@ impl BoxTree {
         new: &'a BoxTree,
         kept: &'a KeptBoxes,
     ) -> impl Iterator<Item = BoxId> + 'a {
-        let text = |tree: &'a BoxTree, id| tree.synthetic_text_of(tree.get(id)?);
+        let text = |tree: &'a BoxTree, id| tree.synthetic_text_of(id, tree.get(id)?);
         let changed = move |&(old, id): &(BoxId, BoxId)| text(self, old) != text(new, id);
         kept.iter().filter(changed).map(|(_, id)| id)
     }

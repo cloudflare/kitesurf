@@ -2303,6 +2303,7 @@ fn contribution(
                 let pb_i = pb.inline_start + pb.inline_end;
                 let least = crate::fc::replaced_oof::compressed_control(
                     boxes,
+                    id,
                     node,
                     axis_value(s, mode, Axis::Columns),
                     pb_i,
@@ -4716,7 +4717,7 @@ fn measure_auto_row_heights(
         if explicit_block && !aligned && !pct_edges && !has_block_limits(s) {
             continue;
         }
-        let ratio = crate::fc::replaced_oof::effective_ratio(s, boxes.meta_of(node))
+        let ratio = crate::fc::replaced_oof::effective_ratio(s, boxes.meta_of(item.id, node))
             .filter(|v| v.is_finite() && *v > 0.0);
         let ratio = ratio.filter(|_| !replaced);
         let ai = (span_size(cols, item.x, item.col.span, gap_c) - item.inset_i).max(0.0);
@@ -7358,9 +7359,8 @@ mod tests {
             natural_height: Some(h),
             ..Default::default()
         });
-        let mut node = crate::box_tree::BoxNode::new(BoxKind::Replaced, None, sid);
-        node.extra_idx = mid;
-        let id = t.alloc_box(node);
+        let node = crate::box_tree::BoxNode::new(BoxKind::Replaced, None, sid);
+        let id = t.alloc_box_with_extra(node, mid);
         if let Some(p) = p {
             t.append_child(p, id);
         }

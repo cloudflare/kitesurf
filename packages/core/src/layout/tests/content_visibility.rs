@@ -587,7 +587,7 @@ fn default_summary_line_adds_the_details_label() {
     let mut stack = vec![details_box];
     while let Some(id) = stack.pop() {
         if let Some(node) = boxes.get(id) {
-            if let Some(text) = boxes.synthetic_text_of(node) {
+            if let Some(text) = boxes.synthetic_text_of(id, node) {
                 texts.push((text, id));
             }
         }

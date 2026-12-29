@@ -121,8 +121,9 @@ impl LayoutEngine {
     }
 
     pub(super) fn is_last_child(&self, parent: BoxId, child: BoxId) -> bool {
-        let last = self.boxes.get(parent).and_then(|node| node.last_child);
-        last == Some(child)
+        self.boxes
+            .get(child)
+            .is_some_and(|node| node.parent == Some(parent) && node.next_sibling.is_none())
     }
 
     /// Whether the block starts with the same line of text for any width. Then a trial layout has

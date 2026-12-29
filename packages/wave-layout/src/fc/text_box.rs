@@ -69,7 +69,8 @@ fn makes_line(boxes: &BoxTree, doc: Option<&Document>, box_id: BoxId) -> bool {
     }
     match node.kind {
         BoxKind::Text => {
-            node.is_placeholder_line() || text_makes_line(boxes, doc, node, style.white_space)
+            node.is_placeholder_line()
+                || text_makes_line(boxes, doc, box_id, node, style.white_space)
         }
         BoxKind::Inline => {
             style.has_inline_edges()
@@ -85,12 +86,13 @@ fn makes_line(boxes: &BoxTree, doc: Option<&Document>, box_id: BoxId) -> bool {
 fn text_makes_line(
     boxes: &BoxTree,
     doc: Option<&Document>,
+    box_id: BoxId,
     node: &BoxNode,
     white_space: wave_text::bidi_segment::WhiteSpaceMode,
 ) -> bool {
     let text = boxes
-        .synthetic_text_of(node)
-        .or_else(|| doc.and_then(|doc| boxes.text_of(node, doc)));
+        .synthetic_text_of(box_id, node)
+        .or_else(|| doc.and_then(|doc| boxes.text_of(box_id, node, doc)));
     let Some(text) = text.filter(|text| !text.is_empty()) else {
         return false;
     };

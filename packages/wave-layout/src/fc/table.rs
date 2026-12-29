@@ -2165,7 +2165,7 @@ fn add_row_cells(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: us
 #[rustfmt::skip]
 fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize, id: BoxId, row_limit: usize) {
     let Some(node) = boxes.get(id) else { return };
-    let meta = boxes.meta_of(node);
+    let meta = boxes.meta_of(id, node);
     let cs = usize::from(meta.col_span);
     let rs = usize::from(meta.row_span.max(1)).min(row_limit.saturating_sub(row).max(1));
     let mut col = 0;
@@ -2667,18 +2667,18 @@ fn copy_cell_subtree(
         style.writing_mode = table_mode;
     }
     let style_id = dst.push_style(style);
-    let meta = *src.meta_of(node);
-    let extra_idx = dst.push_meta(meta);
+    let meta = *src.meta_of(id, node);
+    let mut extra = dst.push_meta(meta);
     let mut new_node = BoxNode::new(node.kind, node.node_id, style_id);
-    new_node.extra_idx = extra_idx;
     new_node.flags = node.flags;
-    if let Some(slice) = src.text_slice(node) {
-        new_node.extra_idx = dst.push_text_slice(slice);
+    if let Some(slice) = src.text_slice(id, node) {
+        extra = dst.push_text_slice(slice);
     }
-    let new_id = dst.alloc_box(new_node);
+    let new_id = dst.alloc_box_with_extra(new_node, extra);
     map.push((id, new_id));
     let children: Vec<BoxId> = src.children(id).collect();
     if !normalize {
+        let mut added = Vec::new();
         for child in children {
             let new_child = copy_cell_subtree(
                 src,
@@ -2691,9 +2691,10 @@ fn copy_cell_subtree(
                 depth + 1,
             );
             if let Some(new_child) = new_child {
-                dst.append_child(new_id, new_child);
+                added.push(new_child);
             }
         }
+        dst.append_children(new_id, added);
         return Some(new_id);
     }
     let mut copied: Vec<(BoxId, BoxId)> = Vec::with_capacity(children.len());
@@ -2736,32 +2737,34 @@ fn copy_cell_subtree(
     });
     let has_inline = copied.iter().any(|(child, _)| is_inline(*child));
     if !(has_block && has_inline) {
-        for (_, new_child) in copied {
-            dst.append_child(new_id, new_child);
-        }
+        dst.append_children(new_id, copied.into_iter().map(|(_, child)| child));
         return Some(new_id);
     }
+    let mut added = Vec::with_capacity(copied.len());
     let mut index = 0usize;
     while index < copied.len() {
         let (src_child, new_child) = copied[index];
         if !is_inline(src_child) {
-            dst.append_child(new_id, new_child);
+            added.push(new_child);
             index += 1;
             continue;
         }
         let block_style =
             BoxStyle::inherited_for_anonymous(dst.style_by_id(style_id), DisplayMode::Block);
         let block_style_id = dst.push_style(block_style);
-        let block_meta = dst.push_meta(crate::box_tree::BoxMetadata::default());
-        let mut block_node = BoxNode::new(BoxKind::AnonymousBlock, None, block_style_id);
-        block_node.extra_idx = block_meta;
+        let block_node = BoxNode::new(BoxKind::AnonymousBlock, None, block_style_id);
         let wrapper = dst.alloc_box(block_node);
+        let start = index;
         while index < copied.len() && is_inline(copied[index].0) {
-            dst.append_child(wrapper, copied[index].1);
             index += 1;
         }
-        dst.append_child(new_id, wrapper);
+        dst.append_children(
+            wrapper,
+            copied[start..index].iter().map(|&(_, child)| child),
+        );
+        added.push(wrapper);
     }
+    dst.append_children(new_id, added);
     Some(new_id)
 }
 
@@ -3026,9 +3029,7 @@ mod tests {
     fn cell(tree: &mut BoxTree, parent: BoxId, style: BoxStyle, cs: u16, rs: u16) -> BoxId {
         let sid = tree.push_style(style);
         let mid = tree.push_meta(crate::box_tree::BoxMetadata { col_span: cs, row_span: rs, ..Default::default() });
-        let mut node = BoxNode::new(BoxKind::TableCell, None, sid);
-        node.extra_idx = mid;
-        let id = tree.alloc_box(node);
+        let id = tree.alloc_box_with_extra(BoxNode::new(BoxKind::TableCell, None, sid), mid);
         tree.append_child(parent, id);
         id
     }

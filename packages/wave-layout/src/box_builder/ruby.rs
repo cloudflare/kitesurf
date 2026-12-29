@@ -62,20 +62,12 @@ impl Builder<'_> {
         let Some(node) = self.tree.get(child) else {
             return child;
         };
-        let (kind, node_id, style_id, extra_idx, flags) = (
-            node.kind,
-            node.node_id,
-            node.style_id,
-            node.extra_idx,
-            node.flags,
-        );
+        let (kind, node_id, style_id, flags) = (node.kind, node.node_id, node.style_id, node.flags);
+        let extra = self.tree.extra_of(child, node);
         let mut fresh = BoxNode::new(kind, node_id, style_id);
-        fresh.extra_idx = extra_idx;
         fresh.flags = flags;
-        let new_id = self.tree.alloc_box(fresh);
-        for kid in rewritten {
-            self.tree.append_child(new_id, kid);
-        }
+        let new_id = self.tree.alloc_box_with_extra(fresh, extra);
+        self.tree.append_children(new_id, rewritten);
         new_id
     }
 
@@ -128,11 +120,8 @@ impl Builder<'_> {
         let column = self.alloc_anonymous_display(BoxKind::Ruby, style, DisplayMode::Ruby);
         let base =
             self.alloc_anonymous_display(BoxKind::Inline, style, DisplayMode::RubyBaseContainer);
-        for &child in content {
-            self.tree.append_child(base, child);
-        }
-        self.tree.append_child(column, base);
-        self.tree.append_child(column, annotation);
+        self.tree.append_children(base, content.iter().copied());
+        self.tree.append_children(column, [base, annotation]);
         column
     }
 }

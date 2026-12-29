@@ -48,7 +48,7 @@ fn marker_text_box(tree: &BoxTree, text: &str) -> BoxId {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         if let Some(node) = tree.get(id) {
-            if node.kind == BoxKind::Text && tree.synthetic_text_of(node) == Some(text) {
+            if node.kind == BoxKind::Text && tree.synthetic_text_of(id, node) == Some(text) {
                 return id;
             }
         }

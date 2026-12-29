@@ -226,17 +226,18 @@ pub(crate) fn metadata_in(
 ) -> BoxMetadata {
     let boxes = ctx.boxes;
     match boxes.get(id) {
-        Some(node) => control_metadata(ctx, node, space),
+        Some(node) => control_metadata(ctx, id, node, space),
         None => *boxes.meta(id),
     }
 }
 
 pub(crate) fn control_metadata(
     ctx: &mut LayoutCtx<'_>,
+    id: BoxId,
     node: &crate::box_tree::BoxNode,
     space: &ConstraintSpace,
 ) -> BoxMetadata {
-    let base = *ctx.boxes.meta_of(node);
+    let base = *ctx.boxes.meta_of(id, node);
     let style = ctx.boxes.style_by_id(node.style_id);
     let marker = node.is_marker_image();
     let meta = control_metadata_of(ctx.doc, node.node_id, style, base, marker, ctx.text);
@@ -404,7 +405,7 @@ pub fn measure_replaced(
         return IntrinsicSizes::default();
     };
     let style = ctx.boxes.style_by_id(node.style_id);
-    let meta = control_metadata(ctx, node, space);
+    let meta = control_metadata(ctx, box_id, node, space);
     measure_replaced_of(style, &meta, space)
 }
 
@@ -457,6 +458,7 @@ const COLOR_CONTROL_MIN_WIDTH: f32 = 6.0;
 /// counts as zero there. Returns None when the control keeps its natural width.
 pub(crate) fn compressed_control(
     boxes: &crate::box_tree::BoxTree,
+    id: BoxId,
     node: &crate::box_tree::BoxNode,
     size: LengthPctAuto,
     pb: f32,
@@ -465,7 +467,7 @@ pub(crate) fn compressed_control(
     if node.kind != BoxKind::Replaced || !size.has_percentage() {
         return None;
     }
-    let meta = boxes.meta_of(node);
+    let meta = boxes.meta_of(id, node);
     if !meta.is_compressible {
         return None;
     }
@@ -508,7 +510,7 @@ pub fn layout_replaced(
     let (style, space) = content_sized
         .as_deref()
         .map_or((style, space), |own| (&own.0, &own.1));
-    let meta = &control_metadata(ctx, node, space);
+    let meta = &control_metadata(ctx, box_id, node, space);
     let size = if space.used_inline.is_some() || space.used_block.is_some() {
         used_replaced_size(style, meta, space)
     } else {
@@ -648,7 +650,7 @@ pub(crate) fn place_oof_candidates(
             continue;
         };
         let style = boxes.style_by_id(node.style_id);
-        let meta = *boxes.meta_of(node);
+        let meta = *boxes.meta_of(candidate.box_id, node);
         let kind = node.kind;
         let cb_box = ctx
             .fragments
@@ -2223,9 +2225,7 @@ mod round2_tests {
     fn alloc(tree: &mut BoxTree, kind: BoxKind, style: BoxStyle, meta: BoxMetadata) -> BoxId {
         let sid = tree.push_style(style);
         let mid = tree.push_meta(meta);
-        let mut node = BoxNode::new(kind, None, sid);
-        node.extra_idx = mid;
-        tree.alloc_box(node)
+        tree.alloc_box_with_extra(BoxNode::new(kind, None, sid), mid)
     }
     fn viewport_space() -> ConstraintSpace {
         ConstraintSpace::for_viewport(

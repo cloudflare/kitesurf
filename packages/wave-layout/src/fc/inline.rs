@@ -1517,7 +1517,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let line_central = style.uses_central_baseline();
         let fallback = if line_central { center_baseline } else { under_margin_edge };
         let is_control = ctx.boxes.get(id).is_some_and(|node| {
-            ctx.boxes.meta_of(node).is_form_control
+            ctx.boxes.meta_of(id, node).is_form_control
                 || node.node_id.is_some_and(|n| {
                     ctx.doc
                         .and_then(|doc| doc.element(n))
@@ -2023,7 +2023,7 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
             let start = s.collapsed_buf.len();
             let (mut seen, mut prior_space) = (false, false);
             push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), style_id, white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default(), first_line, boxes.is_symbol_marker_text(root));
-            note_text_piece(ctx, s, root_node, ctx.box_text(root), start);
+            note_text_piece(ctx, s, root, root_node, ctx.box_text(root), start);
             split_first_line_text(s, original, start);
             return;
         }
@@ -2083,7 +2083,7 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                     let text = s.collapsed_buf.split_off(start).replace('\n', " ");
                     s.collapsed_buf.push_str(&text);
                 }
-                note_text_piece(ctx, s, node, ctx.box_text(id), start);
+                note_text_piece(ctx, s, id, node, ctx.box_text(id), start);
                 split_first_line_text(s, original, start);
             }
             BoxKind::Inline => {
@@ -2342,8 +2342,8 @@ fn push_break_chance(s: &mut InlineScratch) {
     s.raw.push(Raw::BreakChance);
 }
 
-fn note_text_piece(ctx: &LayoutCtx<'_>, s: &mut InlineScratch, text_box: &BoxNode, raw_text: &str, start: usize) {
-    let (Some(node), Some(slice)) = (text_box.node_id, ctx.boxes.text_slice(text_box)) else { return };
+fn note_text_piece(ctx: &LayoutCtx<'_>, s: &mut InlineScratch, id: BoxId, text_box: &BoxNode, raw_text: &str, start: usize) {
+    let (Some(node), Some(slice)) = (text_box.node_id, ctx.boxes.text_slice(id, text_box)) else { return };
     let is_spaced = |text: &str| text.starts_with(|ch: char| ch.is_ascii_whitespace());
     // Text after a floated letter starts its line, so its leading space collapses away there.
     // The space still ends the letter's word.
@@ -4191,7 +4191,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let boxes = ctx.boxes;
     let Some(node) = boxes.get(id) else { return Atomic { saved: 0.0, fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, bidi_offset: 0, break_after: true, valign: VerticalAlign::Baseline, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, parent: ParentMetrics::default(), base: BaselineShift::default(), ruby: None, over_end: 0.0, grows: false } };
     let (style, kind) = (boxes.style_by_id(node.style_id), node.kind);
-    let meta = crate::fc::replaced_oof::control_metadata(ctx, node, space);
+    let meta = crate::fc::replaced_oof::control_metadata(ctx, id, node, space);
     let parent_style = node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)).unwrap_or(style);
     let break_after = parent_style.white_space.allows_wrap();
     let parent = parent_metrics(&ctx.text.fonts, parent_style);

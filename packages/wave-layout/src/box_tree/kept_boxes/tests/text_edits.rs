@@ -87,7 +87,7 @@ impl Page {
         let mut stack = vec![(tree.root().expect("root"), 0)];
         while let Some((id, depth)) = stack.pop() {
             let node = tree.get(id).expect("box");
-            let (style, meta) = (tree.style_hash(node.style_id), tree.meta_of(node));
+            let (style, meta) = (tree.style_hash(node.style_id), tree.meta_of(id, node));
             let text = tree.text(id, &self.doc);
             out.push(format!(
                 "{depth}: {:?} {:?} {} {style} {meta:?} {text:?}",

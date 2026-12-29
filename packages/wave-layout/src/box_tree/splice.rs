@@ -238,9 +238,6 @@ impl BoxTree {
             last = Some(child);
         }
         self.link(parent, last, after);
-        if let Some(parent) = self.get_mut(parent).filter(|_| after.is_none()) {
-            parent.last_child = last;
-        }
     }
 
     fn link(&mut self, parent: BoxId, last: Option<BoxId>, next: Option<BoxId>) {
@@ -274,6 +271,7 @@ impl BoxTree {
             self.counters.changed_by.remove(&id);
             self.pseudo_sources.remove(&id);
             self.content_images.remove(&id);
+            self.extra.remove(&id);
             self.dropped += 1;
         }
         dropped
@@ -336,6 +334,9 @@ impl BoxTree {
 #[cfg(test)]
 mod tests {
     use super::{CounterUse, Counters};
+    use crate::box_tree::{BoxKind, BoxMetadata, BoxNode, BoxTree, NO_EXTRA};
+    use crate::style_extract::BoxStyle;
+    use crate::BoxId;
 
     #[test]
     fn a_counter_that_shares_its_bit_is_never_ruled_out() {
@@ -347,5 +348,61 @@ mod tests {
         assert!(bits[0].without(bits[0]).is_empty());
         assert!(!bits[0].meets(bits[1]) && !bits[0].meets(Counters::QUOTES));
         assert!(bits[98].without(bits[99]).meets(bits[98]));
+    }
+
+    fn alloc(tree: &mut BoxTree, kind: BoxKind, extra: u32) -> BoxId {
+        let style = tree.push_style(BoxStyle::default());
+        tree.alloc_box_with_extra(BoxNode::new(kind, None, style), extra)
+    }
+
+    /// A root with its children in `order`. Box 1 carries metadata, box 2 is synthetic text.
+    fn tree_with(order: &[usize]) -> (BoxTree, Vec<BoxId>) {
+        let mut tree = BoxTree::new();
+        let root = alloc(&mut tree, BoxKind::Block, NO_EXTRA);
+        let meta = tree.push_meta(BoxMetadata {
+            col_span: 2,
+            ..BoxMetadata::default()
+        });
+        let a = alloc(&mut tree, BoxKind::Block, NO_EXTRA);
+        let b = alloc(&mut tree, BoxKind::Replaced, meta);
+        let style = tree.push_style(BoxStyle::default());
+        let c = tree.alloc_synthetic_text("c".to_owned(), style);
+        let ids = vec![root, a, b, c];
+        let children: Vec<BoxId> = order.iter().map(|&index| ids[index + 1]).collect();
+        tree.append_children(root, children);
+        (tree, ids)
+    }
+
+    fn assert_same(tree: &BoxTree, fresh: &BoxTree, ids: &[BoxId]) {
+        for &id in ids {
+            let a = tree.get(id).expect("box");
+            let b = fresh.get(id).expect("box");
+            assert_eq!(
+                (a.parent, a.first_child, a.next_sibling),
+                (b.parent, b.first_child, b.next_sibling)
+            );
+            assert_eq!((a.kind, a.flags), (b.kind, b.flags));
+            assert_eq!(tree.meta_of(id, a), fresh.meta_of(id, b));
+            assert_eq!(
+                tree.synthetic_text_of(id, a),
+                fresh.synthetic_text_of(id, b)
+            );
+            assert_eq!(tree.extra_of(id, a), fresh.extra_of(id, b));
+        }
+        assert_eq!(tree.extra, fresh.extra);
+    }
+
+    #[test]
+    fn a_spliced_child_keeps_links_and_extra_in_step() {
+        let (mut spliced, ids) = tree_with(&[0, 2]);
+        spliced.replace_between(ids[0], Some(ids[1]), Some(ids[3]), &[ids[2]]);
+        let (fresh, _) = tree_with(&[0, 1, 2]);
+        assert_same(&spliced, &fresh, &ids);
+
+        spliced.replace_between(ids[0], Some(ids[1]), Some(ids[3]), &[]);
+        spliced.drop_boxes(&[ids[2]]);
+        let (mut fresh_out, _) = tree_with(&[0, 2]);
+        fresh_out.drop_boxes(&[ids[2]]);
+        assert_same(&spliced, &fresh_out, &[ids[0], ids[1], ids[3]]);
     }
 }

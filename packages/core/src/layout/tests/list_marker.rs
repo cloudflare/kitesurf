@@ -94,7 +94,7 @@ fn marker_box(dom: &DomHandle, selector: &str) -> Option<BoxId> {
     let item = find_box(tree, node)?;
     tree.children(item).find(|&id| {
         tree.get(id)
-            .is_some_and(|b| b.kind == BoxKind::Text && tree.synthetic_text_of(b).is_some())
+            .is_some_and(|b| b.kind == BoxKind::Text && tree.synthetic_text_of(id, b).is_some())
     })
 }
 

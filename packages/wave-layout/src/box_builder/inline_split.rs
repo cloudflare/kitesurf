@@ -167,9 +167,7 @@ impl Builder<'_> {
             piece.flags |= BOX_FLAG_INLINE_CONTENT;
         }
         let piece = self.tree.alloc_box(piece);
-        for &child in children {
-            self.tree.append_child(piece, child);
-        }
+        self.tree.append_children(piece, children.iter().copied());
         piece
     }
 
@@ -178,9 +176,7 @@ impl Builder<'_> {
         let block = BoxNode::new(BoxKind::AnonymousBlock, None, block_style);
         let block = self.tree.alloc_box(block);
         self.tree.set_split_block(block, node);
-        for &child in children {
-            self.tree.append_child(block, child);
-        }
+        self.tree.append_children(block, children.iter().copied());
         self.child_stack.push(block);
     }
 

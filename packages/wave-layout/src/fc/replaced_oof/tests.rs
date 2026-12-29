@@ -25,9 +25,7 @@ macro_rules! alloc {
     ($tree:expr, $kind:expr, $style:expr, $meta:expr) => {{
         let sid = $tree.push_style($style);
         let mid = $tree.push_meta($meta);
-        let mut node = BoxNode::new($kind, None, sid);
-        node.extra_idx = mid;
-        $tree.alloc_box(node)
+        $tree.alloc_box_with_extra(BoxNode::new($kind, None, sid), mid)
     }};
 }
 

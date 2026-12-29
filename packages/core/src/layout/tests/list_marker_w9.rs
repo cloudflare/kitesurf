@@ -66,7 +66,7 @@ fn marker_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
     let item = find_box(tree, node)?;
     tree.children(item).find(|&id| {
         tree.get(id)
-            .is_some_and(|b| b.kind == BoxKind::Text && tree.synthetic_text_of(b).is_some())
+            .is_some_and(|b| b.kind == BoxKind::Text && tree.synthetic_text_of(id, b).is_some())
     })
 }
 
@@ -77,7 +77,7 @@ fn marker_text(dom: &DomHandle, selector: &str) -> String {
     let marker = marker_box(boxes, node).expect("list item has a marker");
     let node_ref = boxes.get(marker).expect("marker box");
     boxes
-        .synthetic_text_of(node_ref)
+        .synthetic_text_of(marker, node_ref)
         .expect("marker text")
         .to_string()
 }

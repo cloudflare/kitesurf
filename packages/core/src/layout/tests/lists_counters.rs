@@ -60,7 +60,7 @@ fn marker_position(dom: &DomHandle, selector: &str) -> Option<PositionKind> {
     let marker = boxes.children(item).find(|&id| {
         boxes
             .get(id)
-            .is_some_and(|b| b.kind == BoxKind::Text && boxes.synthetic_text_of(b).is_some())
+            .is_some_and(|b| b.kind == BoxKind::Text && boxes.synthetic_text_of(id, b).is_some())
     })?;
     boxes.style(marker).map(|style| style.position)
 }

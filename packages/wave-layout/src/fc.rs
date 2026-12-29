@@ -1233,7 +1233,7 @@ impl<'a> LayoutCtx<'a> {
             return None;
         }
         let style = self.boxes.style_by_id(node.style_id);
-        let meta = *self.boxes.meta_of(node);
+        let meta = *self.boxes.meta_of(marker, node);
         let meta = replaced_oof::marker_image_metadata(meta, style, &self.text.fonts);
         if style.writing_mode.is_vertical() {
             let width = meta.natural_width?;
@@ -1254,11 +1254,11 @@ impl<'a> LayoutCtx<'a> {
         let Some(node) = self.boxes.get(box_id) else {
             return "";
         };
-        if let Some(s) = self.boxes.synthetic_text_of(node) {
+        if let Some(s) = self.boxes.synthetic_text_of(box_id, node) {
             return s;
         }
         self.doc
-            .and_then(|doc| self.boxes.text_of(node, doc))
+            .and_then(|doc| self.boxes.text_of(box_id, node, doc))
             .unwrap_or("")
     }
 

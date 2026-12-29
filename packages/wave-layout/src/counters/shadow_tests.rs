@@ -65,7 +65,7 @@ fn generated(doc: &Document, id: &str) -> String {
     let mut stack = vec![box_of(&tree, by_id(doc, id))];
     while let Some(current) = stack.pop() {
         let item = tree.get(current).expect("linked box");
-        text.push_str(tree.synthetic_text_of(item).unwrap_or(""));
+        text.push_str(tree.synthetic_text_of(current, item).unwrap_or(""));
         let is_generated = |&id: &BoxId| tree.get(id).is_some_and(|item| item.node_id.is_none());
         let children: Vec<BoxId> = tree.children(current).filter(is_generated).collect();
         stack.extend(children.into_iter().rev());

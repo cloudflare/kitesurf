@@ -104,13 +104,13 @@ fn content_pieces_keep_images_and_text_in_order() {
             tree.get(id)
                 .is_some_and(|node| node.kind == BoxKind::Replaced)
         })
-        .map(|&id| tree.meta_of(tree.get(id).expect("image")).natural_width)
+        .map(|&id| tree.meta_of(id, tree.get(id).expect("image")).natural_width)
         .collect();
     assert_eq!(widths, [Some(10.0), Some(20.0)]);
     let texts: Vec<&str> = children
         .iter()
         .filter(|&&id| tree.get(id).is_some_and(|node| node.kind == BoxKind::Text))
-        .filter_map(|&id| tree.synthetic_text_of(tree.get(id).expect("text")))
+        .filter_map(|&id| tree.synthetic_text_of(id, tree.get(id).expect("text")))
         .collect();
     assert_eq!(texts, ["a", "b"]);
 }

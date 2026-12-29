@@ -69,10 +69,12 @@ pub(super) fn has_old_label(tree: &BoxTree, doc: &Document, id: BoxId, select: N
     let Some(label) = label else {
         return false;
     };
-    let text = tree.children(label).next().and_then(|text| tree.get(text));
-    let shown = match text.map(|text| tree.synthetic_text_of(text)) {
-        Some(Some(text)) => text,
-        Some(None) => return false,
+    let text = tree.children(label).next();
+    let shown = match text.and_then(|id| Some((id, tree.get(id)?))) {
+        Some((id, node)) => match tree.synthetic_text_of(id, node) {
+            Some(text) => text,
+            None => return false,
+        },
         None => "",
     };
     shown != selected_label(doc, select)

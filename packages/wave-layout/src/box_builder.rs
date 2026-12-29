@@ -127,10 +127,9 @@ pub fn build_box_tree_with_skips(
     let root = builder
         .tree
         .alloc_box(BoxNode::new(root_kind, None, root_style));
-    for i in mark..end {
-        let child = builder.child_stack[i];
-        builder.tree.append_child(root, child);
-    }
+    builder
+        .tree
+        .append_children(root, builder.child_stack[mark..end].iter().copied());
     builder.child_stack.truncate(mark);
     builder.tree.set_root(root);
     builder.tree
@@ -353,9 +352,8 @@ impl Builder<'_> {
         let block = self.tree.push_style(block);
         let node = BoxNode::new(BoxKind::Block, None, block);
         let wrapper = self.tree.alloc_box(node);
-        for child in self.child_stack.drain(mark..) {
-            self.tree.append_child(wrapper, child);
-        }
+        self.tree
+            .append_children(wrapper, self.child_stack.drain(mark..));
         self.child_stack.push(wrapper);
     }
 
@@ -469,9 +467,8 @@ impl Builder<'_> {
         let hidden = self.tree.push_style(hidden);
         let node = BoxNode::new(BoxKind::Block, None, hidden);
         let wrapper = self.tree.alloc_box(node);
-        for child in self.child_stack.drain(mark..) {
-            self.tree.append_child(wrapper, child);
-        }
+        self.tree
+            .append_children(wrapper, self.child_stack.drain(mark..));
         self.child_stack.push(wrapper);
     }
 
@@ -524,9 +521,8 @@ impl Builder<'_> {
         let frame = self
             .tree
             .alloc_box(BoxNode::new(BoxKind::Block, None, frame));
-        for child in self.child_stack.drain(mark..) {
-            self.tree.append_child(frame, child);
-        }
+        self.tree
+            .append_children(frame, self.child_stack.drain(mark..));
         self.child_stack.push(frame);
     }
 
@@ -817,12 +813,12 @@ impl Builder<'_> {
         node: Option<NodeId>,
         style: StyleId,
         meta: BoxMetadata,
-        flags: u8,
+        flags: u16,
     ) -> BoxId {
         let mut box_node = BoxNode::new(BoxKind::Replaced, node, style);
-        box_node.extra_idx = self.tree.push_meta(meta);
         box_node.flags = flags;
-        self.tree.alloc_box(box_node)
+        let extra = self.tree.push_meta(meta);
+        self.tree.alloc_box_with_extra(box_node, extra)
     }
 
     fn build_element_box(
@@ -848,9 +844,8 @@ impl Builder<'_> {
             && self.is_pure_inline_dom_subtree(node, 0)
         {
             let mut box_node = BoxNode::new(kind, Some(node), style);
-            box_node.extra_idx = extra_idx;
             box_node.flags = BOX_FLAG_INLINE_DOM_DIRECT;
-            let box_id = self.tree.alloc_box(box_node);
+            let box_id = self.tree.alloc_box_with_extra(box_node, extra_idx);
             self.child_stack.push(box_id);
             return;
         }
@@ -885,17 +880,14 @@ impl Builder<'_> {
             self.wrap_fieldset_content(legend, style, kind, mark);
             (style, kind) = self.fieldset_frame(style);
         }
-        let mut box_node = BoxNode::new(kind, Some(node), style);
-        box_node.extra_idx = extra_idx;
-        let box_id = self.tree.alloc_box(box_node);
+        let box_node = BoxNode::new(kind, Some(node), style);
+        let box_id = self.tree.alloc_box_with_extra(box_node, extra_idx);
         if is_base_select {
             self.tree.note_form_control(box_id);
         }
         let end = self.child_stack.len();
-        for i in mark..end {
-            let child = self.child_stack[i];
-            self.tree.append_child(box_id, child);
-        }
+        self.tree
+            .append_children(box_id, self.child_stack[mark..end].iter().copied());
         self.child_stack.truncate(mark);
         self.child_stack.push(box_id);
     }
@@ -1143,7 +1135,7 @@ impl Builder<'_> {
             return true;
         }
         match node.kind {
-            BoxKind::Text => self.text_makes_line(node, style.white_space),
+            BoxKind::Text => self.text_makes_line(id, node, style.white_space),
             BoxKind::Inline => self.inline_makes_line(id, node),
             _ => true,
         }
@@ -1162,8 +1154,8 @@ impl Builder<'_> {
                 .any(|child| self.makes_line_or_block(child))
     }
 
-    fn text_makes_line(&self, node: &BoxNode, white_space: WhiteSpaceMode) -> bool {
-        let Some(text) = self.tree.text_of(node, self.doc) else {
+    fn text_makes_line(&self, id: BoxId, node: &BoxNode, white_space: WhiteSpaceMode) -> bool {
+        let Some(text) = self.tree.text_of(id, node, self.doc) else {
             return false;
         };
         if text.is_empty() {
@@ -1304,9 +1296,8 @@ impl Builder<'_> {
                 continue;
             }
             let wrapper = self.alloc_anonymous(BoxKind::Block, style);
-            for &child in &children[start..read] {
-                self.tree.append_child(wrapper, child);
-            }
+            self.tree
+                .append_children(wrapper, children[start..read].iter().copied());
             out.push(wrapper);
         }
         out
@@ -1360,9 +1351,7 @@ impl Builder<'_> {
                 continue;
             }
             let row = self.alloc_anonymous(BoxKind::TableRow, style);
-            for cell in cells {
-                self.tree.append_child(row, cell);
-            }
+            self.tree.append_children(row, cells);
             out.push(row);
         }
         out
@@ -1416,9 +1405,8 @@ impl Builder<'_> {
                 self.inline_invalid_replaced(child);
             }
             let children = self.wrap_orphan_table_children(run.to_vec(), style, BoxKind::TableCell);
-            for next in self.wrap_mixed_children(children, style) {
-                self.tree.append_child(cell, next);
-            }
+            let children = self.wrap_mixed_children(children, style);
+            self.tree.append_children(cell, children);
             out.push(cell);
         }
     }
@@ -1522,6 +1510,7 @@ impl Builder<'_> {
 
     fn append_orphan_table_items(&mut self, items: &[BoxId], table: BoxId, style: StyleId) {
         let mut j = 0usize;
+        let mut added = Vec::new();
         while j < items.len() {
             let item = items[j];
             if self.is_collapsible_table_whitespace(item) {
@@ -1530,6 +1519,7 @@ impl Builder<'_> {
             }
             if matches!(self.box_kind(item), Some(BoxKind::TableCell)) {
                 let row = self.alloc_anonymous(BoxKind::TableRow, style);
+                let mut cells = Vec::new();
                 while j < items.len() {
                     let cell = items[j];
                     if self.is_collapsible_table_whitespace(cell) {
@@ -1539,14 +1529,15 @@ impl Builder<'_> {
                     if !matches!(self.box_kind(cell), Some(BoxKind::TableCell)) {
                         break;
                     }
-                    self.tree.append_child(row, cell);
+                    cells.push(cell);
                     j += 1;
                 }
-                self.tree.append_child(table, row);
+                self.tree.append_children(row, cells);
+                added.push(row);
                 continue;
             }
             if self.is_orphan_table_internal(item) {
-                self.tree.append_child(table, item);
+                added.push(item);
                 j += 1;
                 continue;
             }
@@ -1572,12 +1563,12 @@ impl Builder<'_> {
                 self.inline_invalid_replaced(child);
             }
             let children = self.wrap_orphan_table_children(run.to_vec(), style, BoxKind::TableCell);
-            for next in self.wrap_mixed_children(children, style) {
-                self.tree.append_child(cell, next);
-            }
+            let children = self.wrap_mixed_children(children, style);
+            self.tree.append_children(cell, children);
             self.tree.append_child(row, cell);
-            self.tree.append_child(table, row);
+            added.push(row);
         }
+        self.tree.append_children(table, added);
     }
 
     fn is_collapsible_table_whitespace(&self, id: BoxId) -> bool {
@@ -1658,9 +1649,7 @@ impl Builder<'_> {
                 continue;
             }
             let wrapper = self.alloc_anonymous(BoxKind::AnonymousBlock, style);
-            for &child in run {
-                self.tree.append_child(wrapper, child);
-            }
+            self.tree.append_children(wrapper, run.iter().copied());
             out.push(wrapper);
         }
         out.extend_from_slice(&children[read..]);
@@ -3379,7 +3368,7 @@ pub fn form_control_metadata_changed(
             ..BoxMetadata::default()
         };
         populate_replaced_metadata(doc, nid, el, &mut fresh, style, fonts);
-        let old = tree.meta_of(node);
+        let old = tree.meta_of(id, node);
         if old.natural_width != fresh.natural_width
             || old.natural_height != fresh.natural_height
             || old.aspect_ratio != fresh.aspect_ratio
@@ -3462,7 +3451,7 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId
             child_dirty |= dirty;
             child_subtree |= dirty || dirty_desc;
             let restyled = dirty || ancestor_dirty;
-            if restyled && tree.text_slice(node).is_some() {
+            if restyled && tree.text_slice(id, node).is_some() {
                 return None;
             }
             if restyled
@@ -3611,7 +3600,7 @@ mod tests {
     fn marker_text(tree: &BoxTree, doc: &Document, id: &str) -> String {
         let item = box_for(tree, doc, id);
         tree.children(item)
-            .find_map(|child| tree.synthetic_text_of(tree.get(child)?))
+            .find_map(|child| tree.synthetic_text_of(child, tree.get(child)?))
             .unwrap_or_default()
             .to_string()
     }

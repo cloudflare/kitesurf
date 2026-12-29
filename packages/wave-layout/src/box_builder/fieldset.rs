@@ -122,14 +122,16 @@ impl Builder<'_> {
         let content = self.tree.push_style(content);
         let container = self.tree.alloc_box(BoxNode::new(kind, None, content));
         let children: Vec<BoxId> = self.child_stack.drain(mark..).collect();
+        let mut kept = Vec::with_capacity(children.len());
         for child in children {
             let node = self.tree.get(child).and_then(|child| child.node_id);
             if node.is_some() && node == legend {
                 self.child_stack.push(child);
             } else {
-                self.tree.append_child(container, child);
+                kept.push(child);
             }
         }
+        self.tree.append_children(container, kept);
         self.child_stack.push(container);
     }
 }

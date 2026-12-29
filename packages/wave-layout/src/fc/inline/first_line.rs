@@ -165,7 +165,7 @@ fn box_has_visible_content(doc: &Document, boxes: &BoxTree, id: BoxId) -> bool {
         BoxKind::Text => {
             let text = boxes
                 .text(id, doc)
-                .or_else(|| boxes.synthetic_text_of(node))
+                .or_else(|| boxes.synthetic_text_of(id, node))
                 .unwrap_or("");
             // An ASCII byte that is not whitespace is visible, so most text stops on the first
             // byte. Only a text of ASCII spaces and non-ASCII characters needs to decode.

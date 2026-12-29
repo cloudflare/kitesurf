@@ -156,7 +156,7 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let min_w = resolve_box(child_min, Some(basis), inline_pb, s.box_sizing)
             .or_else(|| child_min.is_auto_basis_calc().then(|| child_min.calc_size_auto(0.0, inline_pb, s.box_sizing, Some(basis))));
         // A percentage maximum has nothing to refer to while the container is measured.
-        let max_w = (if node.kind == BoxKind::Replaced && boxes.meta_of(node).is_form_control {
+        let max_w = (if node.kind == BoxKind::Replaced && boxes.meta_of(child, node).is_form_control {
             non_pct_box(child_max, Some(basis), inline_pb, s.box_sizing)
         } else {
             resolve_box(child_max, Some(basis), inline_pb, s.box_sizing)
@@ -175,9 +175,9 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let table_floor = if is_table { intrinsic.min_content.max(0.0) } else { 0.0 };
         let lo_min = min_w.unwrap_or(0.0).max(table_floor);
         let hi_max = max_w.unwrap_or(f32::INFINITY).max(lo_min);
-        let compressed = compressed_control(boxes, node, child_inline, inline_pb, s.box_sizing);
+        let compressed = compressed_control(boxes, child, node, child_inline, inline_pb, s.box_sizing);
         let content_lo = compressed.unwrap_or(intrinsic.min_content.max(0.0));
-        let content_hi = if boxes.meta_of(node).is_color_input {
+        let content_hi = if boxes.meta_of(child, node).is_color_input {
             compressed.unwrap_or(intrinsic.max_content.max(0.0))
         } else {
             intrinsic.max_content.max(0.0)
@@ -888,7 +888,7 @@ pub(crate) mod helpers {
             .or_else(|| resolve_box(max_cross_style, cross_basis, cross_pb, sizing))
             .or_else(|| max_cross_style.is_auto_basis_calc().then(|| max_cross_style.calc_size_auto(f32::INFINITY, cross_pb, sizing, cross_basis)))
             .unwrap_or(f32::INFINITY).max(min_cross);
-        let ratio = style.aspect_ratio().or(boxes.meta_of(node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
+        let ratio = style.aspect_ratio().or(boxes.meta_of(child, node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
         let cross_auto = cross_style.is_auto_sizing();
         let align = effective_align(style.align_self(), cfg.style.align_items());
         let has_auto_cross = cross_margin[0].is_none() || cross_margin[1].is_none();
@@ -932,16 +932,16 @@ pub(crate) mod helpers {
             let has_content = node.kind == BoxKind::Replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
             let has_pct = |size: LengthPctAuto| matches!(size, LengthPctAuto::Percent(_)) || matches!(size, LengthPctAuto::Calc { pct, .. } if pct != 0.0);
             let pct_main = has_pct(main_style);
-            let is_natural = (pct_main || has_pct(max_main_style)) && !boxes.meta_of(node).is_form_control;
+            let is_natural = (pct_main || has_pct(max_main_style)) && !boxes.meta_of(child, node).is_form_control;
             let mut content_space = measure.clone();
             content_space.ignore_preferred_inline = true;
             let intrinsic_min = if ortho { ortho_main.max(0.0) } else if has_content {
                 if node.kind == BoxKind::Replaced && is_natural {
                     // A cyclic percentage leaves the content size suggestion at the natural size.
-                    let size = crate::fc::replaced_oof::natural_size_in(style, boxes.meta_of(node), &content_space);
+                    let size = crate::fc::replaced_oof::natural_size_in(style, boxes.meta_of(child, node), &content_space);
                     let main = if mode.is_vertical() { size.height } else { size.width };
                     (main - main_pb).max(0.0)
-                } else if let Some(least) = compressed_control(boxes, node, main_style, main_pb, sizing) {
+                } else if let Some(least) = compressed_control(boxes, child, node, main_style, main_pb, sizing) {
                     least
                 } else {
                     ctx.measure_intrinsic(child, &content_space).min_content.max(0.0)
@@ -952,7 +952,7 @@ pub(crate) mod helpers {
             min_main = min_main.max(clamped);
         }
         // Such a box is as wide as the container lets it, before it shrinks.
-        let fills_available = node.kind == BoxKind::Replaced && crate::fc::replaced_oof::fills_available(style, boxes.meta_of(node));
+        let fills_available = node.kind == BoxKind::Replaced && crate::fc::replaced_oof::fills_available(style, boxes.meta_of(child, node));
         let cross_pre = if cfg.is_row { 0.0 } else {
             let auto_cross = if let Some(value) = cross_prop { value }
             else if align == AlignValue::Stretch && cross_auto && !has_auto_cross && cfg.style.flex_wrap() == FlexWrap::NoWrap {
@@ -2378,9 +2378,8 @@ mod tests {
             natural_height: Some(h),
             ..Default::default()
         });
-        let mut node = crate::box_tree::BoxNode::new(BoxKind::Replaced, None, sid);
-        node.extra_idx = mid;
-        let id = tree.alloc_box(node);
+        let node = crate::box_tree::BoxNode::new(BoxKind::Replaced, None, sid);
+        let id = tree.alloc_box_with_extra(node, mid);
         tree.append_child(parent, id);
         id
     }

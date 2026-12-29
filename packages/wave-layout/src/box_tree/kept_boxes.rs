@@ -142,8 +142,8 @@ fn looks_same(old: &BoxTree, old_id: BoxId, new: &BoxTree, new_id: BoxId) -> boo
     };
     (a.kind, a.node_id, a.flags) == (b.kind, b.node_id, b.flags)
         && old.style_hash(a.style_id) == new.style_hash(b.style_id)
-        && old.meta_of(a) == new.meta_of(b)
-        && old.text_slice(a) == new.text_slice(b)
+        && old.meta_of(old_id, a) == new.meta_of(new_id, b)
+        && old.text_slice(old_id, a) == new.text_slice(new_id, b)
         && old.pseudo_sources.get(&old_id) == new.pseudo_sources.get(&new_id)
         && old.content_image_url(old_id) == new.content_image_url(new_id)
         && old.split_block_node(old_id) == new.split_block_node(new_id)

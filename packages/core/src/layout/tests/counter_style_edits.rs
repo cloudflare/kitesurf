@@ -68,7 +68,7 @@ impl Page {
         let mut stack = vec![boxes.root().expect("root box")];
         while let Some(id) = stack.pop() {
             let item = boxes.get(id).expect("linked box");
-            texts.extend(boxes.synthetic_text_of(item).map(str::to_owned));
+            texts.extend(boxes.synthetic_text_of(id, item).map(str::to_owned));
             let children: Vec<_> = boxes.children(id).collect();
             stack.extend(children.into_iter().rev());
         }

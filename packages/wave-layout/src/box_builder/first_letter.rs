@@ -281,9 +281,8 @@ impl Builder<'_> {
         if let Some((kind, own_style)) = self.tree.get(pseudo_box).map(|b| (b.kind, b.style_id)) {
             self.normalize_children(kind, mark, own_style);
         }
-        for index in mark..self.child_stack.len() {
-            self.tree.append_child(pseudo_box, self.child_stack[index]);
-        }
+        self.tree
+            .append_children(pseudo_box, self.child_stack[mark..].iter().copied());
         self.child_stack.truncate(mark);
     }
 }
