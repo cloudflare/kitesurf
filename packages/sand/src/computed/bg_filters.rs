@@ -643,6 +643,9 @@ fn parse_image_set(
     in_image_set: bool,
     pool: &mut StylePool,
 ) -> Option<BgImage> {
+    if !is_complete_function(&wrapped("image-set(", args, ")"), env.2) {
+        return None;
+    }
     let items = split_tokens(args, Sep::Comma, env.2, false)?;
     if items.is_empty() {
         return None;
