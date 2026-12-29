@@ -790,6 +790,7 @@ pub(crate) const ALIAS_NONE: u32 = 0;
 pub(crate) const ALIAS_WEBKIT_WRITING_MODE: u32 = 1;
 pub(crate) const ALIAS_WEBKIT_BACKGROUND_CLIP: u32 = 2;
 pub(crate) const ALIAS_WEBKIT_BACKGROUND_ORIGIN: u32 = 3;
+pub(crate) const ALIAS_WEBKIT_MASK_COMPOSITE: u32 = 4;
 
 pub(crate) fn alias_kind(name: &str) -> u32 {
     if crate::ascii::eq_ci(name, "-webkit-writing-mode") {
@@ -798,6 +799,8 @@ pub(crate) fn alias_kind(name: &str) -> u32 {
         ALIAS_WEBKIT_BACKGROUND_CLIP
     } else if crate::ascii::eq_ci(name, "-webkit-background-origin") {
         ALIAS_WEBKIT_BACKGROUND_ORIGIN
+    } else if crate::ascii::eq_ci(name, "-webkit-mask-composite") {
+        ALIAS_WEBKIT_MASK_COMPOSITE
     } else {
         ALIAS_NONE
     }
@@ -813,6 +816,9 @@ pub(crate) fn ext_syntax_for(
         }
         (PropertyId::BackgroundOrigin, ALIAS_WEBKIT_BACKGROUND_ORIGIN) => {
             Some(&crate::properties::ext::backgrounds::WEBKIT_BACKGROUND_ORIGIN)
+        }
+        (PropertyId::MaskComposite, ALIAS_WEBKIT_MASK_COMPOSITE) => {
+            Some(&crate::properties::ext::backgrounds::WEBKIT_MASK_COMPOSITE)
         }
         _ => None,
     }
@@ -2044,6 +2050,10 @@ mod tests {
         assert_eq!(
             alias_kind("-webkit-background-origin"),
             ALIAS_WEBKIT_BACKGROUND_ORIGIN
+        );
+        assert_eq!(
+            alias_kind("-webkit-mask-composite"),
+            ALIAS_WEBKIT_MASK_COMPOSITE
         );
     }
 

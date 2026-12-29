@@ -124,11 +124,11 @@ static MASK_MODE: Syntax = comma_repeat(
     usize::MAX,
 );
 static MASK_COMPOSITE: Syntax = comma_repeat(
+    &Syntax::Keywords(&["add", "subtract", "intersect", "exclude"]),
+    usize::MAX,
+);
+pub(crate) static WEBKIT_MASK_COMPOSITE: Syntax = comma_repeat(
     &Syntax::Keywords(&[
-        "add",
-        "subtract",
-        "intersect",
-        "exclude",
         "clear",
         "copy",
         "source-over",
@@ -587,8 +587,9 @@ mod tests {
                 "add, subtract",
                 Some("add, subtract"),
             ),
-            (PropertyId::MaskComposite, "xor", Some("xor")),
-            (PropertyId::MaskComposite, "source-in", Some("source-in")),
+            (PropertyId::MaskComposite, "add", Some("add")),
+            (PropertyId::MaskComposite, "xor", None),
+            (PropertyId::MaskComposite, "source-in", None),
             (PropertyId::MaskComposite, "add subtract", None),
             // css-masking/parsing/mask-image-computed.html
             (PropertyId::MaskImage, "none", Some("none")),
