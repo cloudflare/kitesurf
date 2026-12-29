@@ -232,8 +232,13 @@ fn full_generators() {
     assert!(cell_moves > 0);
     assert!(reg_moves > 0);
     assert!(engine.realm().vm.heap.gc_count() > gc_before);
+}
 
+#[test]
+fn full_generator_panics() {
     // A caught host panic poisons the engine, so every panic site gets its own engine.
+    let store = Arc::new(MemStore::default());
+    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
     eval_poisoned(
         &mut engine,
         "function* pg(x = boom()) { yield x; } survive(() => pg())",

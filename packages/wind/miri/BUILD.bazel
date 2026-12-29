@@ -296,6 +296,25 @@ miri_wind_test(
 )
 
 miri_wind_test(
+    name = "wind_stress_generator_panics",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_full::full_generator_panics",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_generator_panics_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress_full::full_generator_panics",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
     name = "wind_vm_bare_i686",
     expect_output = "16 passed; 0 failed",
     target = "i686-unknown-linux-gnu",
@@ -343,6 +362,8 @@ test_suite(
         ":wind_stress_ic_moves_i686",
         ":wind_stress_callbacks",
         ":wind_stress_callbacks_i686",
+        ":wind_stress_generator_panics",
+        ":wind_stress_generator_panics_i686",
         ":wind_stress_generators",
         ":wind_stress_generators_i686",
         ":wind_vm_bare_i686",
