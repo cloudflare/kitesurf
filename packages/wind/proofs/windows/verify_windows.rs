@@ -6,7 +6,7 @@
 #![recursion_limit = "512"]
 #![allow(dead_code, unused_imports)]
 
-#[path = "support.rs"]
+#[path = "../support.rs"]
 mod support;
 pub(crate) use support::{atom, builtins, heap, parser, shape, small_map, vm};
 
@@ -21,7 +21,7 @@ pub mod value;
 // The child proof module accesses private verifier items without editing packages/wind/src.
 #[path = "../../src/compiler"]
 pub mod compiler {
-    #[path = "../../proofs/windows/bytecode_shim.rs"]
+    #[path = "../../proofs/bytecode_shim.rs"]
     pub mod bytecode;
 
     pub mod verify {
@@ -38,16 +38,9 @@ pub mod compiler {
 
     // Minimal strict_key copy so verify/const_arrays.rs compiles; unused by window opcodes.
     // Proofs for CmpConstJmp or Switch must bind the real strict_key leaf module instead.
+    mod strict_key;
     pub mod case_table {
-        use crate::value::Value;
-
-        pub(crate) fn strict_key(value: Value) -> Option<Value> {
-            if !value.is_f64() {
-                return Some(value);
-            }
-            let number = value.as_f64_unchecked();
-            (!number.is_nan()).then(|| Value::from_number(number + 0.0))
-        }
+        pub(crate) use super::strict_key::strict_key;
     }
 }
 

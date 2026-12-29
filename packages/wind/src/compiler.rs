@@ -8,6 +8,9 @@ mod buffers;
 pub mod bytecode;
 
 pub(crate) mod case_table;
+#[cfg(test)]
+mod proof_facts;
+mod strict_key;
 mod class;
 pub(crate) use class::private_atom;
 mod const_fold;

@@ -4,65 +4,35 @@
 
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
-mod known_error;
 mod arena;
-pub use arena::{ChunkArena, ChunkMark, CodeStats};
-pub(crate) use arena::trim_list;
-mod verified;
-pub use verified::VerifiedChunkBody;
-mod constants;
-mod const_array;
-pub use const_array::ConstArray;
-pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};
+mod body;
+mod cache;
 mod cold;
-pub(crate) use cold::*;
+mod const_array;
+mod constants;
+pub(crate) mod decode;
+pub(crate) mod entry;
+pub(crate) mod fuse;
+mod isa;
+mod known_error;
+pub(crate) mod layout;
+pub(crate) mod number;
+mod operands;
 mod source_text;
-pub use source_text::{SourceText, source_text_from_str, source_text_from_string};
-pub(crate) use source_text::WeakSourceText;
 mod spans;
-pub use spans::SpanTable;
-pub(crate) use spans::{Checkpoint, SpanWriter};
+mod verified;
 
-pub use known_error::KnownError;
-pub(crate) use known_error::{
-    CALL_ITER_NEXT, CALL_ITERATOR_METHOD, CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT,
-};
+include!("bytecode/exports.rs");
+pub(crate) use arena::trim_list;
+pub use arena::{ChunkArena, ChunkMark, CodeStats};
+pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};
+pub(crate) use source_text::WeakSourceText;
+pub use source_text::{SourceText, source_text_from_str, source_text_from_string};
+pub use verified::VerifiedChunkBody;
 
 use crate::atom::Atom;
 use crate::error::Span;
 use crate::value::{ChunkId, Value};
-
-mod body;
-pub use body::{ChunkBody, ChunkFlags, ExceptionHandler, UpvalueDesc};
-mod isa;
-pub use isa::{BINARY_CONST_LEFT, BinaryConstOp, ExtOp, Opcode, PrimKind};
-pub(crate) use isa::{
-    DEFINE_FUNCTION_NAME, DEFINE_OWN, DEFINE_SETTER, HAS_THROUGH_CACHE, ITER_STEP_SKIP_DONE,
-    NEW_OBJECT_LEARN, NEW_OBJECT_LOW_MASK, NEW_OBJECT_PRESIZE, PRIM_NULLISH, PRIM_STRICT_NULLISH,
-    PRIM_TYPE, PRIM_TYPE_LAST, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, REST_LENGTH_ONLY,
-    REST_MATERIALIZE, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE, TYPEOF_SWITCH_TABLE,
-    WIDE_SLOT_BASE, YIELD_RETURN_PATH,
-};
-pub(crate) mod layout;
-pub use layout::{
-    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
-    encode_abc, encode_abci, encode_abx, encode_sjx,
-};
-pub(crate) use layout::{
-    BinaryConstOperands, CallOperands, ConstructOperands, LoadPrimsOperands, NO_FAST_REG,
-    NO_RECEIVER, RETURN_ITER_RESULT, RETURN_UNDEFINED, Reg1Bx, Reg1BxReg, Reg1Sbx, Reg2, Reg2Ic,
-    Reg2Imm8, Reg2ImmU8, Reg3, ReturnOperands,
-};
-mod cache;
-pub(crate) mod decode;
-pub(crate) mod entry;
-pub(crate) mod fuse;
-pub(crate) mod number;
-pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
-pub(crate) use entry::Entry;
-mod operands;
-pub use operands::CompareTest;
-pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
 
 /// Highest parameter count that still leaves room for the slot offset in `u16`.
 pub(crate) const MAX_PARAM_COUNT: usize = u16::MAX as usize - 1;

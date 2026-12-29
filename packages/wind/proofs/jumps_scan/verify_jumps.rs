@@ -6,7 +6,7 @@
 #![feature(optimize_attribute)]
 #![allow(dead_code, unused_imports)]
 
-#[path = "support.rs"]
+#[path = "../support.rs"]
 mod support;
 pub(crate) use support::{atom, builtins, heap, parser, shape, small_map, vm};
 
@@ -21,13 +21,12 @@ pub mod value;
 // Placing the proof module inside verify grants access to verify_chunk without editing wind/src.
 #[path = "../../src/compiler"]
 pub mod compiler {
-    #[path = "../../proofs/jumps_scan/bytecode_shim.rs"]
+    #[path = "../../proofs/bytecode_shim.rs"]
     pub mod bytecode;
 
+    mod strict_key;
     pub mod case_table {
-        use crate::value::Value;
-
-        include!(env!("WIND_STRICT_KEY_SRC"));
+        pub(crate) use super::strict_key::strict_key;
     }
 
     pub mod verify {

@@ -5,7 +5,7 @@
 #![feature(optimize_attribute)]
 #![allow(dead_code, unused_imports)]
 
-#[path = "support.rs"]
+#[path = "../support.rs"]
 mod support;
 pub(crate) use support::{atom, builtins, heap, parser, shape, small_map, vm};
 
@@ -20,7 +20,7 @@ pub mod value;
 // Keeping proof harnesses inside verify::proof reaches private verifier items without src edits.
 #[path = "../../src/compiler"]
 pub mod compiler {
-    #[path = "../../proofs/simple_rest/bytecode_shim.rs"]
+    #[path = "../../proofs/bytecode_shim.rs"]
     pub mod bytecode;
 
     pub mod verify {
@@ -32,18 +32,9 @@ pub mod compiler {
         }
     }
 
-    // Copied from compiler/case_table.rs to satisfy const_arrays.rs imports.
-    // Family B opcodes never execute CmpConstJmp or Switch paths that call strict_key.
+    mod strict_key;
     pub mod case_table {
-        use crate::value::Value;
-
-        pub(crate) fn strict_key(value: Value) -> Option<Value> {
-            if !value.is_f64() {
-                return Some(value);
-            }
-            let number = value.as_f64_unchecked();
-            (!number.is_nan()).then(|| Value::from_number(number + 0.0))
-        }
+        pub(crate) use super::strict_key::strict_key;
     }
 }
 

@@ -7,6 +7,7 @@
 
 use crate::compiler::bytecode::{Opcode, TYPEOF_SWITCH_TABLE, encode_abx, encode_sjx};
 use crate::compiler::emit::{Fixup, FixupKind, FuncCtx};
+pub(crate) use crate::compiler::strict_key::strict_key;
 use crate::error::Span;
 use crate::string::StringArena;
 use crate::value::{StringId, Value};
@@ -28,16 +29,6 @@ const LONG_TEXT: u32 = 256;
 const MAX_PROBE_LEN: usize = 16;
 
 const CASE_STR_DOMAIN: u64 = 0x94d0_49bb_1331_11eb;
-
-/// Returns the form that all numbers equal to this one share. NaN is not even equal to itself
-/// and has none. Strings keep their id, although the same text can have another one.
-pub(crate) fn strict_key(value: Value) -> Option<Value> {
-    if !value.is_f64() {
-        return Some(value);
-    }
-    let number = value.as_f64_unchecked();
-    (!number.is_nan()).then(|| Value::from_number(number + 0.0))
-}
 
 /// Computes the seeded starting slot hash for a constant `switch` key using the instance seed.
 #[inline(always)]

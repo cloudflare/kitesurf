@@ -2,10 +2,16 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Copied helper types and constants needed to compile verify.rs without the full Wind crate.
-// Unused by Add register checks; proofs for instructions using them must pull the real sources.
+// Stand-ins for the crate modules around the verifier, shared by all proof crates. Values come
+// from the engine's compiler/proof_facts.rs; only containers are written for the model checker.
+
+#[path = "../src/shape/property_flags.rs"]
+mod property_flags;
+#[path = "../src/compiler/proof_facts.rs"]
+mod proof_facts;
 
 pub mod atom {
+    use super::proof_facts::{ATOM_SYMBOL_BIT, INVALID_ATOM};
     use crate::value::SymbolId;
 
     #[repr(transparent)]
@@ -13,8 +19,7 @@ pub mod atom {
     pub struct Atom(pub u32);
 
     impl Atom {
-        pub const INVALID: Self = Self(u32::MAX);
-        const SYMBOL_BIT: u32 = 1 << 31;
+        pub const INVALID: Self = Self(INVALID_ATOM);
 
         #[inline]
         pub const fn is_invalid(self) -> bool {
@@ -23,13 +28,13 @@ pub mod atom {
 
         #[inline]
         pub const fn is_symbol(self) -> bool {
-            self.0 & Self::SYMBOL_BIT != 0
+            self.0 & ATOM_SYMBOL_BIT != 0
         }
 
         #[inline]
         pub const fn symbol_id(self) -> Option<SymbolId> {
             if self.is_symbol() {
-                Some(SymbolId(self.0 & !Self::SYMBOL_BIT))
+                Some(SymbolId(self.0 & !ATOM_SYMBOL_BIT))
             } else {
                 None
             }
@@ -40,39 +45,52 @@ pub mod atom {
 pub mod parser {
     use crate::error::{ErrorKind, JsError};
 
-    pub(crate) struct PError(JsError);
+    pub(crate) struct PError(Option<JsError>);
 
     impl PError {
         pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-            Self(JsError::new(kind, message))
+            Self(Some(JsError::new(kind, message)))
         }
 
         pub(crate) fn stub() -> Self {
-            Self(JsError::from_static(ErrorKind::InternalError, ""))
+            Self(None)
         }
 
         pub(crate) fn into_inner(self) -> JsError {
             self.0
+                .unwrap_or_else(|| JsError::from_static(ErrorKind::InternalError, ""))
         }
     }
 }
 
 pub mod builtins {
-    pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 1_048_576;
+    pub(crate) use super::proof_facts::MAX_DENSE_ARRAY_LEN;
 }
 
 pub mod small_map {
-    pub(crate) struct SmallSet<T>(Vec<T>);
+    const SET_CAP: usize = 8;
+
+    pub(crate) struct SmallSet<T> {
+        buf: [T; SET_CAP],
+        len: usize,
+    }
 
     impl<T: PartialEq> SmallSet<T> {
         pub(crate) fn contains(&self, value: &T) -> bool {
-            self.0.contains(value)
+            self.buf[..self.len].contains(value)
         }
     }
 
-    impl<T> FromIterator<T> for SmallSet<T> {
+    impl<T: Copy + Default> FromIterator<T> for SmallSet<T> {
         fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-            Self(iter.into_iter().collect())
+            let mut buf = [T::default(); SET_CAP];
+            let mut len = 0;
+            for item in iter {
+                assert!(len < SET_CAP, "SmallSet stub capacity exceeded");
+                buf[len] = item;
+                len += 1;
+            }
+            Self { buf, len }
         }
     }
 }
@@ -85,27 +103,14 @@ pub mod heap {
 
 pub mod shape {
     impl crate::value::ShapeId {
-        pub const EMPTY: Self = Self(0);
+        pub const EMPTY: Self = Self(super::proof_facts::EMPTY_SHAPE);
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct PropertyFlags(u8);
-
-    impl PropertyFlags {
-        pub(crate) const DEFAULT: Self = Self(0);
-        pub(crate) const WRITABLE: Self = Self(1 << 0);
-        pub(crate) const CONFIGURABLE: Self = Self(1 << 1);
-        pub(crate) const ACCESSOR: Self = Self(1 << 2);
-        pub(crate) const ACCESSOR_PAIR: Self = Self(1 << 3);
-
-        pub(crate) const fn union(self, other: Self) -> Self {
-            Self(self.0 | other.0)
-        }
-    }
+    pub use super::property_flags::PropertyFlags;
 }
 
 pub mod vm {
     pub mod arguments {
-        pub(crate) const ARG_INDEX_IMM: u32 = 1 << 16;
+        pub(crate) use crate::support::proof_facts::ARG_INDEX_IMM;
     }
 }

@@ -31,17 +31,8 @@ pub mod compiler {
         }
     }
 
-    // Copied from compiler/case_table.rs for CmpConstJmp/Switch verification; unused by Add.
-    // Proofs for CmpConstJmp or Switch must extract and share the real case_table helper first.
+    mod strict_key;
     pub mod case_table {
-        use crate::value::Value;
-
-        pub(crate) fn strict_key(value: Value) -> Option<Value> {
-            if !value.is_f64() {
-                return Some(value);
-            }
-            let number = value.as_f64_unchecked();
-            (!number.is_nan()).then(|| Value::from_number(number + 0.0))
-        }
+        pub(crate) use super::strict_key::strict_key;
     }
 }

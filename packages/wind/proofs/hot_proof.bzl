@@ -1,48 +1,15 @@
 load("//bazel/kani:defs.bzl", "kani_proof_test")
+load("//packages/wind/proofs:sources.bzl", "WIND_PROOF_SRCS")
 
 _WIND_HOT_PROOF_SRCS = [
-    "bytecode_shim.rs",
-    "support.rs",
     "verify_hot_harness.inc.rs",
-    "//packages/wind:src/compiler/bytecode/body.rs",
-    "//packages/wind:src/compiler/bytecode/cache.rs",
-    "//packages/wind:src/compiler/bytecode/class_def.rs",
-    "//packages/wind:src/compiler/bytecode/cold.rs",
-    "//packages/wind:src/compiler/bytecode/const_array.rs",
-    "//packages/wind:src/compiler/bytecode/decode.rs",
-    "//packages/wind:src/compiler/bytecode/isa.rs",
-    "//packages/wind:src/compiler/bytecode/known_error.rs",
-    "//packages/wind:src/compiler/bytecode/layout.rs",
-    "//packages/wind:src/compiler/bytecode/number.rs",
-    "//packages/wind:src/compiler/bytecode/operands.rs",
-    "//packages/wind:src/compiler/bytecode/spans.rs",
-    "//packages/wind:src/error.rs",
-    "//packages/wind:src/tuning.rs",
-    "//packages/wind:src/value.rs",
-]
+] + WIND_PROOF_SRCS
 
 WIND_HOT_PROOF_SRCS = _WIND_HOT_PROOF_SRCS
 
 _WIND_SLOW_PROOF_SRCS = [
-    "bytecode_shim.rs",
-    "support.rs",
     "verify_slow_harness.inc.rs",
-    "//packages/wind:src/compiler/bytecode/body.rs",
-    "//packages/wind:src/compiler/bytecode/cache.rs",
-    "//packages/wind:src/compiler/bytecode/class_def.rs",
-    "//packages/wind:src/compiler/bytecode/cold.rs",
-    "//packages/wind:src/compiler/bytecode/const_array.rs",
-    "//packages/wind:src/compiler/bytecode/decode.rs",
-    "//packages/wind:src/compiler/bytecode/isa.rs",
-    "//packages/wind:src/compiler/bytecode/known_error.rs",
-    "//packages/wind:src/compiler/bytecode/layout.rs",
-    "//packages/wind:src/compiler/bytecode/number.rs",
-    "//packages/wind:src/compiler/bytecode/operands.rs",
-    "//packages/wind:src/compiler/bytecode/spans.rs",
-    "//packages/wind:src/error.rs",
-    "//packages/wind:src/tuning.rs",
-    "//packages/wind:src/value.rs",
-]
+] + WIND_PROOF_SRCS
 
 WIND_SLOW_PROOF_SRCS = _WIND_SLOW_PROOF_SRCS
 
