@@ -218,7 +218,7 @@ fn unpack_array(
     } else if header.shape != ShapeId::DENSE_ARRAY && own_entry(vm, id, iterator_atom()).is_some() {
         return Ok(false);
     }
-    if header.shape == ShapeId::DENSE_ARRAY && copy_dense_array(vm, header, dst, count) {
+    if header.shape == ShapeId::DENSE_ARRAY && copy_dense_array(vm, id, header, dst, count) {
         return Ok(true);
     }
     let delta = crate::vm::sign_extend_24(payload);
@@ -238,7 +238,30 @@ fn unpack_array(
     })
 }
 
-fn copy_dense_array(vm: &mut Vm, header: ObjHeader, dst: usize, count: usize) -> bool {
+fn copy_dense_array(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    dst: usize,
+    count: usize,
+) -> bool {
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let len = vm.heap.array_elem_len(&header) as usize;
+        for i in 0..count {
+            if i >= len {
+                vm.regs[dst + i] = Value::UNDEFINED;
+                continue;
+            }
+            let Some(v) = vm.heap.array_elem_get(id, &header, i as u32) else {
+                return false;
+            };
+            vm.regs[dst + i] = v;
+        }
+        return true;
+    }
     let elements = match header.elements {
         Some(eid) => vm.heap.elements.get(eid),
         None => None,
@@ -466,10 +489,12 @@ fn unpack_array_iterator(
     }
     let target_header = vm.heap.header(target_id);
     let len = match target_header.kind {
-        ObjectKind::Array => match dense_array_len(vm, target_header, index as usize, count) {
-            Some(len) => len,
-            None => return Ok(false),
-        },
+        ObjectKind::Array => {
+            match dense_array_len(vm, target_id, target_header, index as usize, count) {
+                Some(len) => len,
+                None => return Ok(false),
+            }
+        }
         ObjectKind::TypedArray => match dense_typed_len(vm, target_header) {
             Some(len) => len,
             None => return Ok(false),
@@ -500,9 +525,24 @@ fn unpack_array_iterator(
     })
 }
 
-fn dense_array_len(vm: &Vm, header: ObjHeader, start: usize, count: usize) -> Option<usize> {
+fn dense_array_len(
+    vm: &Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    start: usize,
+    count: usize,
+) -> Option<usize> {
     if header.shape != ShapeId::DENSE_ARRAY {
         return None;
+    }
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let len = vm.heap.array_elem_len(&header) as usize;
+        let (b, e) = (start.min(len), start.saturating_add(count).min(len));
+        let ok = (b..e).all(|i| vm.heap.array_elem_get(id, &header, i as u32).is_some());
+        return ok.then_some(len);
     }
     let elements = match header.elements {
         Some(eid) => vm.heap.elements.get(eid),
@@ -574,6 +614,16 @@ fn read_typed_elem(vm: &Vm, target: ObjectId, pos: usize) -> Value {
 }
 
 fn read_dense_elem(vm: &Vm, target: ObjectId, pos: usize) -> Value {
+    let h = vm.heap.header(target);
+    if h.kind == ObjectKind::Array
+        && h.elements.is_none()
+        && h.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        return vm
+            .heap
+            .inline_array_get(target, h.aux_u32, pos as u32)
+            .unwrap_or(Value::UNDEFINED);
+    }
     let elements = match vm.heap.elements_of(target) {
         Some(eid) => vm.heap.elements.get(eid),
         None => None,
@@ -616,6 +666,24 @@ fn unpack_arguments(
     };
     let len = len as usize;
     let end = count.min(len);
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let n = vm.heap.array_elem_len(&header) as usize;
+        if end > n || (0..end).any(|i| vm.heap.inline_array_get(id, n as u32, i as u32).is_none()) {
+            return false;
+        }
+        for i in 0..count {
+            let v = if i < len {
+                vm.heap.inline_value(id, i as u8)
+            } else {
+                Value::UNDEFINED
+            };
+            vm.regs[dst + i] = v;
+        }
+        return true;
+    }
     let elements = match header.elements {
         Some(eid) => vm.heap.elements.get(eid),
         None => None,

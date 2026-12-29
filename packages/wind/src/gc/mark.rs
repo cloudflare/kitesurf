@@ -924,6 +924,25 @@ fn scan_marked_object<const FULL: bool>(
         }
         return None;
     }
+    if word1 == 0
+        && (word3 & PLAIN_MASK) == PLAIN_ARRAY
+        && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+    {
+        *visited += 1;
+        scan_plain_fast(
+            cells,
+            marks,
+            str_clean,
+            str_compound,
+            work,
+            next,
+            last_array_proto,
+            index,
+            word0,
+            word3,
+        );
+        return None;
+    }
     if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_CLOSURE {
         let payload = second[0];
         *visited += 1;

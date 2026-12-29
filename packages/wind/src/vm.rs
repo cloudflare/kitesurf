@@ -55,6 +55,8 @@ pub(crate) use ic::{lookup as lookup_data, place, probe_place};
 mod ic_cold;
 mod inherited_set;
 mod iter;
+#[cfg(feature = "gc_zeal")]
+pub(crate) use iter::iter_gen;
 pub(crate) mod known_error;
 pub(crate) mod name_lists;
 pub(crate) mod property_errors;

@@ -82,7 +82,7 @@ fn is_clean_add_chain(vm: &Vm, start: ObjectId) -> bool {
         if header.kind != ObjectKind::Ordinary
             || is_global(vm, id)
             || header.shape == ShapeId::PROXY
-            || header.elements.is_some()
+            || crate::heap::Heap::has_elements(&header)
             || header.flags & crate::heap::FLAG_FROZEN != 0
         {
             return false;

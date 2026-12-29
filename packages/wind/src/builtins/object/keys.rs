@@ -98,6 +98,12 @@ impl OwnKeySink<'_> {
 }
 
 fn element_slots(vm: &Vm, header: ObjHeader) -> u64 {
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        return u64::from(header.aux_u32);
+    }
     let Some(elements) = header.elements else {
         return 0;
     };
@@ -294,7 +300,24 @@ fn symbols_into_sink(
 
 /// Adds the present element indices to `listed`, or returns the length of storage without
 /// holes, which needs no list.
-fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) -> u32 {
+fn element_indices(
+    vm: &Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    listed: &mut SmallVec<[u32; 8]>,
+) -> u32 {
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let len = header.aux_u32;
+        let present = || (0..len).filter(|&i| !vm.heap.inline_value(id, i as u8).is_empty());
+        if present().count() as u32 == len {
+            return len;
+        }
+        listed.extend(present());
+        return 0;
+    }
     let Some(kind) = header
         .elements
         .and_then(|elements| vm.heap.elements.get(elements))
@@ -413,7 +436,7 @@ fn own_keys_into_sink(
         vm.charge_work((slots + scanned) * crate::vm::ELEMENT_ACCESS_WORK)?;
     }
 
-    let mut dense = typed_count.unwrap_or_else(|| element_indices(vm, header, &mut listed));
+    let mut dense = typed_count.unwrap_or_else(|| element_indices(vm, id, header, &mut listed));
     if header.kind == ObjectKind::Arguments {
         listed.extend(crate::vm::arguments::mapped_indices(vm, id));
     }

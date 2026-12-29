@@ -42,11 +42,9 @@ pub(crate) fn element_flags(header: ObjHeader) -> PropertyFlags {
     }
     flags
 }
-fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
-    let elements = header.elements?;
+fn dense_element(vm: &Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<Value> {
     let index = atom_index(vm, atom)?;
-    let value = vm.heap.elements.get_elem(elements, index)?;
-    (!value.is_empty()).then_some(value)
+    vm.heap.array_elem_get(id, &header, index)
 }
 type ShapeProps = Vec<(Atom, u16, PropertyFlags)>;
 pub(crate) fn shape_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
@@ -145,9 +143,13 @@ pub(crate) fn forget_own_property(vm: &mut Vm, id: ObjectId, atom: Atom) -> bool
     removed.is_some()
 }
 pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
-    let header = vm.heap.header(id);
+    let mut header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {
         return Ok(());
+    }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let _ = vm.heap.own_elements(id);
+        header = vm.heap.header(id);
     }
     let props = shape_props(vm, header.shape);
     // An object that starts out as a dictionary would otherwise allocate for its first property
@@ -499,7 +501,7 @@ fn get_on_object_with(
     {
         return Ok(Some((Some(value), None)));
     }
-    if let Some(value) = dense_element(vm, header, atom) {
+    if let Some(value) = dense_element(vm, id, header, atom) {
         return Ok(Some((Some(value), None)));
     }
     if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
@@ -732,7 +734,7 @@ pub(crate) fn own_descriptor_atom(
     {
         return Ok(Some(data_desc(value, flags)));
     }
-    if let Some(value) = dense_element(vm, header, atom) {
+    if let Some(value) = dense_element(vm, id, header, atom) {
         return Ok(Some(data_desc(value, element_flags(header))));
     }
     if header.shape == ShapeId::DICT {

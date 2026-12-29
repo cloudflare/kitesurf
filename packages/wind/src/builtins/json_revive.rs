@@ -373,6 +373,13 @@ fn walk_array(
     reviver: &Callback,
     sources: Option<&JsonSources>,
 ) -> R<()> {
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let _ = vm.heap.own_elements(id);
+    }
     let Some(elements) = vm.heap.header(id).elements else {
         return Ok(());
     };
@@ -433,12 +440,8 @@ fn index_key_slow(vm: &mut Vm, index: u32) -> Value {
 
 #[inline(always)]
 fn read_element(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {
-    let elements = vm.heap.header(id).elements?;
-    let kind = vm.heap.elements.get(elements)?;
-    match kind.get(index) {
-        Some(value) if !value.is_empty() => Some(value),
-        _ => None,
-    }
+    let header = vm.heap.header(id);
+    vm.heap.array_elem_get(id, &header, index)
 }
 
 #[inline(always)]

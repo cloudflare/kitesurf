@@ -163,23 +163,34 @@ fn start_named_regs(vm: &mut Vm, source: Value) -> Result<Option<(Value, i32, Va
         return Ok(None);
     };
     let header = vm.heap.header(id);
+    let inline =
+        header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0;
     if !stores_names(vm, id, header) || !inherits_no_elements(vm, header.proto) {
         return Ok(None);
     }
-    let count = stored_elements(vm, header.elements);
+    let count = if inline {
+        u64::from(header.aux_u32)
+    } else {
+        stored_elements(vm, header.elements)
+    };
     vm.charge_work(count * ELEMENT_ACCESS_WORK)?;
     crate::vm::name_lists::proto_is_empty_for_in(vm, header.proto);
     let empty_proto = header
         .proto
         .is_none_or(|p| crate::vm::name_lists::is_known_empty_for_in_proto(vm, p));
-    let element_fast = header.elements.is_some()
+    let element_fast = (header.elements.is_some() || inline)
         && ((header.kind == ObjectKind::Ordinary && header.shape == ShapeId::EMPTY)
             || (header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY));
-    if empty_proto
-        && element_fast
-        && let Some(started) = start_elements_regs(vm, source, id, header)
-    {
-        return Ok(Some(started));
+    if inline && (!empty_proto || !element_fast) {
+        return Ok(None);
+    }
+    if empty_proto && element_fast {
+        if let Some(started) = start_elements_regs(vm, source, id, header) {
+            return Ok(Some(started));
+        }
+        if inline {
+            return Ok(None);
+        }
     }
     if empty_proto
         && header.kind == ObjectKind::Ordinary
@@ -216,7 +227,7 @@ fn start_named_regs(vm: &mut Vm, source: Value) -> Result<Option<(Value, i32, Va
 fn inherits_no_elements(vm: &Vm, start: Option<ObjectId>) -> bool {
     let mut current = start;
     while let Some(id) = current {
-        if stored_elements(vm, vm.heap.elements_of(id)) > 0 {
+        if vm.heap.array_elem_len(&vm.heap.header(id)) > 0 {
             return false;
         }
         current = vm.heap.proto_of(id);
@@ -492,7 +503,9 @@ fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
     let elements = ElementsId::from_raw(word1 as u32);
     let shape = ShapeId(word0 as u32);
     let proto = ObjectId::from_raw((word0 >> 32) as u32);
-    if vm.global_object == Some(id) {
+    if vm.global_object == Some(id)
+        || kind == ObjectKind::Array && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+    {
         return false;
     }
     let plain_kind = matches!(kind, ObjectKind::Ordinary | ObjectKind::NativeFn)
@@ -506,10 +519,13 @@ fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
         };
         let mut cur = proto;
         while let Some(p) = cur {
-            let Some((word0, word1, _)) = vm.heap.array_header_words(p) else {
+            let Some((word0, word1, word3)) = vm.heap.array_header_words(p) else {
                 return false;
             };
-            if (word1 as u32) != 0 {
+            if (word1 as u32) != 0
+                || (((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
+                    && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0)
+            {
                 return false;
             }
             cur = ObjectId::from_raw((word0 >> 32) as u32);

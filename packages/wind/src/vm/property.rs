@@ -236,6 +236,11 @@ pub(crate) fn write_own_slot(
     offset: u16,
     value: Value,
 ) -> Result<(), JsError> {
+    if vm.heap.kind_of(id) == ObjectKind::Array
+        && vm.heap.get_word(id.raw(), 3) & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+    {
+        let _ = vm.heap.own_elements(id);
+    }
     let inline_cap = u16::from(vm.heap.inline_cap(id));
     let Some(index) = offset.checked_sub(inline_cap) else {
         vm.heap.set_inline_value(id, offset as u8, value);
@@ -468,11 +473,7 @@ pub fn has_property(
 }
 /// Returns the dense element length of an array-like object.
 pub(crate) fn array_length(vm: &Vm, id: ObjectId) -> u32 {
-    let header = vm.heap.header(id);
-    header
-        .elements
-        .map(|elements| vm.heap.elements.len(elements))
-        .unwrap_or(0)
+    vm.heap.array_elem_len(&vm.heap.header(id))
 }
 /// The length of an array. Very long arrays keep it only in the dictionary, and an element written
 /// past the end updates only the elements, so the larger one is current.
@@ -742,10 +743,7 @@ fn read_own_index(
             return Some(Value::UNDEFINED);
         }
     }
-    if let Some(elements_id) = header.elements
-        && let Some(value) = vm.heap.elements.get_elem(elements_id, index)
-        && !value.is_empty()
-    {
+    if let Some(value) = vm.heap.array_elem_get(id, &header, index) {
         return Some(value);
     }
     None
@@ -859,13 +857,7 @@ fn set_ordinary_index(
     if super::arguments::write_mapped(vm, id, index, value) {
         return Ok(true);
     }
-    if let Some(elements_id) = header.elements
-        && let Some(current) = vm
-            .heap
-            .elements
-            .get_elem(elements_id, index)
-            .filter(|current| !current.is_empty())
-    {
+    if let Some(current) = vm.heap.array_elem_get(id, &header, index) {
         if header.flags & crate::heap::FLAG_FROZEN != 0 {
             if strict {
                 let atom = vm.atoms.intern_u32(index);
@@ -913,7 +905,6 @@ fn set_ordinary_index(
 }
 /// Stores an element that the object may have, and that no named property stands for.
 pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) {
-    let header = vm.heap.header(id);
     let stored = vm
         .heap
         .own_elements(id)
@@ -922,7 +913,7 @@ pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value)
         let mut kind = crate::heap::ElementsKind::Empty;
         kind.set(index, value);
         let elements_id: ElementsId = vm.heap.alloc_elements(kind);
-        let mut next = header;
+        let mut next = vm.heap.header(id);
         next.elements = Some(elements_id);
         vm.heap.set_header(id, &next);
     }

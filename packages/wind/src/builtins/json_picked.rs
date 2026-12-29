@@ -132,17 +132,27 @@ fn build_picked_list(vm: &mut Vm, replacer: Value) -> Option<PickedList> {
             return None;
         }
     }
-    let Some(elements) = rep_hdr.elements else {
-        return Some(empty_picked());
-    };
-    let len = match vm.heap.elements.get(elements)? {
-        ElementsKind::Empty => return Some(empty_picked()),
-        ElementsKind::Sparse(_) => return None,
-        kind => kind.len(),
+    let inline =
+        rep_hdr.elements.is_none() && rep_hdr.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0;
+    let (elements, len) = if inline {
+        (None, rep_hdr.aux_u32)
+    } else {
+        let Some(elements) = rep_hdr.elements else {
+            return Some(empty_picked());
+        };
+        let len = match vm.heap.elements.get(elements)? {
+            ElementsKind::Empty => return Some(empty_picked()),
+            ElementsKind::Sparse(_) => return None,
+            kind => kind.len(),
+        };
+        (Some(elements), len)
     };
     let mut list = empty_picked();
     for index in 0..len {
-        let item = vm.heap.elements.get(elements)?.get(index)?;
+        let item = match elements {
+            Some(elements) => vm.heap.elements.get(elements)?.get(index)?,
+            None => vm.heap.inline_value(rep_id, index as u8),
+        };
         if item.is_empty() {
             return None;
         }
@@ -230,7 +240,7 @@ impl Serializer<'_> {
             && self.array_proto_plain
         {
             self.push_stack(id)?;
-            let result = self.write_array(header, ctx, depth, None);
+            let result = self.write_array(id, header, ctx, depth, None);
             self.pop_stack();
             return result.map(|()| true);
         }

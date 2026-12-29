@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 
 use crate::builtins::string::replace::replace_all_plain;
-use crate::heap::{ElementsKind, ObjectKind};
+use crate::heap::ObjectKind;
 use crate::string::SHORT_ASCII;
 use crate::value::{ShapeId, StringId, Value};
 use crate::vm::Vm;
@@ -352,13 +352,7 @@ fn array_at(vm: &Vm, argc: u8, this: Value, first: Value) -> Value {
         };
         n
     };
-    let Some(elements) = header.elements else {
-        return Value::UNDEFINED;
-    };
-    let Some(kind) = vm.heap.elements.get(elements) else {
-        return Value::EMPTY;
-    };
-    let len = kind.len();
+    let len = vm.heap.array_elem_len(&header);
     let idx = if rel < 0 {
         i64::from(len) + i64::from(rel)
     } else {
@@ -367,32 +361,9 @@ fn array_at(vm: &Vm, argc: u8, this: Value, first: Value) -> Value {
     if idx < 0 || idx >= i64::from(len) {
         return Value::UNDEFINED;
     }
-    let index = idx as u32;
-    match kind {
-        ElementsKind::Empty => Value::UNDEFINED,
-        ElementsKind::PackedI32(data) => data
-            .get(index as usize)
-            .map_or(Value::UNDEFINED, |&v| Value::from_i32(v)),
-        ElementsKind::PackedF64(data) => data
-            .get(index as usize)
-            .map_or(Value::UNDEFINED, |&v| Value::from_f64(v)),
-        ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data)
-            .get(index as usize)
-            .map_or(Value::UNDEFINED, |&v| Value::from_i32(v)),
-        ElementsKind::PackedValues(data) => match data.get(index as usize) {
-            Some(&value) if value.is_empty() => Value::EMPTY,
-            Some(&value) => value,
-            None => Value::UNDEFINED,
-        },
-        ElementsKind::InlineValue(value) => {
-            if value.is_empty() {
-                Value::EMPTY
-            } else {
-                *value
-            }
-        }
-        ElementsKind::Sparse(_) => Value::EMPTY,
-    }
+    vm.heap
+        .array_elem_get(id, &header, idx as u32)
+        .unwrap_or(Value::EMPTY)
 }
 
 fn fill_repeated(dst: &mut [u8], pattern: &[u8]) {

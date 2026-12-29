@@ -9,7 +9,7 @@ use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::builtins::function::FLAG_BOUND;
 use crate::compiler::bytecode::{Entry, SPREAD_REST_MODE, SPREAD_TAIL_MODE, decode_bx};
 use crate::heap::{ElementsKind, FLAG_CTOR, ObjectKind};
-use crate::value::{ElementsId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT};
@@ -26,6 +26,7 @@ enum SpreadSource {
     One(Value),
     Rest { src: usize, len: usize },
     Elements { id: ElementsId, len: usize },
+    Inline { id: ObjectId, len: u8 },
 }
 
 impl SpreadSource {
@@ -35,6 +36,7 @@ impl SpreadSource {
             Self::Empty => 0,
             Self::One(_) => 1,
             Self::Rest { len, .. } | Self::Elements { len, .. } => len,
+            Self::Inline { len, .. } => len as usize,
         }
     }
 }
@@ -223,6 +225,29 @@ fn read_tail_source(vm: &Vm, value: Value) -> Option<SpreadSource> {
     if g0[0] != expected_word0 || ((g1[1] >> 16) & 0xFF) as u8 != ObjectKind::Array as u8 {
         return None;
     }
+    if ((g1[1] >> 16) & 0xFF) == ObjectKind::Array as u64
+        && g1[1] & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+    {
+        let len = (g1[1] >> 32) as usize;
+        if len > 4 {
+            return None;
+        }
+        let mut first = Value::EMPTY;
+        for index in 0..len {
+            let value = vm.heap.inline_value(id, index as u8);
+            if value.is_empty() {
+                return None;
+            }
+            if index == 0 {
+                first = value;
+            }
+        }
+        return match len {
+            0 => Some(SpreadSource::Empty),
+            1 => Some(SpreadSource::One(first)),
+            _ => Some(SpreadSource::Inline { id, len: len as u8 }),
+        };
+    }
     let Some(elements) = ElementsId::from_raw(g0[1] as u32) else {
         return Some(SpreadSource::Empty);
     };
@@ -278,6 +303,14 @@ fn write_spread_args(vm: &mut Vm, dst: usize, source: SpreadSource) {
         SpreadSource::One(v) => vm.regs[dst] = v,
         SpreadSource::Rest { src, len } => copy_rest_regs(vm, src, dst, len),
         SpreadSource::Elements { id, len } => copy_elements_to_regs(vm, id, dst, len),
+        SpreadSource::Inline { id, len } => {
+            for index in 0..usize::from(len) {
+                let value = vm.heap.inline_value(id, index as u8);
+                if let Some(slot) = vm.regs.get_mut(dst + index) {
+                    *slot = value;
+                }
+            }
+        }
     }
 }
 

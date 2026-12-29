@@ -41,6 +41,9 @@ pub(crate) const FLAG_INLINE_UPVALS: u16 = 1 << 13;
 /// Header flag on `ObjectKind::NativeFn`: `payload` low 32 bits hold a promise `ObjectId`
 /// directly (no `NativeSlots` arena slot), armed while the promise has `uses == 0`.
 pub(crate) const FLAG_INLINE_RESOLVING: u16 = 1 << 13;
+/// Header flag on `ObjectKind::Array`: 1..=4 elements live in the cell's inline slots.
+/// `elements` is `None`, `aux_u32` holds length, unused slots hold `EMPTY`; spills on write.
+pub(crate) const FLAG_INLINE_ELEMENTS: u16 = 1 << 14;
 /// Header flag: dynamic function constructor that reads `newTarget.prototype` itself.
 pub const FLAG_DYNAMIC_CTOR: u16 = 1 << 15;
 

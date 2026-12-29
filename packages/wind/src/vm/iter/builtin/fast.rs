@@ -10,6 +10,7 @@ use core::num::NonZeroI32;
 use super::*;
 use crate::compiler::bytecode::{YIELD_RETURN_PATH, decode_bx};
 use crate::heap::data::{GEN_FLAG_INITIAL, GEN_FLAG_YIELDSTAR};
+use crate::heap::FLAG_INLINE_ELEMENTS;
 use crate::value::ElementsId;
 use crate::vm::iter::seq::{DenseSeq, SeqCursor};
 
@@ -516,16 +517,22 @@ fn step_cursor_iter(
             }
         }
         ObjectKind::Array => {
-            let (word0, word1, _) = vm.heap.array_header_words(id)?;
+            let (word0, word1, word3) = vm.heap.array_header_words(id)?;
             if ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY || cursor_u32 >= CURSOR_MASK {
                 return None;
             }
-            let elements =
-                ElementsId::from_raw(word1 as u32).and_then(|eid| vm.heap.elements.get(eid));
+            let inline = (word1 as u32) == 0
+                && ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
+                && word3 & u64::from(FLAG_INLINE_ELEMENTS) != 0;
+            let elements = ElementsId::from_raw(word1 as u32).and_then(|e| vm.heap.elements.get(e));
             if matches!(elements, Some(ElementsKind::Sparse(_))) {
                 return None;
             }
-            let len = elements.map_or(0, ElementsKind::len);
+            let len = if inline {
+                (word3 >> 32) as u32
+            } else {
+                elements.map_or(0, ElementsKind::len)
+            };
             if cursor_u32 >= len {
                 pin.set_reg(val_reg, Value::UNDEFINED);
                 pin.set_reg(iter_reg + 2, Value::TRUE);
@@ -534,10 +541,15 @@ fn step_cursor_iter(
             let value = if tag == 1 {
                 Value::from_i32(cursor_u32 as i32)
             } else if tag == 3 {
-                let elem = elements.and_then(|k| k.get(cursor_u32))?;
-                if elem.is_empty() {
-                    return None;
-                }
+                let elem = if inline {
+                    vm.heap.inline_array_get(id, len, cursor_u32)?
+                } else {
+                    let elem = elements.and_then(|k| k.get(cursor_u32))?;
+                    if elem.is_empty() {
+                        return None;
+                    }
+                    elem
+                };
                 pair_array(vm, Value::from_i32(cursor_u32 as i32), elem)
             } else {
                 return None;
@@ -703,8 +715,23 @@ pub(in crate::vm) fn step_array_iter(
             .get(index)
             .map(|&v| Value::from_i32(v)),
         Some(ElementsKind::InlineValue(value)) => (index == 0).then_some(*value),
-        Some(ElementsKind::Empty) | None => None,
+        Some(ElementsKind::Empty) => None,
         Some(ElementsKind::Sparse(_)) => return None,
+        None => {
+            let w3 = vm.heap.get_word(id.raw(), 3);
+            if ((w3 >> 16) & 0xFF) != ObjectKind::Array as u64
+                || w3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) == 0
+            {
+                None
+            } else {
+                let len = (w3 >> 32) as u32;
+                if index as u32 >= len {
+                    None
+                } else {
+                    Some(vm.heap.inline_array_get(id, len, index as u32)?)
+                }
+            }
+        }
     };
     let val_reg = usize::from(arg0 as u8);
     let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
@@ -774,6 +801,21 @@ pub(in crate::vm) fn unpack_array_fast(
     let count = (payload >> 24) as usize;
     let dst = usize::from(arg0 >> 8);
     let elements = ElementsId::from_raw(word1 as u32);
+    if elements.is_none()
+        && ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
+        && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+    {
+        let len = (word3 >> 32) as u32;
+        let present = count.min(len as usize);
+        for i in 0..present {
+            let v = vm.heap.inline_array_get(id, len, i as u32)?;
+            pin.set_reg(dst + i, v);
+        }
+        for i in present..count {
+            pin.set_reg(dst + i, Value::UNDEFINED);
+        }
+        return Some(NonZeroI32::new(2 + delta).unwrap_or_else(|| NonZeroI32::new(2).unwrap()));
+    }
     // For `ShapeId::DENSE_ARRAY`, `None`/`Empty` elements always imply length 0 because
     // `new Array(n)` and `length = n` allocate `PackedValues` or `Sparse` storage.
     let kind = elements.and_then(|eid| vm.heap.elements.get(eid));

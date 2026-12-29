@@ -327,6 +327,7 @@ pub(super) enum ApplyArgs {
     Two(Value, Value),
     Three(Value, Value, Value),
     More(ElementsId, usize),
+    Inline(ObjectId, usize),
 }
 
 impl ApplyArgs {
@@ -337,7 +338,7 @@ impl ApplyArgs {
             Self::One(_) => 1,
             Self::Two(_, _) => 2,
             Self::Three(..) => 3,
-            Self::More(_, count) => count,
+            Self::More(_, count) | Self::Inline(_, count) => count,
         }
     }
 }
@@ -488,6 +489,21 @@ pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
     {
         return None;
     }
+    if ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
+        && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+    {
+        let v = |i: u8| vm.heap.inline_value(id, i);
+        return match (word3 >> 32) as u32 {
+            0 => Some(ApplyArgs::Zero),
+            1 if !v(0).is_empty() => Some(ApplyArgs::One(v(0))),
+            2 if !v(0).is_empty() && !v(1).is_empty() => Some(ApplyArgs::Two(v(0), v(1))),
+            3 if !v(0).is_empty() && !v(1).is_empty() && !v(2).is_empty() => {
+                Some(ApplyArgs::Three(v(0), v(1), v(2)))
+            }
+            4 if (0..4u8).all(|i| !v(i).is_empty()) => Some(ApplyArgs::Inline(id, 4)),
+            _ => None,
+        };
+    }
     let Some(elements) = ElementsId::from_raw(word1 as u32) else {
         return Some(ApplyArgs::Zero);
     };
@@ -566,6 +582,14 @@ pub(super) fn write_apply_args(vm: &mut Vm, first: usize, args: ApplyArgs) {
         }
         ApplyArgs::More(elements, count) => {
             super::copy_elements_to_regs(vm, elements, first, count);
+        }
+        ApplyArgs::Inline(id, count) => {
+            for index in 0..count {
+                let value = vm.heap.inline_value(id, index as u8);
+                if let Some(slot) = vm.regs.get_mut(first + index) {
+                    *slot = value;
+                }
+            }
         }
     }
 }

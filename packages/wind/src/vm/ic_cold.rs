@@ -273,7 +273,8 @@ fn describe_get(
         if !dict_cache_allows(header.kind.as_u8()) {
             return None;
         }
-        let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
+        let by_kind =
+            header.kind != ObjectKind::Ordinary || crate::heap::Heap::has_elements(&header);
         if is_private_atom(atom) || (by_kind && is_kind_computed_atom(vm, atom)) {
             return None;
         }

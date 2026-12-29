@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
-use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_INLINE_ELEMENTS, FLAG_IS_PROTO, ObjectKind};
 use crate::platform::math;
 use crate::value::{ElementsId, ObjectId, OverflowId, ShapeId, Value};
 
@@ -439,6 +439,9 @@ fn set_elsewhere(
 #[inline(always)]
 fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defines: bool) -> bool {
     let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.flags & FLAG_INLINE_ELEMENTS != 0 {
+        return false;
+    }
     let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
     let plain =
         header.kind == ObjectKind::Ordinary || (header.kind == ObjectKind::Array && !defines);
@@ -466,7 +469,9 @@ fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, valu
     if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT || is_global(vm, id) {
         return false;
     }
-    if header.elements.is_some() && super::property_cold::atom_index(vm, atom).is_some() {
+    if crate::heap::Heap::has_elements(&header)
+        && super::property_cold::atom_index(vm, atom).is_some()
+    {
         return false;
     }
     let dicts = &mut vm.heap.dicts;
@@ -618,6 +623,7 @@ fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> 
         let word1 = *cells.add((base + 1) as usize);
         let length = match ElementsId::from_raw(word1 as u32) {
             Some(elements) => vm.heap.elements.len(elements),
+            None if word3 & u64::from(FLAG_INLINE_ELEMENTS) != 0 => (word3 >> 32) as u32,
             None => 0,
         };
         Value::from_u32(length)
@@ -809,6 +815,7 @@ fn view_pic_rest(
                 }
                 let length = match ElementsId::from_raw(header_word(cells, id, 1) as u32) {
                     Some(elements) => vm.heap.elements.len(elements),
+                    None if word3 & u64::from(FLAG_INLINE_ELEMENTS) != 0 => (word3 >> 32) as u32,
                     None => 0,
                 };
                 return Value::from_u32(length);

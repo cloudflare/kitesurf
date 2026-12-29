@@ -163,12 +163,11 @@ fn find(vm: &mut Vm, start: ObjectId, key: Value) -> Option<Found> {
 
 #[inline]
 fn find_own(vm: &mut Vm, id: ObjectId, header: &ObjHeader, name: Name) -> Option<Found> {
-    if let Some(elements) = header.elements
-        && let Some(index) = name.index(vm)
-        && let Some(value) = vm.heap.elements.get_elem(elements, index)
-        && !value.is_empty()
+    if crate::heap::Heap::has_elements(header)
+        && let Some(i) = name.index(vm)
+        && let Some(v) = vm.heap.array_elem_get(id, header, i)
     {
-        return Some(Found::Value(value));
+        return Some(Found::Value(v));
     }
     let atom = name.atom?;
     if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
@@ -499,7 +498,7 @@ pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> 
 }
 
 fn write_named(vm: &mut Vm, id: ObjectId, header: ObjHeader, text: StringId, value: Value) -> bool {
-    if header.elements.is_some() && text_index(vm, text).is_some() {
+    if crate::heap::Heap::has_elements(&header) && text_index(vm, text).is_some() {
         return false;
     }
     let (atom, is_new) = enter_string(vm, text);
@@ -554,7 +553,9 @@ fn accept_addition(vm: &Vm, start: Option<ObjectId>, name: Name) -> bool {
     let mut current = start;
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        if !is_plain(&header) || header.elements.is_some() && name.index(vm).is_some() {
+        if !is_plain(&header)
+            || crate::heap::Heap::has_elements(&header) && name.index(vm).is_some()
+        {
             return false;
         }
         let own = name.atom.and_then(|atom| own_private(vm, id, atom));
@@ -580,7 +581,9 @@ pub(super) fn delete(vm: &mut Vm, target: Value, key: Value) -> bool {
     let Some(name) = Name::of(vm, key) else {
         return false;
     };
-    if let Some(index) = header.elements.and_then(|_| name.index(vm)) {
+    if crate::heap::Heap::has_elements(&header)
+        && let Some(index) = name.index(vm)
+    {
         return !owns_name(vm, id, name) && matches!(remove_dense_element(vm, id, index), Ok(true));
     }
     // No object has a property of a name that was never stored.

@@ -243,6 +243,10 @@ impl Serializer<'_> {
         );
         if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
             check_json_depth(d + 1).map_err(FastError::Error)?;
+            if h.elements.is_none() && h.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+                return self
+                    .write_inline_child_fast(id, oid, h.aux_u32, idx, ctx, d, ls, st, cp, ms);
+            }
             let kind = h.elements.and_then(|eid| ctx.heap.elements.get(eid));
             let Some(dense) = kind.and_then(ElementsKind::as_dense) else {
                 if kind.is_some() {
@@ -339,6 +343,34 @@ impl Serializer<'_> {
         self.write_child_none(id, oid, h, ctx, d, st)?;
         Ok(None)
     }
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_inline_child_fast(
+        &mut self,
+        id: ObjectId,
+        oid: ObjectId,
+        len: u32,
+        idx: usize,
+        ctx: &Ctx<'_>,
+        d: usize,
+        ls: &[JsonLayoutEntry; JSON_LAYOUTS],
+        st: &mut bool,
+        cp: bool,
+        ms: &mut SmallVec<[ShapeId; 16]>,
+    ) -> Result<Option<(usize, ObjectId)>, FastError> {
+        let mut buf = [Value::EMPTY; 4];
+        let items = ctx.heap.copy_inline_elements(oid, len, &mut buf);
+        if cp && self.array_needs_pause(items, ctx, ls) {
+            return Ok(Some((idx, oid)));
+        }
+        if !*st {
+            self.push_stack(id)?;
+            *st = true;
+        }
+        self.write_packed_values_fast(oid, items, ctx, d + 1, ls, false, ms)?;
+        Ok(None)
+    }
+
     pub(crate) fn write_ascii_object_fast(
         &mut self,
         id: ObjectId,
@@ -401,7 +433,7 @@ impl Serializer<'_> {
                         p = copy_padded_key(cur, p, &layout.bytes, ks, kl);
                         *first = false;
                         let rem = rem_budget(layout, i, entries.len());
-                        match try_inline_array_cur(cur, p, &oh, ctx, d, ap, app, rem) {
+                        match try_inline_array_cur(cur, p, oid, &oh, ctx, d, ap, app, rem) {
                             Ok(Some(n)) => {
                                 p = n;
                                 i += 1;

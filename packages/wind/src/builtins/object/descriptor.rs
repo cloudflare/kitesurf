@@ -360,6 +360,9 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
         return None;
     }
     let offset = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset)?;
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let _ = vm.heap.own_elements(id);
+    }
     vm.heap.set_shape(id, next);
     let written = if offset < u16::from(header.inline_cap) {
         vm.heap.set_inline_value(id, offset as u8, value);
@@ -442,6 +445,9 @@ pub(crate) fn store_accessor_in_shape(
         vm.root_temp(pair_val);
         pair_val
     };
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let _ = vm.heap.own_elements(id);
+    }
     vm.heap.set_shape(id, next);
     let ok = if offset < u16::from(header.inline_cap) {
         vm.heap.set_inline_value(id, offset as u8, slot_val);
@@ -642,6 +648,11 @@ pub(crate) fn define_property_shortcut(
     let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
         return Value::EMPTY;
     };
+    if target_hdr.kind == ObjectKind::Array
+        && target_hdr.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let _ = vm.heap.own_elements(target_id);
+    }
     vm.heap.set_shape(target_id, next);
     if offset < u16::from(target_hdr.inline_cap) {
         vm.heap

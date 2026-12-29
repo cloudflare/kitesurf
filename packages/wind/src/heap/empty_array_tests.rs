@@ -302,6 +302,8 @@ fn large_view_clears_on_table_growth_and_arena_room_checks() {
 
 #[test]
 fn inline_i32_and_inline_value_storage_and_transitions() {
+    use crate::heap::{FLAG_INLINE_ELEMENTS, ObjectKind, SlabClass};
+
     fn kind_of(engine: &mut Engine, source: &str) -> ElementsKind {
         let value = engine.eval_value(source).expect(source);
         let id = value.as_object().expect(source);
@@ -309,14 +311,83 @@ fn inline_i32_and_inline_value_storage_and_transitions() {
         let elements = heap.elements_of(id).expect(source);
         heap.elements.get(elements).cloned().expect(source)
     }
+    fn assert_inline(engine: &mut Engine, source: &str, len: u32, cap: u8, class: SlabClass) {
+        let script = alloc::format!("var __inline_value = {source}; __inline_value");
+        let value = engine.eval_value(&script).expect(source);
+        let id = value.as_object().expect(source);
+        let heap = &engine.realm().vm.heap;
+        let header = heap.header(id);
+        assert_eq!(header.kind, ObjectKind::Array, "{source}");
+        assert_eq!(header.elements, None, "{source}");
+        assert_ne!(header.flags & FLAG_INLINE_ELEMENTS, 0, "{source}");
+        assert_eq!(header.aux_u32, len, "{source}");
+        assert_eq!(header.inline_cap, cap, "{source}");
+        assert_eq!(heap.class_of_granule(id.raw()), Some(class), "{source}");
+    }
     let mut engine = Engine::new().expect("engine");
+    let value = engine.eval_value("[]").expect("empty");
+    let id = value.as_object().expect("empty");
+    let header = engine.realm().vm.heap.header(id);
+    assert_eq!(header.kind, ObjectKind::Array);
+    assert_eq!(header.elements, None);
+    assert_eq!(header.flags & FLAG_INLINE_ELEMENTS, 0);
+    assert_eq!(header.aux_u32, 0);
+    assert_eq!(header.inline_cap, 0);
+    assert_eq!(
+        engine.realm().vm.heap.class_of_granule(id.raw()),
+        Some(SlabClass::Class0)
+    );
+    for (source, len, cap, class) in [
+        ("[1, 2]", 2u32, 2u8, SlabClass::Class1),
+        ("[1, 2, 3]", 3, 4, SlabClass::Class2),
+        ("((v) => [1, 2, 3, v])(4)", 4, 4, SlabClass::Class2),
+    ] {
+        assert_inline(&mut engine, source, len, cap, class);
+        let script = alloc::format!("var __inline_value = {source}; __inline_value");
+        let value = engine.eval_value(&script).expect(source);
+        let id = value.as_object().expect(source);
+        let heap = &engine.realm().vm.heap;
+        for i in 0..len {
+            assert_eq!(
+                heap.inline_value(id, i as u8).as_i32(),
+                Some((i + 1) as i32),
+                "{source}"
+            );
+        }
+        if len < u32::from(cap) {
+            assert!(heap.inline_value(id, len as u8).is_empty(), "{source}");
+        }
+        let elements = engine
+            .realm_mut()
+            .vm
+            .heap
+            .own_elements(id)
+            .expect("materialize");
+        let heap = &engine.realm().vm.heap;
+        let header = heap.header(id);
+        assert_eq!(header.elements, Some(elements), "{source}");
+        assert_eq!(header.flags & FLAG_INLINE_ELEMENTS, 0, "{source}");
+        assert_eq!(header.aux_u32, 0, "{source}");
+        for slot in 0..cap {
+            assert!(heap.inline_value(id, slot).is_undefined(), "{source}");
+        }
+    }
+    let value = engine.eval_value("[1, 2, 3, 4, 5]").expect("five");
+    let id = value.as_object().expect("five");
+    let header = engine.realm().vm.heap.header(id);
+    assert_eq!(header.kind, ObjectKind::Array);
+    assert!(header.elements.is_some());
+    assert_eq!(header.flags & FLAG_INLINE_ELEMENTS, 0);
+    assert_eq!(header.aux_u32, 0);
+    assert_eq!(
+        engine.realm().vm.heap.class_of_granule(id.raw()),
+        Some(SlabClass::Class0)
+    );
     let i32_cases = [
-        ("[1]", 1u8, [1, 0, 0]),
-        ("[1, 2]", 2, [1, 2, 0]),
-        ("[1, 2, 3]", 3, [1, 2, 3]),
+        ("var __one = [1]; __one", 1u8, [1, 0, 0]),
         (
             "var b = []; b.push(1); b.push(2); b.push(3); b",
-            3,
+            3u8,
             [1, 2, 3],
         ),
     ];
@@ -330,9 +401,7 @@ fn inline_i32_and_inline_value_storage_and_transitions() {
         assert_eq!(bytes, 0, "{source}");
     }
     for source in [
-        "['a']",
-        "[{}]",
-        "[1.5]",
+        "var __s = ['a']; __s",
         "/x/.exec('x')",
         "var a = []; a.push('x'); a",
     ] {

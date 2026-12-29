@@ -212,6 +212,31 @@ fn spread_list(vm: &mut Vm, list: Value, site: CallSite) -> Option<usize> {
     if header.kind != ObjectKind::Array {
         return spread_array_like(vm, id, header, list, site);
     }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let len = header.aux_u32 as usize;
+        let first = site.window() + 2;
+        if len > usize::from(site.argc) {
+            make_room(vm, site, len)?;
+        }
+        let mut buf = [Value::EMPTY; 4];
+        let values = vm.heap.copy_inline_elements(id, header.aux_u32, &mut buf);
+        if values.is_empty() {
+            return Some(0);
+        }
+        let slots = vm.regs.get_mut(first..first + len)?;
+        let given = [slots[0], list];
+        for (at, &item) in values.iter().enumerate() {
+            if item.is_empty() {
+                slots
+                    .iter_mut()
+                    .zip(given)
+                    .for_each(|(slot, value)| *slot = value);
+                return None;
+            }
+            slots[at] = item;
+        }
+        return Some(len);
+    }
     let Some(elements) = header.elements else {
         return Some(0);
     };

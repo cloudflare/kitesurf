@@ -442,6 +442,13 @@ mod tests {
                     | ElementsKind::InlineI32 { .. } => {}
                 }
             }
+            if header.kind == ObjectKind::Array
+                && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+            {
+                for i in 0..header.aux_u32 {
+                    enqueue(vm.heap.inline_value(id, i as u8), &mut seen, &mut queue);
+                }
+            }
         }
         assert!(
             checked_natives > 100,

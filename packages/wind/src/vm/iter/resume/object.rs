@@ -110,6 +110,9 @@ fn step_dense_array_iterator(
     if header.shape != ShapeId::DENSE_ARRAY {
         return -1;
     }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        return -1;
+    }
     let elements = match header.elements {
         Some(eid) => vm.heap.elements.get(eid),
         None => None,

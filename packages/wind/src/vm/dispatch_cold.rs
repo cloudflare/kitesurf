@@ -226,6 +226,12 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
     }
     let elements_raw = word1 as u32;
     if elements_raw == 0 || kind == ObjectKind::Host as u64 {
+        if elements_raw == 0
+            && kind == ObjectKind::Array as u64
+            && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+        {
+            return vm.heap.inline_array_get(id, (word3 >> 32) as u32, index);
+        }
         return None;
     }
     let elements = ElementsId::from_raw(elements_raw)?;

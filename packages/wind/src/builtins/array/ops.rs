@@ -855,9 +855,7 @@ fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Value>> {
     let value = match vm.heap.kind_of(source) {
         ObjectKind::Array => vm
             .heap
-            .elements_of(source)
-            .and_then(|elements| vm.heap.elements.get_elem(elements, index as u32))
-            .filter(|value| !value.is_empty()),
+            .array_elem_get(source, &vm.heap.header(source), index as u32),
         ObjectKind::TypedArray => {
             let length = crate::builtins::typed_array::view::iteration_length(vm, target)?;
             if length.is_none_or(|length| index as u64 >= length) {

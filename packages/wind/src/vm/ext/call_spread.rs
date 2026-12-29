@@ -12,7 +12,7 @@ use super::{ExtArgs, Step, holder_array_values, read_reg, set_dest};
 use crate::compiler::bytecode::{SPREAD_REST_MODE, SPREAD_TAIL_MODE};
 use crate::heap::{ElementsKind, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ElementsId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
 pub(super) fn call_spread(
@@ -61,10 +61,8 @@ fn call_spread_tail(
         if first + total <= usize::from(u8::MAX) {
             iter::charge_dense_spread(vm, total)?;
             vm.claim_registers(base + first + total);
-            if len > 0
-                && let Some(elements) = elements
-            {
-                copy_elements_to_regs(vm, elements, base + first + prefix, len as usize);
+            if len > 0 {
+                copy_spread_elems(vm, elements, base + first + prefix, len as usize);
             }
             return Ok(dispatch_window(
                 vm,
@@ -80,6 +78,13 @@ fn call_spread_tail(
     call_spread_tail_slow(vm, host, base, args, construct, instr_pc)
 }
 
+#[derive(Clone, Copy)]
+enum SpreadElems {
+    Empty,
+    Arena(ElementsId),
+    Inline(ObjectId),
+}
+
 #[optimize(size)]
 fn dense_len(kind: &ElementsKind) -> Option<u32> {
     let dense = match kind {
@@ -90,7 +95,7 @@ fn dense_len(kind: &ElementsKind) -> Option<u32> {
     dense.then(|| kind.len())
 }
 
-fn plain_dense_array(vm: &Vm, value: Value) -> Option<(Option<ElementsId>, u32)> {
+fn plain_dense_array(vm: &Vm, value: Value) -> Option<(SpreadElems, u32)> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Array
@@ -99,11 +104,39 @@ fn plain_dense_array(vm: &Vm, value: Value) -> Option<(Option<ElementsId>, u32)>
     {
         return None;
     }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let len = header.aux_u32;
+        if (0..len).any(|index| vm.heap.inline_value(id, index as u8).is_empty()) {
+            return None;
+        }
+        let elems = if len == 0 {
+            SpreadElems::Empty
+        } else {
+            SpreadElems::Inline(id)
+        };
+        return Some((elems, len));
+    }
     let Some(elements) = header.elements else {
-        return Some((None, 0));
+        return Some((SpreadElems::Empty, 0));
     };
     let kind = vm.heap.elements.get(elements)?;
-    Some((Some(elements), dense_len(kind)?))
+    Some((SpreadElems::Arena(elements), dense_len(kind)?))
+}
+
+#[inline(always)]
+fn copy_spread_elems(vm: &mut Vm, elems: SpreadElems, dst: usize, len: usize) {
+    match elems {
+        SpreadElems::Empty => {}
+        SpreadElems::Arena(elements) => copy_elements_to_regs(vm, elements, dst, len),
+        SpreadElems::Inline(id) => {
+            for index in 0..len {
+                let value = vm.heap.inline_value(id, index as u8);
+                if let Some(slot) = vm.regs.get_mut(dst + index) {
+                    *slot = value;
+                }
+            }
+        }
+    }
 }
 
 #[inline(never)]
@@ -319,7 +352,7 @@ fn try_spread_plain(
     if count > 8 {
         return Ok(None);
     }
-    let mut parts: [(Option<ElementsId>, u32); 8] = [(None, 0); 8];
+    let mut parts: [(SpreadElems, u32); 8] = [(SpreadElems::Empty, 0); 8];
     let mut total = 0usize;
     for (i, part) in parts.iter_mut().enumerate().take(count) {
         let value = read_reg(vm, base, args.b0() + i as u8);
@@ -333,8 +366,26 @@ fn try_spread_plain(
         {
             return Ok(None);
         }
+        if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+        {
+            let len = header.aux_u32;
+            if (0..len).any(|index| vm.heap.inline_value(id, index as u8).is_empty()) {
+                return Ok(None);
+            }
+            total += len as usize;
+            if first + total > usize::from(u8::MAX) {
+                return Ok(None);
+            }
+            let elems = if len == 0 {
+                SpreadElems::Empty
+            } else {
+                SpreadElems::Inline(id)
+            };
+            *part = (elems, len);
+            continue;
+        }
         let Some(elements) = header.elements else {
-            *part = (None, 0);
+            *part = (SpreadElems::Empty, 0);
             continue;
         };
         let Some(kind) = vm.heap.elements.get(elements) else {
@@ -347,16 +398,14 @@ fn try_spread_plain(
         if first + total > usize::from(u8::MAX) {
             return Ok(None);
         }
-        *part = (header.elements, len);
+        *part = (SpreadElems::Arena(elements), len);
     }
     iter::charge_dense_spread(vm, total)?;
     vm.claim_registers(base + first + total);
     let mut cursor = first;
     for (elements, len) in parts.into_iter().take(count) {
         if len > 0 {
-            if let Some(elements) = elements {
-                copy_elements_to_regs(vm, elements, base + cursor, len as usize);
-            }
+            copy_spread_elems(vm, elements, base + cursor, len as usize);
             cursor += len as usize;
         }
     }

@@ -125,10 +125,7 @@ fn own_has_element(vm: &Vm, id: ObjectId, header: ObjHeader, index: u64) -> bool
     {
         return true;
     }
-    header
-        .elements
-        .and_then(|elements| vm.heap.elements.get_elem(elements, index))
-        .is_some_and(|value| !value.is_empty())
+    vm.heap.array_elem_get(id, &header, index).is_some()
 }
 
 /// Implements `HasProperty` for an array index, including dense elements,
@@ -357,7 +354,13 @@ pub(super) fn dense_mutable(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     header.kind == ObjectKind::Array
         && header.shape != ShapeId::DICT
-        && header.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS) == 0
+        && header.flags
+            & (FLAG_FROZEN
+                | FLAG_SEALED
+                | FLAG_IS_PROTO
+                | FLAG_SHARED_ELEMENTS
+                | crate::heap::FLAG_INLINE_ELEMENTS)
+            == 0
         && header.is_extensible()
         && array_length_writable(vm, id)
 }
@@ -369,6 +372,15 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
 
 /// Returns true when `range` contains a hole, or when the storage is sparse.
 fn range_has_holes(vm: &Vm, id: ObjectId, range: core::ops::Range<u64>) -> bool {
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let len = u64::from(header.aux_u32);
+        let (start, end) = (range.start.min(len) as usize, range.end.min(len) as usize);
+        return (start..end).any(|i| vm.heap.array_elem_get(id, &header, i as u32).is_none());
+    }
     let Some(kind) = vm
         .heap
         .elements_of(id)
@@ -401,7 +413,7 @@ fn unshare_shared_array(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Array
         || header.shape == ShapeId::DICT
-        || header.flags & FLAG_SHARED_ELEMENTS == 0
+        || header.flags & (FLAG_SHARED_ELEMENTS | crate::heap::FLAG_INLINE_ELEMENTS) == 0
         || header.flags & (FLAG_FROZEN | FLAG_SEALED) != 0
         || !header.is_extensible()
         || !array_length_writable(vm, id)
@@ -494,6 +506,12 @@ fn proto_chain_clear(vm: &Vm, id: ObjectId) -> bool {
                 .elements
                 .get(elements)
                 .is_some_and(|kind| !kind.is_empty())
+        {
+            return false;
+        }
+        if header.kind == ObjectKind::Array
+            && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+            && header.aux_u32 > 0
         {
             return false;
         }

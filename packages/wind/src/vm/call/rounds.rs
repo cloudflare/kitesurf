@@ -12,7 +12,7 @@ use crate::builtins::array::{makes_plain_arrays, present_at, value_at};
 use crate::builtins::{charge_dense_growth, elements_from_owned};
 use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, Heap, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_INLINE_ELEMENTS, Heap, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
@@ -310,6 +310,10 @@ pub(super) fn start(
         params.min(max_argc)
     };
     let param_word = Value::from_i32(params.min(usize::from(u16::MAX)) as i32);
+    let inline_source = {
+        let header = vm.heap.header(object);
+        header.kind == ObjectKind::Array && header.flags & FLAG_INLINE_ELEMENTS != 0
+    };
     let (packed, position, end_word, result, element) = if method.visits_entries() {
         match extra::start_entries(vm, method, object, write_argc, params > max_argc) {
             extra::EntryStart::Empty => return Value::UNDEFINED.to_bits(),
@@ -337,7 +341,12 @@ pub(super) fn start(
         let src_raw = vm.heap.elements_of(object).map_or(0, ElementsId::raw);
         let end_word = pack_params_epoch(params, vm.heap.elements.detach_epoch());
         (
-            pack_state(method, length, write_argc, params > max_argc),
+            pack_state(
+                method,
+                length,
+                write_argc,
+                params > max_argc || inline_source,
+            ),
             pack_elems(result_raw, src_raw),
             end_word,
             result,
@@ -368,6 +377,9 @@ fn dense_length(vm: &Vm, array: ObjectId) -> Option<u32> {
     let header = vm.heap.header(array);
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return None;
+    }
+    if header.flags & FLAG_INLINE_ELEMENTS != 0 {
+        return Some(header.aux_u32);
     }
     let Some(elements) = header.elements else {
         return Some(0);
@@ -800,7 +812,11 @@ fn judge_fast(
 /// indices return `None` so the caller falls back to the full lookup path.
 #[inline(always)]
 fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
-    let elements = heap.elements_of(array)?;
+    let header = heap.header(array);
+    if header.kind == ObjectKind::Array && header.flags & FLAG_INLINE_ELEMENTS != 0 {
+        return heap.array_elem_get(array, &header, index);
+    }
+    let elements = header.elements?;
     match heap.elements.get(elements)? {
         ElementsKind::PackedI32(data) => data.get(index as usize).map(|&v| Value::from_i32(v)),
         ElementsKind::PackedValues(data) => {

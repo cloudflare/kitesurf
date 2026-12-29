@@ -81,6 +81,27 @@ fn shortcut_search<const REV: bool>(
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return None;
     }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let len = header.aux_u32;
+        let bound = if REV { len.saturating_sub(1) } else { 0 };
+        let mut buf = [Value::EMPTY; 4];
+        let data = vm.heap.copy_inline_elements(id, len, &mut buf);
+        let single = data.len() == 1 && !data[0].is_empty();
+        let proto_clear = single || crate::vm::inherits_no_index(vm, header.proto);
+        let hit = search_slice::<REV>(&vm.heap, data, wanted, bound, mode, proto_clear);
+        if hit.is_bail() {
+            return None;
+        }
+        let visited = if let Some(index) = hit.index() {
+            if REV { len - index } else { index + 1 }
+        } else {
+            len
+        };
+        if !vm.try_charge_work(visited) {
+            return None;
+        }
+        return Some(hit);
+    }
     let Some(elements) = header.elements else {
         return Some(DenseHit::NOT_FOUND);
     };
@@ -157,6 +178,21 @@ fn dense_search<const REV: bool>(
     let Ok(bound) = u32::try_from(bound) else {
         return DenseHit::BAIL;
     };
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let max = header.aux_u32;
+        if u64::from(max) != len {
+            return DenseHit::BAIL;
+        }
+        if REV && max == 0 {
+            return DenseHit::NOT_FOUND;
+        }
+        let bound = if REV { bound.min(max - 1) } else { bound };
+        let mut buf = [Value::EMPTY; 4];
+        let data = vm.heap.copy_inline_elements(id, max, &mut buf);
+        let single = data.len() == 1 && !data[0].is_empty();
+        let proto_clear = single || crate::vm::inherits_no_index(vm, header.proto);
+        return search_slice::<REV>(&vm.heap, data, search, bound, mode, proto_clear);
+    }
     let Some(elements) = header.elements else {
         return if len == 0 {
             DenseHit::NOT_FOUND
@@ -331,10 +367,21 @@ fn search_values<const REV: bool>(
     single: bool,
 ) -> DenseHit {
     let proto_clear = single || crate::vm::inherits_no_index(vm, proto);
-    let Some(DenseView::Values(data)) = vm.heap.elements.get_dense(elements) else {
+    let heap = &vm.heap;
+    let Some(DenseView::Values(data)) = heap.elements.get_dense(elements) else {
         return DenseHit::NOT_FOUND;
     };
-    let heap = &vm.heap;
+    search_slice::<REV>(heap, data, target, bound, mode, proto_clear)
+}
+
+fn search_slice<const REV: bool>(
+    heap: &Heap,
+    data: &[Value],
+    target: Value,
+    bound: u32,
+    mode: IndexEqMode,
+    proto_clear: bool,
+) -> DenseHit {
     let Some(slice) = bound_slice(data, bound, REV) else {
         return DenseHit::NOT_FOUND;
     };

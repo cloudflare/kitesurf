@@ -195,19 +195,25 @@ pub(crate) fn global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
 }
 
 pub(crate) fn array_len(vm: &Vm, id: ObjectId) -> u32 {
-    vm.heap
-        .elements_of(id)
-        .map_or(0, |elements| vm.heap.elements.len(elements))
+    let Some((_, word1, word3)) = vm.heap.array_header_words(id) else {
+        return 0;
+    };
+    if let Some(e) = ElementsId::from_raw(word1 as u32) {
+        vm.heap.elements.len(e)
+    } else if ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
+        && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+    {
+        (word3 >> 32) as u32
+    } else {
+        0
+    }
 }
 
 pub(crate) fn array_get(vm: &Vm, id: ObjectId, index: u32) -> Value {
-    let Some(elements) = vm.heap.elements_of(id) else {
-        return Value::UNDEFINED;
-    };
-    match vm.heap.elements.get_elem(elements, index) {
-        Some(value) if !value.is_empty() => value,
-        _ => Value::UNDEFINED,
-    }
+    let h = vm.heap.header(id);
+    vm.heap
+        .array_elem_get(id, &h, index)
+        .unwrap_or(Value::UNDEFINED)
 }
 
 pub(crate) fn ensure_elements(vm: &mut Vm, id: ObjectId) -> Option<ElementsId> {

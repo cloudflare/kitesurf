@@ -622,6 +622,13 @@ impl TextBuilder {
         self.try_finish(strings).ok().map(|id| (id, Vec::new()))
     }
 
+    pub(crate) fn into_pooled_bytes(self) -> Vec<u8> {
+        match self.units {
+            Units::Latin1(bytes) => bytes,
+            _ => Vec::new(),
+        }
+    }
+
     /// Copies the short Latin-1 result into the arena and returns the pooled buffer, or
     /// `None` if the arena string limit was exceeded so shortcuts skip `JsError` construction.
     #[optimize(size)]

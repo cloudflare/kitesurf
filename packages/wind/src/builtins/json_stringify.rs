@@ -299,7 +299,7 @@ impl Serializer<'_> {
             && self.array_proto_plain
         {
             self.push_stack(id)?;
-            let result = self.write_array(header, ctx, depth, layouts);
+            let result = self.write_array(id, header, ctx, depth, layouts);
             self.pop_stack();
             return result.map(|()| true);
         }
@@ -345,7 +345,7 @@ impl Serializer<'_> {
         }
         self.push_stack(id)?;
         let result = if is_array {
-            self.write_array(header, ctx, depth, layouts)
+            self.write_array(id, header, ctx, depth, layouts)
         } else {
             self.write_plain_object(id, header, ctx, depth, layouts)
         };
@@ -396,11 +396,18 @@ impl Serializer<'_> {
 
     pub(super) fn write_array(
         &mut self,
+        id: ObjectId,
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
         layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
+        if header.kind == ObjectKind::Array
+            && header.elements.is_none()
+            && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+        {
+            return self.write_inline_array(id, header.aux_u32, ctx, depth, layouts);
+        }
         let kind = header.elements.and_then(|id| ctx.heap.elements.get(id));
         let Some(kind) = kind else {
             self.out.push_ascii(b"[]");
@@ -428,6 +435,20 @@ impl Serializer<'_> {
             }
             DenseView::Values(items) => self.write_value_array(items, ctx, depth, layouts),
         }
+    }
+
+    #[inline(never)]
+    fn write_inline_array(
+        &mut self,
+        id: ObjectId,
+        len: u32,
+        ctx: &Ctx<'_>,
+        depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
+    ) -> Result<(), FastError> {
+        let mut buf = [Value::EMPTY; 4];
+        let items = ctx.heap.copy_inline_elements(id, len, &mut buf);
+        self.write_value_array(items, ctx, depth, layouts)
     }
 
     fn write_array_separator(&mut self, index: usize, depth: usize) {

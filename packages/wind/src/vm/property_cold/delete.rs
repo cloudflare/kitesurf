@@ -44,15 +44,7 @@ fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
 }
 pub(crate) fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
-    let Some(elements_id) = header.elements else {
-        return Ok(true);
-    };
-    let present = vm
-        .heap
-        .elements
-        .get_elem(elements_id, index)
-        .is_some_and(|value| !value.is_empty());
-    if !present {
+    if vm.heap.array_elem_get(id, &header, index).is_none() {
         return Ok(true);
     }
     if !element_flags(header).contains(PropertyFlags::CONFIGURABLE) {
@@ -143,6 +135,11 @@ fn delete_own_key(
         } else {
             // The place stays, and the collector reads all places. Without this the value would
             // live for as long as the object does.
+            if header.kind == ObjectKind::Array
+                && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+            {
+                let _ = vm.heap.own_elements(id);
+            }
             if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
                 if slot.flags.is_accessor() {
                     vm.heap.shapes.bump_own_accessor_epoch();
