@@ -147,6 +147,8 @@ fn main() -> ExitCode {
     let mut mismatched = false;
     let mut totals = Totals::default();
     let hooks = GlobalMemHooks;
+    let stylo_ua = sand_oracle::stylo_ua_memory(&hooks);
+    println!("== style memory == stylo ua sheets {:.0}K", kb(stylo_ua));
     for path in &options.paths {
         let html = match read_html_file(Path::new(path.as_str())) {
             Ok(html) => html,
@@ -155,6 +157,14 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        let style = sand_oracle::style_memory(&html, &hooks);
+        println!(
+            "{path} | style memory | stylo page {:.0}K | sand rules {:.0}K (ua {:.0}K) + styles {:.0}K",
+            kb(style.stylo_page),
+            kb(style.sand_rules),
+            kb(style.sand_ua_rules),
+            kb(style.sand_styles),
+        );
         let timed = compare_html_timed_with_mem(&html, &hooks);
         let report = timed.report;
         println!(

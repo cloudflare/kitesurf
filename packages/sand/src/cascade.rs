@@ -563,14 +563,14 @@ impl<'d, D: DomView, M: MediaEnv> DocumentIndex<'d, D, M> {
         }
     }
 
-    pub fn resolve<F: FontMetrics>(self, fonts: &F) -> DocumentStyles {
+    pub fn resolve<F: FontMetrics>(&self, fonts: &F) -> DocumentStyles {
         let mut resolver = Resolver::new_with_presence(
             self.dom,
             &self.index,
             &self.config.limits,
             resolve_env(self.media, fonts),
             self.dom.is_quirks_mode(),
-            self.presence,
+            self.presence.clone(),
         );
         resolver.resolve_whole_document(self.dom.node_count(), self.dom.root())
     }

@@ -83,6 +83,65 @@ pub struct TimedComparison {
     pub flags: String,
 }
 
+/// Live bytes that each engine keeps for one page, without the DOM.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StyleMemory {
+    /// Parsed page sheets, their selector maps and the computed styles.
+    pub stylo_page: usize,
+    pub sand_ua_rules: usize,
+    /// All rules, those of the UA sheet included.
+    pub sand_rules: usize,
+    pub sand_styles: usize,
+}
+
+/// Live bytes of Stylo's UA sheets. They are built once, so call this before any other page.
+pub fn stylo_ua_memory(mem: &dyn MemHooks) -> usize {
+    let mark = mem.begin();
+    Document::from_html("<p>").resolve_styles();
+    mem.end(mark).retained_bytes
+}
+
+/// Stylo parses sheets while it builds the DOM, so its share is the page minus the same page
+/// with each `style` element turned into `noframes`, which keeps the text and has no sheet.
+pub fn style_memory(html: &str, mem: &dyn MemHooks) -> StyleMemory {
+    let plain_html = html
+        .replace("<style", "<noframes")
+        .replace("</style", "</noframes");
+    let mark = mem.begin();
+    let plain = Document::from_html(&plain_html);
+    let dom_bytes = mem.end(mark).retained_bytes;
+    drop(plain);
+    let mark = mem.begin();
+    let mut doc = Document::from_html(html);
+    doc.resolve_styles();
+    let page_bytes = mem.end(mark).retained_bytes;
+
+    let adapter = WaveDomAdapter::new(&doc);
+    let media = WaveMediaEnv::from_viewport(doc.viewport());
+    let config = SandConfig {
+        ua_stylesheet: HTML_UA_CSS.to_owned(),
+        ..SandConfig::default()
+    };
+    let sheets = adapter.author_stylesheets();
+    let author_refs: Vec<&str> = sheets.iter().map(String::as_str).collect();
+    let mark = mem.begin();
+    let ua_index = DocumentIndex::build(&adapter, &media, &config, &[]);
+    let sand_ua_rules = mem.end(mark).retained_bytes;
+    drop(ua_index);
+    let mark = mem.begin();
+    let index = DocumentIndex::build(&adapter, &media, &config, &author_refs);
+    let sand_rules = mem.end(mark).retained_bytes;
+    let mark = mem.begin();
+    let _styles = index.resolve(&OracleFontMetrics);
+    let sand_styles = mem.end(mark).retained_bytes;
+    StyleMemory {
+        stylo_page: page_bytes.saturating_sub(dom_bytes),
+        sand_ua_rules,
+        sand_rules,
+        sand_styles,
+    }
+}
+
 pub fn compare_html(html: &str) -> OracleReport {
     compare_html_timed(html).report
 }
