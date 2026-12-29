@@ -298,6 +298,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         PageBreakAfter => Spec::Fn(expand_page_break_after),
         PageBreakBefore => Spec::Fn(expand_page_break_before),
         PageBreakInside => Spec::Fn(expand_page_break_inside),
+        Marker => Spec::Fn(expand_marker),
         VerticalAlign => Spec::VerticalAlign,
         FontSynthesis => Spec::Fn(expand_font_synthesis),
         FontVariant => Spec::Fn(expand_font_variant),
@@ -1670,6 +1671,20 @@ fn expand_border_image(
     Some(())
 }
 
+#[inline(never)]
+fn expand_marker(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    let [value] = tokens else {
+        return None;
+    };
+    if !longhand_accepts(MarkerStart, value, limits) {
+        return None;
+    }
+    push_decls(
+        out,
+        &[(MarkerStart, value), (MarkerEnd, value), (MarkerMid, value)],
+    );
+    Some(())
+}
 const BLOCK_STEP_RULES: [SlotRule; 4] = [SlotRule::Accept; 4];
 const BLOCK_STEP_DEFAULTS: [&str; 4] = ["none", "margin-box", "auto", "up"];
 const TEXT_WRAP_RULES: [SlotRule; 2] = [
@@ -4031,6 +4046,14 @@ mod tests {
 
     #[test]
     fn marker_and_page_break_shorthands() {
+        assert_eq!(
+            props(Marker, "url(m.svg)"),
+            [MarkerStart, MarkerEnd, MarkerMid]
+        );
+        assert_eq!(values(Marker, "url(m.svg)"), ["url(m.svg)"; 3]);
+        assert_eq!(values(Marker, "inherit"), ["inherit"; 3]);
+        assert_eq!(values(Marker, "var(--x)"), ["var(--x)"; 3]);
+        assert!(expanded(Marker, "bogus").is_empty());
         let cases: &[(ShorthandId, &str, &str)] = &[
             (PageBreakBefore, "always", "page"),
             (PageBreakBefore, "auto", "auto"),

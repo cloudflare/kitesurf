@@ -292,7 +292,10 @@ properties! {
     Clear "clear" false Keyword;
     Clip "clip" false Ext;
     ClipPath "clip-path" false Raw;
+    ClipRule "clip-rule" true Ext;
     Color "color" true Color;
+    ColorInterpolation "color-interpolation" true Ext;
+    ColorInterpolationFilters "color-interpolation-filters" true Ext;
     ColorScheme "color-scheme" true Keyword;
     ColumnCount "column-count" false Integer;
     ColumnFill "column-fill" false Ext;
@@ -323,10 +326,17 @@ properties! {
     CounterReset "counter-reset" false Ext;
     CounterSet "counter-set" false Ext;
     Cursor "cursor" true Ext;
+    Cx "cx" false Ext;
+    Cy "cy" false Ext;
+    D "d" false Ext;
     Direction "direction" true Keyword;
     Display "display" false Keyword;
+    DominantBaseline "dominant-baseline" true Ext;
     EmptyCells "empty-cells" true Ext;
     FieldSizing "field-sizing" false Ext;
+    Fill "fill" true Ext;
+    FillOpacity "fill-opacity" true Ext;
+    FillRule "fill-rule" true Ext;
     Filter "filter" false Raw;
     FitTolerance "fit-tolerance" false Pending;
     FlexBasis "flex-basis" false LengthPctAuto;
@@ -336,6 +346,8 @@ properties! {
     FlexShrink "flex-shrink" false Number;
     FlexWrap "flex-wrap" false Keyword;
     Float "float" false Keyword;
+    FloodColor "flood-color" false Ext;
+    FloodOpacity "flood-opacity" false Ext;
     FontFamily "font-family" true FontFamily;
     FontFeatureSettings "font-feature-settings" true Ext;
     FontKerning "font-kerning" true Ext;
@@ -389,6 +401,7 @@ properties! {
     JustifySelf "justify-self" false Keyword;
     Left "left" false LengthPctAuto;
     LetterSpacing "letter-spacing" true LengthPct;
+    LightingColor "lighting-color" false Ext;
     LineBreak "line-break" true Keyword;
     LineHeight "line-height" true LineHeight;
     ListStyleImage "list-style-image" true Ext;
@@ -402,6 +415,9 @@ properties! {
     MarginLeft "margin-left" false LengthPctAuto;
     MarginRight "margin-right" false LengthPctAuto;
     MarginTop "margin-top" false LengthPctAuto;
+    MarkerEnd "marker-end" true Ext;
+    MarkerMid "marker-mid" true Ext;
+    MarkerStart "marker-start" true Ext;
     MaskClip "mask-clip" false Ext;
     MaskComposite "mask-composite" false Ext;
     MaskImage "mask-image" false Ext;
@@ -453,6 +469,7 @@ properties! {
     PaddingTop "padding-top" false LengthPct;
     Page "page" false Ext;
     PageOrientation "page-orientation" false Pending;
+    PaintOrder "paint-order" true Ext;
     Perspective "perspective" false Ext;
     PerspectiveOrigin "perspective-origin" false Ext;
     PointerEvents "pointer-events" true Ext;
@@ -463,6 +480,7 @@ properties! {
     PositionTryOrder "position-try-order" false Ext;
     PositionVisibility "position-visibility" false Ext;
     Quotes "quotes" true Ext;
+    R "r" false Ext;
     ReadingFlow "reading-flow" false Ext;
     ReadingOrder "reading-order" false Ext;
     Resize "resize" false Ext;
@@ -472,6 +490,8 @@ properties! {
     RubyAlign "ruby-align" true Ext;
     RubyOverhang "ruby-overhang" true Ext;
     RubyPosition "ruby-position" true Ext;
+    Rx "rx" false Ext;
+    Ry "ry" false Ext;
     Scale "scale" false Ext;
     ScrollBehavior "scroll-behavior" false Ext;
     ScrollbarColor "scrollbar-color" true Ext;
@@ -480,12 +500,24 @@ properties! {
     ShapeImageThreshold "shape-image-threshold" false Ext;
     ShapeMargin "shape-margin" false Ext;
     ShapeOutside "shape-outside" false Ext;
+    ShapeRendering "shape-rendering" true Ext;
     Size "size" false Pending;
+    StopColor "stop-color" false Ext;
+    StopOpacity "stop-opacity" false Ext;
+    Stroke "stroke" true Ext;
+    StrokeDasharray "stroke-dasharray" true Ext;
+    StrokeDashoffset "stroke-dashoffset" true Ext;
+    StrokeLinecap "stroke-linecap" true Ext;
+    StrokeLinejoin "stroke-linejoin" true Ext;
+    StrokeMiterlimit "stroke-miterlimit" true Ext;
+    StrokeOpacity "stroke-opacity" true Ext;
+    StrokeWidth "stroke-width" true Ext;
     TabSize "tab-size" true Number;
     TableLayout "table-layout" false Keyword;
     TextAlign "text-align" true Keyword;
     TextAlignAll "text-align-all" true Ext;
     TextAlignLast "text-align-last" true Ext;
+    TextAnchor "text-anchor" true Ext;
     TextAutospace "text-autospace" true Ext;
     TextBoxEdge "text-box-edge" true Ext;
     TextBoxTrim "text-box-trim" false Ext;
@@ -526,6 +558,7 @@ properties! {
     Translate "translate" false Ext;
     UnicodeBidi "unicode-bidi" false Ext;
     UserSelect "user-select" false Ext;
+    VectorEffect "vector-effect" false Ext;
     ViewTransitionClass "view-transition-class" false Ext;
     ViewTransitionName "view-transition-name" false Ext;
     Visibility "visibility" true Keyword;
@@ -536,6 +569,8 @@ properties! {
     WordBreak "word-break" true Keyword;
     WordSpacing "word-spacing" true LengthPct;
     WritingMode "writing-mode" true Keyword;
+    X "x" false Ext;
+    Y "y" false Ext;
     ZIndex "z-index" false ZIndex;
     Zoom "zoom" false Ext;
 }
@@ -999,6 +1034,7 @@ shorthands! {
     Margin "margin" => [MarginTop, MarginRight, MarginBottom, MarginLeft];
     MarginBlock "margin-block" => [MarginBlockStart, MarginBlockEnd];
     MarginInline "margin-inline" => [MarginInlineStart, MarginInlineEnd];
+    Marker "marker" => [MarkerStart, MarkerEnd, MarkerMid];
     Mask "mask" => [MaskMode, MaskRepeat, MaskClip, MaskOrigin, MaskComposite, MaskPositionX, MaskPositionY, MaskSize, MaskImage];
     MaskPosition "mask-position" => [MaskPositionX, MaskPositionY];
     Outline "outline" => [OutlineWidth, OutlineStyle, OutlineColor];
@@ -1119,6 +1155,17 @@ mod tests {
         assert_eq!(lookup_property("background-colour"), None);
         assert_eq!(lookup_property("border-top-widths"), None);
         assert_eq!(lookup_property("word-wrap"), Some(OverflowWrap));
+        for (name, id) in [
+            ("cx", Cx),
+            ("cy", Cy),
+            ("r", R),
+            ("rx", Rx),
+            ("ry", Ry),
+            ("x", X),
+            ("y", Y),
+        ] {
+            assert_eq!(lookup_property(name), Some(id));
+        }
         assert_eq!(lookup_property("q"), None);
     }
 

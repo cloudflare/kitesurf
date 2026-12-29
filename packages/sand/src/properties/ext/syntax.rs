@@ -503,6 +503,8 @@ pub(super) enum FlagOutput {
     SpaceList,
     /// Space-separated keyword list, even for one flag.
     List,
+    /// Order-preserving formatter for a custom keyword serializer.
+    Ordered(fn(&[u8]) -> &'static str),
     /// Bitmask table: the matched bits select a row's keyword list.
     Table {
         rows: &'static [(u32, &'static [&'static str])],
@@ -553,7 +555,10 @@ impl FlagSpec {
 /// Parse a keyword flag set, rejecting duplicates and broken exclusion groups.
 #[inline(never)]
 fn parse_flag_set(spec: &FlagSpec, input: &mut Input<'_>) -> Option<ExtValue> {
+    let ordered = matches!(spec.output, FlagOutput::Ordered(_));
     let mut bits = 0u32;
+    let mut order = [0u8; 32];
+    let mut order_len = 0usize;
     let mut first = true;
     while let Some(component) = input.peek() {
         if component.kind() != ComponentKind::Ident {
@@ -584,6 +589,10 @@ fn parse_flag_set(spec: &FlagSpec, input: &mut Input<'_>) -> Option<ExtValue> {
             return None;
         }
         bits |= bit;
+        if ordered {
+            *order.get_mut(order_len)? = index as u8;
+            order_len += 1;
+        }
         input.next_component()?;
     }
     if bits & spec.required == 0
@@ -595,6 +604,7 @@ fn parse_flag_set(spec: &FlagSpec, input: &mut Input<'_>) -> Option<ExtValue> {
         return None;
     }
     match spec.output {
+        FlagOutput::Ordered(finish) => Some(ExtValue::Keyword(finish(order.get(..order_len)?))),
         FlagOutput::Table { rows, default } => Some(table_words(rows, default, bits)),
         FlagOutput::SpaceList => Some(super::space_list(flag_items(spec, bits))),
         FlagOutput::List => Some(ExtValue::List {
@@ -1954,6 +1964,7 @@ fn static_flag(spec: &FlagSpec, ident: &str) -> Option<ExtValue> {
         return None;
     }
     match spec.output {
+        FlagOutput::Ordered(finish) => Some(ExtValue::Keyword(finish(&[index as u8]))),
         FlagOutput::Table { rows, default } => Some(table_words(rows, default, bit)),
         FlagOutput::SpaceList => Some(ExtValue::Keyword(spec.names[index])),
         FlagOutput::List => Some(ExtValue::List {

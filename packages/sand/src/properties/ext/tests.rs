@@ -425,6 +425,31 @@ fn offset_path_matches_stylo_and_wpt() {
 }
 
 #[test]
+fn d_property_matches_stylo() {
+    // Stylo values/specified/svg.rs DProperty and svg_path.rs SVGPathData ToCss.
+    let syntax = row_syntax(crate::properties::PropertyId::D);
+    let cases = [
+        ("none", "none"),
+        ("path('M0,0L100,0Z')", "path(\"M 0 0 L 100 0 Z\")"),
+        ("path('')", "path(\"\")"),
+        (
+            "path('m10,10h80v80h-80z')",
+            "path(\"m 10 10 h 80 v 80 h -80 Z\")",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            write_text(syntax, input).as_deref(),
+            Some(expected),
+            "{input}"
+        );
+    }
+    for input in ["'M0,0L100,0Z'", "path('M0,0L')", "path('L0,0')"] {
+        assert_eq!(value(syntax, input), None, "{input}");
+    }
+}
+
+#[test]
 fn logical_contain_intrinsic_sizes_use_physical_rows() {
     use crate::computed::{Direction, WritingMode};
     use crate::properties::PropertyId::*;

@@ -6951,6 +6951,27 @@ mod tests {
                 "rgb(255, 0, 0) 20px 0px 0px",
             ),
             (
+                "stroke-width",
+                "stroke-width:10px",
+                "stroke-width:20px",
+                "10px",
+                "20px",
+            ),
+            (
+                "stroke-dashoffset",
+                "stroke-dashoffset:10px",
+                "stroke-dashoffset:20px",
+                "10px",
+                "20px",
+            ),
+            (
+                "stroke-dasharray",
+                "stroke-dasharray:10px 20px",
+                "stroke-dasharray:20px 40px",
+                "10px, 20px",
+                "20px, 40px",
+            ),
+            (
                 "text-underline-offset",
                 "text-underline-offset:10px",
                 "text-underline-offset:20px",
@@ -6982,6 +7003,13 @@ mod tests {
                 "text-shadow",
                 "text-shadow:10px 0 0 red",
                 "rgb(255, 0, 0) 10px 0px 0px",
+            ),
+            ("stroke-width", "stroke-width:10px", "10px"),
+            ("stroke-dashoffset", "stroke-dashoffset:10px", "10px"),
+            (
+                "stroke-dasharray",
+                "stroke-dasharray:10px 20px",
+                "10px, 20px",
             ),
             (
                 "text-underline-offset",
@@ -7140,9 +7168,15 @@ mod tests {
     #[test]
     fn zoom_keeps_initial_lengths_unscaled() {
         let cases: &[(&[&str], &str, &str)] = &[
+            (&["zoom:2"], "stroke-width", "1px"),
+            (&["zoom:2;stroke-width:initial"], "stroke-width", "1px"),
+            (&["stroke-width:5px", "zoom:2"], "stroke-width", "5px"),
+            (&["zoom:2;stroke-width:5px"], "stroke-width", "5px"),
             (&["zoom:2;border-style:solid"], "border-top-width", "3px"),
             (&["zoom:2;border:medium solid"], "border-top-width", "3px"),
             (&["zoom:2;outline-style:solid"], "outline-width", "3px"),
+            (&["zoom:2", "zoom:2"], "stroke-width", "1px"),
+            (&["stroke-width:5px"], "stroke-width", "5px"),
             (&["border-style:solid"], "border-top-width", "3px"),
             (&["outline-style:solid"], "outline-width", "3px"),
         ];

@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::computed::bg_filters::{write_stop_color, BgImage, GradientStop, InterpMethod, StopPos};
 use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
-use crate::computed::shapes::{self, OffsetPathValue, ShapeOutsideShape};
+use crate::computed::shapes::{self, OffsetPathValue, ShapeCommand, ShapeOutsideShape};
 use crate::computed::types::{canon_f32, finite, ColorRef, FieldOps, LengthPct};
 use crate::computed::StylePool;
 
@@ -46,6 +46,7 @@ pub enum ExtValue {
     },
     ShapeOutside(Box<ShapeOutsideShape>),
     OffsetPath(Box<OffsetPathValue>),
+    DPath(Box<[ShapeCommand]>),
     /// `linear()` stops as `(output, input)` pairs.
     Linear(Box<[(f32, f32)]>),
 }
@@ -91,6 +92,7 @@ impl PartialEq for ExtValue {
             }
             (Self::ShapeOutside(a), Self::ShapeOutside(b)) => a == b,
             (Self::OffsetPath(a), Self::OffsetPath(b)) => a == b,
+            (Self::DPath(a), Self::DPath(b)) => a == b,
             (Self::Linear(a), Self::Linear(b)) => {
                 a.len() == b.len()
                     && a.iter()
@@ -135,6 +137,7 @@ impl Hash for ExtValue {
             }
             Self::ShapeOutside(value) => shapes::hash_shape_outside(value, state),
             Self::OffsetPath(value) => shapes::hash_offset_path(value, state),
+            Self::DPath(value) => shapes::hash_shape_commands(value, state),
             Self::Linear(stops) => {
                 stops.len().hash(state);
                 for &(y, x) in stops.iter() {
@@ -419,6 +422,7 @@ impl ExtValue {
             }
             Self::ShapeOutside(value) => shapes::write_shape_outside(pool, value, out),
             Self::OffsetPath(value) => shapes::write_offset_path(pool, value, out),
+            Self::DPath(value) => shapes::write_d_path(value, out),
             Self::Linear(stops) => {
                 out.push_str("linear(");
                 for (index, &(y, x)) in stops.iter().enumerate() {

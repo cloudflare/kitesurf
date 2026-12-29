@@ -804,6 +804,9 @@ pub fn parse_shape_outside_shape(
         box_: box_.unwrap_or(GeometryBox::MarginBox),
     })
 }
+pub fn parse_d_path(input: &str) -> Option<Vec<ShapeCommand>> {
+    parse_svg_path(input)
+}
 enum OffsetPathFunction {
     Ray(RayValue),
     Shape(ClipPathSpec),
@@ -1864,6 +1867,17 @@ pub fn write_offset_path(pool: &StylePool, value: &OffsetPathValue, out: &mut St
         write_geometry_box(box_, out);
     }
 }
+pub fn write_d_path(commands: &[ShapeCommand], out: &mut String) {
+    out.push_str("path(\"");
+    write_svg_path(commands, out);
+    out.push_str("\")");
+}
+pub fn hash_shape_commands<H: Hasher>(commands: &[ShapeCommand], state: &mut H) {
+    commands.len().hash(state);
+    for command in commands {
+        command.hash_field(state);
+    }
+}
 pub fn hash_shape_outside<H: Hasher>(value: &ShapeOutsideShape, state: &mut H) {
     value.shape.hash_field(state);
     value.box_.hash_field(state);
@@ -1934,6 +1948,19 @@ mod tests {
             &StyleLimits::default(),
             &mut pool,
         )
+    }
+
+    #[test]
+    fn path_hash_covers_command_values() {
+        let hash = |path: &str| {
+            let commands = parse_d_path(path).expect("valid path");
+            let mut state = crate::hash::KeyedHasher::default();
+            hash_shape_commands(&commands, &mut state);
+            state.finish()
+        };
+        assert_ne!(hash("M1 2L3 4"), hash("M1 2L3 5"));
+        assert_ne!(hash("M1 2L3 4"), hash("M1 2l3 4"));
+        assert_eq!(hash("M0 2L3 4"), hash("M-0 2L3 4"));
     }
 
     #[test]
