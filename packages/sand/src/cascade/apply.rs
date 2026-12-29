@@ -2394,6 +2394,13 @@ fn mark_component(
 }
 
 #[inline(never)]
+fn guard_is_closed(index: &[usize], on_stack: &[bool], cyclic: &[bool], guard: usize) -> bool {
+    let visited = index.get(guard).copied().unwrap_or(usize::MAX) != usize::MAX;
+    let open = on_stack.get(guard).copied().unwrap_or(false);
+    visited && !open && !cyclic.get(guard).copied().unwrap_or(false)
+}
+
+#[inline(never)]
 fn find_cyclic_components(edges: &[InlineVec<(usize, Option<usize>), 2>]) -> InlineVec<bool, 8> {
     let n = edges.len();
     let mut index = InlineVec::<usize, 8>::from_elem(usize::MAX, n);
@@ -2423,12 +2430,8 @@ fn find_cyclic_components(edges: &[InlineVec<(usize, Option<usize>), 2>]) -> Inl
                 let Some(&(w, guard)) = edges.get(v).and_then(|edge| edge.get(pos)) else {
                     continue;
                 };
-                if let Some(guard) = guard {
-                    let visited = index.get(guard).copied().unwrap_or(usize::MAX) != usize::MAX;
-                    let open = on_stack.get(guard).copied().unwrap_or(false);
-                    if visited && !open && !cyclic.get(guard).copied().unwrap_or(false) {
-                        continue;
-                    }
+                if guard.is_some_and(|guard| guard_is_closed(&index, &on_stack, &cyclic, guard)) {
+                    continue;
                 }
                 if w == v {
                     set_slot(&mut self_edge, v, true);

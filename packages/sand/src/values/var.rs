@@ -1030,6 +1030,16 @@ fn resolution_end(bytes: &[u8], start: usize) -> Option<usize> {
     resolution.then_some(j)
 }
 
+fn is_image_set_type(
+    frames: &InlineVec<(usize, UrlFunc, usize), 4>,
+    depth: usize,
+    raw_name: &str,
+) -> bool {
+    frames.last().is_some_and(|&(_, kind, entry_depth)| {
+        kind == UrlFunc::ImageSet && depth == entry_depth + 1
+    }) && unescape_css(raw_name).as_ref().eq_ignore_ascii_case("type")
+}
+
 /// True when a tainted span overlaps a URL function, URL string, or image-set resolution/type.
 fn spans_hit_url(text: &str, spans: &[(usize, usize)], _limits: &StyleLimits) -> bool {
     use crate::syntax::fast_scan::{scan_ident, starts_ident};
@@ -1088,13 +1098,11 @@ fn spans_hit_url(text: &str, spans: &[(usize, usize)], _limits: &StyleLimits) ->
                     continue;
                 }
                 None => {
-                    if frames.last().is_some_and(|&(_, kind, entry_depth)| {
-                        kind == UrlFunc::ImageSet && depth == entry_depth + 1
-                    }) && unescape_css(raw_name).as_ref().eq_ignore_ascii_case("type")
-                    {
-                        if overlaps(i, close) {
-                            return true;
-                        }
+                    let image_set_type = is_image_set_type(&frames, depth, raw_name);
+                    if image_set_type && overlaps(i, close) {
+                        return true;
+                    }
+                    if image_set_type {
                         i = close;
                         continue;
                     }

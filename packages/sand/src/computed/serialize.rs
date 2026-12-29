@@ -823,6 +823,19 @@ fn fmt_track(track: &TrackSize, _pool: &StylePool) -> String {
     }
 }
 
+fn fmt_expanded_repeat(out: &mut String, n: usize, sizes: &[TrackSize], pool: &StylePool) -> usize {
+    let unit: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
+    for _ in 0..n {
+        for part in &unit {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(part);
+        }
+    }
+    unit.len().saturating_mul(n)
+}
+
 #[inline(never)]
 fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
     let mut out = String::new();
@@ -845,16 +858,7 @@ fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
                     write_repeat(&mut out, &n.to_string(), sizes, pool);
                     tracks = MAX_EXPANDED_TRACKS;
                 } else {
-                    let unit: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
-                    for _ in 0..*n {
-                        for part in &unit {
-                            if !out.is_empty() {
-                                out.push(' ');
-                            }
-                            out.push_str(part);
-                        }
-                        tracks += unit.len();
-                    }
+                    tracks += fmt_expanded_repeat(&mut out, *n as usize, sizes, pool);
                 }
             }
             TrackListItem::Repeat(kind, sizes) => {
