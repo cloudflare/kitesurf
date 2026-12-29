@@ -6,9 +6,12 @@
 
 use crate::cascade::apply::longhand_accepts;
 use crate::computed::serialize::{fmt_num, fmt_px};
+use crate::computed::shadows_transforms::parse_transform_list;
 use crate::dom::{DomView, NamespaceId, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::{expand_shorthand, lookup_property, PropertyId, ShorthandId};
+use crate::syntax::tokenizer::with_tokens;
+use crate::syntax::{Token, TokenKind};
 use std::cmp::Ordering;
 use PropertyId::*;
 
@@ -1061,137 +1064,92 @@ fn push_svg_transform(raw: &str, out: &mut Hints) {
 
 /// Convert an SVG transform attribute value into a CSS transform list.
 fn svg_transform_value(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut i = 0;
+    if raw.contains("/*") {
+        return None;
+    }
+    let limits = StyleLimits::default();
+    let out = with_tokens(raw, &limits, |tokens| svg_transform_tokens(raw, tokens))?;
+    parse_transform_list(&out, &crate::values::calc::EvalContext::default(), &limits)?;
+    Some(out)
+}
+
+fn svg_transform_tokens(raw: &str, tokens: &[Token]) -> Option<String> {
     let mut out = String::new();
     let mut first = true;
-    loop {
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b',' {
-            if first {
-                return None;
+    let mut after_comma = false;
+    let mut i = 0;
+    while let Some(&token) = tokens.get(i) {
+        i += 1;
+        let name = match token.kind {
+            TokenKind::Whitespace => continue,
+            TokenKind::Eof => break,
+            TokenKind::Comma => {
+                if first || after_comma {
+                    return None;
+                }
+                after_comma = true;
+                continue;
             }
-            i += 1;
-            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            TokenKind::Function => token.span.slice(raw).strip_suffix('(')?,
+            TokenKind::Ident => {
+                while matches!(
+                    tokens.get(i).map(|token| token.kind),
+                    Some(TokenKind::Whitespace)
+                ) {
+                    i += 1;
+                }
+                if tokens.get(i).map(|token| token.kind) != Some(TokenKind::LParen) {
+                    return None;
+                }
                 i += 1;
+                token.span.slice(raw)
             }
-            if i >= bytes.len() || bytes[i] == b',' {
-                return None;
-            }
-        }
-        let start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-            i += 1;
-        }
-        let name = raw.get(start..i)?;
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b'(') {
+            _ => return None,
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_alphabetic()) {
             return None;
         }
-        i += 1;
-        let args_start = i;
-        while bytes.get(i).is_some_and(|&byte| byte != b')') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return None;
-        }
-        let args = raw.get(args_start..i)?;
-        i += 1;
-        let numbers = svg_numbers(args)?;
+        let numbers = svg_numbers(raw, tokens, &mut i)?;
         let text = svg_transform_function(name, &numbers)?;
         if !first {
             out.push(' ');
         }
         out.push_str(&text);
         first = false;
+        after_comma = false;
     }
-    (!first).then_some(out)
-}
-
-fn svg_numbers(args: &str) -> Option<Vec<f32>> {
-    let bytes = args.as_bytes();
-    let mut i = 0;
-    let mut out = Vec::new();
-    loop {
-        let mut spaced = false;
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            spaced = true;
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b',' {
-            if out.is_empty() {
-                return None;
-            }
-            i += 1;
-            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            if i >= bytes.len() || bytes[i] == b',' {
-                return None;
-            }
-        } else if !out.is_empty() && !spaced && !matches!(bytes[i], b'+' | b'-' | b'.') {
-            return None;
-        }
-        let end = scan_svg_number(bytes, i)?;
-        let value = crate::ascii::parse_css_f32(&args[i..end])?;
-        if !value.is_finite() {
-            return None;
-        }
-        out.push(value);
-        i = end;
+    if first || after_comma {
+        return None;
     }
     Some(out)
 }
 
-fn scan_svg_number(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    if matches!(bytes.get(i), Some(b'+' | b'-')) {
-        i += 1;
-    }
-    let mut digits = 0;
-    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-        digits += 1;
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'.') {
-        i += 1;
-        let fraction = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == fraction {
-            return None;
-        }
-        digits += 1;
-    }
-    if digits == 0 {
-        return None;
-    }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(bytes.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        let exponent = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == exponent {
-            return None;
+fn svg_numbers(raw: &str, tokens: &[Token], i: &mut usize) -> Option<Vec<f32>> {
+    let mut out = Vec::new();
+    let mut after_comma = false;
+    loop {
+        let token = *tokens.get(*i)?;
+        *i += 1;
+        match token.kind {
+            TokenKind::Whitespace => {}
+            TokenKind::Comma => {
+                if out.is_empty() || after_comma {
+                    return None;
+                }
+                after_comma = true;
+            }
+            TokenKind::Number { .. } => {
+                let value = crate::ascii::parse_css_f32(token.span.slice(raw))?;
+                if !value.is_finite() {
+                    return None;
+                }
+                out.push(value);
+                after_comma = false;
+            }
+            TokenKind::RParen if !after_comma => return Some(out),
+            _ => return None,
         }
     }
-    Some(i)
 }
 
 fn svg_list(numbers: &[f32], suffix: &str) -> String {
@@ -1208,18 +1166,13 @@ fn svg_list(numbers: &[f32], suffix: &str) -> String {
 
 fn svg_transform_function(name: &str, numbers: &[f32]) -> Option<String> {
     Some(match name {
-        "matrix" if numbers.len() == 6 => format!("matrix({})", svg_list(numbers, "")),
-        "translate" if (1..=2).contains(&numbers.len()) => {
-            format!("translate({})", svg_list(numbers, "px"))
-        }
-        "scale" if (1..=2).contains(&numbers.len()) => {
-            format!("scale({})", svg_list(numbers, ""))
-        }
-        "rotate" if numbers.len() == 1 => format!("rotate({}deg)", fmt_num(numbers[0])),
+        "matrix" => format!("matrix({})", svg_list(numbers, "")),
+        "translate" => format!("translate({})", svg_list(numbers, "px")),
+        "scale" => format!("scale({})", svg_list(numbers, "")),
         "rotate" if numbers.len() == 3 => {
             let (angle, cx, cy) = (numbers[0], numbers[1], numbers[2]);
             if cx == 0.0 && cy == 0.0 {
-                return svg_transform_function(name, &numbers[..1]);
+                return Some(format!("rotate({}deg)", fmt_num(angle)));
             }
             format!(
                 "translate({}, {}) rotate({}deg) translate({}, {})",
@@ -1230,8 +1183,9 @@ fn svg_transform_function(name: &str, numbers: &[f32]) -> Option<String> {
                 fmt_px(-cy)
             )
         }
-        "skewX" if numbers.len() == 1 => format!("skewX({}deg)", fmt_num(numbers[0])),
-        "skewY" if numbers.len() == 1 => format!("skewY({}deg)", fmt_num(numbers[0])),
+        "rotate" => format!("rotate({})", svg_list(numbers, "deg")),
+        "skewX" => format!("skewX({})", svg_list(numbers, "deg")),
+        "skewY" => format!("skewY({})", svg_list(numbers, "deg")),
         _ => return None,
     })
 }
@@ -1720,6 +1674,14 @@ mod tests {
                 "transform",
                 "scale(2)skewX(10)",
                 "scale(2) skewX(10deg)",
+            ),
+            ("g", "transform", "translate(10, 0)", "translate(10px, 0px)"),
+            ("g", "transform", "scale(2,2)", "scale(2, 2)"),
+            (
+                "g",
+                "transform",
+                "translate (10 20)",
+                "translate(10px, 20px)",
             ),
             ("g", "transform", "translate(10px,20px)", ""),
             ("g", "transform", "translate(10 20 30)", ""),
