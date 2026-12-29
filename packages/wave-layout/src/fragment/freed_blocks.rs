@@ -8,6 +8,7 @@ use wave_dom::{Document, NodeId};
 
 use super::{Fragment, FragmentId, FragmentPayload, FragmentTree, FreedBlock, LayoutCache, SlotKind};
 use crate::context::ConstraintSpace;
+use crate::fc::text_sizes::InlineSize;
 use crate::{BoxId, DenseBits};
 
 impl FragmentTree {
@@ -31,6 +32,49 @@ impl FragmentTree {
 
     pub(crate) fn freed_block(&self, id: FragmentId) -> Option<&FreedBlock> {
         self.freed_blocks.get(&id)
+    }
+
+    /// Take the recorded inline sizes of a freed block, leaving an empty list.
+    pub(crate) fn take_freed_inline_sizes(&mut self, id: FragmentId) -> Box<[InlineSize]> {
+        self.freed_blocks
+            .get_mut(&id)
+            .map_or_else(Box::default, |record| {
+                std::mem::take(&mut record.inline_sizes)
+            })
+    }
+
+    /// Put the recorded inline sizes of a freed block back, so it keeps them when freed again.
+    pub(crate) fn put_freed_inline_sizes(&mut self, id: FragmentId, sizes: Box<[InlineSize]>) {
+        if let Some(record) = self.freed_blocks.get_mut(&id) {
+            record.inline_sizes = sizes;
+        }
+    }
+
+    /// The sizes of an inline root that needs no shaping to be laid out again.
+    pub(crate) fn inline_size_of(&self, id: FragmentId) -> Option<InlineSize> {
+        let fragment = *self.get(id)?;
+        if fragment.is_freed_block() || fragment.node_id.is_none() || fragment.first_child.is_some()
+        {
+            return None;
+        }
+        let FragmentPayload::EvictedInline { line_count } = fragment.payload() else {
+            return None;
+        };
+        if fragment.is_sliced()
+            || fragment.ink_overflow(self) != fragment.border_local()
+            || fragment.scroll_overflow(self) != fragment.border_size()
+            || self.partial_lines.contains_key(&id)
+            || self.evicted_lines.contains_key(&id)
+        {
+            return None;
+        }
+        Some(InlineSize {
+            box_id: fragment.box_id,
+            line_count,
+            height: fragment.border_rect.height,
+            first_baseline: fragment.first_baseline().unwrap_or(f32::NAN),
+            last_baseline: fragment.last_baseline().unwrap_or(f32::NAN),
+        })
     }
 
     pub(crate) fn remove_freed_block(&mut self, id: FragmentId) {
@@ -81,6 +125,7 @@ impl FragmentTree {
             }
         }
         self.stand_in_marks = marks;
+        let inline_sizes = crate::fc::text_sizes::collect(self, freed);
         let record = FreedBlock {
             space: self.spaces.share_without_place(space),
             offset: space.fragmentainer_offset,
@@ -89,6 +134,7 @@ impl FragmentTree {
             first_baseline: block_fragment.first_baseline(),
             last_baseline: block_fragment.last_baseline(),
             child_count: freed.len(),
+            inline_sizes,
         };
         let has_transforms = !self.transforms.is_empty();
         let has_split_blocks = !self.split_blocks.is_empty();

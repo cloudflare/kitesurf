@@ -27,6 +27,7 @@ pub mod ruby;
 mod split_inline;
 pub mod table;
 pub(crate) mod text_box;
+pub(crate) mod text_sizes;
 pub(crate) mod waiting;
 
 use wave_dom::Document;
@@ -120,6 +121,8 @@ pub struct LayoutCtx<'a> {
     /// Whether the measurement being taken read a size of its space. Sticky until the caller
     /// saves and clears it.
     pub(crate) reads_room: bool,
+    /// The inline roots of the freed block being laid out, sorted by box id.
+    pub(crate) text_sizes: Box<[text_sizes::InlineSize]>,
 }
 
 /// Whether too little stack is left to lay out one more level of boxes. The linker puts the stack
@@ -219,6 +222,7 @@ impl<'a> LayoutCtx<'a> {
             ignored_column_fill: false,
             table_columns: rustc_hash::FxHashMap::default(),
             reads_room: false,
+            text_sizes: Box::default(),
         }
     }
 

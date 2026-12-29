@@ -1173,6 +1173,7 @@ pub(crate) struct FreedBlock {
     pub(crate) first_baseline: Option<f32>,
     pub(crate) last_baseline: Option<f32>,
     pub(crate) child_count: usize,
+    pub(crate) inline_sizes: Box<[crate::fc::text_sizes::InlineSize]>,
 }
 
 /// The latest record of cold data for one hash of it. Its owner may still change it, until another

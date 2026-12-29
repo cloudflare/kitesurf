@@ -3127,6 +3127,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         block: FragmentId,
     ) -> bool {
+        let mut sizes = self.fragments.take_freed_inline_sizes(block);
         let Some(record) = self.fragments.freed_block(block).cloned() else {
             return false;
         };
@@ -3154,9 +3155,10 @@ impl LayoutEngine {
         let band = space.keep_inline_band;
         space.keep_inline_band = (band.0.min(abs_y - reach), band.1.max(abs_y + reach));
         let before = self.fragments.mark();
-        let (new_id, is_complete) = self.lay_out_alone(doc, text, box_id, &space);
+        let (new_id, is_complete) = self.lay_out_with_sizes(doc, text, box_id, &space, &mut sizes);
         if !is_complete || self.fragments.get(new_id).is_none() {
             self.fragments.rollback(before);
+            self.fragments.put_freed_inline_sizes(block, sizes);
             return false;
         }
         debug_assert_eq!(
@@ -3173,6 +3175,7 @@ impl LayoutEngine {
             self.fragments.get(new_id).and_then(Fragment::last_baseline),
             record.last_baseline
         );
+        self.fragments.put_freed_inline_sizes(block, sizes);
         self.fragments.remove_freed_block(block);
         self.fragments.replace_fragment_content(block, new_id);
         self.fragments
@@ -3321,9 +3324,23 @@ impl LayoutEngine {
         id: BoxId,
         space: &ConstraintSpace,
     ) -> (FragmentId, bool) {
+        self.lay_out_with_sizes(doc, text, id, space, &mut Box::default())
+    }
+
+    /// `lay_out_alone` for a freed block that recorded the `sizes` of its texts.
+    fn lay_out_with_sizes(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        id: BoxId,
+        space: &ConstraintSpace,
+        sizes: &mut Box<[fc::text_sizes::InlineSize]>,
+    ) -> (FragmentId, bool) {
         self.rerun(doc, text, |ctx| {
+            ctx.text_sizes = std::mem::take(sizes);
             let mut exclusions = ExclusionSpace::new();
             let fragment = ctx.layout_child(id, space, &mut exclusions);
+            *sizes = std::mem::take(&mut ctx.text_sizes);
             let is_complete = ctx.oof_candidates.is_empty() && exclusions.is_empty();
             (fragment, is_complete)
         })
