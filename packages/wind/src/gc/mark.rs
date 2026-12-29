@@ -294,7 +294,7 @@ fn hold_open_cells(heap: &Heap, work: &mut Work) {
 
 // Keeps the active work list at a constant static address below Wasm minimum memory so
 // TurboFan omits bounds checks on work-stack header traffic during marking.
-thread_local! {
+crate::platform::wind_local! {
     static MARK_WORK: RefCell<Work> = const { RefCell::new(Work::new()) };
 }
 

@@ -173,7 +173,7 @@ impl Steps {
     }
 }
 
-thread_local! {
+crate::platform::wind_local! {
     static MATCH_SCRATCH: Cell<Option<Box<regress::MatchScratch>>> = const { Cell::new(None) };
     /// Literals without errors. The same code is often parsed again, when a function is called
     /// for the first time or a script runs twice, and checking a pattern is slow.

@@ -8,67 +8,14 @@ use crate::value::ChunkId;
 const LEN: usize = 1024;
 const MASK: usize = LEN - 1;
 
-#[cfg(target_pointer_width = "32")]
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct PairPtr(u64);
-
-#[cfg(target_pointer_width = "32")]
-impl PairPtr {
-    pub(crate) const EMPTY: Self = Self(0);
-
-    #[inline(always)]
-    pub(crate) const fn new(lo: usize, hi: usize) -> Self {
-        Self((lo as u64) | ((hi as u64) << 32))
-    }
-
-    #[inline(always)]
-    pub(crate) const fn lo(self) -> usize {
-        self.0 as u32 as usize
-    }
-
-    #[inline(always)]
-    pub(crate) const fn hi(self) -> usize {
-        (self.0 >> 32) as u32 as usize
-    }
-}
-
-#[cfg(not(target_pointer_width = "32"))]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct PairPtr {
-    lo: usize,
-    hi: usize,
-}
-
-#[cfg(not(target_pointer_width = "32"))]
-impl PairPtr {
-    pub(crate) const EMPTY: Self = Self { lo: 0, hi: 0 };
-
-    #[inline(always)]
-    pub(crate) const fn new(lo: usize, hi: usize) -> Self {
-        Self { lo, hi }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn lo(self) -> usize {
-        self.lo
-    }
-
-    #[inline(always)]
-    pub(crate) const fn hi(self) -> usize {
-        self.hi
-    }
-}
+pub(crate) use crate::platform::PairPtr;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct CallEntry {
     pub(super) key: u64,
     pub(super) entry: Entry,
-    body_code: PairPtr,
-    #[cfg(target_pointer_width = "32")]
-    _pad: u64,
+    body_code: crate::platform::PaddedPairPtr,
 }
 
 const _: () = assert!(core::mem::size_of::<CallEntry>() == 32);
@@ -77,9 +24,7 @@ impl CallEntry {
     const EMPTY: Self = Self {
         key: 0,
         entry: Entry::from_raw(0),
-        body_code: PairPtr::EMPTY,
-        #[cfg(target_pointer_width = "32")]
-        _pad: 0,
+        body_code: crate::platform::PaddedPairPtr::EMPTY,
     };
 
     #[inline(always)]
@@ -182,12 +127,10 @@ fn fill(
     let filled = CallEntry {
         key,
         entry,
-        body_code: PairPtr::new(
+        body_code: crate::platform::PaddedPairPtr::new(
             core::ptr::from_ref(body).expose_provenance(),
             body.code.as_ptr().expose_provenance(),
         ),
-        #[cfg(target_pointer_width = "32")]
-        _pad: 0,
     };
     let entries = cache
         .entries

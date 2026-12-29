@@ -743,7 +743,7 @@ fn growing_a_heap_copies_little_of_it_and_never_adds_much_at_once() {
     ] {
         let (mut len, mut times, mut sum) = (page, 0, 0);
         while len < goal_kb * KB {
-            let added = growth(len, page);
+            let added = crate::platform::top_block_growth(len, page);
             assert!(added >= page && added <= 2 * MB, "{len}");
             times += 1;
             sum += len;
@@ -755,10 +755,15 @@ fn growing_a_heap_copies_little_of_it_and_never_adds_much_at_once() {
             "{goal_kb}"
         );
     }
+    assert_eq!(crate::platform::top_block_growth(0, page), page);
+    assert_eq!(crate::platform::top_block_growth(128 * KB, page), 128 * KB);
+    assert_eq!(crate::platform::top_block_growth(256 * KB, page), 128 * KB);
+    assert_eq!(crate::platform::top_block_growth(16 * MB, page), 2 * MB);
+    assert_eq!(crate::platform::top_block_growth(page, 4 * MB), 4 * MB);
     assert_eq!(growth(0, page), page);
     assert_eq!(growth(128 * KB, page), 128 * KB);
-    assert_eq!(growth(256 * KB, page), 128 * KB);
-    assert_eq!(growth(16 * MB, page), 2 * MB);
+    assert_eq!(growth(256 * KB, page), 256 * KB);
+    assert_eq!(growth(16 * MB, page), 16 * MB);
     assert_eq!(growth(page, 4 * MB), 4 * MB);
 }
 

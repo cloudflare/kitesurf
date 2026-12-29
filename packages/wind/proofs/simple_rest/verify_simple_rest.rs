@@ -7,7 +7,7 @@
 
 #[path = "../support.rs"]
 mod support;
-pub(crate) use support::{atom, builtins, heap, parser, shape, small_map, vm};
+pub(crate) use support::{atom, builtins, parser, platform, shape, small_map, vm};
 
 #[path = "../../src/error.rs"]
 pub mod error;

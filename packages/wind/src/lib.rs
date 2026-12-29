@@ -29,6 +29,7 @@ pub mod module;
 pub mod names;
 pub(crate) mod nesting;
 pub mod parser;
+pub(crate) mod platform;
 pub mod realm;
 pub mod shape;
 mod small_map;

@@ -474,8 +474,7 @@ pub struct BigInt {
     sign: Sign,
     mag: BigUint,
 }
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<BigInt>>() == 16);
+const _: () = crate::platform::assert_size_32::<Option<BigInt>>(16);
 
 impl BigInt {
     pub const ZERO: BigInt = BigInt {

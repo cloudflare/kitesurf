@@ -980,7 +980,7 @@ impl Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        room::clear_cell_table_hint_if(core::mem::replace(&mut self.cell_table_ptr, 0));
+        crate::platform::release_cell_table(&mut self.cell_table_ptr);
     }
 }
 

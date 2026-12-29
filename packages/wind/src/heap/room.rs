@@ -6,82 +6,21 @@
 //! Kept apart from `heap.rs` so the heap module stays within its line budget.
 
 use super::trim::for_arenas;
-use super::{ElementsKind, GRANULE_BYTES, Heap, PAGE_GRANULES, UpvalueCell};
+use super::{ElementsKind, GRANULE_BYTES, Heap, UpvalueCell};
 use crate::string::{BUFFER_PARENT, JsStringData, StringArena, Text, TextView, VIEW_CACHED_LEN};
 use crate::value::{ElementsId, ObjectId, StringId, UpvalId, Value};
 
-/// Minimum growth step once the cell slab reaches twice this size (256 KiB), keeping small
-/// programs from doubling to 2 MiB when they only need a few pages above 1 MiB.
-const MIN_STEP_GRANULES: usize = 128 * 1024 / GRANULE_BYTES;
-/// The slab grows by an eighth of its length up to 2 MiB. Small steps limit unused tail
-/// room while the allocator extends the slab in place at the top of Wasm linear memory.
-const MAX_GROWTH_GRANULES: usize = 2 * 1024 * 1024 / GRANULE_BYTES;
-/// The base address of the cell table, or zero before its first growth. The allocator uses
-/// this hint to keep the table at the top of Wasm linear memory.
-pub static CELL_TABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-/// True once an embedder allocator queries the top-block hooks. Allocators without top-block
-/// support (such as dlmalloc) must skip room-request reallocs and use doubling growth instead.
-static TOP_TABLE_ALLOCATOR: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-/// Returns the cell table's last known base address, or zero before its first growth,
-/// for the Wasm allocator to recognize the block that stays at the top of memory.
-pub fn cell_table_hint() -> usize {
-    TOP_TABLE_ALLOCATOR.store(true, core::sync::atomic::Ordering::Relaxed);
-    CELL_TABLE.load(core::sync::atomic::Ordering::Relaxed)
-}
-/// Clears the cell-table hint when the table is released so a reused address is not mistaken
-/// for a new cell table by the Wasm allocator.
-pub fn clear_cell_table_hint() {
-    CELL_TABLE.store(0, core::sync::atomic::Ordering::Release);
-}
-/// Clears `CELL_TABLE` only if it still equals `expected_ptr`, preventing a secondary `Heap`
-/// drop from clearing another live `Heap`'s top-block hint.
-pub fn clear_cell_table_hint_if(expected_ptr: usize) -> bool {
-    use core::sync::atomic::Ordering::{AcqRel, Acquire};
-    expected_ptr != 0
-        && CELL_TABLE
-            .compare_exchange(expected_ptr, 0, AcqRel, Acquire)
-            .is_ok()
-}
-/// Claims or updates `CELL_TABLE` via CAS from `prev_ptr` (or `0`) without clobbering another
-/// live heap's cell-table hint.
-pub(crate) fn claim_cell_table_hint(prev_ptr: usize, new_ptr: usize) -> bool {
-    use core::sync::atomic::Ordering::{AcqRel, Acquire};
-    new_ptr != 0
-        && ((prev_ptr != 0
-            && CELL_TABLE
-                .compare_exchange(prev_ptr, new_ptr, AcqRel, Acquire)
-                .is_ok())
-            || CELL_TABLE
-                .compare_exchange(0, new_ptr, AcqRel, Acquire)
-                .is_ok())
-}
-static ROOM_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static ROOM_OLD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static ROOM_NEW: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-/// Returns and clears the pending `(ptr, old_bytes, new_bytes)` room request for an upcoming
-/// arena growth so the Wasm allocator can slide the cell table up only when needed.
-pub fn take_room_request() -> Option<(usize, usize, usize)> {
-    TOP_TABLE_ALLOCATOR.store(true, core::sync::atomic::Ordering::Relaxed);
-    let new_bytes = ROOM_NEW.swap(0, core::sync::atomic::Ordering::Relaxed);
-    if new_bytes == 0 {
-        return None;
-    }
-    let ptr = ROOM_PTR.load(core::sync::atomic::Ordering::Relaxed);
-    let old_bytes = ROOM_OLD.load(core::sync::atomic::Ordering::Relaxed);
-    Some((ptr, old_bytes, new_bytes))
-}
-/// Records a pending `(ptr, old_bytes, new_bytes)` room request for allocator tests.
-/// Production callers go through `Heap::make_room_below_table` on Wasm instead.
-pub fn set_room_request(ptr: usize, old_bytes: usize, new_bytes: usize) {
-    let ord = core::sync::atomic::Ordering::Relaxed;
-    ROOM_PTR.store(ptr, ord);
-    ROOM_OLD.store(old_bytes, ord);
-    ROOM_NEW.store(new_bytes, ord);
-}
+#[cfg(test)]
+pub(crate) use crate::platform::claim_cell_table_hint;
+#[cfg(all(test, not(feature = "gc_zeal")))]
+pub(crate) use crate::platform::set_force_move_cells;
+pub use crate::platform::{
+    CELL_TABLE, cell_table_hint, clear_cell_table_hint, clear_cell_table_hint_if, set_room_request,
+    take_room_request,
+};
 
 type ZeroedBytesAlloc = fn(usize) -> Option<Vec<u8>>;
-static ZEROED_BYTES: std::sync::OnceLock<ZeroedBytesAlloc> = std::sync::OnceLock::new();
+static ZEROED_BYTES: crate::platform::OnceSlot<ZeroedBytesAlloc> = crate::platform::OnceSlot::new();
 
 /// Registers the embedder's fallible zeroed `Vec<u8>` allocator for `ArrayBuffer` backing
 /// stores so Wasm builds route through `alloc_zeroed` without aborting on OOM.
@@ -101,74 +40,14 @@ pub(crate) fn try_alloc_zeroed_bytes(len: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
-thread_local! {
-    static FORCE_MOVE_CELLS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
-#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
-pub(crate) fn set_force_move_cells(enabled: bool) {
-    FORCE_MOVE_CELLS.with(|flag| flag.set(enabled));
-}
-
+#[inline(always)]
 fn make_room_in_cells(
     cells: &mut Vec<[u64; 2]>,
     cell_table_ptr: &mut usize,
     last_room_request: &mut (usize, usize),
     req: Option<(usize, usize, usize)>,
 ) {
-    #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
-    {
-        if let Some((ptr, _, new_bytes)) = req
-            && FORCE_MOVE_CELLS.with(core::cell::Cell::get)
-            && *last_room_request != (ptr, new_bytes)
-        {
-            *last_room_request = (ptr, new_bytes);
-            let mut moved = Vec::with_capacity(cells.capacity() + PAGE_GRANULES as usize);
-            moved.extend_from_slice(cells);
-            *cells = moved;
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (cells, cell_table_ptr, last_room_request, req);
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        if !TOP_TABLE_ALLOCATOR.load(core::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let Some((ptr, old_bytes, new_bytes)) = req else {
-            return;
-        };
-        if *last_room_request == (ptr, new_bytes) {
-            return;
-        }
-        let cap = cells.capacity();
-        if cap * GRANULE_BYTES < 256 * 1024 {
-            return;
-        }
-        let before = cells.as_ptr() as usize;
-        if !claim_cell_table_hint(*cell_table_ptr, before) {
-            return;
-        }
-        *cell_table_ptr = before;
-        *last_room_request = (ptr, new_bytes);
-        let ord = core::sync::atomic::Ordering::Relaxed;
-        ROOM_PTR.store(ptr & !1, ord);
-        ROOM_OLD.store(old_bytes, ord);
-        ROOM_NEW.store(new_bytes, ord);
-        if cap > cells.len() {
-            cells.shrink_to(cap - 1);
-        } else {
-            cells.reserve_exact(PAGE_GRANULES as usize);
-        }
-        ROOM_NEW.store(0, ord);
-        let after = cells.as_ptr() as usize;
-        if claim_cell_table_hint(*cell_table_ptr, after) {
-            *cell_table_ptr = after;
-        }
-    }
+    crate::platform::make_room_in_cells(cells, cell_table_ptr, last_room_request, req);
 }
 
 #[cold]
@@ -192,20 +71,9 @@ fn ensure_growth_room_parts(
     );
 }
 
-/// Doubles small slabs up to 256 KiB (and any slab without a top-block allocator), then adds
-/// a page-aligned eighth clamped to 128 KiB..2 MiB while growing in place at top of memory.
+#[inline(always)]
 pub(super) fn growth(len: usize, additional: usize) -> usize {
-    let step = if len < 2 * MIN_STEP_GRANULES
-        || (cfg!(target_arch = "wasm32")
-            && !TOP_TABLE_ALLOCATOR.load(core::sync::atomic::Ordering::Relaxed))
-    {
-        len
-    } else {
-        (len / 8)
-            .clamp(MIN_STEP_GRANULES, MAX_GROWTH_GRANULES)
-            .next_multiple_of(PAGE_GRANULES as usize)
-    };
-    step.max(additional)
+    crate::platform::cell_table_growth(len, additional)
 }
 
 const LARGE_ROOM_MIN: usize = 128 * 1024;
@@ -463,10 +331,9 @@ fn grow_kind(
 }
 
 impl Heap {
+    #[inline(always)]
     fn publish_cell_table(&mut self, ptr: usize) {
-        if claim_cell_table_hint(self.cell_table_ptr, ptr) {
-            self.cell_table_ptr = ptr;
-        }
+        crate::platform::publish_cell_table(&mut self.cell_table_ptr, ptr);
     }
 
     pub(super) fn reserve_granules(&mut self, additional: usize) {
@@ -956,7 +823,7 @@ impl Heap {
         Some(true)
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
+    #[cfg(all(test, not(feature = "gc_zeal")))]
     pub(crate) fn reset_room_request(&mut self) {
         self.last_room_request = (0, 0);
     }

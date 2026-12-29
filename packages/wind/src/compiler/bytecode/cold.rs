@@ -30,8 +30,7 @@ pub(crate) struct ChunkCold {
     pub(crate) body_start: u32,
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<ChunkCold>() == 60);
+const _: () = crate::platform::assert_size_32::<ChunkCold>(60);
 
 impl ChunkCold {
     pub(crate) fn is_empty(&self) -> bool {

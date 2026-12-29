@@ -38,7 +38,6 @@ use crate::SmallMap;
 use crate::vm::{Vm, get_property};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
 type Res<T> = Result<T, JsError>;
 
 pub(super) const HOST_STRIDE: u32 = 1 << 16;
@@ -75,23 +74,22 @@ impl HostPool {
     }
 }
 /// Tracks which handle ranges live runtimes own, so ranges never overlap and are reused.
-pub(super) static HOST_POOL: Mutex<HostPool> = Mutex::new(HostPool {
-    free: Vec::new(),
-    next: 0,
-});
+pub(super) static HOST_POOL: crate::platform::SharedSlot<HostPool> =
+    crate::platform::SharedSlot::new(HostPool {
+        free: Vec::new(),
+        next: 0,
+    });
 
 fn alloc_host_base() -> Res<u32> {
-    let mut pool = HOST_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = pool
-        .alloc()
+    let slot = HOST_POOL
+        .with_mut(HostPool::alloc)
         .ok_or_else(|| internal("module host range pool exhausted"))?;
     Ok((slot * HOST_STRIDE) | HOST_HANDLE_BIT)
 }
 
 fn free_host_base(base: u32) {
     let slot = (base & !HOST_HANDLE_BIT) / HOST_STRIDE;
-    let mut pool = HOST_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.free.push(slot);
+    HOST_POOL.with_mut(|pool| pool.free.push(slot));
 }
 
 pub(super) fn deferred_helper_id(helpers: &[ModuleId], base: u32, raw: u32) -> Option<ModuleId> {

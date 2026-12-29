@@ -130,54 +130,26 @@ impl Default for CallFrameCold {
     }
 }
 
-/// Pointer pair (`upvals`, `body`) packed into one `u64` on 32-bit targets so `Resume::at_regs`
-/// loads both with one `i64.load` and frame pushes write both with one `i64.store`.
-#[cfg(target_pointer_width = "32")]
+/// Pointer pair (`upvals`, `body`) backed by `platform::PairPtr` so 32-bit
+/// targets move both pointers in one `i64` load or store during frame switches.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FramePtrs(u64);
+pub(crate) struct FramePtrs(crate::platform::PairPtr);
 
-#[cfg(target_pointer_width = "32")]
 impl FramePtrs {
     #[inline(always)]
     pub(crate) const fn new(upvals: usize, body: usize) -> Self {
-        Self((upvals as u64) | ((body as u64) << 32))
+        Self(crate::platform::PairPtr::new(upvals, body))
     }
 
     #[inline(always)]
     pub(crate) const fn upvals(self) -> usize {
-        self.0 as u32 as usize
+        self.0.lo()
     }
 
     #[inline(always)]
     pub(crate) const fn body(self) -> usize {
-        (self.0 >> 32) as u32 as usize
-    }
-}
-
-#[cfg(not(target_pointer_width = "32"))]
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FramePtrs {
-    upvals: usize,
-    body: usize,
-}
-
-#[cfg(not(target_pointer_width = "32"))]
-impl FramePtrs {
-    #[inline(always)]
-    pub(crate) const fn new(upvals: usize, body: usize) -> Self {
-        Self { upvals, body }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn upvals(self) -> usize {
-        self.upvals
-    }
-
-    #[inline(always)]
-    pub(crate) const fn body(self) -> usize {
-        self.body
+        self.0.hi()
     }
 }
 

@@ -29,7 +29,7 @@ const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
 
-thread_local! {
+crate::platform::wind_local! {
     static INSTALL_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 

@@ -86,8 +86,7 @@ pub struct ChunkBody {
     pub(crate) source_id: u16,
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<ChunkBody>() == 104);
+const _: () = crate::platform::assert_size_32::<ChunkBody>(104);
 
 impl ChunkBody {
     /// The entry in the lazy store that this stub stands for.

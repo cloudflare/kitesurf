@@ -53,7 +53,7 @@ fn format_args(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<S
 
 fn emit_line(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Value> {
     let line = format_args(vm, host, args)?;
-    println!("{line}");
+    host.console_write(&line);
     Ok(Value::UNDEFINED)
 }
 
@@ -129,5 +129,24 @@ mod tests {
             crate::eval_fresh(source).expect("console"),
             "true,0,[object Object]"
         );
+    }
+
+    #[test]
+    fn console_and_print_forward_lines_to_host_hook() {
+        struct CaptureHost(Vec<String>);
+        impl crate::host::HostHooks<crate::vm::Vm> for CaptureHost {
+            fn queues_microtasks(&self) -> bool {
+                false
+            }
+            fn console_write(&mut self, line: &str) {
+                self.0.push(line.to_owned());
+            }
+        }
+        let mut realm = crate::Realm::new().expect("realm");
+        let mut host = CaptureHost(Vec::new());
+        realm
+            .eval_value("console.log('a', 1); print('b', 2);", &mut host)
+            .expect("eval");
+        assert_eq!(host.0, vec!["a 1".to_owned(), "b 2".to_owned()]);
     }
 }

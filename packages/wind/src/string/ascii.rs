@@ -57,10 +57,9 @@ pub enum JsStringData {
     },
 }
 
-#[cfg(target_pointer_width = "32")]
 const _: () = {
-    assert!(size_of::<JsStringData>() == 16);
-    assert!(size_of::<Option<JsStringData>>() == 16);
+    crate::platform::assert_size_32::<JsStringData>(16);
+    crate::platform::assert_size_32::<Option<JsStringData>>(16);
 };
 
 impl JsStringData {

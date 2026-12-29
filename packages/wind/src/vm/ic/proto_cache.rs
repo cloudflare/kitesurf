@@ -89,8 +89,7 @@ pub(super) struct AccessorEntry {
     pub(super) trivial_data: u64,
     pub(super) target: Option<FastTarget>,
 }
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<AccessorEntry>() <= 64);
+const _: () = crate::platform::assert_size_32_le::<AccessorEntry>(64);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Found {

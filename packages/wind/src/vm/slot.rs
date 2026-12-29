@@ -18,7 +18,7 @@ use super::{RunStep, Vm};
 
 const _: () = assert!(core::mem::size_of::<Option<Vm>>() == core::mem::size_of::<Vm>());
 
-thread_local! {
+crate::platform::wind_local! {
     static SLOT: RefCell<Option<Vm>> = const { RefCell::new(None) };
     static ACTIVE_BODY: Cell<usize> = const { Cell::new(0) };
     static ACTIVE_CODE: Cell<usize> = const { Cell::new(0) };
@@ -166,20 +166,30 @@ pub(crate) use slot_dispatch;
 struct SwapGuard<'a> {
     caller: &'a mut Vm,
     slot: &'a mut Vm,
+    armed: bool,
 }
 
 impl<'a> SwapGuard<'a> {
     #[inline(always)]
     fn enter(caller: &'a mut Vm, slot: &'a mut Vm) -> Self {
         core::mem::swap(caller, slot);
-        Self { caller, slot }
+        Self {
+            caller,
+            slot,
+            armed: true,
+        }
+    }
+
+    #[inline(always)]
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for SwapGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if self.armed {
             self.slot.poison();
         }
         core::mem::swap(self.caller, self.slot);
@@ -293,8 +303,9 @@ fn with_slot_outer_dyn(vm: &mut Vm, body: &mut dyn FnMut(&mut Vm)) {
     SLOT.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             let slot_vm = guard.get_or_insert_with(empty_placeholder);
-            let lease = SwapGuard::enter(vm, slot_vm);
+            let mut lease = SwapGuard::enter(vm, slot_vm);
             body(lease.slot);
+            lease.disarm();
             return;
         }
         body(vm);
@@ -325,8 +336,10 @@ fn run_outer(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> RunStep {
     SLOT.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             let slot_vm = guard.get_or_insert_with(empty_placeholder);
-            let lease = SwapGuard::enter(vm, slot_vm);
-            return lease.slot.run_u32(host);
+            let mut lease = SwapGuard::enter(vm, slot_vm);
+            let step = lease.slot.run_u32(host);
+            lease.disarm();
+            return step;
         }
         vm.run_u32_slow(host)
     })

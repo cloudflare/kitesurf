@@ -209,7 +209,7 @@ impl ChunkArena {
     }
 
     pub(crate) fn return_ast_arena(&mut self, mut arena: AstArena) {
-        let hint = crate::heap::cell_table_hint();
+        let hint = crate::platform::cell_table_addr();
         if (hint == 0 || arena.addr() < hint) && arena.clear_for_reuse() {
             arena.shrink_if_large();
             let scratch = self.scratch.0.get_or_insert_with(Default::default);

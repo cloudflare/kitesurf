@@ -84,8 +84,7 @@ pub struct Chunk {
     pub(crate) storage: ChunkStorage,
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Chunk>() == 16);
+const _: () = crate::platform::assert_size_32::<Chunk>(16);
 
 /// Where the body of a generator starts after the code for its parameters, and the chunk with
 /// only that code, which the first call creates.

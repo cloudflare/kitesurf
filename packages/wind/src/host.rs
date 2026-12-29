@@ -410,6 +410,12 @@ pub trait HostHooks<V = ()> {
     fn random_f64(&mut self) -> f64 {
         next_default_random_f64()
     }
+
+    /// Writes one formatted line from `console.*` or global `print`.
+    /// Defaults to no output on wasm32 and stdout on generic hosts.
+    fn console_write(&mut self, line: &str) {
+        crate::platform::console_write_default(line);
+    }
     /// Whether `queue_microtask` may accept jobs. Hosts that always return `None`
     /// can return `false` so microtask draining skips the virtual call per enqueue.
     fn queues_microtasks(&self) -> bool {

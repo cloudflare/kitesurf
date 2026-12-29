@@ -95,8 +95,10 @@ pub mod small_map {
     }
 }
 
-pub mod heap {
-    pub(crate) fn cell_table_hint() -> usize {
+pub mod platform {
+    pub(crate) const fn assert_size_32<T>(_expected: usize) {}
+
+    pub(crate) fn cell_table_addr() -> usize {
         0
     }
 }

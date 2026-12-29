@@ -49,51 +49,29 @@ pub(crate) enum IterReturn {
     Object(Value),
 }
 
-/// `Option<Resume>` packed into one `u64` on wasm32 (`0` = `None`) so cold in-loop entry
-/// helpers return in a register instead of spilling through `__stack_pointer`.
-#[cfg(target_pointer_width = "32")]
+/// `Option<Resume>` backed by `platform::OptPtrPair` so 32-bit targets return
+/// one `u64` (`0` = `None`) in a register instead of spilling through the stack.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub(crate) struct PackedResume(u64);
+pub(crate) struct PackedResume(crate::platform::OptPtrPair<Value, u32>);
 
-#[cfg(target_pointer_width = "32")]
 impl PackedResume {
-    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const NONE: Self = Self(crate::platform::OptPtrPair::NONE);
 
     #[inline(always)]
     pub(crate) fn some(resume: Resume) -> Self {
-        let regs = resume.pin.regs.expose_provenance() as u32 as u64;
-        let pc = resume.pc.expose_provenance() as u32 as u64;
-        Self(regs | (pc << 32))
+        Self(crate::platform::OptPtrPair::some(
+            resume.pin.regs,
+            resume.pc,
+        ))
     }
 
     #[inline(always)]
     pub(crate) fn into_option(self) -> Option<Resume> {
-        (self.0 != 0).then(|| Resume {
-            pin: super::super::dispatch_cold::Pin {
-                regs: core::ptr::with_exposed_provenance_mut(self.0 as u32 as usize),
-            },
-            pc: core::ptr::with_exposed_provenance((self.0 >> 32) as u32 as usize),
+        self.0.into_option().map(|(regs, pc)| Resume {
+            pin: super::super::dispatch_cold::Pin { regs },
+            pc,
         })
-    }
-}
-
-#[cfg(not(target_pointer_width = "32"))]
-#[derive(Clone, Copy)]
-pub(crate) struct PackedResume(Option<Resume>);
-
-#[cfg(not(target_pointer_width = "32"))]
-impl PackedResume {
-    pub(crate) const NONE: Self = Self(None);
-
-    #[inline(always)]
-    pub(crate) const fn some(resume: Resume) -> Self {
-        Self(Some(resume))
-    }
-
-    #[inline(always)]
-    pub(crate) const fn into_option(self) -> Option<Resume> {
-        self.0
     }
 }
 

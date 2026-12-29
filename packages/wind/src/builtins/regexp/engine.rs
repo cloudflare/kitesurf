@@ -69,7 +69,7 @@ pub(super) enum GlobalMatches {
 
 static NEXT_STAMP: AtomicU32 = AtomicU32::new(1);
 
-thread_local! {
+crate::platform::wind_local! {
     static PATTERN_CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::default());
 }
 

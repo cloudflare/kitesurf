@@ -147,8 +147,7 @@ impl<E: Clone> Clone for OrderedTable<E> {
     }
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<OrderedTable<(Value, Value)>>>() == 32);
+const _: () = crate::platform::assert_size_32::<Option<OrderedTable<(Value, Value)>>>(32);
 
 impl<E: Entry> super::arena::BufferBytes for OrderedTable<E> {
     fn entries(&self) -> usize {

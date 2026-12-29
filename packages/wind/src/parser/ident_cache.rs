@@ -54,7 +54,7 @@ impl IdentCache {
 
 // Static BSS storage keeps per-parse intern caching out of `TalcHeap`, so parsing
 // never fragments or pins the main heap below the growing object cell table.
-thread_local! {
+crate::platform::wind_local! {
     static IDENT_CACHE: RefCell<IdentCache> = const { RefCell::new(IdentCache::new()) };
 }
 

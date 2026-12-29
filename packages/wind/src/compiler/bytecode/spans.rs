@@ -48,7 +48,7 @@ pub(crate) struct Checkpoint {
 
 impl SpanTable {
     pub(crate) fn pack_indexed(spans: &[Span]) -> (Self, Box<[Checkpoint]>) {
-        Self::pack_indexed_with_hint(spans, crate::heap::cell_table_hint())
+        Self::pack_indexed_with_hint(spans, crate::platform::cell_table_addr())
     }
 
     fn pack_indexed_with_hint(spans: &[Span], hint: usize) -> (Self, Box<[Checkpoint]>) {

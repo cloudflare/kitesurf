@@ -53,29 +53,7 @@ pub(super) fn scan_ascii_stop<const HIGH: bool>(bytes: &[u8]) -> usize {
     }
     offset
 }
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-#[rustfmt::skip]
-pub(super) fn short_ascii_clean(w0: u64, w1: u64, len: u8) -> bool {
-    use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, u8x16_lt, u8x16_splat, u64x2, v128_or};
-    let v = u64x2(w0, w1);
-    let bad = v128_or(
-        u8x16_lt(v, u8x16_splat(0x20)),
-        v128_or(i8x16_eq(v, u8x16_splat(b'"')), i8x16_eq(v, u8x16_splat(b'\\'))),
-    );
-    (u32::from(i8x16_bitmask(bad)) & ((1u32 << len) - 1)) == 0
-}
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-#[rustfmt::skip]
-pub(super) fn short_ascii_clean(w0: u64, w1: u64, len: u8) -> bool {
-    let pad = |w: u64, n: u8| -> u64 {
-        if n >= 8 { w } else { w | (0x2020_2020_2020_2020u64 << (u32::from(n) * 8)) }
-    };
-    let m0 = swar_stop::<false>(pad(w0, len));
-    let m1 = if len > 8 { swar_stop::<false>(pad(w1, len - 8)) } else { 0 };
-    (m0 | m1) == 0
-}
+pub(super) use crate::platform::short_ascii_clean;
 #[optimize(size)]
 #[rustfmt::skip]
 pub(super) fn scan_utf16_stop(units: &[u16]) -> usize {

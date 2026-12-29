@@ -412,7 +412,7 @@ impl core::fmt::Debug for ScratchSlot {
 
 impl Drop for super::Compiler<'_> {
     fn drop(&mut self) {
-        let hint = crate::heap::cell_table_hint();
+        let hint = crate::platform::cell_table_addr();
         while let Some(mut ctx) = self.funcs.pop() {
             self.buffers.take_back(&mut ctx);
             if self.spare_funcs.len() < SPARE_FUNCS_CAP
@@ -540,7 +540,7 @@ impl super::Compiler<'_> {
         let body = VerifiedChunkBody::verify_inner(body)?;
         debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
         let parent = f.parent;
-        let hint = crate::heap::cell_table_hint();
+        let hint = crate::platform::cell_table_addr();
         if self.spare_funcs.len() < SPARE_FUNCS_CAP
             && (hint == 0 || (&*f as *const FuncCtx as usize) < hint)
             && f.is_worth_keeping()

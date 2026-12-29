@@ -69,7 +69,7 @@ impl DateParts {
     }
 }
 
-thread_local! {
+crate::platform::wind_local! {
     static LAST_PARTS: Cell<DateParts> = const { Cell::new(DateParts::EPOCH) };
 }
 

@@ -7,9 +7,6 @@
 use core::hash::{BuildHasher, Hasher};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::hash_map::RandomState;
-use std::sync::OnceLock;
 
 const SECRET0: u64 = 0x2d35_8dcc_aa6c_78a5;
 const SECRET1: u64 = 0x8bb8_4b93_962e_acc9;
@@ -22,7 +19,7 @@ pub(crate) const U32_ODD_HALVES: u64 = ODD_HALVES;
 pub(crate) const STRING_HASH_DOMAIN: u64 = 0xa5a5_5a5a_3c6e_f372;
 
 static SEED: AtomicU64 = AtomicU64::new(0);
-static SEED_SOURCE: OnceLock<fn() -> u64> = OnceLock::new();
+static SEED_SOURCE: crate::platform::OnceSlot<fn() -> u64> = crate::platform::OnceSlot::new();
 
 #[cfg(test)]
 thread_local! {
@@ -40,18 +37,7 @@ fn init_seed() -> u64 {
     let raw = if let Some(&source) = SEED_SOURCE.get() {
         splitmix64(source() ^ SECRET0)
     } else {
-        #[cfg(target_arch = "wasm32")]
-        {
-            panic!(
-                "wind hash seed source not installed on wasm32: call wind::set_seed_source() before running JS"
-            );
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let a = RandomState::new().hash_one(SECRET0);
-            let b = RandomState::new().hash_one(SECRET1);
-            splitmix64(a ^ b.rotate_left(31))
-        }
+        crate::platform::default_hash_seed(SECRET0, SECRET1)
     };
     let non_zero = if raw == 0 { SECRET1 } else { raw };
     match SEED.compare_exchange(0, non_zero, Ordering::AcqRel, Ordering::Acquire) {
@@ -80,7 +66,7 @@ pub(crate) fn seed_reads_for_test() -> usize {
 }
 
 #[inline(always)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) const fn mum_wide(a: u64, b: u64) -> u64 {
     let prod = (a as u128).wrapping_mul(b as u128);
     (prod as u64) ^ ((prod >> 64) as u64)
@@ -88,7 +74,7 @@ pub(crate) const fn mum_wide(a: u64, b: u64) -> u64 {
 
 /// Wasm32-friendly fold using two 64-bit multiplies of swapped 32-bit halves (no `__multi3`).
 #[inline(always)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) const fn mum_32(a: u64, b: u64) -> u64 {
     let (lx, hx, ly, hy) = (a as u32 as u64, a >> 32, b as u32 as u64, b >> 32);
     lx.wrapping_mul(hy) ^ hx.wrapping_mul(ly).rotate_right(32)
@@ -96,14 +82,7 @@ pub(crate) const fn mum_32(a: u64, b: u64) -> u64 {
 
 #[inline(always)]
 pub(crate) const fn mum(a: u64, b: u64) -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        mum_32(a, b)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        mum_wide(a, b)
-    }
+    crate::platform::mum(a, b)
 }
 
 /// Stafford variant 13 SplitMix64 finalizer for key derivation and PRNG seeding.

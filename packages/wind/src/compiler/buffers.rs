@@ -136,7 +136,7 @@ impl BufferPool {
     }
 
     pub(crate) fn finish(&mut self, f: &mut FuncCtx) -> Finished {
-        let hint = crate::heap::cell_table_hint();
+        let hint = crate::platform::cell_table_addr();
         let code_bytes = f.code.capacity().saturating_mul(size_of::<u32>());
         let span_bytes = f.spans.runs_capacity();
         let ic_bytes = f.ic_atoms.capacity().saturating_mul(size_of::<Atom>());

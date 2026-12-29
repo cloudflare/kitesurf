@@ -7,8 +7,6 @@ use smallvec::SmallVec;
 const DIGITS2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 use super::stringify::{DirectResult, FastError, write_escaped};
 use super::{Ctx, short_ascii_clean};
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-use super::find_json_special_ascii;
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::string::{
     MAX_STRING_UNITS, StringArena, copy_slice_no_bulk, copy_up_to_8, invalid_string_length,
@@ -209,22 +207,6 @@ impl JsonBuf {
             return;
         }
         self.push_bytes_slow(bytes);
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    pub(super) fn push_quoted_ascii(&mut self, bytes: &[u8]) {
-        debug_assert!(bytes.is_ascii());
-        let start = self.pos;
-        let end = start.saturating_add(bytes.len() + 2);
-        if let Some(dst) = self.cur.get_mut(start..end) {
-            dst[0] = b'"';
-            copy_ascii_inline(&mut dst[1..1 + bytes.len()], bytes);
-            dst[1 + bytes.len()] = b'"';
-            self.pos = end;
-            return;
-        }
-        self.push_quoted_ascii_slow(bytes);
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -823,61 +805,23 @@ pub(super) fn write_quoted_words_cur(
     dst[pos + 1 + len] = b'"';
     pos + len + 2
 }
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
-    use core::arch::wasm32::{
-        i8x16_bitmask, i8x16_eq, u8x16_lt, u8x16_splat, u64x2, v128_any_true, v128_or,
-    };
     let Some((dst, mut pos)) = out.ensure_ascii_room(bytes.len() + 2) else {
         write_ascii_json_chunked(out, bytes);
         return;
     };
     dst[pos] = b'"';
     pos += 1;
-    let (s20, sq, sb) = (u8x16_splat(0x20), u8x16_splat(b'"'), u8x16_splat(b'\\'));
-    let mut offset = 0usize;
-    while offset + 16 <= bytes.len() {
-        let c = &bytes[offset..offset + 16];
-        let lo = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        let hi = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
-        let v = u64x2(lo, hi);
-        let bad = v128_or(u8x16_lt(v, s20), v128_or(i8x16_eq(v, sq), i8x16_eq(v, sb)));
-        if v128_any_true(bad) {
-            let k = i8x16_bitmask(bad).trailing_zeros() as usize;
-            dst[pos..pos + k].copy_from_slice(&bytes[offset..offset + k]);
-            pos += k;
-            out.set_pos(pos);
-            finish_ascii_escaped(out, &bytes[offset + k..]);
-            return;
-        }
-        dst[pos..pos + 16].copy_from_slice(c);
-        pos += 16;
-        offset += 16;
-    }
-    while offset < bytes.len() {
-        let b = bytes[offset];
-        if b == b'"' || b == b'\\' || b < 0x20 {
-            out.set_pos(pos);
-            finish_ascii_escaped(out, &bytes[offset..]);
-            return;
-        }
-        dst[pos] = b;
-        pos += 1;
-        offset += 1;
+    let copied = crate::platform::copy_json_ascii_clean(&mut dst[pos..pos + bytes.len()], bytes);
+    pos += copied;
+    if copied < bytes.len() {
+        out.set_pos(pos);
+        finish_ascii_escaped(out, &bytes[copied..]);
+        return;
     }
     dst[pos] = b'"';
     out.set_pos(pos + 1);
 }
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
-    if find_json_special_ascii(bytes, 0) == bytes.len() {
-        out.push_quoted_ascii(bytes);
-        return;
-    }
-    out.push_ascii_byte(b'"');
-    finish_ascii_escaped(out, bytes);
-}
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 fn write_ascii_json_chunked(out: &mut JsonBuf, bytes: &[u8]) {
     out.push_ascii_byte(b'"');
     finish_ascii_escaped(out, bytes);

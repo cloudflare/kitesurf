@@ -35,8 +35,7 @@ pub struct ClosureData {
     pub upvalues: super::upval_slab::UpvalListId,
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 12);
+const _: () = crate::platform::assert_size_32::<Option<ClosureData>>(12);
 
 /// Packed 8-byte upvalue cell so `Option<UpvalueCell>` stays 8 bytes inside `Arena`.
 /// Closed values XOR `TAG_DEAD` (nonzero top 16 bits); open slots store `(1 << 47) | slot`.
@@ -140,8 +139,7 @@ pub struct ArrayBufferData {
     lazy_misses: AtomicU16,
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<ArrayBufferData>() == 16);
+const _: () = crate::platform::assert_size_32::<ArrayBufferData>(16);
 
 impl Clone for ArrayBufferData {
     fn clone(&self) -> Self {
@@ -857,10 +855,10 @@ pub struct GeneratorData {
     pub extra: Option<Box<GenExtra>>,
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<GeneratorData>() == 32);
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<GeneratorData>>() == 32);
+const _: () = {
+    crate::platform::assert_size_32::<GeneratorData>(32);
+    crate::platform::assert_size_32::<Option<GeneratorData>>(32);
+};
 
 #[allow(clippy::derivable_impls)]
 impl Default for GeneratorData {

@@ -38,7 +38,7 @@ struct Entry {
 /// formatters that a page uses in turn could keep replacing each other.
 type Set = [Option<Entry>; 2];
 
-thread_local! {
+crate::platform::wind_local! {
     static RECENT: RefCell<[Set; SETS]> =
         const { RefCell::new([const { [const { None }; 2] }; SETS]) };
 }

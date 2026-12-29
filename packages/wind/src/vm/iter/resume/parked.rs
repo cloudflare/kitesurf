@@ -39,38 +39,18 @@ pub(super) fn loop_consumer(val_reg: u8, payload: u32) -> Consumer {
     }
 }
 
-/// Packed `Pin` fields, with the 32-bit targets combining pointer pairs into `u64`s.
-/// Restoring `pin` in `run_u32` then takes two 64-bit loads instead of walking frames and regs.
+/// Packed `Pin` fields backed by `platform` pointer pairs so 32-bit targets
+/// restore `pin` in `run_u32` with two 64-bit loads instead of walking frames.
 #[derive(Clone, Copy, Default)]
 struct SavedPin {
-    #[cfg(target_pointer_width = "32")]
-    body_regs: u64,
-    #[cfg(target_pointer_width = "32")]
-    upvals_and_len: u64,
-    #[cfg(not(target_pointer_width = "32"))]
-    body: usize,
-    #[cfg(not(target_pointer_width = "32"))]
-    regs: usize,
-    #[cfg(not(target_pointer_width = "32"))]
-    upvals: usize,
-    #[cfg(not(target_pointer_width = "32"))]
-    upvals_len: u32,
+    body_regs: crate::platform::PairPtr,
+    upvals_and_len: crate::platform::PtrAndU32,
 }
 
 impl SavedPin {
     const ZERO: Self = Self {
-        #[cfg(target_pointer_width = "32")]
-        body_regs: 0,
-        #[cfg(target_pointer_width = "32")]
-        upvals_and_len: 0,
-        #[cfg(not(target_pointer_width = "32"))]
-        body: 0,
-        #[cfg(not(target_pointer_width = "32"))]
-        regs: 0,
-        #[cfg(not(target_pointer_width = "32"))]
-        upvals: 0,
-        #[cfg(not(target_pointer_width = "32"))]
-        upvals_len: 0,
+        body_regs: crate::platform::PairPtr::EMPTY,
+        upvals_and_len: crate::platform::PtrAndU32::EMPTY,
     };
 
     #[inline(always)]
@@ -79,39 +59,22 @@ impl SavedPin {
         let regs = regs_base
             .wrapping_add(frame.reg_base() as usize)
             .expose_provenance();
-        #[cfg(target_pointer_width = "32")]
-        {
-            Self {
-                body_regs: u64::from(ptrs.body() as u32) | (u64::from(regs as u32) << 32),
-                upvals_and_len: u64::from(ptrs.upvals() as u32)
-                    | (u64::from(frame.upvals_len()) << 32),
-            }
-        }
-        #[cfg(not(target_pointer_width = "32"))]
-        {
-            Self {
-                body: ptrs.body(),
-                regs,
-                upvals: ptrs.upvals(),
-                upvals_len: frame.upvals_len(),
-            }
+        Self {
+            body_regs: crate::platform::PairPtr::new(ptrs.body(), regs),
+            upvals_and_len: crate::platform::PtrAndU32::new(ptrs.upvals(), frame.upvals_len()),
         }
     }
 
     #[inline(always)]
     fn to_pin(self, code: usize) -> Pin {
-        #[cfg(target_pointer_width = "32")]
-        let (body, regs, upvals, upvals_len) = (
-            self.body_regs as u32 as usize,
-            (self.body_regs >> 32) as u32 as usize,
-            self.upvals_and_len as u32 as usize,
-            (self.upvals_and_len >> 32) as u32,
+        crate::vm::slot::set_active_frame(
+            self.body_regs.lo(),
+            code,
+            self.upvals_and_len.ptr(),
+            self.upvals_and_len.val(),
         );
-        #[cfg(not(target_pointer_width = "32"))]
-        let (body, regs, upvals, upvals_len) = (self.body, self.regs, self.upvals, self.upvals_len);
-        crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
         Pin {
-            regs: core::ptr::with_exposed_provenance_mut(regs),
+            regs: core::ptr::with_exposed_provenance_mut(self.body_regs.hi()),
         }
     }
 }

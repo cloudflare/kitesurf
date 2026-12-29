@@ -35,7 +35,7 @@ impl ParsedCache {
     }
 }
 
-thread_local! {
+crate::platform::wind_local! {
     static PARSED_LITERALS: RefCell<ParsedCache> = const { RefCell::new(ParsedCache::new()) };
 }
 

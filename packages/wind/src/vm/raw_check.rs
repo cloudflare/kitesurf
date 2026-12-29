@@ -40,7 +40,7 @@ impl SavedState {
     };
 }
 
-thread_local! {
+crate::platform::wind_local! {
     static STATE: Cell<SavedState> = const { Cell::new(SavedState::EMPTY) };
     static PIN_REGS: Cell<usize> = const { Cell::new(0) };
     static PIN_LEN: Cell<usize> = const { Cell::new(0) };

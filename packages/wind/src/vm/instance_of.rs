@@ -103,8 +103,7 @@ struct CtorEntry {
     chunk_dict: u64,
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<CtorEntry>() == 64);
+const _: () = crate::platform::assert_size_32::<CtorEntry>(64);
 
 impl CtorEntry {
     const EMPTY: Self = Self {

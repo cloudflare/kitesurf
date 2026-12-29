@@ -11,14 +11,8 @@ use std::cell::Cell;
 use crate::error::{ErrorKind, JsError};
 
 /// Estimated bytes of shadow plus native stack available to one parse or compile. Both Worker
-/// stacks are about 1 MiB, native threads have 2 MiB, and Miri's addresses tell no depth at all.
-pub(crate) const STACK_BUDGET: usize = if cfg!(miri) {
-    usize::MAX / 2
-} else if cfg!(target_arch = "wasm32") {
-    660 * 1024
-} else {
-    1536 * 1024
-};
+/// stacks are about 1 MiB; native debug frames are larger and native threads have at least 2 MiB.
+pub(crate) const STACK_BUDGET: usize = crate::platform::STACK_BUDGET;
 
 /// Estimated native-stack bytes added for each recursive nesting level.
 const LEVEL_COST: usize = 256;
@@ -63,7 +57,7 @@ const NO_ANCHOR: Anchor = Anchor {
 
 // Keeps hot depth and floor counters in standalone cells so `guard()` avoids
 // copying the full `Stage` struct on every recursive entry and exit.
-thread_local! {
+crate::platform::wind_local! {
     /// Highest depth known to be inside the budget; `u32::MAX` when no stage is active.
     static SAFE: Cell<u32> = const { Cell::new(u32::MAX) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };

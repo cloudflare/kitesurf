@@ -117,8 +117,7 @@ impl DenseView<'_> {
     }
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<ElementsKind>>() == 16);
+const _: () = crate::platform::assert_size_32::<Option<ElementsKind>>(16);
 
 fn insert_value_at(data: &mut Vec<Value>, index: u32, value: Value) {
     let position = index as usize;

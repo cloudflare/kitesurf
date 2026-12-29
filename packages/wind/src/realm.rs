@@ -4,7 +4,6 @@
 
 //! Realm intrinsics, the prebuilt `RealmSnapshot`, and script evaluation.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::builtins::install_bootstrap_realm;
@@ -388,8 +387,6 @@ struct BootstrapHost;
 
 impl HostHooks<Vm> for BootstrapHost {}
 
-const PRIME_INTERPRETER_CALLS: u32 = 128;
-
 static INTERPRETER_PRIMED: AtomicBool = AtomicBool::new(false);
 
 impl Vm {
@@ -403,12 +400,15 @@ impl Vm {
         if !self.frames.is_empty() || primed.swap(true, Ordering::Relaxed) {
             return false;
         }
-        crate::vm::slot::with_slot(self, |vm| {
-            let mut host = BootstrapHost;
-            for _ in 0..PRIME_INTERPRETER_CALLS {
-                core::hint::black_box(vm.run_bytecode(&mut host));
-            }
-        });
+        let calls = crate::platform::PRIME_INTERPRETER_CALLS;
+        if calls != 0 {
+            crate::vm::slot::with_slot(self, |vm| {
+                let mut host = BootstrapHost;
+                for _ in 0..calls {
+                    core::hint::black_box(vm.run_bytecode(&mut host));
+                }
+            });
+        }
         true
     }
 }
@@ -514,12 +514,16 @@ pub struct RealmSnapshot {
     intrinsics: Intrinsics,
 }
 
-static SHARED_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
-static SHARED_PROPOSALS_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
+static SHARED_SNAPSHOT: crate::platform::OnceSlot<Result<RealmSnapshot, JsError>> =
+    crate::platform::OnceSlot::new();
+static SHARED_PROPOSALS_SNAPSHOT: crate::platform::OnceSlot<Result<RealmSnapshot, JsError>> =
+    crate::platform::OnceSlot::new();
 static DEFAULT_REALM_SEEN: AtomicBool = AtomicBool::new(false);
 static PROPOSALS_REALM_SEEN: AtomicBool = AtomicBool::new(false);
 
-fn snapshot_cell(proposals: bool) -> &'static OnceLock<Result<RealmSnapshot, JsError>> {
+fn snapshot_cell(
+    proposals: bool,
+) -> &'static crate::platform::OnceSlot<Result<RealmSnapshot, JsError>> {
     if proposals {
         &SHARED_PROPOSALS_SNAPSHOT
     } else {

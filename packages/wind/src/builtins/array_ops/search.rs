@@ -554,39 +554,9 @@ fn scan<const REV: bool, const N: usize, T>(
     tail.iter().position(matches).map(|offset| base + offset)
 }
 
-/// Bitmask of the lanes a scalar predicate matches, mirroring the SIMD mask helpers.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn lane_mask<const N: usize, T>(chunk: &[T; N], pred: impl Fn(&T) -> bool) -> u32 {
-    let mut mask = 0;
-    for (lane, value) in chunk.iter().enumerate() {
-        if pred(value) {
-            mask |= 1 << lane;
-        }
-    }
-    mask
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn u64_lane_mask4(chunk: &[Value; 4], target: u64) -> u32 {
-    use core::arch::wasm32::{i64x2_bitmask, i64x2_eq, u64x2, v128_any_true, v128_or};
-    let needle = u64x2(target, target);
-    let first = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
-    let second = u64x2(chunk[2].to_bits(), chunk[3].to_bits());
-    let eq0 = i64x2_eq(first, needle);
-    let eq1 = i64x2_eq(second, needle);
-    if !v128_any_true(v128_or(eq0, eq1)) {
-        return 0;
-    }
-    u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2)
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn u64_lane_mask4(chunk: &[Value; 4], target: u64) -> u32 {
-    lane_mask(chunk, |value| value.to_bits() == target)
-}
+use crate::platform::{
+    f64_lane_mask4, find_u64_pair_fwd, i32_lane_mask4, u64_lane_mask4, u64_pair_mask2,
+};
 
 fn find_u64<const REV: bool>(slice: &[Value], target: u64) -> Option<usize> {
     scan::<REV, 4, Value>(
@@ -594,27 +564,6 @@ fn find_u64<const REV: bool>(slice: &[Value], target: u64) -> Option<usize> {
         |chunk| u64_lane_mask4(chunk, target),
         |value| value.to_bits() == target,
     )
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn u64_pair_mask2(chunk: &[Value; 2], a: u64, b: u64) -> u32 {
-    use core::arch::wasm32::{i64x2_bitmask, i64x2_eq, u64x2, v128_any_true, v128_or};
-    let value = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
-    let eq = v128_or(i64x2_eq(value, u64x2(a, a)), i64x2_eq(value, u64x2(b, b)));
-    if !v128_any_true(eq) {
-        return 0;
-    }
-    u32::from(i64x2_bitmask(eq))
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn u64_pair_mask2(chunk: &[Value; 2], a: u64, b: u64) -> u32 {
-    lane_mask(chunk, |value| {
-        let bits = value.to_bits();
-        bits == a || bits == b
-    })
 }
 
 fn find_u64_pair<const REV: bool>(slice: &[Value], a: u64, b: u64) -> Option<usize> {
@@ -628,55 +577,6 @@ fn find_u64_pair<const REV: bool>(slice: &[Value], a: u64, b: u64) -> Option<usi
     )
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn find_u64_pair_fwd(slice: &[Value], a: u64, b: u64) -> Option<usize> {
-    use core::arch::wasm32::{i64x2_bitmask, i64x2_eq, u64x2, v128_any_true, v128_or};
-    let needle_a = u64x2(a, a);
-    let needle_b = u64x2(b, b);
-    let (chunks, tail) = slice.as_chunks::<4>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let v0 = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
-        let v1 = u64x2(chunk[2].to_bits(), chunk[3].to_bits());
-        let eq0 = v128_or(i64x2_eq(v0, needle_a), i64x2_eq(v0, needle_b));
-        let eq1 = v128_or(i64x2_eq(v1, needle_a), i64x2_eq(v1, needle_b));
-        if v128_any_true(v128_or(eq0, eq1)) {
-            let mask = u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2);
-            return Some(index * 4 + mask.trailing_zeros() as usize);
-        }
-    }
-    let base = chunks.len() * 4;
-    tail.iter()
-        .position(|value| {
-            let bits = value.to_bits();
-            bits == a || bits == b
-        })
-        .map(|offset| base + offset)
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn find_u64_pair_fwd(slice: &[Value], a: u64, b: u64) -> Option<usize> {
-    slice.iter().position(|value| {
-        let bits = value.to_bits();
-        bits == a || bits == b
-    })
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn i32_lane_mask4(chunk: &[i32; 4], needle: i32) -> u32 {
-    use core::arch::wasm32::{i32x4, i32x4_bitmask, i32x4_eq, i32x4_splat};
-    let value = i32x4(chunk[0], chunk[1], chunk[2], chunk[3]);
-    u32::from(i32x4_bitmask(i32x4_eq(value, i32x4_splat(needle))))
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn i32_lane_mask4(chunk: &[i32; 4], needle: i32) -> u32 {
-    lane_mask(chunk, |value| *value == needle)
-}
-
 #[inline(always)]
 fn find_i32<const REV: bool>(slice: &[i32], needle: i32) -> Option<usize> {
     scan::<REV, 4, i32>(
@@ -684,25 +584,6 @@ fn find_i32<const REV: bool>(slice: &[i32], needle: i32) -> Option<usize> {
         |chunk| i32_lane_mask4(chunk, needle),
         |value| *value == needle,
     )
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn f64_lane_mask4(chunk: &[f64; 4], target: f64) -> u32 {
-    use core::arch::wasm32::{f64x2, f64x2_eq, f64x2_splat, i64x2_bitmask, v128_any_true, v128_or};
-    let needle = f64x2_splat(target);
-    let eq0 = f64x2_eq(f64x2(chunk[0], chunk[1]), needle);
-    let eq1 = f64x2_eq(f64x2(chunk[2], chunk[3]), needle);
-    if !v128_any_true(v128_or(eq0, eq1)) {
-        return 0;
-    }
-    u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2)
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f64_lane_mask4(chunk: &[f64; 4], target: f64) -> u32 {
-    lane_mask(chunk, |value| *value == target)
 }
 
 fn find_f64<const REV: bool>(slice: &[f64], needle: f64) -> Option<usize> {

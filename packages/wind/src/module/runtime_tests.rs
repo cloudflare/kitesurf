@@ -1418,8 +1418,7 @@ fn dropped_runtime_returns_its_range_to_the_pool() {
     let raw = rt.push_deferred_helper(ModuleId(0)).expect("helper");
     let slot = (raw & !HOST_HANDLE_BIT) / HOST_STRIDE;
     drop(rt);
-    let pool = HOST_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(pool.free.contains(&slot));
+    assert!(HOST_POOL.with_mut(|pool| pool.free.contains(&slot)));
 }
 
 #[test]
