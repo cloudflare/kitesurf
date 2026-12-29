@@ -336,12 +336,13 @@ fn a_reused_slot_misses_the_generation_before_it() {
     table.insert(FIRST, old, old_first);
     table.insert(INLINE, old, old_inline);
     assert_eq!(table.insert(FIRST, new, new_first), None);
+    // The other kind keeps the old generation, as a table of its own would.
+    assert_eq!(table.get(INLINE, &old), Some(&old_inline));
     assert_eq!(table.insert(INLINE, new, new_inline), None);
     assert_eq!(table.get(FIRST, &new), Some(&new_first));
     assert_eq!(table.get(INLINE, &new), Some(&new_inline));
     assert_eq!(table.get(FIRST, &old), None);
-    // The inline kind still held the old generation, as a table of its own would.
-    assert_eq!(table.get(INLINE, &old), Some(&old_inline));
+    assert_eq!(table.get(INLINE, &old), None);
     assert_eq!(table.remove(FIRST, &old), None);
     assert_eq!(table.insert(FIRST, new, old_first), Some(new_first));
 }
