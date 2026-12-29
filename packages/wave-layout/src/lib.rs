@@ -4,10 +4,11 @@
 
 #![forbid(unsafe_code)]
 
-//! Clean-room wasm32/Workers-native CSS layout engine for Kitesurf.
+//! Clean-room wasm32/Workers-native CSS layout engine.
 
 pub mod box_builder;
 pub mod box_tree;
+mod calc_tree;
 pub mod context;
 pub mod counters;
 mod dirty_nodes;

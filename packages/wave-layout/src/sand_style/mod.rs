@@ -5,12 +5,25 @@
 //! Builds the box style that layout reads from a style that Sand computed.
 
 mod box_core;
+pub mod box_inputs;
+pub mod computed;
+pub mod counter_styles;
 mod effects_anchor;
 mod flex_align;
+pub mod font_demand;
+pub mod font_metrics;
 mod grid;
 mod lengths;
+pub mod markers;
 mod position_area;
+pub mod print;
+pub mod restyle;
 mod text_font;
+pub mod urls;
+
+pub use box_core::will_change_any;
+pub use effects_anchor::{is_none, sand_transform_op};
+pub use lengths::contains_anchor;
 
 use sand::{StyleId, StylePool};
 

@@ -14,7 +14,7 @@ use sand::properties::ext::ExtValue;
 use sand::properties::PropertyId;
 use sand::values::calc::{AnchorSide as SandAnchorSide, AnchorSideKeyword, AnchorSizeKeyword, CalcNode};
 use smallvec::SmallVec;
-use style::Atom;
+use super::counter_styles::IdentName;
 use super::lengths;
 use super::position_area::position_area;
 use crate::style_extract::{
@@ -30,7 +30,8 @@ macro_rules! map_variants {
     };
 }
 
-fn is_none(value: Option<&ExtValue>) -> bool {
+/// Whether a value is `none`, which Sand also stores as no value.
+pub fn is_none(value: Option<&ExtValue>) -> bool {
     matches!(value, None | Some(ExtValue::Keyword("none")))
 }
 
@@ -189,7 +190,7 @@ fn sand_scale(value: &ExtValue) -> Option<TransformOp> {
     })
 }
 
-fn sand_transform_op(pool: &StylePool, op: &SandTransformOp) -> Option<TransformOp> {
+pub fn sand_transform_op(pool: &StylePool, op: &SandTransformOp) -> Option<TransformOp> {
     let (kind, is_3d) = match op {
         SandTransformOp::Translate(x, y) => (
             TransformOpKind::Translate(transform_length(pool, x)?, transform_length(pool, y)?, 0.0),
@@ -389,19 +390,19 @@ fn anchor_fn(pool: &StylePool, value: SAuto, kind: AnchorKind) -> Option<AnchorF
         _ => return None,
     };
     Some(AnchorFn {
-        name: name.filter(|n| !n.is_empty()).map(Atom::from),
+        name: name.filter(|n| !n.is_empty()).map(IdentName::from),
         kind: fn_kind,
         fallback: fallback.map(|fb| anchor_fallback_value(pool, fb, kind)),
     })
 }
 
-fn ext_atoms(value: Option<&ExtValue>) -> Box<[Atom]> {
+fn ext_names(value: Option<&ExtValue>) -> Box<[IdentName]> {
     match value {
-        Some(ExtValue::Ident(name)) => Box::new([Atom::from(&**name)]),
+        Some(ExtValue::Ident(name)) => Box::new([IdentName::from(&**name)]),
         Some(ExtValue::List { items, .. }) => items
             .iter()
             .filter_map(|item| match item {
-                ExtValue::Ident(name) => Some(Atom::from(&**name)),
+                ExtValue::Ident(name) => Some(IdentName::from(&**name)),
                 _ => None,
             })
             .collect(),
@@ -409,11 +410,11 @@ fn ext_atoms(value: Option<&ExtValue>) -> Box<[Atom]> {
     }
 }
 
-fn anchor_scope(value: Option<&ExtValue>) -> (Box<[Atom]>, bool) {
+fn anchor_scope(value: Option<&ExtValue>) -> (Box<[IdentName]>, bool) {
     match value {
         Some(ExtValue::Keyword("all")) => (Vec::new().into_boxed_slice(), true),
         Some(ExtValue::Keyword("none")) | None => (Vec::new().into_boxed_slice(), false),
-        other => (ext_atoms(other), false),
+        other => (ext_names(other), false),
     }
 }
 
@@ -430,10 +431,10 @@ fn anchor_rare(
         .map(|value| anchor_fn(pool, value, AnchorKind::Margin));
     let sizes = [box_.width, box_.height].map(|value| anchor_fn(pool, value, AnchorKind::Size));
     let ext_value = |prop| pool.ext_value(box_.ext, prop);
-    let names = ext_atoms(ext_value(PropertyId::AnchorName));
+    let names = ext_names(ext_value(PropertyId::AnchorName));
     let (scope, scope_all) = anchor_scope(ext_value(PropertyId::AnchorScope));
     let default = match ext_value(PropertyId::PositionAnchor) {
-        Some(ExtValue::Ident(name)) => Some(Atom::from(&**name)),
+        Some(ExtValue::Ident(name)) => Some(IdentName::from(&**name)),
         _ => None,
     };
     let area = position_area(ext_value(PropertyId::PositionArea));

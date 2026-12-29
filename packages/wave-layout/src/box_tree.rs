@@ -285,6 +285,19 @@ pub struct PseudoSource {
 }
 
 impl PseudoSource {
+    /// The Sand name of `pseudo`, or `None` for a pseudo-element whose style Sand does not store.
+    pub fn sand_pseudo(&self) -> Option<sand::selectors::PseudoElement> {
+        use sand::selectors::PseudoElement as Sand;
+        match self.pseudo {
+            PseudoElement::Before => Some(Sand::Before),
+            PseudoElement::After => Some(Sand::After),
+            PseudoElement::Marker => Some(Sand::Marker),
+            PseudoElement::FirstLine => Some(Sand::FirstLine),
+            PseudoElement::FirstLetter => Some(Sand::FirstLetter),
+            _ => None,
+        }
+    }
+
     pub fn style(&self, doc: &Document) -> Option<ServoArc<ComputedValues>> {
         let parent = self.parent.and_then(|(node, pseudo)| match pseudo {
             Some(pseudo) => doc.probe_pseudo_style(node, pseudo),

@@ -83,6 +83,9 @@ impl<'a> MarkerChars<'a> {
             return;
         }
         let style = &list.list_style_type.0;
+        if matches!(style, CounterStyle::None) {
+            return;
+        }
         if let CounterStyle::String(text) = style {
             chars.extend(text.0.chars());
             return;
@@ -90,11 +93,12 @@ impl<'a> MarkerChars<'a> {
         let scope = self
             .counter_styles
             .scope(node, None, LonghandId::ListStyleType);
-        self.counter_styles.add_marker_symbols(style, scope, chars);
+        let style = crate::style_extract::counter_style_ref(style);
+        self.counter_styles.add_marker_symbols(&style, scope, chars);
     }
 }
 
-fn add_quotes(quotes: &Quotes, chars: &mut FxHashSet<char>) {
+pub(crate) fn add_quotes(quotes: &Quotes, chars: &mut FxHashSet<char>) {
     match quotes {
         Quotes::QuoteList(list) => {
             for pair in list.0.iter() {

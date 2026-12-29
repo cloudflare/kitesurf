@@ -51,7 +51,7 @@ impl RestyleEffect {
 
 /// The hash also covers transforms that wait for the size of the box, which `==` leaves out.
 /// `==` in turn covers what the hash leaves out.
-fn is_same_style(a: &BoxStyle, b: &BoxStyle) -> bool {
+pub(crate) fn is_same_style(a: &BoxStyle, b: &BoxStyle) -> bool {
     a.hash64() == b.hash64() && a == b
 }
 

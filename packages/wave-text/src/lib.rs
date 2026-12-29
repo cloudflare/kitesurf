@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-//! Text fonts, BiDi/segmentation, HarfRust shaping, and eviction for the Kitesurf engine.
+//! Text fonts, BiDi/segmentation, HarfRust shaping, and eviction.
 
 mod ascii_shape;
 pub mod bidi_segment;

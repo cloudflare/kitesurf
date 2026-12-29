@@ -19,9 +19,8 @@ pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBre
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::{FontStyle, GenericFamily};
 
-use style::counter_style::CounterStyle;
+use style::counter_style::{CounterStyle, Symbol, SymbolsType};
 use style::properties::{ComputedValues, LonghandId};
-use style::Atom;
 use style::values::computed::font::{FontFamilyList, GenericFontFamily, SingleFontFamily};
 use style::values::computed::length::NonNegativeLengthPercentageOrNormal;
 use style::values::computed::length_percentage::{CalcLengthPercentage, Unpacked};
@@ -66,8 +65,10 @@ use style::values::CustomIdent;
 use style::OwnedSlice;
 use style::values::specified::box_::{DisplayInside, DisplayOutside, WillChangeBits};
 
+use crate::calc_tree::CalcTree;
 use crate::context::KeyHasher;
 use crate::geometry::{Direction, WritingMode};
+use crate::sand_style::counter_styles::{CounterStyleRef, IdentName, SymbolsSystem};
 
 const MAX_REPEAT_TRACKS: usize = 10_000;
 
@@ -589,7 +590,16 @@ impl LengthPctAuto {
     }
 
     pub(crate) fn from_lp(lp: &LengthPercentage) -> Self {
-        match length_pct(lp) {
+        Self::from_length_pct(length_pct(lp))
+    }
+
+    /// A length-percentage keyword from a stored Sand calc tree.
+    pub(crate) fn from_tree(tree: &CalcTree) -> Self {
+        Self::from_length_pct(calc_tree_length_pct(tree))
+    }
+
+    fn from_length_pct(value: LengthPct) -> Self {
+        match value {
             LengthPct::Px(px) => Self::Px(px),
             LengthPct::Percent(pct) => Self::Percent(pct),
             LengthPct::Calc { px, pct } => Self::Calc { px, pct },
@@ -828,12 +838,12 @@ pub enum ContentPiece {
     Image(String),
     Counter {
         name: String,
-        style: CounterStyle,
+        style: CounterStyleRef,
     },
     Counters {
         name: String,
         separator: String,
-        style: CounterStyle,
+        style: CounterStyleRef,
     },
     OpenQuote,
     CloseQuote,
@@ -934,7 +944,7 @@ pub enum AnchorFnKind {
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub struct AnchorFn {
     /// The anchor name, or `None` for the default anchor of `position-anchor`.
-    pub name: Option<Atom>,
+    pub name: Option<IdentName>,
     pub kind: AnchorFnKind,
     /// The fallback length, or `None` when the property keeps its initial value.
     pub fallback: Option<LengthPctAuto>,
@@ -968,12 +978,12 @@ pub struct AnchorRare {
     /// Anchor functions of width and height.
     pub sizes: [Option<AnchorFn>; 2],
     /// The names this box is an anchor for.
-    pub names: Box<[Atom]>,
+    pub names: Box<[IdentName]>,
     /// The names `anchor-scope` scopes to this box's subtree.
-    pub scope: Box<[Atom]>,
+    pub scope: Box<[IdentName]>,
     pub scope_all: bool,
     /// The `position-anchor` name, when it names one.
-    pub default_anchor: Option<Atom>,
+    pub default_anchor: Option<IdentName>,
     pub area: Option<AnchorArea>,
     pub justify_anchor_center: bool,
     pub align_anchor_center: bool,
@@ -1245,14 +1255,14 @@ impl DerefMut for RareBoxStyle {
 
 /// One Wave-owned transform operation, with whether it uses the 3D space.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TransformOp {
+pub struct TransformOp {
     pub(crate) kind: TransformOpKind,
     pub(crate) is_3d: bool,
 }
 
 /// The function of one deferred transform operation.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum TransformOpKind {
+pub enum TransformOpKind {
     Matrix([f32; 6]),
     Matrix3D([f32; 16]),
     Translate(LengthPct, LengthPct, f32),
@@ -2310,17 +2320,19 @@ style_hash_enum!(ContentPiece {
     Self::NoCloseQuote => [] 7u8,
 });
 
-/// Styles made by symbols() share a hash; two styles with one hash are still compared.
-fn hash_counter_style<H: Hasher>(style: &CounterStyle, state: &mut H) {
-    match style {
-        CounterStyle::Name(name) => name.0.hash(state),
-        _ => "".hash(state),
-    }
-}
-
-impl StyleHash for CounterStyle {
+impl StyleHash for CounterStyleRef {
     fn style_hash<H: Hasher>(&self, state: &mut H) {
-        hash_counter_style(self, state);
+        match self {
+            Self::Name(name) => {
+                0u8.style_hash(state);
+                name.style_hash(state);
+            }
+            Self::Symbols { system, symbols } => {
+                1u8.style_hash(state);
+                (*system as u8).style_hash(state);
+                symbols.style_hash(state);
+            }
+        }
     }
 }
 
@@ -3203,12 +3215,12 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
             }
             ContentItem::Counter(name, style) => ContentPiece::Counter {
                 name: name.0.to_string(),
-                style: style.clone(),
+                style: counter_style_ref(style),
             },
             ContentItem::Counters(name, separator, style) => ContentPiece::Counters {
                 name: name.0.to_string(),
                 separator: separator.to_string(),
-                style: style.clone(),
+                style: counter_style_ref(style),
             },
             ContentItem::OpenQuote => ContentPiece::OpenQuote,
             ContentItem::CloseQuote => ContentPiece::CloseQuote,
@@ -3218,6 +3230,36 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
         pieces.push(piece);
     }
     pieces.into_boxed_slice()
+}
+
+/// The Wave form of a Stylo counter style in `content` or `list-style-type`.
+pub(crate) fn counter_style_ref(style: &CounterStyle) -> CounterStyleRef {
+    match style {
+        CounterStyle::Name(name) => CounterStyleRef::Name(name.0.to_string()),
+        CounterStyle::Symbols { ty, symbols } => CounterStyleRef::Symbols {
+            system: symbols_system(*ty),
+            symbols: symbols.0.iter().map(counter_symbol_text).collect(),
+        },
+        CounterStyle::None => CounterStyleRef::Name("none".to_owned()),
+        CounterStyle::String(text) => CounterStyleRef::Name(text.0.to_string()),
+    }
+}
+
+fn symbols_system(ty: SymbolsType) -> SymbolsSystem {
+    match ty {
+        SymbolsType::Cyclic => SymbolsSystem::Cyclic,
+        SymbolsType::Numeric => SymbolsSystem::Numeric,
+        SymbolsType::Alphabetic => SymbolsSystem::Alphabetic,
+        SymbolsType::Symbolic => SymbolsSystem::Symbolic,
+        SymbolsType::Fixed => SymbolsSystem::Fixed,
+    }
+}
+
+fn counter_symbol_text(symbol: &Symbol) -> String {
+    match symbol {
+        Symbol::String(text) => text.to_string(),
+        Symbol::Ident(ident) => ident.0.to_string(),
+    }
 }
 
 fn will_change_fixed_cb(value: &WillChange) -> bool {
@@ -3272,7 +3314,7 @@ fn mul_matrix(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
     ]
 }
 
-pub(crate) type Mat4 = [f32; 16];
+pub type Mat4 = [f32; 16];
 const IDENTITY4: Mat4 = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -3426,7 +3468,7 @@ fn transform_op_matrix(
 }
 
 #[inline(never)]
-fn compose_transform_mat4(
+pub fn compose_transform_mat4(
     ops: &[TransformOp],
     reference: (Option<f32>, Option<f32>),
 ) -> Option<(Mat4, bool)> {
@@ -3597,9 +3639,16 @@ pub(crate) fn length_pct(lp: &LengthPercentage) -> LengthPct {
 
 #[derive(Debug)]
 struct InternedCalc {
-    calc: CalcLengthPercentage,
+    expr: InternedExpr,
     px: f32,
     pct: f32,
+}
+
+/// The stored calc expression: a Stylo value until Stylo is removed, or a Sand tree.
+#[derive(Debug, PartialEq)]
+enum InternedExpr {
+    Stylo(CalcLengthPercentage),
+    Tree(CalcTree),
 }
 
 /// Entries live with one layout engine, so a document that fills this bound frees it on drop.
@@ -3698,44 +3747,48 @@ fn calc_size_data(index: u32) -> Option<CalcSizeData> {
 }
 
 fn intern_calc(calc: &CalcLengthPercentage, px: f32, pct: f32) -> Option<u32> {
-    with_calcs(|tables| intern_calc_slot(&mut tables.calcs, &mut tables.calc_slots, calc, px, pct))
-        .flatten()
+    intern_calc_expr(InternedExpr::Stylo(calc.clone()), px, pct)
 }
 
-/// The entry index of `calc`, adding it when the table has room.
-fn intern_calc_slot(
-    entries: &mut Vec<InternedCalc>,
-    slots: &mut FxHashMap<u64, SmallVec<[u32; 2]>>,
-    calc: &CalcLengthPercentage,
-    px: f32,
-    pct: f32,
-) -> Option<u32> {
-    let bucket = slots.entry(calc_fingerprint(px, pct)).or_default();
-    for &index in bucket.iter() {
-        let same = entries
-            .get(index as usize)
-            .is_some_and(|entry| entry.calc == *calc);
-        if same {
-            return Some(index);
+fn intern_calc_tree(tree: &CalcTree, px: f32, pct: f32) -> Option<u32> {
+    intern_calc_expr(InternedExpr::Tree(tree.clone()), px, pct)
+}
+
+/// The entry index of `expr`, adding it when the table has room.
+fn intern_calc_expr(expr: InternedExpr, px: f32, pct: f32) -> Option<u32> {
+    with_calcs(|tables| {
+        let bucket = tables
+            .calc_slots
+            .entry(calc_fingerprint(px, pct))
+            .or_default();
+        for &index in bucket.iter() {
+            let same = tables
+                .calcs
+                .get(index as usize)
+                .is_some_and(|entry| entry.expr == expr);
+            if same {
+                return Some(index);
+            }
         }
-    }
-    if entries.len() >= MAX_INTERNED_CALCS {
-        return None;
-    }
-    entries.push(InternedCalc {
-        calc: calc.clone(),
-        px,
-        pct,
-    });
-    let index = (entries.len() - 1) as u32;
-    bucket.push(index);
-    Some(index)
+        if tables.calcs.len() >= MAX_INTERNED_CALCS {
+            return None;
+        }
+        tables.calcs.push(InternedCalc { expr, px, pct });
+        let index = (tables.calcs.len() - 1) as u32;
+        bucket.push(index);
+        Some(index)
+    })
+    .flatten()
 }
 
 fn resolve_calc_expr(index: u32, basis: f32) -> f32 {
     read_calcs(|tables| {
         tables.calcs.get(index as usize).map_or(0.0, |entry| {
-            clamp_used_length(entry.calc.resolve(Length::new(basis)).px())
+            let value = match &entry.expr {
+                InternedExpr::Stylo(calc) => calc.resolve(Length::new(basis)).px(),
+                InternedExpr::Tree(tree) => tree.resolve(basis),
+            };
+            clamp_used_length(value)
         })
     })
     .unwrap_or(0.0)
@@ -3801,6 +3854,26 @@ fn calc_length_pct(calc: &CalcLengthPercentage) -> LengthPct {
     let sample = |basis: f32| calc.resolve(Length::new(basis)).px();
     let parts = sample_parts(&|basis| clamp_used_length(sample(basis)));
     fit_length_pct(&sample, parts, || intern_calc(calc, parts.0, parts.1))
+}
+
+/// Fit a Sand calc tree to a Wave length, interning it when it has no line form.
+#[cold]
+pub(crate) fn calc_tree_length_pct(tree: &CalcTree) -> LengthPct {
+    if let Some((px, pct)) = tree.linear() {
+        if pct == 0.0 {
+            return LengthPct::Px(layout_length(px));
+        }
+        if px == 0.0 {
+            return LengthPct::Percent(pct / 100.0);
+        }
+        return LengthPct::Calc {
+            px,
+            pct: pct / 100.0,
+        };
+    }
+    let sample = |basis: f32| tree.resolve(basis);
+    let parts = sample_parts(&|basis| clamp_used_length(sample(basis)));
+    fit_length_pct(&sample, parts, || intern_calc_tree(tree, parts.0, parts.1))
 }
 
 /// Fit a resolved length-percentage sample to a Wave length without an interned fallback.
@@ -3987,8 +4060,8 @@ map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercent
 map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Px(0.0), margin_value), Margin::Auto | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 map_fn!(inset_value(value: &Inset) -> LengthPctAuto; Inset::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Inset::AnchorFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::Auto | Inset::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 
-fn anchor_fn_name(value: &TreeScoped<DashedIdent>) -> Option<Atom> {
-    (!value.value.0.is_empty()).then(|| value.value.0.clone())
+fn anchor_fn_name(value: &TreeScoped<DashedIdent>) -> Option<IdentName> {
+    (!value.value.0.is_empty()).then(|| value.value.0.to_string())
 }
 
 fn anchor_side_value(side: &StyloAnchorSide) -> AnchorSide {
@@ -4151,7 +4224,7 @@ fn anchor_rare(
 ) -> Option<Box<AnchorRare>> {
     let margin = cv.get_margin();
     let (scope, scope_all) = if cv.get_anchor_scope().is_none() {
-        (Vec::<Atom>::new().into_boxed_slice(), false)
+        (Vec::<IdentName>::new().into_boxed_slice(), false)
     } else {
         anchor_scope_names(cv)
     };
@@ -4189,9 +4262,14 @@ fn anchor_rare(
         return None;
     }
     let name = cv.get_anchor_name();
-    let names: Box<[Atom]> = name.value.0.iter().map(|ident| ident.0.clone()).collect();
+    let names: Box<[IdentName]> = name
+        .value
+        .0
+        .iter()
+        .map(|ident| ident.0.to_string())
+        .collect();
     let default_anchor = match &cv.get_position_anchor().value {
-        PositionAnchorKeyword::Ident(ident) => Some(ident.0.clone()),
+        PositionAnchorKeyword::Ident(ident) => Some(ident.0.to_string()),
         PositionAnchorKeyword::Normal
         | PositionAnchorKeyword::None
         | PositionAnchorKeyword::Auto => None,
@@ -4222,7 +4300,7 @@ fn anchor_rare(
 
 #[cold]
 #[inline(never)]
-fn anchor_scope_names(cv: &ComputedValues) -> (Box<[Atom]>, bool) {
+fn anchor_scope_names(cv: &ComputedValues) -> (Box<[IdentName]>, bool) {
     let mut text = String::new();
     if cv
         .computed_or_resolved_value(LonghandId::AnchorScope, None, &mut text)
@@ -4230,7 +4308,7 @@ fn anchor_scope_names(cv: &ComputedValues) -> (Box<[Atom]>, bool) {
     {
         return (Box::new([]), false);
     }
-    let mut names: Vec<Atom> = Vec::new();
+    let mut names: Vec<IdentName> = Vec::new();
     let mut scope_all = false;
     for part in split_css_list(&text) {
         let name = part.trim();
@@ -4240,7 +4318,7 @@ fn anchor_scope_names(cv: &ComputedValues) -> (Box<[Atom]>, bool) {
         if name == "all" {
             scope_all = true;
         } else {
-            names.push(Atom::from(unescape_css_ident(name).as_str()));
+            names.push(unescape_css_ident(name));
         }
     }
     (names.into_boxed_slice(), scope_all)
@@ -5204,22 +5282,15 @@ mod tests {
                 _ => panic!("expected a length-percentage"),
             }
         };
-        let mut entries = Vec::new();
-        let mut slots = FxHashMap::default();
+        let store = CalcStore::default();
+        let _calcs = store.enter();
         for px in 0..MAX_INTERNED_CALCS {
-            let index =
-                intern_calc_slot(&mut entries, &mut slots, &calc_for(px + 10), px as f32, 0.0);
+            let index = intern_calc(&calc_for(px + 10), px as f32, 0.0);
             assert_eq!(index, Some(px as u32));
         }
-        assert_eq!(
-            intern_calc_slot(&mut entries, &mut slots, &calc_for(10), 0.0, 0.0),
-            Some(0)
-        );
-        assert_eq!(
-            intern_calc_slot(&mut entries, &mut slots, &calc_for(5), 1.0, 0.0),
-            None
-        );
-        assert_eq!(entries.len(), MAX_INTERNED_CALCS);
+        assert_eq!(intern_calc(&calc_for(10), 0.0, 0.0), Some(0));
+        assert_eq!(intern_calc(&calc_for(5), 1.0, 0.0), None);
+        assert_eq!(store.tables.borrow().calcs.len(), MAX_INTERNED_CALCS);
     }
 
     #[test]
@@ -5342,7 +5413,7 @@ mod tests {
                 ContentPiece::String("a".to_string()),
                 ContentPiece::Counter {
                     name: "item".to_string(),
-                    style: CounterStyle::Name(CustomIdent(Atom::from("upper-roman"))),
+                    style: CounterStyleRef::Name("upper-roman".to_owned()),
                 },
                 ContentPiece::String("b".to_string()),
             ]

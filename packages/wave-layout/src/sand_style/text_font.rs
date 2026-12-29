@@ -9,17 +9,14 @@ use std::sync::Arc;
 
 use sand::cascade::apply::parse;
 use sand::computed as sc;
-use sand::limits::StyleLimits;
 use sand::properties::ext::ExtValue;
 use sand::properties::PropertyId;
-use sand::syntax::{tokenize, unescape_css, TokenKind};
+use sand::syntax::unescape_css;
 use sand::{StyleId, StylePool};
-use style::counter_style::{CounterStyle, Symbol, Symbols, SymbolsType};
-use style::values::CustomIdent;
-use style::{ArcSlice, Atom, OwnedStr};
 use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WhiteSpaceMode, WordBreak};
 use wave_text::fonts::{FontStyle, GenericFamily};
 
+use super::counter_styles::parse_counter_style_ref;
 use super::lengths;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{
@@ -172,7 +169,7 @@ fn map_line_break(value: sc::LineBreakMode) -> LineBreakStrictnessMode {
     }
 }
 
-fn map_font_style(value: sc::FontStyle) -> FontStyle {
+pub(crate) fn map_font_style(value: sc::FontStyle) -> FontStyle {
     match value.as_str() {
         "normal" => FontStyle::Normal,
         "italic" => FontStyle::Italic,
@@ -370,7 +367,7 @@ fn is_ellipsis(pool: &StylePool, b: &sc::ComputedBox) -> bool {
     )
 }
 
-fn unquote_css_string(raw: &str) -> String {
+pub(super) fn unquote_css_string(raw: &str) -> String {
     let inner = raw
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
@@ -382,64 +379,6 @@ fn unquote_css_string(raw: &str) -> String {
     unescape_css(inner).into_owned()
 }
 
-fn symbols_type(word: &str) -> Option<SymbolsType> {
-    for (name, ty) in [
-        ("cyclic", SymbolsType::Cyclic),
-        ("numeric", SymbolsType::Numeric),
-        ("alphabetic", SymbolsType::Alphabetic),
-        ("symbolic", SymbolsType::Symbolic),
-        ("fixed", SymbolsType::Fixed),
-    ] {
-        if word.eq_ignore_ascii_case(name) {
-            return Some(ty);
-        }
-    }
-    None
-}
-
-fn parse_symbols(inner: &str) -> CounterStyle {
-    let tokens = tokenize(inner, &StyleLimits::default());
-    let mut ty = SymbolsType::Symbolic;
-    let mut symbols = Vec::new();
-    let mut first = true;
-    for token in &tokens {
-        let text = token.span.slice(inner);
-        match token.kind {
-            TokenKind::Whitespace | TokenKind::Eof => continue,
-            TokenKind::Ident => {
-                let word = unescape_css(text);
-                let type_keyword = if first { symbols_type(&word) } else { None };
-                if let Some(found) = type_keyword {
-                    ty = found;
-                } else {
-                    symbols.push(Symbol::Ident(CustomIdent(Atom::from(word.as_ref()))));
-                }
-            }
-            TokenKind::String => {
-                symbols.push(Symbol::String(OwnedStr::from(unquote_css_string(text))));
-            }
-            _ => {}
-        }
-        first = false;
-    }
-    CounterStyle::Symbols {
-        ty,
-        symbols: Symbols(ArcSlice::from_iter(symbols.into_iter())),
-    }
-}
-
-fn counter_style(style: &str) -> CounterStyle {
-    let inner = style
-        .get(..8)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("symbols("))
-        .and_then(|_| style.strip_suffix(')'))
-        .map(|rest| &rest[8..]);
-    match inner {
-        Some(inner) => parse_symbols(inner),
-        None => CounterStyle::Name(CustomIdent(Atom::from(style))),
-    }
-}
-
 fn content_pieces(items: &[sc::ContentItem]) -> Box<[ContentPiece]> {
     let mut pieces = Vec::new();
     for item in items {
@@ -448,7 +387,7 @@ fn content_pieces(items: &[sc::ContentItem]) -> Box<[ContentPiece]> {
             sc::ContentItem::Url(url) => pieces.push(ContentPiece::Image(url.clone())),
             sc::ContentItem::Counter { name, style } => pieces.push(ContentPiece::Counter {
                 name: name.clone(),
-                style: counter_style(style),
+                style: parse_counter_style_ref(style),
             }),
             sc::ContentItem::Counters {
                 name,
@@ -457,7 +396,7 @@ fn content_pieces(items: &[sc::ContentItem]) -> Box<[ContentPiece]> {
             } => pieces.push(ContentPiece::Counters {
                 name: name.clone(),
                 separator: separator.clone(),
-                style: counter_style(style),
+                style: parse_counter_style_ref(style),
             }),
             sc::ContentItem::OpenQuote => pieces.push(ContentPiece::OpenQuote),
             sc::ContentItem::CloseQuote => pieces.push(ContentPiece::CloseQuote),

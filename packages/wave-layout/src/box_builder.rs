@@ -29,10 +29,11 @@ use crate::box_tree::{
     BOX_FLAG_PLACEHOLDER_LINE,
 };
 use crate::geometry::LogicalEdges;
+use crate::sand_style::counter_styles::CounterStyleRef;
 use crate::style_extract::{
-    extract_box_style, layout_length, AlignValue, BorderCollapse, BoxSizing, BoxStyle,
-    ContentPiece, DisplayMode, FlexDirection, FloatSide, LengthPct, LengthPctAuto, ListStyleType,
-    OverflowMode, PositionKind, TextAlign, VerticalAlign, FLAG_HAS_CONTAIN_CB,
+    counter_style_ref, extract_box_style, layout_length, AlignValue, BorderCollapse, BoxSizing,
+    BoxStyle, ContentPiece, DisplayMode, FlexDirection, FloatSide, LengthPct, LengthPctAuto,
+    ListStyleType, OverflowMode, PositionKind, TextAlign, VerticalAlign, FLAG_HAS_CONTAIN_CB,
     FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
 };
 use crate::BoxId;
@@ -2336,7 +2337,7 @@ fn closed_details_name(doc: &Document, node: NodeId, el: &ElementData, tag: &str
 /// How the pure inline subtree test classifies a child element. `Other` covers anything this
 /// does not decide, so the caller takes its normal path.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InlineCheck {
+pub(crate) enum InlineCheck {
     Skip,
     Inline,
     Other,
@@ -2349,7 +2350,7 @@ fn data_has_generated_pseudo(data: &style::data::ElementData) -> bool {
 }
 
 /// Classify a computed style for the pure inline test without extracting its box style.
-fn computed_inline_check(
+pub(crate) fn computed_inline_check(
     doc: &Document,
     el: &ElementData,
     computed: &ComputedValues,
@@ -2442,7 +2443,7 @@ pub(crate) fn box_kind_for_element(
 }
 
 /// The box of an element with `display: inline`. Controls and fieldsets are never cut into lines.
-fn inline_display_of(doc: &Document, el: &ElementData) -> DisplayMode {
+pub(crate) fn inline_display_of(doc: &Document, el: &ElementData) -> DisplayMode {
     match &**doc.tag_name(el) {
         "button" | "fieldset" | "meter" | "progress" => DisplayMode::InlineBlock,
         "legend" => DisplayMode::Block,
@@ -2929,7 +2930,7 @@ fn is_color_input(doc: &Document, node: NodeId, el: &ElementData) -> bool {
             .is_some_and(|kind| kind.eq_ignore_ascii_case("color"))
 }
 
-fn is_checkable(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+pub(crate) fn is_checkable(doc: &Document, node: NodeId, el: &ElementData) -> bool {
     el.ns().is_html()
         && *doc.tag_name(el) == local_name!("input")
         && doc.attr(node, &local_name!("type")).is_some_and(|kind| {
@@ -3077,7 +3078,7 @@ fn add_element_style(
 /// The box style of `el`, with what its element or display type changes in the computed style.
 #[cold]
 #[inline(never)]
-fn apply_native_control_style(style: &mut BoxStyle) {
+pub(crate) fn apply_native_control_style(style: &mut BoxStyle) {
     style.set_padding([LengthPct::Px(0.0); 4]);
     style.border = [0.0; 4];
 }
@@ -3103,7 +3104,7 @@ fn apply_ruby_display(
 
 #[cold]
 #[inline(never)]
-fn button_align_content(style: &mut BoxStyle) {
+pub(crate) fn button_align_content(style: &mut BoxStyle) {
     style.set_align_content(AlignValue::Center);
     if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
         Arc::make_mut(rare).align_content_unsafe = false;
@@ -3186,11 +3187,16 @@ pub(crate) fn marker_style_from_computed(
     scope: NodeId,
     author: &mut AuthorCounterStyles<'_>,
 ) -> MarkerStyle {
-    match (author.find(value, scope), value) {
+    match value {
+        CounterStyle::String(text) => return MarkerStyle::Text(text.to_string()),
+        CounterStyle::None => return MarkerStyle::None,
+        CounterStyle::Name(_) | CounterStyle::Symbols { .. } => {}
+    }
+    let value = counter_style_ref(value);
+    match (author.find(&value, scope), &value) {
         (Some(style), _) => MarkerStyle::Author(style),
-        (None, CounterStyle::Name(name)) => MarkerStyle::from_name(&name.0),
-        (None, CounterStyle::String(text)) => MarkerStyle::Text(text.to_string()),
-        (None, CounterStyle::None | CounterStyle::Symbols { .. }) => MarkerStyle::None,
+        (None, CounterStyleRef::Name(name)) => MarkerStyle::from_name(name),
+        (None, CounterStyleRef::Symbols { .. }) => MarkerStyle::None,
     }
 }
 
