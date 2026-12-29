@@ -743,3 +743,6 @@ fn module_eval_forwards_visit_roots_and_on_dom_node_swept() {
     assert_eq!(shared.borrow().1, vec![0x502]);
     MODULE_SHARED.with(|cell| *cell.borrow_mut() = None);
 }
+
+#[path = "dom_node_extra_tests.rs"]
+mod extra_tests;
