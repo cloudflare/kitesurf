@@ -1863,6 +1863,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     Some(trial) => {
                         #[cfg(test)]
                         KEPT_TRIALS.with(|count| count.set(count.get() + 1));
+                        run.ctx.fragments.release();
                         run.ctx.free_far_block_children(cell.box_id, trial.fragment, &child, cell_oof_mark);
                         trial.fragment
                     }

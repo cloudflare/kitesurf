@@ -148,6 +148,20 @@ fn kept_cell_trials_match_layouts_that_give_them_up() {
     assert!(gave_up > 0, "no random table gave a trial up");
 }
 #[test]
+fn a_kept_trial_leaves_no_undo_log_for_the_rest_of_the_page() {
+    let cells = "<table><tr><td>a</td><td>b</td></tr></table>";
+    let paragraphs = "<p>c</p>".repeat(500);
+    let html = format!("<!doctype html><body>{cells}{paragraphs}</body>");
+    let mut doc = Document::from_html(&html);
+    doc.resolve_styles();
+    KEPT_TRIALS.with(|count| count.set(0));
+    let mut engine = LayoutEngine::new();
+    let _ = engine.layout_document(&doc, &mut TextContext::new());
+    assert_eq!(KEPT_TRIALS.with(|count| count.get()), 2);
+    let peak = engine.fragments().inline_log_peak();
+    assert!(peak < 50, "{peak} entries");
+}
+#[test]
 fn a_trial_keeps_the_lines_of_its_final_place() {
     let html = "<!doctype html><style>body{margin:0;font:10px/12px Arimo}</style><body>\
         <div style='height:1650px'></div>\
