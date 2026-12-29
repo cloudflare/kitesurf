@@ -502,8 +502,12 @@ fn bg_layer(layer: &str, env: &Env, in_image_set: bool, pool: &mut StylePool) ->
         };
         let deeper = Env(env.0, env.1, env.2, env.3.saturating_add(1));
         let a = bg_layer(a, &deeper, in_image_set, pool)?;
-        let _b = bg_layer(b, &deeper, in_image_set, pool)?;
-        return Some(if env.1 { _b } else { a });
+        let b = bg_layer(b, &deeper, in_image_set, pool)?;
+        let chosen = if env.1 { b } else { a };
+        if matches!(chosen, BgImage::None) {
+            return Some(BgImage::Raw("image(rgba(0, 0, 0, 0))".to_owned()));
+        }
+        return Some(chosen);
     }
     if crate::ascii::eq_ci(name, "image-set") || crate::ascii::eq_ci(name, "-webkit-image-set") {
         if in_image_set {
@@ -1872,8 +1876,14 @@ mod tests {
         for _ in 0..40 {
             deep = format!("light-dark(none, {deep})");
         }
-        assert_eq!(images(&deep), Some(vec![BgImage::None]));
-        assert_eq!(images("light-dark(none, none)"), Some(vec![BgImage::None]));
+        let transparent = Some(vec![BgImage::Raw("image(rgba(0, 0, 0, 0))".to_owned())]);
+        assert_eq!(images(&deep), transparent);
+        assert_eq!(images("light-dark(none, none)"), transparent);
+        assert_eq!(images("none"), Some(vec![BgImage::None]));
+        assert_eq!(
+            images("light-dark(url(a), none)"),
+            Some(vec![BgImage::Url("a".to_owned())])
+        );
         assert!(images("image-set(url(a) 1x)").is_some());
     }
 
