@@ -1611,7 +1611,8 @@ pub(super) fn parse_line_height(
         CalcLength::Px(px) => px,
         CalcLength::Pct(pct) => (f64::from(font_size) * f64::from(pct) / 100.0) as f32,
         CalcLength::Calc { px, pct } => {
-            (f64::from(px) + f64::from(font_size) * f64::from(pct) / 100.0) as f32
+            let pct_px = (f64::from(font_size) * f64::from(pct) / 100.0 * 64.0).floor() / 64.0;
+            (f64::from(px) + pct_px) as f32
         }
         CalcLength::Expr(node) => node.resolve(font_size, 0.0),
     };
@@ -2313,6 +2314,18 @@ mod tests {
         assert_eq!(
             parse_line_height("min(200%, 40px)", 16.0, &c, &l),
             Some(LineHeightValue::Px(32.0))
+        );
+        assert_eq!(
+            parse_line_height("calc(1px + 5%)", 16.0, &c, &l),
+            Some(LineHeightValue::Px(1.796875))
+        );
+        assert_eq!(
+            parse_line_height("calc(10px - 5%)", 16.0, &c, &l),
+            Some(LineHeightValue::Px(9.1875))
+        );
+        assert_eq!(
+            parse_line_height("5%", 16.0, &c, &l),
+            Some(LineHeightValue::Px(0.8))
         );
         let size = parse_font_size("clamp(12px, 80%, 20px)", 16.0, &c, &l).unwrap();
         assert!((size - 12.8).abs() < 1e-3, "{size}");
