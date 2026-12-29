@@ -200,7 +200,7 @@ impl LayoutCache {
 
     /// Drop the layout of this pass for a box whose fragment was freed.
     pub(crate) fn forget_current(&mut self, box_id: BoxId) {
-        self.current.take(box_id);
+        self.current.remove(box_id);
     }
 
     /// Drop what the caches hold for a box whose fragment was freed, keeping its requests.
