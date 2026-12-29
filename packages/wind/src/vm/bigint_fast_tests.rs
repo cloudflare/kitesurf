@@ -342,3 +342,112 @@ return [sOld, s, dOld, d, oOld, o, pOld, p, log, bOld, b, cOld, c].join(",");
         "5,6,5,4,4,5,4,3,vw,1,2,1,0",
     )]);
 }
+
+#[test]
+fn bigint_bitwise_shift_and_mixed_type_errors() {
+    eval_cases(&[
+        (
+            r#"(function(){
+var live = 1n;
+function errName(f) { try { f(); return "none"; } catch (e) { return e.name; } }
+return [
+errName(function(){ return live & 1; }),
+errName(function(){ return 1 & live; }),
+errName(function(){ return live | 1; }),
+errName(function(){ return live ^ 1; }),
+errName(function(){ return live << 1; }),
+errName(function(){ return live >> 1; }),
+errName(function(){ return live >>> 1; }),
+errName(function(){ return live >>> live; })
+].join(",");
+})()"#,
+            "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+        ),
+        (
+            r#"(function(){
+return [
+(((1n << 256n) + 5n) & 3n) === 1n,
+(3n & ((1n << 256n) + 5n)) === 1n,
+(((1n << 256n) + 5n) & 0n) === 0n,
+(0n & ((1n << 256n) + 5n)) === 0n,
+((-(1n << 256n) - 1n) & 3n) === 3n,
+(((1n << 2048n) + 1n) & 1n) === 1n
+].map(String).join(",");
+})()"#,
+            "true,true,true,true,true,true",
+        ),
+        (
+            r#"(function(){
+return [
+-1n >> 1n === -1n,
+-1n >> 1000n === -1n,
+1n >> 1000n === 0n,
+(-(1n << 64n)) >> 1n === -(1n << 63n),
+(-((1n << 65n) - 1n)) >> 1n === -(1n << 64n),
+(-((1n << 64n) + 1n)) >> 1n === -((1n << 63n) + 1n),
+(1n << 255n) << -(1n << 64n) === 0n,
+(-1n) << -(1n << 64n) === -1n,
+0n << (1n << 100n) === 0n,
+0n >> (1n << 100n) === 0n,
+((1n << 256n) + 7n) << 0n === (1n << 256n) + 7n,
+((1n << 256n) + 7n) >> 0n === (1n << 256n) + 7n
+].map(String).join(",");
+})()"#,
+            "true,true,true,true,true,true,true,true,true,true,true,true",
+        ),
+        (
+            r#"(function(){
+try { 1n << (1n << 30n); return "none"; } catch (e) { return e.name; }
+})()"#,
+            "RangeError",
+        ),
+    ]);
+}
+
+#[test]
+fn bigint_large_arith_neg_and_div_neg_one() {
+    eval_cases(&[
+        (
+            r#"(function(){
+function mk(n){ return (1n << BigInt(n * 64)) - 1n; }
+var a16 = mk(16), a32 = mk(32), a64 = mk(64), a140 = mk(140);
+return [
+a16 + a16 === (1n << 1025n) - 2n,
+a32 - a16 === (1n << 2048n) - (1n << 1024n),
+a16 * a16 === (1n << 2048n) - (1n << 1025n) + 1n,
+a32 * 0x100000001n === (a32 << 32n) + a32,
+a64 + 1n === (1n << 4096n),
+a64 - 1n === (1n << 4096n) - 2n,
+a64 * 2n === (a64 << 1n),
+a140 + 1n === (1n << 8960n),
+a140 - 1n === (1n << 8960n) - 2n,
+a140 * 2n === (a140 << 1n),
+a140 * a140 === (1n << 17920n) - (1n << 8961n) + 1n
+].map(String).join(",");
+})()"#,
+            "true,true,true,true,true,true,true,true,true,true,true",
+        ),
+        (
+            r#"(function(){
+function mk(n){ return (1n << BigInt(n * 64)) - 1n; }
+var a1 = 1n, a4 = (1n << 255n) + 7n, a32 = mk(32), a64 = mk(64);
+var vals = [a1, a4, a32, a64];
+return [
+-0n === 0n,
+vals.every(function(a){ return -a === 0n - a && -(-a) === a; })
+].map(String).join(",");
+})()"#,
+            "true,true",
+        ),
+        (
+            r#"(function(){
+var a = (1n << 256n) + 7n, b = (1n << 2048n) + 9n;
+return [
+a / -1n === -a,
+b / -1n === -b
+].map(String).join(",");
+})()"#,
+            "true,true",
+        ),
+    ]);
+}

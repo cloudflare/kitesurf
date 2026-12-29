@@ -638,6 +638,7 @@ impl Heap {
             strings,
             symbols,
             bigints,
+            bigint_spares: _,
             elements,
             dicts,
             closures,

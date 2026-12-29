@@ -18,7 +18,10 @@ mod radix;
 pub(crate) mod small;
 #[cfg(test)]
 mod small_tests;
-pub(crate) use arith::{mul_schoolbook_into, mul_wide, sqr_schoolbook_into, trim_slice};
+pub(crate) use arith::{
+    add_limbs_into, mul_by_u64_into, mul_schoolbook_into, mul_wide, shl_limbs_into, shr_limbs_into,
+    sqr_schoolbook_into, sub_limbs_into, trim_slice,
+};
 pub use arith::U32Digits;
 use arith::{
     add_limbs, any_low_bits, mul_by_u64, mul_limbs, mul_small_heap, shl_limbs, shr_limbs,
@@ -27,7 +30,7 @@ use arith::{
 #[cfg(test)]
 use arith::mul_schoolbook;
 pub const MAX_BIGINT_BITS: u64 = (1u64 << 30) - 64;
-const BITWISE_STACK_LIMBS: usize = 4;
+const BITWISE_STACK_LIMBS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BigIntOverflow;
@@ -502,6 +505,34 @@ impl BigInt {
             BigUint::try_from_u64_slice(limbs)?,
         ))
     }
+    #[inline(always)]
+    pub(crate) fn from_u64_word(sign: Sign, word: u64) -> BigInt {
+        if word == 0 || sign == Sign::Zero {
+            BigInt::ZERO
+        } else {
+            BigInt {
+                sign,
+                mag: BigUint::from(word),
+            }
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn from_heap_limbs(sign: Sign, limbs: Box<[u64]>) -> BigInt {
+        debug_assert!(sign != Sign::Zero && limbs.len() >= 2 && *limbs.last().unwrap() != 0);
+        BigInt {
+            sign,
+            mag: BigUint {
+                limbs: Limbs::Heap(limbs),
+            },
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn into_heap_limbs(self) -> Option<Box<[u64]>> {
+        match self.mag.limbs {
+            Limbs::Inline(..) => None,
+            Limbs::Heap(data) => Some(data),
+        }
+    }
     #[cfg(test)]
     pub(crate) fn from_u64_slice(sign: Sign, limbs: &[u64]) -> BigInt {
         BigInt::from_biguint(sign, BigUint::from_u64_slice(limbs))
@@ -524,6 +555,9 @@ impl BigInt {
     }
     pub fn bits(&self) -> u64 {
         self.mag.bits()
+    }
+    pub(crate) fn limb_len(&self) -> usize {
+        self.mag.limb_len()
     }
     pub fn bit(&self, bit: u64) -> bool {
         match self.sign {
@@ -661,6 +695,14 @@ impl BigInt {
         }
     }
     pub fn checked_bitand(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {
+        if self.sign != Sign::Minus && rhs.sign != Sign::Minus {
+            if let Some(b) = rhs.mag.to_u64() {
+                return Ok(BigInt::from_u64_word(Sign::Plus, self.mag.low_u64() & b));
+            }
+            if let Some(a) = self.mag.to_u64() {
+                return Ok(BigInt::from_u64_word(Sign::Plus, a & rhs.mag.low_u64()));
+            }
+        }
         self.checked_bitwise(rhs, |a, b| a & b)
     }
     pub fn checked_bitor(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {
@@ -1070,6 +1112,24 @@ fn twos_negate(limbs: &mut [u64]) {
         *limb = sum;
         carry = wrapped;
     }
+}
+pub(crate) fn bitwise_limbs_into(
+    a: &BigInt,
+    b: &BigInt,
+    op: impl Fn(u64, u64) -> u64,
+    out: &mut [u64],
+) -> (Sign, usize) {
+    let len = a.mag.limb_len().max(b.mag.limb_len()) + 1;
+    let mut x = TwosCursor::new(a);
+    let mut y = TwosCursor::new(b);
+    for slot in &mut out[..len] {
+        *slot = op(x.next_limb(), y.next_limb());
+    }
+    let negative = out[len - 1] != 0;
+    if negative {
+        twos_negate(&mut out[..len]);
+    }
+    (if negative { Sign::Minus } else { Sign::Plus }, len)
 }
 #[cfg(test)]
 impl BitAnd<&BigInt> for &BigInt {

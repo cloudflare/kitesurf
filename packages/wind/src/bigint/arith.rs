@@ -155,6 +155,34 @@ pub(super) fn add_limbs(a: &[u64], b: &[u64]) -> Result<Vec<u64>, BigIntOverflow
     Ok(out)
 }
 
+pub(crate) fn add_limbs_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) -> usize {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if long.is_empty() {
+        return 0;
+    }
+    if out.len() < long.len() + 1 {
+        out.resize(long.len() + 1, 0);
+    }
+    let mut carry = false;
+    for i in 0..short.len() {
+        let (s1, c1) = long[i].overflowing_add(short[i]);
+        let (s2, c2) = s1.overflowing_add(u64::from(carry));
+        out[i] = s2;
+        carry = c1 || c2;
+    }
+    for i in short.len()..long.len() {
+        let (sum, wrapped) = long[i].overflowing_add(u64::from(carry));
+        out[i] = sum;
+        carry = wrapped;
+    }
+    if carry {
+        out[long.len()] = 1;
+        long.len() + 1
+    } else {
+        long.len()
+    }
+}
+
 pub(super) fn sub_limbs(a: &[u64], b: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
     let (mut a, mut b) = (a, b);
     if a.len() == b.len() {
@@ -186,6 +214,39 @@ pub(super) fn sub_limbs(a: &[u64], b: &[u64]) -> Result<Vec<u64>, BigIntOverflow
         return Err(BigIntOverflow);
     }
     Ok(out)
+}
+
+pub(crate) fn sub_limbs_into(hi: &[u64], lo: &[u64], out: &mut Vec<u64>) -> usize {
+    let (mut a, mut b) = (hi, lo);
+    if a.len() == b.len() {
+        let mut len = a.len();
+        while len > 0 && a[len - 1] == b[len - 1] {
+            len -= 1;
+        }
+        a = &a[..len];
+        b = &b[..len];
+    }
+    if a.is_empty() {
+        return 0;
+    }
+    if out.len() < a.len() {
+        out.resize(a.len(), 0);
+    }
+    let head = a.len().min(b.len());
+    let mut borrow = false;
+    for i in 0..head {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+        out[i] = d2;
+        borrow = b1 || b2;
+    }
+    for i in head..a.len() {
+        let (diff, wrapped) = a[i].overflowing_sub(u64::from(borrow));
+        out[i] = diff;
+        borrow = wrapped;
+    }
+    debug_assert!(!borrow);
+    a.len()
 }
 
 pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntOverflow> {
@@ -224,6 +285,50 @@ pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntO
         out.push(carry);
     }
     Ok(out)
+}
+
+pub(crate) fn mul_by_u64_into(limbs: &[u64], scalar: u64, out: &mut Vec<u64>) -> usize {
+    if scalar == 0 || limbs.is_empty() {
+        return 0;
+    }
+    if scalar == 1 {
+        if out.len() < limbs.len() {
+            out.resize(limbs.len(), 0);
+        }
+        out[..limbs.len()].copy_from_slice(limbs);
+        return limbs.len();
+    }
+    if out.len() < limbs.len() + 1 {
+        out.resize(limbs.len() + 1, 0);
+    }
+    let (s_lo, s_hi) = (scalar & 0xffff_ffff, scalar >> 32);
+    let mut carry = 0u64;
+    if s_hi == 0 {
+        for i in 0..limbs.len() {
+            let limb = limbs[i];
+            let p0 = (limb & 0xffff_ffff) * s_lo;
+            let p1 = (limb >> 32) * s_lo;
+            let mid = (p0 >> 32) + (p1 & 0xffff_ffff);
+            let prod_lo = (p0 & 0xffff_ffff) | (mid << 32);
+            let prod_hi = (p1 >> 32) + (mid >> 32);
+            let (lo, c) = prod_lo.overflowing_add(carry);
+            out[i] = lo;
+            carry = prod_hi + u64::from(c);
+        }
+    } else {
+        for i in 0..limbs.len() {
+            let (prod_hi, prod_lo) = mul_wide_split(limbs[i], s_lo, s_hi);
+            let (lo, c) = prod_lo.overflowing_add(carry);
+            out[i] = lo;
+            carry = prod_hi + u64::from(c);
+        }
+    }
+    if carry != 0 {
+        out[limbs.len()] = carry;
+        limbs.len() + 1
+    } else {
+        limbs.len()
+    }
 }
 
 pub(super) fn mul_schoolbook(outer: &[u64], inner: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
@@ -582,6 +687,95 @@ pub(super) fn shr_limbs(limbs: &[u64], shift: u64) -> Vec<u64> {
         out.push((limb >> bit_shift) | high);
     }
     out
+}
+
+pub(crate) fn shl_limbs_into(limbs: &[u64], shift: u64, out: &mut Vec<u64>) -> usize {
+    if limbs.is_empty() {
+        return 0;
+    }
+    let word_shift = (shift / 64) as usize;
+    let bit_shift = (shift % 64) as u32;
+    let top_carry = bit_shift != 0 && (limbs[limbs.len() - 1] >> (64 - bit_shift)) != 0;
+    let len = word_shift + limbs.len() + usize::from(top_carry);
+    if out.len() < len {
+        out.resize(len, 0);
+    }
+    out[..word_shift].fill(0);
+    if bit_shift == 0 {
+        out[word_shift..word_shift + limbs.len()].copy_from_slice(limbs);
+        return len;
+    }
+    let mut carry = 0u64;
+    for (i, &limb) in limbs.iter().enumerate() {
+        out[word_shift + i] = (limb << bit_shift) | carry;
+        carry = limb >> (64 - bit_shift);
+    }
+    if top_carry {
+        out[word_shift + limbs.len()] = carry;
+    }
+    len
+}
+
+pub(crate) fn shr_limbs_into(
+    limbs: &[u64],
+    shift: u64,
+    round_down: bool,
+    out: &mut Vec<u64>,
+) -> usize {
+    let word_shift = shift / 64;
+    let mut out_len = if word_shift >= limbs.len() as u64 {
+        0
+    } else {
+        let word_shift = word_shift as usize;
+        let bit_shift = (shift % 64) as u32;
+        let src = &limbs[word_shift..];
+        let out_len = if bit_shift == 0 {
+            src.len()
+        } else {
+            src.len() - usize::from((src[src.len() - 1] >> bit_shift) == 0)
+        };
+        if out.len() < out_len {
+            out.resize(out_len, 0);
+        }
+        if bit_shift == 0 {
+            out[..out_len].copy_from_slice(src);
+        } else {
+            for i in 0..out_len {
+                let high = src.get(i + 1).map_or(0, |&next| next << (64 - bit_shift));
+                out[i] = (src[i] >> bit_shift) | high;
+            }
+        }
+        out_len
+    };
+    if round_down && any_low_bits(limbs, shift) {
+        if out_len == 0 {
+            if out.is_empty() {
+                out.resize(1, 0);
+            }
+            out[0] = 1;
+            out_len = 1;
+        } else {
+            out_len = increment_limbs(out, out_len);
+        }
+    }
+    out_len
+}
+
+fn increment_limbs(out: &mut Vec<u64>, out_len: usize) -> usize {
+    let mut i = 0;
+    while i < out_len {
+        let (sum, carry) = out[i].overflowing_add(1);
+        out[i] = sum;
+        if !carry {
+            return out_len;
+        }
+        i += 1;
+    }
+    if out.len() <= out_len {
+        out.resize(out_len + 1, 0);
+    }
+    out[out_len] = 1;
+    out_len + 1
 }
 
 pub(super) fn any_low_bits(limbs: &[u64], shift: u64) -> bool {

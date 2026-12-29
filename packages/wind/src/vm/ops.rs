@@ -731,18 +731,7 @@ pub(crate) fn bitwise_slow(
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
-            return bigint_mix_error(vm, pc);
-        };
-        let result = match op {
-            Opcode::BitAnd => bigint_ops::checked_and(a, b),
-            Opcode::BitOr => bigint_ops::checked_or(a, b),
-            Opcode::BitXor => bigint_ops::checked_xor(a, b),
-            Opcode::Shl => bigint_ops::shl(a, b),
-            Opcode::Shr => bigint_ops::shr(a, b),
-            _ => Err(type_error("unsigned shift is not supported for BigInt")),
-        };
-        return bigint_result(vm, pc, result);
+        return super::bigint_fast::bitwise(vm, op, left, right, pc);
     }
     let a = match int32_arg(vm, host, left, pc) {
         Ok(value) => value,
@@ -772,12 +761,8 @@ pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op
         Ok(value) => value,
         Err(result) => return result,
     };
-    if let Some(bigint) = value.as_bigint() {
-        let negated = vm.heap.bigint(bigint).map(|big| -big);
-        let Some(big) = negated else {
-            return exception::raise_error(vm, pc, type_error("invalid BigInt operand"));
-        };
-        return OpResult::Value(store_bigint(vm, big));
+    if value.is_bigint() {
+        return super::bigint_fast::neg(vm, value, pc);
     }
     let number = match number_arg(vm, host, value, pc) {
         Ok(number) => number,

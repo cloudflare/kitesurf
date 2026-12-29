@@ -6,7 +6,9 @@
 //! $1 \le c < 2^{64}$) over plain 64-bit limb slices without heap scratch or bulk-memory clears.
 
 use arrayvec::ArrayVec;
-use crate::bigint::{BigInt, Sign, mul_wide};
+use crate::bigint::mul_wide;
+#[cfg(test)]
+use crate::bigint::BigInt;
 
 const MAX_MODULUS_LIMBS: usize = 10;
 
@@ -166,19 +168,17 @@ pub(crate) fn reduce_slices(
 }
 
 #[inline(never)]
-pub(crate) fn rem_slices(
-    x_sign: Sign,
-    x_buf: &[u64],
-    y_buf: &[u64],
-) -> Result<Option<BigInt>, crate::bigint::BigIntOverflow> {
+pub(crate) fn rem_slices_into(x_buf: &[u64], y_buf: &[u64], dst: &mut [u64; 12]) -> Option<usize> {
     if x_buf.len() > 2 * y_buf.len() {
-        return Ok(None);
+        return None;
     }
     let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
     if !reduce_slices(x_buf, y_buf, &mut out) {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(BigInt::try_from_u64_slice(x_sign, &out)?))
+    let len = out.len();
+    dst[..len].copy_from_slice(&out);
+    Some(len)
 }
 
 /// Computes `x % y` via pseudo-Mersenne folding when `|y| = 2^b - c` ($b \ge 128$,

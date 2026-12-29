@@ -26,6 +26,7 @@ mod parts;
 pub mod promise;
 pub(crate) mod room;
 mod spare_elements;
+pub(crate) mod spare_limbs;
 mod trace;
 mod trim;
 mod unswept;
@@ -219,6 +220,7 @@ pub struct Heap {
     pub shapes: ShapeTable,
     pub(crate) symbols: Arena<SymbolData>,
     pub(crate) bigints: Arena<BigInt>,
+    pub(crate) bigint_spares: Option<Box<spare_limbs::SpareLimbs>>,
     pub(crate) elements: ElementsArena,
     pub(crate) buffers: outside::Buffers,
     pub(crate) dicts: Arena<DictObject>,
@@ -314,6 +316,7 @@ impl Heap {
             shapes: ShapeTable::new(),
             symbols: Arena::new(),
             bigints: Arena::new(),
+            bigint_spares: None,
             elements: ElementsArena::new(),
             buffers: outside::Buffers::default(),
             dicts: Arena::new(),

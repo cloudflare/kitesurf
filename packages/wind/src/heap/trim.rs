@@ -78,6 +78,9 @@ impl Heap {
         self.trim_pages(at_once);
         self.upval_lists.trim(at_once);
         self.external.trim();
+        if let Some(spares) = self.bigint_spares.as_deref_mut() {
+            spares.trim();
+        }
         self.roots.trim();
         trim_list(&mut self.key_strings);
         trim_map(&mut self.stack_trace_objects);
@@ -93,7 +96,11 @@ impl Heap {
             + self.upval_lists.capacity_bytes()
             + self.stack_trace_objects.capacity() * size_of::<(super::ObjectId, u32)>()
             + self.key_strings.capacity() * size_of::<crate::value::StringId>()
-            + self.elements.spares_capacity_bytes();
+            + self.elements.spares_capacity_bytes()
+            + self
+                .bigint_spares
+                .as_deref()
+                .map_or(0, super::spare_limbs::SpareLimbs::capacity_bytes);
         for_arenas!(self, |arena| bytes += arena.capacity_bytes());
         bytes
     }
