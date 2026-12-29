@@ -80,7 +80,6 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "filter",
     "flood-color",
     "flood-opacity",
-    "font",
     "font-family",
     "font-size",
     "font-stretch",
@@ -99,7 +98,6 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "link",
     "marginheight",
     "marginwidth",
-    "marker",
     "marker-end",
     "marker-mid",
     "marker-start",
@@ -166,9 +164,7 @@ const SVG_PRESENTATION_ATTRS: &str = "alignment-baseline baseline-shift buffered
 
 // SVG presentation attributes that are CSS shorthands.
 const SVG_SHORTHAND_ATTRS: &[(&str, ShorthandId)] = &[
-    ("font", ShorthandId::Font),
     ("font-variant", ShorthandId::FontVariant),
-    ("marker", ShorthandId::Marker),
     ("mask", ShorthandId::Mask),
     ("overflow", ShorthandId::Overflow),
     ("text-decoration", ShorthandId::TextDecoration),
@@ -1506,16 +1502,6 @@ mod tests {
         dom.set_namespace(decoration, NamespaceId::Svg);
         assert_hint(&dom, decoration, TextDecorationLine, "underline");
         assert_hint(&dom, decoration, TextDecorationColor, "red");
-        let marker = element(&mut dom, "path", &[("marker", "url(m.svg)")]);
-        dom.set_namespace(marker, NamespaceId::Svg);
-        assert_hint(&dom, marker, MarkerStart, "url(m.svg)");
-        assert_hint(&dom, marker, MarkerEnd, "url(m.svg)");
-        assert_hint(&dom, marker, MarkerMid, "url(m.svg)");
-        let font = element(&mut dom, "text", &[("font", "italic 12px Arial")]);
-        dom.set_namespace(font, NamespaceId::Svg);
-        assert_hint(&dom, font, FontStyle, "italic");
-        assert_hint(&dom, font, FontSize, "12px");
-        assert_hint(&dom, font, FontFamily, "Arial");
         let rendering = element(&mut dom, "path", &[("color-rendering", "optimizeSpeed")]);
         dom.set_namespace(rendering, NamespaceId::Svg);
         if let Some(prop) = lookup_property("color-rendering") {
