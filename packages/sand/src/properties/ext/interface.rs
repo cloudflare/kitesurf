@@ -426,6 +426,8 @@ mod tests {
             ),
             (PropertyId::Appearance, "base", None),
             (PropertyId::Appearance, "menupopup", None),
+            (PropertyId::Appearance, "auto none", None),
+            (PropertyId::Appearance, "bogus", None),
             (PropertyId::CaretColor, "red", Some("rgb(255, 0, 0)")),
             (
                 PropertyId::CaretColor,
