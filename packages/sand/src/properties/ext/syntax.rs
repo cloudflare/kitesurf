@@ -508,6 +508,11 @@ pub(super) enum FlagOutput {
     List,
     /// Order-preserving formatter for a custom keyword serializer.
     Ordered(fn(&[u8]) -> &'static str),
+    /// Bitmask table: the matched bits select a row's keyword list.
+    Table {
+        rows: &'static [(u32, &'static [&'static str])],
+        default: &'static [&'static str],
+    },
 }
 
 /// One keyword flag set: names in emission order, first-token singles,
@@ -622,12 +627,30 @@ fn parse_flag_set(spec: &FlagSpec, input: &mut Input<'_>) -> Option<ExtValue> {
     }
     match spec.output {
         FlagOutput::Ordered(finish) => Some(ExtValue::Keyword(finish(order.get(..order_len)?))),
+        FlagOutput::Table { rows, default } => Some(table_words(rows, default, bits)),
         FlagOutput::SpaceList => Some(super::space_list(flag_items(spec, bits))),
         FlagOutput::List => Some(ExtValue::List {
             sep: Sep::Space,
             items: flag_items(spec, bits).into_boxed_slice(),
         }),
     }
+}
+
+/// Keywords of a bitmask table row, as a space-separated list.
+fn table_words(
+    rows: &'static [(u32, &'static [&'static str])],
+    default: &'static [&'static str],
+    bits: u32,
+) -> ExtValue {
+    let words: &'static [&'static str] = rows
+        .iter()
+        .find(|(mask, _)| *mask == bits)
+        .map_or(default, |&(_, words)| words);
+    let items = words
+        .iter()
+        .map(|&word| ExtValue::Keyword(word))
+        .collect::<Vec<_>>();
+    super::space_list(items)
 }
 
 /// Matched flags in declaration order.
@@ -1958,6 +1981,7 @@ fn static_flag(spec: &FlagSpec, ident: &str) -> Option<ExtValue> {
     }
     match spec.output {
         FlagOutput::Ordered(finish) => Some(ExtValue::Keyword(finish(&[index as u8]))),
+        FlagOutput::Table { rows, default } => Some(table_words(rows, default, bit)),
         FlagOutput::SpaceList => Some(ExtValue::Keyword(spec.names[index])),
         FlagOutput::List => Some(ExtValue::List {
             sep: Sep::Space,
