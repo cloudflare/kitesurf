@@ -1041,8 +1041,8 @@ const ALIGN_CONTENT_MASK: u32 = 0x1e4fd;
 const JUSTIFY_CONTENT_MASK: u32 = 0x1fcf9;
 const ALIGN_ITEMS_MASK: u32 = 0x187fd;
 const ALIGN_SELF_MASK: u32 = 0x187ff;
-const JUSTIFY_ITEMS_MASK: u32 = 0x19ffd;
-const JUSTIFY_SELF_MASK: u32 = 0x19fff;
+const JUSTIFY_ITEMS_MASK: u32 = 0x18ffd;
+const JUSTIFY_SELF_MASK: u32 = 0x18fff;
 
 pub(crate) fn parse_align_compile(prop: PropertyId, v: &str) -> Option<AlignValue> {
     use PropertyId::*;
@@ -2455,6 +2455,17 @@ mod tests {
             parse_align_compile(PropertyId::AlignContent, "flow-start"),
             Some(AlignValue::FlexStart)
         );
+        for (prop, value) in [
+            (PropertyId::JustifyItems, "space-between"),
+            (PropertyId::JustifyItems, "space-around"),
+            (PropertyId::JustifyItems, "space-evenly"),
+            (PropertyId::JustifySelf, "space-between"),
+            (PropertyId::JustifySelf, "space-around"),
+            (PropertyId::JustifySelf, "space-evenly"),
+        ] {
+            assert_eq!(parse_align_compile(prop, value), None, "{value}");
+            assert_eq!(parse_align_for(prop, value), None, "{value}");
+        }
         assert_eq!(
             parse_align_compile(PropertyId::AlignContent, "flex-start"),
             Some(AlignValue::FlexStart)
