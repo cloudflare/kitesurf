@@ -738,7 +738,11 @@ fn changed_area(doc: &mut WaveDoc, flags: Damage, is_list_complete: bool) -> Dam
     if flags | Damage::PAINT != Damage::PAINT || !is_list_complete || is_empty {
         return DamageArea::WholePage;
     }
-    let nodes: Vec<NodeId> = restyled.iter().chain(&doc.repainted_nodes).copied().collect();
+    let nodes: Vec<NodeId> = restyled
+        .iter()
+        .chain(&doc.repainted_nodes)
+        .copied()
+        .collect();
     let (are_fields, has_evicted) = doc.layout.with_view(&doc.dom, |view| {
         (
             nodes.iter().all(|&node| view.has_field(node)),
