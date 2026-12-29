@@ -13,7 +13,8 @@ use crate::values::calc::ResolvedLengthPct;
 use crate::values::color::{Color, ColorSpace};
 
 use super::bg_filters::{
-    BgImage, FilterOp, GradientStop, ImageSetItem, InterpMethod, LineDir, SideDir, StopPos,
+    BgImage, CrossFadeProgress, FilterOp, GradientStop, ImageSetItem, InterpMethod, LineDir,
+    SideDir, StopPos,
 };
 use super::legacy_gradients::Legacy;
 use super::shapes::{BorderRadius, ClipPathSpec, ShapeCommand, ShapeControl, ShapeRadius};
@@ -784,6 +785,8 @@ field_hash!(Legacy;
 );
 field_hash!(struct ImageSetItem;
     ImageSetItem { image, resolution, type_fn } => [image, resolution, type_fn]);
+field_hash!(CrossFadeProgress;
+    CrossFadeProgress::Number(v) => [v], CrossFadeProgress::Percent(v) => [v]);
 field_hash!(BgImage;
     BgImage::None => [], BgImage::Url(url) => [url], BgImage::Raw(raw) => [raw],
     BgImage::ImageSet(items) => [items],

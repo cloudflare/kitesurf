@@ -5,7 +5,7 @@
 //! Parsers and writers for CSS filter lists and background images.
 
 use super::legacy_gradients::Legacy;
-use super::serialize::write_length;
+use super::serialize::{fmt_num, write_length};
 use super::shapes::{
     function, parse_angle_deg, parse_angle_deg_at_depth, parse_px_length, parse_px_nonneg,
     parse_px_nonneg_at_depth, parse_url, single_arg, split_tokens, RaySize, Sep,
@@ -18,8 +18,8 @@ use crate::properties::ext::syntax::{closer_delim, opener_closer};
 use crate::properties::ext::value::serialize_string;
 use crate::syntax::TokenKind;
 use crate::values::calc::{
-    calc_length_to_length_pct, eval_number_or_percentage, parse_length_or_pct_tree_depth,
-    strip_prefix_ci, CalcNode, EvalContext,
+    calc_length_to_length_pct, eval_number_or_percentage, is_math_function,
+    parse_length_or_pct_tree_depth, strip_prefix_ci, CalcNode, EvalContext,
 };
 use crate::values::color::serialize::push_f32_css;
 use crate::values::color::{
@@ -171,6 +171,22 @@ pub(crate) fn write_stop_color(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CrossFadeProgress {
+    Number(f32),
+    Percent(f32),
+}
+impl CrossFadeProgress {
+    pub fn write(self, out: &mut String) {
+        match self {
+            Self::Number(value) => out.push_str(&fmt_num(value)),
+            Self::Percent(value) => {
+                out.push_str(&fmt_num(value * 100.0));
+                out.push('%');
+            }
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageSetItem {
     pub image: BgImage,
@@ -183,7 +199,7 @@ pub enum BgImage {
     Url(String),
     Raw(String),
     ImageSet(Vec<ImageSetItem>),
-    CrossFade(Vec<BgImage>, f32),
+    CrossFade(Vec<BgImage>, CrossFadeProgress),
     LinearGradient {
         dir: LineDir,
         stops: Vec<GradientStop>,
@@ -503,7 +519,13 @@ fn bg_layer(layer: &str, env: &Env, in_image_set: bool, pool: &mut StylePool) ->
         let deeper = Env(env.0, env.1, env.2, env.3.saturating_add(1));
         let mut image = |part: &str| bg_layer(part, &deeper, false, pool);
         let images = vec![image(first)?, image(second)?];
-        let progress = number_or_percentage(progress, env)?.clamp(0.0, 1.0);
+        let raw = progress.trim_ascii();
+        let value = number_or_percentage(raw, env)?.clamp(0.0, 1.0);
+        let progress = if is_math_function(raw) {
+            CrossFadeProgress::Percent(value)
+        } else {
+            CrossFadeProgress::Number(value)
+        };
         return Some(BgImage::CrossFade(images, progress));
     }
     if crate::ascii::eq_ci(name, "image") {

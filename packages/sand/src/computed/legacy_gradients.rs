@@ -460,6 +460,18 @@ mod tests {
                 "-webkit-cross-fade(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), url(\"b.png\"), 0.5)",
             ),
             (
+                "-webkit-cross-fade(linear-gradient(red, blue), url(b.png), calc(50%))",
+                "-webkit-cross-fade(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), url(\"b.png\"), 50%)",
+            ),
+            (
+                "-webkit-cross-fade(linear-gradient(red, blue), url(b.png), calc(0.5))",
+                "-webkit-cross-fade(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), url(\"b.png\"), 50%)",
+            ),
+            (
+                "-webkit-cross-fade(linear-gradient(red, blue), url(b.png), calc(50% + 10%))",
+                "-webkit-cross-fade(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), url(\"b.png\"), 60%)",
+            ),
+            (
                 "image-set(linear-gradient(red, blue) 1x)",
                 "image-set(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1dppx)",
             ),

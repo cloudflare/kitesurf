@@ -1056,7 +1056,10 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
                 .map(|image| fmt_bg_image(image, current, pool))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("-webkit-cross-fade({parts}, {})", fmt_num(*progress))
+            let mut out = format!("-webkit-cross-fade({parts}, ");
+            progress.write(&mut out);
+            out.push(')');
+            out
         }
         BgImage::Url(url) => {
             let mut out = String::from("url(");

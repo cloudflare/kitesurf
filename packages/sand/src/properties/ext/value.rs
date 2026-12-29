@@ -330,7 +330,9 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
                 out.push_str(if index > 0 { ", " } else { "" });
                 write_image(image, pool, current, out);
             }
-            out.push_str(&format!(", {})", fmt_num(*progress)));
+            out.push_str(", ");
+            progress.write(out);
+            out.push(')');
         }
         BgImage::Url(url) => {
             out.push_str("url(");
