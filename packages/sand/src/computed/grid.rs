@@ -188,6 +188,8 @@ pub struct GridStyle {
     pub auto_rows: Vec<TrackSize>,
     pub auto_flow: GridAutoFlow,
     pub areas: Vec<GridTemplateArea>,
+    pub area_rows: u32,
+    pub area_cols: u32,
     pub row_start: GridLine,
     pub row_end: GridLine,
     pub col_start: GridLine,
@@ -905,7 +907,7 @@ struct Extent {
 /// Build areas from decoded rows; None unless every row is the same width and each
 /// name fills its bounding box.
 #[inline(never)]
-pub(crate) fn areas_from_rows(rows: &[String]) -> Option<Vec<GridTemplateArea>> {
+pub(crate) fn areas_from_rows(rows: &[String]) -> Option<(Vec<GridTemplateArea>, u32, u32)> {
     let mut extents: Vec<Extent> = Vec::new();
     let mut slots: TextMap<&str, usize> = TextMap::default();
     let mut width = 0usize;
@@ -964,7 +966,7 @@ pub(crate) fn areas_from_rows(rows: &[String]) -> Option<Vec<GridTemplateArea>> 
         };
         areas.push(area);
     }
-    Some(areas)
+    Some((areas, rows.len() as u32, width as u32))
 }
 
 pub(crate) fn decode_string(raw: &str) -> Option<String> {
@@ -980,10 +982,10 @@ pub(crate) fn decode_string(raw: &str) -> Option<String> {
 pub fn parse_grid_template_areas(
     input: &str,
     limits: &StyleLimits,
-) -> Option<Vec<GridTemplateArea>> {
+) -> Option<(Vec<GridTemplateArea>, u32, u32)> {
     with_value(input, limits, |value| {
         if value.eat_keyword("none") {
-            return value.done().then_some(Vec::new());
+            return value.done().then_some((Vec::new(), 0, 0));
         }
         let mut rows: Vec<String> = Vec::new();
         while !value.done() {
@@ -1000,7 +1002,7 @@ mod tests {
     use super::*;
 
     fn parse_grid_template_areas(input: &str) -> Option<Vec<GridTemplateArea>> {
-        super::parse_grid_template_areas(input, &StyleLimits::default())
+        super::parse_grid_template_areas(input, &StyleLimits::default()).map(|(a, _, _)| a)
     }
 
     fn eval() -> (EvalContext, StyleLimits) {

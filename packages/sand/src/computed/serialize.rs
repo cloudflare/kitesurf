@@ -226,7 +226,7 @@ impl StylePool {
             "grid-column-end" => fmt_grid_line(&grid.col_end),
             "grid-row-start" => fmt_grid_line(&grid.row_start),
             "grid-row-end" => fmt_grid_line(&grid.row_end),
-            "grid-template-areas" => fmt_grid_areas(&grid.areas),
+            "grid-template-areas" => fmt_grid_areas(&grid.areas, grid.area_rows, grid.area_cols),
             "grid-template-columns" => {
                 fmt_grid_tracks(self, &grid.template_columns, &grid.template_column_names)
             }
@@ -1013,15 +1013,14 @@ fn fmt_auto_tracks(pool: &StylePool, tracks: &[TrackSize]) -> String {
 }
 
 #[inline(never)]
-fn fmt_grid_areas(areas: &[crate::computed::grid::GridTemplateArea]) -> String {
-    if areas.is_empty() {
-        return "none".to_owned();
-    }
-    let max_row = areas.iter().map(|a| a.row_end).max().unwrap_or(1) as usize;
-    let max_col = areas.iter().map(|a| a.col_end).max().unwrap_or(1) as usize;
-    let (rows, cols) = (max_row.saturating_sub(1), max_col.saturating_sub(1));
+fn fmt_grid_areas(
+    areas: &[crate::computed::grid::GridTemplateArea],
+    area_rows: u32,
+    area_cols: u32,
+) -> String {
+    let (rows, cols) = (area_rows as usize, area_cols as usize);
     if rows == 0 || cols == 0 {
-        return String::new();
+        return "none".to_owned();
     }
     let mut grid = vec![vec!["."; cols]; rows];
     for area in areas {
@@ -2079,6 +2078,9 @@ mod tests {
         assert_eq!(get("[a] 1px [b]", columns).as_deref(), Some("[a] 1px [b]"));
         let repeated = "1px [a] repeat(1, [b] 2px [c]) [d] 3px";
         assert_eq!(get(repeated, columns).as_deref(), Some(repeated));
+        let areas = "grid-template-areas";
+        assert_eq!(get("\"first ...\"", areas).as_deref(), Some("\"first .\""));
+        assert_eq!(get("\"a\" \".\"", areas).as_deref(), Some("\"a\" \".\""));
     }
 
     #[test]
