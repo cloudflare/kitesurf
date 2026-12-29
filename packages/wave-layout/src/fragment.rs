@@ -1123,17 +1123,45 @@ fn grow_small<T>(vec: &mut Vec<T>, extra: usize) {
     vec.reserve_exact((vec.capacity() + step).max(need) - vec.len());
 }
 
-/// A map from a fragment id to a value, in chunks of 256 arena slots. Fragment ids are dense
+/// An id that is a place in an arena.
+pub(crate) trait ArenaId: Copy {
+    fn slot(self) -> u32;
+    fn from_slot(slot: u32) -> Option<Self>;
+}
+
+impl ArenaId for FragmentId {
+    fn slot(self) -> u32 {
+        self.index()
+    }
+    fn from_slot(slot: u32) -> Option<Self> {
+        Self::from_index(slot)
+    }
+}
+
+impl ArenaId for BoxId {
+    fn slot(self) -> u32 {
+        self.index()
+    }
+    fn from_slot(slot: u32) -> Option<Self> {
+        Self::from_index(slot)
+    }
+}
+
+/// A map from a fragment or box id to a value, in chunks of 256 arena slots. The ids are dense
 /// arena indices, so a chunk and its slot find a value in two loads and no table is copied when
 /// the page grows.
 #[derive(Debug)]
-pub(crate) struct ChunkedMap<V> {
+pub(crate) struct ChunkedMap<V, K = FragmentId> {
     chunks: Vec<Option<Box<Chunk<V>>>>,
+    key: std::marker::PhantomData<K>,
 }
 
-impl<V> Default for ChunkedMap<V> {
+impl<V, K> Default for ChunkedMap<V, K> {
     fn default() -> Self {
-        Self { chunks: Vec::new() }
+        Self {
+            chunks: Vec::new(),
+            key: std::marker::PhantomData,
+        }
     }
 }
 
@@ -1194,27 +1222,27 @@ impl<V> Chunk<V> {
     }
 }
 
-impl<V> ChunkedMap<V> {
-    pub(crate) fn get(&self, id: FragmentId) -> Option<&V> {
-        let slot = id.index();
+impl<V, K: ArenaId> ChunkedMap<V, K> {
+    pub(crate) fn get(&self, id: K) -> Option<&V> {
+        let slot = id.slot();
         let chunk = self.chunks.get((slot >> 8) as usize)?.as_deref()?;
         let at = chunk.position((slot & 255) as usize)?;
         chunk.entries.get(at)
     }
 
-    pub(crate) fn get_mut(&mut self, id: FragmentId) -> Option<&mut V> {
-        let slot = id.index();
+    pub(crate) fn get_mut(&mut self, id: K) -> Option<&mut V> {
+        let slot = id.slot();
         let chunk = self.chunks.get_mut((slot >> 8) as usize)?.as_mut()?;
         let at = chunk.position((slot & 255) as usize)?;
         chunk.entries.get_mut(at)
     }
 
-    pub(crate) fn contains_key(&self, id: FragmentId) -> bool {
+    pub(crate) fn contains_key(&self, id: K) -> bool {
         self.get(id).is_some()
     }
 
-    pub(crate) fn insert(&mut self, id: FragmentId, value: V) {
-        let slot = id.index();
+    pub(crate) fn insert(&mut self, id: K, value: V) {
+        let slot = id.slot();
         let chunk_index = (slot >> 8) as usize;
         if chunk_index >= self.chunks.len() {
             let extra = chunk_index + 1 - self.chunks.len();
@@ -1225,8 +1253,8 @@ impl<V> ChunkedMap<V> {
         chunk.insert((slot & 255) as u8, value);
     }
 
-    pub(crate) fn remove(&mut self, id: FragmentId) -> Option<V> {
-        let slot = id.index();
+    pub(crate) fn remove(&mut self, id: K) -> Option<V> {
+        let slot = id.slot();
         let chunk_index = (slot >> 8) as usize;
         let chunk = self.chunks.get_mut(chunk_index)?.as_mut()?;
         let removed = chunk.remove((slot & 255) as u8)?;
@@ -1237,7 +1265,7 @@ impl<V> ChunkedMap<V> {
     }
 
     /// Every entry, in chunk order. A chunk that holds none has given its memory back.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (FragmentId, &V)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
         self.chunks
             .iter()
             .enumerate()
@@ -1246,19 +1274,52 @@ impl<V> ChunkedMap<V> {
                 chunk.as_ref().into_iter().flat_map(move |chunk| {
                     chunk.iter().map(move |(slot, value)| {
                         let index = base + u32::from(slot);
-                        let id = FragmentId::from_index(index).expect("a stored slot has an id");
+                        let id = K::from_slot(index).expect("a stored slot has an id");
                         (id, value)
                     })
                 })
             })
     }
 
-    pub(crate) fn keys(&self) -> impl Iterator<Item = FragmentId> + '_ {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = K> + '_ {
         self.iter().map(|(id, _)| id)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.chunks.iter().all(Option::is_none)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.iter().flatten().count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let chunks = self.chunks.iter().flatten().map(|chunk| {
+            let entries = chunk.entries.capacity() * std::mem::size_of::<V>();
+            std::mem::size_of::<Chunk<V>>() + chunk.slots.capacity() + entries
+        });
+        self.chunks.capacity() * std::mem::size_of::<usize>() + chunks.sum::<usize>()
+    }
+
+    /// Take every entry out. Each chunk goes as soon as it was read, so moving them to another
+    /// map does not need the memory of both.
+    pub(crate) fn into_entries(self) -> impl Iterator<Item = (K, V)> {
+        let chunks = (0u32..).step_by(256).zip(self.chunks);
+        chunks.flat_map(|(base, chunk)| {
+            chunk.into_iter().flat_map(move |chunk| {
+                let entries = chunk.slots.into_iter().zip(chunk.entries);
+                entries.map(move |(slot, value)| {
+                    let id = K::from_slot(base + u32::from(slot)).expect("a stored slot has an id");
+                    (id, value)
+                })
+            })
+        })
+    }
+
     /// Keep only the entries that `keep` accepts, freeing a chunk that it empties.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(FragmentId, &mut V) -> bool) {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(K, &mut V) -> bool) {
         for chunk_index in 0..self.chunks.len() {
             let base = (chunk_index as u32) << 8;
             let Some(chunk) = self.chunks[chunk_index].as_mut() else {
@@ -1268,7 +1329,7 @@ impl<V> ChunkedMap<V> {
             while at < chunk.entries.len() {
                 let slot = chunk.slots[at];
                 let index = base + u32::from(slot);
-                let id = FragmentId::from_index(index).expect("a stored slot has an id");
+                let id = K::from_slot(index).expect("a stored slot has an id");
                 if keep(id, &mut chunk.entries[at]) {
                     at += 1;
                     continue;

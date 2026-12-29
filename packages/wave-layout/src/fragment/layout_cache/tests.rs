@@ -47,8 +47,7 @@ fn found(cache: &LayoutCache, index: u32, hash: u64) -> Option<FragmentId> {
 }
 
 fn chunks(table: &LayoutTable) -> usize {
-    let chunks = table.chunks.iter();
-    chunks.filter(|chunk| !chunk.is_empty()).count()
+    table.chunk_count()
 }
 
 #[test]
@@ -59,12 +58,19 @@ fn a_page_of_any_size_keeps_a_small_layout_for_each_box() {
     let cache = cache_of(&layouts);
     assert_eq!(cache.len(), count as usize);
     assert_eq!(found(&cache, count - 1, 7), Some(fragment(count - 1)));
-    let slots: usize = cache.last.chunks.iter().map(Vec::capacity).sum();
-    assert!(slots < count as usize + CHUNK_LEN, "{slots} slots");
-    let headers = size_of::<Vec<LayoutCacheEntry>>() * cache.last.chunks.capacity();
-    let bytes = slots * size_of::<LayoutCacheEntry>() + headers;
-    assert!(bytes <= 25 * count as usize, "{bytes} bytes");
+    let bytes = cache.last.heap_bytes();
+    assert!(bytes <= 27 * count as usize, "{bytes} bytes");
     assert_eq!(cache.laid_out.capacity(), 0);
+}
+
+#[test]
+fn boxes_without_a_layout_take_almost_no_memory() {
+    let count = 100_000;
+    let layouts: Vec<_> = (0..count).map(|index| (index * 3, 7, index)).collect();
+    let cache = cache_of(&layouts);
+    assert_eq!(cache.len(), count as usize);
+    let bytes = cache.last.heap_bytes();
+    assert!(bytes <= 34 * count as usize, "{bytes} bytes");
 }
 
 #[test]
@@ -135,7 +141,7 @@ fn a_pass_that_did_not_end_leaves_nothing() {
 
 #[test]
 fn layouts_follow_their_boxes_to_new_ids() {
-    let far = 3 * CHUNK_LEN as u32;
+    let far = 3 * 256;
     let mut cache = cache_of(&[(0, 7, 0), (1, 8, 1), (2, 9, 2), (far, 5, 3)]);
     cache.keep_boxes(|id| match id.index() {
         0 => Some(box_id(2)),
@@ -169,7 +175,7 @@ fn layouts_made_without_a_pass_give_their_table_back() {
 
 #[test]
 fn only_boxes_with_a_layout_take_memory() {
-    let far = 100 * CHUNK_LEN as u32;
+    let far = 100 * 256;
     let mut cache = cache_of(&[(1, 7, 3), (far, 7, 4)]);
     assert_eq!(chunks(&cache.last), 2, "none for the boxes between them");
     cache.begin_pass();

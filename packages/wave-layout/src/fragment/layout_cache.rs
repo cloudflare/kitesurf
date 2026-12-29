@@ -9,90 +9,21 @@ use rustc_hash::FxHashSet;
 
 use crate::fc::inline::PreparedInlines;
 use crate::fc::measure_cache::MeasureCache;
+use crate::fragment::ChunkedMap;
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 
-/// Boxes in a chunk. One takes 6 KiB, which a small page can afford, and a large page never needs
-/// several megabytes in one piece, or twice while they grow.
-const CHUNK_LEN: usize = 256;
+/// The layouts by box. On a long page about a third of the boxes have one, so a box without one
+/// must cost next to nothing.
+type LayoutTable = ChunkedMap<LayoutCacheEntry, BoxId>;
 
-/// One layout for each box, by the index of the box. A slot without a fragment is vacant, and a
-/// chunk of vacant slots has no memory.
-#[derive(Debug, Default)]
-struct LayoutTable {
-    chunks: Vec<Vec<LayoutCacheEntry>>,
-}
-
-fn place_of(box_id: BoxId) -> (usize, usize) {
-    let index = box_id.index() as usize;
-    (index / CHUNK_LEN, index % CHUNK_LEN)
-}
-
-impl LayoutTable {
-    fn get(&self, box_id: BoxId) -> Option<&LayoutCacheEntry> {
-        let (chunk, slot) = place_of(box_id);
-        let entry = self.chunks.get(chunk)?.get(slot)?;
-        entry.prev_frag_id.is_some().then_some(entry)
-    }
-
-    fn put(&mut self, box_id: BoxId, entry: LayoutCacheEntry) {
-        let (chunk, slot) = place_of(box_id);
-        if chunk >= self.chunks.len() {
-            self.chunks.resize_with(chunk + 1, Vec::new);
-        }
-        let chunk = &mut self.chunks[chunk];
-        if chunk.is_empty() {
-            *chunk = vec![LayoutCacheEntry::default(); CHUNK_LEN];
-        }
-        chunk[slot] = entry;
-    }
-
-    fn take(&mut self, box_id: BoxId) -> Option<LayoutCacheEntry> {
-        let (chunk, slot) = place_of(box_id);
-        let entry = std::mem::take(self.chunks.get_mut(chunk)?.get_mut(slot)?);
-        entry.prev_frag_id.is_some().then_some(entry)
-    }
-
-    /// Give each layout the fragment that `new_id` returns for its own, and drop it if there is
-    /// none. Chunks that lose their last layout give their memory back.
-    fn rename_fragments(&mut self, new_id: impl Fn(FragmentId) -> Option<FragmentId>) {
-        for chunk in &mut self.chunks {
-            let mut any = false;
-            for entry in chunk.iter_mut() {
-                let Some(id) = entry.prev_frag_id else {
-                    continue;
-                };
-                #[cfg(test)]
-                crate::fragment_visits::visit_some(Some(id));
-                let id = new_id(id);
-                entry.prev_frag_id = id;
-                any |= id.is_some();
-            }
-            if !any {
-                *chunk = Vec::new();
-            }
-        }
-        while self.chunks.last().is_some_and(|chunk| chunk.is_empty()) {
-            self.chunks.pop();
-        }
-        if self.chunks.is_empty() {
-            self.chunks = Vec::new();
-        }
-    }
-
-    fn has_chunks(&self) -> bool {
-        self.chunks.iter().any(|chunk| !chunk.is_empty())
-    }
-
-    /// Take all layouts out. Each chunk goes as soon as it was read, so moving them to another
-    /// table does not need the memory of both.
-    fn into_layouts(self) -> impl Iterator<Item = (BoxId, LayoutCacheEntry)> {
-        let starts = (0u32..).step_by(CHUNK_LEN);
-        starts
-            .zip(self.chunks)
-            .flat_map(|(start, chunk)| (start..).zip(chunk))
-            .filter(|(_, entry)| entry.prev_frag_id.is_some())
-            .filter_map(|(index, entry)| Some((BoxId::from_index(index)?, entry)))
-    }
+/// Give each layout the fragment that `new_id` returns for its own, and drop it if there is none.
+fn rename_fragments(table: &mut LayoutTable, new_id: impl Fn(FragmentId) -> Option<FragmentId>) {
+    table.retain(|_, entry| {
+        #[cfg(test)]
+        crate::fragment_visits::visit_some(entry.prev_frag_id);
+        entry.prev_frag_id = entry.prev_frag_id.and_then(&new_id);
+        entry.prev_frag_id.is_some()
+    });
 }
 
 /// A pass reads the layouts of the last one and writes its own apart from them. A box can be laid
@@ -150,12 +81,12 @@ impl LayoutCache {
     pub(crate) fn finish_pass(&mut self, copy_of: impl Fn(FragmentId) -> Option<FragmentId>) {
         self.measures.finish_pass(self.laid_out.len());
         self.is_open = false;
-        self.last.rename_fragments(copy_of);
+        rename_fragments(&mut self.last, copy_of);
         let laid_out = std::mem::take(&mut self.laid_out);
         let mut current = std::mem::take(&mut self.current);
-        if self.last.has_chunks() {
+        if !self.last.is_empty() {
             for box_id in laid_out {
-                self.keep_layout(box_id, current.take(box_id));
+                self.keep_layout(box_id, current.remove(box_id));
             }
         } else {
             self.last = current;
@@ -180,7 +111,7 @@ impl LayoutCache {
         if copied.is_some_and(|copied| copied.constraint_hash != entry.constraint_hash) {
             self.measures.lose_requests(box_id);
         }
-        self.last.put(box_id, entry);
+        self.last.insert(box_id, entry);
     }
 
     pub(crate) fn note_trial_copy(&mut self, box_id: Option<BoxId>, hash: u64) {
@@ -219,7 +150,7 @@ impl LayoutCache {
     /// their fragments are still in the tree.
     pub(crate) fn keep_new_layouts(&mut self) {
         for box_id in std::mem::take(&mut self.laid_out) {
-            let entry = self.current.take(box_id);
+            let entry = self.current.remove(box_id);
             self.keep_layout(box_id, entry);
         }
         self.current = LayoutTable::default();
@@ -255,20 +186,20 @@ impl LayoutCache {
     }
 
     fn change_layout(&mut self, box_id: BoxId, change: impl FnOnce(&mut LayoutCacheEntry)) {
-        if let Some(mut entry) = self.last.take(box_id) {
+        if let Some(mut entry) = self.last.remove(box_id) {
             change(&mut entry);
-            self.last.put(box_id, entry);
+            self.last.insert(box_id, entry);
         }
     }
 
     /// Drop the layout of a box, but keep what was measured of it.
     /// Its fragment is gone, and its content is the same.
     pub(crate) fn forget_layout(&mut self, box_id: BoxId) {
-        self.last.take(box_id);
+        self.last.remove(box_id);
     }
 
     pub fn insert(&mut self, box_id: BoxId, entry: LayoutCacheEntry) {
-        self.current.put(box_id, entry);
+        self.current.insert(box_id, entry);
         self.laid_out.push(box_id);
     }
 
@@ -280,7 +211,7 @@ impl LayoutCache {
     /// those next, and the next pass would copy the wrong fragment.
     pub(crate) fn take_back(&mut self, mark: usize) {
         for box_id in self.laid_out.drain(mark..) {
-            self.current.take(box_id);
+            self.current.remove(box_id);
         }
     }
 
@@ -296,9 +227,9 @@ impl LayoutCache {
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
         self.measures.keep_boxes(&new_id);
         self.prepared = PreparedInlines::default();
-        for (box_id, entry) in std::mem::take(&mut self.last).into_layouts() {
+        for (box_id, entry) in std::mem::take(&mut self.last).into_entries() {
             if let Some(box_id) = new_id(box_id) {
-                self.last.put(box_id, entry);
+                self.last.insert(box_id, entry);
             }
         }
     }
@@ -306,13 +237,12 @@ impl LayoutCache {
     /// Drop the layouts whose fragments are gone. Their ids belong to other boxes next, and a reuse
     /// would copy one of those.
     pub(crate) fn forget_fragments(&mut self, freed: &FxHashSet<FragmentId>) {
-        self.last
-            .rename_fragments(|id| (!freed.contains(&id)).then_some(id));
+        rename_fragments(&mut self.last, |id| (!freed.contains(&id)).then_some(id));
     }
 
     pub fn invalidate_box(&mut self, box_id: BoxId) {
         self.measures.invalidate(box_id);
-        self.last.take(box_id);
+        self.last.remove(box_id);
     }
 
     pub fn clear(&mut self) {
@@ -324,8 +254,7 @@ impl LayoutCache {
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        let entries = self.last.chunks.iter().flatten();
-        entries.filter_map(|entry| entry.prev_frag_id).count()
+        self.last.iter().count()
     }
 
     #[cfg(test)]
