@@ -893,7 +893,7 @@ pub(crate) use keyword_enum;
 keyword_enum! {
     DisplayMode default Inline { None => "none", Contents => "contents", Block => "block", Inline => "inline", InlineBlock => "inline-block", Flex => "flex", InlineFlex => "inline-flex", Grid => "grid", InlineGrid => "inline-grid", Table => "table", InlineTable => "inline-table", TableRowGroup => "table-row-group", TableHeaderGroup => "table-header-group", TableFooterGroup => "table-footer-group", TableRow => "table-row", TableCell => "table-cell", TableColumn => "table-column", TableColumnGroup => "table-column-group", TableCaption => "table-caption", ListItem => "list-item", FlowRoot => "flow-root", FlowRootListItem => "flow-root list-item", InlineListItem => "inline list-item", InlineFlowRootListItem => "inline flow-root list-item", Ruby => "ruby", BlockRuby => "block ruby", RubyBase => "ruby-base", RubyBaseContainer => "ruby-base-container", RubyText => "ruby-text", RubyTextContainer => "ruby-text-container" };
     PositionKind default Static { Static => "static", Relative => "relative", Absolute => "absolute", Fixed => "fixed", Sticky => "sticky" };
-    FloatSide default None { None => "none", Left => "left", Right => "right" };
+    FloatSide default None { None => "none", Left => "left", Right => "right", InlineStart => "inline-start", InlineEnd => "inline-end" };
     ClearSide default None { None => "none", Left => "left", Right => "right", Both => "both", InlineStart => "inline-start", InlineEnd => "inline-end" };
     BoxSizing default ContentBox { ContentBox => "content-box", BorderBox => "border-box" };
     WritingMode default HorizontalTb { HorizontalTb => "horizontal-tb", VerticalRl => "vertical-rl", VerticalLr => "vertical-lr", SidewaysRl => "sideways-rl", SidewaysLr => "sideways-lr" };
@@ -913,7 +913,7 @@ keyword_enum! {
     Visibility default Visible { Visible => "visible", Hidden => "hidden", Collapse => "collapse" };
     FlexDirection default Row { Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse" };
     FlexWrap default NoWrap { NoWrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse", Balance => "balance", WrapReverseBalance => "wrap-reverse balance" };
-    AlignValue default Normal { Auto => "auto", Normal => "normal", Stretch => "stretch", Start => "start", End => "end", FlexStart => "flow-start", FlexEnd => "flow-end", SelfStart => "self-start", SelfEnd => "self-end", Left => "left", Right => "right", Center => "center", AnchorCenter => "anchor-center", Baseline => "baseline", LastBaseline => "last baseline", SpaceBetween => "space-between", SpaceAround => "space-around", SpaceEvenly => "space-evenly", Legacy => "legacy", LegacyLeft => "legacy left", LegacyRight => "legacy right", LegacyCenter => "legacy center" };
+    AlignValue default Normal { Auto => "auto", Normal => "normal", Stretch => "stretch", Start => "start", End => "end", FlexStart => "flow-start", FlexEnd => "flow-end", SelfStart => "self-start", SelfEnd => "self-end", Left => "left", Right => "right", Center => "center", AnchorCenter => "anchor-center", Baseline => "baseline", LastBaseline => "last baseline", SpaceBetween => "space-between", SpaceAround => "space-around", SpaceEvenly => "space-evenly", Legacy => "legacy", LegacyLeft => "legacy left", LegacyRight => "legacy right", LegacyCenter => "legacy center", SafeStart => "safe start", UnsafeStart => "unsafe start", SafeEnd => "safe end", UnsafeEnd => "unsafe end", SafeFlexStart => "safe flow-start", UnsafeFlexStart => "unsafe flow-start", SafeFlexEnd => "safe flow-end", UnsafeFlexEnd => "unsafe flow-end", SafeSelfStart => "safe self-start", UnsafeSelfStart => "unsafe self-start", SafeSelfEnd => "safe self-end", UnsafeSelfEnd => "unsafe self-end", SafeLeft => "safe left", UnsafeLeft => "unsafe left", SafeRight => "safe right", UnsafeRight => "unsafe right", SafeCenter => "safe center", UnsafeCenter => "unsafe center" };
     TableLayoutMode default Auto { Auto => "auto", Fixed => "fixed" };
     BorderCollapse default Separate { Separate => "separate", Collapse => "collapse" };
     CaptionSide default Top { Top => "top", Bottom => "bottom" };
@@ -932,6 +932,17 @@ identity_ops!(
     GridStyleId,
     EffectsStyleId
 );
+
+impl FloatSide {
+    /// Physical side for layout; logical keywords follow the direction.
+    pub fn resolved(self, direction: Direction) -> Self {
+        match (self, direction) {
+            (Self::InlineStart, Direction::Ltr) | (Self::InlineEnd, Direction::Rtl) => Self::Left,
+            (Self::InlineStart, Direction::Rtl) | (Self::InlineEnd, Direction::Ltr) => Self::Right,
+            (other, _) => other,
+        }
+    }
+}
 
 impl ClearSide {
     /// Physical side for layout; logical keywords follow the direction.

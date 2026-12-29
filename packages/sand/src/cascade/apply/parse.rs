@@ -419,35 +419,46 @@ fn has_content_control(text: &str) -> bool {
     text.bytes().any(|b| b.is_ascii_control())
 }
 
-fn write_counter_token(tok: &str, out: &mut String) -> bool {
+fn counter_token_parts(tok: &str) -> Option<(bool, Vec<String>)> {
     let (multi, prefix_len) =
         if tok.len() > 9 && tok.as_bytes()[..9].eq_ignore_ascii_case(b"counters(") {
             (true, 9)
         } else if tok.len() > 8 && tok.as_bytes()[..8].eq_ignore_ascii_case(b"counter(") {
             (false, 8)
         } else {
-            return false;
+            return None;
         };
-    let Some(inner) = tok
+    let inner = tok
         .strip_suffix(')')
-        .and_then(|rest| rest.get(prefix_len..))
-    else {
-        return false;
-    };
+        .and_then(|rest| rest.get(prefix_len..))?;
     let cleaned = strip_comments(inner);
     let limits = StyleLimits::default();
-    let Some(parts) = split_tokens(&cleaned, Sep::Comma, &limits, true) else {
+    let parts = split_tokens(&cleaned, Sep::Comma, &limits, true)?;
+    if parts.iter().any(|part| part.trim_ascii().is_empty()) {
+        return None;
+    }
+    let parts = parts
+        .iter()
+        .map(|part| part.trim_ascii().to_owned())
+        .collect();
+    Some((multi, parts))
+}
+
+fn write_counter_token(tok: &str, out: &mut String) -> bool {
+    let Some((multi, parts)) = counter_token_parts(tok) else {
         return false;
     };
-    if parts.iter().any(|part| part.trim_ascii().is_empty()) {
-        return false;
-    }
+    let style_index = if multi { 2 } else { 1 };
     out.push_str(if multi { "counters(" } else { "counter(" });
+    let mut written = 0usize;
     for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
+        if index == style_index && crate::ascii::eq_ci(part, "decimal") {
+            continue;
+        }
+        if written > 0 {
             out.push_str(", ");
         }
-        let part = part.trim_ascii();
+        written += 1;
         if is_quoted_css_string(part) {
             let decoded = crate::syntax::unescape_css(&part[1..part.len() - 1]);
             serialize_string(&decoded, out);
@@ -460,6 +471,23 @@ fn write_counter_token(tok: &str, out: &mut String) -> bool {
     }
     out.push(')');
     true
+}
+
+fn write_computed_counter(multi: bool, parts: &[String], out: &mut String) {
+    let style_index = if multi { 2 } else { 1 };
+    out.push_str(if multi { "counters(" } else { "counter(" });
+    let mut written = 0usize;
+    for (index, part) in parts.iter().enumerate() {
+        if index == style_index && crate::ascii::eq_ci(part, "decimal") {
+            continue;
+        }
+        if written > 0 {
+            out.push_str(", ");
+        }
+        written += 1;
+        out.push_str(part);
+    }
+    out.push(')');
 }
 
 fn write_controlled_token(tok: &str, out: &mut String) {
@@ -560,6 +588,10 @@ pub(super) fn content_computed(
         }
         first = false;
         let tok = component.text();
+        if let Some((multi, parts)) = counter_token_parts(tok) {
+            write_computed_counter(multi, &parts, &mut out);
+            continue;
+        }
         let image = if crate::ascii::eq_ci(tok, "none") {
             None
         } else {
@@ -589,21 +621,15 @@ fn inline_side(trimmed: &str) -> Option<bool> {
     }
 }
 
-/// Logical start maps to left in LTR and right in RTL; end is the opposite.
-fn inline_left(start: bool, direction: Direction) -> bool {
-    start != (direction == Direction::Rtl)
-}
-
 #[inline(never)]
-pub(super) fn parse_float(v: &str, direction: Direction) -> Option<FloatSide> {
+pub(super) fn parse_float(v: &str) -> Option<FloatSide> {
     let trimmed = v.trim_ascii();
     if let Some(start) = inline_side(trimmed) {
-        let side = if inline_left(start, direction) {
-            FloatSide::Left
+        return Some(if start {
+            FloatSide::InlineStart
         } else {
-            FloatSide::Right
-        };
-        return Some(side);
+            FloatSide::InlineEnd
+        });
     }
     parse_float_physical(trimmed)
 }
@@ -1019,8 +1045,8 @@ const ALIGN_CONTENT_MASK: u32 = 0x1e4fd;
 const JUSTIFY_CONTENT_MASK: u32 = 0x1fcf9;
 const ALIGN_ITEMS_MASK: u32 = 0x187fd;
 const ALIGN_SELF_MASK: u32 = 0x187ff;
-const JUSTIFY_ITEMS_MASK: u32 = 0x19ffd;
-const JUSTIFY_SELF_MASK: u32 = 0x19fff;
+const JUSTIFY_ITEMS_MASK: u32 = 0x18ffd;
+const JUSTIFY_SELF_MASK: u32 = 0x18fff;
 
 pub(crate) fn parse_align_compile(prop: PropertyId, v: &str) -> Option<AlignValue> {
     use PropertyId::*;
@@ -1095,6 +1121,27 @@ fn parse_self_position(word: &str, inline: bool) -> Option<AlignValue> {
     parse_content_position(word, inline).or_else(|| find_ci(SELF, AlignValue::as_str, word))
 }
 
+fn with_safety(value: AlignValue, safe: bool) -> AlignValue {
+    use AlignValue::*;
+    let (safe_value, unsafe_value) = match value {
+        Start => (SafeStart, UnsafeStart),
+        End => (SafeEnd, UnsafeEnd),
+        FlexStart => (SafeFlexStart, UnsafeFlexStart),
+        FlexEnd => (SafeFlexEnd, UnsafeFlexEnd),
+        SelfStart => (SafeSelfStart, UnsafeSelfStart),
+        SelfEnd => (SafeSelfEnd, UnsafeSelfEnd),
+        Left => (SafeLeft, UnsafeLeft),
+        Right => (SafeRight, UnsafeRight),
+        Center => (SafeCenter, UnsafeCenter),
+        _ => return value,
+    };
+    if safe {
+        safe_value
+    } else {
+        unsafe_value
+    }
+}
+
 fn parse_overflow_position(
     trimmed: &str,
     inline: bool,
@@ -1108,10 +1155,14 @@ fn parse_overflow_position(
     if words.next().is_some() {
         return None;
     }
-    if !crate::ascii::eq_ci_any(first, &["safe", "unsafe"]) {
+    let safe = if crate::ascii::eq_ci(first, "safe") {
+        true
+    } else if crate::ascii::eq_ci(first, "unsafe") {
+        false
+    } else {
         return None;
-    }
-    position(second, inline)
+    };
+    position(second, inline).map(|value| with_safety(value, safe))
 }
 
 fn parse_content_align(trimmed: &str, inline: bool) -> Option<AlignValue> {
@@ -1217,7 +1268,8 @@ pub(super) fn parse_justify_items(v: &str) -> Option<AlignValue> {
         if extra {
             return None;
         }
-        return parse_self_position(rest, true);
+        let safe = first.is_some_and(|w| crate::ascii::eq_ci(w, "safe"));
+        return parse_self_position(rest, true).map(|value| with_safety(value, safe));
     }
     parse_justify_single(trimmed)
 }
@@ -1589,7 +1641,8 @@ pub(super) fn parse_line_height(
         CalcLength::Px(px) => px,
         CalcLength::Pct(pct) => (f64::from(font_size) * f64::from(pct) / 100.0) as f32,
         CalcLength::Calc { px, pct } => {
-            (f64::from(px) + f64::from(font_size) * f64::from(pct) / 100.0) as f32
+            let pct_px = (f64::from(font_size) * f64::from(pct) / 100.0 * 64.0).floor() / 64.0;
+            (f64::from(px) + pct_px) as f32
         }
         CalcLength::Expr(node) => node.resolve(font_size, 0.0),
     };
@@ -2292,6 +2345,18 @@ mod tests {
             parse_line_height("min(200%, 40px)", 16.0, &c, &l),
             Some(LineHeightValue::Px(32.0))
         );
+        assert_eq!(
+            parse_line_height("calc(1px + 5%)", 16.0, &c, &l),
+            Some(LineHeightValue::Px(1.796875))
+        );
+        assert_eq!(
+            parse_line_height("calc(10px - 5%)", 16.0, &c, &l),
+            Some(LineHeightValue::Px(9.1875))
+        );
+        assert_eq!(
+            parse_line_height("5%", 16.0, &c, &l),
+            Some(LineHeightValue::Px(0.8))
+        );
         let size = parse_font_size("clamp(12px, 80%, 20px)", 16.0, &c, &l).unwrap();
         assert!((size - 12.8).abs() < 1e-3, "{size}");
         assert_eq!(
@@ -2407,10 +2472,37 @@ mod tests {
         );
         assert_eq!(parse_justify_items("safe normal"), None);
         assert_eq!(parse_justify_items("unsafe stretch"), None);
-        assert_eq!(parse_justify_items("safe center"), Some(AlignValue::Center));
+        assert_eq!(
+            parse_justify_items("safe center"),
+            Some(AlignValue::SafeCenter)
+        );
         assert_eq!(
             parse_justify_items("safe flow-start"),
-            Some(AlignValue::FlexStart)
+            Some(AlignValue::SafeFlexStart)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::JustifyContent, "unsafe end"),
+            Some(AlignValue::UnsafeEnd)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignItems, "safe self-start"),
+            Some(AlignValue::SafeSelfStart)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::JustifyItems, "unsafe right"),
+            Some(AlignValue::UnsafeRight)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignSelf, "safe center"),
+            Some(AlignValue::SafeCenter)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::JustifySelf, "unsafe left"),
+            Some(AlignValue::UnsafeLeft)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignContent, "unsafe flex-start"),
+            Some(AlignValue::UnsafeFlexStart)
         );
         assert_eq!(
             parse_align_for(PropertyId::AlignContent, "flow-end"),
@@ -2420,6 +2512,17 @@ mod tests {
             parse_align_compile(PropertyId::AlignContent, "flow-start"),
             Some(AlignValue::FlexStart)
         );
+        for (prop, value) in [
+            (PropertyId::JustifyItems, "space-between"),
+            (PropertyId::JustifyItems, "space-around"),
+            (PropertyId::JustifyItems, "space-evenly"),
+            (PropertyId::JustifySelf, "space-between"),
+            (PropertyId::JustifySelf, "space-around"),
+            (PropertyId::JustifySelf, "space-evenly"),
+        ] {
+            assert_eq!(parse_align_compile(prop, value), None, "{value}");
+            assert_eq!(parse_align_for(prop, value), None, "{value}");
+        }
         assert_eq!(
             parse_align_compile(PropertyId::AlignContent, "flex-start"),
             Some(AlignValue::FlexStart)

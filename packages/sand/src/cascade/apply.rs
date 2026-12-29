@@ -4613,10 +4613,7 @@ fn apply_one(
             }
             None => false,
         },
-        Float => assign_some!(
-            s.box_style.float,
-            parse::parse_float(v, s.box_style.direction)
-        ),
+        Float => assign_some!(s.box_style.float, parse::parse_float(v)),
         Clear => assign_some!(s.box_style.clear, parse::parse_clear(v)),
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
             set_specified_width(&mut s.specified_border_w[side_idx(prop)], v, ctx, limits)
@@ -5334,7 +5331,7 @@ mod tests {
     use super::*;
     use crate::cascade::rule_index::{Origin, push_text};
     use crate::cascade::{resolve_document, DocumentStyles};
-    use crate::computed::{ClearSide, Direction, Rgba8, TextWrapStyle};
+    use crate::computed::{AlignValue, ClearSide, Direction, Rgba8, TextWrapStyle};
     use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
     use crate::selectors::Specificity;
 
@@ -6286,22 +6283,45 @@ mod tests {
     }
 
     #[test]
+    fn place_content_keeps_overflow_safety() {
+        let (styles, id, b) = style("div { place-content: space-evenly unsafe end; }");
+        assert_eq!(b.align_content, AlignValue::SpaceEvenly);
+        assert_eq!(b.justify_content, AlignValue::UnsafeEnd);
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "justify-content")
+                .as_deref(),
+            Some("unsafe end")
+        );
+    }
+
+    #[test]
     fn logical_float_and_clear_follow_direction() {
         let css = "div { float: inline-start; clear: inline-end; }";
         let b = style(css).2;
-        assert_eq!((b.float, b.clear), (FloatSide::Left, ClearSide::InlineEnd));
+        assert_eq!(
+            (b.float, b.clear),
+            (FloatSide::InlineStart, ClearSide::InlineEnd)
+        );
+        assert_eq!(b.float.resolved(b.direction), FloatSide::Left);
         assert_eq!(b.clear.resolved(b.direction), ClearSide::Right);
         let css = "div { direction: rtl; float: inline-end; clear: inline-start; }";
         let (styles, id, b) = style(css);
         assert_eq!(b.direction, Direction::Rtl);
         assert_eq!(
             (b.float, b.clear),
-            (FloatSide::Left, ClearSide::InlineStart)
+            (FloatSide::InlineEnd, ClearSide::InlineStart)
         );
+        assert_eq!(b.float.resolved(b.direction), FloatSide::Left);
         assert_eq!(b.clear.resolved(b.direction), ClearSide::Right);
         assert_eq!(
             styles.pool.serialize_property(id, "clear").as_deref(),
             Some("inline-start")
+        );
+        assert_eq!(
+            styles.pool.serialize_property(id, "float").as_deref(),
+            Some("inline-end")
         );
         let css = "div { direction: rtl; float: left; }";
         assert_eq!(style(css).2.float, FloatSide::Left);
@@ -6463,6 +6483,9 @@ mod tests {
             ("url(a.png)", "url(\"a.png\")"),
             ("'a' / 'alt'", "\"a\" / \"alt\""),
             ("counters(x, '.')", "counters(x, '.')"),
+            ("counter(name, decimal)", "counter(name)"),
+            ("counters(name, \".\", DECIMAL)", "counters(name, \".\")"),
+            ("counter(name, lower-roman)", "counter(name, lower-roman)"),
             (
                 "open-quote close-quote no-open-quote no-close-quote",
                 "open-quote close-quote no-open-quote no-close-quote",
