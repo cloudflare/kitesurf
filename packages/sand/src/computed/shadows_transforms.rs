@@ -771,11 +771,13 @@ pub fn write_transform(ops: &[TransformOp]) -> String {
     if ops.is_empty() {
         return "none".to_owned();
     }
+    let matrix = compose_4d_matrix(ops, 0.0, 0.0);
+    // A percentage needs the box size, so such a list stays as written.
     if ops
         .iter()
-        .any(|op| matches!(op, TransformOp::Perspective(_)))
+        .any(|op| matches!(op, TransformOp::Perspective(_) | TransformOp::Matrix3D(_)))
+        && matrix == compose_4d_matrix(ops, 1.0, 1.0)
     {
-        let matrix = compose_4d_matrix(ops, 0.0, 0.0);
         let two_d = [2, 3, 6, 7, 8, 9, 11, 14].iter().all(|&i| matrix[i] == 0.0);
         let mut out = String::new();
         if two_d {
@@ -1101,6 +1103,19 @@ mod tests {
             write_transform(&combined),
             "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1, -0.1, 10, 0, 0, 1)"
         );
+        for (input, expected) in [
+            (
+                "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3, 4, 0, 1)",
+                "matrix(1, 0, 0, 1, 3, 4)",
+            ),
+            (
+                "translateX(10%) perspective(10px)",
+                "translateX(10%) perspective(10px)",
+            ),
+        ] {
+            let ops = parse_transform_list(input, &ctx(), &limits()).unwrap();
+            assert_eq!(write_transform(&ops), expected, "{input}");
+        }
         let mixed = parse_transform_list("translateX(min(100%, 20px))", &ctx(), &limits()).unwrap();
         assert_eq!(write_transform(&mixed), "translateX(min(100%, 20px))");
         assert_eq!(
