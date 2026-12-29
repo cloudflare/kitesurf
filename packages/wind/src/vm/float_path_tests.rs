@@ -6,7 +6,7 @@ use alloc::string::String;
 
 use super::{compare_fast, fast_add, fast_add_imm, fast_div, fast_mul, fast_mul_imm, fast_sub};
 use crate::compiler::bytecode::Opcode;
-use crate::value::{CANON_NAN, SymbolId, Value};
+use crate::value::{CANON_NAN, SymbolId, TAG_SPECIAL, Value};
 
 fn eval(source: &str) -> String {
     crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
@@ -31,7 +31,11 @@ fn double_helpers_keep_canonical_f64_and_div_packs_exact_i32() {
         Value::from_f64(f64::NEG_INFINITY),
     )
     .expect("inf-inf");
+    assert!(nan.is_f64() && nan.as_f64_unchecked().is_nan());
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
     assert_eq!(nan.to_bits(), CANON_NAN);
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    assert_eq!(nan.to_bits() & 0x7FFF_FFFF_FFFF_FFFF, CANON_NAN);
 
     assert_eq!(
         fast_div(Value::from_i32(16), Value::from_i32(8)),
@@ -218,4 +222,134 @@ fn add_int_imm_and_update_numeric_on_doubles_preserve_signs_and_nan() {
         "2147483648|2147483647|1|0.5,1.5,2.5"
     );
     assert_eq!(eval(source), expected);
+}
+
+#[test]
+fn arithmetic_nan_matches_canonical_nan_everywhere() {
+    let source = r#"(() => {
+        const sub = (a, b) => a - b;
+        const add = (a, b) => a + b;
+        const mul = (a, b) => a * b;
+        const n = sub(Infinity, Infinity);
+        const nAdd = add(Infinity, -Infinity);
+        const nMul = mul(0, Infinity);
+        const sLit = new Set([NaN, n, nAdd, nMul]);
+        const sBoxed = new Set(["x", NaN, n]);
+        const sIter = new Set((function* () { yield NaN; yield n; yield nMul; })());
+        const sAdd = new Set();
+        sAdd.add(n);
+        sAdd.add(NaN);
+        sAdd.add(nAdd);
+        const m1 = new Map([[NaN, "a"]]);
+        const m2 = new Map([[n, "b"]]);
+        const before = [
+            sLit.size, sBoxed.size, sIter.size, sAdd.size,
+            sLit.has(NaN), sLit.has(n), sAdd.has(NaN), sAdd.has(n),
+            m1.get(n), m1.get(nAdd), m1.get(nMul), m2.get(NaN), m2.get(n),
+        ];
+        for (let i = 0; i < 16; i++) {
+            m1.set(i, i);
+            m2.set(i, i);
+            sAdd.add(i);
+        }
+        sAdd.add(NaN);
+        const arr = [1, n, 2];
+        const boxed = ["x", n, "y"];
+        return before.concat([
+            sAdd.size, sAdd.has(NaN), sAdd.has(n), m1.get(n), m2.get(NaN),
+            arr.includes(NaN), arr.includes(n), arr.indexOf(NaN), arr.indexOf(n),
+            boxed.includes(NaN), boxed.includes(n), boxed.indexOf(NaN), boxed.indexOf(n),
+            Object.is(NaN, n), Object.is(n, nAdd), Object.is(n, nMul),
+            n !== n, n === n, n === NaN, n !== NaN, Number.isNaN(n),
+        ]).join("|");
+    })()"#;
+    let expected = concat!(
+        "1|2|1|1|",
+        "true|true|true|true|",
+        "a|a|a|b|b|",
+        "17|true|true|a|b|",
+        "true|true|-1|-1|",
+        "true|true|-1|-1|",
+        "true|true|true|",
+        "true|false|false|true|true"
+    );
+    assert_eq!(eval(source), expected);
+}
+
+#[test]
+fn from_arith_f64_preserves_tag_safety_and_edge_cases() {
+    let check_nan = |label: &str, value: Value| {
+        assert!(value.is_f64(), "{label}: not f64 ({value:?})");
+        assert!(value.is_number(), "{label}: not number ({value:?})");
+        assert!(value.to_bits() < TAG_SPECIAL, "{label}: forged tag");
+        assert!(value.as_f64_unchecked().is_nan(), "{label}: not NaN");
+        #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+        assert_eq!(value.to_bits(), CANON_NAN, "{label}: expected CANON_NAN");
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        assert_eq!(
+            value.to_bits() & 0x7FFF_FFFF_FFFF_FFFF,
+            CANON_NAN,
+            "{label}: non-zero NaN payload"
+        );
+    };
+
+    let inf = Value::from_f64(f64::INFINITY);
+    let neg_inf = Value::from_f64(f64::NEG_INFINITY);
+    let zero = Value::from_f64(0.0);
+    let neg_zero = Value::from_f64(-0.0);
+    let canon_nan = Value::from_f64(f64::NAN);
+
+    let sub_nan = fast_sub(inf, inf).expect("inf-inf");
+    let add_nan = fast_add(inf, neg_inf).expect("inf+-inf");
+    let mul_nan = fast_mul(zero, inf).expect("0*inf");
+    let neg_mul_nan = fast_mul(neg_zero, inf).expect("-0*inf");
+    for (label, val) in [
+        ("inf-inf", sub_nan),
+        ("inf+-inf", add_nan),
+        ("0*inf", mul_nan),
+        ("-0*inf", neg_mul_nan),
+    ] {
+        check_nan(label, val);
+    }
+
+    for (tag, seed) in [("canon", canon_nan), ("arith", sub_nan)] {
+        check_nan(tag, fast_add(seed, Value::from_f64(1.5)).expect("nan+1.5"));
+        check_nan(tag, fast_add(Value::from_i32(2), seed).expect("2+nan"));
+        check_nan(tag, fast_sub(seed, Value::from_f64(1.5)).expect("nan-1.5"));
+        check_nan(tag, fast_mul(seed, Value::from_f64(2.0)).expect("nan*2"));
+        check_nan(tag, fast_add_imm(seed, 3, false).expect("nan+3"));
+        check_nan(tag, fast_add_imm(seed, 0, true).expect("nan+0 keep"));
+        check_nan(tag, fast_mul_imm(seed, 4).expect("nan*4"));
+    }
+
+    let nz_bits = (-0.0f64).to_bits();
+    assert_eq!(
+        fast_add(neg_zero, neg_zero).expect("-0+-0").to_bits(),
+        nz_bits
+    );
+    assert_eq!(fast_sub(neg_zero, zero).expect("-0-0").to_bits(), nz_bits);
+    assert_eq!(
+        fast_mul(Value::from_f64(-1.0), zero)
+            .expect("-1*0")
+            .to_bits(),
+        nz_bits
+    );
+    assert_eq!(fast_mul_imm(neg_zero, 1).expect("-0*1").to_bits(), nz_bits);
+
+    assert_eq!(
+        fast_add(Value::from_i32(i32::MAX), Value::from_i32(1)),
+        Some(Value::from_f64(2_147_483_648.0))
+    );
+    assert_eq!(
+        fast_sub(Value::from_i32(i32::MIN), Value::from_i32(1)),
+        Some(Value::from_f64(-2_147_483_649.0))
+    );
+    assert_eq!(
+        fast_mul(Value::from_i32(i32::MAX), Value::from_i32(2)),
+        Some(Value::from_f64(4_294_967_294.0))
+    );
+    assert_eq!(
+        fast_add_imm(Value::from_i32(i32::MAX), 1, false),
+        Some(Value::from_f64(2_147_483_648.0))
+    );
 }

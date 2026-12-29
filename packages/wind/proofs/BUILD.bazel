@@ -179,6 +179,17 @@ kani_proof_test(
 )
 
 kani_proof_test(
+    name = "value_nan",
+    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    harnesses = [
+        "prove_preferred_nan_tag_safety",
+        "prove_preferred_nan_equivalence",
+    ],
+    src = "value_nan.rs",
+    srcs = ["//packages/wind:src/value.rs"],
+)
+
+kani_proof_test(
     name = "verify_add",
     env_paths = {
         "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
@@ -413,6 +424,7 @@ test_suite(
         ":smoke_pass",
         ":smoke_fail",
         ":smoke_fail_playback",
+        ":value_nan",
         ":hot_opcodes",
         "//packages/wind/proofs/jumps_scan:suite",
         "//packages/wind/proofs/simple_rest:suite",

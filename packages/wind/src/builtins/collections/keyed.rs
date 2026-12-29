@@ -13,7 +13,7 @@ use crate::heap::arena::BufferBytes;
 use crate::heap::{Arena, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
 use crate::shape::DictObject;
 use crate::string::StringArena;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{CANON_NAN, ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
 #[inline]
@@ -419,6 +419,8 @@ fn canonical_f64_key(key: Value) -> Value {
     let int = number as i32;
     if f64::from(int) == number {
         Value::from_i32(int)
+    } else if number.is_nan() {
+        Value::from_bits(CANON_NAN)
     } else {
         key
     }

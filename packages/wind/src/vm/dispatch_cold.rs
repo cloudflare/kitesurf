@@ -539,7 +539,7 @@ pub(super) fn fast_add(left: Value, right: Value) -> Option<Value> {
     if let Some(x) = left.as_f64()
         && let Some(y) = right.as_f64()
     {
-        return Some(Value::from_f64(x + y));
+        return Some(Value::from_arith_f64(x + y));
     }
     None
 }
@@ -556,7 +556,7 @@ pub(super) fn fast_sub(left: Value, right: Value) -> Option<Value> {
     if let Some(x) = left.as_f64()
         && let Some(y) = right.as_f64()
     {
-        return Some(Value::from_f64(x - y));
+        return Some(Value::from_arith_f64(x - y));
     }
     None
 }
@@ -568,7 +568,7 @@ pub(super) fn fast_mul(left: Value, right: Value) -> Option<Value> {
     if let Some(x) = left.as_f64()
         && let Some(y) = right.as_f64()
     {
-        return Some(Value::from_f64(x * y));
+        return Some(Value::from_arith_f64(x * y));
     }
     None
 }
@@ -594,7 +594,9 @@ pub(super) fn fast_add_imm(source: Value, imm: i32, keep_neg_zero: bool) -> Opti
         if imm == 0 && keep_neg_zero {
             return Some(source);
         }
-        return Some(Value::from_f64(source.as_f64_unchecked() + f64::from(imm)));
+        return Some(Value::from_arith_f64(
+            source.as_f64_unchecked() + f64::from(imm),
+        ));
     }
     None
 }
@@ -670,7 +672,9 @@ pub(super) fn fast_mul_imm(left: Value, imm: i32) -> Option<Value> {
         return Some(mul_i32(left.as_i32_unchecked(), imm));
     }
     if left.is_f64() {
-        return Some(Value::from_f64(left.as_f64_unchecked() * f64::from(imm)));
+        return Some(Value::from_arith_f64(
+            left.as_f64_unchecked() * f64::from(imm),
+        ));
     }
     None
 }

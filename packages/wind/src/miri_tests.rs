@@ -138,6 +138,30 @@ fn miri_dispatch_arithmetic_and_jumps() {
         [loops, calls, last.v].join();",
     );
     assert_eq!(cmp, "0,1,15");
+
+    // Exercise x86-64 from_arith_f64 under Miri so random allowed NaN signs test tag safety
+    // and prove no non-preferred NaN payload enters or leaks out of float arithmetic.
+    let nan = eval_str(
+        &mut engine,
+        "const sub = (a, b) => a - b;
+        const add = (a, b) => a + b;
+        const mul = (a, b) => a * b;
+        const add1 = (x) => x + 1;
+        const mul2 = (x) => x * 2;
+        const n = sub(Infinity, Infinity);
+        const n2 = add(Infinity, -Infinity);
+        const n3 = mul(0, Infinity);
+        const p1 = add1(n);
+        const p2 = mul2(n3);
+        const s = new Set([NaN, n, n2, n3, p1, p2]);
+        const m = new Map([[n, 7]]);
+        [
+            s.size, m.get(NaN), m.get(p1),
+            [1, n].includes(NaN), Object.is(NaN, n), Object.is(mul(-0.5, 0), -0),
+            p1 !== p1, p2 !== p2,
+        ].join('|');",
+    );
+    assert_eq!(nan, "1|7|7|true|true|true|true|true");
 }
 
 #[test]

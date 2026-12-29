@@ -138,6 +138,22 @@ impl Value {
         Self(value.to_bits())
     }
 
+    /// Packs an arithmetic `f64` result without canonicalizing NaN on x86-64.
+    /// Rust guarantees zero-payload quiet NaNs on x86-64, which stay below `TAG_SPECIAL`.
+    #[inline(always)]
+    pub(crate) fn from_arith_f64(value: f64) -> Self {
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        {
+            let bits = value.to_bits();
+            debug_assert!(bits < TAG_SPECIAL);
+            Self(bits)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+        {
+            Self::from_f64(value)
+        }
+    }
+
     /// Packs a number as an `i32` when exact, else as a canonical `f64`. Comparing bits rejects
     /// `-0.0`, NaN, infinities, fractions, and out-of-range doubles without calling `fract`.
     #[inline]
