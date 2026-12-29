@@ -896,7 +896,7 @@ mod tests {
             ("<length>+ | <percentage>", "2px 8px"),
             ("<color>#", "red, blue"),
             ("<string>", "'x'"),
-            ("<image>", "image-set(url(a) 1x)"),
+            ("<image>", "linear-gradient(red, blue)"),
             ("<url>", "url(a)"),
             ("<time>", "2s"),
             ("<resolution>", "10dpi"),

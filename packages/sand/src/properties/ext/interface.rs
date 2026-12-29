@@ -294,6 +294,7 @@ mod tests {
                 "url(\"https://example.com/\") 1, pointer",
                 None,
             ),
+            (PropertyId::Cursor, "linear-gradient(red), pointer", None),
             (
                 PropertyId::Cursor,
                 "image-set(url(\"https://example.com/\") 1x), grab",
@@ -303,6 +304,11 @@ mod tests {
                 PropertyId::Cursor,
                 "image-set(\"https://example.com/\" 1x) 5 6, grab",
                 Some("image-set(url(\"https://example.com/\") 1dppx) 5 6, grab"),
+            ),
+            (
+                PropertyId::Cursor,
+                "image-set(linear-gradient(red) 1x), pointer",
+                None,
             ),
             (PropertyId::FieldSizing, "fixed", Some("fixed")),
             (PropertyId::FieldSizing, "content", Some("content")),

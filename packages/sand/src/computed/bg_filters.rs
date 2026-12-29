@@ -2,33 +2,369 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Image value parsing shared by properties that still accept images.
+//! Parsers and writers for CSS filter lists and background images.
 
-use super::shapes::{function, parse_url, split_tokens, Sep};
+use super::serialize::write_lp;
+use super::shapes::{
+    function, parse_angle_deg, parse_angle_deg_at_depth, parse_px_length, parse_px_nonneg,
+    parse_px_nonneg_at_depth, parse_url, single_arg, split_tokens, RaySize, Sep,
+};
+use crate::cascade::apply::parse::resolve_color_ref;
+use crate::computed::types::{canon_f32, ColorRef, LengthPct};
+use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::{closer_delim, opener_closer};
+use crate::properties::ext::value::serialize_string;
 use crate::syntax::TokenKind;
-use crate::values::calc::EvalContext;
+use crate::values::calc::{
+    eval_number_or_percentage, parse_length_or_pct_at_depth, strip_prefix_ci, EvalContext,
+    ResolvedLengthPct,
+};
+use crate::values::color::serialize::push_f32_css;
+use crate::values::color::{
+    parse_color_at_depth, parse_specified_color_at_depth, Color, ColorValue, SpecifiedColor,
+    MAX_COLOR_DEPTH,
+};
+
+fn wrapped(prefix: &str, body: &str, suffix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + body.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(body);
+    out.push_str(suffix);
+    out
+}
+#[derive(Clone, Copy)]
+struct Env<'a>(&'a EvalContext, bool, &'a StyleLimits, u8);
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilterOp {
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Grayscale(f32),
+    HueRotate(f32),
+    Invert(f32),
+    Opacity(f32),
+    Saturate(f32),
+    Sepia(f32),
+    DropShadow {
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        color: ColorRef,
+    },
+    Url(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StopPos {
+    Lp(LengthPct),
+    Angle(f32),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientStop {
+    Stop {
+        color: Option<Color>,
+        position: Option<StopPos>,
+    },
+    Hint(StopPos),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SideDir {
+    Top,
+    Right,
+    Bottom,
+    Left,
+    RightTop,
+    RightBottom,
+    LeftBottom,
+    LeftTop,
+}
+impl SideDir {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Top => "to top",
+            Self::Right => "to right",
+            Self::Bottom => "to bottom",
+            Self::Left => "to left",
+            Self::RightTop => "to right top",
+            Self::RightBottom => "to right bottom",
+            Self::LeftBottom => "to left bottom",
+            Self::LeftTop => "to left top",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineDir {
+    Angle(f32),
+    Side(SideDir),
+}
+impl LineDir {
+    pub fn is_default(self) -> bool {
+        matches!(self, Self::Angle(angle) if angle == 180.0) || self == Self::Side(SideDir::Bottom)
+    }
+    pub fn write(self, out: &mut String) {
+        match self {
+            Self::Angle(angle) => {
+                push_f32_css(out, canon_f32(angle));
+                out.push_str("deg");
+            }
+            Self::Side(side) => out.push_str(side.name()),
+        }
+    }
+}
+pub(crate) fn write_stop_color(
+    color: Option<Color>,
+    current: Option<ColorRef>,
+    pool: &StylePool,
+    out: &mut String,
+) {
+    match color {
+        Some(color) => color.write(out),
+        None => match current {
+            Some(current) => pool.write_color(current, out),
+            None => out.push_str("currentcolor"),
+        },
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
     None,
     Url(String),
     Raw(String),
+    LinearGradient {
+        dir: LineDir,
+        stops: Vec<GradientStop>,
+        repeating: bool,
+    },
+    RadialGradient {
+        prelude: String,
+        stops: Vec<GradientStop>,
+        repeating: bool,
+    },
+    ConicGradient {
+        from_deg: f32,
+        pos: String,
+        stops: Vec<GradientStop>,
+        repeating: bool,
+    },
+}
+#[cold]
+#[inline(never)]
+pub fn parse_filter_list(
+    input: &str,
+    ctx: &EvalContext,
+    dark_mode: bool,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> Option<Vec<FilterOp>> {
+    let trimmed = input.trim_ascii();
+    (!trimmed.is_empty()).then_some(())?;
+    if crate::ascii::eq_ci(trimmed, "none") {
+        return Some(Vec::new());
+    }
+    let env = Env(ctx, dark_mode, limits, 0);
+    let mut ops = Vec::new();
+    for token in split_tokens(trimmed, Sep::Whitespace, limits, false)? {
+        let op = if let Some(url) = parse_url(token) {
+            FilterOp::Url(url)
+        } else {
+            filter_token(token, &env, pool)?
+        };
+        ops.push(op);
+    }
+    Some(ops)
+}
+#[derive(Clone, Copy)]
+enum FilterMode {
+    Length,
+    Factor(bool),
+    Angle,
+    Shadow,
+}
+struct FilterSpec {
+    name: &'static str,
+    mode: FilterMode,
+    suffix: &'static str,
+    make: Option<fn(f32) -> FilterOp>,
+}
+static FILTER_SPECS: [FilterSpec; 10] = [
+    FilterSpec {
+        name: "blur",
+        mode: FilterMode::Length,
+        suffix: "px",
+        make: Some(FilterOp::Blur),
+    },
+    FilterSpec {
+        name: "brightness",
+        mode: FilterMode::Factor(false),
+        suffix: "",
+        make: Some(FilterOp::Brightness),
+    },
+    FilterSpec {
+        name: "contrast",
+        mode: FilterMode::Factor(false),
+        suffix: "",
+        make: Some(FilterOp::Contrast),
+    },
+    FilterSpec {
+        name: "saturate",
+        mode: FilterMode::Factor(false),
+        suffix: "",
+        make: Some(FilterOp::Saturate),
+    },
+    FilterSpec {
+        name: "grayscale",
+        mode: FilterMode::Factor(true),
+        suffix: "",
+        make: Some(FilterOp::Grayscale),
+    },
+    FilterSpec {
+        name: "invert",
+        mode: FilterMode::Factor(true),
+        suffix: "",
+        make: Some(FilterOp::Invert),
+    },
+    FilterSpec {
+        name: "opacity",
+        mode: FilterMode::Factor(true),
+        suffix: "",
+        make: Some(FilterOp::Opacity),
+    },
+    FilterSpec {
+        name: "sepia",
+        mode: FilterMode::Factor(true),
+        suffix: "",
+        make: Some(FilterOp::Sepia),
+    },
+    FilterSpec {
+        name: "hue-rotate",
+        mode: FilterMode::Angle,
+        suffix: "deg",
+        make: Some(FilterOp::HueRotate),
+    },
+    FilterSpec {
+        name: "drop-shadow",
+        mode: FilterMode::Shadow,
+        suffix: "",
+        make: None,
+    },
+];
+#[cold]
+#[inline(never)]
+fn filter_token(token: &str, env: &Env, pool: &mut StylePool) -> Option<FilterOp> {
+    let (name, args) = function(token)?;
+    let spec = FILTER_SPECS
+        .iter()
+        .find(|spec| crate::ascii::eq_ci(name, spec.name))?;
+    let empty = args.trim_ascii().is_empty();
+    let value = match spec.mode {
+        FilterMode::Length => {
+            if empty {
+                0.0
+            } else {
+                parse_px_nonneg(single_arg(args, env.2)?, env.0, env.2)?
+            }
+        }
+        FilterMode::Factor(zero_to_one) => factor(args, env, empty, zero_to_one)?,
+        FilterMode::Angle => {
+            if empty {
+                0.0
+            } else {
+                parse_angle_deg(single_arg(args, env.2)?, env.0, env.2)?
+            }
+        }
+        FilterMode::Shadow => return drop_shadow(args, env, pool),
+    };
+    Some((spec.make?)(value))
+}
+fn number_or_percentage(token: &str, env: &Env) -> Option<f32> {
+    let narrowed = eval_number_or_percentage(token.trim_ascii(), env.0, env.2)? as f32;
+    narrowed.is_finite().then_some(narrowed)
+}
+fn factor(args: &str, env: &Env, empty: bool, zero_to_one: bool) -> Option<f32> {
+    if empty {
+        return Some(1.0);
+    }
+    let token = single_arg(args, env.2)?;
+    let value = number_or_percentage(token, env)?;
+    if value < 0.0 && !token.contains('(') {
+        return None;
+    }
+    Some(if zero_to_one {
+        value.clamp(0.0, 1.0)
+    } else {
+        value.max(0.0)
+    })
+}
+#[cold]
+#[inline(never)]
+fn drop_shadow(args: &str, env: &Env, pool: &mut StylePool) -> Option<FilterOp> {
+    let tokens = split_tokens(args, Sep::Whitespace, env.2, false)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    let (mut idx, mut color, mut color_set) = (0usize, ColorRef::CURRENT, false);
+    if let Some(c) = tokens
+        .first()
+        .and_then(|tok| resolve_color_ref(tok, env.1, ColorRef::BLACK, env.0, env.2, pool))
+    {
+        color = c;
+        color_set = true;
+        idx = 1;
+    }
+    let offset_x = parse_px_length(tokens.get(idx)?, env.0, env.2)?;
+    let offset_y = parse_px_length(tokens.get(idx + 1)?, env.0, env.2)?;
+    idx += 2;
+    let mut blur = 0.0;
+    if let Some(value) = tokens
+        .get(idx)
+        .and_then(|t| parse_px_nonneg(t, env.0, env.2))
+    {
+        blur = value;
+        idx += 1;
+    }
+    if !color_set && idx < tokens.len() {
+        if let Some(c) = tokens
+            .get(idx)
+            .and_then(|tok| resolve_color_ref(tok, env.1, ColorRef::BLACK, env.0, env.2, pool))
+        {
+            color = c;
+            idx += 1;
+        }
+    }
+    (idx == tokens.len()).then_some(FilterOp::DropShadow {
+        offset_x,
+        offset_y,
+        blur,
+        color,
+    })
+}
+fn length(token: &str, env: &Env) -> Option<LengthPct> {
+    let s = token.trim_ascii();
+    if s == "0" || s == "-0" {
+        return Some(LengthPct::Px(0.0));
+    }
+    Some(LengthPct::from(parse_length_or_pct_at_depth(
+        s,
+        env.0,
+        env.2,
+        usize::from(env.3),
+    )?))
 }
 #[cold]
 #[inline(never)]
 pub fn parse_background_images(
     input: &str,
-    _ctx: &EvalContext,
-    _dark_mode: bool,
+    ctx: &EvalContext,
+    dark_mode: bool,
     limits: &StyleLimits,
 ) -> Option<Vec<BgImage>> {
     let trimmed = input.trim_ascii();
     (!trimmed.is_empty()).then_some(())?;
+    let env = Env(ctx, dark_mode, limits, 0);
     let mut images = Vec::new();
     for layer in split_tokens(trimmed, Sep::Comma, limits, false)? {
-        images.push(bg_layer(layer, limits)?);
+        images.push(bg_layer(layer, &env, false)?);
     }
     Some(images)
 }
@@ -49,16 +385,13 @@ pub(crate) fn trim_unescaped_end(s: &str) -> &str {
     }
     s.get(..end).unwrap_or(s)
 }
-fn wrapped(prefix: &str, body: &str, suffix: &str) -> String {
-    let mut out = String::with_capacity(prefix.len() + body.len() + suffix.len());
-    out.push_str(prefix);
-    out.push_str(body);
-    out.push_str(suffix);
-    out
-}
 #[cold]
 #[inline(never)]
-fn bg_layer(layer: &str, limits: &StyleLimits) -> Option<BgImage> {
+fn bg_layer(layer: &str, env: &Env, in_image_set: bool) -> Option<BgImage> {
+    let max_depth = usize::from(env.2.max_nesting_depth).min(usize::from(MAX_COLOR_DEPTH));
+    if usize::from(env.3) > max_depth {
+        return None;
+    }
     let s = layer.trim_ascii();
     if crate::ascii::eq_ci(s, "none") {
         return Some(BgImage::None);
@@ -67,10 +400,47 @@ fn bg_layer(layer: &str, limits: &StyleLimits) -> Option<BgImage> {
         return Some(BgImage::Url(url));
     }
     let (name, args) = function(s)?;
-    if crate::ascii::eq_ci(name, "image-set") || crate::ascii::eq_ci(name, "-webkit-image-set") {
-        return parse_image_set(args, limits);
+    if crate::ascii::eq_ci(name, "paint") {
+        let first = args.split(',').next()?.trim_ascii();
+        let valid = !first.is_empty()
+            && first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && first.bytes().next().is_some_and(|b| !b.is_ascii_digit());
+        if valid {
+            let tail = trim_unescaped_end(args.trim_ascii_start());
+            let text = wrapped("paint(", tail, ")");
+            return is_complete_function(&text, env.2).then_some(BgImage::Raw(text));
+        }
+        return None;
     }
-    None
+    if crate::ascii::eq_ci(name, "light-dark") {
+        let parts = split_tokens(args, Sep::Comma, env.2, false)?;
+        if parts.len() != 2 {
+            return None;
+        }
+        let [a, b] = parts.as_slice() else {
+            return None;
+        };
+        let deeper = Env(env.0, env.1, env.2, env.3.saturating_add(1));
+        let a = bg_layer(a, &deeper, in_image_set)?;
+        let _b = bg_layer(b, &deeper, in_image_set)?;
+        return Some(if env.1 { _b } else { a });
+    }
+    if crate::ascii::eq_ci(name, "image-set") || crate::ascii::eq_ci(name, "-webkit-image-set") {
+        if in_image_set {
+            return None;
+        }
+        return parse_image_set(args, env, true);
+    }
+    if crate::ascii::eq_ci(name, "image") {
+        return parse_image_fn(args, env);
+    }
+    let (repeating, base) = match strip_prefix_ci(name, "repeating-") {
+        Some(rest) => (true, rest),
+        None => (false, name),
+    };
+    gradient(base, args, repeating, env)
 }
 fn has_res_unit(s: &str) -> bool {
     ["dppx", "dpi", "dpcm"].iter().any(|u| s.contains(u))
@@ -180,8 +550,19 @@ fn is_single_quoted_str(tok: &str, limits: &StyleLimits) -> bool {
                 && eof.kind == TokenKind::Eof)
     })
 }
-fn is_image_set_item_image(tok: &str, limits: &StyleLimits) -> bool {
-    is_single_quoted_str(tok, limits) || parse_url(tok).is_some()
+fn is_image_set_item_image(tok: &str, env: &Env, in_image_set: bool) -> bool {
+    if is_single_quoted_str(tok, env.2) || parse_url(tok).is_some() {
+        return true;
+    }
+    if crate::ascii::eq_ci(tok, "none") {
+        return false;
+    }
+    if let Some((n, _)) = function(tok) {
+        if crate::ascii::eq_ci(n, "image-set") || crate::ascii::eq_ci(n, "-webkit-image-set") {
+            return false;
+        }
+    }
+    bg_layer(tok, env, in_image_set).is_some()
 }
 fn is_type_fn(tok: &str, limits: &StyleLimits) -> bool {
     function(tok).is_some_and(|(n, a)| {
@@ -190,23 +571,24 @@ fn is_type_fn(tok: &str, limits: &StyleLimits) -> bool {
 }
 #[cold]
 #[inline(never)]
-fn parse_image_set(args: &str, limits: &StyleLimits) -> Option<BgImage> {
-    let items = split_tokens(args, Sep::Comma, limits, false)?;
+fn parse_image_set(args: &str, env: &Env, in_image_set: bool) -> Option<BgImage> {
+    let items = split_tokens(args, Sep::Comma, env.2, false)?;
     if items.is_empty() {
         return None;
     }
+    let deeper = Env(env.0, env.1, env.2, env.3.saturating_add(1));
     let mut out = String::with_capacity(args.len() + 16);
     out.push_str("image-set(");
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        let toks = split_tokens(item, Sep::Whitespace, limits, false)?;
+        let toks = split_tokens(item, Sep::Whitespace, env.2, false)?;
         let &first = toks.first()?;
-        if toks.len() > 3 || !is_image_set_item_image(first, limits) {
+        if toks.len() > 3 || !is_image_set_item_image(first, &deeper, in_image_set) {
             return None;
         }
-        if is_single_quoted_str(first, limits) {
+        if is_single_quoted_str(first, env.2) {
             out.push_str("url(");
             out.push_str(first);
             out.push(')');
@@ -219,7 +601,7 @@ fn parse_image_set(args: &str, limits: &StyleLimits) -> Option<BgImage> {
                 has_res = true;
                 out.push(' ');
                 out.push_str(&canon_resolution(tok));
-            } else if !has_type && is_type_fn(tok, limits) {
+            } else if !has_type && is_type_fn(tok, env.2) {
                 has_type = true;
                 out.push(' ');
                 out.push_str(tok);
@@ -229,7 +611,7 @@ fn parse_image_set(args: &str, limits: &StyleLimits) -> Option<BgImage> {
         }
     }
     out.push(')');
-    is_complete_function(&out, limits).then_some(BgImage::Raw(out))
+    is_complete_function(&out, env.2).then_some(BgImage::Raw(out))
 }
 fn canon_resolution(tok: &str) -> String {
     let lower = tok.to_ascii_lowercase();
@@ -237,4 +619,1132 @@ fn canon_resolution(tok: &str) -> String {
         return wrapped("", num, "dppx");
     }
     tok.to_owned()
+}
+#[cold]
+#[inline(never)]
+fn image_color(token: &str, env: &Env) -> Option<ColorValue> {
+    parse_color_at_depth(token, env.0, env.2, env.3)
+}
+#[cold]
+#[inline(never)]
+fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
+    let parts = split_tokens(args, Sep::Comma, env.2, false)?;
+    if parts.is_empty() {
+        return None;
+    }
+    let mut single_color = None;
+    for (idx, part) in parts.iter().enumerate() {
+        let trimmed = part.trim_ascii();
+        let is_last = idx + 1 == parts.len();
+        if is_single_quoted_str(trimmed, env.2) || parse_url(trimmed).is_some() {
+            continue;
+        }
+        if !is_last {
+            return None;
+        }
+        if let ColorValue::Rgba(color) = image_color(trimmed, env)? {
+            single_color = Some(color).filter(|_| parts.len() == 1);
+        }
+    }
+    if let Some(c) = single_color {
+        let color = crate::computed::serialize::fmt_color(crate::computed::Rgba8(c));
+        return Some(BgImage::Raw(wrapped("image(", &color, ")")));
+    }
+    let text = wrapped("image(", args.trim_ascii(), ")");
+    is_complete_function(&text, env.2).then_some(BgImage::Raw(text))
+}
+#[derive(Clone, Copy)]
+enum GradientKind {
+    Linear,
+    Radial,
+    Conic,
+}
+struct GradientHead {
+    dir: LineDir,
+    from_deg: f32,
+    prelude: String,
+}
+type PrefixFn = fn(&str, &Env) -> Option<GradientHead>;
+struct GradientSpec {
+    name: &'static str,
+    kind: GradientKind,
+    default_dir: LineDir,
+    prefix: PrefixFn,
+}
+static GRADIENT_SPECS: [GradientSpec; 3] = [
+    GradientSpec {
+        name: "linear-gradient",
+        kind: GradientKind::Linear,
+        default_dir: LineDir::Angle(180.0),
+        prefix: linear_prefix,
+    },
+    GradientSpec {
+        name: "radial-gradient",
+        kind: GradientKind::Radial,
+        default_dir: LineDir::Angle(0.0),
+        prefix: radial_prefix,
+    },
+    GradientSpec {
+        name: "conic-gradient",
+        kind: GradientKind::Conic,
+        default_dir: LineDir::Angle(0.0),
+        prefix: conic_prefix,
+    },
+];
+#[cold]
+#[inline(never)]
+fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImage> {
+    let spec = GRADIENT_SPECS
+        .iter()
+        .find(|spec| crate::ascii::eq_ci(kind, spec.name))?;
+    let parts = split_tokens(args, Sep::Comma, env.2, true)?;
+    let first = *parts.first()?;
+    let (head, rest) = match (spec.prefix)(first, env) {
+        Some(head) => (head, parts.get(1..)?),
+        None => (
+            GradientHead {
+                dir: spec.default_dir,
+                from_deg: 0.0,
+                prelude: String::new(),
+            },
+            parts.as_slice(),
+        ),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let conic = matches!(spec.kind, GradientKind::Conic);
+    let stops = gradient_items(rest, conic, env)?;
+    let GradientHead {
+        dir,
+        from_deg,
+        prelude,
+    } = head;
+    Some(match spec.kind {
+        GradientKind::Linear => BgImage::LinearGradient {
+            dir,
+            stops,
+            repeating,
+        },
+        GradientKind::Radial => BgImage::RadialGradient {
+            prelude,
+            stops,
+            repeating,
+        },
+        GradientKind::Conic => BgImage::ConicGradient {
+            from_deg,
+            pos: prelude,
+            stops,
+            repeating,
+        },
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn gradient_items(parts: &[&str], conic: bool, env: &Env) -> Option<Vec<GradientStop>> {
+    let mut items = Vec::new();
+    let mut seen_stop = false;
+    for part in parts {
+        let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
+        let first = *tokens.first()?;
+        if seen_stop && tokens.len() == 1 {
+            if let Some(position) = stop_position(first, conic, env) {
+                items.push(GradientStop::Hint(position));
+                seen_stop = false;
+                continue;
+            }
+        }
+        let color = stop_color(first, env)?;
+        let position = match tokens.len() {
+            1 => None,
+            2 => Some(stop_position(tokens.get(1).copied()?, conic, env)?),
+            3 => {
+                let first = stop_position(tokens.get(1).copied()?, conic, env)?;
+                let second = stop_position(tokens.get(2).copied()?, conic, env)?;
+                items.push(GradientStop::Stop {
+                    color,
+                    position: Some(first),
+                });
+                Some(second)
+            }
+            _ => return None,
+        };
+        items.push(GradientStop::Stop { color, position });
+        seen_stop = true;
+    }
+    (seen_stop && !items.is_empty()).then_some(items)
+}
+fn stop_color(token: &str, env: &Env) -> Option<Option<Color>> {
+    Some(
+        match parse_specified_color_at_depth(token, env.0, env.2, env.3)? {
+            SpecifiedColor::CurrentColor => None,
+            spec => Some(spec.resolve_with_palette(Color::BLACK, env.1, Color::BLACK)),
+        },
+    )
+}
+fn stop_position(token: &str, conic: bool, env: &Env) -> Option<StopPos> {
+    if !conic {
+        return length(token, env).map(StopPos::Lp);
+    }
+    if let Some(deg) = parse_angle_deg_at_depth(token, env.0, env.2, usize::from(env.3)) {
+        return Some(StopPos::Angle(deg));
+    }
+    match length(token, env)? {
+        LengthPct::Pct(pct) => Some(StopPos::Lp(LengthPct::Pct(pct))),
+        _ => None,
+    }
+}
+fn finish_prefix(tokens: &[&str], idx: usize, head: GradientHead) -> Option<GradientHead> {
+    (!tokens.is_empty() && idx == tokens.len()).then_some(head)
+}
+fn append_at_position(tokens: &[&str], idx: &mut usize, env: &Env, prelude: &mut String) -> bool {
+    let Some(next) = at_position_end(tokens, *idx, env) else {
+        return false;
+    };
+    let Some(slice) = tokens.get(*idx + 1..next) else {
+        return false;
+    };
+    let Some(pos) = format_at_position(slice, env) else {
+        return false;
+    };
+    if !pos.is_empty() {
+        if !prelude.is_empty() {
+            prelude.push(' ');
+        }
+        prelude.push_str(&pos);
+    }
+    *idx = next;
+    true
+}
+#[cold]
+#[inline(never)]
+fn linear_prefix(part: &str, env: &Env) -> Option<GradientHead> {
+    let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
+    let mut idx = 0usize;
+    let mut dir = None;
+    if idx < tokens.len() {
+        if let Some((value, used)) = line_direction(tokens.get(idx..)?, env) {
+            dir = Some(value);
+            idx += used;
+        }
+    }
+    let head = GradientHead {
+        dir: dir.unwrap_or(LineDir::Angle(180.0)),
+        from_deg: 0.0,
+        prelude: String::new(),
+    };
+    finish_prefix(&tokens, idx, head)
+}
+#[inline(never)]
+fn line_direction(tokens: &[&str], env: &Env) -> Option<(LineDir, usize)> {
+    let first = *tokens.first()?;
+    if !crate::ascii::eq_ci(first, "to") {
+        return Some((
+            LineDir::Angle(parse_angle_deg_at_depth(
+                first,
+                env.0,
+                env.2,
+                usize::from(env.3),
+            )?),
+            1,
+        ));
+    }
+    let a = *tokens.get(1)?;
+    let second = tokens.get(2).copied().filter(|token| is_side(token));
+    if let Some(b) = second {
+        return Some((LineDir::Side(corner_dir(a, b)?), 3));
+    }
+    Some((LineDir::Side(side_dir(a)?), 2))
+}
+const SIDE_DIRS: [(&str, SideDir); 4] = [
+    ("top", SideDir::Top),
+    ("right", SideDir::Right),
+    ("bottom", SideDir::Bottom),
+    ("left", SideDir::Left),
+];
+fn side_dir(token: &str) -> Option<SideDir> {
+    SIDE_DIRS
+        .iter()
+        .find(|(name, _)| crate::ascii::eq_ci(token, name))
+        .map(|(_, dir)| *dir)
+}
+fn is_side(token: &str) -> bool {
+    side_dir(token).is_some()
+}
+fn is_horiz(token: &str) -> bool {
+    matches!(side_dir(token), Some(SideDir::Left | SideDir::Right))
+}
+fn is_vert(token: &str) -> bool {
+    matches!(side_dir(token), Some(SideDir::Top | SideDir::Bottom))
+}
+fn corner_dir(a: &str, b: &str) -> Option<SideDir> {
+    Some(match (side_dir(a)?, side_dir(b)?) {
+        (SideDir::Top, SideDir::Right) | (SideDir::Right, SideDir::Top) => SideDir::RightTop,
+        (SideDir::Bottom, SideDir::Right) | (SideDir::Right, SideDir::Bottom) => {
+            SideDir::RightBottom
+        }
+        (SideDir::Bottom, SideDir::Left) | (SideDir::Left, SideDir::Bottom) => SideDir::LeftBottom,
+        (SideDir::Top, SideDir::Left) | (SideDir::Left, SideDir::Top) => SideDir::LeftTop,
+        _ => return None,
+    })
+}
+#[cold]
+#[inline(never)]
+fn radial_prefix(part: &str, env: &Env) -> Option<GradientHead> {
+    let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
+    let mut idx = 0usize;
+    let mut prelude = String::new();
+    if let Some(next) = ending_shape_end(&tokens, idx, env) {
+        prelude = format_ending_shape(tokens.get(idx..next)?, env);
+        idx = next;
+    }
+    append_at_position(&tokens, &mut idx, env, &mut prelude);
+    let head = GradientHead {
+        dir: LineDir::Angle(0.0),
+        from_deg: 0.0,
+        prelude,
+    };
+    finish_prefix(&tokens, idx, head)
+}
+#[cold]
+#[inline(never)]
+fn conic_prefix(part: &str, env: &Env) -> Option<GradientHead> {
+    let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
+    let mut idx = 0usize;
+    let (mut from, mut pos) = (0.0, String::new());
+    if tokens
+        .get(idx)
+        .is_some_and(|t| crate::ascii::eq_ci(t, "from"))
+    {
+        from = parse_angle_deg_at_depth(tokens.get(idx + 1)?, env.0, env.2, usize::from(env.3))?;
+        idx += 2;
+    }
+    append_at_position(&tokens, &mut idx, env, &mut pos);
+    let head = GradientHead {
+        dir: LineDir::Angle(0.0),
+        from_deg: from,
+        prelude: pos,
+    };
+    finish_prefix(&tokens, idx, head)
+}
+fn push_num(out: &mut String, value: f32) {
+    push_f32_css(out, canon_f32(value));
+}
+fn push_fn(out: &mut String, name: &str, value: f32, suffix: &str) {
+    out.push_str(name);
+    out.push('(');
+    push_num(out, value);
+    out.push_str(suffix);
+    out.push(')');
+}
+fn push_url(out: &mut String, url: &str) {
+    out.push_str("url(");
+    serialize_string(url, out);
+    out.push(')');
+}
+fn push_resolved_lp(out: &mut String, lp: ResolvedLengthPct, clamp_nonneg: bool) {
+    match lp {
+        ResolvedLengthPct::Px(px) => {
+            let v = if clamp_nonneg { px.max(0.0) } else { px };
+            push_num(out, v);
+            out.push_str("px");
+        }
+        ResolvedLengthPct::Pct(pct) => {
+            let v = if clamp_nonneg { pct.max(0.0) } else { pct };
+            push_num(out, v);
+            out.push('%');
+        }
+        ResolvedLengthPct::Calc { px, pct } => {
+            out.push_str("calc(");
+            push_num(out, pct);
+            out.push_str("% + ");
+            push_num(out, px);
+            out.push_str("px)");
+        }
+    }
+}
+#[cold]
+#[inline(never)]
+fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
+    let (mut circle, mut extent, mut sizes) = (false, None, Vec::new());
+    for &t in tokens {
+        if is_shape(t) {
+            circle = crate::ascii::eq_ci(t, "circle");
+        } else if is_extent(t) {
+            extent = Some(t);
+        } else if let Some(lp) = parse_length_or_pct_at_depth(t, env.0, env.2, usize::from(env.3)) {
+            sizes.push(lp);
+        }
+    }
+    if (1..=2).contains(&sizes.len()) {
+        let mut out = String::with_capacity(sizes.len() * 8);
+        for (index, lp) in sizes.iter().enumerate() {
+            if index > 0 {
+                out.push(' ');
+            }
+            push_resolved_lp(&mut out, *lp, true);
+        }
+        return out;
+    }
+    let ext = extent.and_then(|e| {
+        if crate::ascii::eq_ci(e, "farthest-corner") {
+            None
+        } else {
+            Some(e.to_ascii_lowercase())
+        }
+    });
+    match (circle, ext) {
+        (true, Some(e)) => wrapped("circle ", &e, ""),
+        (true, None) => "circle".to_owned(),
+        (false, Some(e)) => e,
+        (false, None) => String::new(),
+    }
+}
+#[derive(Clone, Copy)]
+enum PosVal {
+    Center,
+    Len(LengthPct),
+    Side(bool, Option<LengthPct>),
+}
+fn side_end(token: &str, horizontal: bool) -> Option<bool> {
+    match side_dir(token)? {
+        SideDir::Left if horizontal => Some(false),
+        SideDir::Right if horizontal => Some(true),
+        SideDir::Top if !horizontal => Some(false),
+        SideDir::Bottom if !horizontal => Some(true),
+        _ => None,
+    }
+}
+fn take_lp(tokens: &[&str], i: &mut usize, env: &Env) -> Option<LengthPct> {
+    let value = length(tokens.get(*i)?, env)?;
+    *i += 1;
+    Some(value)
+}
+fn parse_side_val(tokens: &[&str], i: &mut usize, env: &Env, horizontal: bool) -> Option<PosVal> {
+    let end = side_end(tokens.get(*i)?, horizontal)?;
+    *i += 1;
+    Some(PosVal::Side(end, take_lp(tokens, i, env)))
+}
+fn parse_pos_val(tokens: &[&str], i: &mut usize, env: &Env, horizontal: bool) -> Option<PosVal> {
+    let token = *tokens.get(*i)?;
+    if crate::ascii::eq_ci(token, "center") {
+        *i += 1;
+        return Some(PosVal::Center);
+    }
+    if let Some(value) = length(token, env) {
+        *i += 1;
+        return Some(PosVal::Len(value));
+    }
+    parse_side_val(tokens, i, env, horizontal)
+}
+fn hundred_minus(value: LengthPct) -> LengthPct {
+    match value {
+        LengthPct::Px(px) => LengthPct::Calc {
+            px: -px,
+            pct: 100.0,
+        },
+        LengthPct::Pct(pct) => LengthPct::Pct(100.0 - pct),
+        LengthPct::Calc { px, pct } => {
+            let (px, pct) = (-px, 100.0 - pct);
+            if pct == 0.0 {
+                LengthPct::Px(px)
+            } else if px == 0.0 {
+                LengthPct::Pct(pct)
+            } else {
+                LengthPct::Calc { px, pct }
+            }
+        }
+        LengthPct::Expr(_) => value,
+    }
+}
+fn pos_val_axis(value: PosVal) -> LengthPct {
+    match value {
+        PosVal::Center => LengthPct::Pct(50.0),
+        PosVal::Len(v) => v,
+        PosVal::Side(false, None) => LengthPct::Pct(0.0),
+        PosVal::Side(true, None) => LengthPct::Pct(100.0),
+        PosVal::Side(false, Some(v)) => v,
+        PosVal::Side(true, Some(v)) => hundred_minus(v),
+    }
+}
+/// One computed axis pair of a gradient `at` position, as `background-position` computes it.
+#[cold]
+#[inline(never)]
+fn position_pair(tokens: &[&str], env: &Env) -> Option<(LengthPct, LengthPct)> {
+    let mut i = 0usize;
+    let (x, y) = match parse_pos_val(tokens, &mut i, env, true) {
+        Some(PosVal::Center) => {
+            let save = i;
+            if let Some(second) = parse_pos_val(tokens, &mut i, env, false) {
+                (PosVal::Center, second)
+            } else {
+                i = save;
+                (
+                    parse_pos_val(tokens, &mut i, env, true).unwrap_or(PosVal::Center),
+                    PosVal::Center,
+                )
+            }
+        }
+        Some(PosVal::Side(end, offset)) => {
+            let save = i;
+            if tok_is(tokens, i, "center") {
+                i += 1;
+                (PosVal::Side(end, offset), PosVal::Center)
+            } else if let Some(y_side) = parse_side_val(tokens, &mut i, env, false) {
+                (PosVal::Side(end, offset), y_side)
+            } else {
+                i = save;
+                (
+                    PosVal::Side(end, None),
+                    offset.map_or(PosVal::Center, PosVal::Len),
+                )
+            }
+        }
+        Some(PosVal::Len(value)) => {
+            let save = i;
+            if let Some(y_side) = parse_side_val(tokens, &mut i, env, false) {
+                (PosVal::Len(value), y_side)
+            } else {
+                i = save;
+                if let Some(y) = take_lp(tokens, &mut i, env) {
+                    (PosVal::Len(value), PosVal::Len(y))
+                } else {
+                    if tok_is(tokens, i, "center") {
+                        i += 1;
+                    }
+                    (PosVal::Len(value), PosVal::Center)
+                }
+            }
+        }
+        None => {
+            i = 0;
+            let y_end = side_end(tokens.first()?, false)?;
+            i += 1;
+            let save = i;
+            let y_lp = take_lp(tokens, &mut i, env);
+            if let Some(x_end) = tokens.get(i).and_then(|t| side_end(t, true)) {
+                i += 1;
+                (
+                    PosVal::Side(x_end, take_lp(tokens, &mut i, env)),
+                    PosVal::Side(y_end, y_lp),
+                )
+            } else if tok_is(tokens, i, "center") {
+                i += 1;
+                (PosVal::Center, PosVal::Side(y_end, y_lp))
+            } else {
+                i = save;
+                (PosVal::Center, PosVal::Side(y_end, None))
+            }
+        }
+    };
+    (i == tokens.len()).then_some((pos_val_axis(x), pos_val_axis(y)))
+}
+#[cold]
+#[inline(never)]
+fn format_at_position(tokens: &[&str], env: &Env) -> Option<String> {
+    let (x, y) = position_pair(tokens, env)?;
+    if x == LengthPct::Pct(50.0) && y == LengthPct::Pct(50.0) {
+        return Some(String::new());
+    }
+    let mut out = String::with_capacity(24);
+    out.push_str("at ");
+    write_lp(x, &mut out);
+    out.push(' ');
+    write_lp(y, &mut out);
+    Some(out)
+}
+fn is_extent(token: &str) -> bool {
+    matches!(
+        RaySize::parse(token),
+        Some(
+            RaySize::ClosestSide
+                | RaySize::ClosestCorner
+                | RaySize::FarthestSide
+                | RaySize::FarthestCorner
+        )
+    )
+}
+fn nonneg_lp(token: &str, env: &Env) -> Option<LengthPct> {
+    let value = length(token, env)?;
+    let negative = matches!(value, LengthPct::Px(v) | LengthPct::Pct(v) if v < 0.0);
+    (!negative || token.contains('(')).then_some(value)
+}
+fn tok_at<'a>(tokens: &[&'a str], i: usize) -> &'a str {
+    tokens.get(i).copied().unwrap_or("")
+}
+fn is_shape(token: &str) -> bool {
+    crate::ascii::eq_ci(token, "circle") || crate::ascii::eq_ci(token, "ellipse")
+}
+#[cold]
+#[inline(never)]
+fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
+    let tok = *tokens.get(start)?;
+    let mut i = start;
+    if is_extent(tok) {
+        i += 1;
+        return Some(i + usize::from(is_shape(tok_at(tokens, i))));
+    }
+    if is_shape(tok) {
+        i += 1;
+        let next = tok_at(tokens, i);
+        if is_extent(next) {
+            return Some(i + 1);
+        }
+        if crate::ascii::eq_ci(tok, "circle") {
+            return Some(
+                i + usize::from(
+                    parse_px_nonneg_at_depth(next, env.0, env.2, usize::from(env.3)).is_some(),
+                ),
+            );
+        }
+        if i + 1 < tokens.len()
+            && nonneg_lp(next, env).is_some()
+            && nonneg_lp(tok_at(tokens, i + 1), env).is_some()
+        {
+            return Some(i + 2);
+        }
+        return Some(i);
+    }
+    if parse_px_nonneg_at_depth(tok, env.0, env.2, usize::from(env.3)).is_some() {
+        i += 1;
+        let next = tok_at(tokens, i);
+        if nonneg_lp(next, env).is_some() {
+            i += 1;
+            return Some(i + usize::from(crate::ascii::eq_ci(tok_at(tokens, i), "ellipse")));
+        }
+        if crate::ascii::eq_ci(next, "ellipse")
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| nonneg_lp(t, env).is_some())
+        {
+            return Some(i + 2);
+        }
+        return Some(i + usize::from(crate::ascii::eq_ci(next, "circle")));
+    }
+    if !matches!(nonneg_lp(tok, env), Some(LengthPct::Pct(_))) {
+        return None;
+    }
+    i += 1;
+    let y = *tokens.get(i)?;
+    if nonneg_lp(y, env).is_some() {
+        i += 1;
+        return Some(i + usize::from(crate::ascii::eq_ci(tok_at(tokens, i), "ellipse")));
+    }
+    if crate::ascii::eq_ci(y, "ellipse") {
+        nonneg_lp(tokens.get(i + 1)?, env)?;
+        return Some(i + 2);
+    }
+    None
+}
+#[derive(Clone, Copy, PartialEq)]
+enum PosKind {
+    Center,
+    Len,
+    HSide,
+    VSide,
+    Other,
+}
+#[inline(never)]
+fn pos_kind(token: &str, env: &Env) -> PosKind {
+    if crate::ascii::eq_ci(token, "center") {
+        return PosKind::Center;
+    }
+    if length(token, env).is_some() {
+        return PosKind::Len;
+    }
+    if is_horiz(token) {
+        return PosKind::HSide;
+    }
+    if is_vert(token) {
+        return PosKind::VSide;
+    }
+    PosKind::Other
+}
+fn tok_is(tokens: &[&str], i: usize, kw: &str) -> bool {
+    tokens.get(i).is_some_and(|t| crate::ascii::eq_ci(t, kw))
+}
+fn tok_kind(tokens: &[&str], i: usize, env: &Env) -> PosKind {
+    tokens.get(i).map_or(PosKind::Other, |t| pos_kind(t, env))
+}
+#[inline(never)]
+fn pos_component(tokens: &[&str], i: &mut usize, side: PosKind, env: &Env) -> Option<u8> {
+    let kind = pos_kind(tokens.get(*i)?, env);
+    if kind == PosKind::Center || kind == PosKind::Len {
+        *i += 1;
+        return Some(1);
+    }
+    if kind != side {
+        return None;
+    }
+    *i += 1;
+    if tok_kind(tokens, *i, env) == PosKind::Len {
+        *i += 1;
+        return Some(2);
+    }
+    Some(1)
+}
+#[cold]
+#[inline(never)]
+fn position_counts(tokens: &[&str], i: &mut usize, env: &Env) -> Option<(u8, u8)> {
+    let start = *i;
+    let kind = pos_kind(tokens.get(start)?, env);
+    if let Some(xc) = pos_component(tokens, i, PosKind::HSide, env) {
+        if kind == PosKind::Center {
+            if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
+                return Some((xc, yc));
+            }
+            if let Some(x2) = pos_component(tokens, i, PosKind::HSide, env) {
+                return Some((x2, 1));
+            }
+            return Some((xc, 1));
+        }
+        if kind == PosKind::HSide {
+            if tok_is(tokens, *i, "center") {
+                *i += 1;
+                return Some((xc, 1));
+            }
+            if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
+                return Some((xc, yc));
+            }
+            return Some((1, 1));
+        }
+        if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
+            return Some((xc, yc));
+        }
+        if tok_is(tokens, *i, "center") || tok_kind(tokens, *i, env) == PosKind::Len {
+            *i += 1;
+        }
+        return Some((xc, 1));
+    }
+    if kind != PosKind::VSide {
+        return None;
+    }
+    *i = start + 1;
+    let yc = if tok_kind(tokens, *i, env) == PosKind::Len {
+        *i += 1;
+        2
+    } else {
+        1
+    };
+    if tok_is(tokens, *i, "center") {
+        *i += 1;
+        return Some((1, yc));
+    }
+    if let Some(xc) = pos_component(tokens, i, PosKind::HSide, env) {
+        return Some((xc, yc));
+    }
+    *i = start + 1;
+    Some((1, 1))
+}
+fn at_position_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
+    if !crate::ascii::eq_ci(tokens.get(start)?, "at") {
+        return None;
+    }
+    let mut i = start + 1;
+    let counts = position_counts(tokens, &mut i, env)?;
+    (counts.0 == counts.1).then_some(i)
+}
+fn unary_filter(op: &FilterOp) -> Option<(&'static FilterSpec, f32)> {
+    let (index, value) = match op {
+        FilterOp::Blur(v) => (0, *v),
+        FilterOp::Brightness(v) => (1, *v),
+        FilterOp::Contrast(v) => (2, *v),
+        FilterOp::Saturate(v) => (3, *v),
+        FilterOp::Grayscale(v) => (4, *v),
+        FilterOp::Invert(v) => (5, *v),
+        FilterOp::Opacity(v) => (6, *v),
+        FilterOp::Sepia(v) => (7, *v),
+        FilterOp::HueRotate(v) => (8, *v),
+        FilterOp::DropShadow { .. } | FilterOp::Url(_) => return None,
+    };
+    Some((FILTER_SPECS.get(index)?, value))
+}
+pub fn write_filter_list(filters: &[FilterOp], current: ColorRef, pool: &StylePool) -> String {
+    if filters.is_empty() {
+        return "none".to_owned();
+    }
+    let mut out = String::new();
+    for (index, op) in filters.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        match op {
+            FilterOp::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                color,
+            } => {
+                out.push_str("drop-shadow(");
+                let color = if color.is_current() { current } else { *color };
+                pool.write_color(color, &mut out);
+                for value in [*offset_x, *offset_y, *blur] {
+                    out.push(' ');
+                    push_num(&mut out, value);
+                    out.push_str("px");
+                }
+                out.push(')');
+            }
+            FilterOp::Url(url) => push_url(&mut out, url),
+            _ => {
+                if let Some((spec, value)) = unary_filter(op) {
+                    push_fn(&mut out, spec.name, value, spec.suffix);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filters(input: &str) -> Option<Vec<FilterOp>> {
+        parse_filter_list(
+            input,
+            &EvalContext::default(),
+            false,
+            &StyleLimits::default(),
+            &mut StylePool::new(),
+        )
+    }
+
+    fn images(input: &str) -> Option<Vec<BgImage>> {
+        parse_background_images(
+            input,
+            &EvalContext::default(),
+            false,
+            &StyleLimits::default(),
+        )
+    }
+
+    #[test]
+    fn gradients_reject_conic_lengths_and_keep_one_stop() {
+        assert_eq!(images("conic-gradient(red 10px, blue 20px)"), None);
+        assert!(images("linear-gradient(red)").is_some());
+    }
+
+    #[test]
+    fn parses_filter_list() {
+        assert_eq!(filters("none"), Some(vec![]));
+        let ops =
+            filters("blur(2px) brightness(150%) hue-rotate(90deg) drop-shadow(1px 2px 3px red)")
+                .unwrap();
+        assert_eq!(ops[0], FilterOp::Blur(2.0));
+        assert_eq!(ops[1], FilterOp::Brightness(1.5));
+        assert_eq!(ops[2], FilterOp::HueRotate(90.0));
+        assert!(matches!(
+            ops[3],
+            FilterOp::DropShadow {
+                offset_x: 1.0,
+                offset_y: 2.0,
+                blur: 3.0,
+                ..
+            }
+        ));
+        assert_eq!(filters("blur(-2px)"), None);
+        assert_eq!(filters("brightness(-1)"), None);
+        assert_eq!(filters("contrast(-10%)"), None);
+        assert_eq!(filters("saturate(-0.5)"), None);
+    }
+
+    #[test]
+    fn parses_filter_calc_clamps_and_urls() {
+        assert_eq!(filters("blur()"), Some(vec![FilterOp::Blur(0.0)]));
+        assert_eq!(
+            filters("brightness() brightness(300%) brightness(calc(-10))"),
+            Some(vec![
+                FilterOp::Brightness(1.0),
+                FilterOp::Brightness(3.0),
+                FilterOp::Brightness(0.0),
+            ])
+        );
+        assert_eq!(
+            filters("grayscale(calc(50%)) grayscale(calc(2)) grayscale(calc(-10))"),
+            Some(vec![
+                FilterOp::Grayscale(0.5),
+                FilterOp::Grayscale(1.0),
+                FilterOp::Grayscale(0.0),
+            ])
+        );
+        assert_eq!(
+            filters("hue-rotate() hue-rotate(calc(90deg))"),
+            Some(vec![FilterOp::HueRotate(0.0), FilterOp::HueRotate(90.0)])
+        );
+        assert_eq!(
+            filters("url(#a) blur(2px) url('#b')"),
+            Some(vec![
+                FilterOp::Url("#a".to_owned()),
+                FilterOp::Blur(2.0),
+                FilterOp::Url("#b".to_owned()),
+            ])
+        );
+        assert_eq!(
+            write_filter_list(
+                &[FilterOp::Url("#a".to_owned()), FilterOp::Brightness(0.5)],
+                ColorRef::BLACK,
+                &StylePool::new()
+            ),
+            "url(\"#a\") brightness(0.5)"
+        );
+    }
+
+    #[test]
+    fn filter_factors_resolve_sign_inside_calc() {
+        let ctx = EvalContext::default();
+        let limits = StyleLimits::default();
+        for (input, expected) in [
+            (
+                "brightness(calc(100% + (sign(2px - 10px) * 50%)))",
+                Some(FilterOp::Brightness(0.5)),
+            ),
+            (
+                "contrast(calc(100% + (sign(2px - 10px) * 50%)))",
+                Some(FilterOp::Contrast(0.5)),
+            ),
+            (
+                "grayscale(calc(100% + (sign(2px - 10px) * 50%)))",
+                Some(FilterOp::Grayscale(0.5)),
+            ),
+            (
+                "invert(calc(100% + (sign(2px - 10px) * 50%)))",
+                Some(FilterOp::Invert(0.5)),
+            ),
+            (
+                "opacity(calc(100% + (sign(2px - 10px) * 50%)))",
+                Some(FilterOp::Opacity(0.5)),
+            ),
+            (
+                "saturate(calc(100% + (sign(2px - 10px) * 50%)))",
+                Some(FilterOp::Saturate(0.5)),
+            ),
+            (
+                "sepia(calc(100% + (sign(2px - 10px) * 50%)))",
+                Some(FilterOp::Sepia(0.5)),
+            ),
+            (
+                "brightness(calc(100% + (50% * sign(2px - 10px))))",
+                Some(FilterOp::Brightness(0.5)),
+            ),
+            (
+                "grayscale(calc(101% * sign(1em - 1px)))",
+                Some(FilterOp::Grayscale(1.0)),
+            ),
+            ("brightness(calc(100% + sign(10px)))", None),
+        ] {
+            let got = parse_filter_list(input, &ctx, false, &limits, &mut StylePool::new()).map(
+                |mut ops| {
+                    assert_eq!(ops.len(), 1, "{input}");
+                    ops.remove(0)
+                },
+            );
+            assert_eq!(got, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn parses_gradients() {
+        let linear = images("linear-gradient(to right, red, blue)").unwrap();
+        assert!(matches!(
+            &linear[0],
+            BgImage::LinearGradient { dir: LineDir::Side(SideDir::Right), stops, .. }
+                if stops.len() == 2
+        ));
+        let radial = images("repeating-radial-gradient(circle at center, red, blue)").unwrap();
+        assert!(matches!(
+            &radial[0],
+            BgImage::RadialGradient {
+                repeating: true,
+                ..
+            }
+        ));
+        let conic = images("conic-gradient(from 45deg at center, red, blue)").unwrap();
+        assert!(matches!(
+            &conic[0],
+            BgImage::ConicGradient { from_deg, .. } if (*from_deg - 45.0).abs() < 1e-3
+        ));
+        let layers = images("url(a.png), linear-gradient(0.25turn, red 0%, blue 100%)").unwrap();
+        assert_eq!(layers[0], BgImage::Url("a.png".to_string()));
+        assert!(matches!(
+            &layers[1],
+            BgImage::LinearGradient { dir: LineDir::Angle(angle), .. } if (*angle - 90.0).abs() < 1e-3
+        ));
+    }
+
+    #[test]
+    fn bg_layer_depth_reaches_calc_parser() {
+        let mut s = format!("linear-gradient(red calc({}1px), blue)", "+".repeat(120));
+        for _ in 0..120 {
+            s = format!("light-dark(none, {s})");
+        }
+        assert_eq!(images(&s), None);
+        assert!(images("light-dark(none, linear-gradient(red calc(10px + 5%), blue))").is_some());
+    }
+
+    #[test]
+    fn accepts_stops_above_the_old_cap() {
+        let count = 257;
+        let stops = ["red"; 257].join(", ");
+        let mut input = String::from("linear-gradient(");
+        input.push_str(&stops);
+        input.push(')');
+        let images = images(&input).expect("gradient with many stops");
+        let BgImage::LinearGradient { stops, .. } = &images[0] else {
+            panic!("expected a linear gradient");
+        };
+        assert_eq!(stops.len(), count);
+    }
+
+    #[test]
+    fn paint_raw_keeps_a_trailing_escaped_space() {
+        let kept = images("paint(foo, x\\ )").unwrap();
+        assert_eq!(kept, vec![BgImage::Raw("paint(foo, x\\ )".to_string())]);
+        let trimmed = images("paint(foo, x )").unwrap();
+        assert_eq!(trimmed, vec![BgImage::Raw("paint(foo, x)".to_string())]);
+    }
+
+    #[test]
+    fn raw_images_reject_unbalanced_brackets_and_nul() {
+        for bad in [
+            "paint(foo, [)",
+            "paint(foo, ])",
+            "paint(foo, {)",
+            "paint(foo, })",
+            "image-set(\"a.png\" calc(1dppx[))",
+            "image-set(\"a.png\" calc(1dppx}))",
+            "paint(foo, a\0b)",
+            "image(\"a\0b\")",
+            "image-set(\"a\0b\" 1x)",
+        ] {
+            assert_eq!(images(bad), None, "{bad}");
+        }
+        assert!(images("paint(foo, [1])").is_some());
+        assert!(images("image-set(\"a.png\" 1x)").is_some());
+    }
+
+    #[test]
+    fn gradient_stop_color_uses_element_context() {
+        let limits = StyleLimits::default();
+        let default_ctx = EvalContext::default();
+        let large = EvalContext {
+            font_size: 30.0,
+            ..EvalContext::default()
+        };
+        let input = "linear-gradient(rgb(calc(sign(1em - 20px) * 255) 0 0), blue)";
+        let cases = [
+            (&large, input, Some([255, 0, 0, 255])),
+            (&default_ctx, input, Some([0, 0, 0, 255])),
+            (&large, "linear-gradient(red, blue)", Some([255, 0, 0, 255])),
+        ];
+        for (ctx, text, expected) in cases {
+            let images = parse_background_images(text, ctx, false, &limits).unwrap();
+            let BgImage::LinearGradient { stops, .. } = &images[0] else {
+                panic!("expected linear gradient: {text}");
+            };
+            let Some(GradientStop::Stop { color, .. }) = stops.first() else {
+                panic!("expected stop: {text}");
+            };
+            assert_eq!((*color).map(Color::to_rgba8), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn background_images_accept_deep_light_dark_and_reject_nested_image_set() {
+        let nested = "image-set(light-dark(image-set(url(a) 1x), none) 1x)";
+        assert!(images(nested).is_none());
+        let mut deep = String::from("none");
+        for _ in 0..40 {
+            deep = format!("light-dark(none, {deep})");
+        }
+        assert_eq!(images(&deep), Some(vec![BgImage::None]));
+        assert_eq!(images("light-dark(none, none)"), Some(vec![BgImage::None]));
+        assert!(images("image-set(url(a) 1x)").is_some());
+    }
+
+    #[test]
+    fn filter_and_background_lists_keep_items_above_the_old_cap() {
+        let count = 16_385;
+        let filters_input = vec!["blur(1px)"; count].join(" ");
+        assert_eq!(filters(&filters_input).map(|v| v.len()), Some(count));
+        let bgs_input = vec!["none"; count].join(",");
+        assert_eq!(images(&bgs_input).map(|v| v.len()), Some(count));
+    }
+
+    #[test]
+    fn raw_images_reject_bad_strings_urls_and_unbalanced_text() {
+        for bad in [
+            "image(\"a\\\"\n)",
+            "image(\"a\\\")",
+            "image-set(\"a\\\" 1x)",
+            "image-set(paint(foo, \"\n) 1x)",
+            "paint(foo, \"bar)",
+            "paint(foo, url(a b))",
+            "paint(foo, x) } .b { color: red ()",
+        ] {
+            assert_eq!(images(bad), None, "{bad}");
+        }
+        // Complete raw images keep their text.
+        assert_eq!(
+            images("image(\"a\")"),
+            Some(vec![BgImage::Raw("image(\"a\")".into())])
+        );
+        let red =
+            crate::computed::serialize::fmt_color(crate::computed::Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(
+            images("image(rgb(255, 0, 0))"),
+            Some(vec![BgImage::Raw(format!("image({red})"))])
+        );
+        assert_eq!(
+            images("image(currentcolor)"),
+            Some(vec![BgImage::Raw("image(currentcolor)".into())])
+        );
+        assert_eq!(
+            images("image-set(\"a\" 1x)"),
+            Some(vec![BgImage::Raw("image-set(url(\"a\") 1dppx)".into())])
+        );
+        assert_eq!(
+            images("paint(foo, x)"),
+            Some(vec![BgImage::Raw("paint(foo, x)".into())])
+        );
+    }
+
+    #[test]
+    fn gradient_at_position_keeps_one_component_per_axis() {
+        let radial = images("radial-gradient(at left 10px top 20px, red, blue)").unwrap();
+        let BgImage::RadialGradient { prelude, .. } = &radial[0] else {
+            panic!("expected radial gradient");
+        };
+        assert_eq!(prelude, "at 10px 20px");
+        let again = images(&format!("radial-gradient({prelude}, red, blue)")).unwrap();
+        assert_eq!(again[0], radial[0]);
+        let conic =
+            images("conic-gradient(from 45deg at right 30% bottom 10px, red, blue)").unwrap();
+        let BgImage::ConicGradient { pos, .. } = &conic[0] else {
+            panic!("expected conic gradient");
+        };
+        assert_eq!(pos, "at 70% calc(100% - 10px)");
+        let centered = images("radial-gradient(at center, red, blue)").unwrap();
+        let BgImage::RadialGradient { prelude, .. } = &centered[0] else {
+            panic!("expected radial gradient");
+        };
+        assert_eq!(prelude, "");
+    }
+
+    #[test]
+    fn filter_url_serialization_escapes_css_string_controls() {
+        let out = write_filter_list(
+            &[FilterOp::Url("x\\\n); } .b { color: red }".into())],
+            ColorRef::BLACK,
+            &StylePool::new(),
+        );
+        assert!(!out.contains('\n'));
+        let plain = write_filter_list(
+            &[FilterOp::Url("#a".into())],
+            ColorRef::BLACK,
+            &StylePool::new(),
+        );
+        assert_eq!(plain, "url(\"#a\")");
+    }
 }

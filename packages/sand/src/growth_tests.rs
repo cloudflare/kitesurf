@@ -268,6 +268,13 @@ fn calc_sums(n: usize) -> (String, TestDom) {
     one(format!(".a {{ width: calc({sum}); }}"))
 }
 
+fn gradient_lists(n: usize) -> (String, TestDom) {
+    let stops = vec!["red"; n].join(", ");
+    one(format!(
+        ".a {{ background-image: linear-gradient({stops}); }}"
+    ))
+}
+
 fn font_faces(n: usize) -> (String, TestDom) {
     let mut css = String::new();
     for i in 0..n {
@@ -287,7 +294,7 @@ fn media_supports(n: usize) -> (String, TestDom) {
     ))
 }
 
-fn work_rows() -> [Row; 15] {
+fn work_rows() -> [Row; 16] {
     [
         Row {
             name: "many rules",
@@ -355,6 +362,11 @@ fn work_rows() -> [Row; 15] {
             name: "long calc() sums",
             known_quadratic: false,
             build: calc_sums,
+        },
+        Row {
+            name: "long gradient lists",
+            known_quadratic: false,
+            build: gradient_lists,
         },
         Row {
             name: "many @font-face",

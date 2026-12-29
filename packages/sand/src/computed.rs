@@ -90,7 +90,10 @@ pub(crate) fn hash_item<T: FieldOps>(value: &T) -> u32 {
 }
 
 pub(crate) fn only_transforms(fx: &EffectsStyle) -> bool {
-    fx.box_shadows.is_empty() && fx.text_shadows.is_empty()
+    fx.box_shadows.is_empty()
+        && fx.text_shadows.is_empty()
+        && fx.filters.is_empty()
+        && fx.background_images.is_empty()
 }
 
 /// Current value of every custom property at one chain head, indexed by name.
@@ -1451,12 +1454,7 @@ mod tests {
 
     fn effects_with_blur(blur: f32) -> EffectsStyle {
         EffectsStyle {
-            text_shadows: vec![shadows_transforms::TextShadow {
-                offset_x: 0.0,
-                offset_y: 0.0,
-                blur,
-                color: ColorRef::BLACK,
-            }],
+            filters: vec![bg_filters::FilterOp::Blur(blur)],
             ..EffectsStyle::default()
         }
     }

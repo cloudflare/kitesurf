@@ -4,12 +4,16 @@
 
 //! CSSOM-style computed value serialization for StylePool entries.
 
+use crate::computed::bg_filters::{
+    write_filter_list, write_stop_color, BgImage, FilterOp, GradientStop, StopPos,
+};
 use crate::computed::shadows_transforms::{
     write_box_shadows, write_text_shadows, write_transform, TransformOp,
 };
 use crate::computed::types::*;
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
+use crate::properties::ext::value::serialize_string;
 use crate::properties::{
     lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
 };
@@ -142,6 +146,7 @@ impl StylePool {
             "outline-width" => fmt_px(paint.outline_width),
             "outline-style" => paint.outline_style.as_str().to_owned(),
             "aspect-ratio" => fmt_aspect_ratio(rare.aspect_ratio),
+            "background-image" => fmt_bg_images(&effects.background_images, paint.color, self),
             "border-collapse" => rare.border_collapse.as_str().to_owned(),
             "border-spacing" => fmt_border_spacing(rare.border_spacing),
             "box-shadow" => write_box_shadows(&effects.box_shadows, paint.color, self),
@@ -155,6 +160,7 @@ impl StylePool {
                 }
             }
             "column-width" => rare.column_width.map_or_else(|| "auto".to_owned(), fmt_px),
+            "filter" => write_filter_list(&effects.filters, paint.color, self),
             "font-family" => fmt_font_family(self, style),
             "letter-spacing" => {
                 if is_zero_len(rare.letter_spacing) {
@@ -629,6 +635,135 @@ fn fmt_text_decoration_line(bits: u8) -> String {
     out.join(" ")
 }
 
+fn fmt_bg_images(images: &[BgImage], current: ColorRef, pool: &StylePool) -> String {
+    if images.is_empty() {
+        return "none".to_owned();
+    }
+    images
+        .iter()
+        .map(|image| fmt_bg_image(image, current, pool))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn pick_str<'a>(cond: bool, when_true: &'a str, when_false: &'a str) -> &'a str {
+    if cond {
+        when_true
+    } else {
+        when_false
+    }
+}
+
+#[inline(never)]
+fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String {
+    match image {
+        BgImage::None => "none".to_owned(),
+        BgImage::Raw(r) => r.clone(),
+        BgImage::Url(url) => {
+            let mut out = String::from("url(");
+            serialize_string(url, &mut out);
+            out.push(')');
+            out
+        }
+        BgImage::LinearGradient {
+            dir,
+            stops,
+            repeating,
+        } => {
+            let prefix = pick_str(*repeating, "repeating-linear-gradient", "linear-gradient");
+            let mut head = String::new();
+            if !dir.is_default() {
+                dir.write(&mut head);
+            }
+            write_head(&mut head);
+            let mut out = String::from(prefix);
+            out.push('(');
+            out.push_str(&head);
+            out.push_str(&fmt_stops(stops, current, pool));
+            out.push(')');
+            out
+        }
+        BgImage::RadialGradient {
+            prelude,
+            stops,
+            repeating,
+        } => {
+            let prefix = pick_str(*repeating, "repeating-radial-gradient", "radial-gradient");
+            let mut head = prelude.clone();
+            write_head(&mut head);
+            let mut out = String::from(prefix);
+            out.push('(');
+            out.push_str(&head);
+            out.push_str(&fmt_stops(stops, current, pool));
+            out.push(')');
+            out
+        }
+        BgImage::ConicGradient {
+            from_deg,
+            pos,
+            stops,
+            repeating,
+        } => {
+            let prefix = pick_str(*repeating, "repeating-conic-gradient", "conic-gradient");
+            let mut head = String::new();
+            if *from_deg != 0.0 {
+                head.push_str("from ");
+                push_num_suffix(&mut head, *from_deg, "deg");
+            }
+            if !pos.is_empty() {
+                if !head.is_empty() {
+                    head.push(' ');
+                }
+                head.push_str(pos);
+            }
+            write_head(&mut head);
+            let mut out = String::from(prefix);
+            out.push('(');
+            out.push_str(&head);
+            out.push_str(&fmt_stops(stops, current, pool));
+            out.push(')');
+            out
+        }
+    }
+}
+
+fn write_head(head: &mut String) {
+    if !head.is_empty() {
+        head.push_str(", ");
+    }
+}
+
+fn fmt_stop_pos(position: StopPos) -> String {
+    match position {
+        StopPos::Lp(lp) => {
+            let mut out = String::new();
+            write_lp(lp, &mut out);
+            out
+        }
+        StopPos::Angle(deg) => fmt_num_suffix(deg, "deg"),
+    }
+}
+
+fn fmt_stops(stops: &[GradientStop], current: ColorRef, pool: &StylePool) -> String {
+    stops
+        .iter()
+        .map(|stop| {
+            let mut out = String::new();
+            match stop {
+                GradientStop::Hint(position) => out.push_str(&fmt_stop_pos(*position)),
+                GradientStop::Stop { color, position } => {
+                    write_stop_color(*color, Some(current), pool, &mut out);
+                    if let Some(position) = position {
+                        out.push(' ');
+                        out.push_str(&fmt_stop_pos(*position));
+                    }
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 fn unzoom_f32(value: f32, inv: f32) -> f32 {
     let scaled = value * inv;
     if scaled.is_nan() {
@@ -672,6 +807,22 @@ pub(crate) fn unzoom_cold(effects: &mut EffectsStyle, inv: f32) {
             TransformOp::Translate3D(x, y, z) => {
                 scale_pair(x, y, inv);
                 *z = unzoom_f32(*z, inv);
+            }
+            _ => {}
+        }
+    }
+    for op in &mut effects.filters {
+        match op {
+            FilterOp::Blur(v) => *v = unzoom_f32(*v, inv),
+            FilterOp::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                ..
+            } => {
+                *offset_x = unzoom_f32(*offset_x, inv);
+                *offset_y = unzoom_f32(*offset_y, inv);
+                *blur = unzoom_f32(*blur, inv);
             }
             _ => {}
         }
@@ -785,6 +936,12 @@ fn push_rgb(out: &mut String, [r, g, b]: [u8; 3]) {
 fn fmt_color_ref(color: ColorRef, pool: &StylePool) -> String {
     let mut out = String::new();
     pool.write_color(color, &mut out);
+    out
+}
+
+pub(crate) fn fmt_color(color: Rgba8) -> String {
+    let mut out = String::new();
+    push_color(color, &mut out);
     out
 }
 
@@ -993,7 +1150,7 @@ mod tests {
         dom.append_child(dom.root(), a);
         dom.append_child(dom.root(), b);
         let css =
-            ".a { list-style-image: url(\"x\\\n); } .b { color: rgb(255, 0, 0); } .c { /*(\"); }";
+            ".a { background-image: url(\"x\\\n); } .b { color: rgb(255, 0, 0); } .c { /*(\"); }";
         let cfg = SandConfig::default();
         let first = resolve_document(
             &dom,
@@ -1004,10 +1161,10 @@ mod tests {
         );
         let ser = first
             .pool
-            .serialize_property(first.style_for(a.as_usize()), "list-style-image")
+            .serialize_property(first.style_for(a.as_usize()), "background-image")
             .unwrap();
         assert!(!ser.contains('\n'));
-        let reparsed = format!(".a {{ list-style-image: {ser}; }}");
+        let reparsed = format!(".a {{ background-image: {ser}; }}");
         let second = resolve_document(
             &dom,
             &DefaultMediaEnv::default(),
@@ -1022,6 +1179,13 @@ mod tests {
                 .as_deref(),
             Some("rgb(0, 0, 0)")
         );
+        let pool = StylePool::new();
+        let plain = fmt_bg_image(
+            &BgImage::Url("https://example.com/a.png".into()),
+            ColorRef::BLACK,
+            &pool,
+        );
+        assert_eq!(plain, "url(\"https://example.com/a.png\")");
     }
 
     #[test]
@@ -1143,6 +1307,49 @@ mod tests {
     }
 
     #[test]
+    fn gradient_position_with_side_offsets_round_trips() {
+        use crate::cascade::resolve_document;
+        use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
+        let cfg = crate::SandConfig::default();
+        let (media, fonts) = (DefaultMediaEnv::default(), DefaultFontMetrics);
+        for (declaration, expected) in [
+            (
+                "radial-gradient(at left 10px top 20px, red, blue)",
+                "radial-gradient(at 10px 20px, rgb(255, 0, 0), rgb(0, 0, 255))",
+            ),
+            (
+                "conic-gradient(from 45deg at right 30% bottom 10px, red, blue)",
+                "conic-gradient(from 45deg at 70% calc(100% - 10px), rgb(255, 0, 0), rgb(0, 0, 255))",
+            ),
+        ] {
+            let mut dom = TestDom::new();
+            let node = dom.create_element("div");
+            dom.append_child(dom.root(), node);
+            let sheet = format!("div {{ background-image: {declaration} }}");
+            let first = resolve_document(&dom, &media, &fonts, &cfg, &[&sheet]);
+            let ser = first
+                .pool
+                .serialize_property(first.style_for(node.as_usize()), "background-image")
+                .unwrap();
+            assert_eq!(ser, expected);
+            let second = resolve_document(
+                &dom,
+                &media,
+                &fonts,
+                &cfg,
+                &[&format!("div {{ background-image: {ser} }}")],
+            );
+            assert_eq!(
+                second
+                    .pool
+                    .serialize_property(second.style_for(node.as_usize()), "background-image")
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn custom_list_style_names_and_span_names_serialize() {
         use crate::cascade::resolve_document;
         use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
@@ -1205,6 +1412,9 @@ mod tests {
             ("font-family", "\"revert-rule\"", "serif"),
             ("font-family", "\"default foo\"", "serif"),
             ("font-family", "\"serif sans-serif\"", "serif"),
+            ("background-image", "url(\"a\\\"b.png\")", "none"),
+            ("background-image", "url(\"a\\a b.png\")", "none"),
+            ("background-image", "url(\"a\\\nb.png\")", "none"),
         ];
         for (prop, input, initial) in cases {
             let ser = serialize(prop, input);

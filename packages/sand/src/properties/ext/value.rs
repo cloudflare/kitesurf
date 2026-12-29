@@ -6,7 +6,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::computed::bg_filters::BgImage;
+use crate::computed::bg_filters::{write_stop_color, BgImage, GradientStop, StopPos};
 use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
 use crate::computed::types::{canon_f32, ColorRef, FieldOps, LengthPct};
 use crate::computed::StylePool;
@@ -206,6 +206,14 @@ pub(crate) fn serialize_string(value: &str, out: &mut String) {
     out.push('"');
 }
 
+fn write_gradient_prefix(kind: &str, repeating: bool, out: &mut String) {
+    if repeating {
+        out.push_str("repeating-");
+    }
+    out.push_str(kind);
+    out.push_str("-gradient(");
+}
+
 fn write_color(value: ColorRef, current: Option<ColorRef>, pool: &StylePool, out: &mut String) {
     let color = if value.is_current() {
         current
@@ -218,13 +226,103 @@ fn write_color(value: ColorRef, current: Option<ColorRef>, pool: &StylePool, out
     }
 }
 
-fn write_image(image: &BgImage, out: &mut String) {
+fn write_stop_pos(position: StopPos, pool: &StylePool, out: &mut String) {
+    match position {
+        StopPos::Lp(lp) => out.push_str(&fmt_lp(pool, lp)),
+        StopPos::Angle(deg) => {
+            out.push_str(&fmt_num(deg));
+            out.push_str("deg");
+        }
+    }
+}
+
+fn write_stops(
+    stops: &[GradientStop],
+    pool: &StylePool,
+    current: Option<ColorRef>,
+    out: &mut String,
+) {
+    for (index, stop) in stops.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        match stop {
+            GradientStop::Hint(position) => write_stop_pos(*position, pool, out),
+            GradientStop::Stop { color, position } => {
+                write_stop_color(*color, current, pool, out);
+                if let Some(position) = position {
+                    out.push(' ');
+                    write_stop_pos(*position, pool, out);
+                }
+            }
+        }
+    }
+}
+
+fn write_head(head: &mut String) {
+    if !head.is_empty() {
+        head.push_str(", ");
+    }
+}
+
+fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out: &mut String) {
     match image {
         BgImage::None => out.push_str("none"),
         BgImage::Raw(r) => out.push_str(r),
         BgImage::Url(url) => {
             out.push_str("url(");
             serialize_string(url, out);
+            out.push(')');
+        }
+        BgImage::LinearGradient {
+            dir,
+            stops,
+            repeating,
+        } => {
+            write_gradient_prefix("linear", *repeating, out);
+            let mut head = String::new();
+            if !dir.is_default() {
+                dir.write(&mut head);
+            }
+            write_head(&mut head);
+            out.push_str(&head);
+            write_stops(stops, pool, current, out);
+            out.push(')');
+        }
+        BgImage::RadialGradient {
+            prelude,
+            stops,
+            repeating,
+        } => {
+            write_gradient_prefix("radial", *repeating, out);
+            let mut head = prelude.clone();
+            write_head(&mut head);
+            out.push_str(&head);
+            write_stops(stops, pool, current, out);
+            out.push(')');
+        }
+        BgImage::ConicGradient {
+            from_deg,
+            pos,
+            stops,
+            repeating,
+        } => {
+            write_gradient_prefix("conic", *repeating, out);
+            let mut head = String::new();
+            if *from_deg != 0.0 {
+                head.push_str("from ");
+                head.push_str(&fmt_num(*from_deg));
+                head.push_str("deg");
+            }
+            if !pos.is_empty() {
+                if !head.is_empty() {
+                    head.push(' ');
+                }
+                head.push_str(pos);
+            }
+            write_head(&mut head);
+            out.push_str(&head);
+            write_stops(stops, pool, current, out);
             out.push(')');
         }
     }
@@ -268,7 +366,7 @@ impl ExtValue {
                 out.push('s');
             }
             Self::Color(value) => write_color(*value, current, pool, out),
-            Self::Image(image) => write_image(image, out),
+            Self::Image(image) => write_image(image, pool, current, out),
             Self::List { sep, items } => {
                 let sep = match sep {
                     Sep::Space => " ",

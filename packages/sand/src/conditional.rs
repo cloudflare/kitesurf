@@ -981,7 +981,41 @@ fn eval_supports_decl(inner: &str, limits: &StyleLimits) -> bool {
     if let Some(id) = lookup_property(name) {
         return crate::cascade::apply::longhand_accepts(id, value, limits);
     }
-    false
+    is_uncomputed_supported_property(name)
+}
+
+// Properties Stylo supports that Sand accepts in @supports but does not compute.
+const UNCOMPUTED_SUPPORTED_PROPERTIES: [&str; 22] = [
+    "-webkit-mask",
+    "-webkit-mask-clip",
+    "-webkit-mask-composite",
+    "-webkit-mask-image",
+    "-webkit-mask-mode",
+    "-webkit-mask-origin",
+    "-webkit-mask-position",
+    "-webkit-mask-position-x",
+    "-webkit-mask-position-y",
+    "-webkit-mask-repeat",
+    "-webkit-mask-size",
+    "mask",
+    "mask-clip",
+    "mask-composite",
+    "mask-image",
+    "mask-mode",
+    "mask-origin",
+    "mask-position",
+    "mask-position-x",
+    "mask-position-y",
+    "mask-repeat",
+    "mask-size",
+];
+
+#[inline(never)]
+fn is_uncomputed_supported_property(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    UNCOMPUTED_SUPPORTED_PROPERTIES
+        .binary_search(&lower.as_str())
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -1113,6 +1147,9 @@ mod tests {
         assert!(sup("(margin: 0)"));
         assert!(sup("(--brand: red)"));
         assert!(sup("(--brand: )"));
+        assert!(sup("((-webkit-mask-image:none) or (mask-image:none))"));
+        assert!(sup("(mask: none)") && sup("(-webkit-mask: none)"));
+        assert!(!sup("(mask-unknown: none)"));
         assert!(!sup("(unknown-prop: 1px)"));
         assert!(sup("not (unknown-prop: 1px)"));
         assert!(sup("(display: grid) and (color: red)"));
@@ -1249,7 +1286,7 @@ mod tests {
 
     #[test]
     fn supports_url_comment_custom_prop_and_ratio_inf() {
-        assert!(sup("(list-style-image: url(https://a.com/*b.png))"));
+        assert!(sup("(background-image: url(https://a.com/*b.png))"));
         assert!(sup("selector(a:/*c*/hover)"));
         assert!(sup("(--x: )"));
         assert!(!sup("(--a b: 1)"));

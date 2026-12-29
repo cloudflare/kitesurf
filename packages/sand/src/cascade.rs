@@ -1243,6 +1243,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 compiled: decl.compiled,
                 src,
                 property: decl.property,
+                border_image_reset: decl.border_image_reset,
             });
             src = src.wrapping_add(1);
         }
@@ -3508,6 +3509,7 @@ fn push_winner(out: &mut Vec<WinnerEntry>, key: CascadeKey, src: u32, decl: &Ind
         compiled: decl.compiled,
         src,
         property: decl.property,
+        border_image_reset: decl.border_image_reset,
     });
 }
 
@@ -6080,11 +6082,14 @@ mod tests {
         styles.pool.get_custom_prop(custom, atom).map(str::to_owned)
     }
 
-    fn has_list_style_image(styles: &DocumentStyles, node: NodeId) -> bool {
-        styles
+    fn has_background_image(styles: &DocumentStyles, node: NodeId) -> bool {
+        let boxed = computed(styles, node);
+        let paint = styles.pool.paint(boxed.paint);
+        !styles
             .pool
-            .ext_value(computed(styles, node).ext, PropertyId::ListStyleImage)
-            .is_some()
+            .effects(paint.effects)
+            .background_images
+            .is_empty()
     }
 
     #[test]
@@ -6177,21 +6182,21 @@ mod tests {
         let root = dom.root();
         let url = element(&mut dom, root, "div", &[("data-u", "url(x)")]);
         let plain = element(&mut dom, root, "div", &[("data-u", "a.png")]);
-        let css = "div { list-style-image: attr(data-u type(<url>)) }";
+        let css = "div { background-image: attr(data-u type(<url>)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, url));
-        let css = "div { list-style-image: attr(data-u type(<url>), url(a.png)) }";
+        assert!(!has_background_image(&styles, url));
+        let css = "div { background-image: attr(data-u type(<url>), url(a.png)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, url));
+        assert!(!has_background_image(&styles, url));
         // `type(<url>)` is a syntax error, so the fallback does not apply either.
-        assert!(!has_list_style_image(&styles, plain));
-        let css = "div { --u: attr(data-u type(*)); list-style-image: var(--u) }";
+        assert!(!has_background_image(&styles, plain));
+        let css = "div { --u: attr(data-u type(*)); background-image: var(--u) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, url));
-        let css = "div { list-style-image: attr(data-u type(*)) }";
+        assert!(!has_background_image(&styles, url));
+        let css = "div { background-image: attr(data-u type(*)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, url));
-        assert!(!has_list_style_image(&styles, plain));
+        assert!(!has_background_image(&styles, url));
+        assert!(!has_background_image(&styles, plain));
     }
 
     #[test]
@@ -6222,13 +6227,13 @@ mod tests {
             "image\\-set(attr(data-x))",
         ];
         for expr in direct {
-            let css = format!("div {{ list-style-image: {expr} }}");
+            let css = format!("div {{ background-image: {expr} }}");
             let styles = resolve(&dom, "", &[css.as_str()]);
-            assert!(!has_list_style_image(&styles, quoted), "{expr}");
+            assert!(!has_background_image(&styles, quoted), "{expr}");
         }
-        let css = "div { --u: attr(data-x); list-style-image: image-set(var(--u)) }";
+        let css = "div { --u: attr(data-x); background-image: image-set(var(--u)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, quoted));
+        assert!(!has_background_image(&styles, quoted));
         let css =
             "div::before { content: attr(data-x) } div::after { content: \"a\" attr(data-x) }";
         let styles = resolve(&dom, "", &[css]);
@@ -6257,14 +6262,14 @@ mod tests {
         ] {
             for sep in [" ", "/**/", "\\ ", "\\"] {
                 let expr = format!("{func}{sep}(attr(data-x type(<string>)))");
-                let css = format!("div {{ list-style-image: {expr} }}");
+                let css = format!("div {{ background-image: {expr} }}");
                 let styles = resolve(&dom, "", &[css.as_str()]);
-                assert!(!has_list_style_image(&styles, quoted), "{expr}");
+                assert!(!has_background_image(&styles, quoted), "{expr}");
             }
         }
-        let css = "div { list-style-image: image-set(url(a.png) 1x) }";
+        let css = "div { background-image: image-set(url(a.png) 1x) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(has_list_style_image(&styles, quoted));
+        assert!(has_background_image(&styles, quoted));
     }
 
     #[test]
@@ -6418,11 +6423,11 @@ mod tests {
         );
         let child = element(&mut dom, parent, "span", &[]);
         let grandchild = element(&mut dom, child, "em", &[]);
-        let css = ".p { --u: attr(data-x) } span { list-style-image: image-set(var(--u)) } \
-                   em { list-style-image: image-set(var(--u)) }";
+        let css = ".p { --u: attr(data-x) } span { background-image: image-set(var(--u)) } \
+                   em { background-image: image-set(var(--u)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, child));
-        assert!(!has_list_style_image(&styles, grandchild));
+        assert!(!has_background_image(&styles, child));
+        assert!(!has_background_image(&styles, grandchild));
 
         let chained = element(
             &mut dom,
@@ -6431,9 +6436,9 @@ mod tests {
             &[("class", "c"), ("data-x", "a.png")],
         );
         let css = ".c { --u: attr(data-x); --b: var(--u); \
-                   list-style-image: image-set(var(--b)) }";
+                   background-image: image-set(var(--b)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, chained));
+        assert!(!has_background_image(&styles, chained));
 
         let fallback = element(
             &mut dom,
@@ -6442,12 +6447,12 @@ mod tests {
             &[("class", "f"), ("data-x", "a.png")],
         );
         let css = ".f { --u: attr(data-x); \
-                   list-style-image: image-set(var(--missing, var(--u))) }";
+                   background-image: image-set(var(--missing, var(--u))) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, fallback));
-        let css = ".f { list-style-image: image-set(var(--missing, attr(data-x))) }";
+        assert!(!has_background_image(&styles, fallback));
+        let css = ".f { background-image: image-set(var(--missing, attr(data-x))) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, fallback));
+        assert!(!has_background_image(&styles, fallback));
 
         let registered = element(
             &mut dom,
@@ -6456,9 +6461,9 @@ mod tests {
             &[("class", "r"), ("data-x", "a.png")],
         );
         let css = "@property --s { syntax: \"<string>\"; inherits: true; } \
-                   .r { --s: attr(data-x); list-style-image: image-set(var(--s)) }";
+                   .r { --s: attr(data-x); background-image: image-set(var(--s)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, registered));
+        assert!(!has_background_image(&styles, registered));
     }
 
     #[test]
@@ -6467,13 +6472,13 @@ mod tests {
         let root = dom.root();
         for bad in ["url(evil)", "URL(evil)"] {
             let el = element(&mut dom, root, "div", &[("class", "bad"), ("data-x", bad)]);
-            let css = ".bad { list-style-image: attr(data-x type(*)) }";
+            let css = ".bad { background-image: attr(data-x type(*)) }";
             let styles = resolve(&dom, "", &[css]);
-            assert!(!has_list_style_image(&styles, el), "{bad}");
+            assert!(!has_background_image(&styles, el), "{bad}");
             let css = ".bad { --u: attr(data-x type(*)); \
-                       list-style-image: image-set(var(--u)) }";
+                       background-image: image-set(var(--u)) }";
             let styles = resolve(&dom, "", &[css]);
-            assert!(!has_list_style_image(&styles, el), "{bad}");
+            assert!(!has_background_image(&styles, el), "{bad}");
         }
         let safe = element(
             &mut dom,
@@ -6481,9 +6486,9 @@ mod tests {
             "div",
             &[("class", "ok"), ("data-c", "red"), ("x", "hi")],
         );
-        let css = ".ok { list-style-image: url(a.png) }";
+        let css = ".ok { background: url(a.png) attr(data-c type(<color>)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(has_list_style_image(&styles, safe));
+        assert!(has_background_image(&styles, safe));
         let css = ".ok::before { content: attr(x) }";
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(content_of(&styles, safe, PseudoElement::Before), "\"hi\"");
@@ -6505,15 +6510,15 @@ mod tests {
             "div",
             &[("class", "b"), ("data-x", "a.png")],
         );
-        let css = ".a { --u: \"a.png\"; list-style-image: image-set(var(--u)) } \
-                   .b { --u: attr(data-x); list-style-image: image-set(var(--u)) }";
+        let css = ".a { --u: \"a.png\"; background-image: image-set(var(--u)) } \
+                   .b { --u: attr(data-x); background-image: image-set(var(--u)) }";
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(
             custom_of(&styles, plain, "--u"),
             custom_of(&styles, tainted, "--u")
         );
-        assert!(has_list_style_image(&styles, plain));
-        assert!(!has_list_style_image(&styles, tainted));
+        assert!(has_background_image(&styles, plain));
+        assert!(!has_background_image(&styles, tainted));
         let plain_custom = styles
             .pool
             .get(styles.style_for(plain.as_usize()))
@@ -6697,9 +6702,9 @@ mod tests {
         ];
         for expr in exprs {
             let css =
-                format!(".p {{ --a: attr(data-x type(*)) }} span {{ list-style-image: {expr} }}");
+                format!(".p {{ --a: attr(data-x type(*)) }} span {{ background-image: {expr} }}");
             let styles = resolve(&dom, "", &[css.as_str()]);
-            assert!(!has_list_style_image(&styles, child), "{expr}");
+            assert!(!has_background_image(&styles, child), "{expr}");
         }
         let supported = [
             "url(var(--a))",
@@ -6707,9 +6712,9 @@ mod tests {
             "-webkit-image-set(var(--a) 1x)",
         ];
         for expr in supported {
-            let css = format!(".p {{ --a: \"a.png\" }} span {{ list-style-image: {expr} }}");
+            let css = format!(".p {{ --a: \"a.png\" }} span {{ background-image: {expr} }}");
             let styles = resolve(&dom, "", &[css.as_str()]);
-            assert!(has_list_style_image(&styles, child), "control {expr}");
+            assert!(has_background_image(&styles, child), "control {expr}");
         }
     }
 
@@ -6719,26 +6724,26 @@ mod tests {
         let root = dom.root();
         for bad in ["url(evil)", "URL(evil)", "\\75rl(evil)", "u\\72l(evil)"] {
             let el = element(&mut dom, root, "div", &[("class", "b"), ("data-x", bad)]);
-            let css = "div.b { list-style-image: attr(data-x type(*)) }";
+            let css = "div.b { background-image: attr(data-x type(*)) }";
             let styles = resolve(&dom, "", &[css]);
-            assert!(!has_list_style_image(&styles, el), "type(*) direct {bad}");
-            let css = "div.b { --u: attr(data-x type(*)); list-style-image: var(--u) }";
+            assert!(!has_background_image(&styles, el), "type(*) direct {bad}");
+            let css = "div.b { --u: attr(data-x type(*)); background-image: var(--u) }";
             let styles = resolve(&dom, "", &[css]);
-            assert!(!has_list_style_image(&styles, el), "type(*) custom {bad}");
+            assert!(!has_background_image(&styles, el), "type(*) custom {bad}");
             let css = "div.b { --u: attr(data-x type(*)) }";
             let styles = resolve(&dom, "", &[css]);
             assert_eq!(custom_of(&styles, el, "--u"), None, "custom prop {bad}");
-            let css = "div.b { list-style-image: attr(data-x raw-string) }";
+            let css = "div.b { background-image: attr(data-x raw-string) }";
             let styles = resolve(&dom, "", &[css]);
             assert!(
-                !has_list_style_image(&styles, el),
+                !has_background_image(&styles, el),
                 "raw-string direct {bad}"
             );
             let css =
-                "div.b { --u: attr(data-x raw-string); list-style-image: image-set(var(--u)) }";
+                "div.b { --u: attr(data-x raw-string); background-image: image-set(var(--u)) }";
             let styles = resolve(&dom, "", &[css]);
             assert!(
-                !has_list_style_image(&styles, el),
+                !has_background_image(&styles, el),
                 "raw-string custom {bad}"
             );
         }
@@ -6755,14 +6760,14 @@ mod tests {
             &[("class", "s"), ("data-x", "a.png"), ("data-n", "url")],
         );
         let cases = [
-            ".s { --p: url; list-style-image: var(--p)(attr(data-x)) }",
-            ".s { --open: url(; list-style-image: var(--open) attr(data-x) ) }",
-            ".s { --t: attr(data-n type(*)); list-style-image: var(--t)(evil) }",
-            ".s { --t: attr(data-n type(*)); list-style-image: var(--t) evil }",
+            ".s { --p: url; background-image: var(--p)(attr(data-x)) }",
+            ".s { --open: url(; background-image: var(--open) attr(data-x) ) }",
+            ".s { --t: attr(data-n type(*)); background-image: var(--t)(evil) }",
+            ".s { --t: attr(data-n type(*)); background-image: var(--t) evil }",
         ];
         for css in cases {
             let styles = resolve(&dom, "", &[css]);
-            assert!(!has_list_style_image(&styles, el), "{css}");
+            assert!(!has_background_image(&styles, el), "{css}");
         }
         let css = ".s { --open: \"url(\"; --v: var(--open) attr(data-x) \")\" }";
         let styles = resolve(&dom, "", &[css]);
@@ -6789,33 +6794,33 @@ mod tests {
             &[("class", "f"), ("data-x", "a.png")],
         );
         let css =
-            ".f { --b: var(--missing, attr(data-x type(*))); list-style-image: url(var(--b)) }";
+            ".f { --b: var(--missing, attr(data-x type(*))); background-image: url(var(--b)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, el), "fallback");
+        assert!(!has_background_image(&styles, el), "fallback");
         let css = "@property --u { syntax: \"*\"; inherits: true; } \
-                   .f { --u: attr(data-x type(*)); list-style-image: url(var(--u)) }";
+                   .f { --u: attr(data-x type(*)); background-image: url(var(--u)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, el), "registered *");
+        assert!(!has_background_image(&styles, el), "registered *");
         let css = "@property --s { syntax: \"<string>\"; inherits: true; } \
-                   .f { --s: attr(data-x); list-style-image: image-set(var(--s)) }";
+                   .f { --s: attr(data-x); background-image: image-set(var(--s)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, el), "registered string");
+        assert!(!has_background_image(&styles, el), "registered string");
         let css = "@property --i { syntax: \"*\"; inherits: false; initial-value: a.png; } \
-                   .f { list-style-image: url(var(--i)) }";
+                   .f { background-image: url(var(--i)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(has_list_style_image(&styles, el), "initial value");
+        assert!(has_background_image(&styles, el), "initial value");
         let css = "@property --i { syntax: \"*\"; inherits: false; initial-value: a.png; } \
-                   .f { --i: attr(data-x type(*)); list-style-image: url(var(--i)) }";
+                   .f { --i: attr(data-x type(*)); background-image: url(var(--i)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, el), "tainted registered");
+        assert!(!has_background_image(&styles, el), "tainted registered");
         let css = "@property --s { syntax: \"<string>\"; inherits: true; \
                    initial-value: \"a.png\"; } \
-                   .f { --s: attr(data-x type(*)); list-style-image: image-set(var(--s)) }";
+                   .f { --s: attr(data-x type(*)); background-image: image-set(var(--s)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(has_list_style_image(&styles, el), "restored initial");
-        let css = ".f { --u: attr(data-x type(*)); list-style: url(var(--u)) }";
+        assert!(has_background_image(&styles, el), "restored initial");
+        let css = ".f { --u: attr(data-x type(*)); background: url(var(--u)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, el), "shorthand var");
+        assert!(!has_background_image(&styles, el), "shorthand var");
         let parent = element(
             &mut dom,
             root,
@@ -6823,13 +6828,13 @@ mod tests {
             &[("class", "p"), ("data-x", "a.png")],
         );
         let child = element(&mut dom, parent, "span", &[]);
-        let css = ".p { --u: attr(data-x type(*)) } span { list-style-image: url(var(--u)) }";
+        let css = ".p { --u: attr(data-x type(*)) } span { background-image: url(var(--u)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, child), "inherit");
+        assert!(!has_background_image(&styles, child), "inherit");
         let css = ".p { --u: attr(data-x type(*)) } \
-                   span { --u: inherit; list-style-image: url(var(--u)) }";
+                   span { --u: inherit; background-image: url(var(--u)) }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, child), "explicit inherit");
+        assert!(!has_background_image(&styles, child), "explicit inherit");
         let layered = element(
             &mut dom,
             root,
@@ -6837,15 +6842,15 @@ mod tests {
             &[("class", "l"), ("data-x", "a.png")],
         );
         let css = "@layer base, top; @layer base { .l { --u: attr(data-x type(*)) } } \
-                   @layer top { .l { --u: revert-layer; list-style-image: url(var(--u)) } }";
+                   @layer top { .l { --u: revert-layer; background-image: url(var(--u)) } }";
         let styles = resolve(&dom, "", &[css]);
-        assert!(!has_list_style_image(&styles, layered), "revert-layer");
+        assert!(!has_background_image(&styles, layered), "revert-layer");
     }
 
     #[test]
     fn tainted_and_plain_equal_text_stay_separate_in_both_orders() {
-        let css = ".a { --u: \"a.png\"; list-style-image: url(var(--u)) } \
-                   .b { --u: attr(data-x); list-style-image: url(var(--u)) }";
+        let css = ".a { --u: \"a.png\"; background-image: url(var(--u)) } \
+                   .b { --u: attr(data-x); background-image: url(var(--u)) }";
         for reverse in [false, true] {
             let mut dom = TestDom::new();
             let root = dom.root();
@@ -6879,8 +6884,8 @@ mod tests {
                 (p, t)
             };
             let styles = resolve(&dom, "", &[css]);
-            assert!(has_list_style_image(&styles, plain), "plain {reverse}");
-            assert!(!has_list_style_image(&styles, tainted), "tainted {reverse}");
+            assert!(has_background_image(&styles, plain), "plain {reverse}");
+            assert!(!has_background_image(&styles, tainted), "tainted {reverse}");
             assert_eq!(
                 custom_of(&styles, plain, "--u"),
                 custom_of(&styles, tainted, "--u")
@@ -6910,11 +6915,11 @@ mod tests {
             dom.set_attr(tainted, "data-x", value);
             styles.restyle_for_attr_change(&dom, &index, tainted, "data-x", env, &limits);
             assert!(
-                has_list_style_image(&styles, plain),
+                has_background_image(&styles, plain),
                 "plain after restyle {value}"
             );
             assert!(
-                !has_list_style_image(&styles, tainted),
+                !has_background_image(&styles, tainted),
                 "tainted after restyle {value}"
             );
         }
@@ -6937,7 +6942,8 @@ mod tests {
             &[("class", "good"), ("data-x", "a.png")],
         );
         let decls = "list-style-image: url(var(--u)); \
-            cursor: url(var(--u)), auto";
+            border-image-source: url(var(--u)); mask-image: url(var(--u)); \
+            cursor: url(var(--u)), auto; filter: url(var(--u))";
         let css = format!(
             ".bad {{ --u: attr(data-x type(*)); {decls} }} \
              .good {{ --u: \"a.png\"; {decls} }} \
@@ -6945,10 +6951,21 @@ mod tests {
              div.good::before {{ content: url(var(--u)) }}"
         );
         let styles = resolve(&dom, "", &[css.as_str()]);
-        let props = [PropertyId::ListStyleImage, PropertyId::Cursor];
+        let props = [
+            PropertyId::ListStyleImage,
+            PropertyId::BorderImageSource,
+            PropertyId::MaskImage,
+            PropertyId::Cursor,
+        ];
         for prop in props {
             assert!(has_ext(&styles, good, prop), "control {prop:?}");
             assert!(!has_ext(&styles, bad, prop), "tainted {prop:?}");
+        }
+        for (node, valid) in [(good, true), (bad, false)] {
+            let boxed = computed(&styles, node);
+            let paint = styles.pool.paint(boxed.paint);
+            let effects = styles.pool.effects(paint.effects);
+            assert_eq!(!effects.filters.is_empty(), valid, "filter");
         }
         assert_eq!(content_of(&styles, bad, PseudoElement::Before), "");
         assert!(content_of(&styles, good, PseudoElement::Before).contains("a.png"));

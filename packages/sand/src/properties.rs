@@ -201,8 +201,18 @@ properties! {
     AlignmentBaseline "alignment-baseline" false Ext;
     Appearance "appearance" false Ext;
     AspectRatio "aspect-ratio" false AspectRatio;
+    BackdropFilter "backdrop-filter" false Ext;
     BackfaceVisibility "backface-visibility" false Ext;
+    BackgroundAttachment "background-attachment" false Ext;
+    BackgroundBlendMode "background-blend-mode" false Ext;
+    BackgroundClip "background-clip" false Ext;
     BackgroundColor "background-color" false Color;
+    BackgroundImage "background-image" false Raw;
+    BackgroundOrigin "background-origin" false Ext;
+    BackgroundPositionX "background-position-x" false Ext;
+    BackgroundPositionY "background-position-y" false Ext;
+    BackgroundRepeat "background-repeat" false Ext;
+    BackgroundSize "background-size" false Ext;
     BaselineShift "baseline-shift" false Ext;
     BaselineSource "baseline-source" false Ext;
     BlockSize "block-size" false LengthPctAuto;
@@ -224,6 +234,11 @@ properties! {
     BorderCollapse "border-collapse" true Keyword;
     BorderEndEndRadius "border-end-end-radius" false LengthPct;
     BorderEndStartRadius "border-end-start-radius" false LengthPct;
+    BorderImageOutset "border-image-outset" false Ext;
+    BorderImageRepeat "border-image-repeat" false Ext;
+    BorderImageSlice "border-image-slice" false Ext;
+    BorderImageSource "border-image-source" false Ext;
+    BorderImageWidth "border-image-width" false Ext;
     BorderInlineEndColor "border-inline-end-color" false Color;
     BorderInlineEndStyle "border-inline-end-style" false Keyword;
     BorderInlineEndWidth "border-inline-end-width" false BorderWidth;
@@ -295,6 +310,7 @@ properties! {
     Display "display" false Keyword;
     EmptyCells "empty-cells" true Ext;
     FieldSizing "field-sizing" false Ext;
+    Filter "filter" false Raw;
     FitTolerance "fit-tolerance" false Pending;
     FlexBasis "flex-basis" false LengthPctAuto;
     FlexDirection "flex-direction" false Keyword;
@@ -339,6 +355,16 @@ properties! {
     MarginLeft "margin-left" false LengthPctAuto;
     MarginRight "margin-right" false LengthPctAuto;
     MarginTop "margin-top" false LengthPctAuto;
+    MaskClip "mask-clip" false Ext;
+    MaskComposite "mask-composite" false Ext;
+    MaskImage "mask-image" false Ext;
+    MaskMode "mask-mode" false Ext;
+    MaskOrigin "mask-origin" false Ext;
+    MaskPositionX "mask-position-x" false Ext;
+    MaskPositionY "mask-position-y" false Ext;
+    MaskRepeat "mask-repeat" false Ext;
+    MaskSize "mask-size" false Ext;
+    MaskType "mask-type" false Ext;
     MaxBlockSize "max-block-size" false LengthPctAuto;
     MaxHeight "max-height" false LengthPctAuto;
     MaxInlineSize "max-inline-size" false LengthPctAuto;
@@ -608,17 +634,20 @@ fn property_buckets() -> &'static [(usize, usize); 26] {
 packed_names!(
     WEBKIT_ALIAS_NAMES, WEBKIT_ALIAS_OFFSETS, WEBKIT_ALIAS_LENS;
     "align-content", "align-items", "align-self", "appearance", "backface-visibility",
-    "border-bottom-left-radius", "border-bottom-right-radius",
+    "background-clip", "background-origin", "background-size",
+    "border-bottom-left-radius", "border-bottom-right-radius", "border-image",
     "border-radius", "border-top-left-radius", "border-top-right-radius",
-"box-shadow" , "box-sizing" , "flex" , "flex-basis" ,
+    "box-shadow", "box-sizing", "filter", "flex", "flex-basis",
     "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap",
-    "font-feature-settings", "justify-content", "order",
+    "font-feature-settings", "justify-content", "mask", "mask-clip",
+    "mask-composite", "mask-image", "mask-origin", "mask-position",
+    "mask-position-x", "mask-position-y", "mask-repeat", "mask-size", "order",
     "perspective-origin", "transform-origin", "transform-style", "user-select",
 );
 
 packed_names!(
     MOZ_ALIAS_NAMES, MOZ_ALIAS_OFFSETS, MOZ_ALIAS_LENS;
-"appearance" , "backface-visibility" , "box-sizing" , "font-feature-settings" ,
+    "appearance", "backface-visibility", "border-image", "box-sizing", "font-feature-settings",
     "font-language-override", "hyphens", "perspective", "perspective-origin",
     "transform", "transform-origin", "transform-style", "user-select",
 );
@@ -727,6 +756,7 @@ pub fn lookup_property(name: &str) -> Option<PropertyId> {
 
 fn alias_shorthand(lower: &str) -> Option<ShorthandId> {
     match lower {
+        "-webkit-mask-position" => return Some(ShorthandId::WebkitMaskPosition),
         "-webkit-perspective" => return Some(ShorthandId::WebkitPerspective),
         "-webkit-transform" => return Some(ShorthandId::WebkitTransform),
         _ => {}
@@ -794,12 +824,14 @@ macro_rules! shorthands {
 }
 
 shorthands! {
+    WebkitMaskPosition "-webkit-mask-position" => [MaskPositionX, MaskPositionY];
     WebkitPerspective "-webkit-perspective" => [Perspective];
     WebkitTransform "-webkit-transform" => [Transform];
     All "all" => [];
-    Background "background" => [BackgroundColor];
+    Background "background" => [BackgroundColor, BackgroundImage];
+    BackgroundPosition "background-position" => [BackgroundPositionX, BackgroundPositionY];
     BlockStep "block-step" => [BlockStepSize, BlockStepInsert, BlockStepAlign, BlockStepRound];
-    Border "border" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    Border "border" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor, BorderImageOutset, BorderImageRepeat, BorderImageSlice, BorderImageSource, BorderImageWidth];
     BorderBlock "border-block" => [BorderBlockStartWidth, BorderBlockEndWidth, BorderBlockStartStyle, BorderBlockEndStyle, BorderBlockStartColor, BorderBlockEndColor];
     BorderBlockColor "border-block-color" => [BorderBlockStartColor, BorderBlockEndColor];
     BorderBlockEnd "border-block-end" => [BorderBlockEndWidth, BorderBlockEndStyle, BorderBlockEndColor];
@@ -811,6 +843,7 @@ shorthands! {
     BorderBottom "border-bottom" => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor];
     BorderBottomRadius "border-bottom-radius" => [BorderBottomLeftRadius, BorderBottomRightRadius];
     BorderColor "border-color" => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    BorderImage "border-image" => [BorderImageOutset, BorderImageRepeat, BorderImageSlice, BorderImageSource, BorderImageWidth];
     BorderInline "border-inline" => [BorderInlineStartWidth, BorderInlineEndWidth, BorderInlineStartStyle, BorderInlineEndStyle, BorderInlineStartColor, BorderInlineEndColor];
     BorderInlineColor "border-inline-color" => [BorderInlineStartColor, BorderInlineEndColor];
     BorderInlineEnd "border-inline-end" => [BorderInlineEndWidth, BorderInlineEndStyle, BorderInlineEndColor];
@@ -852,6 +885,8 @@ shorthands! {
     Margin "margin" => [MarginTop, MarginRight, MarginBottom, MarginLeft];
     MarginBlock "margin-block" => [MarginBlockStart, MarginBlockEnd];
     MarginInline "margin-inline" => [MarginInlineStart, MarginInlineEnd];
+    Mask "mask" => [MaskMode, MaskRepeat, MaskClip, MaskOrigin, MaskComposite, MaskPositionX, MaskPositionY, MaskSize, MaskImage];
+    MaskPosition "mask-position" => [MaskPositionX, MaskPositionY];
     Outline "outline" => [OutlineWidth, OutlineStyle, OutlineColor];
     Overflow "overflow" => [OverflowX, OverflowY];
     OverscrollBehavior "overscroll-behavior" => [OverscrollBehaviorX, OverscrollBehaviorY];
@@ -971,7 +1006,12 @@ mod tests {
 
     #[test]
     fn grid_effects_and_content_properties() {
-        for (name, id) in [("box-shadow", BoxShadow), ("content", Content)] {
+        for (name, id) in [
+            ("background-image", BackgroundImage),
+            ("box-shadow", BoxShadow),
+            ("content", Content),
+            ("filter", Filter),
+        ] {
             assert_eq!(lookup_property(name), Some(id));
         }
     }
@@ -1007,6 +1047,11 @@ mod tests {
         );
         assert_eq!(lookup_property("-webkit-box-shadow"), Some(BoxShadow));
         assert_eq!(lookup_property("-webkit-user-select"), Some(UserSelect));
+        assert_eq!(
+            lookup_property("-webkit-background-clip"),
+            Some(BackgroundClip)
+        );
+        assert_eq!(lookup_property("-webkit-mask-image"), Some(MaskImage));
         assert_eq!(lookup_property("-webkit-overscroll-behavior-block"), None);
         assert_eq!(lookup_property("-webkit-transform"), Some(Transform));
         assert_eq!(lookup_property("-ms-transform"), None);

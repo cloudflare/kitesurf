@@ -12,7 +12,7 @@ use crate::properties::PropertyId;
 use crate::values::calc::ResolvedLengthPct;
 use crate::values::color::{Color, ColorSpace};
 
-use super::bg_filters::BgImage;
+use super::bg_filters::{BgImage, FilterOp, GradientStop, LineDir, SideDir, StopPos};
 use super::shadows_transforms::{BoxShadow, TextShadow, TransformOp};
 
 /// Canonical float for structural hashing: -0.0 becomes +0.0 and NaN becomes 0.0.
@@ -160,7 +160,7 @@ macro_rules! identity_ops {
     };
 }
 
-identity_ops!(u8, u16, u32, i32, bool, Rgba8, ColorRef, Color, ColorSpace);
+identity_ops!(u8, u16, u32, i32, bool, Rgba8, ColorRef, Color, ColorSpace, SideDir);
 
 impl FieldOps for f32 {
     fn canon_field(&self) -> Self {
@@ -728,6 +728,10 @@ macro_rules! field_hash {
     };
 }
 
+field_hash!(StopPos; StopPos::Lp(v) => [v], StopPos::Angle(v) => [v]);
+field_hash!(GradientStop; GradientStop::Hint(position) => [position],
+    GradientStop::Stop { color, position } => [color, position]);
+field_hash!(LineDir; LineDir::Angle(v) => [v], LineDir::Side(v) => [v]);
 field_hash!(struct BoxShadow; BoxShadow { offset_x, offset_y, blur, spread, color, inset } =>
     [offset_x, offset_y, blur, spread, color, inset]);
 field_hash!(struct TextShadow; TextShadow { offset_x, offset_y, blur, color } =>
@@ -746,8 +750,19 @@ field_hash!(TransformOp;
     TransformOp::Matrix(m) => [m],
     TransformOp::Matrix3D(m) => [m],
 );
+field_hash!(FilterOp;
+    FilterOp::Blur(v) | FilterOp::Brightness(v) | FilterOp::Contrast(v)
+        | FilterOp::Grayscale(v) | FilterOp::HueRotate(v) | FilterOp::Invert(v)
+        | FilterOp::Opacity(v) | FilterOp::Saturate(v) | FilterOp::Sepia(v) => [v],
+    FilterOp::DropShadow { offset_x, offset_y, blur, color } => [offset_x, offset_y, blur, color],
+    FilterOp::Url(url) => [url],
+);
 field_hash!(BgImage;
     BgImage::None => [], BgImage::Url(url) => [url], BgImage::Raw(raw) => [raw],
+    BgImage::LinearGradient { dir, stops, repeating } => [dir, stops, repeating],
+    BgImage::ConicGradient { from_deg, pos, stops, repeating } =>
+        [from_deg, pos, stops, repeating],
+    BgImage::RadialGradient { prelude, stops, repeating } => [prelude, stops, repeating],
 );
 
 macro_rules! keyword_enum {
@@ -932,6 +947,8 @@ pub struct EffectsStyle {
     pub box_shadows: Vec<BoxShadow>,
     pub text_shadows: Vec<TextShadow>,
     pub transforms: Vec<TransformOp>,
+    pub filters: Vec<FilterOp>,
+    pub background_images: Vec<BgImage>,
 }
 
 // Inner effects lack Eq/Hash; compare fields and hash canonical float bits.
@@ -943,6 +960,8 @@ impl PartialEq for EffectsStyle {
         self.box_shadows == other.box_shadows
             && self.text_shadows == other.text_shadows
             && self.transforms == other.transforms
+            && self.filters == other.filters
+            && self.background_images == other.background_images
     }
 }
 
@@ -955,6 +974,8 @@ impl FieldOps for EffectsStyle {
         let _ = self.box_shadows.hash_field(state);
         let _ = self.text_shadows.hash_field(state);
         let _ = self.transforms.hash_field(state);
+        let _ = self.filters.hash_field(state);
+        let _ = self.background_images.hash_field(state);
         true
     }
 }
@@ -1326,10 +1347,10 @@ const _: () = assert!(std::mem::size_of::<LengthPctAuto>() == 12);
 const _: () = assert!(std::mem::size_of::<CustomPropsEntry>() == 16);
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<EffectsStyle>() == 72);
+const _: () = assert!(std::mem::size_of::<EffectsStyle>() == 120);
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(std::mem::size_of::<EffectsStyle>() <= 36);
+const _: () = assert!(std::mem::size_of::<EffectsStyle>() <= 224);
 
 #[cfg(test)]
 mod tests {

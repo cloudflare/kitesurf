@@ -72,6 +72,7 @@ pub(crate) static LENGTH_NON_NEGATIVE: Syntax = Syntax::Length { min: 0.0 };
 pub(crate) static LENGTH_PCT: Syntax = Syntax::LengthPct {
     min: f32::NEG_INFINITY,
 };
+pub(crate) static LENGTH_PCT_NON_NEGATIVE: Syntax = Syntax::LengthPct { min: 0.0 };
 
 /// Space-separated list that collapses to its single item.
 pub(crate) fn space_list(mut items: Vec<ExtValue>) -> ExtValue {

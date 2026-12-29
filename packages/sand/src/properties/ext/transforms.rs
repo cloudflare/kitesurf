@@ -2,19 +2,20 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Transform and box-shadow longhands.
+//! Transform, filter and box-shadow longhands.
 
 use super::syntax::{
     comma_repeat, keyword_part, length_pct_part, parse_pos_pair, parse_pos_part, parse_side,
-    position_value, rows, try_part, ExtCtx, Input, PosPart, Syntax,
+    position_value, rows, space_repeat, try_part, ComponentKind, ExtCtx, Input, PosPart, Syntax,
 };
 use super::value::{ExtValue, Sep};
 use super::{
     ExtRow, ANGLE, CENTER, COLOR, LENGTH_ANY, LENGTH_NON_NEGATIVE, NONE, NORMAL, NUMBER_ANY,
-    NUMBER_NON_NEGATIVE, PERCENT_NON_NEGATIVE, PERCENT_UNBOUNDED,
+    NUMBER_NON_NEGATIVE, PERCENT_NON_NEGATIVE, PERCENT_UNBOUNDED, URL,
 };
-use crate::computed::types::{clamp_zoom, LengthPct};
+use crate::computed::types::{clamp_zoom, ColorRef, LengthPct};
 use crate::computed::StylePool;
+use crate::syntax::tokenizer::unescape_css;
 
 pub static ROWS: &[ExtRow] = rows! {
     Perspective => "none", PERSPECTIVE;
@@ -25,6 +26,7 @@ pub static ROWS: &[ExtRow] = rows! {
     TransformOrigin => "50% 50% 0px", TRANSFORM_ORIGIN;
     Zoom => "1", ZOOM;
     ImageOrientation => "from-image", IMAGE_ORIENTATION;
+    BackdropFilter => "none", BACKDROP_FILTER;
     BoxShadowBlur => "0px", BOX_SHADOW_BLUR;
     BoxShadowColor => "currentcolor", BOX_SHADOW_COLOR;
     BoxShadowOffset => "none", BOX_SHADOW_OFFSET;
@@ -44,6 +46,8 @@ static TRANSLATE: Syntax = Syntax::Custom(parse_translate_value);
 static TRANSFORM_ORIGIN: Syntax = Syntax::Custom(parse_transform_origin_value);
 static ZOOM_INPUT: Syntax = Syntax::OneOf(&[NORMAL, PERCENT_NON_NEGATIVE, NUMBER_NON_NEGATIVE]);
 static ZOOM: Syntax = Syntax::Map(&ZOOM_INPUT, zoom_number);
+static FILTER_ITEM: Syntax = Syntax::Custom(parse_filter);
+static BACKDROP_FILTER: Syntax = Syntax::OneOf(&[NONE, space_repeat(&FILTER_ITEM, usize::MAX)]);
 static OFFSET_ITEM: Syntax = Syntax::Custom(parse_box_shadow_offset);
 static BOX_SHADOW_OFFSET: Syntax = comma_repeat(&OFFSET_ITEM, usize::MAX);
 static BOX_SHADOW_BLUR: Syntax = comma_repeat(&LENGTH_NON_NEGATIVE, usize::MAX);
@@ -314,6 +318,92 @@ fn parse_translate_value(
     Some(list(items))
 }
 
+/// Canonical filter function names (values/specified/effects.rs Filter::parse).
+fn filter_name(name: &str) -> Option<&'static str> {
+    const NAMES: &str =
+        "blur brightness contrast drop-shadow grayscale hue-rotate invert opacity saturate sepia";
+    NAMES.split(' ').find(|k| crate::ascii::eq_ci(k, name))
+}
+
+/// A filter factor: `NonNegativeFactor`, or `ZeroToOneFactor` when clamped.
+#[inline(never)]
+fn filter_factor(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    clamp_one: bool,
+) -> Option<ExtValue> {
+    let number = match try_part(&NUMBER_NON_NEGATIVE, input, pool, ctx) {
+        Some(ExtValue::Number(number)) => number,
+        _ => match try_part(&PERCENT_NON_NEGATIVE, input, pool, ctx)? {
+            ExtValue::Percent(percent) => percent / 100.0,
+            _ => return None,
+        },
+    };
+    let number = if clamp_one { number.min(1.0) } else { number };
+    Some(ExtValue::Number(number))
+}
+
+/// `hue-rotate`'s angle, which also accepts a unitless zero (Angle::parse_with_unitless).
+#[inline(never)]
+fn filter_angle(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    let mark = input.save();
+    if let Some(ExtValue::Number(number)) = try_part(&NUMBER_ANY, input, pool, ctx) {
+        if number == 0.0 {
+            return Some(ExtValue::Angle(0.0));
+        }
+    }
+    input.restore(mark);
+    try_part(&ANGLE, input, pool, ctx)
+}
+
+/// `drop-shadow(<color>? <length> <length> <length>?)` (SimpleShadow::parse).
+#[inline(never)]
+fn drop_shadow(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    let color = try_part(&COLOR, input, pool, ctx);
+    let horizontal = try_part(&LENGTH_ANY, input, pool, ctx)?;
+    let vertical = try_part(&LENGTH_ANY, input, pool, ctx)?;
+    let blur = try_part(&LENGTH_NON_NEGATIVE, input, pool, ctx).unwrap_or(ExtValue::Px(0.0));
+    let color = color.or_else(|| try_part(&COLOR, input, pool, ctx));
+    let color = color.unwrap_or(ExtValue::Color(ColorRef::CURRENT));
+    Some(list(vec![color, horizontal, vertical, blur]))
+}
+
+/// One filter function, or a `url()` reference (Filter::parse).
+#[inline(never)]
+fn parse_filter(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    if let Some(url) = try_part(&URL, input, pool, ctx) {
+        return Some(url);
+    }
+    let component = input.next_component()?;
+    if component.kind() != ComponentKind::Function {
+        return None;
+    }
+    let name = filter_name(&unescape_css(component.name()))?;
+    let mut inner = input.enter(component)?;
+    let args = match name {
+        "blur" => {
+            try_part(&LENGTH_NON_NEGATIVE, &mut inner, pool, ctx).unwrap_or(ExtValue::Px(0.0))
+        }
+        "brightness" | "contrast" | "saturate" => {
+            filter_factor(&mut inner, pool, ctx, false).unwrap_or(ExtValue::Number(1.0))
+        }
+        "grayscale" | "invert" | "opacity" | "sepia" => {
+            filter_factor(&mut inner, pool, ctx, true).unwrap_or(ExtValue::Number(1.0))
+        }
+        "hue-rotate" => filter_angle(&mut inner, pool, ctx).unwrap_or(ExtValue::Angle(0.0)),
+        "drop-shadow" => drop_shadow(&mut inner, pool, ctx)?,
+        _ => return None,
+    };
+    if inner.peek().is_some() {
+        return None;
+    }
+    Some(ExtValue::Func {
+        name,
+        args: Box::new(args),
+    })
+}
+
 /// `BoxShadowOffset`: `none`, or a `Size2D<Length>` that drops an equal second value.
 fn parse_box_shadow_offset(
     input: &mut Input<'_>,
@@ -425,6 +515,56 @@ mod tests {
             ("image-orientation", "0deg", None),
             ("image-orientation", "flip", None),
             ("image-orientation", "auto", None),
+            ("backdrop-filter", "none", Some("none")),
+            ("backdrop-filter", "blur(100px)", Some("blur(100px)")),
+            ("backdrop-filter", "blur()", Some("blur(0px)")),
+            ("backdrop-filter", "blur(0)", Some("blur(0px)")),
+            ("backdrop-filter", "brightness(300%)", Some("brightness(3)")),
+            ("backdrop-filter", "brightness()", Some("brightness(1)")),
+            ("backdrop-filter", "grayscale(50%)", Some("grayscale(0.5)")),
+            ("backdrop-filter", "grayscale(200%)", Some("grayscale(1)")),
+            (
+                "backdrop-filter",
+                "hue-rotate(0.5turn)",
+                Some("hue-rotate(180deg)"),
+            ),
+            ("backdrop-filter", "hue-rotate(0)", Some("hue-rotate(0deg)")),
+            ("backdrop-filter", "hue-rotate()", Some("hue-rotate(0deg)")),
+            (
+                "backdrop-filter",
+                "drop-shadow(red 1px 2px 3px)",
+                Some("drop-shadow(rgb(255, 0, 0) 1px 2px 3px)"),
+            ),
+            (
+                "backdrop-filter",
+                "drop-shadow(#abc 0 0 0)",
+                Some("drop-shadow(rgb(170, 187, 204) 0px 0px 0px)"),
+            ),
+            ("backdrop-filter", "url('#a')", Some("url(\"#a\")")),
+            (
+                "backdrop-filter",
+                "blur(2px) brightness(200%)",
+                Some("blur(2px) brightness(2)"),
+            ),
+            (
+                "backdrop-filter",
+                "grayscale(50%) sepia(25%) saturate(75%) invert(20%)",
+                Some("grayscale(0.5) sepia(0.25) saturate(0.75) invert(0.2)"),
+            ),
+            (
+                "backdrop-filter",
+                "opacity(90%) brightness(60%) contrast(30%)",
+                Some("opacity(0.9) brightness(0.6) contrast(0.3)"),
+            ),
+            ("backdrop-filter", "blur(1px 1px)", None),
+            ("backdrop-filter", "blur(10%)", None),
+            ("backdrop-filter", "brightness(-20)", None),
+            ("backdrop-filter", "grayscale(30px)", None),
+            ("backdrop-filter", "hue-rotate(10)", None),
+            ("backdrop-filter", "none blur(1px)", None),
+            ("backdrop-filter", "drop-shadow(1px 2px -1px)", None),
+            ("backdrop-filter", "drop-shadow(red 1px)", None),
+            ("backdrop-filter", "unknown(1)", None),
             ("box-shadow-blur", "0px", Some("0px")),
             ("box-shadow-blur", "1px", Some("1px")),
             ("box-shadow-blur", "1em", Some("16px")),

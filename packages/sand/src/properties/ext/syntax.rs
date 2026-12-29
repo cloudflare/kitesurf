@@ -95,6 +95,10 @@ pub enum Syntax {
     PairDedup(&'static Syntax),
     Func(&'static str, &'static Syntax),
     Map(&'static Syntax, fn(ExtValue) -> Option<ExtValue>),
+    /// One axis of a `<position>` as a comma-separated list (`*-position-x/y`).
+    PositionAxis {
+        horizontal: bool,
+    },
     /// A two-component `<position>`; `depth` allows a third depth (`transform-origin`).
     Position {
         depth: bool,
@@ -1106,6 +1110,7 @@ fn parse_node(
         Syntax::PairDedup(item) => parse_pair(item, true, input, pool, ctx, depth),
         Syntax::Func(name, args) => parse_func(name, args, input, pool, ctx, depth),
         Syntax::Map(inner, rewrite) => parse_map(inner, *rewrite, input, pool, ctx, depth),
+        Syntax::PositionAxis { horizontal } => parse_position_axis(*horizontal, input, pool, ctx),
         Syntax::Position {
             depth: origin_depth,
         } => parse_position(*origin_depth, input, pool, ctx),
@@ -1201,6 +1206,13 @@ pub(super) const fn space_repeat(item: &'static Syntax, max: usize) -> Syntax {
         min: 1,
         max,
     }
+}
+
+fn comma_follows(input: &mut Input<'_>) -> bool {
+    if input.peek().map(|c| c.kind()) != Some(ComponentKind::Delim(',')) {
+        return false;
+    }
+    input.next_component().is_some()
 }
 
 /// One side of a <position>: left and top are start, right and bottom end.
@@ -1454,6 +1466,28 @@ fn parse_pair<'a>(
         }
     };
     Some(Some(value))
+}
+
+/// Comma-separated one-axis `<position>` values (`*-position-x/y`).
+#[inline(never)]
+fn parse_position_axis(
+    horizontal: bool,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> NodeResult {
+    let mut items = Vec::new();
+    loop {
+        let part = parse_pos_part(horizontal, true, input, pool, ctx)?;
+        items.push(ExtValue::LengthPct(position_value(part, pool)));
+        if !comma_follows(input) {
+            break;
+        }
+    }
+    Some(Some(ExtValue::List {
+        sep: Sep::Comma,
+        items: items.into_boxed_slice(),
+    }))
 }
 
 /// Two-component `<position>`, plus the depth of `transform-origin`.
@@ -2082,6 +2116,27 @@ mod tests {
                 .into_boxed_slice(),
             })
         );
+    }
+
+    #[test]
+    fn position_axis_node_is_a_comma_list() {
+        let axis = Box::leak(Box::new(Syntax::PositionAxis { horizontal: true }));
+        assert_eq!(
+            parse_value(axis, "center, left"),
+            Some(ExtValue::List {
+                sep: Sep::Comma,
+                items: vec![
+                    ExtValue::LengthPct(LengthPct::Pct(50.0)),
+                    ExtValue::LengthPct(LengthPct::Pct(0.0)),
+                ]
+                .into_boxed_slice(),
+            })
+        );
+        assert_eq!(parse_value(axis, "top"), None);
+        assert!(matches!(
+            parse_value(axis, "left, right, center"),
+            Some(ExtValue::List { items, .. }) if items.len() == 3
+        ));
     }
 
     #[test]

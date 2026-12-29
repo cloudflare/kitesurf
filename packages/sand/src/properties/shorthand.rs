@@ -16,8 +16,9 @@ use super::{
 };
 use crate::cascade::apply::longhand_accepts;
 use crate::conditional::strip_comments;
-use crate::computed::shapes::clip_tokens;
+use crate::computed::shapes::{clip_tokens, split_tokens, Sep};
 use crate::limits::StyleLimits;
+use crate::inline_vec::InlineVec;
 
 /// Expand a shorthand declaration into its longhand declarations.
 pub fn expand_shorthand(
@@ -253,7 +254,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         | BorderBlockStart | BorderBlockEnd | BorderInlineStart | BorderInlineEnd => {
             Spec::BorderSide
         }
-        Border => Spec::BorderSides(&ALL_BORDER_SIDES, &[]),
+        Border => Spec::BorderSides(&ALL_BORDER_SIDES, &BORDER_IMAGE_RESETS),
         BorderBlock => Spec::BorderSides(&BLOCK_BORDER_SIDES, &[]),
         BorderInline => Spec::BorderSides(&INLINE_BORDER_SIDES, &[]),
         PlaceContent | PlaceItems | PlaceSelf => Spec::PlaceAlign,
@@ -272,12 +273,17 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         WebkitPerspective => Spec::Fn(expand_webkit_perspective),
         WebkitTransform => Spec::Fn(expand_webkit_transform),
         BorderRadius => Spec::Fn(expand_radius),
+        BackgroundPosition => Spec::Fn(expand_background_position),
+        MaskPosition => Spec::Fn(expand_mask_position),
+        WebkitMaskPosition => Spec::Fn(expand_webkit_mask_position),
         BlockStep => Spec::Slots(&BLOCK_STEP_RULES, &BLOCK_STEP_DEFAULTS),
         TextWrap => Spec::Slots(&TEXT_WRAP_RULES, &TEXT_WRAP_DEFAULTS),
         PageBreakAfter => Spec::Fn(expand_page_break_after),
         PageBreakBefore => Spec::Fn(expand_page_break_before),
         PageBreakInside => Spec::Fn(expand_page_break_inside),
         VerticalAlign => Spec::VerticalAlign,
+        Mask => Spec::Fn(expand_mask),
+        BorderImage => Spec::Fn(expand_border_image),
         ContainIntrinsicSize => Spec::Fn(expand_contain_intrinsic_size),
         Columns => Spec::Fn(expand_columns),
         TextDecoration => Spec::Fn(expand_text_decoration),
@@ -441,6 +447,36 @@ fn push_decls(out: &mut Vec<ExpandedDecl>, items: &[(PropertyId, &str)]) {
         });
     }
 }
+#[inline(never)]
+fn push_joined<S: AsRef<str>>(out: &mut Vec<ExpandedDecl>, property: PropertyId, parts: &[S]) {
+    let mut value = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            value.push_str(", ");
+        }
+        value.push_str(part.as_ref());
+    }
+    out.push(ExpandedDecl { property, value });
+}
+/// Push one declaration per property, joining that property across all layers.
+#[inline(never)]
+fn push_layers<const N: usize, S: AsRef<str>>(
+    out: &mut Vec<ExpandedDecl>,
+    layers: &[[S; N]],
+    props: [PropertyId; N],
+) {
+    out.reserve(N);
+    for (i, &property) in props.iter().enumerate() {
+        let mut value = String::new();
+        for (j, layer) in layers.iter().enumerate() {
+            if j > 0 {
+                value.push_str(", ");
+            }
+            value.push_str(layer[i].as_ref());
+        }
+        out.push(ExpandedDecl { property, value });
+    }
+}
 /// Join two tokens with a single space.
 #[inline(never)]
 fn join2(a: &str, b: &str) -> String {
@@ -449,6 +485,15 @@ fn join2(a: &str, b: &str) -> String {
     out.push(' ');
     out.push_str(b);
     out
+}
+#[inline(never)]
+fn ws_tokens<'a>(layer: &'a str, limits: &StyleLimits) -> Option<InlineVec<&'a str, 4>> {
+    split_tokens(layer, Sep::Whitespace, limits, false)
+}
+#[inline(never)]
+fn comma_layers<'a>(joined: &'a str, limits: &StyleLimits) -> Option<InlineVec<&'a str, 4>> {
+    let layers = split_tokens(joined, Sep::Comma, limits, false)?;
+    (!layers.is_empty()).then_some(layers)
 }
 /// True when a trimmed value has the length and first byte of a CSS-wide keyword.
 fn css_wide_candidate(trimmed: &str) -> bool {
@@ -536,6 +581,13 @@ pub(crate) const ALL_BORDER_SIDES: [PropertyId; 12] = [
     BorderLeftWidth,
     BorderLeftStyle,
     BorderLeftColor,
+];
+pub(crate) const BORDER_IMAGE_RESETS: [PropertyId; 5] = [
+    BorderImageOutset,
+    BorderImageRepeat,
+    BorderImageSlice,
+    BorderImageSource,
+    BorderImageWidth,
 ];
 const SIMPLE_WS_CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
@@ -735,6 +787,239 @@ fn border_side<'a, S: ExpandSink<'a>>(
     Some(())
 }
 
+#[cold]
+#[inline(never)]
+fn parse_bg_layer<'a>(
+    ltoks: &[&'a str],
+    allow_color: bool,
+    limits: &StyleLimits,
+) -> Option<(Option<&'a str>, &'a str)> {
+    if ltoks.is_empty() {
+        return None;
+    }
+    let (mut color, mut image) = (None, None);
+    let (mut repeat, mut attachment, mut pos, mut boxes) = (false, false, 0u8, 0u8);
+    let (mut origin_box, mut pos_done, mut last_pos) = (false, false, false);
+    let (mut pos_start, mut i) = (0usize, 0usize);
+    let sub = crate::cascade::rule_index::contains_substitution;
+    while i < ltoks.len() {
+        let tok = ltoks[i];
+        i += 1;
+        if tok == "/" {
+            if !last_pos || i >= ltoks.len() {
+                return None;
+            }
+            pos_done = true;
+            last_pos = false;
+            let first = ltoks[i];
+            let second = ltoks.get(i + 1).copied().filter(|n| !sub(n));
+            if !sub(first)
+                && second
+                    .is_some_and(|n| longhand_accepts(BackgroundSize, &join2(first, n), limits))
+            {
+                i += 2;
+            } else if longhand_accepts(BackgroundSize, first, limits) {
+                i += 1;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        last_pos = false;
+        if longhand_accepts(BackgroundColor, tok, limits) {
+            if !allow_color || color.replace(tok).is_some() {
+                return None;
+            }
+        } else if longhand_accepts(BackgroundImage, tok, limits) {
+            if image.replace(tok).is_some() {
+                return None;
+            }
+        } else if !repeat && longhand_accepts(BackgroundRepeat, tok, limits) {
+            repeat = true;
+            if ltoks.get(i).is_some_and(|n| {
+                !sub(n) && longhand_accepts(BackgroundRepeat, &join2(tok, n), limits)
+            }) {
+                i += 1;
+            }
+        } else if !attachment && longhand_accepts(BackgroundAttachment, tok, limits) {
+            attachment = true;
+        } else if boxes < 2
+            && (longhand_accepts(BackgroundOrigin, tok, limits)
+                || longhand_accepts(BackgroundClip, tok, limits))
+        {
+            if boxes == 1 && !origin_box {
+                return None;
+            }
+            origin_box |= boxes == 0 && longhand_accepts(BackgroundOrigin, tok, limits);
+            boxes += 1;
+        } else if !pos_done && pos < 4 && is_pos_token(tok, limits) {
+            if pos == 0 {
+                pos_start = i - 1;
+            }
+            pos += 1;
+            last_pos = true;
+        } else {
+            return None;
+        }
+        if pos > 0 && !last_pos {
+            pos_done = true;
+        }
+    }
+    if pos > 0 {
+        split_pos_layer(
+            &ltoks[pos_start..pos_start + usize::from(pos)],
+            true,
+            limits,
+        )?;
+    }
+    Some((color, image.unwrap_or("none")))
+}
+
+fn is_pos_x_kw(t: &str) -> bool {
+    crate::ascii::eq_ci(t, "left") || crate::ascii::eq_ci(t, "right")
+}
+
+fn is_pos_y_kw(t: &str) -> bool {
+    crate::ascii::eq_ci(t, "top") || crate::ascii::eq_ci(t, "bottom")
+}
+
+fn is_pos_token(t: &str, limits: &StyleLimits) -> bool {
+    is_pos_x_kw(t)
+        || is_pos_y_kw(t)
+        || crate::ascii::eq_ci(t, "center")
+        || longhand_accepts(BackgroundPositionX, t, limits)
+}
+
+#[cold]
+#[inline(never)]
+fn split_pos_layer(
+    toks: &[&str],
+    allow_three: bool,
+    limits: &StyleLimits,
+) -> Option<(String, String)> {
+    match toks.len() {
+        1 => {
+            let a = toks[0];
+            if is_pos_y_kw(a) {
+                Some(("center".to_owned(), a.to_owned()))
+            } else if is_pos_token(a, limits) {
+                Some((a.to_owned(), "center".to_owned()))
+            } else {
+                None
+            }
+        }
+        2 => {
+            let (a, b) = (toks[0], toks[1]);
+            if (is_pos_y_kw(a) && (is_pos_x_kw(b) || crate::ascii::eq_ci(b, "center")))
+                || (crate::ascii::eq_ci(a, "center") && is_pos_x_kw(b))
+            {
+                Some((b.to_owned(), a.to_owned()))
+            } else if longhand_accepts(BackgroundPositionX, a, limits)
+                && longhand_accepts(BackgroundPositionY, b, limits)
+            {
+                Some((a.to_owned(), b.to_owned()))
+            } else {
+                None
+            }
+        }
+        3 if allow_three => split_pos_three(toks[0], toks[1], toks[2]),
+        4 => {
+            let (a, b, c, d) = (toks[0], toks[1], toks[2], toks[3]);
+            if is_pos_x_kw(a) && is_pos_y_kw(c) {
+                Some((join2(a, b), join2(c, d)))
+            } else if is_pos_y_kw(a) && is_pos_x_kw(c) {
+                Some((join2(c, d), join2(a, b)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn split_pos_three(a: &str, b: &str, c: &str) -> Option<(String, String)> {
+    let plain_b = !is_pos_x_kw(b) && !is_pos_y_kw(b);
+    let plain_c = !is_pos_x_kw(c) && !is_pos_y_kw(c);
+    let center_a = crate::ascii::eq_ci(a, "center");
+    let center_c = crate::ascii::eq_ci(c, "center");
+    if is_pos_x_kw(a) && is_pos_y_kw(c) && plain_b {
+        Some((join2(a, b), c.to_owned()))
+    } else if is_pos_y_kw(a) && is_pos_x_kw(c) && plain_b {
+        Some((c.to_owned(), join2(a, b)))
+    } else if is_pos_x_kw(a) && is_pos_y_kw(b) && plain_c {
+        Some((a.to_owned(), join2(b, c)))
+    } else if is_pos_y_kw(a) && is_pos_x_kw(b) && plain_c {
+        Some((join2(b, c), a.to_owned()))
+    } else if center_a && is_pos_x_kw(b) && plain_c {
+        Some((join2(b, c), "center".to_owned()))
+    } else if center_a && is_pos_y_kw(b) && plain_c {
+        Some(("center".to_owned(), join2(b, c)))
+    } else if is_pos_x_kw(a) && plain_b && center_c {
+        Some((join2(a, b), "center".to_owned()))
+    } else if is_pos_y_kw(a) && plain_b && center_c {
+        Some(("center".to_owned(), join2(a, b)))
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn expand_pos_shorthand(
+    tokens: &[&str],
+    prop_x: PropertyId,
+    prop_y: PropertyId,
+    allow_three: bool,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let layers = comma_layers(&joined, limits)?;
+    let mut xs: Vec<String> = Vec::new();
+    let mut ys: Vec<String> = Vec::new();
+    for layer in layers {
+        let toks = ws_tokens(layer, limits)?;
+        let (x, y) = split_pos_layer(&toks, allow_three, limits)?;
+        if !longhand_accepts(prop_x, &x, limits) || !longhand_accepts(prop_y, &y, limits) {
+            return None;
+        }
+        xs.push(x);
+        ys.push(y);
+    }
+    push_joined(out, prop_x, &xs[..]);
+    push_joined(out, prop_y, &ys[..]);
+    Some(())
+}
+
+fn expand_background_position(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    expand_pos_shorthand(
+        tokens,
+        BackgroundPositionX,
+        BackgroundPositionY,
+        true,
+        limits,
+        out,
+    )
+}
+fn expand_mask_position(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    expand_pos_shorthand(tokens, MaskPositionX, MaskPositionY, false, limits, out)
+}
+fn expand_webkit_mask_position(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    expand_pos_shorthand(tokens, MaskPositionX, MaskPositionY, true, limits, out)
+}
 #[inline(never)]
 fn expand_contain_intrinsic_size(
     tokens: &[&str],
@@ -767,6 +1052,27 @@ fn expand_contain_intrinsic_size(
         &[(ContainIntrinsicWidth, w), (ContainIntrinsicHeight, h)],
     );
     Some(())
+}
+
+fn is_bi_repeat(tok: &str) -> bool {
+    keyword_in(tok, &["stretch", "repeat", "round", "space"])
+}
+
+fn collect_bi_group<'a>(
+    tokens: &[&'a str],
+    i: &mut usize,
+    limits: &StyleLimits,
+    dst: &mut Vec<&'a str>,
+) {
+    while *i < tokens.len()
+        && tokens[*i] != "/"
+        && !is_bi_repeat(tokens[*i])
+        && !crate::ascii::eq_ci(tokens[*i], "none")
+        && !longhand_accepts(BorderImageSource, tokens[*i], limits)
+    {
+        dst.push(tokens[*i]);
+        *i += 1;
+    }
 }
 
 #[inline(never)]
@@ -920,6 +1226,102 @@ fn expand_webkit_transform(
     push_decl(out, Transform, &value);
     Some(())
 }
+fn expand_border_image(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut source: Option<&str> = None;
+    let mut repeat: Vec<&str> = Vec::new();
+    let mut slice: Vec<&str> = Vec::new();
+    let mut width: Vec<&str> = Vec::new();
+    let mut outset: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if repeat.is_empty() && is_bi_repeat(tok) {
+            repeat.push(tok);
+            if i + 1 < tokens.len() && is_bi_repeat(tokens[i + 1]) {
+                repeat.push(tokens[i + 1]);
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if source.is_none()
+            && (crate::ascii::eq_ci(tok, "none")
+                || longhand_accepts(BorderImageSource, tok, limits))
+        {
+            source = Some(tok);
+            i += 1;
+            continue;
+        }
+        if !slice.is_empty() {
+            return None;
+        }
+        collect_bi_group(tokens, &mut i, limits, &mut slice);
+        if slice.is_empty() {
+            return None;
+        }
+        if tokens.get(i) != Some(&"/") {
+            continue;
+        }
+        i += 1;
+        collect_bi_group(tokens, &mut i, limits, &mut width);
+        if tokens.get(i) == Some(&"/") {
+            i += 1;
+            collect_bi_group(tokens, &mut i, limits, &mut outset);
+            if outset.is_empty() {
+                return None;
+            }
+        } else if width.is_empty() {
+            return None;
+        }
+    }
+    let slice_s = if slice.is_empty() {
+        "100%".to_owned()
+    } else {
+        slice.join(" ")
+    };
+    let width_s = if width.is_empty() {
+        "1".to_owned()
+    } else {
+        width.join(" ")
+    };
+    let outset_s = if outset.is_empty() {
+        "0".to_owned()
+    } else {
+        outset.join(" ")
+    };
+    let repeat_s = if repeat.is_empty() {
+        "stretch".to_owned()
+    } else {
+        repeat.join(" ")
+    };
+    let source_s = source.unwrap_or("none");
+    if !longhand_accepts(BorderImageSlice, &slice_s, limits)
+        || !longhand_accepts(BorderImageWidth, &width_s, limits)
+        || !longhand_accepts(BorderImageOutset, &outset_s, limits)
+        || !longhand_accepts(BorderImageRepeat, &repeat_s, limits)
+    {
+        return None;
+    }
+    push_decls(
+        out,
+        &[
+            (BorderImageOutset, &outset_s),
+            (BorderImageRepeat, &repeat_s),
+            (BorderImageSlice, &slice_s),
+            (BorderImageSource, source_s),
+            (BorderImageWidth, &width_s),
+        ],
+    );
+    Some(())
+}
+
 const BLOCK_STEP_RULES: [SlotRule; 4] = [SlotRule::Accept; 4];
 const BLOCK_STEP_DEFAULTS: [&str; 4] = ["none", "margin-box", "auto", "up"];
 const TEXT_WRAP_RULES: [SlotRule; 2] = [
@@ -1036,18 +1438,311 @@ fn expand_slots(
 }
 
 #[inline(never)]
+fn is_mask_box(tok: &str) -> bool {
+    keyword_in(
+        tok,
+        &[
+            "content-box",
+            "padding-box",
+            "border-box",
+            "fill-box",
+            "stroke-box",
+            "view-box",
+        ],
+    )
+}
+
+const MASK_MODE_KW: [&str; 3] = ["alpha", "luminance", "match-source"];
+const MASK_COMPOSITE_KW: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
+const MASK_REPEAT_KW: [&str; 6] = [
+    "repeat-x",
+    "repeat-y",
+    "repeat",
+    "space",
+    "round",
+    "no-repeat",
+];
+const MASK_REPEAT_PAIR_KW: [&str; 4] = ["repeat", "space", "round", "no-repeat"];
+
+/// Sub-properties collected from one `mask` layer before they are joined.
+#[derive(Default)]
+struct MaskLayer<'a> {
+    mode: Option<&'a str>,
+    composite: Option<&'a str>,
+    image: Option<&'a str>,
+    no_clip: bool,
+    repeat: Vec<&'a str>,
+    boxes: Vec<&'a str>,
+    pos: Vec<&'a str>,
+    size: Vec<&'a str>,
+}
+
+#[cold]
+#[inline(never)]
+fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
+    let toks = ws_tokens(layer, limits)?;
+    if toks.is_empty() {
+        return None;
+    }
+    let mut parts = MaskLayer::default();
+    let mut i = 0;
+    while i < toks.len() {
+        i += mask_layer_step(&mut parts, &toks[..], i, limits)?;
+    }
+    mask_layer_finish(&parts, limits)
+}
+
+/// Consume the tokens one `mask` sub-property owns, returning how many it took.
+#[cold]
+#[inline(never)]
+fn mask_layer_step<'a>(
+    parts: &mut MaskLayer<'a>,
+    toks: &[&'a str],
+    i: usize,
+    limits: &StyleLimits,
+) -> Option<usize> {
+    let tok = toks[i];
+    if tok == "/" {
+        return mask_take_size(parts, toks, i, limits);
+    }
+    if parts.mode.is_none() && keyword_in(tok, &MASK_MODE_KW) {
+        parts.mode = Some(tok);
+        return Some(1);
+    }
+    if parts.composite.is_none() && keyword_in(tok, &MASK_COMPOSITE_KW) {
+        parts.composite = Some(tok);
+        return Some(1);
+    }
+    if parts.repeat.is_empty() && keyword_in(tok, &MASK_REPEAT_KW) {
+        return mask_take_repeat(parts, toks, i);
+    }
+    if is_mask_box(tok) {
+        if parts.boxes.len() >= 2 || (parts.boxes.len() == 1 && parts.no_clip) {
+            return None;
+        }
+        parts.boxes.push(tok);
+        return Some(1);
+    }
+    if crate::ascii::eq_ci(tok, "no-clip") {
+        if parts.no_clip || parts.boxes.len() >= 2 {
+            return None;
+        }
+        parts.no_clip = true;
+        return Some(1);
+    }
+    if parts.image.is_none() && longhand_accepts(MaskImage, tok, limits) {
+        parts.image = Some(tok);
+        return Some(1);
+    }
+    if parts.pos.is_empty() && is_pos_token(tok, limits) {
+        return mask_take_pos(parts, toks, i, limits);
+    }
+    None
+}
+
+/// Take the `/` and the one or two size tokens that follow a position.
+#[cold]
+#[inline(never)]
+fn mask_take_size<'a>(
+    parts: &mut MaskLayer<'a>,
+    toks: &[&'a str],
+    i: usize,
+    limits: &StyleLimits,
+) -> Option<usize> {
+    if parts.pos.is_empty() || !parts.size.is_empty() || i + 1 >= toks.len() {
+        return None;
+    }
+    let s1 = toks[i + 1];
+    if !longhand_accepts(MaskSize, s1, limits) {
+        return None;
+    }
+    parts.size.push(s1);
+    if i + 2 < toks.len()
+        && !crate::ascii::eq_ci(s1, "cover")
+        && !crate::ascii::eq_ci(s1, "contain")
+        && longhand_accepts(MaskSize, &join2(s1, toks[i + 2]), limits)
+    {
+        parts.size.push(toks[i + 2]);
+        return Some(3);
+    }
+    Some(2)
+}
+
+/// Take one repeat keyword and, unless it is an axis pair, its second keyword.
+#[cold]
+#[inline(never)]
+fn mask_take_repeat<'a>(parts: &mut MaskLayer<'a>, toks: &[&'a str], i: usize) -> Option<usize> {
+    let tok = toks[i];
+    parts.repeat.push(tok);
+    if i + 1 < toks.len()
+        && !crate::ascii::eq_ci(tok, "repeat-x")
+        && !crate::ascii::eq_ci(tok, "repeat-y")
+        && keyword_in(toks[i + 1], &MASK_REPEAT_PAIR_KW)
+    {
+        parts.repeat.push(toks[i + 1]);
+        return Some(2);
+    }
+    Some(1)
+}
+
+/// Take a position token and up to three more tokens that continue it.
+#[cold]
+#[inline(never)]
+fn mask_take_pos<'a>(
+    parts: &mut MaskLayer<'a>,
+    toks: &[&'a str],
+    i: usize,
+    limits: &StyleLimits,
+) -> Option<usize> {
+    parts.pos.push(toks[i]);
+    let mut j = i;
+    while parts.pos.len() < 4 && j + 1 < toks.len() && is_pos_token(toks[j + 1], limits) {
+        if is_mask_box(toks[j + 1]) || crate::ascii::eq_ci(toks[j + 1], "none") {
+            break;
+        }
+        j += 1;
+        parts.pos.push(toks[j]);
+    }
+    Some(j - i + 1)
+}
+
+#[cold]
+#[inline(never)]
+fn mask_layer_finish(parts: &MaskLayer<'_>, limits: &StyleLimits) -> Option<[String; 9]> {
+    let (pos_x, pos_y) = if parts.pos.is_empty() {
+        ("0%".to_owned(), "0%".to_owned())
+    } else {
+        split_pos_layer(&parts.pos[..], true, limits)?
+    };
+    let (origin, clip) = mask_boxes(&parts.boxes[..], parts.no_clip)?;
+    Some([
+        parts.mode.unwrap_or("match-source").to_owned(),
+        mask_joined(&parts.repeat, "repeat"),
+        clip.to_owned(),
+        origin.to_owned(),
+        parts.composite.unwrap_or("add").to_owned(),
+        pos_x,
+        pos_y,
+        mask_joined(&parts.size, "auto"),
+        parts.image.unwrap_or("none").to_owned(),
+    ])
+}
+
+/// Join collected keywords with a space, or answer the default when there are none.
+#[inline(never)]
+fn mask_joined(parts: &[&str], default: &str) -> String {
+    if parts.is_empty() {
+        default.to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// Resolve the mask origin and clip boxes from the collected box keywords.
+#[inline(never)]
+fn mask_boxes<'a>(boxes: &[&'a str], no_clip: bool) -> Option<(&'a str, &'a str)> {
+    match (boxes, no_clip) {
+        ([], false) => Some(("border-box", "border-box")),
+        ([], true) => Some(("border-box", "no-clip")),
+        ([b], false) => Some((*b, *b)),
+        ([b], true) => Some((*b, "no-clip")),
+        ([o, c], false) => Some((*o, *c)),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    let joined = tokens.join(" ");
+    let raw_layers = comma_layers(&joined, limits)?;
+    let mut layers: Vec<[String; 9]> = Vec::new();
+    for raw in raw_layers {
+        layers.push(parse_mask_layer(raw, limits)?);
+    }
+    push_layers(
+        out,
+        &layers[..],
+        [
+            MaskMode,
+            MaskRepeat,
+            MaskClip,
+            MaskOrigin,
+            MaskComposite,
+            MaskPositionX,
+            MaskPositionY,
+            MaskSize,
+            MaskImage,
+        ],
+    );
+    Some(())
+}
+
+struct BgLayers<'a, 'l> {
+    current: InlineVec<&'a str, 8>,
+    images: InlineVec<&'a str, 4>,
+    pending: Option<(Option<&'a str>, &'a str)>,
+    has_bytes: bool,
+    limits: &'l StyleLimits,
+}
+
+impl<'a, 'l> BgLayers<'a, 'l> {
+    fn push_token(&mut self, token: &'a str) {
+        self.current.push(token);
+    }
+
+    fn flush(&mut self) -> Option<()> {
+        if !self.has_bytes {
+            return Some(());
+        }
+        if self.current.is_empty() {
+            return None;
+        }
+        let (color, image) = parse_bg_layer(&self.current[..], true, self.limits)?;
+        if let Some((prev_color, prev_image)) = self.pending.replace((color, image)) {
+            if prev_color.is_some() {
+                return None;
+            }
+            self.images.push(prev_image);
+        }
+        self.current.clear();
+        self.has_bytes = false;
+        Some(())
+    }
+}
+
+#[inline(never)]
 fn expand_background(
     tokens: &[&str],
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let [value] = tokens else {
-        return None;
+    let mut state = BgLayers {
+        current: InlineVec::new(),
+        images: InlineVec::new(),
+        pending: None,
+        has_bytes: false,
+        limits,
     };
-    if !longhand_accepts(BackgroundColor, value, limits) {
-        return None;
+    for (idx, &token) in tokens.iter().enumerate() {
+        let pieces = split_tokens(token, Sep::Comma, limits, true)?;
+        for (at, &piece) in pieces.iter().enumerate() {
+            if at > 0 {
+                state.flush()?;
+            }
+            if !piece.is_empty() {
+                state.push_token(piece);
+                state.has_bytes = true;
+            }
+        }
+        if idx + 1 < tokens.len() {
+            state.has_bytes = true;
+        }
     }
-    push_decl(out, BackgroundColor, value);
+    state.flush()?;
+    let (color, image) = state.pending?;
+    state.images.push(image);
+    push_decl(out, BackgroundColor, color.unwrap_or("initial"));
+    push_joined(out, BackgroundImage, &state.images);
     Some(())
 }
 
@@ -1485,7 +2180,7 @@ mod tests {
         let radius = ["10px 5px", "20px 5px", "10px 5px", "20px 5px"];
         assert_eq!(values(BorderRadius, "10px 20px / 5px"), radius);
         let border = expanded(Border, "1px solid red");
-        assert_eq!(border.len(), 12);
+        assert_eq!(border.len(), 17);
         assert_eq!(border.first().map(|(p, _)| *p), Some(BorderTopWidth));
         assert_eq!(
             values(BorderLeft, "2px dashed"),
@@ -1509,7 +2204,7 @@ mod tests {
             ["calc(8px / 2)", "solid", "initial"]
         );
         let border = values(Border, "calc(8px / 2) solid");
-        assert_eq!(border.len(), 12);
+        assert_eq!(border.len(), 17);
         assert_eq!(border.first().map(String::as_str), Some("calc(8px / 2)"));
         assert_eq!(border.get(1).map(String::as_str), Some("solid"));
         assert!(expanded(Border, "bogus(1px) solid").is_empty());
@@ -1539,11 +2234,29 @@ mod tests {
     fn background_rejects_garbage_and_accepts_vw_calc_before_slash() {
         assert!(expanded(Background, "bogus-invalid").is_empty());
         assert!(expanded(Background, "red bogus-invalid").is_empty());
-        assert_eq!(values(Background, "red"), ["red"]);
+        assert_eq!(
+            values(Background, "url(a.png) 10vw / cover"),
+            ["initial", "url(a.png)"]
+        );
+        assert_eq!(
+            values(Background, "url(a.png) calc(50% - 10px) / cover"),
+            ["initial", "url(a.png)"]
+        );
+    }
+
+    #[test]
+    fn only_the_prefixed_mask_position_accepts_three_values() {
+        let id = lookup_shorthand("-webkit-mask-position").unwrap();
+        assert_eq!(values(id, "right 10px top"), ["right 10px", "top"]);
+        assert!(expanded(MaskPosition, "right 10px top").is_empty());
+        let four = values(MaskPosition, "right 10px top 2px");
+        assert_eq!(four, ["right 10px", "top 2px"]);
     }
 
     #[test]
     fn background_decoration_list_and_wide() {
+        let bg = values(Background, "url(x.png) no-repeat #fff");
+        assert_eq!(bg, ["#fff", "url(x.png)"]);
         let decoration = ["underline", "red"];
         assert_eq!(values(TextDecoration, "underline red"), decoration);
         assert_eq!(
@@ -1551,7 +2264,7 @@ mod tests {
             ["square", "inside", "initial"]
         );
         assert_eq!(values(Margin, "inherit"), ["inherit"; 4]);
-        assert_eq!(expanded(Border, "unset").len(), 12);
+        assert_eq!(expanded(Border, "unset").len(), 17);
         assert!(expanded(Margin, "").is_empty());
     }
 
@@ -1619,7 +2332,7 @@ mod tests {
         let border = shorthand_longhands(" border ");
         assert_eq!(
             border.map(|(name, ids)| (name, ids.len())),
-            Some(("border", 12))
+            Some(("border", 17))
         );
         assert!(shorthand_longhands("margin-top").is_none());
         assert!(shorthand_longhands("bogus").is_none());
@@ -1631,6 +2344,11 @@ mod tests {
     fn shorthand_splits_comments_escapes_and_quoted_backgrounds() {
         assert_eq!(values(Margin, "1px/**/2px"), ["1px", "2px", "1px", "2px"]);
         assert!(expanded(Margin, "1px 2px 3px 4px 5px").is_empty());
+        assert_eq!(
+            values(Background, "url(\"a),b(\")"),
+            ["initial", "url(\"a),b(\")"]
+        );
+        assert!(expanded(Background, "url(\"a),b(\") bogus").is_empty());
     }
 
     #[test]
@@ -1831,8 +2549,8 @@ mod tests {
             ["symbols(\"a\")", "inside", "initial"]
         );
         assert_eq!(
-            values(ListStyle, "square image-set(url(a) 1x, url(b) 2x) inside"),
-            ["square", "inside", "image-set(url(a) 1x, url(b) 2x)"]
+            values(ListStyle, "square linear-gradient(red,blue) inside"),
+            ["square", "inside", "linear-gradient(red,blue)"]
         );
         assert_eq!(
             values(ListStyle, "outside outside"),
@@ -1886,10 +2604,12 @@ mod tests {
         let raw = "1px solid #ccc";
         let decls = expand_borrowed(Border, raw, &limits).expect("borrowed border");
         let entries: Vec<_> = borrowed_iter(&decls).collect();
-        assert_eq!(entries.len(), 12);
+        assert_eq!(entries.len(), 17);
         assert_eq!(entries[0], (BorderTopWidth, "1px"));
         assert_eq!(entries[1], (BorderTopStyle, "solid"));
         assert_eq!(entries[2], (BorderTopColor, "#ccc"));
+        assert_eq!(entries[12], (BorderImageOutset, "initial"));
+        assert_eq!(entries[16], (BorderImageWidth, "initial"));
         assert!(std::ptr::eq(entries[0].1.as_ptr(), raw.as_ptr()));
         let missing = expand_borrowed(Border, "1px solid", &limits).expect("borrowed border");
         let missing: Vec<_> = borrowed_iter(&missing).collect();
@@ -1931,6 +2651,50 @@ mod tests {
             BorderBlockEndColor,
         ];
         assert_eq!(props(BorderBlockEnd, "1px solid red"), block_end);
+    }
+
+    #[test]
+    fn border_resets_border_image_only() {
+        let resets = [
+            BorderImageOutset,
+            BorderImageRepeat,
+            BorderImageSlice,
+            BorderImageSource,
+            BorderImageWidth,
+        ];
+        let border = expanded(Border, "1px solid red");
+        assert_eq!(border.len(), 17);
+        assert_eq!(
+            border.iter().skip(12).map(|(p, _)| *p).collect::<Vec<_>>(),
+            resets
+        );
+        assert!(border.iter().skip(12).all(|(_, value)| value == "initial"));
+        let others: &[(ShorthandId, &str)] = &[
+            (BorderTop, "1px solid red"),
+            (BorderRight, "1px solid red"),
+            (BorderBottom, "1px solid red"),
+            (BorderLeft, "1px solid red"),
+            (BorderWidth, "1px"),
+            (BorderStyle, "solid"),
+            (BorderColor, "red"),
+            (BorderBlock, "1px solid red"),
+            (BorderInline, "1px solid red"),
+        ];
+        for &(shorthand, value) in others {
+            let ids = props(shorthand, value);
+            assert!(
+                !ids.iter().any(|prop| resets.contains(prop)),
+                "{shorthand:?}"
+            );
+        }
+        let (_, border_longhands) = shorthand_longhands("border").expect("border shorthand");
+        assert!(border_longhands.ends_with(&resets));
+        let (_, top_longhands) = shorthand_longhands("border-top").expect("border-top shorthand");
+        assert!(!top_longhands.iter().any(|prop| resets.contains(prop)));
+        assert_eq!(values(Border, "inherit"), ["inherit"; 17]);
+        assert_eq!(values(BorderTop, "inherit"), ["inherit"; 3]);
+        assert!(expanded(Border, "bogus(1px) solid").is_empty());
+        assert!(expanded(BorderTop, "bogus(1px) solid").is_empty());
     }
 
     #[test]
@@ -1979,6 +2743,38 @@ mod tests {
             assert!(
                 expanded(shorthand, input).is_empty(),
                 "{shorthand:?} {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_layer_shorthands_keep_many_layers() {
+        let count = 65;
+        let over = vec!["add"; count].join(",");
+        let mask = values(Mask, &over);
+        assert_eq!(mask.len(), 9);
+        assert!(mask.iter().all(|value| value.split(", ").count() == count));
+        let bg_over = vec!["url(x.png)"; count].join(",");
+        let bg = values(Background, &bg_over);
+        assert_eq!(bg.len(), 2);
+        assert_eq!(bg[1].matches("url(x.png)").count(), count);
+    }
+
+    #[test]
+    fn comma_list_shorthands_keep_many_layers() {
+        let cases: &[(ShorthandId, &str, usize)] =
+            &[(BackgroundPosition, "1px", 2), (MaskPosition, "1px", 2)];
+        let count = 1025;
+        for &(shorthand, layer, longhands) in cases {
+            let over = vec![layer; count].join(",");
+            let values = values(shorthand, &over);
+            assert_eq!(values.len(), longhands, "{shorthand:?}");
+            assert!(
+                values
+                    .iter()
+                    .filter(|value| *value != "normal")
+                    .all(|value| value.split(", ").count() == count),
+                "{shorthand:?} dropped layers"
             );
         }
     }

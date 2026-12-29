@@ -19,6 +19,9 @@ use crate::cascade::rule_index::{
     compile_value, contains_substitution, CascadeKey, CompiledValue, CustomNames,
 };
 use crate::cascade::rule_index::IndexedDecl;
+use crate::computed::bg_filters::{
+    parse_background_images, parse_filter_list, BgImage, GradientStop, StopPos,
+};
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::types::{clamp_length_px, clamp_zoom, finite, MAX_FONT_SIZE_PX};
 use crate::computed::{
@@ -37,6 +40,7 @@ use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, M
 use crate::cssom::{PropertyRegistration, PropertyRegistry, PropertySyntax};
 use crate::limits::StyleLimits;
 use crate::properties::ext;
+use crate::properties::shorthand::BORDER_IMAGE_RESETS;
 use crate::properties::{
     expand_shorthand, parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword,
     ExpandedDecl, PropertyId, ShorthandId, ValueGrammar, PROPERTY_ID_COUNT,
@@ -155,6 +159,7 @@ pub struct WinnerEntry {
     /// Arena tag in the top two bits, index in the rest; see [`src_handle`].
     pub src: u32,
     pub property: PropertyId,
+    pub border_image_reset: bool,
 }
 
 /// [`WinnerEntry::src`] arena tags; the low 30 bits hold the declaration index.
@@ -879,6 +884,17 @@ fn early_needs_custom(set: WinnerSet<'_, '_>, early_indices: &[u32]) -> bool {
 // One bit per property id: seven words hold all 385 ids in 56 bytes.
 const SEEN_WORD_COUNT: usize = 7;
 const _: () = assert!(PROPERTY_ID_COUNT <= SEEN_WORD_COUNT * 64);
+const BORDER_IMAGE_SLOT: usize = (BORDER_IMAGE_RESETS[0] as usize) >> 6;
+const BORDER_IMAGE_MASK: u64 = {
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i < BORDER_IMAGE_RESETS.len() {
+        assert!((BORDER_IMAGE_RESETS[i] as usize) >> 6 == BORDER_IMAGE_SLOT);
+        mask |= 1u64 << ((BORDER_IMAGE_RESETS[i] as usize) & 63);
+        i += 1;
+    }
+    mask
+};
 
 /// Apply winners that survived the custom and early passes, in priority order.
 /// Outlined so the main loop keeps its locals apart from the other passes.
@@ -902,6 +918,7 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
     };
     let entries = ctx.set.entries;
     let mut seen = [0u64; SEEN_WORD_COUNT];
+    let mut border_unseen = 0u64;
     // Writing mode and direction are settled by the early pass, so hoist them.
     let writing_mode = ctx.state.box_style.writing_mode;
     let direction = ctx.state.box_style.direction;
@@ -911,11 +928,17 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
         if property == PropertyId::Custom || is_early_prop(property) {
             continue;
         }
+        if entry.border_image_reset {
+            border_unseen = ctx.reset_border_image(entry.key, &mut seen);
+        }
         let physical = resolve_logical_property(property, writing_mode, direction);
         let index = physical as usize;
         let slot = (index >> 6).min(SEEN_WORD_COUNT - 1);
         let bit = 1u64 << (index & 63);
         if seen[slot] & bit != 0 {
+            if entry.border_image_reset && border_unseen != 0 && matches!(entry.compiled, Raw) {
+                ctx.skipped_border_wide(entry, border_unseen, &mut seen[BORDER_IMAGE_SLOT]);
+            }
             continue;
         }
         let allowed = match ctx.ceilings.as_deref() {
@@ -923,11 +946,14 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
             None => true,
         };
         if !allowed {
+            if entry.border_image_reset && border_unseen != 0 && matches!(entry.compiled, Raw) {
+                ctx.skipped_border_wide(entry, border_unseen, &mut seen[BORDER_IMAGE_SLOT]);
+            }
             continue;
         }
         let compiled = entry.compiled;
         let applied = if matches!(compiled, Raw | RawNoVar | Wide(_)) {
-            ctx.apply_cold(entry, physical)
+            ctx.apply_cold(entry, physical, border_unseen)
         } else if apply_compiled::<ZOOMED>(
             &mut *ctx.state,
             physical,
@@ -937,9 +963,12 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
         ) {
             true
         } else {
-            ctx.apply_cold(entry, physical)
+            ctx.apply_cold(entry, physical, border_unseen)
         };
         if !applied {
+            if entry.border_image_reset {
+                seen[BORDER_IMAGE_SLOT] &= !border_unseen;
+            }
             continue;
         }
         seen[slot] |= bit;
@@ -1033,7 +1062,26 @@ pub(crate) fn scale_ext_value(value: &mut ext::ExtValue, zoom: f32) {
             }
         }
         ext::ExtValue::Func { args, .. } => scale_ext_value(args, zoom),
+        ext::ExtValue::Image(image) => scale_image(image, zoom),
         _ => {}
+    }
+}
+
+fn scale_image(image: &mut BgImage, zoom: f32) {
+    let stops = match image {
+        BgImage::LinearGradient { stops, .. }
+        | BgImage::RadialGradient { stops, .. }
+        | BgImage::ConicGradient { stops, .. } => stops,
+        _ => return,
+    };
+    for stop in stops {
+        let position = match stop {
+            GradientStop::Hint(position) => Some(position),
+            GradientStop::Stop { position, .. } => position.as_mut(),
+        };
+        if let Some(StopPos::Lp(lp)) = position {
+            *lp = scale_lp(*lp, zoom);
+        }
     }
 }
 
@@ -1048,9 +1096,82 @@ struct MainPass<'x, 's, 'w, 'a> {
 }
 
 impl<'x, 's, 'w, 'a> MainPass<'x, 's, 'w, 'a> {
+    #[inline(always)]
+    fn reset_border_image(&mut self, key: CascadeKey, seen: &mut [u64; SEEN_WORD_COUNT]) -> u64 {
+        let unseen = BORDER_IMAGE_MASK & !seen[BORDER_IMAGE_SLOT];
+        if unseen == 0 {
+            return 0;
+        }
+        if self.ceilings.is_some() {
+            return self.reset_border_image_cold(key, unseen, &mut seen[BORDER_IMAGE_SLOT]);
+        }
+        if self.state.cold.ext.is_some() {
+            for &prop in &BORDER_IMAGE_RESETS {
+                if unseen & (1u64 << ((prop as usize) & 63)) != 0 {
+                    self.state.clear_ext(prop, &*self.pool);
+                }
+            }
+        }
+        seen[BORDER_IMAGE_SLOT] |= BORDER_IMAGE_MASK;
+        unseen
+    }
+
     #[cold]
     #[inline(never)]
-    fn apply_cold(&mut self, entry: &WinnerEntry, physical: PropertyId) -> bool {
+    fn reset_border_image_cold(&mut self, key: CascadeKey, unseen: u64, seen: &mut u64) -> u64 {
+        let Some(table) = self.ceilings.as_deref() else {
+            return 0;
+        };
+        for &prop in &BORDER_IMAGE_RESETS {
+            let bit = 1u64 << ((prop as usize) & 63);
+            if unseen & bit != 0 && table.allows(prop, key) {
+                self.state.clear_ext(prop, &*self.pool);
+                *seen |= bit;
+            }
+        }
+        unseen & *seen
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skipped_border_wide(&mut self, entry: &WinnerEntry, unseen: u64, seen: &mut u64) {
+        let Some(decl) = self.set.sources.decl(*entry) else {
+            return;
+        };
+        let sources = self.set.sources;
+        let wide = resolve_winner_value(
+            &decl,
+            self.state,
+            self.limits,
+            self.pool,
+            self.scratch,
+            sources,
+        );
+        let Some(wide) = wide.and_then(|v| {
+            let normalized = crate::syntax::normalize_value(v.as_ref());
+            parse_css_wide(normalized.as_ref())
+        }) else {
+            return;
+        };
+        let key = entry.key;
+        for &prop in &BORDER_IMAGE_RESETS {
+            let bit = 1u64 << ((prop as usize) & 63);
+            if unseen & bit != 0
+                && !note_wide(self.state, prop, key, wide, &mut self.ceilings, self.pool)
+            {
+                *seen &= !bit;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_cold(
+        &mut self,
+        entry: &WinnerEntry,
+        physical: PropertyId,
+        border_unseen: u64,
+    ) -> bool {
         if let CompiledValue::Wide(wide) = entry.compiled {
             return note_wide(
                 &mut *self.state,
@@ -1065,6 +1186,7 @@ impl<'x, 's, 'w, 'a> MainPass<'x, 's, 'w, 'a> {
             &mut *self.state,
             entry,
             physical,
+            border_unseen,
             self.env,
             self.limits,
             &mut *self.pool,
@@ -1407,6 +1529,7 @@ fn decide_main_raw<'a>(
     state: &mut ApplyState,
     entry: &WinnerEntry,
     physical: PropertyId,
+    border_unseen: u64,
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
@@ -1433,6 +1556,13 @@ fn decide_main_raw<'a>(
     if let Some(wide) = wide {
         drop(normalized);
         drop(resolved);
+        if entry.border_image_reset {
+            for &prop in &BORDER_IMAGE_RESETS {
+                if border_unseen & (1u64 << ((prop as usize) & 63)) != 0 {
+                    note_wide(state, prop, entry.key, wide, ceilings, pool);
+                }
+            }
+        }
         return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
     let ctx = state.value_ctx(state.box_style.font_size, env, limits);
@@ -3118,6 +3248,13 @@ fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &mut StylePoo
             |fx| fx.transforms.is_empty(),
             |fx| fx.transforms.clear(),
         ),
+        Filter => clear_effects(s, pool, |fx| fx.filters.is_empty(), |fx| fx.filters.clear()),
+        BackgroundImage => clear_effects(
+            s,
+            pool,
+            |fx| fx.background_images.is_empty(),
+            |fx| fx.background_images.clear(),
+        ),
         _ => false,
     }
 }
@@ -3802,6 +3939,8 @@ fn copy_extras(
         BoxShadow => s.effects_mut(pool).box_shadows = fx.box_shadows.clone(),
         TextShadow => s.effects_mut(pool).text_shadows = fx.text_shadows.clone(),
         Transform => s.effects_mut(pool).transforms = fx.transforms.clone(),
+        Filter => s.effects_mut(pool).filters = fx.filters.clone(),
+        BackgroundImage => s.effects_mut(pool).background_images = fx.background_images.clone(),
         _ => {}
     }
 }
@@ -4253,6 +4392,25 @@ fn apply_extras(
             }
             s.effects_mut(pool).transforms = ops;
             true
+        }
+        Filter => assign_some!(
+            s.effects_mut(pool).filters,
+            parse_filter_list(v, ctx, env.dark_mode, limits, pool)
+        ),
+        BackgroundImage => {
+            if crate::ascii::eq_ci(v.trim_ascii(), "none") {
+                clear_effects(
+                    s,
+                    pool,
+                    |fx| fx.background_images.is_empty(),
+                    |fx| fx.background_images.clear(),
+                )
+            } else {
+                assign_some!(
+                    s.effects_mut(pool).background_images,
+                    parse_background_images(v, ctx, env.dark_mode, limits)
+                )
+            }
         }
         _ => false,
     }
@@ -5534,6 +5692,7 @@ mod tests {
             important: false,
             pending_shorthand: None,
             compiled: CompiledValue::Raw,
+            border_image_reset: false,
         }
     }
 
@@ -5543,6 +5702,7 @@ mod tests {
             compiled: CompiledValue::Raw,
             src,
             property,
+            border_image_reset: false,
         }
     }
 
@@ -5678,6 +5838,58 @@ mod tests {
         );
         let b = *styles.pool.get(styles.style_for(child.as_usize()));
         assert_eq!(b.width, LengthPctAuto::Px(10.0));
+    }
+
+    #[test]
+    fn background_var_expansion_keeps_a_large_data_uri() {
+        use crate::computed::bg_filters::BgImage;
+        let data = format!("data:image/png;base64,{}", "A".repeat(100_000));
+        let image = format!("url({data})");
+        let shorthand = format!("div {{ --img: {image}; background: var(--img) no-repeat }}");
+        let longhand = format!("div {{ --img: {image}; background-image: var(--img) }}");
+        let url_of = |css: &str| {
+            let (styles, _, b) = style(css);
+            let effects = styles.pool.effects(styles.pool.paint(b.paint).effects);
+            match effects.background_images.as_slice() {
+                [BgImage::Url(url)] => url.clone(),
+                _ => String::new(),
+            }
+        };
+        assert_eq!(url_of(&longhand), data);
+        assert_eq!(url_of(&shorthand), data);
+        let images_with = |limits: StyleLimits, css: &str| {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let node = dom.create_element("div");
+            dom.append_child(root, node);
+            let config = crate::limits::SandConfig {
+                limits,
+                ..crate::limits::SandConfig::default()
+            };
+            let styles = resolve_document(
+                &dom,
+                &DefaultMediaEnv::default(),
+                &DefaultFontMetrics,
+                &config,
+                &[css],
+            );
+            let b = *styles.pool.get(styles.style_for(node.as_usize()));
+            let effects = styles.pool.effects(styles.pool.paint(b.paint).effects);
+            effects.background_images.len()
+        };
+        let small = StyleLimits {
+            max_var_bytes: 64,
+            ..StyleLimits::default()
+        };
+        // The expander path over budget makes the declaration invalid at computed time.
+        assert_eq!(images_with(small, &shorthand), 0);
+        assert_eq!(images_with(small, &longhand), 1);
+        let doubling = "div { --b0: url(a); --b1: var(--b0), var(--b0); \
+                        --b2: var(--b1), var(--b1); --b3: var(--b2), var(--b2); \
+                        --b4: var(--b3), var(--b3); background-image: var(--b3), url(z) }";
+        assert_eq!(images_with(small, doubling), 9);
+        let over = doubling.replace("var(--b3), url(z)", "var(--b4), url(z)");
+        assert_eq!(images_with(small, &over), 0);
     }
 
     #[test]
@@ -6041,7 +6253,17 @@ mod tests {
     }
 
     #[test]
-    fn compiled_and_raw_none_values_match() {}
+    fn compiled_and_raw_none_values_match() {
+        let css = "div { --b: none; background-image: linear-gradient(red, blue); \
+                   background-image: var(--b) }";
+        let (styles, _, b) = style(css);
+        let paint = styles.pool.paint(b.paint);
+        assert!(styles
+            .pool
+            .effects(paint.effects)
+            .background_images
+            .is_empty());
+    }
 
     #[test]
     fn longhand_accepts_uses_the_real_parsers() {
@@ -6196,6 +6418,7 @@ mod tests {
                     compiled: CompiledValue::Raw,
                     src: i,
                     property: PropertyId::Color,
+                    border_image_reset: false,
                 })
                 .collect();
             sort_winners(&mut winners);
@@ -6409,6 +6632,7 @@ mod tests {
             ("row-gap", "row-gap:10px", "10px"),
             ("column-width", "column-width:10px", "10px"),
             ("transform", "transform:translate(10px)", "translate(10px)"),
+            ("filter", "filter:blur(10px)", "blur(10px)"),
         ];
         for (prop, decl, expected) in reset {
             let parent = format!("zoom:2;{decl}");
@@ -6429,10 +6653,16 @@ mod tests {
     }
 
     #[test]
-    fn zoom_rescales_inherited_ext_lengths_and_shapes() {
+    fn zoom_rescales_inherited_ext_lengths_shapes_and_images() {
         let cases: &[(&str, &str, &str)] = &[
             ("column-rule-width", "column-rule-width:5px", "5px"),
             ("column-height", "column-height:150px", "150px"),
+            ("border-image-outset", "border-image-outset:5px", "5px"),
+            (
+                "mask-image",
+                "mask-image:linear-gradient(black 10px, white 20px)",
+                "linear-gradient(rgb(0, 0, 0) 10px, rgb(255, 255, 255) 20px)",
+            ),
         ];
         for &(prop, decl, expected) in cases {
             let parent = format!("zoom:2;{decl}");
@@ -6570,14 +6800,175 @@ mod tests {
     fn zoomed_serialization_unzooms_effects_and_tracks() {
         let (styles, id) =
             resolve_chain(&["zoom:2;box-shadow:10px 0 0 red;text-shadow:10px 0 0 red;\
-transform : translate ( 10px ) "]);
+             transform:translate(10px);filter:blur(10px)"]);
         let cases = [
             ("box-shadow", "rgb(255, 0, 0) 10px 0px 0px 0px"),
             ("text-shadow", "rgb(255, 0, 0) 10px 0px 0px"),
             ("transform", "translate(10px)"),
+            ("filter", "blur(10px)"),
         ];
         for (prop, expected) in cases {
             assert_eq!(serialized(&styles, id, prop), expected, "{prop}");
+        }
+    }
+    #[test]
+    fn border_shorthand_resets_border_image() {
+        let image = |css: &str| {
+            let (styles, id, _) = style(css);
+            styles
+                .pool
+                .serialize_property(id, "border-image-source")
+                .unwrap_or_default()
+        };
+        let x = "url(\"x.png\")";
+        let cases: &[(&str, &str)] = &[
+            (
+                "div { border-image-source: url(\"x.png\"); border: 1px solid red }",
+                "none",
+            ),
+            (
+                "div { border: 1px solid red; border-image-source: url(\"x.png\") }",
+                x,
+            ),
+            (
+                "div { border-image-source: url(\"x.png\") !important; border: 1px solid red }",
+                x,
+            ),
+            (
+                "@layer a { div { border: 1px solid red } } @layer b { div { border-image-source: url(\"x.png\") } }",
+                x,
+            ),
+            (
+                "div { border: 1px solid red } div { border-top-width: 2px }",
+                "none",
+            ),
+            ("div { --b: 1px solid red; border: var(--b) }", "none"),
+            (
+                "@layer a { div { border-image-source: url(\"x.png\"); border: 1px solid red } } @layer b { div { border: revert-layer } }",
+                "none",
+            ),
+        ];
+        for &(css, expected) in cases {
+            assert_eq!(image(css), expected, "{css}");
+        }
+        let over = |decl: &str| {
+            image(&format!(
+                "div {{ border-image-source: url(\"x.png\"); {decl} }}"
+            ))
+        };
+        for (decl, expected) in [
+            ("--b: 1px solid red; border: var(--b)", "none"),
+            ("--b: 1px bogus; border: var(--b)", "none"),
+            ("border: var(--b)", "none"),
+            ("--b: var(--missing, initial); border: var(--b)", "none"),
+        ] {
+            assert_eq!(over(decl), expected, "{decl}");
+        }
+        assert_eq!(
+            over("--b:1px solid;border:var(--b);border-image-source:url(\"x.png\")"),
+            x
+        );
+        assert_eq!(
+            image(
+                "@layer a { div { border-image-source: url(\"x.png\") } } \
+                 @layer b { div { --b: var(--missing, revert-layer); border: var(--b) } }"
+            ),
+            x
+        );
+        assert_eq!(
+            image("div { border-image-source: url(\"x.png\"); border-top: 1px solid red }"),
+            x
+        );
+        let inline_image = |style: &str| {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let node = dom.create_element("div");
+            dom.set_attr(node, "style", style);
+            dom.append_child(root, node);
+            let config = crate::limits::SandConfig::default();
+            let styles = resolve_document(
+                &dom,
+                &DefaultMediaEnv::default(),
+                &DefaultFontMetrics,
+                &config,
+                &["div { border-image-source: url(\"x.png\") }"],
+            );
+            let id = styles.style_for(node.as_usize());
+            styles
+                .pool
+                .serialize_property(id, "border-image-source")
+                .unwrap_or_default()
+        };
+        for (style, expected) in [
+            ("--b: 1px solid red; border: var(--b)", "none"),
+            ("--b: 1px bogus; border: var(--b)", "none"),
+            ("border: var(--b)", "none"),
+            ("--b: var(--missing, initial); border: var(--b)", "none"),
+            ("border:var(--b);border-image-source:url(\"x.png\")", x),
+        ] {
+            assert_eq!(inline_image(style), expected, "{style}");
+        }
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        let css_child = dom.create_element("div");
+        let inline_child = dom.create_element("div");
+        dom.set_attr(parent, "style", "border-image-source: url(\"x.png\")");
+        dom.set_attr(css_child, "class", "c");
+        dom.set_attr(
+            inline_child,
+            "style",
+            "--b: var(--missing, inherit); border: var(--b)",
+        );
+        dom.append_child(parent, css_child);
+        dom.append_child(parent, inline_child);
+        dom.append_child(root, parent);
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[".c { --b: var(--missing, inherit); border: var(--b) }"],
+        );
+        for node in [css_child, inline_child] {
+            let id = styles.style_for(node.as_usize());
+            let got = styles.pool.serialize_property(id, "border-image-source");
+            assert_eq!(got.as_deref(), Some(x));
+        }
+    }
+
+    #[test]
+    fn border_wide_substitution_skipped_by_seen_keeps_border_image() {
+        let x = "url(\"x.png\")";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        let inherit_child = dom.create_element("div");
+        let revert_child = dom.create_element("div");
+        let allowed_child = dom.create_element("div");
+        dom.set_attr(parent, "style", "border-image-source: url(\"x.png\")");
+        dom.set_attr(inherit_child, "class", "inherit");
+        dom.set_attr(revert_child, "class", "revert");
+        dom.set_attr(allowed_child, "class", "allowed");
+        dom.append_child(parent, inherit_child);
+        dom.append_child(parent, revert_child);
+        dom.append_child(parent, allowed_child);
+        dom.append_child(root, parent);
+        let css = ".inherit { --b: var(--missing, inherit); border: var(--b); border-top-width: 1px } \
+                   @layer a { .revert { border-image-source: url(\"x.png\") } } \
+                   @layer b { .revert { --b: var(--missing, revert-layer); border: var(--b); border-top-width: 1px } } \
+                   @layer b { .allowed { --b: var(--missing, inherit); border: var(--b); border-top-width: revert-layer } }";
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[css],
+        );
+        for node in [inherit_child, revert_child, allowed_child] {
+            let id = styles.style_for(node.as_usize());
+            let got = styles.pool.serialize_property(id, "border-image-source");
+            assert_eq!(got.as_deref(), Some(x));
         }
     }
 
@@ -6648,7 +7039,33 @@ transform : translate ( 10px ) "]);
 
     #[test]
     fn site_vars_inside_functions_resolve() {
-        let cases: [(&str, &str, &str, bool); 4] = [
+        let cases: [(&str, &str, &str, bool); 8] = [
+            (
+                "div { --fs: 1rem; background-size: calc(var(--fs, 1rem) + 4px) }",
+                "background-size",
+                "20px auto",
+                true,
+            ),
+            (
+                "div { --fs: 1rem; background-size: var(--fs, 1rem) }",
+                "background-size",
+                "16px auto",
+                true,
+            ),
+            (
+                "@property --a { syntax: \"<length>\"; inherits: false; initial-value: 0 } \
+                 @property --b { syntax: \"<length>\"; inherits: false; initial-value: 0 } \
+                 div { mask-image: linear-gradient(to right, transparent, #000 var(--a), #000 calc(100% - var(--b)), transparent) }",
+                "mask-image",
+                "linear-gradient(",
+                false,
+            ),
+            (
+                "div { --a: 0px; mask-image: linear-gradient(to right, red, blue) }",
+                "mask-image",
+                "linear-gradient(",
+                false,
+            ),
             (
                 "@property --s { syntax: \"<number>\"; inherits: false; initial-value: 1 } \
                  div { scale: min(var(--s), 1) }",
@@ -6709,12 +7126,18 @@ transform : translate ( 10px ) "]);
                  @property --lit {{ syntax: \"<length>\"; inherits: false; initial-value: 4px }} \
                  @property --litp {{ syntax: \"<length-percentage>\"; inherits: false; initial-value: 4px }} \
                  @property --sub {{ syntax: \"<length>\"; inherits: false; initial-value: 4px }} \
-                 div {{ --raw: {zero}; --lit: {zero}; --litp: {zero}; --sub: var(--raw) }}"
+                 div {{ --raw: {zero}; --lit: {zero}; --litp: {zero}; --sub: var(--raw); \
+                        mask-image: linear-gradient(to right, transparent, #000 calc(100% - var(--init)), #000 calc(100% - var(--initp)), #000 calc(100% - var(--lit)), #000 calc(100% - var(--litp)), #000 calc(100% - var(--sub)), transparent) }}"
             );
-            let (styles, id, _) = style(&css);
+            let (styles, id, b) = style(&css);
             for name in ["--init", "--initp", "--lit", "--litp", "--sub"] {
                 assert_eq!(custom_prop(&styles, id, name), Some("0px"), "{css} {name}");
             }
+            let mask = crate::properties::lookup_property("mask-image").expect("property");
+            assert!(
+                styles.pool.ext_value(b.ext, mask).is_some(),
+                "{css}: mask-image"
+            );
         }
         let limits = StyleLimits::default();
         let length = PropertySyntax::Simple(SyntaxType::Length);
@@ -6767,6 +7190,11 @@ transform : translate ( 10px ) "]);
                 LengthPct::Px(8.0),
             ]
         );
+        let css = "@property --len { syntax: \"<length> | auto\"; inherits: false; initial-value: 0 } \
+                   div { --len: 0; mask-image: linear-gradient(to right, transparent, #000 calc(100% - var(--len)), transparent) }";
+        let (styles, _, b) = style(css);
+        let mask = crate::properties::lookup_property("mask-image").expect("property");
+        assert!(styles.pool.ext_value(b.ext, mask).is_some(), "{css}");
     }
 
     #[test]
@@ -7331,6 +7759,7 @@ transform : translate ( 10px ) "]);
             "margin-left",
             "counter-increment",
             "font-size",
+            "background-image",
             "letter-spacing",
             "aspect-ratio",
         ];
@@ -7342,6 +7771,10 @@ transform : translate ( 10px ) "]);
                 "counter-increment: \\69 nitial",
             ),
             ("font-size: larger", "font-size: \\6c arger"),
+            (
+                "background-image: conic-gradient(red, blue)",
+                "background-image: \\63 onic-gradient(red, blue)",
+            ),
             (
                 "letter-spacing: hypot(3px, 4px)",
                 "letter-spacing: \\68 ypot(3px, 4px)",

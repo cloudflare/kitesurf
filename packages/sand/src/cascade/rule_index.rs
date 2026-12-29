@@ -21,7 +21,8 @@ use crate::cssom::property_reg::parse_one_property;
 use crate::cssom::{PropertyRegistration, PropertyRegistry};
 use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
 use crate::limits::StyleLimits;
-use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink};
+use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink, BORDER_IMAGE_RESETS};
+use crate::properties::shorthand::ALL_BORDER_SIDES;
 use crate::properties::{
     expand_shorthand_into, lookup_property, lookup_shorthand, parse_css_wide, property_meta,
     shorthand_longhands, CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId,
@@ -152,6 +153,8 @@ pub(crate) fn push_text(arena: &mut String, text: &str) -> Option<TextSpan> {
 #[derive(Clone, Debug)]
 pub struct IndexedDecl {
     pub property: PropertyId,
+    /// One entry stands for the five border-image longhands `border` resets.
+    pub border_image_reset: bool,
     /// Custom property name id; meaningful only for `PropertyId::Custom`.
     pub custom_id: u32,
     /// Value text in the owning declaration arena.
@@ -1384,6 +1387,7 @@ fn push_decl(
         important,
         pending_shorthand: None,
         compiled,
+        border_image_reset: false,
     });
 }
 
@@ -1412,6 +1416,7 @@ fn push_pending_decls(
             important,
             pending_shorthand: Some(shorthand),
             compiled: CompiledValue::Raw,
+            border_image_reset: false,
         });
     }
 }
@@ -1421,13 +1426,24 @@ struct ExpandedSink<'a, 'b, 'c, 'd> {
     out: &'a mut Vec<IndexedDecl>,
     custom: &'b mut CustomNameSink<'c>,
     important: bool,
+    collapse_border_image: bool,
+    border_image_reset_set: bool,
     limits: &'d StyleLimits,
 }
 
 impl<'x, 'a, 'b, 'c, 'd> BorrowedSink<'x> for ExpandedSink<'a, 'b, 'c, 'd> {
     fn emit(&mut self, property: PropertyId, value: Cow<'x, str>) {
-        let (out, custom, important) = (&mut *self.out, &mut *self.custom, self.important);
-        push_decl(out, property, 0, &value, important, self.limits, custom);
+        let before = self.out.len();
+        {
+            let (out, custom, important) = (&mut *self.out, &mut *self.custom, self.important);
+            push_decl(out, property, 0, &value, important, self.limits, custom);
+        }
+        if self.collapse_border_image && !self.border_image_reset_set && self.out.len() > before {
+            if let Some(entry) = self.out.last_mut() {
+                entry.border_image_reset = true;
+            }
+            self.border_image_reset_set = true;
+        }
     }
 }
 
@@ -1576,25 +1592,42 @@ fn expand_shorthand_decl(
     };
     if contains_substitution(value) {
         if let Some((_, longhands)) = shorthand_longhands(name) {
-            push_pending_decls(out, shorthand, longhands, value, important, custom);
+            let border = shorthand == ShorthandId::Border;
+            let list = if border {
+                &ALL_BORDER_SIDES[..]
+            } else {
+                longhands
+            };
+            let start = out.len();
+            push_pending_decls(out, shorthand, list, value, important, custom);
+            if border && out.len() > start {
+                out[start].border_image_reset = true;
+            }
             return true;
         }
     }
+    let collapse = shorthand == ShorthandId::Border && parse_css_wide(value).is_none();
     let handled = {
         let mut sink = ExpandedSink {
             out: &mut *out,
             custom: &mut *custom,
             important,
+            collapse_border_image: collapse,
+            border_image_reset_set: false,
             limits,
         };
-        expand_shorthand_borrowed_into(shorthand, value, limits, &mut sink, false)
+        expand_shorthand_borrowed_into(shorthand, value, limits, &mut sink, collapse)
     };
     if handled {
         return true;
     }
     scratch.clear();
     expand_shorthand_into(shorthand, value, limits, scratch);
+    let start = out.len();
     for item in scratch.drain(..) {
+        if collapse && BORDER_IMAGE_RESETS.contains(&item.property) {
+            continue;
+        }
         push_decl(
             out,
             item.property,
@@ -1604,6 +1637,9 @@ fn expand_shorthand_decl(
             limits,
             custom,
         );
+    }
+    if collapse && out.len() > start {
+        out[start].border_image_reset = true;
     }
     true
 }
@@ -4438,14 +4474,14 @@ mod tests {
 
     #[test]
     fn fast_declarations_roll_back_on_late_fallback_byte() {
-        let src = "color: red; transform: rotate(2deg); display: flex";
+        let src = "color: red; filter: blur(2px); display: flex";
         let (decls, arena) = declarations_fast(src);
         let properties: Vec<PropertyId> = decls.iter().map(|decl| decl.property).collect();
         assert_eq!(properties[0], PropertyId::Color);
-        assert_eq!(properties[1], PropertyId::Transform);
+        assert_eq!(properties[1], PropertyId::Filter);
         assert_eq!(properties[2], PropertyId::Display);
         assert_eq!(decls[0].value.get(&arena), Some(""));
-        assert_eq!(decls[1].value.get(&arena), Some("rotate(2deg)"));
+        assert_eq!(decls[1].value.get(&arena), Some("blur(2px)"));
         assert_eq!(decls[2].value.get(&arena), Some(""));
     }
 
@@ -4533,17 +4569,40 @@ mod tests {
     }
 
     #[test]
+    fn border_normal_expansion_collapses_border_image() {
+        let (decls, _) = pending("border", "1px solid red");
+        assert_eq!(decls.len(), 12);
+        assert_eq!(decls[0].property, PropertyId::BorderTopWidth);
+        assert!(decls[0].border_image_reset);
+        assert!(decls[1..].iter().all(|decl| !decl.border_image_reset));
+        assert!(decls
+            .iter()
+            .all(|decl| !BORDER_IMAGE_RESETS.contains(&decl.property)));
+        let (wide, _) = pending("border", "inherit");
+        assert_eq!(wide.len(), 17);
+        assert!(wide.iter().all(|decl| !decl.border_image_reset));
+    }
+
+    #[test]
     fn pending_substitution_shorthand_expands_to_longhands() {
         let (decls, arena) = pending("border", "var(--b)");
         assert_eq!(decls.len(), 12);
+        assert!(decls[0].border_image_reset);
+        assert!(decls[1..].iter().all(|decl| !decl.border_image_reset));
         for decl in &decls {
             assert_eq!(decl.value.get(&arena), Some("var(--b)"));
             assert_eq!(decl.pending_shorthand, Some(ShorthandId::Border));
             assert_eq!(decl.custom_id, 0);
         }
         assert_eq!(decls[0].property, PropertyId::BorderTopWidth);
+        assert!(decls
+            .iter()
+            .all(|decl| decl.property != PropertyId::BorderImageSource));
         let (top, _) = pending("border-top", "var(--w) solid var(--c)");
         assert_eq!(top.len(), 3);
+        assert!(!top
+            .iter()
+            .any(|decl| decl.property == PropertyId::BorderImageSource));
         let (env, env_arena) = pending("margin", "ENV(safe-area-inset-top)");
         assert_eq!(env.len(), 4);
         assert_eq!(env[0].pending_shorthand, Some(ShorthandId::Margin));
@@ -5059,10 +5118,14 @@ mod tests {
         let limits = StyleLimits::default();
         let mut css = "@media all { ".repeat(250);
         css.push_str(&"a { ".repeat(250));
-        css.push_str(&format!("@supports {}color: ", "not (".repeat(120)));
-        css.push_str("red");
-        css.push_str(&", blue)".repeat(30));
-        css.push_str(&", red)".repeat(80));
+        css.push_str(&format!(
+            "@supports {}background-image: ",
+            "not (".repeat(120)
+        ));
+        css.push_str("linear-gradient(");
+        css.push_str(&format!("red {}50%", "calc(".repeat(120)));
+        css.push_str(&")".repeat(120));
+        css.push_str(", blue)");
         css.push_str(&format!("{} {{ color: red; }}", ")".repeat(120)));
         css.push_str(&" }".repeat(500));
         let index = build_rule_index("", &[&css], &DefaultMediaEnv::default(), &limits);
