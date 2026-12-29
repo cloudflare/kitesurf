@@ -32,12 +32,11 @@ function lexicalGlobalAccessorSource(
     if (BLOCKED_BINDING_NAMES.has(name)) continue;
     const key = JSON.stringify(name);
     // `seed` copies an existing own data property into the binding first, so an earlier write
-    // or host global is not hidden behind undefined. Getters are not called. Needs
-    // `__ks_get_own_desc` (Object.getOwnPropertyDescriptor) in scope.
+    // or host global is not hidden behind undefined. Getters are not called. Needs the
+    // `__ks_own_data` helper from the interleaved bundle in scope.
     if (options.seed) {
       lines.push(
-        `try { var __ks_seed = __ks_get_own_desc(globalThis, ${key}); ` +
-          `if (__ks_seed && "value" in __ks_seed) ${name} = __ks_seed.value; } catch (e) {}`,
+        `try { if (__ks_own_data(${key})) ${name} = __ks_own_data(${key}).value; } catch (e) {}`,
       );
     }
     lines.push(
@@ -797,6 +796,11 @@ ${debugExitSnippet()}
     emit("Object.assign(module.exports, (function () {\n");
     emit("var __ks_Promise = Promise;\n");
     emit("var __ks_get_own_desc = Object.getOwnPropertyDescriptor;\n");
+    emit("var __ks_has_own = Object.prototype.hasOwnProperty;\n");
+    emit("function __ks_own_data(key) {\n");
+    emit("  var desc = __ks_get_own_desc(globalThis, key);\n");
+    emit('  return desc && __ks_has_own.call(desc, "value") ? desc : null;\n');
+    emit("}\n");
     emit("var __ks_step_resolve = null;\n");
     emit("var __ks_step_reject = null;\n");
     emit("var __ks_resume = null;\n");
