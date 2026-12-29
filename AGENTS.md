@@ -202,6 +202,8 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
   page-realm semantics or Rust cannot observe the state it needs.
 - TypeScript shim classes use explicit getters and setters, with closure-scoped helpers for shared
   state.
+- Wind has no inline assembly: no `asm!`, `global_asm!` or naked functions, not even in an
+  experiment. Miri and Kani cannot check it.
 - In Rust, pair `borrow()` and `borrow_mut()` with an explicit `drop()` before returning, and
   validate node ids before passing them to Blitz.
 - Comment blocks have at most four lines of at most 100 columns and no blank interior lines
