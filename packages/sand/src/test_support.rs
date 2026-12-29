@@ -85,5 +85,6 @@ impl DomView for CountingDom<'_> {
         for_each_class(n: NodeId, f: &mut dyn FnMut(&str)) -> ();
         attr_value(n: NodeId, a: &str) -> Option<&str>;
         element_state(n: NodeId) -> ElementState; inline_style(n: NodeId) -> Option<&str>;
+        has_part(n: NodeId, p: &str) -> bool;
     }
 }

@@ -90,6 +90,10 @@ fn combinators_and_specificity() {
         Specificity::new(1, 0, 0)
     );
     assert_eq!(
+        compile("div::before").pseudo_element,
+        Some(PseudoElement::Before)
+    );
+    assert_eq!(
         compile("div").rightmost_key().to_owned_key(),
         RightmostKey::Tag("div".to_owned())
     );
@@ -372,6 +376,79 @@ fn selector_name_walkers_reach_nested_lists() {
     assert!(selector.flags.has_attrs);
     assert!(selector.flags.uses_has);
     assert!(selector.flags.uses_structural);
+}
+
+#[test]
+fn pseudo_element_must_be_in_last_compound() {
+    for input in [
+        ".a::after *",
+        ".a::before > b",
+        ".a::after + b",
+        ".a::after b",
+        "::after ~ .a",
+    ] {
+        assert!(
+            parse_selector_list(input, &StyleLimits::default()).is_err(),
+            "{input}"
+        );
+    }
+    for input in [
+        ".a > .b::after",
+        ".a::after",
+        "::slotted(x)::before",
+        "::before:hover",
+    ] {
+        assert!(compile(input).pseudo_element.is_some(), "{input}");
+    }
+    let forgiving = parse(":is(.a::after *, .b)");
+    let selector = forgiving.selectors.first().expect("selector");
+    let SelectorOp::Is(list) = selector.ops.first().expect("op") else {
+        panic!("expected :is()");
+    };
+    assert_eq!(list.len(), 1);
+    assert!(parse_selector_list(".a::after *, .b", &StyleLimits::default()).is_err());
+}
+
+#[test]
+fn standard_pseudo_elements() {
+    let list = parse("*, ::after, ::before, ::backdrop, ::file-selector-button");
+    assert_eq!(list.selectors.len(), 5);
+    assert_eq!(list.selectors[0].pseudo_element, None);
+    assert_eq!(list.selectors[1].pseudo_element, Some(PseudoElement::After));
+    assert_eq!(
+        list.selectors[2].pseudo_element,
+        Some(PseudoElement::Before)
+    );
+    assert_eq!(
+        list.selectors[3].pseudo_element,
+        Some(PseudoElement::Backdrop)
+    );
+    assert_eq!(
+        list.selectors[4].pseudo_element,
+        Some(PseudoElement::FileSelectorButton)
+    );
+    let cases = [
+        ("::details-content", PseudoElement::DetailsContent),
+        ("::grammar-error", PseudoElement::GrammarError),
+        ("::view-transition", PseudoElement::ViewTransition),
+        (
+            "::view-transition-group(root)",
+            PseudoElement::ViewTransition,
+        ),
+        ("::checkmark", PseudoElement::Checkmark),
+        ("::slotted(span)", PseudoElement::Slotted),
+        ("::highlight(match)", PseudoElement::Highlight),
+        ("::PART(foo)", PseudoElement::Part),
+    ];
+    for (source, element) in cases {
+        assert_eq!(compile(source).pseudo_element, Some(element), "{source}");
+    }
+    for bogus in ["::bogus", "::bogus(x)"] {
+        assert_eq!(
+            parse_selector_list(bogus, &StyleLimits::default()).unwrap_err(),
+            SelectorParseError::UnknownPseudoElement
+        );
+    }
 }
 
 struct ScopedDom<'a> {
@@ -1074,6 +1151,13 @@ fn nested_host_parent_matches_in_a_shadow_tree() {
         parse_selector_list(":host", &limits).unwrap().selectors,
         None,
     );
+    let mixed = parse_selector_list("p, #a::before", &limits).unwrap();
+    let mixed = NestingParent::from_selectors(mixed.selectors, None);
+    let mut child = Vec::new();
+    let names = NamespaceMap::default();
+    parse_selector_list_nesting_into("& b", &limits, &names, &mixed, &mut child).unwrap();
+    let plain = parse_selector_list("p b", &limits).unwrap();
+    assert_eq!(child[0].specificity, plain.selectors[0].specificity);
     let mut nested = Vec::new();
     parse_selector_list_nesting_into(
         "& .inner",

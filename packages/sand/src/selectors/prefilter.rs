@@ -4,7 +4,7 @@
 
 use crate::inline_vec::InlineVec;
 
-use super::parser::{simple_pseudo_state, skip_comments};
+use super::parser::{is_supported_pseudo_element, simple_pseudo_state, skip_comments};
 use super::{parse_selector_list, DocPresence};
 use crate::limits::StyleLimits;
 use crate::syntax::fast_scan::{find_outside_groups, skip_balanced, skip_opaque};
@@ -246,26 +246,23 @@ fn check_pseudo(
     let ident_start = skip_comments(raw, second + usize::from(double));
     let (ident_end, escaped) = scan_ident(bytes, ident_start);
     let name = raw.get(ident_start..ident_end).unwrap_or("");
-    if double {
-        let end = if bytes.get(ident_end) == Some(&b'(') {
-            find_outside_groups(bytes, ident_end + 1, b')')
-                .map_or(bytes.len().max(start + 2), |index| {
-                    (index + 1).max(start + 2)
-                })
-        } else {
-            ident_end.max(start + 1)
-        };
-        return (false, end);
-    }
+    let element_alive = !double
+        || depth > 0
+        || escaped
+        || ident_end == ident_start
+        || is_supported_pseudo_element(name);
     if bytes.get(ident_end) == Some(&b'(') {
         let close = find_outside_groups(bytes, ident_end + 1, b')');
         let Some(end) = close.map(|index| index + 1) else {
-            return (true, bytes.len().max(start + 2));
+            return (element_alive, bytes.len().max(start + 2));
         };
+        if !element_alive {
+            return (false, end.max(start + 2));
+        }
         let is_any = name.eq_ignore_ascii_case("is")
             || name.eq_ignore_ascii_case("where")
             || name.eq_ignore_ascii_case("has");
-        if depth < max_depth && is_any {
+        if !double && depth < max_depth && is_any {
             let inner = raw.get(ident_end + 1..end - 1).unwrap_or("");
             if !any_branch_may_match(inner, presence, depth + 1, max_depth) {
                 return (false, end.max(start + 2));
@@ -273,7 +270,10 @@ fn check_pseudo(
         }
         return (true, end.max(start + 2));
     }
-    if escaped || ident_end == ident_start {
+    if !element_alive {
+        return (false, ident_end.max(start + 1));
+    }
+    if double || escaped || ident_end == ident_start {
         return (true, ident_end.max(start + 1));
     }
     let ok = simple_pseudo_state(name).is_none_or(|state| (presence.state_mask.0 & state.0) != 0);
@@ -417,6 +417,7 @@ mod tests {
         assert!(selector_text_may_match(":is(.present, .missing)", &p));
         assert!(selector_text_may_match("/* .missing */ .present", &p));
         assert!(selector_text_may_match(":/**/first-child", &p));
+        assert!(selector_text_may_match("span:/**/:/**/before", &p));
         assert!(!selector_text_may_match(":/**/is(.missing)", &p));
         assert!(!selector_text_may_match(":has(.missing)", &p));
         assert!(selector_text_may_match(":is([a=)], .present)", &p));
@@ -528,6 +529,22 @@ mod tests {
         assert_eq!(status, FilteredSelector::Filtered);
         assert_eq!(out, r#"[data-role="a,b"]"#);
         assert!(!selector_text_may_match("svg|missing", &p));
+    }
+
+    #[test]
+    fn drops_unsupported_pseudo_elements() {
+        let p = presence_with_class("li", "foo", ElementState::HOVER);
+        let status = |raw: &str| {
+            let mut out = String::new();
+            filter_selector_list_text(raw, &p, &mut out)
+        };
+        let dead = ["input::placeholder", "::-webkit-scrollbar", "::selection"];
+        assert!(dead.iter().all(|raw| status(raw) == FilteredSelector::Dead));
+        let alive = [".foo::before", ".foo::after", "li::marker"];
+        assert!(alive
+            .iter()
+            .all(|raw| status(raw) == FilteredSelector::AllAlive));
+        assert!(selector_text_may_match(":not(::placeholder)", &p));
     }
 
     #[test]

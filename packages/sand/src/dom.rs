@@ -272,6 +272,9 @@ pub trait DomView {
     fn lang_value(&self, node: NodeId) -> Option<&str> {
         self.attr_value(node, "lang")
     }
+    fn has_part(&self, _node: NodeId, _part: &str) -> bool {
+        false
+    }
 
     /// Compact element fingerprint for O(1) style-sharing rejection.
     fn element_fingerprint(&self, node: NodeId) -> u64 {
@@ -333,6 +336,8 @@ impl Span {
         start..start + self.len as usize
     }
 }
+
+type PartList = InlineVec<AtomId, 1>;
 
 /// Tree links for one node; three records fit in a 64-byte cacheline.
 #[derive(Clone, Copy, Debug)]
@@ -478,6 +483,7 @@ struct NodeCold {
     inline_style: Option<AtomId>,
     text_start: u32,
     text_len: u32,
+    parts: PartList,
 }
 
 impl Default for TestDom {
@@ -670,6 +676,12 @@ impl TestDom {
         } else if name.eq_ignore_ascii_case("style") {
             let style_atom = self.atoms.intern(value);
             self.cold_mut(index).inline_style = Some(style_atom);
+        } else if name.eq_ignore_ascii_case("part") {
+            let mut parts = PartList::new();
+            for part in value.split_ascii_whitespace() {
+                parts.push(self.atoms.intern(part));
+            }
+            self.cold_mut(index).parts = parts;
         }
         let value_atom = self.atoms.intern(value);
         let existing = {
@@ -898,6 +910,14 @@ impl DomView for TestDom {
         }
         true
     }
+    fn has_part(&self, node: NodeId, part: &str) -> bool {
+        let Some(cold) = self.cold_of(node.as_usize()) else {
+            return false;
+        };
+        cold.parts
+            .iter()
+            .any(|stored| self.atoms.resolve_bytes(*stored) == part.as_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -967,6 +987,7 @@ mod tests {
         assert_eq!(dom.attr_value(node, "data-x"), Some("1"));
         assert_eq!(dom.inline_style(node), Some("color: red"));
         assert_eq!(dom.id_str(node), Some("root"));
+        assert!(dom.has_part(node, "q"));
         assert!(!dom.is_empty_for_pseudo(node));
         dom.set_attr(node, "class", "only");
         let mut classes = Vec::new();

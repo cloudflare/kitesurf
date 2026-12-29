@@ -32,7 +32,7 @@ use crate::selectors::{
     parse_selector_list_with_namespaces_into, set_mask_bit, visit_selector_ops, AncestorFilter,
     AttrOp, AttrSelector, Combinator, CommaSplitter, CompiledSelector, DocPresence,
     FilteredSelector, NamespaceMap, NamespaceMatch, NestingParent, NthKind, PseudoClass,
-    RightmostKeyRef, SelectorOp, Specificity,
+    PseudoElement, RightmostKeyRef, SelectorOp, Specificity,
 };
 use crate::selectors::dependencies::{visit_op_dependencies, Dependency};
 use crate::syntax::fast_scan::{is_valid_decl_name, skip_opaque};
@@ -201,10 +201,10 @@ pub struct IndexedRule {
     pub selector: CompiledSelector,
 }
 
-// On wasm32 the selector is 48 bytes: ops 8, bloom 16, flags 12, specificity and
-// rightmost 8, and states 4, padded to the 8-byte mask alignment.
+// On wasm32 the selector is 56 bytes: ops 8, bloom 16, flags 12, specificity and
+// rightmost 8, states 4 and pseudo-element 1, padded to the 8-byte mask alignment.
 #[cfg(target_arch = "wasm32")]
-const _: () = assert!(std::mem::size_of::<IndexedRule>() == 48);
+const _: () = assert!(std::mem::size_of::<IndexedRule>() == 56);
 
 /// Cold per-rule metadata kept parallel to `RuleIndex::rules`.
 #[derive(Clone, Debug)]
@@ -225,6 +225,7 @@ pub struct RuleMeta {
 const _: () = assert!(std::mem::size_of::<RuleMeta>() <= 40);
 
 impl RuleMeta {
+    const HAS_CONTENT_DECL: u8 = 1 << 0;
     const IS_TRIVIAL_SINGLE: u8 = 1 << 1;
 
     /// Lazily compiled declaration span as `(sheet, start, end)`.
@@ -234,6 +235,10 @@ impl RuleMeta {
         }
         let end = self.raw_decl_start.checked_add(self.raw_decl_len)?;
         Some((self.raw_decl_sheet, self.raw_decl_start, end))
+    }
+
+    pub fn has_content_decl(&self) -> bool {
+        self.flags & Self::HAS_CONTENT_DECL != 0
     }
 
     pub fn is_trivial_single(&self) -> bool {
@@ -256,11 +261,15 @@ impl IndexedRule {
         ctx: &RuleCtx<'_>,
         order: u32,
         range: (u32, u32),
+        has_content: bool,
         raw: Option<(u16, u32, u32)>,
     ) -> (Self, RuleMeta) {
         let mut flags = 0u8;
         if selector_is_trivial_single(&selector) {
             flags |= RuleMeta::IS_TRIVIAL_SINGLE;
+        }
+        if has_content {
+            flags |= RuleMeta::HAS_CONTENT_DECL;
         }
         let (raw_decl_start, raw_decl_len, raw_decl_sheet) = match raw {
             Some((sheet, start, end)) => (start, end.saturating_sub(start), sheet),
@@ -620,6 +629,7 @@ pub struct RuleIndex {
     pub custom_names: Vec<TextSpan>,
     pub atoms: AtomTable,
     pub normal: RuleBuckets,
+    pub pseudo_buckets: [RuleBuckets; 3],
     pub lazy_decl_arena: String,
     /// Token scratch reused while lazily compiling declaration blocks.
     decl_tokens: RefCell<Vec<Token>>,
@@ -647,6 +657,8 @@ pub struct RuleIndex {
     pub has_lang_rules: bool,
     pub has_dir_rules: bool,
     pub has_namespace_rules: bool,
+    pub has_pseudo_rules: bool,
+    pub pseudo_has_content: [bool; 3],
     pub(crate) has_lazy_rules: bool,
     /// Whether any stored declaration text calls sibling-index() or sibling-count().
     pub(crate) has_sibling_func: bool,
@@ -673,6 +685,9 @@ impl RuleIndex {
         self.structural_ancestor_masks.shrink_to_fit();
         self.structural_sibling_masks.shrink_to_fit();
         self.normal.shrink_to_fit();
+        for bucket in &mut self.pseudo_buckets {
+            bucket.shrink_to_fit();
+        }
     }
 
     #[inline]
@@ -1039,6 +1054,7 @@ fn build_rule_index_dyn(
         index: &mut index,
         atoms: AtomTable::default(),
         normal_buckets: BucketBuilder::default(),
+        pseudo_buckets: std::array::from_fn(|_| BucketBuilder::default()),
         layers: Vec::new(),
         layer_index: FxHashMap::default(),
         layer_roots: Vec::new(),
@@ -1454,6 +1470,7 @@ struct Builder<'a> {
     index: &'a mut RuleIndex,
     atoms: AtomTable,
     normal_buckets: BucketBuilder,
+    pseudo_buckets: [BucketBuilder; 3],
     layers: Vec<LayerNode>,
     layer_index: FxHashMap<(Origin, Option<u16>, AtomId), u32>,
     layer_roots: Vec<u32>,
@@ -1645,8 +1662,12 @@ enum DeclBlock<'s> {
 
 impl Builder<'_> {
     /// Expands one declaration block into `index.decls`, gated per declaration.
-    /// Returns the pushed range.
-    fn expand_decl_block(&mut self, block: DeclBlock<'_>) -> (u32, u32) {
+    /// Returns the pushed range and whether a kept declaration sets `content`.
+    fn expand_decl_block(
+        &mut self,
+        block: DeclBlock<'_>,
+        has_content_hint: bool,
+    ) -> (u32, u32, bool) {
         let start = self.index.decls.len() as u32;
         let limits = &self.here;
         let scratch = &mut self.scratch_shorthand;
@@ -1690,7 +1711,15 @@ impl Builder<'_> {
                 len
             }
         };
-        (start, len)
+        let has_content = has_content_hint
+            && self
+                .index
+                .decls
+                .get(start as usize..start as usize + len as usize)
+                .unwrap_or(&[])
+                .iter()
+                .any(|d| d.property == PropertyId::Content);
+        (start, len, has_content)
     }
 
     fn add_sheet(&mut self, src: &str, origin: Origin) {
@@ -1755,6 +1784,9 @@ impl Builder<'_> {
             .lazy_decl_arena
             .reserve((src_len / 2).min(64 * 1024));
         self.normal_buckets.reserve_rules(hint);
+        for buckets in &mut self.pseudo_buckets {
+            buckets.reserve_rules(hint / 4);
+        }
     }
 
     fn add_fast_rule(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>, depth: usize) {
@@ -1886,11 +1918,18 @@ impl Builder<'_> {
         if self.selector_scratch.is_empty() || trim_css(decl_text).is_empty() {
             return;
         }
+        let has_pseudo = self.selector_scratch.iter().any(|s| {
+            matches!(
+                s.pseudo_element,
+                Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Marker)
+            )
+        });
+        let has_content = has_pseudo && decl_block_may_have_content(decl_text);
         let Some(raw) = self.push_raw_decl(decl_text) else {
-            self.add_leaf_eager(ctx, decl_text);
+            self.add_leaf_eager(ctx, decl_text, has_content);
             return;
         };
-        self.push_rules(ctx, (0, 0), Some(raw));
+        self.push_rules(ctx, (0, 0), has_content, Some(raw));
     }
 
     fn limits_here(&self) -> StyleLimits {
@@ -1973,9 +2012,9 @@ impl Builder<'_> {
                 src,
                 decls: decls.get(lo..hi).unwrap_or(&[]),
             };
-            let (start, len) = self.expand_decl_block(block);
+            let (start, len, has_content) = self.expand_decl_block(block, true);
             if len > 0 {
-                self.push_rules(ctx, (start, len), None);
+                self.push_rules(ctx, (start, len), has_content, None);
             }
         }
         let Some(parent_sel) = parent_sel else {
@@ -2067,6 +2106,7 @@ impl Builder<'_> {
         });
         let list = &self.selector_scratch;
         let cheap_text = list.len() <= MAX_FLAT_NESTED_PARTS
+            && list.iter().all(|s| s.pseudo_element.is_none())
             && (list.len() <= 1 || list.iter().all(|s| s.specificity == list[0].specificity));
         if outer.is_none() && cheap_text {
             return ParentSel::Text(text.to_owned());
@@ -2116,10 +2156,11 @@ impl Builder<'_> {
 
     #[cold]
     #[inline(never)]
-    fn add_leaf_eager(&mut self, ctx: &RuleCtx<'_>, decl_text: &str) {
-        let (start, len) = self.expand_decl_block(DeclBlock::Text(decl_text));
+    fn add_leaf_eager(&mut self, ctx: &RuleCtx<'_>, decl_text: &str, has_content: bool) {
+        let (start, len, has_content) =
+            self.expand_decl_block(DeclBlock::Text(decl_text), has_content);
         if len > 0 {
-            self.push_rules(ctx, (start, len), None);
+            self.push_rules(ctx, (start, len), has_content, None);
         }
     }
 
@@ -2231,7 +2272,13 @@ impl Builder<'_> {
         self.add_nested_rules(&at.nested_rules, src, decls, &child);
     }
 
-    fn push_rules(&mut self, ctx: &RuleCtx<'_>, range: (u32, u32), raw: Option<(u16, u32, u32)>) {
+    fn push_rules(
+        &mut self,
+        ctx: &RuleCtx<'_>,
+        range: (u32, u32),
+        content: bool,
+        raw: Option<(u16, u32, u32)>,
+    ) {
         if self.selector_scratch.is_empty() {
             return;
         }
@@ -2244,7 +2291,7 @@ impl Builder<'_> {
             crate::test_support::bump_work(1);
             let ancestor_mask = ancestor_mask(&selector.ops);
             let requires_state = rightmost_compound_state(&selector.ops);
-            let (rule, meta) = IndexedRule::new(selector, ctx, order, range, raw);
+            let (rule, meta) = IndexedRule::new(selector, ctx, order, range, content, raw);
             let idx = self.index.rules.len() as u32;
             self.index
                 .rule_filters
@@ -2261,12 +2308,14 @@ impl Builder<'_> {
     #[inline(never)]
     fn bucket_at(&mut self, idx: u32) {
         let rules = std::mem::take(&mut self.index.rules);
-        self.bucket_indexed(idx, &rules);
+        let metas = std::mem::take(&mut self.index.rule_meta);
+        self.bucket_indexed(idx, &rules, &metas);
         self.index.rules = rules;
+        self.index.rule_meta = metas;
     }
 
-    fn bucket_indexed(&mut self, idx: u32, rules: &Chunked<IndexedRule>) {
-        let Some(rule) = rules.get(idx as usize) else {
+    fn bucket_indexed(&mut self, idx: u32, rules: &Chunked<IndexedRule>, metas: &[RuleMeta]) {
+        let (Some(rule), Some(meta)) = (rules.get(idx as usize), metas.get(idx as usize)) else {
             return;
         };
         let Some(filter) = self.index.rule_filters.get(idx as usize).copied() else {
@@ -2277,10 +2326,11 @@ impl Builder<'_> {
         let mut seen = FxHashSet::default();
         self.record_ancestor_keys(&rule.selector.ops, false, &mut seen);
         self.classify_attr_sharing(&rule.selector.ops);
+        let pseudo_slot = pseudo_slot_for(rule.selector.pseudo_element);
         let ancestor_mask = filter.ancestor_mask;
         let root_only = is_root_or_host_only(&rule.selector);
-        if root_only || is_unconditional_universal(rule, &filter) {
-            self.bucket_special(idx, rule, filter, root_only);
+        if pseudo_slot.is_some() || root_only || is_unconditional_universal(rule, &filter) {
+            self.bucket_special(idx, rule, meta, pseudo_slot, filter, root_only);
         } else {
             let presence = self.presence;
             let Self {
@@ -2320,23 +2370,40 @@ impl Builder<'_> {
         &mut self,
         idx: u32,
         rule: &IndexedRule,
+        meta: &RuleMeta,
+        pseudo_slot: Option<usize>,
         filter: RuleFilter,
         root_only: bool,
     ) {
+        if let Some(slot) = pseudo_slot {
+            if meta.has_content_decl() {
+                if let Some(flag) = self.index.pseudo_has_content.get_mut(slot) {
+                    *flag = true;
+                }
+            }
+        }
         let presence = self.presence;
         let ancestor_mask = filter.ancestor_mask;
         let unconditional_universal = is_unconditional_universal(rule, &filter);
         let Self {
             atoms,
             normal_buckets,
+            pseudo_buckets,
             ..
         } = self;
+        let target = match pseudo_slot {
+            Some(slot) => match pseudo_buckets.get_mut(slot) {
+                Some(bucket) => bucket,
+                None => normal_buckets,
+            },
+            None => normal_buckets,
+        };
         if root_only {
-            normal_buckets.root_rules.push(idx);
+            target.root_rules.push(idx);
         } else {
-            normal_buckets.push_selector(atoms, &rule.selector, presence, idx, ancestor_mask);
+            target.push_selector(atoms, &rule.selector, presence, idx, ancestor_mask);
             if unconditional_universal {
-                normal_buckets.universal_unconditional.push(idx);
+                target.universal_unconditional.push(idx);
             }
         }
     }
@@ -2732,9 +2799,11 @@ impl Builder<'_> {
                 let atom = self.atoms.intern_ascii_lowercase(name);
                 self.index.set_atom_flag(atom, ATOM_FLAG_ANCESTOR_TAG);
             }
-            Dependency::Attr(_) | Dependency::State(_) | Dependency::Lang | Dependency::Dir => {
-                self.index.has_ancestor_attr_or_state = true
-            }
+            Dependency::Attr(_)
+            | Dependency::Part
+            | Dependency::State(_)
+            | Dependency::Lang
+            | Dependency::Dir => self.index.has_ancestor_attr_or_state = true,
             Dependency::Nested(list) => {
                 if !seen.insert((list.as_ptr() as usize, true)) {
                     return;
@@ -2752,6 +2821,7 @@ impl Builder<'_> {
             index,
             atoms,
             mut normal_buckets,
+            mut pseudo_buckets,
             presence,
             mut layers,
             layer_roots,
@@ -2772,6 +2842,14 @@ impl Builder<'_> {
         let atoms = &index.atoms;
         normal_buckets.finish_into(atoms, &mut index.normal);
         drop(normal_buckets);
+        for (builder, out) in pseudo_buckets
+            .iter_mut()
+            .zip(index.pseudo_buckets.iter_mut())
+        {
+            builder.finish_into(atoms, out);
+        }
+        drop(pseudo_buckets);
+        index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
         let ancestor_flags = ATOM_FLAG_ANCESTOR_TAG
             | ATOM_FLAG_ANCESTOR_CLASS
@@ -2889,6 +2967,15 @@ fn rightmost_compound(ops: &[SelectorOp]) -> &[SelectorOp] {
         .position(|op| matches!(op, SelectorOp::Combinator(_)))
         .unwrap_or(ops.len());
     ops.get(..end).unwrap_or(&[])
+}
+
+fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
+    match pseudo {
+        Some(PseudoElement::Before) => Some(0),
+        Some(PseudoElement::After) => Some(1),
+        Some(PseudoElement::Marker) => Some(2),
+        _ => None,
+    }
 }
 
 fn is_unconditional_universal(rule: &IndexedRule, filter: &RuleFilter) -> bool {
@@ -3046,10 +3133,42 @@ fn parse_selectors_into(
     if parsed.is_err() {
         return false;
     }
+    out.retain(keep_supported_pseudo);
     if let Some(presence) = presence {
         out.retain(|selector| crate::selectors::selector_passes_presence(selector, presence));
     }
     true
+}
+
+fn keep_supported_pseudo(selector: &CompiledSelector) -> bool {
+    matches!(
+        selector.pseudo_element,
+        None | Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Marker)
+    )
+}
+
+fn is_content_boundary(byte: u8) -> bool {
+    matches!(byte, b';' | b'{' | b'/') || byte.is_ascii_whitespace()
+}
+
+#[cold]
+#[inline(never)]
+fn decl_block_may_have_content(src: &str) -> bool {
+    if src.contains("/*") || src.contains('\\') {
+        return true;
+    }
+    let bytes = src.as_bytes();
+    (0..bytes.len().saturating_sub(6)).any(|offset| {
+        let prev_ok = offset == 0 || is_content_boundary(bytes[offset - 1]);
+        if !prev_ok || !bytes[offset..offset + 7].eq_ignore_ascii_case(b"content") {
+            return false;
+        }
+        let mut pos = offset + 7;
+        while bytes.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+            pos += 1;
+        }
+        bytes.get(pos) == Some(&b':')
+    })
 }
 
 fn simple_class_or_id(raw: &str) -> Option<&str> {
@@ -3092,16 +3211,18 @@ pub(crate) fn with_ascii_lower<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
 }
 
 fn selector_is_trivial_single(selector: &CompiledSelector) -> bool {
-    matches!(
-        &selector.ops[..],
-        [SelectorOp::Class(_)]
-            | [SelectorOp::Id(_)]
-            | [SelectorOp::Universal]
-            | [SelectorOp::Tag {
-                ns: NamespaceMatch::Any | NamespaceMatch::Unprefixed,
-                ..
-            }]
-    )
+    let plain = selector.pseudo_element.is_none();
+    plain
+        && matches!(
+            &selector.ops[..],
+            [SelectorOp::Class(_)]
+                | [SelectorOp::Id(_)]
+                | [SelectorOp::Universal]
+                | [SelectorOp::Tag {
+                    ns: NamespaceMatch::Any | NamespaceMatch::Unprefixed,
+                    ..
+                }]
+        )
 }
 
 fn rightmost_compound_state(ops: &[SelectorOp]) -> ElementState {
@@ -3133,7 +3254,8 @@ fn nested_choice(parent: &str, child: &str, limits: &StyleLimits) -> NestedChoic
     let (parents, children) = (split_commas(parent), split_commas(child));
     let complex = parents.iter().any(|p| parent_has_combinator(p));
     let multi_parent = parents.len() > 1;
-    let mut compiled = parents.len().saturating_mul(children.len()) > MAX_FLAT_NESTED_PARTS;
+    let mut compiled = parents.len().saturating_mul(children.len()) > MAX_FLAT_NESTED_PARTS
+        || parents.iter().any(|p| parent_has_pseudo_element(p));
     for child in &children {
         let (suffix, needs) = child_amp_flags(child, complex);
         if suffix {
@@ -3177,6 +3299,44 @@ fn parent_has_combinator(parent: &str) -> bool {
     parent
         .bytes()
         .any(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'+' | b'~'))
+}
+
+/// Whether a parent selector names a pseudo-element, which `:is()` rejects.
+fn parent_has_pseudo_element(parent: &str) -> bool {
+    const LEGACY: [&str; 5] = [
+        ":before",
+        ":after",
+        ":first-line",
+        ":first-letter",
+        ":marker",
+    ];
+    let bytes = parent.as_bytes();
+    let mut index = 0usize;
+    let mut bracket = 0u32;
+    while index < bytes.len() {
+        if let Some(next) = skip_opaque(bytes, index, bytes.len()) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b':' if bracket == 0 => {
+                let rest = parent.get(index..).unwrap_or("");
+                if rest.starts_with("::")
+                    || LEGACY.iter().any(|name| {
+                        rest.get(..name.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Whether every parent in the list has the same specificity.
@@ -3585,6 +3745,17 @@ mod tests {
     }
 
     #[test]
+    fn decl_block_content_keyword_detection() {
+        let css = "box-sizing: content-box; align-content: center; width: fit-content;";
+        assert!(!decl_block_may_have_content(css));
+        assert!(decl_block_may_have_content("color: red; content: \"\";"));
+        assert!(decl_block_may_have_content("CONTENT : none"));
+        assert!(decl_block_may_have_content("content/*c*/: \"hi\""));
+        assert!(decl_block_may_have_content("c\\6f ntent: \"hi\""));
+        assert!(decl_block_may_have_content("\x0ccontent: \"hi\""));
+    }
+
+    #[test]
     fn nested_layers_rank_before_parent_and_later_siblings() {
         let css = "@layer a, b; @layer a { @layer s { div { color: red } } } \
                    @layer b { div { color: blue } }";
@@ -3653,7 +3824,7 @@ mod tests {
     #[test]
     fn class_shared_by_many_rules_does_not_collect_them() {
         let css: String = (0..50)
-            .map(|i| format!(".dir.c{i} {{ top: {i}px }}"))
+            .map(|i| format!(".dir.c{i} {{ top: {i}px }} .c{i}.dir::before {{ top: 0 }}"))
             .collect();
         let css = format!(".dir {{ left: 0 }} {css} #x.dir.c1 {{ left: 0 }}");
         let index = build_rule_index(
@@ -3666,6 +3837,8 @@ mod tests {
         for i in 0..50 {
             assert_eq!(index.rules_for_class(&format!("c{i}")).len(), 1, "c{i}");
         }
+        let before = &index.pseudo_buckets[0];
+        assert!(before.rules_for_class(&index.atoms, "dir").len() <= 1);
     }
 
     #[test]
@@ -3914,6 +4087,7 @@ mod tests {
         let (fast, _arena) = declarations_fast(text);
         assert_eq!(fast.len(), 1);
         assert_eq!(fast[0].property, PropertyId::Color);
+        assert!(!decl_block_may_have_content(" -->content: \"x\" "));
         let (mixed, _arena) = declarations_fast("color:red; width:1px");
         assert_eq!(mixed.len(), 2);
     }

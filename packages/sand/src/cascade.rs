@@ -10,6 +10,8 @@ pub mod apply;
 pub mod chunked;
 pub mod rule_index;
 
+use rustc_hash::FxHashMap;
+
 use crate::hash::TextMap;
 
 use crate::ascii::{fnv_bytes, fnv_bytes_lower, FNV_OFFSET};
@@ -32,7 +34,9 @@ use crate::properties::{ExpandedDecl};
 use crate::selectors::matcher::matches_selector_presence_checked;
 use crate::selectors::directionality::is_rtl;
 use crate::selectors::{MatchCache};
-use crate::selectors::{scan_doc_presence, AncestorFilter, DocPresence, MatchContext, Specificity};
+use crate::selectors::{
+    scan_doc_presence, AncestorFilter, DocPresence, MatchContext, PseudoElement, Specificity,
+};
 use crate::syntax::parse_declaration_list;
 
 /// Persistent lazy-declaration caches plus reusable scratch for one document's restyles.
@@ -62,6 +66,7 @@ struct RestyleCache {
     cold_apply: Box<ColdApplyState>,
     share_cache: Box<[Option<ShareEntry>]>,
     post: MatchTable,
+    pseudo: MatchTable,
 }
 
 fn reset_cache_slots<T: Copy>(slots: &mut Box<[T]>, len: usize, empty: T) {
@@ -130,6 +135,7 @@ impl RestyleCache {
         self.cold_apply.clear();
         reset_cache_slots(&mut self.share_cache, caps.share, None);
         self.post.prepare(caps.post);
+        self.pseudo.prepare(caps.pseudo);
     }
 }
 
@@ -138,6 +144,7 @@ impl RestyleCache {
 pub struct DocumentStyles {
     pub pool: StylePool,
     pub node_styles: Vec<StyleId>,
+    pub pseudo_styles: FxHashMap<(u32, PseudoElement), StyleId>,
 }
 
 impl DocumentStyles {
@@ -148,9 +155,14 @@ impl DocumentStyles {
             .unwrap_or(StyleId::INITIAL)
     }
 
+    pub fn pseudo_style_for(&self, node_idx: usize, pseudo: PseudoElement) -> Option<StyleId> {
+        self.pseudo_styles.get(&(node_idx as u32, pseudo)).copied()
+    }
+
     /// Drop interning lookup tables once the document enters read-only layout/paint.
     pub fn release_intern_tables(&mut self) {
         self.pool.release_lookup_tables();
+        self.pseudo_styles.shrink_to_fit();
     }
 }
 
@@ -188,6 +200,7 @@ pub struct DocumentIndex<'d, D: DomView, M: MediaEnv> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IndexStats {
     pub has_unscoped_structural: bool,
+    pub has_pseudo_rules: bool,
     pub rules: usize,
     pub universal_rules: usize,
     pub referenced_attrs: usize,
@@ -228,6 +241,7 @@ impl<'d, D: DomView, M: MediaEnv> DocumentIndex<'d, D, M> {
     pub fn stats(&self) -> IndexStats {
         IndexStats {
             has_unscoped_structural: self.index.has_unscoped_structural,
+            has_pseudo_rules: self.index.has_pseudo_rules,
             rules: self.index.rules.len(),
             universal_rules: self.index.universal_rules().len(),
             referenced_attrs: self.index.referenced_attrs.len(),
@@ -366,12 +380,18 @@ struct NodeClassScan {
     referenced_id: bool,
 }
 
+/// Sentinel style id for an absent pseudo-element style in a share entry.
+const NO_STYLE: StyleId = StyleId(u32::MAX);
+
 #[derive(Clone, Copy)]
 struct ShareEntry {
     key: ShareKey,
     node: NodeId,
     style: StyleId,
     equiv_id: u32,
+    before: StyleId,
+    after: StyleId,
+    marker: StyleId,
 }
 
 /// Key fields of a match-cache entry, before its arena span is known.
@@ -389,14 +409,16 @@ struct MatchKey<'a> {
 const MATCH_FLAG_FLEX_GRID: u8 = 1 << 0;
 /// Entry flag: a lookup also compares the two nodes' inline style text.
 const MATCH_FLAG_COMPARE_NODE: u8 = 1 << 1;
+/// Shift of the pseudo element slot in the entry flags.
+const MATCH_FLAG_PSEUDO_SHIFT: u8 = 2;
 /// Entry flag: the node lives inside a shadow tree.
 const MATCH_FLAG_SHADOW: u8 = 1 << 4;
 /// Entry flag: the slot is unused; keys never set it, so lookups reject it.
 const MATCH_FLAG_EMPTY: u8 = 1 << 7;
 
-/// Entry flags for a match-cache key: flex or grid parent, node comparison and shadow tree.
-fn match_flags(parent_flex_grid: bool, compare_node: bool, shadow: bool) -> u8 {
-    let mut flags = 0;
+/// Entry flags for a match-cache key: flex or grid parent, node comparison and pseudo slot.
+fn match_flags(parent_flex_grid: bool, compare_node: bool, pseudo_slot: u8, shadow: bool) -> u8 {
+    let mut flags = pseudo_slot << MATCH_FLAG_PSEUDO_SHIFT;
     if parent_flex_grid {
         flags |= MATCH_FLAG_FLEX_GRID;
     }
@@ -524,8 +546,8 @@ struct EquivEntry {
 
 #[cfg(target_arch = "wasm32")]
 const _: () = {
-    assert!(std::mem::size_of::<ShareEntry>() == 72);
-    assert!(std::mem::size_of::<Option<ShareEntry>>() == 72);
+    assert!(std::mem::size_of::<ShareEntry>() == 80);
+    assert!(std::mem::size_of::<Option<ShareEntry>>() == 80);
     assert!(std::mem::size_of::<EquivEntry>() == 48);
     assert!(std::mem::size_of::<Option<EquivEntry>>() == 48);
     assert!(std::mem::size_of::<MatchEntry>() == 40);
@@ -681,7 +703,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
             Some(p) => (p.state_mask, p.bloom, dom.node_count()),
             None => (ElementState(!ElementState::VISITED.0), None, 16),
         };
-        let caps = cache_caps(cache_node_hint, index.author_rule_count as usize);
+        let caps = cache_caps(
+            cache_node_hint,
+            index.author_rule_count as usize,
+            index.has_pseudo_rules,
+        );
         let mut cache = RestyleCache::default();
         cache.prepare(index, &caps);
         let saw_sibling_value = cache.index_sibling_values;
@@ -953,7 +979,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         let hit = if shareable {
             let slot = share_slot(&key) & self.share_mask;
-            self.lookup_share(slot, &key, node)
+            self.lookup_share(slot, &key, node, styles)
         } else {
             u64::MAX
         };
@@ -1120,6 +1146,19 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if flags.has(MissFlags::IS_DOCUMENT_ROOT) {
             self.reset_root_caches(styles, style);
         }
+        let child_flex_grid = flex_grid_for_child(&styles.pool, style, key.ctx.parent_flex_grid);
+        if self.index.has_pseudo_rules {
+            self.resolve_pseudo_styles(
+                node,
+                filter,
+                style,
+                styles,
+                key.ctx.state,
+                child_flex_grid,
+                known_siblings,
+                key.ctx.pos_bits & POS_SHADOW_BIT != 0,
+            );
+        }
         let my_equiv = if !flags.has(MissFlags::HAS_CHILDREN) {
             0
         } else if flags.has(MissFlags::EQUIV_SHAREABLE) {
@@ -1128,7 +1167,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.alloc_equiv()
         };
         if flags.has(MissFlags::SHAREABLE) {
-            self.store_miss_share(node, key, style, my_equiv);
+            self.store_miss_share(node, key, styles, style, my_equiv);
         }
         u64::from(style.0) | (u64::from(my_equiv) << 32)
     }
@@ -1140,15 +1179,42 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let zoom = styles.pool.effective_zoom(style);
         self.env.root_font_size = unzoom_root(font_size, zoom);
         self.cache.post.reset();
+        self.cache.pseudo.reset();
     }
 
     #[inline(never)]
-    fn store_miss_share(&mut self, node: NodeId, key: &ShareKey, style: StyleId, equiv_id: u32) {
+    fn store_miss_share(
+        &mut self,
+        node: NodeId,
+        key: &ShareKey,
+        styles: &DocumentStyles,
+        style: StyleId,
+        equiv_id: u32,
+    ) {
+        let pseudos = if styles.pseudo_styles.is_empty() {
+            (NO_STYLE, NO_STYLE, NO_STYLE)
+        } else {
+            let idx = node.as_usize();
+            (
+                styles
+                    .pseudo_style_for(idx, PseudoElement::Before)
+                    .unwrap_or(NO_STYLE),
+                styles
+                    .pseudo_style_for(idx, PseudoElement::After)
+                    .unwrap_or(NO_STYLE),
+                styles
+                    .pseudo_style_for(idx, PseudoElement::Marker)
+                    .unwrap_or(NO_STYLE),
+            )
+        };
         let entry = ShareEntry {
             key: *key,
             node,
             style,
             equiv_id,
+            before: pseudos.0,
+            after: pseudos.1,
+            marker: pseudos.2,
         };
         let slot = share_slot(key) & self.share_mask;
         self.store_share(slot, entry);
@@ -1274,7 +1340,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     #[inline(never)]
-    fn lookup_share(&mut self, slot: usize, key: &ShareKey, node: NodeId) -> u64 {
+    fn lookup_share(
+        &mut self,
+        slot: usize,
+        key: &ShareKey,
+        node: NodeId,
+        styles: &mut DocumentStyles,
+    ) -> u64 {
         for candidate in [slot, slot ^ 1] {
             let Some(entry) = self
                 .cache
@@ -1306,6 +1378,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 )
                 && self.same_hashed_attrs(key.ctx.attr_hash, entry.node, node);
             if same {
+                let has_pseudos = entry.before != NO_STYLE
+                    || entry.after != NO_STYLE
+                    || entry.marker != NO_STYLE
+                    || !styles.pseudo_styles.is_empty();
+                if has_pseudos {
+                    apply_shared_pseudos(styles, node, entry);
+                }
                 return u64::from(entry.style.0) | (u64::from(entry.equiv_id) << 32);
             }
         }
@@ -1456,7 +1535,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             Some(&mut self.cache.tag_bucket_cache),
             Some(&mut self.cache.class_bucket_cache),
         );
-        self.match_rules(node, node_state, filter, in_shadow_tree);
+        self.match_rules::<false>(node, node_state, filter, false, in_shadow_tree);
         let post_cacheable = !sibling_values && self.cache.matched.len() <= 64;
         let post_hash = post_match_hash(
             parent_style,
@@ -1464,7 +1543,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             inline_hash,
             &self.cache.matched,
         );
-        let flags = match_flags(parent_flex_grid, inline_hash != 0, in_shadow_tree);
+        let flags = match_flags(parent_flex_grid, inline_hash != 0, 0, in_shadow_tree);
         if post_cacheable {
             let key = MatchKey {
                 hash: post_hash,
@@ -1478,8 +1557,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 return style;
             }
         }
-        let resolved =
-            self.apply_matched(node, parent_style, parent_flex_grid, pool, known_siblings);
+        // An element resolves even with no matching rule; `apply_matched::<false>` is always Some.
+        let resolved = self
+            .apply_matched::<false>(node, parent_style, parent_flex_grid, pool, known_siblings)
+            .unwrap_or(StyleId::INITIAL);
         if post_cacheable {
             self.cache.post.store(
                 MatchKey {
@@ -1497,13 +1578,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     /// Filters the gathered candidates into `self.cache.matched` and canonicalises them.
+    /// `PSEUDO` always checks presence, clears the list when `require_content` finds no content
+    /// rule; the trivial fast path is element-only.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn match_rules(
+    fn match_rules<const PSEUDO: bool>(
         &mut self,
         node: NodeId,
         node_state: ElementState,
         filter: AncestorFilter,
+        require_content: bool,
         in_shadow_tree: bool,
     ) {
         let index = self.index;
@@ -1543,10 +1627,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             {
                 continue;
             }
-            let flags = rule_filter.flags;
+            let flags = if PSEUDO { 0 } else { rule_filter.flags };
             // Trivial rules of a filtered index never load the rule.
             let mut loaded = None;
-            if !doc_filtered {
+            if PSEUDO || !doc_filtered {
                 let Some(rule) = rules.get(rule_idx) else {
                     continue;
                 };
@@ -1555,7 +1639,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
                 loaded = Some(rule);
             }
-            if flags & RuleFilter::TRIVIAL != 0 && !quirks {
+            if !PSEUDO && flags & RuleFilter::TRIVIAL != 0 && !quirks {
                 self.cache.matched.push(idx);
                 continue;
             }
@@ -1575,19 +1659,30 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         self.cache.candidates = candidates;
         canonical_matched(&mut self.cache.matched);
+        if PSEUDO
+            && require_content
+            && !self.cache.matched.iter().any(|&idx| {
+                rule_meta
+                    .get(idx as usize)
+                    .is_some_and(|meta| meta.has_content_decl())
+            })
+        {
+            self.cache.matched.clear();
+        }
     }
 
-    /// Builds a style from `self.cache.matched` and the parent context.
+    /// Builds a style from `self.cache.matched` and the parent context. With `PSEUDO`, an
+    /// empty winner list resolves to `None`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn apply_matched(
+    fn apply_matched<const PSEUDO: bool>(
         &mut self,
         node: NodeId,
         parent_style: StyleId,
         parent_flex_grid: bool,
         pool: &mut StylePool,
         known_siblings: Option<(u32, u32)>,
-    ) -> StyleId {
+    ) -> Option<StyleId> {
         let index = self.index;
         let dom = self.dom;
         let match_count = self.cache.matched.len();
@@ -1611,31 +1706,40 @@ impl<'a, D: DomView> Resolver<'a, D> {
             pos += 1;
             self.push_rule_winners(index, idx as usize);
         }
+        if PSEUDO && self.cache.winners.is_empty() {
+            return None;
+        }
         let saved_names = self.cache.lazy_custom_names.len();
         let saved_arena = self.cache.decl_arena.len();
         let mut inline_overflow = false;
-        let inline: &[IndexedDecl] = match dom.inline_style(node) {
-            Some(style_text) => {
-                let (decls, overflow) = inline_decls(
-                    style_text,
-                    limits,
-                    &mut self.cache.inline_cache,
-                    &mut self.cache.expanded,
-                    &mut self.cache.lazy_custom_names,
-                    &mut self.cache.decl_arena,
-                    index.custom_names.len() as u32,
-                );
-                inline_overflow = overflow;
-                decls
+        let inline: &[IndexedDecl] = if PSEUDO {
+            &[]
+        } else {
+            match dom.inline_style(node) {
+                Some(style_text) => {
+                    let (decls, overflow) = inline_decls(
+                        style_text,
+                        limits,
+                        &mut self.cache.inline_cache,
+                        &mut self.cache.expanded,
+                        &mut self.cache.lazy_custom_names,
+                        &mut self.cache.decl_arena,
+                        index.custom_names.len() as u32,
+                    );
+                    inline_overflow = overflow;
+                    decls
+                }
+                None => &[],
             }
-            None => &[],
         };
-        for (order, decl) in inline.iter().enumerate() {
-            let key = simple_key(Origin::Inline, decl.important, order as u32);
-            let src = src_handle(SRC_INLINE, order as u32);
-            push_winner(&mut self.cache.winners, key, src, decl);
+        if !PSEUDO {
+            for (order, decl) in inline.iter().enumerate() {
+                let key = simple_key(Origin::Inline, decl.important, order as u32);
+                let src = src_handle(SRC_INLINE, order as u32);
+                push_winner(&mut self.cache.winners, key, src, decl);
+            }
         }
-        let inline_arena: &str = &self.cache.decl_arena;
+        let inline_arena: &str = if PSEUDO { "" } else { &self.cache.decl_arena };
         let sources = WinnerSources {
             eager: &index.decls,
             lazy: &self.cache.lazy_decls,
@@ -1644,7 +1748,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
             lazy_arena: &self.cache.decl_arena,
             inline_arena,
         };
-
         let resolved = apply_declarations_with_scratch(
             parent_style,
             parent_flex_grid,
@@ -1668,10 +1771,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if self.cache.winners.capacity() > WINNERS_CAP {
             self.cache.winners = Vec::with_capacity(WINNERS_INITIAL_CAP);
         }
-        if self.cache.expanded.capacity() > 256 {
+        if !PSEUDO && self.cache.expanded.capacity() > 256 {
             self.cache.expanded = Vec::new();
         }
-        resolved
+        Some(resolved)
     }
 
     /// Drops the arena text and name spans of an uncached inline style; cold.
@@ -1685,6 +1788,167 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         self.cache.custom_atoms = CustomAtoms::default();
     }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_pseudo_styles(
+        &mut self,
+        node: NodeId,
+        filter: AncestorFilter,
+        parent_style: StyleId,
+        styles: &mut DocumentStyles,
+        node_state: ElementState,
+        parent_flex_grid: bool,
+        known_siblings: Option<(u32, u32)>,
+        in_shadow_tree: bool,
+    ) {
+        if !self.index.has_pseudo_rules {
+            return;
+        }
+        let list_item = styles.pool.get(parent_style).display == DisplayMode::ListItem;
+        let pseudos = [
+            PseudoElement::Before,
+            PseudoElement::After,
+            PseudoElement::Marker,
+        ];
+        for (slot, pseudo) in pseudos.into_iter().enumerate() {
+            let require_content = slot != 2 || !list_item;
+            if slot != 2 && !self.index.pseudo_has_content[slot] {
+                continue;
+            }
+            self.resolve_pseudo_style(
+                node,
+                pseudo,
+                filter,
+                parent_style,
+                styles,
+                node_state,
+                require_content,
+                parent_flex_grid,
+                known_siblings,
+                in_shadow_tree,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_pseudo_style(
+        &mut self,
+        node: NodeId,
+        pseudo: PseudoElement,
+        filter: AncestorFilter,
+        parent_style: StyleId,
+        styles: &mut DocumentStyles,
+        node_state: ElementState,
+        require_content: bool,
+        parent_flex_grid: bool,
+        known_siblings: Option<(u32, u32)>,
+        in_shadow_tree: bool,
+    ) {
+        let slot = pseudo as usize;
+        let index = self.index;
+        let buckets = &index.pseudo_buckets[slot];
+        if buckets.is_empty() {
+            return;
+        }
+        self.cache.candidates.clear();
+        let query = BucketQuery {
+            dom: self.dom,
+            atoms: &index.atoms,
+            buckets,
+            node,
+            filter,
+            is_root: self
+                .dom
+                .parent(node)
+                .is_none_or(|p| !self.dom.is_element(p)),
+        };
+        gather_bucket_candidates(
+            &query,
+            &mut self.cache.candidates,
+            &mut self.cache.tag_buf,
+            &mut self.cache.seen_epoch,
+            &mut self.seen_gen,
+            None,
+            None,
+        );
+        // Most nodes have candidates but none that can generate a box, so rule that out before
+        // matching any selector.
+        let (doc_states, doc_bloom) = (self.doc_state_mask, self.doc_bloom);
+        let viable = self.cache.candidates.iter().any(|&idx| {
+            let has_content = index
+                .rule_meta
+                .get(idx as usize)
+                .is_some_and(|meta| meta.has_content_decl());
+            (!require_content || has_content)
+                && index.rule_filters.get(idx as usize).is_some_and(|filter| {
+                    (node_state.0 & filter.requires_state.0) == filter.requires_state.0
+                })
+                && index
+                    .rules
+                    .get(idx as usize)
+                    .is_some_and(|rule| rule_passes_presence_with(rule, doc_states, doc_bloom))
+        });
+        if !viable {
+            return;
+        }
+        self.match_rules::<true>(node, node_state, filter, require_content, in_shadow_tree);
+        if self.cache.matched.is_empty() {
+            return;
+        }
+        let pseudo_slot = pseudo as u8;
+        let seed = u64::from(parent_style.0).rotate_left(32)
+            ^ u64::from(pseudo_slot)
+            ^ (u64::from(parent_flex_grid) << 40);
+        let pseudo_hash = matched_hash(seed, &self.cache.matched);
+        let flags = match_flags(parent_flex_grid, false, pseudo_slot, in_shadow_tree);
+        let cacheable = !self.saw_sibling_value;
+        if cacheable {
+            let key = MatchKey {
+                hash: pseudo_hash,
+                extra: u64::from(pseudo_slot),
+                parent_style,
+                node,
+                flags,
+                matched: &self.cache.matched,
+            };
+            if let Some(style) = self.cache.pseudo.lookup(self.dom, &key) {
+                styles
+                    .pseudo_styles
+                    .insert((node.as_usize() as u32, pseudo), style);
+                return;
+            }
+        }
+        let Some(pseudo_id) = self.apply_matched::<true>(
+            node,
+            parent_style,
+            parent_flex_grid,
+            &mut styles.pool,
+            known_siblings,
+        ) else {
+            return;
+        };
+        styles
+            .pseudo_styles
+            .insert((node.as_usize() as u32, pseudo), pseudo_id);
+        if cacheable {
+            self.cache.pseudo.store(
+                MatchKey {
+                    hash: pseudo_hash,
+                    extra: u64::from(pseudo_slot),
+                    parent_style,
+                    node,
+                    flags,
+                    matched: &self.cache.matched,
+                },
+                pseudo_id,
+            );
+        }
+    }
 }
 
 type Candidates = Vec<u32>;
@@ -1695,6 +1959,7 @@ const WINNERS_CAP: usize = 512;
 /// Winner buffer capacity pre-reserved once per resolver for typical elements.
 const WINNERS_INITIAL_CAP: usize = 64;
 
+const PSEUDO_CACHE_SLOTS: usize = 128;
 const ARENA_CAP: usize = 32_768;
 const SIMPLE_AUTHOR_RULES: usize = 32;
 
@@ -1702,6 +1967,7 @@ struct CacheCaps {
     share: usize,
     equiv: usize,
     post: usize,
+    pseudo: usize,
 }
 
 fn sized(simple: bool, small: usize, large: usize) -> usize {
@@ -1725,7 +1991,7 @@ fn tier(node_count: usize, simple: bool, tiers: &[(usize, usize, usize)]) -> usi
     sized(simple, chosen.1, chosen.2)
 }
 
-fn cache_caps(node_count: usize, author_rules: usize) -> CacheCaps {
+fn cache_caps(node_count: usize, author_rules: usize, has_pseudo_rules: bool) -> CacheCaps {
     let simple = author_rules <= SIMPLE_AUTHOR_RULES;
     let share = tier(
         node_count,
@@ -1761,7 +2027,21 @@ fn cache_caps(node_count: usize, author_rules: usize) -> CacheCaps {
             (usize::MAX, 256, 2048),
         ],
     );
-    CacheCaps { share, equiv, post }
+    let pseudo = if !has_pseudo_rules {
+        0
+    } else if node_count < 256 {
+        32
+    } else if simple {
+        64
+    } else {
+        PSEUDO_CACHE_SLOTS
+    };
+    CacheCaps {
+        share,
+        equiv,
+        post,
+        pseudo,
+    }
 }
 
 fn matched_hash(seed: u64, matched: &[u32]) -> u64 {
@@ -1966,6 +2246,29 @@ fn inline_decls<'c>(
         cache.insert(style_text.to_owned(), decls);
     }
     (cache.get(style_text).map_or(&[], Vec::as_slice), false)
+}
+
+#[inline(never)]
+fn apply_shared_pseudos(styles: &mut DocumentStyles, node: NodeId, entry: &ShareEntry) {
+    if entry.before == NO_STYLE
+        && entry.after == NO_STYLE
+        && entry.marker == NO_STYLE
+        && styles.pseudo_styles.is_empty()
+    {
+        return;
+    }
+    let pseudos = [
+        (PseudoElement::Before, entry.before),
+        (PseudoElement::After, entry.after),
+        (PseudoElement::Marker, entry.marker),
+    ];
+    for (pseudo, style) in pseudos {
+        if style != NO_STYLE {
+            styles
+                .pseudo_styles
+                .insert((node.as_usize() as u32, pseudo), style);
+        }
+    }
 }
 
 fn simple_key(origin: Origin, important: bool, order: u32) -> CascadeKey {
@@ -3139,6 +3442,142 @@ mod tests {
     }
 
     #[test]
+    fn pseudo_element_before_style() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let btn = element(&mut dom, root, "div", &[("class", "btn")]);
+        let css = ".btn::before { content: \"hi\"; color: #ff0000; display: inline-block; }";
+        let styles = resolve(&dom, "", &[css]);
+        let before = styles
+            .pseudo_style_for(btn.as_usize(), PseudoElement::Before)
+            .unwrap();
+        let boxed = *styles.pool.get(before);
+        assert_eq!(boxed.display, DisplayMode::InlineBlock);
+        assert_eq!(color_of(&styles, btn), Rgba8::BLACK);
+        let color = styles
+            .pool
+            .color_rgba8(styles.pool.paint(boxed.paint).color);
+        assert_eq!(color, Rgba8::rgba(255, 0, 0, 255));
+        let rare = styles.pool.rare_layout(boxed.rare_layout);
+        assert_eq!(styles.pool.atom_text(rare.content), "\"hi\"");
+        assert_ne!(styles.style_for(btn.as_usize()), before);
+        assert!(styles
+            .pseudo_style_for(btn.as_usize(), PseudoElement::After)
+            .is_none());
+    }
+
+    #[test]
+    fn pseudo_gating_skips_rules_without_content() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let div = element(&mut dom, root, "div", &[]);
+        let styles = resolve(&dom, "", &["*, ::before, ::after { color: red; }"]);
+        assert!(styles.pseudo_styles.is_empty());
+        assert_eq!(color_of(&styles, div), Rgba8::rgba(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn pseudo_and_element_matching_agree() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let div = element(&mut dom, root, "div", &[("class", "x")]);
+        let css = ".x, .x::before { color: #ff0000; } .x::before { content: \"hi\"; }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, div), Rgba8::rgba(255, 0, 0, 255));
+        let before = styles
+            .pseudo_style_for(div.as_usize(), PseudoElement::Before)
+            .unwrap();
+        let boxed = *styles.pool.get(before);
+        assert_eq!(
+            styles
+                .pool
+                .color_rgba8(styles.pool.paint(boxed.paint).color),
+            Rgba8::rgba(255, 0, 0, 255)
+        );
+    }
+
+    #[test]
+    fn pseudo_element_rule_prunes_by_ancestor_mask() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let here = element(&mut dom, root, "div", &[("class", "here")]);
+        let p_here = element(&mut dom, here, "p", &[]);
+        let other = element(&mut dom, root, "div", &[("class", "other")]);
+        let p_other = element(&mut dom, other, "p", &[]);
+        let css = ".missing p::before { content: \"no\"; color: #ff0000; } \
+                   .here p::before { content: \"yes\"; color: #00ff00; }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(styles
+            .pseudo_style_for(p_other.as_usize(), PseudoElement::Before)
+            .is_none());
+        let before = styles
+            .pseudo_style_for(p_here.as_usize(), PseudoElement::Before)
+            .unwrap();
+        let boxed = *styles.pool.get(before);
+        assert_eq!(
+            styles
+                .pool
+                .color_rgba8(styles.pool.paint(boxed.paint).color),
+            Rgba8::rgba(0, 255, 0, 255)
+        );
+    }
+
+    #[test]
+    fn pseudo_without_content_is_dropped_after_the_shared_match() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let p = element(&mut dom, root, "p", &[]);
+        let styles = resolve(&dom, "", &["p { } p::before { color: #ff0000; }"]);
+        assert!(styles
+            .pseudo_style_for(p.as_usize(), PseudoElement::Before)
+            .is_none());
+        let styles = resolve(
+            &dom,
+            "",
+            &["p { } p::before { content: \"hi\"; color: #ff0000; }"],
+        );
+        let before = styles
+            .pseudo_style_for(p.as_usize(), PseudoElement::Before)
+            .unwrap();
+        let boxed = *styles.pool.get(before);
+        assert_eq!(
+            styles
+                .pool
+                .color_rgba8(styles.pool.paint(boxed.paint).color),
+            Rgba8::rgba(255, 0, 0, 255)
+        );
+    }
+
+    #[test]
+    fn post_and_pseudo_caches_do_not_alias() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "p", &[]);
+        let matched = [1u32];
+        let mut post = MatchTable::default();
+        post.prepare(4);
+        let mut pseudo = MatchTable::default();
+        pseudo.prepare(4);
+        let post_key = MatchKey {
+            hash: 9,
+            extra: 0,
+            parent_style: StyleId::INITIAL,
+            node,
+            flags: match_flags(false, false, 0, false),
+            matched: &matched,
+        };
+        post.store(post_key, StyleId(7));
+        assert_eq!(pseudo.lookup(&dom, &post_key), None);
+        let pseudo_key = MatchKey {
+            flags: match_flags(false, false, 1, false),
+            ..post_key
+        };
+        pseudo.store(pseudo_key, StyleId(8));
+        assert_eq!(post.lookup(&dom, &post_key), Some(StyleId(7)));
+        assert_eq!(pseudo.lookup(&dom, &pseudo_key), Some(StyleId(8)));
+    }
+
+    #[test]
     fn zero_hash_keys_miss_empty_caches() {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -3163,10 +3602,11 @@ mod tests {
             inline_hash: 0,
         };
         assert_eq!(share_slot(&key), 0);
-        assert_eq!(resolver.lookup_share(0, &key, node), u64::MAX);
+        let mut styles = DocumentStyles::default();
+        assert_eq!(resolver.lookup_share(0, &key, node, &mut styles), u64::MAX);
         let len = resolver.cache.share_cache.len();
         reset_cache_slots(&mut resolver.cache.share_cache, len, None);
-        assert_eq!(resolver.lookup_share(0, &key, node), u64::MAX);
+        assert_eq!(resolver.lookup_share(0, &key, node, &mut styles), u64::MAX);
         let first = resolver.equiv_for(node, &key, StyleId::INITIAL);
         let len = resolver.cache.equiv_cache.len();
         reset_cache_slots(&mut resolver.cache.equiv_cache, len, None);
@@ -3177,7 +3617,7 @@ mod tests {
             extra: 0,
             parent_style: StyleId::INITIAL,
             node,
-            flags: match_flags(false, false, false),
+            flags: match_flags(false, false, 0, false),
             matched,
         };
         for mut table in [MatchTable::default(), MatchTable::default()] {
@@ -3481,6 +3921,26 @@ mod tests {
     }
 
     #[test]
+    fn pseudo_element_keeps_source_order_with_repeated_class_tokens() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(&mut dom, root, "div", &[("class", "x btn x btn")]);
+        let css = ".btn::before { content: \"a\"; color: #ff0000; } \
+                   .x::before { content: \"b\"; color: #00ff00; }";
+        let styles = resolve(&dom, "", &[css]);
+        let before = styles
+            .pseudo_style_for(el.as_usize(), PseudoElement::Before)
+            .unwrap();
+        let boxed = *styles.pool.get(before);
+        let color = styles
+            .pool
+            .color_rgba8(styles.pool.paint(boxed.paint).color);
+        assert_eq!(color, Rgba8::rgba(0, 255, 0, 255));
+        let rare = styles.pool.rare_layout(boxed.rare_layout);
+        assert_eq!(styles.pool.atom_text(rare.content), "\"b\"");
+    }
+
+    #[test]
     fn ancestors_named_inside_lists_keep_look_alike_elements_apart() {
         let red = Rgba8::rgba(255, 0, 0, 255);
         for (selector, in_a, in_c) in [
@@ -3551,7 +4011,8 @@ mod tests {
             "td",
             &[("style", "--pad: 3px; margin-top: 2px; margin-top: 5px")],
         );
-        let css = "td { color: rgb(9, 8, 7); color: rgb(6, 5, 4); }";
+        let css = "td { color: rgb(9, 8, 7); color: rgb(6, 5, 4); } \
+                   td::before { content: \"a\"; color: rgb(1, 1, 1); color: rgb(2, 2, 2); }";
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(color_of(&styles, cell), Rgba8::rgba(6, 5, 4, 255));
         assert_eq!(computed(&styles, cell).margin[0], LengthPctAuto::Px(5.0));
@@ -3559,6 +4020,14 @@ mod tests {
         let pad = pool.lookup_atom("--pad").expect("pad atom");
         let custom = computed(&styles, cell).custom_props;
         assert_eq!(pool.get_custom_prop(custom, pad), Some("3px"));
+        let before = styles
+            .pseudo_style_for(cell.as_usize(), PseudoElement::Before)
+            .expect("before style");
+        let boxed = *styles.pool.get(before);
+        let before_color = styles
+            .pool
+            .color_rgba8(styles.pool.paint(boxed.paint).color);
+        assert_eq!(before_color, Rgba8::rgba(2, 2, 2, 255));
     }
 
     #[test]
@@ -3857,6 +4326,16 @@ mod tests {
                     ("div", &[("class", "x")]),
                     ("div", &[("class", "b")]),
                 ],
+                red,
+            ),
+            (
+                "div { .x& { color: red } }",
+                &[("div", &[("class", "x")])],
+                red,
+            ),
+            (
+                ".a::before, .b { & .c { color: red } }",
+                &[("div", &[("class", "b")]), ("span", &[("class", "c")])],
                 red,
             ),
             (
@@ -4208,17 +4687,23 @@ mod tests {
             .set_attr(view.shadow_child, "style", "height: 33px");
         let css = ".secret { width: 200px } .host { color: rgb(1, 2, 3) } \
                    [data-token^=\"a\"] { margin-left: 12px } * { padding-left: 9px } \
-                   :host { width: 77px }";
+                   .secret::before { content: \"x\" } :host { width: 77px }";
         let styles = resolve_shadow(&view, "span { width: 11px }", &[css]);
         let (light, shadow) = (view.light_child, view.shadow_child);
         assert_eq!(computed(&styles, light).width, LengthPctAuto::Px(200.0));
         assert_eq!(computed(&styles, light).margin[3], LengthPctAuto::Px(12.0));
         assert_eq!(computed(&styles, light).padding[3], LengthPct::Px(9.0));
+        assert!(styles
+            .pseudo_style_for(light.as_usize(), PseudoElement::Before)
+            .is_some());
         assert_eq!(computed(&styles, shadow).width, LengthPctAuto::Px(11.0));
         assert_ne!(computed(&styles, shadow).margin[3], LengthPctAuto::Px(12.0));
         assert_ne!(computed(&styles, shadow).padding[3], LengthPct::Px(9.0));
         assert_eq!(computed(&styles, shadow).height, LengthPctAuto::Px(33.0));
         assert_eq!(color_of(&styles, shadow), Rgba8::rgba(1, 2, 3, 255));
+        assert!(styles
+            .pseudo_style_for(shadow.as_usize(), PseudoElement::Before)
+            .is_none());
         assert_eq!(computed(&styles, view.host).width, LengthPctAuto::Auto);
     }
 

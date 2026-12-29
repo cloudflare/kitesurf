@@ -5,7 +5,7 @@
 use super::*;
 use crate::limits::StyleLimits;
 use super::matcher::ops_refer_to_scope;
-use crate::properties::{packed_find_ci, packed_values};
+use crate::properties::{packed_find_ci, packed_names, packed_values};
 use SelectorParseError::*;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ struct ParsedSelector {
     /// Ops in source order; `finish_selector` puts them in match order.
     ops: Vec<SelectorOp>,
     specificity: Specificity,
+    pseudo_element: Option<PseudoElement>,
 }
 
 impl ParsedSelector {
@@ -25,6 +26,7 @@ impl ParsedSelector {
         Self {
             ops: Vec::new(),
             specificity: Specificity::ZERO,
+            pseudo_element: None,
         }
     }
 }
@@ -37,6 +39,7 @@ struct Parser<'a> {
     depth: u16,
     in_has: bool,
     strict_nested: bool,
+    allow_pseudo_element: bool,
     nesting: Option<&'a NestingParent>,
     nesting_leading: bool,
 }
@@ -47,6 +50,7 @@ struct ListFlags {
     strict_nested: bool,
     relative: bool,
     in_has: bool,
+    allow_pseudo_element: bool,
     nesting_leading: bool,
 }
 
@@ -57,6 +61,7 @@ impl ListFlags {
             strict_nested: false,
             relative: false,
             in_has: false,
+            allow_pseudo_element: true,
             nesting_leading: false,
         }
     }
@@ -67,6 +72,7 @@ impl ListFlags {
             strict_nested: false,
             relative: false,
             in_has,
+            allow_pseudo_element: false,
             nesting_leading: false,
         }
     }
@@ -77,6 +83,7 @@ impl ListFlags {
             strict_nested: false,
             relative: true,
             in_has: true,
+            allow_pseudo_element: false,
             nesting_leading: false,
         }
     }
@@ -263,8 +270,17 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedSelect
     let raw = scan_simple_ident(compound, local)?;
     let mut buffer = [0u8; PSEUDO_NAME_MAX];
     let name = lower_pseudo_name(raw, &mut buffer);
-    if double {
-        return None;
+    let element = packed_find_ci(
+        SIMPLE_PSEUDO_ELEMENT_NAMES,
+        &SIMPLE_PSEUDO_ELEMENT_OFFSETS,
+        &SIMPLE_PSEUDO_ELEMENT_LENS,
+        name,
+    )
+    .and_then(|index| SIMPLE_PSEUDO_ELEMENT_VALUES.get(index).copied());
+    if double || element.is_some() {
+        out.pseudo_element = Some(element?);
+        out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
+        return Some(());
     }
     let pseudo = lookup_simple_pseudo(name)?;
     if !is_fast_pseudo(&pseudo) {
@@ -321,6 +337,7 @@ fn finish_selector(parsed: ParsedSelector, nesting: Option<&NestingParent>) -> C
     let ParsedSelector {
         mut ops,
         specificity,
+        pseudo_element,
     } = parsed;
     into_match_order(&mut ops);
     let mut walk = Walk::new(nesting);
@@ -335,6 +352,7 @@ fn finish_selector(parsed: ParsedSelector, nesting: Option<&NestingParent>) -> C
         rightmost_op: summary.rightmost_index,
         ops,
         specificity,
+        pseudo_element,
         required_states: summary.states,
         doc_bloom_mask: summary.bloom,
         flags: walk.flags,
@@ -363,6 +381,9 @@ fn try_parse_simple_complex(
         pos = skip_ascii_ws(bytes, pos);
         if pos == bytes.len() {
             break;
+        }
+        if parsed.pseudo_element.is_some() {
+            return None;
         }
         let comb = if bytes.get(pos) == Some(&b'>') {
             pos = skip_ascii_ws(bytes, pos + 1);
@@ -426,6 +447,7 @@ fn parse_list_into(
             depth,
             in_has: flags.in_has,
             strict_nested: flags.strict_nested,
+            allow_pseudo_element: flags.allow_pseudo_element,
             nesting,
             nesting_leading: flags.nesting_leading,
         };
@@ -768,8 +790,9 @@ impl<'a> Parser<'a> {
     fn parse_compound(&mut self, out: &mut ParsedSelector) -> R<()> {
         let mut start = true;
         while let Some(byte) = self.peek() {
+            let pseudo = out.pseudo_element.is_some();
             match byte {
-                b'#' | b'.' => {
+                b'#' | b'.' if !pseudo => {
                     self.pos += 1;
                     let name = self.parse_ident()?;
                     let (op, spec) = match byte {
@@ -778,7 +801,7 @@ impl<'a> Parser<'a> {
                     };
                     self.push_op(out, op, spec)?;
                 }
-                b'[' => {
+                b'[' if !pseudo => {
                     let attr = self.parse_attr()?;
                     self.push_op(
                         out,
@@ -788,7 +811,7 @@ impl<'a> Parser<'a> {
                 }
                 b':' => self.parse_pseudo(out)?,
                 b'*' | b'|' if start => self.parse_type(out)?,
-                b'&' => {
+                b'&' if !pseudo => {
                     let Some(parent) = self.nesting else {
                         break;
                     };
@@ -818,11 +841,59 @@ impl<'a> Parser<'a> {
         let ident = self.parse_ident_cow()?;
         let mut buffer = [0u8; PSEUDO_NAME_MAX];
         let name = lower_pseudo_name(&ident, &mut buffer);
-        if double {
-            return Err(UnknownPseudoElement);
+        if double
+            || packed_find_ci(
+                LEGACY_PSEUDO_ELEMENT_NAMES,
+                &LEGACY_PSEUDO_ELEMENT_OFFSETS,
+                &LEGACY_PSEUDO_ELEMENT_LENS,
+                name,
+            )
+            .is_some()
+        {
+            if !self.allow_pseudo_element {
+                return Err(UnexpectedToken);
+            }
+            if out.pseudo_element.is_some() && out.pseudo_element != Some(PseudoElement::Slotted) {
+                return Err(UnexpectedToken);
+            }
+            return self.parse_pseudo_element(name, out);
         }
         let (op, spec) = self.parse_pseudo_class(name)?;
         self.push_op(out, op, spec)?;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_pseudo_element(&mut self, name: &str, out: &mut ParsedSelector) -> R<()> {
+        if crate::ascii::eq_ci(name, "part") {
+            let part = self.take_paren()?.trim_ascii().to_owned();
+            if part.is_empty() {
+                return Err(UnexpectedToken);
+            }
+            self.push_op(
+                out,
+                SelectorOp::Part(part.into()),
+                Specificity::new(0, 0, 1),
+            )?;
+            out.pseudo_element = Some(PseudoElement::Part);
+            return Ok(());
+        }
+        let Some((element, functional)) = find_pseudo_element(name) else {
+            return Err(UnknownPseudoElement);
+        };
+        if functional {
+            if self.take_paren()?.trim_ascii().is_empty() {
+                return Err(UnexpectedToken);
+            }
+        } else if self.peek() == Some(b'(') {
+            return Err(UnknownPseudoElement);
+        }
+        // A part of a slotted element stays slotted, which matches nothing.
+        if out.pseudo_element != Some(PseudoElement::Slotted) {
+            out.pseudo_element = Some(element);
+        }
+        out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
         Ok(())
     }
 
@@ -1057,7 +1128,8 @@ impl<'a> Parser<'a> {
         loop {
             let start = parsed.ops.len();
             self.parse_compound(&mut parsed)?;
-            if parsed.ops.len() == start {
+            let has_pseudo_element = parsed.pseudo_element.is_some();
+            if parsed.ops.len() == start && !has_pseudo_element {
                 return Err(UnexpectedToken);
             }
             let had_ws = self.skip_ws();
@@ -1073,6 +1145,9 @@ impl<'a> Parser<'a> {
                     None => return Err(UnexpectedToken),
                 },
             };
+            if has_pseudo_element {
+                return Err(UnexpectedToken);
+            }
             self.pos += usize::from(explicit.is_some());
             parsed.ops.push(SelectorOp::Combinator(comb));
             self.skip_ws();
@@ -1133,6 +1208,75 @@ fn combinator_for(byte: u8) -> Option<Combinator> {
         .iter()
         .find(|(key, _)| *key == byte)
         .map(|&(_, comb)| comb)
+}
+
+packed_names!(
+    PSEUDO_ELEMENT_NAMES, PSEUDO_ELEMENT_OFFSETS, PSEUDO_ELEMENT_LENS;
+    "before", "after", "marker", "first-line", "first-letter", "placeholder",
+    "selection", "backdrop", "file-selector-button", "cue", "details-content",
+    "target-text", "search-text", "grammar-error", "spelling-error",
+    "view-transition", "checkmark", "picker-icon", "slotted", "highlight",
+    "view-transition-group", "view-transition-image-pair", "view-transition-old",
+    "view-transition-new",
+);
+
+const PSEUDO_ELEMENT_VALUES: [PseudoElement; PSEUDO_ELEMENT_LENS.len()] = [
+    PseudoElement::Before,
+    PseudoElement::After,
+    PseudoElement::Marker,
+    PseudoElement::FirstLine,
+    PseudoElement::FirstLetter,
+    PseudoElement::Placeholder,
+    PseudoElement::Selection,
+    PseudoElement::Backdrop,
+    PseudoElement::FileSelectorButton,
+    PseudoElement::Cue,
+    PseudoElement::DetailsContent,
+    PseudoElement::TargetText,
+    PseudoElement::SearchText,
+    PseudoElement::GrammarError,
+    PseudoElement::SpellingError,
+    PseudoElement::ViewTransition,
+    PseudoElement::Checkmark,
+    PseudoElement::PickerIcon,
+    PseudoElement::Slotted,
+    PseudoElement::Highlight,
+    PseudoElement::ViewTransition,
+    PseudoElement::ViewTransition,
+    PseudoElement::ViewTransition,
+    PseudoElement::ViewTransition,
+];
+
+const PSEUDO_ELEMENT_FUNCTIONAL: [bool; PSEUDO_ELEMENT_LENS.len()] = [
+    false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, true, true, true, true, true, true,
+];
+
+packed_names!(
+    LEGACY_PSEUDO_ELEMENT_NAMES, LEGACY_PSEUDO_ELEMENT_OFFSETS, LEGACY_PSEUDO_ELEMENT_LENS;
+    "before", "after", "first-line", "first-letter",
+);
+
+packed_values!(
+    SIMPLE_PSEUDO_ELEMENT_NAMES,
+    SIMPLE_PSEUDO_ELEMENT_OFFSETS,
+    SIMPLE_PSEUDO_ELEMENT_LENS,
+    SIMPLE_PSEUDO_ELEMENT_VALUES: PseudoElement;
+    "before" => PseudoElement::Before,
+    "after" => PseudoElement::After,
+);
+
+fn find_pseudo_element(name: &str) -> Option<(PseudoElement, bool)> {
+    let index = packed_find_ci(
+        PSEUDO_ELEMENT_NAMES,
+        &PSEUDO_ELEMENT_OFFSETS,
+        &PSEUDO_ELEMENT_LENS,
+        name,
+    )?;
+    Some((
+        *PSEUDO_ELEMENT_VALUES.get(index)?,
+        *PSEUDO_ELEMENT_FUNCTIONAL.get(index)?,
+    ))
 }
 
 packed_values!(
@@ -1250,6 +1394,16 @@ pub(super) fn simple_pseudo_state(name: &str) -> Option<ElementState> {
         PseudoClass::State(state) => Some(state),
         _ => None,
     }
+}
+
+pub(super) fn is_supported_pseudo_element(name: &str) -> bool {
+    matches!(
+        find_pseudo_element(name),
+        Some((
+            PseudoElement::Before | PseudoElement::After | PseudoElement::Marker,
+            _
+        ))
+    )
 }
 
 fn max_specificity(list: &[CompiledSelector]) -> Specificity {
@@ -1531,7 +1685,12 @@ impl NestingParent {
         outer: Option<&NestingParent>,
     ) -> Self {
         let rule_list = Arc::new(IsList::new(selectors.into_boxed_slice()));
-        let list = Arc::clone(&rule_list);
+        let list = if rule_list.iter().any(|s| s.pseudo_element.is_some()) {
+            let elements = rule_list.iter().filter(|s| s.pseudo_element.is_none());
+            Arc::new(IsList::new(elements.cloned().collect()))
+        } else {
+            Arc::clone(&rule_list)
+        };
         let specificity = max_specificity(&list);
         let mut flags = SelectorFeatureFlags::default();
         let mut chains = 0u32;
@@ -1841,6 +2000,7 @@ mod tests {
         strict_nested: false,
         relative: false,
         in_has: false,
+        allow_pseudo_element: true,
         nesting_leading: false,
     };
 
@@ -2041,6 +2201,8 @@ mod tests {
         for input in [
             "div:hover",
             ".btn:focus-visible",
+            ".a::before",
+            ".a:after",
             "li:first-child",
             "input:disabled",
             ".x:visited",
@@ -2064,11 +2226,32 @@ mod tests {
     }
 
     #[test]
+    fn simple_selector_fast_path_rejects_pseudo_element_before_combinator() {
+        for input in [
+            ".a::after b",
+            ".a::after > b",
+            ".a::before > b",
+            ".a::after>b",
+        ] {
+            assert!(fast_selector_list(input).is_none(), "{input}");
+        }
+        for input in [".a > .b::after", ".a::after", "div::before"] {
+            assert!(fast_selector_list(input).is_some(), "{input}");
+        }
+    }
+
+    #[test]
     fn pseudo_names_match_case_insensitively_and_unescaped() {
         let pairs = [
             (":HOVER", ":hover"),
             (":First-Child", ":first-child"),
+            ("::BEFORE", "::before"),
             (":ho\\76 er", ":hover"),
+            ("::FILE-SELECTOR-BUTTON", "::file-selector-button"),
+            (
+                "::VIEW-TRANSITION-IMAGE-PAIR(div)",
+                "::view-transition-image-pair(div)",
+            ),
         ];
         for (upper, lower) in pairs {
             assert_eq!(parse_one(upper), parse_one(lower), "{upper}");
@@ -2078,7 +2261,10 @@ mod tests {
     #[test]
     fn pseudo_names_over_the_buffer_stay_unknown() {
         let limits = StyleLimits::default();
-        let cases = [(":view-transition-image-pairx", UnknownPseudoClass)];
+        let cases = [
+            ("::view-transition-image-pairx(div)", UnknownPseudoElement),
+            (":view-transition-image-pairx", UnknownPseudoClass),
+        ];
         for (input, expected) in cases {
             let parsed = parse_list(input, &limits, 0, TOP, &NamespaceMap::default(), None);
             assert_eq!(parsed.unwrap_err(), expected, "{input}");
@@ -2101,6 +2287,25 @@ mod tests {
     }
 
     #[test]
+    fn pseudo_elements_are_rejected_inside_functional_pseudos() {
+        let inside = parse_one("div:is(::before)");
+        let SelectorOp::Is(branches) = &inside.ops[1] else {
+            panic!("expected :is()");
+        };
+        assert!(branches.is_empty());
+        for bad in [
+            "div:not(::before)",
+            "div:has(::before)",
+            ":nth-child(1 of ::before)",
+        ] {
+            assert!(
+                parse_selector_list(bad, &StyleLimits::default()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn backslash_newline_is_not_an_ident_escape() {
         let limits = StyleLimits::default();
         assert!(parse_selector_list(".a\\\nb", &limits).is_err());
@@ -2110,10 +2315,10 @@ mod tests {
     #[test]
     fn compounds_keep_type_first_and_pseudo_element_last() {
         let limits = StyleLimits::default();
-        for bad in [".a*, .b", "[a]div"] {
+        for bad in [".a*, .b", "[a]div", "div::before.b", "div::before::after"] {
             assert!(parse_selector_list(bad, &limits).is_err(), "{bad}");
         }
-        for good in ["div.a", ".a.b"] {
+        for good in ["div.a", ".a.b", "div::before", "div::before:hover"] {
             assert!(parse_selector_list(good, &limits).is_ok(), "{good}");
         }
     }
@@ -2487,6 +2692,7 @@ mod tests {
         ":where(#main) .box",
         ":is(#main, .box) p",
         ":not(#main)",
+        "div::before",
         "#main",
         ".box",
         "[data-x]",
@@ -2539,6 +2745,24 @@ mod tests {
         "#main.box[data-x] p:hover:first-child",
         "div:has(.x)",
         "#a.c[data-x]:is(.d, #e[data-y]):not(:has(.f)):nth-child(1 of .g)",
+        ".a::after *",
+        ".a::before > b",
+        ".a::after + b",
+        ".a::after b",
+        ".a > .b::after",
+        ".a::after",
+        "::slotted(x)::before",
+        "::before:hover",
+        ":is(.a::after *, .b)",
+        "*, ::after, ::before, ::backdrop, ::file-selector-button",
+        "::details-content",
+        "::grammar-error",
+        "::view-transition",
+        "::view-transition-group(root)",
+        "::checkmark",
+        "::slotted(span)",
+        "::highlight(match)",
+        "::PART(foo)",
         ":has(> .first)",
         ":has(+ .y)",
         ":has(.deep)",
@@ -2582,10 +2806,14 @@ mod tests {
         "[data-v*=ab]",
         "[data-v*=aab]",
         "[data-v*=abab-xy]",
+        "::after ~ .a",
+        "::bogus",
+        "::bogus(x)",
         ":where(.a > .b)",
         ":is(.a .x, .c .x)",
         "a.b.c",
         "div:bogus",
+        ".a::after *, .b",
         "html",
         "body",
         "p",
@@ -2710,8 +2938,9 @@ mod tests {
     #[test]
     fn comments_are_allowed_between_pseudo_tokens() {
         let limits = StyleLimits::default();
-        let ok = ":/**/last-child";
-        assert!(parse_selector_list(ok, &limits).is_ok(), "{ok}");
+        for ok in [":/**/last-child", "::/**/before", ":/**/:before"] {
+            assert!(parse_selector_list(ok, &limits).is_ok(), "{ok}");
+        }
         for bad in ["./**/a", ": /**/last-child"] {
             assert!(parse_selector_list(bad, &limits).is_err(), "{bad}");
         }

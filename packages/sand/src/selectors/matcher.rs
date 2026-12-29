@@ -218,7 +218,10 @@ fn matches_selector_ready<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
-    dom.is_element(node) && match_ops_element(dom, node, &sel.ops, ctx, cache)
+    // `::slotted(arg)` is parsed without matching its argument, so it must match nothing.
+    sel.pseudo_element != Some(PseudoElement::Slotted)
+        && dom.is_element(node)
+        && match_ops_element(dom, node, &sel.ops, ctx, cache)
 }
 
 pub fn matches_selector_list<D: DomView>(
@@ -540,6 +543,7 @@ fn match_op<D: DomView>(
         SelectorOp::Attr(attr) => match_attr(dom, node, attr),
         SelectorOp::Pseudo(PseudoClass::State(state)) => state_matches(dom, node, *state),
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx, cache),
+        SelectorOp::Part(part) => match_part(dom, node, part),
         SelectorOp::Is(list) => return match_is(dom, node, list, ctx, cache),
         SelectorOp::Not(list) => match_not(dom, node, list, ctx, cache),
         SelectorOp::Has(list) => match_has(dom, node, list, ctx, cache),
@@ -646,6 +650,30 @@ fn eq_ascii_icase(a: &str, b: &str) -> bool {
 #[inline(never)]
 fn eq_ascii_icase_slow(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
+}
+
+/// Cold: `::part()` selectors are rare, so the part scan stays out of `match_op`.
+#[cold]
+#[inline(never)]
+fn match_part<D: DomView>(dom: &D, node: NodeId, part: &str) -> bool {
+    dom.has_part(node, part) && in_shadow_tree(dom, node)
+}
+
+/// A part is exposed only when its element sits in a shadow tree, not the document tree.
+fn in_shadow_tree<D: DomView>(dom: &D, node: NodeId) -> bool {
+    if !dom.has_shadow_roots() {
+        return false;
+    }
+    let mut current = node;
+    loop {
+        let Some(parent) = dom.parent(current) else {
+            return current != dom.root();
+        };
+        if !dom.is_element(parent) {
+            return parent != dom.root();
+        }
+        current = parent;
+    }
 }
 
 /// `:is()`/`:where()` stay out of `match_op` so its hot arms keep a small frame.
@@ -1625,16 +1653,21 @@ mod tests {
         dom.append_child(dom.root(), outer);
         let note = dom.create_element("p");
         dom.set_attr(note, "class", "note");
+        dom.set_attr(note, "part", "label value");
         dom.append_child(outer, note);
+        let inner = dom.create_element("em");
+        dom.append_child(note, inner);
         let ctx = Ctx::default();
         let check = |node, input| matches_selector(&dom, node, &parse(input), &ctx);
         assert!(check(note, ".wrap > .note") && check(note, ".wrap .note"));
         assert!(check(note, "p.note") && check(note, "#main > .note"));
-        assert!(check(outer, "div#main"));
-        assert!(check(outer, ".wrap:has(> .note)"));
+        assert!(!check(note, "p::part(label)") && check(outer, "div#main"));
+        assert!(check(outer, ".wrap:has(> .note)") && check(note, "p::after"));
+        assert!(check(note, "div > p::after") && !check(inner, "p::after"));
         assert!(!check(note, ".wrap > .miss") && !check(note, "#mains > .note"));
+        assert!(!check(note, "p::part(miss)") && !check(note, "div::part(label)"));
         assert!(!check(outer, ".wrap:has(> .miss)") && !check(outer, "div#mains"));
-        assert!(!check(note, "p + .note"));
+        assert!(!check(note, "span::after") && !check(note, "p + .note"));
     }
 
     fn chain_under(dom: &mut TestDom, parent: NodeId, depth: usize, class: &str) -> NodeId {
@@ -1942,7 +1975,13 @@ mod tests {
         let host = element(&mut inner, outer, "x-host", &[]);
         let shadow_child = inner.create_element("span");
         inner.set_attr(shadow_child, "class", "secret");
-        let light_span = element(&mut inner, outer, "span", &[("class", "secret")]);
+        inner.set_attr(shadow_child, "part", "p");
+        let light_span = element(
+            &mut inner,
+            outer,
+            "span",
+            &[("class", "secret"), ("part", "p")],
+        );
         let view = ShadowView {
             shadow_child: Some((shadow_child, host)),
             has_shadow_roots: true,
@@ -1952,6 +1991,8 @@ mod tests {
         assert!(!matches_with(&view, shadow_child, ".outer .secret"));
         assert!(!matches_with(&view, host, ":host-context(.outer)"));
         assert!(!matches_with(&view, light_span, ":host-context(.outer)"));
+        assert!(!matches_with(&view, light_span, "span::part(p)"));
+        assert!(matches_with(&view, shadow_child, "span::part(p)"));
         assert!(matches_with(&view, light_span, ".outer > .secret"));
     }
 
@@ -2153,6 +2194,18 @@ mod tests {
             c2 <= c1 * 2 + 64,
             "quadratic scoped nth-of: 100 -> {c1}, 200 -> {c2}"
         );
+    }
+
+    #[test]
+    fn slotted_selector_matches_nothing() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let a = element(&mut dom, root, "span", &[("class", "a")]);
+        let b = element(&mut dom, root, "span", &[("class", "b")]);
+        assert!(!matches_with(&dom, a, "::slotted(.a)"));
+        assert!(!matches_with(&dom, b, "::slotted(.a)"));
+        assert!(!matches_with(&dom, b, "::slotted(.a)::before"));
+        assert!(matches_with(&dom, a, "span.a") && !matches_with(&dom, b, "span.a"));
     }
 
     #[test]

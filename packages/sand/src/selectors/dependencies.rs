@@ -20,6 +20,8 @@ pub(crate) enum Dependency<'a> {
     Lang,
     /// `:dir()` reads `dir`, `value` and `type`.
     Dir,
+    /// `::part()` reads the `part` attribute.
+    Part,
     State(ElementState),
     /// Position among siblings (`:first-child`, `:nth-child()`, of-type variants).
     SiblingPosition,
@@ -46,6 +48,7 @@ pub(crate) fn visit_op_dependencies<'a>(
         SelectorOp::Id(id) => visit(Dependency::Id(id)),
         SelectorOp::Class(class) => visit(Dependency::Class(class)),
         SelectorOp::Attr(attr) => visit(Dependency::Attr(attr)),
+        SelectorOp::Part(_) => visit(Dependency::Part),
         SelectorOp::Is(list) => visit(Dependency::Nested(list)),
         SelectorOp::Not(list) => visit(Dependency::Nested(list)),
         SelectorOp::Has(list) => {

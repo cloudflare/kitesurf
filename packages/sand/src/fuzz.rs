@@ -12,7 +12,9 @@ use crate::computed::{
 };
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, ElementState, NodeId, TestDom};
 use crate::limits::{SandConfig, StyleLimits};
-use crate::selectors::{matches_selector, parse_selector_list, AncestorFilter, MatchContext};
+use crate::selectors::{
+    matches_selector, parse_selector_list, AncestorFilter, MatchContext, PseudoElement,
+};
 use crate::syntax::{parse_declaration_list, parse_stylesheet};
 use crate::values::{eval_calc, substitute_vars, EvalContext, ResolvedLengthPct, VarError};
 
@@ -412,6 +414,30 @@ fn assert_styles_equal(
             &context,
         );
     }
+    let mut keys: Vec<(u32, PseudoElement)> = styles.pseudo_styles.keys().copied().collect();
+    for key in fresh.pseudo_styles.keys() {
+        if !styles.pseudo_styles.contains_key(key) {
+            keys.push(*key);
+        }
+    }
+    for key in keys {
+        let context = format!("node {} {:?}", key.0, key.1);
+        match (
+            styles.pseudo_styles.get(&key).copied(),
+            fresh.pseudo_styles.get(&key).copied(),
+        ) {
+            (Some(left), Some(right)) => assert_style_equal(
+                &styles.pool,
+                left,
+                &fresh.pool,
+                right,
+                custom_names,
+                &context,
+            ),
+            (None, None) => {}
+            _ => panic!("{context} pseudo presence differs"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +529,31 @@ mod tests {
         assert!(
             rejected,
             "restyle oracle accepted styles with different custom properties"
+        );
+        let p1 = resolve_document(
+            &dom,
+            &media,
+            &fonts,
+            &cfg,
+            &["div::before { content: \"a\"; }"],
+        );
+        let p2 = resolve_document(
+            &dom,
+            &media,
+            &fonts,
+            &cfg,
+            &["div::before { content: \"b\"; }"],
+        );
+        assert!(p1
+            .pseudo_style_for(div.as_usize(), PseudoElement::Before)
+            .is_some());
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_styles_equal(&dom, &p1, &p2, &names)
+        }))
+        .is_err();
+        assert!(
+            rejected,
+            "restyle oracle accepted styles with different pseudo-element styles"
         );
     }
 }

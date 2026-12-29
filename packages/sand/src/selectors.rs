@@ -68,6 +68,31 @@ impl Specificity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PseudoElement {
+    Before,
+    After,
+    Marker,
+    FirstLine,
+    FirstLetter,
+    Placeholder,
+    Selection,
+    Backdrop,
+    Slotted,
+    Part,
+    FileSelectorButton,
+    Cue,
+    DetailsContent,
+    TargetText,
+    SearchText,
+    GrammarError,
+    SpellingError,
+    ViewTransition,
+    Highlight,
+    Checkmark,
+    PickerIcon,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RightmostKey {
     Id(String),
@@ -832,6 +857,7 @@ pub enum SelectorOp {
     Class(Box<str>),
     Attr(Box<AttrSelector>),
     Pseudo(PseudoClass),
+    Part(Box<str>),
     Is(Arc<IsList>),
     Not(Box<[CompiledSelector]>),
     Has(Box<[CompiledSelector]>),
@@ -848,7 +874,8 @@ impl PartialEq for SelectorOp {
                 a == b && an == bn
             }
             (SelectorOp::Id(a), SelectorOp::Id(b))
-            | (SelectorOp::Class(a), SelectorOp::Class(b)) => a == b,
+            | (SelectorOp::Class(a), SelectorOp::Class(b))
+            | (SelectorOp::Part(a), SelectorOp::Part(b)) => a == b,
             (SelectorOp::Attr(a), SelectorOp::Attr(b)) => a == b,
             (SelectorOp::Pseudo(a), SelectorOp::Pseudo(b)) => a == b,
             (SelectorOp::Is(a), SelectorOp::Is(b)) => Arc::ptr_eq(a, b) || a == b,
@@ -874,6 +901,7 @@ pub struct CompiledSelector {
     // Index into ops of the winning rightmost key, or u32::MAX for universal.
     rightmost_op: u32,
     pub required_states: ElementState,
+    pub pseudo_element: Option<PseudoElement>,
 }
 
 impl CompiledSelector {
