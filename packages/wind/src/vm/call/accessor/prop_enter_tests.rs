@@ -888,3 +888,112 @@ fn push_closure_fast_natives_and_function_call_apply() {
 true|false|109|22|8|9|TypeError"
     );
 }
+
+#[test]
+fn proxy_get_set_unusual_packing_and_in_loop_dispatch() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            var target = { a: 1, b: 2 };
+            var proxy = new Proxy(target, {
+                get(t, k) {
+                    if (k === "m") return function(x) { return t.a + x };
+                    return t[k] + 10;
+                },
+                set(t, k, v) { t[k] = v; return true; },
+            });
+            var acc = {
+                get a() { return this.v + 100 },
+                set a(x) { this.v = x + 1000 },
+            };
+            Object.defineProperty(Array.prototype, "a", {
+                configurable: true,
+                get: Object.getOwnPropertyDescriptor(acc, "a").get,
+                set: Object.getOwnPropertyDescriptor(acc, "a").set,
+            });
+            var plain = Object.create(acc);
+            plain.v = 1;
+            var arr = [];
+            arr.v = 2;
+            function readMix(o) { return o.a }
+            function writeMix(o, v) { o.a = v; return o.a }
+            var wide = eval('(o, i) => { let ' + Array.from({ length: 270 },
+                (_, i) => 'v' + i + ' = ' + i).join()
+                + '; let s = o.a + v1 + v269; o.a = i + 50;'
+                + ' s += o.a + o.m(i) + v0 + v268; return s }');
+            function run(n) {
+                const out = [];
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    sum += proxy.a;
+                    proxy.a = i;
+                    sum += proxy.m(i);
+                }
+                out.push(String(sum));
+                out.push(String(readMix(plain)));
+                out.push(String(writeMix(plain, 7)));
+                out.push(String(readMix(arr)));
+                out.push(String(writeMix(arr, 8)));
+                out.push(String(readMix(proxy)));
+                out.push(String(writeMix(proxy, 9)));
+                out.push(String(wide(proxy, 4)));
+                return out.join("|");
+            }
+            for (let i = 0; i < 6; i++) {
+                readMix(plain); readMix(arr); readMix(proxy);
+                writeMix(plain, i); writeMix(arr, i); writeMix(proxy, i);
+            }
+            wide(proxy, 3);
+            run(3);
+            plain.v = 1;
+            arr.v = 2;
+            target.a = 1;
+            "#,
+        )
+        .expect("setup");
+    let nested = total(Event::NestedRun);
+    let result = engine
+        .eval_script("try { run(10) } finally { delete Array.prototype.a }")
+        .expect("loop");
+    assert_eq!(result, "227|101|1107|102|1108|19|19|679");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+}
+
+#[test]
+fn non_ordinary_proto_accessors_and_proxy_at_plain_site() {
+    let source = r#"(() => {
+        const plain = { tag: 10 }, rdP = (o) => o.tag, wrP = (o, v) => { o.tag = v };
+        for (let i = 0; i < 6; i++) { wrP(plain, 10 + i); rdP(plain); }
+        let pw = 0;
+        const px = new Proxy({ tag: 100 }, {
+            get(t, k) { return t[k] + 1 },
+            set(t, k, v) { pw += v; t[k] = v; return true },
+        });
+        const a0 = []; wrP(a0, 5);
+        const p1 = rdP(px); wrP(px, 25);
+        const out = [rdP(a0), p1, rdP(px), rdP(px), pw];
+        const protos = [Array.prototype, Function.prototype, Uint8Array.prototype];
+        try {
+            protos.forEach((p, idx) => Object.defineProperty(p, "ksAcc", {
+                configurable: true,
+                get() { return (this._v || 0) + (idx + 1) * 10 },
+                set(v) { this._v = v * (idx + 2) },
+            }));
+            const ord = { ksAcc: 1 }, arr = [1], fn = function() {}, ta = new Uint8Array(2);
+            const rd = (o) => o.ksAcc, wr = (o, v) => { o.ksAcc = v };
+            for (let i = 0; i < 6; i++) { wr(ord, i + 1); rd(ord); }
+            for (let i = 1; i <= 4; i++) {
+                for (const o of [ord, arr, fn, ta]) { wr(o, i); rd(o); }
+            }
+            out.push(rd(ord), rd(arr), rd(fn), rd(ta));
+        } finally {
+            for (const p of protos) delete p.ksAcc;
+        }
+        return out.join("|");
+    })()"#;
+    let result = crate::eval_fresh(source).expect("plain_and_proto");
+    assert_eq!(result, "5|101|26|26|25|4|18|32|46");
+}

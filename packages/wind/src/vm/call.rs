@@ -132,8 +132,8 @@ fn coerce_sloppy_this(
     Ok(if boxed.is_undefined() { this } else { boxed })
 }
 pub(crate) use accessor::{
-    call_getter, enter_field_init, enter_getter, enter_private, enter_prop_get_fast,
-    enter_prop_set_fast, enter_setter,
+    call_getter, call_native_getter_fast, call_native_setter_fast, enter_field_init, enter_getter,
+    enter_private, enter_prop_get_fast, enter_prop_set_fast, enter_setter,
 };
 pub(crate) use callback::{
     ActiveReplace, Callback, InvokeReturn, call_reaction_handler, call_reaction_handler_slot,

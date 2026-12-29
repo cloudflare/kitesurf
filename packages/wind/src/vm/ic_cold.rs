@@ -814,8 +814,9 @@ pub(crate) fn set_prop_ic(
     let strict = is_strict_frame(vm);
     // A definition replaces an accessor, but it can share its cache with an assignment.
     let entered = if !defines && may_have_accessor(cache.aux()) {
-        match enter_setter(vm, cache, target, value, instr_pc, chunk, ic_index) {
+        match enter_setter(vm, host, cache, target, value, instr_pc, chunk, ic_index) {
             Entered::Entered => return OpResult::Caught,
+            Entered::Done(result) => return result,
             other => other,
         }
     } else {
