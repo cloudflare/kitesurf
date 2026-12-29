@@ -364,15 +364,15 @@ fn first_line_font_sizes_an_inline_block_to_its_text() {
     );
 }
 
-/// The wide font styles only the text before a forced break; the longer serif line after it is
-/// narrower than the first line.
+/// Only the text before a forced break is drawn in the first-line font, but the box is as wide as
+/// its longest line in that font, as in Chrome 159.
 #[test]
-fn first_line_font_applies_only_before_a_forced_break() {
+fn first_line_font_sizes_the_lines_after_a_forced_break() {
     let page = Page::new(
         ".b::first-line{font-family:monospace}",
         "<div id=b1 class=b style='display:inline-block;font:20px serif'>\
-         iiiiiiii<br>iiiiiiiiii</div>\
-         <span id=bmono style='font:20px monospace'>iiiiiiii</span>\
+         iiiiiiii<br><i id=btext style='font-style:normal'>iiiiiiiiii</i></div>\
+         <span id=bmono style='font:20px monospace'>iiiiiiiiii</span>\
          <span id=bserif style='font:20px serif'>iiiiiiiiii</span>",
     );
     let mono = page.inline_rect("#bmono")[2];
@@ -380,25 +380,53 @@ fn first_line_font_applies_only_before_a_forced_break() {
     near(
         page.rect("#b1")[2],
         mono,
-        "the wide font ends at the forced break",
+        "the box fits the longest line in the first-line font",
+    );
+    near(
+        page.inline_rect("#btext")[2],
+        serif,
+        "the first-line font ends at the forced break",
     );
     assert!(
         serif < mono - 0.5,
-        "control: ten serif glyphs must fit in eight monospace ones ({serif} vs {mono})"
+        "control: serif glyphs must be narrower ({serif} vs {mono})"
     );
 }
 
-/// Min-content uses the wide font for the first word only, so the longer second word in the
-/// narrow font does not widen it.
+/// A forced break at the start leaves the first line empty, so the text after it keeps the box
+/// font. The box is still as wide as that text in the first-line font, as in Chrome 159.
 #[test]
-fn first_line_font_applies_to_the_first_word_of_min_content() {
+fn first_line_font_does_not_reach_past_a_leading_forced_break() {
+    let page = Page::new(
+        ".l::first-line{font-family:monospace}",
+        "<div id=l1 class=l style='display:inline-block;font:20px serif'><br><i id=t1 style='font-style:normal'>iiiiiiii</i></div>\
+         <div id=l2 class=l style='display:inline-block;font:20px serif;white-space:pre'>\n<i id=t2 style='font-style:normal'>iiiiiiii</i></div>\
+         <span id=lmono style='font:20px monospace'>iiiiiiii</span>\
+         <span id=lserif style='font:20px serif'>iiiiiiii</span>",
+    );
+    let mono = page.inline_rect("#lmono")[2];
+    let serif = page.inline_rect("#lserif")[2];
+    near(page.inline_rect("#t1")[2], serif, "text after a <br>");
+    near(page.inline_rect("#t2")[2], serif, "text after a newline");
+    near(page.rect("#l1")[2], mono, "box with a leading <br>");
+    near(page.rect("#l2")[2], mono, "box with a leading newline");
+    assert!(
+        serif < mono - 0.5,
+        "control: eight serif glyphs must fit in eight monospace ones ({serif} vs {mono})"
+    );
+}
+
+/// Min-content is the longest word in the first-line font, also when that word is not on the
+/// first line, as in Chrome 159.
+#[test]
+fn first_line_font_sizes_every_word_of_min_content() {
     let page = Page::new(
         ".m::first-line{font-family:monospace}",
         "<div id=m1 class=m style='display:inline-block;width:min-content;font:20px serif'>\
          iiiiiiii iiiiiiiiiiii</div>\
          <div id=m2 style='display:inline-block;width:min-content;font:20px serif'>\
          iiiiiiii iiiiiiiiiiii</div>\
-         <span id=mmono style='font:20px monospace'>iiiiiiii</span>\
+         <span id=mmono style='font:20px monospace'>iiiiiiiiiiii</span>\
          <span id=mserif style='font:20px serif'>iiiiiiiiiiii</span>",
     );
     let mono = page.inline_rect("#mmono")[2];
@@ -406,7 +434,7 @@ fn first_line_font_applies_to_the_first_word_of_min_content() {
     near(
         page.rect("#m1")[2],
         mono,
-        "min-content sizes the first word in the first-line font",
+        "min-content sizes the longest word in the first-line font",
     );
     near(
         page.rect("#m2")[2],
@@ -415,7 +443,7 @@ fn first_line_font_applies_to_the_first_word_of_min_content() {
     );
     assert!(
         serif < mono - 0.5,
-        "control: twelve serif glyphs must fit in eight monospace ones ({serif} vs {mono})"
+        "control: serif glyphs must be narrower ({serif} vs {mono})"
     );
 }
 

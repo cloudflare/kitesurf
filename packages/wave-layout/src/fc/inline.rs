@@ -1035,16 +1035,12 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     }
     let (mut result, float_run) = match (first_line, root_style_id) {
         (Some(source), Some(root_style_id)) => {
-            // The first line of the max-content size ends at the first forced break and that of the
-            // min-content size after its first unbreakable piece, so each pass styles its own line.
-            let strut_quirks = space.quirks_mode || ctx.doc.is_some_and(|d| d.quirks_mode() != style::context::QuirksMode::NoQuirks);
-            prepare_first_line(ctx, box_id, root_style_id, style, &atomic_space, &source, &mut s, f32::INFINITY, mode, direction, root_plaintext, None, strut_quirks);
-            let (mut sizes, run) = measure_items_pass(ctx, &mut s, style, space, &atomic_space, mode, indent, allow_wrap, float_run, &mut reads_room);
-            prepare_first_line(ctx, box_id, root_style_id, style, &atomic_space, &source, &mut s, 0.0, mode, direction, root_plaintext, None, strut_quirks);
-            let (min_sizes, _) = measure_items_pass(ctx, &mut s, style, space, &atomic_space, mode, indent, allow_wrap, float_run, &mut reads_room);
-            sizes.min_content = min_sizes.min_content;
-            sizes.max_content = sizes.max_content.max(sizes.min_content);
-            (sizes, run)
+            // As in Chrome, all of the text has the first-line style here, also after a break.
+            let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
+            s.first_line = Some(FirstLineRun::new(source.origin, source.target, source.style.clone(), pseudo_style, source.pseudo_box, root_style_id));
+            collect(ctx, box_id, &atomic_space, None, &mut s);
+            shape_items(ctx, &mut s, false, Some(f32::INFINITY), root_plaintext, direction == Direction::Rtl);
+            measure_items_pass(ctx, &mut s, style, space, &atomic_space, mode, indent, allow_wrap, float_run, &mut reads_room)
         }
         _ => measure_items_pass(ctx, &mut s, style, space, &atomic_space, mode, indent, allow_wrap, float_run, &mut reads_room),
     };
@@ -1287,12 +1283,15 @@ fn prepare_first_line(
         .iter()
         .find(|plan| plan.visible && !plan.hidden)
         .map_or(0, |plan| first_line_cutoff(s, plan.start, plan.end));
-    let cutoff = if cutoff > 0 && cutoff < s.collapsed_buf.len() as u32 {
+    let cutoff = if cutoff == 0 {
+        0
+    } else if cutoff < s.collapsed_buf.len() as u32 {
         cutoff
     } else {
         u32::MAX
     };
     s.clear_for_pass();
+    s.first_line_break_inserted = cutoff == 0;
     let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
     s.first_line = Some(FirstLineRun {
         pseudo_style,
