@@ -72,6 +72,9 @@ pub const CLEAR_ON_RETURN: u16 = 0x2000;
 /// Marks a `new Promise(executor)` frame started inside `run_u32`: ignores return value
 /// (the caller's register `a` already holds the promise) and catches throws to reject it.
 pub const PROMISE_EXEC_DST: u16 = 0x1000;
+/// Marks a `FRAME_IS_DELEGATE` frame whose caller has not stored its `yield*` state yet.
+/// Cleared when `park` lazily stores the caller on suspension; masked off on normal return.
+pub const DELEGATE_UNSTORED: u16 = 0x0800;
 
 /// Saved completion that a `finally` handler must resume after it finishes.
 #[derive(Clone, Debug)]
