@@ -513,7 +513,10 @@ impl<'s> ApplyState<'s> {
     }
 
     fn set_ext(&mut self, prop: PropertyId, value: ext::ExtValue, pool: &StylePool) {
-        if ext::initial_value(pool, prop).is_some_and(|initial| initial == value) {
+        // An explicit `app-region: none` computes to `no-drag`, so its row must stay.
+        if prop != PropertyId::AppRegion
+            && ext::initial_value(pool, prop).is_some_and(|initial| initial == value)
+        {
             self.clear_ext(prop, pool);
             return;
         }
@@ -6510,6 +6513,10 @@ mod tests {
             ("'a' / 'alt'", "\"a\" / \"alt\""),
             ("counters(x, '.')", "counters(x, '.')"),
             ("counter(name, decimal)", "counter(name)"),
+            (
+                "counter(name, symbols(symbolic \"a\"))",
+                "counter(name, symbols(\"a\"))",
+            ),
             ("counters(name, \".\", DECIMAL)", "counters(name, \".\")"),
             ("counter(name, lower-roman)", "counter(name, lower-roman)"),
             (
