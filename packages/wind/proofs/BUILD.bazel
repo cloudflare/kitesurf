@@ -413,3 +413,18 @@ test_suite(
         ":verify_return_mutant_fails",
     ],
 )
+
+test_suite(
+    name = "suite",
+    tags = ["manual"],
+    tests = [
+        ":smoke_pass",
+        ":smoke_fail",
+        ":smoke_fail_playback",
+        ":hot_opcodes",
+        "//packages/wind/proofs/jumps_scan:suite",
+        "//packages/wind/proofs/simple_rest:suite",
+        "//packages/wind/proofs/tail_scan:suite",
+        "//packages/wind/proofs/windows:suite",
+    ],
+)

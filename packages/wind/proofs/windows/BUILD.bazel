@@ -221,3 +221,17 @@ kani_proof_test(
     src = "verify_windows.rs",
     srcs = _WINDOW_PROOF_SRCS,
 )
+
+test_suite(
+    name = "suite",
+    tags = ["manual"],
+    tests = [
+        ":verify_c1_base_windows",
+        ":verify_c2_ext_seq_windows",
+        ":verify_c3_ext_call_windows",
+        ":verify_c4_ext_regexp_forin",
+        ":verify_c1_mutant_window_oob_fails",
+        ":verify_c1_mutant_window_cap256_fails",
+    ],
+    visibility = ["//packages/wind/proofs:__pkg__"],
+)

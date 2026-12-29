@@ -338,3 +338,24 @@ kani_proof_test(
     srcs = _COMMON_SRCS,
 )
 
+test_suite(
+    name = "suite",
+    tags = ["manual"],
+    tests = [
+        ":verify_b0_bridge",
+        ":verify_b1_base_slow",
+        ":verify_b2a_ext_zero_reg1",
+        ":verify_b2b_ext_reg1",
+        ":verify_b3_ext_reg2",
+        ":verify_b4_ext_reg3_arith",
+        ":verify_b5a_ext_atoms_global",
+        ":verify_b5b_ext_atoms_prop",
+        ":verify_b6_ext_props_super",
+        ":verify_b7_ext_private",
+        ":verify_b8_ext_scopes",
+        ":verify_b9_ext_wide_misc",
+        ":verify_b4_mutant_pow_fails",
+        ":verify_b9_mutant_wide_fails",
+    ],
+    visibility = ["//packages/wind/proofs:__pkg__"],
+)

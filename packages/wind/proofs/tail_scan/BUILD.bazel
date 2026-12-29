@@ -480,3 +480,22 @@ kani_proof_test(
     srcs = _COMMON_SRCS,
     tags = ["manual"],
 )
+
+test_suite(
+    name = "suite",
+    tags = ["manual"],
+    tests = [
+        ":verify_t1_invalid_throw_iter",
+        ":verify_t2a_closure_const_array",
+        ":verify_t2b_define_class",
+        ":verify_t3_scan_valid",
+        ":verify_t4_call_iter_next",
+        ":verify_t5_pic_table",
+        ":verify_mutant_invalid_opcode_fails",
+        ":verify_mutant_define_class_heritage_fails",
+        ":verify_mutant_scan_valid_fails",
+        ":verify_mutant_call_iter_next_fails",
+        ":verify_mutant_pic_sentinel_fails",
+    ],
+    visibility = ["//packages/wind/proofs:__pkg__"],
+)

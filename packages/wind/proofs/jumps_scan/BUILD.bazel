@@ -354,3 +354,28 @@ kani_proof_test(
     src = "verify_jumps.rs",
     srcs = _JUMPS_SRCS,
 )
+
+test_suite(
+    name = "suite",
+    tags = ["manual"],
+    tests = [
+        ":verify_d1a_base_jmp",
+        ":verify_d1b_fused_cmp_jmp",
+        ":verify_d2a_imm_cmp_jmp",
+        ":verify_d2b_add_jmp",
+        ":verify_d2c_step_lt_jmp",
+        ":verify_d3a_cmp_jumps",
+        ":verify_d3b_cmp_const_jmp",
+        ":verify_d4a_switch_const",
+        ":verify_d4b_switch_typeof",
+        ":verify_d4c_switch_direct",
+        ":verify_d5a_ext_nullish_scope",
+        ":verify_d5b_ext_yield",
+        ":verify_d5c_ext_yield_star",
+        ":verify_d6a_ext_forin_iter",
+        ":verify_d6b_ext_async_unpack",
+        ":verify_mutant_nonboundary_jump_fails",
+        ":verify_mutant_switch_const_oob_fails",
+    ],
+    visibility = ["//packages/wind/proofs:__pkg__"],
+)
