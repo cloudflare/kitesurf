@@ -3734,7 +3734,7 @@ fn apply_compiled_rare(s: &mut ApplyState, value: CompiledValue, pool: &StylePoo
 fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &mut StylePool) -> bool {
     use PropertyId::*;
     match prop {
-        Content => apply_compiled_content(s, "none", pool),
+        Content => apply_compiled_content(s, "normal", pool),
         TextDecorationLine => set_paint!(s, pool, text_decoration_line, 0),
         BoxShadow => clear_effects(
             s,
@@ -4946,7 +4946,8 @@ fn apply_extras(
                 return false;
             }
             let normalized = parse::serialize_content(text);
-            apply_compiled_content(s, &normalized, pool)
+            let computed = parse::content_computed(&normalized, ctx, limits, pool);
+            apply_compiled_content(s, &computed, pool)
         }
         GridTemplateColumns | GridTemplateRows => match grid::parse_track_list(v, ctx, limits) {
             Some(tracks) => {
@@ -6380,7 +6381,15 @@ mod tests {
             ("\"a\\\\b\"", "\"a\\\\b\""),
             ("'\\201C'", "\"\u{201c}\""),
             ("'\\a'", "\"\\a \""),
-            ("'a' counter(x) url(a.png)", "\"a\" counter(x) url(a.png)"),
+            (
+                "'a' counter(x) url(a.png)",
+                "\"a\" counter(x) url(\"a.png\")",
+            ),
+            (
+                "linear-gradient(red, blue)",
+                "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))",
+            ),
+            ("url(a.png)", "url(\"a.png\")"),
             ("'a' / 'alt'", "\"a\" / \"alt\""),
             ("counters(x, '.')", "counters(x, '.')"),
             (
@@ -6389,7 +6398,7 @@ mod tests {
             ),
             ("'a\\'b'", "\"a'b\""),
             ("\"plain\"", "\"plain\""),
-            ("none", "none"),
+            ("none", "normal"),
         ];
         for (value, expected) in cases {
             let css = format!("div {{ content: {value} }}");

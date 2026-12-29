@@ -183,6 +183,14 @@ impl StylePool {
             "caption-side" => rare.caption_side.as_str().to_owned(),
             "clip-path" => write_clip_path(self, effects.clip_path.as_ref()),
             "color-scheme" => fmt_color_scheme(self, style.flags, rare.color_scheme),
+            "content" => {
+                let text = self.atom_text(rare.content);
+                if text.is_empty() {
+                    "normal".to_owned()
+                } else {
+                    text.to_owned()
+                }
+            }
             "column-count" => {
                 if rare.column_count == 0 {
                     "auto".to_owned()
@@ -1039,7 +1047,7 @@ fn pick_str<'a>(cond: bool, when_true: &'a str, when_false: &'a str) -> &'a str 
 }
 
 #[inline(never)]
-fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String {
+pub(crate) fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String {
     match image {
         BgImage::None => "none".to_owned(),
         BgImage::Raw(r) => r.clone(),

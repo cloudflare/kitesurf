@@ -519,6 +519,45 @@ pub(super) fn serialize_content(input: &str) -> Cow<'_, str> {
     }
 }
 
+/// Computed `content` text: `none` prints as `normal` and images resolve.
+pub(super) fn content_computed(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> String {
+    if crate::ascii::eq_ci_any(input, &["normal", "none"]) {
+        return "normal".to_owned();
+    }
+    let Some(mut cursor) = Input::new(input, limits) else {
+        return input.to_owned();
+    };
+    let mut out = String::with_capacity(input.len());
+    let mut first = true;
+    while let Some(component) = cursor.next_component() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        let tok = component.text();
+        let image = if crate::ascii::eq_ci(tok, "none") {
+            None
+        } else {
+            crate::computed::bg_filters::parse_background_images(tok, ctx, false, limits, pool)
+                .and_then(|mut images| (images.len() == 1).then(|| images.remove(0)))
+        };
+        match image {
+            Some(image) => out.push_str(&crate::computed::serialize::fmt_bg_image(
+                &image,
+                ctx.current_color,
+                pool,
+            )),
+            None => out.push_str(tok),
+        }
+    }
+    out
+}
+
 /// True for `inline-start`, false for `inline-end`, None for other keywords.
 fn inline_side(trimmed: &str) -> Option<bool> {
     if crate::ascii::eq_ci(trimmed, "inline-start") {
