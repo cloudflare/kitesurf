@@ -649,6 +649,7 @@ pub(crate) fn lay_out_for_width(doc: &mut WaveDoc, width: u32) -> bool {
 
 /// Split the document, which is laid out for the first page, into pages.
 pub(crate) fn plan_pages(doc: &mut WaveDoc, sizes: &PageSizes) -> Vec<PlannedPage> {
+    doc.lay_out_freed_blocks();
     let widths = sizes.widths();
     let has_other_widths = widths.len() > 1;
     let mut layouts = Vec::with_capacity(widths.len());

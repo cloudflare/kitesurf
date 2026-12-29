@@ -6,9 +6,12 @@
 
 #![cfg(test)]
 
+use std::ops::Range;
+
 use crate::paint::pdf::{
     plan_pages, record_doc_pdf_page, PageSize, PageSizes, PdfPageBuffer, PlannedPage,
 };
+use crate::paint::scene_decode::{decode, SceneVisitor};
 use crate::paint::scene_record::RecordingScene;
 use crate::DomHandle;
 
@@ -238,4 +241,120 @@ fn page_rules_leave_the_other_margins_unset() {
     assert_eq!(page["marginTopPt"], 22.5);
     assert_eq!(page["marginLeftPt"].as_f64(), Some(0.0));
     assert!(page["marginRightPt"].is_null() && page["marginBottomPt"].is_null());
+}
+
+/// Sixty blocks far below a 600px viewport, tall enough for layout to free their children.
+fn far_blocks() -> String {
+    (0..60)
+        .map(|index| format!("<div><p id=p{index}>paragraph {index}</p></div>"))
+        .collect()
+}
+
+fn far_document(html: &str, evict: bool) -> DomHandle {
+    let style = "<!doctype html><style>body{margin:0}p{margin:20px 0;height:30px}</style>";
+    let dom = DomHandle::new(&format!("{style}{html}"), "https://test.example/");
+    dom.set_viewport(600, 600);
+    dom.set_media_type("print");
+    dom.doc
+        .borrow_mut()
+        .layout
+        .set_inline_eviction_enabled(evict);
+    dom.resolve_layout();
+    dom
+}
+
+const FAR_SIZES: PageSizes = PageSizes {
+    first: PageSize {
+        width: 600,
+        height: 600,
+    },
+    later: None,
+};
+
+/// Glyph text runs of one page's scene.
+#[derive(Default)]
+struct PdfText {
+    runs: Vec<String>,
+}
+
+impl SceneVisitor for PdfText {
+    fn on_glyph_text(&mut self, text: &str, _: &[Range<usize>]) {
+        self.runs.push(text.to_string());
+    }
+}
+
+/// The glyph text of each planned page, recorded as PDF page scenes.
+fn page_texts(dom: &DomHandle, pages: &[PlannedPage]) -> Vec<String> {
+    let (mut fonts, mut images) = Default::default();
+    let mut scene = RecordingScene::for_pdf();
+    pages
+        .iter()
+        .map(|page| {
+            let mut doc = dom.doc.borrow_mut();
+            let mut out = Vec::new();
+            let buffer = PdfPageBuffer {
+                scene: &mut scene,
+                out: &mut out,
+                cache: None,
+            };
+            record_doc_pdf_page(
+                &mut doc,
+                page,
+                &mut fonts,
+                &mut images,
+                &mut Vec::new(),
+                buffer,
+            );
+            let mut texts = PdfText::default();
+            decode(&out, &mut texts).unwrap();
+            texts.runs.concat()
+        })
+        .collect()
+}
+
+#[test]
+fn a_pdf_of_freed_blocks_matches_one_without_them() {
+    let html = far_blocks();
+    let freed = far_document(&html, true);
+    let kept = far_document(&html, false);
+    assert!(
+        freed.doc.borrow().layout.has_freed_blocks(),
+        "the fixture must free far blocks"
+    );
+    assert!(!kept.doc.borrow().layout.has_freed_blocks());
+    let freed_pages = plan_pages(&mut freed.doc.borrow_mut(), &FAR_SIZES);
+    let kept_pages = plan_pages(&mut kept.doc.borrow_mut(), &FAR_SIZES);
+    assert_eq!(freed_pages.len(), kept_pages.len());
+    let texts = page_texts(&freed, &freed_pages);
+    assert!(
+        texts.iter().any(|text| text.contains("paragraph 59")),
+        "the last block is missing: {texts:?}"
+    );
+    assert_eq!(texts, page_texts(&kept, &kept_pages));
+}
+
+#[test]
+fn a_pdf_after_a_far_text_edit_matches_one_without_freed_blocks() {
+    let html = far_blocks();
+    let freed = far_document(&html, true);
+    let kept = far_document(&html, false);
+    assert!(freed.doc.borrow().layout.has_freed_blocks());
+    for dom in [&freed, &kept] {
+        let last = dom.query_selector("#p59").unwrap() as u32;
+        assert!(dom.set_node_text(last, "edited 59"));
+        dom.resolve_layout();
+    }
+    assert!(
+        freed.doc.borrow().layout.has_freed_blocks(),
+        "the edit must leave far blocks freed"
+    );
+    let freed_pages = plan_pages(&mut freed.doc.borrow_mut(), &FAR_SIZES);
+    let kept_pages = plan_pages(&mut kept.doc.borrow_mut(), &FAR_SIZES);
+    assert_eq!(freed_pages.len(), kept_pages.len());
+    let texts = page_texts(&freed, &freed_pages);
+    assert!(
+        texts.iter().any(|text| text.contains("edited 59")),
+        "the edited block is missing: {texts:?}"
+    );
+    assert_eq!(texts, page_texts(&kept, &kept_pages));
 }
