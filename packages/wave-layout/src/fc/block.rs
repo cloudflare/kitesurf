@@ -1027,6 +1027,8 @@ mod inner {
         /// Number of exclusions present before the child's layout.
         floats_before: usize,
         mirrored: bool,
+        /// Where the child aligns in its parent, once its margins leave room for it.
+        align: Option<(AlignValue, bool)>,
     }
 
     struct Walker<'a, 'b> {
@@ -1463,27 +1465,22 @@ mod inner {
 
         // A child of the opposite direction measures back from the context's end edge, or from its
         // own if that lies further out. Its lines and floats need this before its width is known.
-        fn mirror_child_space(&mut self, child: BoxId, style: &BoxStyle, space: &mut ConstraintSpace, edges: &ResolvedEdges) {
-            let plan = self.child_inline_plan(child, style, space, edges);
+        #[allow(clippy::too_many_arguments)]
+        fn mirror_child_space(&mut self, child: BoxId, style: &BoxStyle, space: &mut ConstraintSpace, edges: &ResolvedEdges, justify: AlignValue, justify_safe: bool) {
+            let plan = self.child_inline_plan(child, style, space, edges, justify, justify_safe);
             let far_edge = self.bfc_inline_offset + plan.margin_inline_start + plan.content + logical_inline_extent(edges);
             let axis = if self.exclusions.is_mirrored() { self.bfc_container_inline } else { self.bfc_container_inline.max(far_edge) };
             space.bfc_inline_offset = axis - far_edge;
             space.bfc_container_inline = axis;
         }
 
-        /// Whether anything but its own margins can move a child on the inline axis.
-        fn moves_child(&self, child: BoxId, style: &BoxStyle, edges: &ResolvedEdges) -> bool {
-            let margin = &edges.logical.margin;
-            margin.inline_start.is_none() || margin.inline_end.is_none() || alignment_in_parent(self.ctx, child, style).is_some()
-        }
-
         /// Where a child goes on the inline axis, before it is laid out.
-        fn child_inline_plan(&mut self, child: BoxId, style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges) -> InlinePlan {
+        #[allow(clippy::too_many_arguments)]
+        fn child_inline_plan(&mut self, child: BoxId, style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, justify: AlignValue, justify_safe: bool) -> InlinePlan {
             let limited = self.ctx.has_keyword_limits(child, style).then(|| self.ctx.with_inline_limits(child, style, space));
             let style = limited.as_deref().unwrap_or(style);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
             let keyword = inline_style.is_intrinsic_size();
-            let (justify, justify_safe) = block_justify(self.ctx, child, style);
             let fit = !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch)
                 && (inline_style.is_auto_sizing() || matches!(inline_style, LengthPctAuto::Stretch));
             let intrinsic = (keyword || fit).then(|| {
@@ -1565,6 +1562,12 @@ mod inner {
             let margin_block_start = edges.logical.margin.block_start.unwrap_or(0.0);
             let margin_inline_start = edges.logical.margin.inline_start.unwrap_or(0.0);
             let margin_inline_end = edges.logical.margin.inline_end.unwrap_or(0.0);
+            let (justify, justify_safe) = block_justify(self.ctx, child, style);
+            let align = if matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch) {
+                block_align(self.ctx, child).map(|value| (value, true))
+            } else {
+                Some((justify, justify_safe))
+            };
             let mut provisional_pending = self.pending;
             let child_node = self.ctx.boxes.get(child).and_then(|node| node.node_id);
             append_start_margin(&mut provisional_pending, self.ctx.doc, child_node, margin_block_start);
@@ -1599,8 +1602,9 @@ mod inner {
                 space.set_fragmentainer_block_size(Some(block));
             }
             space.top_strut = if provisional_border_top > provisional_top { MarginStrut::default() } else { top_strut };
-            let start = if !child_bfc && style.writing_mode == self.mode && self.moves_child(child, style, &edges) {
-                self.child_inline_plan(child, style, &space, &edges).margin_inline_start
+            let moved = edges.logical.margin.inline_start.is_none() || edges.logical.margin.inline_end.is_none() || align.is_some();
+            let start = if !child_bfc && style.writing_mode == self.mode && moved {
+                self.child_inline_plan(child, style, &space, &edges, justify, justify_safe).margin_inline_start
             } else {
                 margin_inline_start
             };
@@ -1643,11 +1647,11 @@ mod inner {
             }
             let mirrored = style.direction != self.dir && style.writing_mode == self.mode && !avoid_floats;
             if mirrored {
-                self.mirror_child_space(child, style, &mut space, &edges);
+                self.mirror_child_space(child, style, &mut space, &edges, justify, justify_safe);
             }
             space.set_trim_start(self.start_receiver == Some(child));
             space.set_trim_end(self.end_receiver == Some(child));
-            InFlowPlan { edges, space, top_strut, avoid_floats, child_bfc, floats_before, mirrored }
+            InFlowPlan { edges, space, top_strut, avoid_floats, child_bfc, floats_before, mirrored, align }
         }
 
         // Out of line: a constraint space on the frame of every nested block is too much stack.
@@ -1776,7 +1780,7 @@ mod inner {
                 margin = logical_to_physical_margins(margin_logical, self.mode, self.dir);
                 self.ctx.fragments.set_margin(fragment, margin);
             }
-            if let (Some((align, safe)), false) = (alignment_in_parent(self.ctx, child, style), has_auto_inline_margin) {
+            if let (Some((align, safe)), false) = (plan.align, has_auto_inline_margin) {
                 // Its own layout may have moved the box, so start from the specified margins.
                 let (start, end) = (edges.logical.margin.inline_start.unwrap_or(0.0), edges.logical.margin.inline_end.unwrap_or(0.0));
                 let free = container_inline - child_inline - start - end;
@@ -2269,7 +2273,10 @@ mod inner {
     }
 
     pub(crate) fn resolve_edges(style: &BoxStyle, basis: f32, mode: WritingMode, dir: Direction) -> ResolvedEdges {
-        let padding = style.padding().map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
+        // Without rare fields the padding is the default zero on every side.
+        let padding = if style.rare.is_none() { [0.0; 4] } else {
+            style.padding().map(|value| value.resolve_or_zero(Some(basis)).max(0.0))
+        };
         let border = style.border.map(|value| value.max(0.0));
         let margin = style.margin.map(|value| value.resolve(Some(basis)));
         let logical_padding = physical_edges(padding).to_logical(mode, dir);
@@ -2362,16 +2369,6 @@ mod inner {
             AlignValue::Auto => (items, items_safe),
             value => (value, style.justify_self_safe()),
         }
-    }
-
-    /// What moves a block-level box inside its container, and whether that keeps it from
-    /// overflowing the start edge.
-    fn alignment_in_parent(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> Option<(AlignValue, bool)> {
-        let (justify, safe) = block_justify(ctx, box_id, style);
-        if matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch) {
-            return block_align(ctx, box_id).map(|align| (align, true));
-        }
-        Some((justify, safe))
     }
 
     /// Whether a box without a width is as wide as its content: a button, whatever its `display`
