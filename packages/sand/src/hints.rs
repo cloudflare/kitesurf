@@ -84,6 +84,7 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "font-weight",
     "frame",
     "frameborder",
+    "gradienttransform",
     "height",
     "hspace",
     "image-rendering",
@@ -102,6 +103,7 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "opacity",
     "overflow",
     "paint-order",
+    "patterntransform",
     "pointer-events",
     "r",
     "rightmargin",
@@ -153,6 +155,28 @@ const SVG_PRESENTATION_ATTRS: &str = "alignment-baseline baseline-shift clip cli
     stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width text-anchor \
     text-rendering transform transform-origin unicode-bidi vector-effect visibility \
     word-spacing writing-mode";
+
+// SVG elements whose `transform` attribute maps to the CSS transform property.
+const SVG_TRANSFORM_TAGS: &[&str] = &[
+    "a",
+    "circle",
+    "clippath",
+    "defs",
+    "ellipse",
+    "foreignobject",
+    "g",
+    "image",
+    "line",
+    "path",
+    "polygon",
+    "polyline",
+    "rect",
+    "svg",
+    "switch",
+    "symbol",
+    "text",
+    "use",
+];
 
 // Geometry attributes that are CSS properties, per SVG element that owns them.
 const SVG_GEOMETRY_ATTRS: &[(&str, &[&str])] = &[
@@ -867,14 +891,218 @@ fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let tag = dom.tag_name(node).unwrap_or("");
     let geometry = ci_lookup(tag, SVG_GEOMETRY_ATTRS).unwrap_or(&[]);
     dom.for_each_attr_name(node, |name| {
-        let Some(prop) = svg_attr_property(name, geometry) else {
+        let Some(raw) = dom.attr_value(node, name) else {
             return;
         };
-        let Some(raw) = dom.attr_value(node, name) else {
+        if crate::ascii::eq_ci(name, "gradienttransform") {
+            if ci_pick(tag, &["lineargradient", "radialgradient"]).is_some() {
+                push_svg_transform(raw, out);
+            }
+            return;
+        }
+        if crate::ascii::eq_ci(name, "patterntransform") {
+            if crate::ascii::eq_ci(tag, "pattern") {
+                push_svg_transform(raw, out);
+            }
+            return;
+        }
+        if crate::ascii::eq_ci(name, "transform") {
+            if SVG_TRANSFORM_TAGS
+                .iter()
+                .any(|supported| crate::ascii::eq_ci(tag, supported))
+            {
+                push_svg_transform(raw, out);
+            }
+            return;
+        }
+        let Some(prop) = svg_attr_property(name, geometry) else {
             return;
         };
         out.push((prop, svg_attr_value(prop, raw)));
     });
+}
+
+fn push_svg_transform(raw: &str, out: &mut Hints) {
+    if let Some(value) = svg_transform_value(raw) {
+        out.push((Transform, value));
+    }
+}
+
+/// Convert an SVG transform attribute value into a CSS transform list.
+fn svg_transform_value(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut out = String::new();
+    let mut first = true;
+    loop {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b',' {
+            if first {
+                return None;
+            }
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b',' {
+                return None;
+            }
+        }
+        let start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+            i += 1;
+        }
+        let name = raw.get(start..i)?;
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'(') {
+            return None;
+        }
+        i += 1;
+        let args_start = i;
+        while bytes.get(i).is_some_and(|&byte| byte != b')') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let args = raw.get(args_start..i)?;
+        i += 1;
+        let numbers = svg_numbers(args)?;
+        let text = svg_transform_function(name, &numbers)?;
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(&text);
+        first = false;
+    }
+    (!first).then_some(out)
+}
+
+fn svg_numbers(args: &str) -> Option<Vec<f32>> {
+    let bytes = args.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    loop {
+        let mut spaced = false;
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            spaced = true;
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b',' {
+            if out.is_empty() {
+                return None;
+            }
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b',' {
+                return None;
+            }
+        } else if !out.is_empty() && !spaced && !matches!(bytes[i], b'+' | b'-' | b'.') {
+            return None;
+        }
+        let end = scan_svg_number(bytes, i)?;
+        let value = crate::ascii::parse_css_f32(&args[i..end])?;
+        if !value.is_finite() {
+            return None;
+        }
+        out.push(value);
+        i = end;
+    }
+    Some(out)
+}
+
+fn scan_svg_number(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut digits = 0;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        digits += 1;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let fraction = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == fraction {
+            return None;
+        }
+        digits += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exponent = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exponent {
+            return None;
+        }
+    }
+    Some(i)
+}
+
+fn svg_list(numbers: &[f32], suffix: &str) -> String {
+    let mut out = String::new();
+    for (index, number) in numbers.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&fmt_num(*number));
+        out.push_str(suffix);
+    }
+    out
+}
+
+fn svg_transform_function(name: &str, numbers: &[f32]) -> Option<String> {
+    Some(match name {
+        "matrix" if numbers.len() == 6 => format!("matrix({})", svg_list(numbers, "")),
+        "translate" if (1..=2).contains(&numbers.len()) => {
+            format!("translate({})", svg_list(numbers, "px"))
+        }
+        "scale" if (1..=2).contains(&numbers.len()) => {
+            format!("scale({})", svg_list(numbers, ""))
+        }
+        "rotate" if numbers.len() == 1 => format!("rotate({}deg)", fmt_num(numbers[0])),
+        "rotate" if numbers.len() == 3 => {
+            let (angle, cx, cy) = (numbers[0], numbers[1], numbers[2]);
+            if cx == 0.0 && cy == 0.0 {
+                return svg_transform_function(name, &numbers[..1]);
+            }
+            format!(
+                "translate({}, {}) rotate({}deg) translate({}, {})",
+                fmt_px(cx),
+                fmt_px(cy),
+                fmt_num(angle),
+                fmt_px(-cx),
+                fmt_px(-cy)
+            )
+        }
+        "skewX" if numbers.len() == 1 => format!("skewX({}deg)", fmt_num(numbers[0])),
+        "skewY" if numbers.len() == 1 => format!("skewY({}deg)", fmt_num(numbers[0])),
+        _ => return None,
+    })
 }
 
 fn svg_attr_property(name: &str, geometry: &[&str]) -> Option<PropertyId> {
@@ -1141,6 +1369,54 @@ mod tests {
         assert_eq!(hint(&dom, group, Cx), None);
         let div = element(&mut dom, "div", &[("fill", "red")]);
         assert_eq!(hint(&dom, div, Fill), None);
+    }
+
+    #[test]
+    fn svg_transform_attributes() {
+        let mut dom = TestDom::new();
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "g",
+                "transform",
+                "translate(10,20)",
+                "translate(10px, 20px)",
+            ),
+            (
+                "g",
+                "transform",
+                "rotate(45 10 10)",
+                "translate(10px, 10px) rotate(45deg) translate(-10px, -10px)",
+            ),
+            (
+                "g",
+                "transform",
+                "matrix(1 0 0 1 5 5)",
+                "matrix(1, 0, 0, 1, 5, 5)",
+            ),
+            (
+                "g",
+                "transform",
+                "scale(2)skewX(10)",
+                "scale(2) skewX(10deg)",
+            ),
+            ("g", "transform", "translate(10px,20px)", ""),
+            ("g", "transform", "translate(10 20 30)", ""),
+            (
+                "linearGradient",
+                "gradientTransform",
+                "rotate(45)",
+                "rotate(45deg)",
+            ),
+            ("pattern", "patternTransform", "scale(2)", "scale(2)"),
+            ("rect", "gradientTransform", "rotate(45)", ""),
+            ("linearGradient", "transform", "scale(2)", ""),
+        ];
+        for &(tag, attr, value, expected) in cases {
+            let node = element(&mut dom, tag, &[(attr, value)]);
+            dom.set_namespace(node, NamespaceId::Svg);
+            let got = hint(&dom, node, Transform).unwrap_or_default();
+            assert_eq!(got, expected, "{tag} {attr}={value}");
+        }
     }
 
     #[test]
