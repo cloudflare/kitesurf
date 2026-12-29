@@ -8,13 +8,20 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::cascade::resolve_document;
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
-use crate::limits::SandConfig;
+use crate::limits::{SandConfig, StyleLimits};
 use crate::test_support::{reset_work, with_work_limit, work};
 
-use super::{random_dom, Rng, FUZZ_LIMITS};
+use super::{random_dom, Rng};
 
 const WORK_LIMIT: usize = 20_000_000;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// The depths of a real page, with little var() output so that doubling text stays small.
+const GROWTH_LIMITS: StyleLimits = StyleLimits {
+    max_nesting_depth: 256,
+    max_selector_depth: 128,
+    max_var_depth: 256,
+    max_var_bytes: 1024,
+};
 const SELECTOR: u8 = 0;
 const RULE: u8 = 1;
 const VALUE: u8 = 2;
@@ -53,10 +60,10 @@ const WRAPPERS: [(u8, &str); 25] = [
 ];
 
 fn depth_guard(kind: u8) -> usize {
-    let nesting = usize::from(FUZZ_LIMITS.max_nesting_depth);
-    let var = usize::from(FUZZ_LIMITS.max_var_depth);
+    let nesting = usize::from(GROWTH_LIMITS.max_nesting_depth);
+    let var = usize::from(GROWTH_LIMITS.max_var_depth);
     match kind {
-        SELECTOR => usize::from(FUZZ_LIMITS.max_selector_depth),
+        SELECTOR => usize::from(GROWTH_LIMITS.max_selector_depth),
         RULE => nesting,
         VALUE => nesting.min(var),
         _ => var,
@@ -134,7 +141,7 @@ fn check_samples(samples: &[(usize, usize)]) -> Result<(), String> {
 
 fn measure(css: &str, dom: &TestDom) -> Result<usize, String> {
     let mut config = SandConfig::default();
-    config.limits = FUZZ_LIMITS;
+    config.limits = GROWTH_LIMITS;
     let media = DefaultMediaEnv::default();
     let result = catch_unwind(AssertUnwindSafe(|| {
         with_work_limit(WORK_LIMIT, || {
@@ -171,7 +178,7 @@ pub fn fuzz_growth(data: &[u8]) {
     let mut rng = Rng::new(seed);
     let kind = [SELECTOR, RULE, VALUE, CUSTOM_CHAIN, ATTR_CHAIN][rng.below(5)];
     let wrappers = pick_wrappers(&mut rng, kind);
-    let d = (4 + rng.below(9)).min((depth_guard(kind) / 4).max(1));
+    let d = (4 + rng.below(21)).min((depth_guard(kind) / 4).max(1));
     let dom_seed = rng.next_u64();
     let levels = [d, d * 2, d * 4];
     let mut samples = Vec::with_capacity(3);

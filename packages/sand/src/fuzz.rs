@@ -753,14 +753,19 @@ mod tests {
     fn sustained() {
         let base = parse_env_u64("SAND_FUZZ_SEED", 1);
         let iters = parse_env_u64("SAND_FUZZ_ITERS", 2000);
+        let mut failures = 0;
         for iter in 0..iters {
             let seed = base.wrapping_add(iter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             if let Err(payload) = std::panic::catch_unwind(|| run_sustained_iteration(seed)) {
                 eprintln!("sustained iteration {iter} seed {seed:#x} failed");
                 eprintln!("repeat with SAND_FUZZ_SEED={seed:#x} SAND_FUZZ_ITERS=1");
-                std::panic::resume_unwind(payload);
+                failures += 1;
+                if failures == 10 {
+                    std::panic::resume_unwind(payload);
+                }
             }
         }
+        assert_eq!(failures, 0, "failing iterations");
     }
 
     #[test]
