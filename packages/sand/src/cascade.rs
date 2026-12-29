@@ -3433,13 +3433,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 return false;
             };
             let metrics = entry.map_or_else(ContainerMetrics::default, |entry| {
-                let (width, height) = self.dom.container_size(entry.node).unwrap_or((0.0, 0.0));
+                let size = self.dom.container_size(entry.node);
                 ContainerMetrics {
                     name: None,
-                    width: Some(width),
-                    height: Some(height),
-                    inline_size: Some(width),
-                    block_size: Some(height),
+                    width: size.map(|(width, _)| width),
+                    height: size.map(|(_, height)| height),
+                    inline_size: size.map(|(width, _)| width),
+                    block_size: size.map(|(_, height)| height),
                 }
             });
             let style = entry.map_or(parent_style, |entry| entry.style);
@@ -6263,6 +6263,9 @@ mod tests {
         let b = element(&mut dom, n, "b", &[]);
         let css = "#n { container-type: inline-size; } \
                    @container (width < 720px) { #n b { display: flex; } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b).display, DisplayMode::Inline);
+        dom.set_container_size(n, (500.0, 0.0));
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(computed(&styles, b).display, DisplayMode::Flex);
         dom.set_container_size(n, (800.0, 0.0));
