@@ -3088,7 +3088,7 @@ fn grid_template_areas(
     let columns = if value.at_slash() {
         value.eat_slash();
         let start = value.pos;
-        let list = grid::parse_track_run(value, ctx, limits)?;
+        let (list, _) = grid::parse_track_run(value, ctx, limits)?;
         if matches!(&list, GridTrackList::None) {
             return None;
         }

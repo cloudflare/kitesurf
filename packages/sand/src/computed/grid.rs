@@ -22,9 +22,6 @@ use crate::values::EvalContext;
 
 /// Maximum repeat() iteration count and span, matching Chromium's kGridMaxTracks.
 pub const MAX_REPEAT: u32 = 10_000_000;
-/// Maximum tracks a serialized repeat list expands to, as Chromium's kGridMaxTracks.
-pub(crate) const MAX_EXPANDED_TRACKS: usize = 10_000_000;
-
 #[derive(Clone, Debug)]
 pub enum GridTrackBreadth {
     Auto,
@@ -185,6 +182,8 @@ pub struct GridTemplateArea {
 pub struct GridStyle {
     pub template_columns: GridTrackList,
     pub template_rows: GridTrackList,
+    pub template_column_names: Vec<String>,
+    pub template_row_names: Vec<String>,
     pub auto_columns: Vec<TrackSize>,
     pub auto_rows: Vec<TrackSize>,
     pub auto_flow: GridAutoFlow,
@@ -329,8 +328,7 @@ impl<'a> Value<'a> {
     }
 
     pub(crate) fn skip_line_names(&mut self) -> Option<bool> {
-        self.skip_ws();
-        if !matches!(self.kind_at(self.pos), Some(TokenKind::LBracket)) {
+        if !self.at_line_names() {
             return Some(false);
         }
         self.parse_line_names(&["span", "auto"])?;
@@ -373,18 +371,24 @@ impl<'a> Value<'a> {
     }
 
     #[inline(never)]
-    fn parse_line_names(&mut self, excluded: &[&str]) -> Option<()> {
+    fn parse_line_names(&mut self, excluded: &[&str]) -> Option<String> {
         self.skip_ws();
         matches!(self.kind_at(self.pos), Some(TokenKind::LBracket)).then_some(())?;
         self.pos += 1;
+        let mut names = String::new();
         loop {
             self.skip_ws();
             if matches!(self.kind_at(self.pos), Some(TokenKind::RBracket)) {
                 self.pos += 1;
-                return Some(());
+                return Some(names);
             }
-            is_custom_ident(&self.ident_at(self.pos)?, excluded).then_some(())?;
+            let name = self.ident_at(self.pos)?.into_owned();
+            is_custom_ident(&name, excluded).then_some(())?;
             self.pos += 1;
+            if !names.is_empty() {
+                names.push(' ');
+            }
+            names.push_str(&name);
         }
     }
 
@@ -554,15 +558,40 @@ fn track_size_is_fixed(size: &TrackSize) -> bool {
     }
 }
 
+#[derive(Default)]
+struct NameSink {
+    names: Vec<String>,
+    slot: usize,
+}
+
+impl NameSink {
+    fn boundary(&mut self, value: &mut Value<'_>) -> Option<()> {
+        let mut parsed = String::new();
+        if value.at_line_names() {
+            parsed = value.parse_line_names(&["span", "auto"])?;
+        }
+        if self.names.is_empty() && parsed.is_empty() {
+            self.slot += 1;
+            return Some(());
+        }
+        if self.names.is_empty() {
+            self.names.resize(self.slot, String::new());
+        }
+        self.names.push(parsed);
+        Some(())
+    }
+}
+
 #[inline(never)]
 fn parse_repeat_tracks(
     inner: &mut Value<'_>,
     ctx: &EvalContext,
     limits: &StyleLimits,
+    sink: &mut NameSink,
 ) -> Option<Vec<TrackSize>> {
     let mut tracks: Vec<TrackSize> = Vec::with_capacity(4);
     loop {
-        inner.skip_line_names()?;
+        sink.boundary(inner)?;
         let save = inner.pos;
         let Some(size) = inner.parse_track_size(ctx, limits) else {
             inner.pos = save;
@@ -578,15 +607,16 @@ fn parse_track_items(
     value: &mut Value<'_>,
     ctx: &EvalContext,
     limits: &StyleLimits,
+    sink: &mut NameSink,
 ) -> Option<GridTrackList> {
     let mut items: Vec<TrackListItem> = Vec::with_capacity(4);
     let (mut auto_repeat, mut not_fixed) = (false, false);
     loop {
-        value.skip_line_names()?;
+        sink.boundary(value)?;
         if let Some(mut inner) = value.take_keyword_function("repeat") {
             let count = inner.parse_repeat_count(ctx, limits)?;
             inner.expect_comma()?;
-            let tracks = parse_repeat_tracks(&mut inner, ctx, limits)?;
+            let tracks = parse_repeat_tracks(&mut inner, ctx, limits, sink)?;
             inner.done().then_some(())?;
             let intrinsic = tracks.iter().any(|size| !track_size_is_fixed(size));
             let auto = !matches!(count, TrackRepeatCount::Count(_));
@@ -648,9 +678,17 @@ pub fn parse_track_list(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<GridTrackList> {
+    parse_track_named(input, ctx, limits).map(|(list, _)| list)
+}
+
+pub fn parse_track_named(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<(GridTrackList, Vec<String>)> {
     with_value(input, limits, |value| {
-        let list = parse_track_run(value, ctx, limits)?;
-        value.done().then_some(list)
+        let (list, names) = parse_track_run(value, ctx, limits)?;
+        value.done().then_some((list, names))
     })
 }
 
@@ -661,17 +699,19 @@ pub(crate) fn parse_track_run(
     value: &mut Value<'_>,
     ctx: &EvalContext,
     limits: &StyleLimits,
-) -> Option<GridTrackList> {
+) -> Option<(GridTrackList, Vec<String>)> {
+    let mut sink = NameSink::default();
     value.skip_ws();
     (!value.done()).then_some(())?;
     if value.eat_keyword("none") {
-        return Some(GridTrackList::None);
+        return Some((GridTrackList::None, Vec::new()));
     }
     if value.eat_keyword("subgrid") {
         parse_subgrid_names(value, ctx, limits)?;
-        return Some(GridTrackList::Subgrid);
+        return Some((GridTrackList::Subgrid, Vec::new()));
     }
-    parse_track_items(value, ctx, limits)
+    let list = parse_track_items(value, ctx, limits, &mut sink)?;
+    Some((list, sink.names))
 }
 
 /// Parse `grid-auto-columns` / `grid-auto-rows`: one or more track sizes.
@@ -1242,18 +1282,18 @@ mod tests {
     }
 
     #[test]
-    fn repeat_serializes_expanded() {
+    fn repeat_serializes_compact() {
         let (c, l) = eval();
         let list = parse_track_list("repeat(3, 10px 20px)", &c, &l).unwrap();
         let pool = crate::computed::StylePool::new();
-        let text = crate::computed::serialize::fmt_grid_tracks(&pool, &list);
-        assert_eq!(text, "10px 20px 10px 20px 10px 20px");
+        let text = crate::computed::serialize::fmt_grid_tracks(&pool, &list, &[]);
+        assert_eq!(text, "repeat(3, 10px 20px)");
         let huge = GridTrackList::Tracks(vec![TrackListItem::Repeat(
             TrackRepeatCount::Count(10_000),
             vec![TrackSize::Single(GridTrackBreadth::Px(1.0))],
         )]);
-        let expanded = crate::computed::serialize::fmt_grid_tracks(&pool, &huge);
-        assert_eq!(expanded.matches("1px").count(), 10_000);
+        let expanded = crate::computed::serialize::fmt_grid_tracks(&pool, &huge, &[]);
+        assert_eq!(expanded, "repeat(10000, 1px)");
     }
 
     #[test]

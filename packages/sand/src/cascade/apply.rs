@@ -4451,8 +4451,16 @@ fn copy_extras(
     let mut fx = pool.effects(p.effects).clone();
     crate::computed::serialize::unzoom_cold(&mut fx, &mut grid, z);
     match prop {
-        GridTemplateColumns => s.grid_mut(pool).template_columns = grid.template_columns.clone(),
-        GridTemplateRows => s.grid_mut(pool).template_rows = grid.template_rows.clone(),
+        GridTemplateColumns => {
+            let g = s.grid_mut(pool);
+            g.template_columns = grid.template_columns.clone();
+            g.template_column_names = grid.template_column_names.clone();
+        }
+        GridTemplateRows => {
+            let g = s.grid_mut(pool);
+            g.template_rows = grid.template_rows.clone();
+            g.template_row_names = grid.template_row_names.clone();
+        }
         GridAutoColumns => s.grid_mut(pool).auto_columns = grid.auto_columns.clone(),
         GridAutoRows => s.grid_mut(pool).auto_rows = grid.auto_rows.clone(),
         GridAutoFlow => s.grid_mut(pool).auto_flow = grid.auto_flow,
@@ -4940,8 +4948,8 @@ fn apply_extras(
             let computed = parse::content_computed(&normalized, ctx, limits, pool);
             apply_compiled_content(s, &computed, pool)
         }
-        GridTemplateColumns | GridTemplateRows => match grid::parse_track_list(v, ctx, limits) {
-            Some(tracks) => {
+        GridTemplateColumns | GridTemplateRows => match grid::parse_track_named(v, ctx, limits) {
+            Some((tracks, names)) => {
                 let grid = s.grid_mut(pool);
                 let slot = pick(
                     prop,
@@ -4950,6 +4958,13 @@ fn apply_extras(
                     &mut grid.template_rows,
                 );
                 *slot = tracks;
+                let names_slot = pick(
+                    prop,
+                    GridTemplateColumns,
+                    &mut grid.template_column_names,
+                    &mut grid.template_row_names,
+                );
+                *names_slot = names;
                 true
             }
             None => false,
