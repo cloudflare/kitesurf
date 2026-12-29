@@ -179,6 +179,18 @@ JPEG encoder
     libjpeg-turbo modifications Copyright (C) 2015, 2020 D. R. Commander.
     This software is based in part on the work of the Independent JPEG Group.
 
+Arm optimized-routines double-precision pow
+  - packages/wind/src/builtins/pow.rs and packages/wind/src/builtins/pow_data.rs
+    port the double-precision `pow` algorithm and lookup tables from
+    https://github.com/ARM-software/optimized-routines at commit
+    6af9c3ffa027a5095cea10cc920a969bffd93ba2 (`math/scalar/ha/pow.c`,
+    `math/scalar/ha/pow_log_data.c`, `math/scalar/exp_data.c`, and
+    `math/pow_common.h`; also carried by musl `src/math/pow.c`, `pow_data.c`,
+    and `exp_data.c`). Copyright (c) 2018-2026, Arm Limited. Dual-licensed
+    under MIT OR Apache-2.0 WITH LLVM-exception; the MIT text is in
+    licenses/MIT-Arm-optimized-routines.txt and the Apache 2.0 text is in
+    LICENSE.
+
 Patched Rust crates (scripts/patches/)
   - The patch series modifies upstream crates from crates.io, including
     blitz, stylo, parley, fontique, taffy, selectors, usvg, vello_cpu,

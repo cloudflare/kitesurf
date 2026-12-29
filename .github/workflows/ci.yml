@@ -226,6 +226,48 @@ jobs:
             bazel-testlogs/tests/test262/gate/test.log
           if-no-files-found: ignore
 
+  # Manual Miri and Kani suites stay out of default builds and fetch their toolchains only here.
+  # Minimal downloads keep Miri sysroots off the runner while remote executors run every target.
+  wind-miri:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          bazel-cache: "true"
+          bazelflare: "true"
+          pnpm-cache: "false"
+      - if: steps.setup.outputs.bazelflare == 'true'
+        run: >-
+          bazel test --keep_going --test_output=errors --remote_download_minimal
+          //packages/wind/miri:suite
+
+  wind-kani:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          bazel-cache: "true"
+          bazelflare: "true"
+          pnpm-cache: "false"
+      - if: steps.setup.outputs.bazelflare == 'true'
+        run: >-
+          bazel test --keep_going --test_output=errors --remote_download_minimal
+          //packages/wind/proofs:suite
+
   e2e:
     needs: vouch
     runs-on: ubuntu-latest
