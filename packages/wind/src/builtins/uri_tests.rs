@@ -451,3 +451,186 @@ fn escape_and_unescape_controls_for_latin1_surrogates_and_percent() {
         "caf%E9%25%uD800|55296|%"
     );
 }
+
+fn reference_encode_latin1_into_slice(
+    bytes: &[u8],
+    first: usize,
+    table: &[u8; 256],
+    dst: &mut [u8],
+) -> Option<usize> {
+    let total = dst.len();
+    if first > total {
+        return None;
+    }
+    let (head, mut rest) = dst.split_at_mut(first);
+    head.copy_from_slice(&bytes[..first]);
+    for &byte in &bytes[first..] {
+        let extra = table[usize::from(byte)];
+        if extra == 0 {
+            let (slot, next) = rest.split_first_mut()?;
+            *slot = byte;
+            rest = next;
+        } else if extra == 2 {
+            let (slot, next) = rest.split_first_chunk_mut::<3>()?;
+            let [h0, h1] = HEX_PAIR[usize::from(byte)];
+            *slot = [b'%', h0, h1];
+            rest = next;
+        } else {
+            let (slot, next) = rest.split_first_chunk_mut::<6>()?;
+            let [a0, a1] = HEX_PAIR[usize::from(0xC0 | (byte >> 6))];
+            let [b0, b1] = HEX_PAIR[usize::from(0x80 | (byte & 0x3F))];
+            *slot = [b'%', a0, a1, b'%', b0, b1];
+            rest = next;
+        }
+    }
+    Some(total - rest.len())
+}
+
+fn first_escape_index(bytes: &[u8], table: &[u8; 256]) -> usize {
+    bytes
+        .iter()
+        .position(|&b| table[usize::from(b)] != 0)
+        .unwrap_or(bytes.len())
+}
+
+fn assert_encode_matches_reference(bytes: &[u8], first: usize, include_reserved: bool) {
+    let (table, quad) = if include_reserved {
+        (&URI_EXTRA, &URI_QUAD)
+    } else {
+        (&COMP_EXTRA, &COMP_QUAD)
+    };
+    let mut ref_full = vec![0xAAu8; bytes.len() * 6 + 32];
+    let expected_len = reference_encode_latin1_into_slice(bytes, first, table, &mut ref_full)
+        .expect("reference fits");
+    let expected = &ref_full[..expected_len];
+    let caps = [
+        expected_len.saturating_sub(1),
+        expected_len,
+        expected_len + 1,
+        15,
+        16,
+        17,
+        ENCODE_STACK_CAP,
+        expected_len + 32,
+    ];
+    for cap in caps {
+        let mut ref_buf = vec![0xAAu8; cap];
+        let mut got_buf = vec![0xAAu8; cap];
+        let ref_res = reference_encode_latin1_into_slice(bytes, first, table, &mut ref_buf);
+        let got_res = encode_latin1_into_slice(bytes, first, quad, &mut got_buf);
+        assert_eq!(got_res, ref_res, "cap={cap} first={first} bytes={bytes:?}");
+        if let Some(n) = got_res {
+            assert_eq!(
+                &got_buf[..n],
+                expected,
+                "cap={cap} first={first} bytes={bytes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn encode_latin1_differential_lengths_0_to_17() {
+    let latin1 = [
+        0x80, 0xA0, 0xBF, 0xC0, 0xDF, 0xE0, 0xE9, 0xFF, b'a', 0x80, b' ', 0xFE, b'z', 0x81, b'/',
+        0xC3, 0xFF,
+    ];
+    let patterns: [&[u8]; 5] = [
+        b"AZaz09-_.!~*'()ab",
+        b";/?:@&=+$,#-_.!~*",
+        b" \x1F<>\"{}|\\^`[]% \x00\x7F",
+        b"a b/c?d&e=f+g,h i",
+        &latin1,
+    ];
+    for pattern in patterns {
+        for len in 0..=17 {
+            let slice = &pattern[..len];
+            for include_reserved in [false, true] {
+                let table = if include_reserved {
+                    &URI_EXTRA
+                } else {
+                    &COMP_EXTRA
+                };
+                let first = first_escape_index(slice, table);
+                assert_encode_matches_reference(slice, 0, include_reserved);
+                assert_encode_matches_reference(slice, first, include_reserved);
+            }
+        }
+    }
+}
+
+#[test]
+fn encode_latin1_differential_every_byte_and_offset() {
+    for byte in 0u8..=255 {
+        for pos in 0..17 {
+            let mut input = [b'a'; 17];
+            input[pos] = byte;
+            for include_reserved in [false, true] {
+                let (table, quad) = if include_reserved {
+                    (&URI_EXTRA, &URI_QUAD)
+                } else {
+                    (&COMP_EXTRA, &COMP_QUAD)
+                };
+                let first = first_escape_index(&input, table);
+                let mut ref_buf = [0xAAu8; ENCODE_STACK_CAP];
+                let mut got_buf = [0xAAu8; ENCODE_STACK_CAP];
+                let ref_len =
+                    reference_encode_latin1_into_slice(&input, first, table, &mut ref_buf)
+                        .expect("ref fits");
+                let got_len =
+                    encode_latin1_into_slice(&input, first, quad, &mut got_buf).expect("got fits");
+                assert_eq!(got_len, ref_len, "byte={byte:#04x} pos={pos}");
+                assert_eq!(
+                    &got_buf[..got_len],
+                    &ref_buf[..ref_len],
+                    "byte={byte:#04x} pos={pos}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn encode_latin1_differential_long_and_heap_paths() {
+    let clean_long = b"alpha_beta-0123456789.foo~bar!()*'".repeat(6);
+    let many_escapes = b"a b c, d%e<f>g[h]i{j}k ".repeat(10);
+    let latin1_mixed: Vec<u8> = (0u8..=255).collect();
+    let cases: [&[u8]; 6] = [
+        b"The quick brown fox jumps over the lazy dog, then rests.",
+        &clean_long[..127],
+        &clean_long[..128],
+        &clean_long[..129],
+        &many_escapes,
+        &latin1_mixed,
+    ];
+    let mut heap = Heap::new();
+    for case in cases {
+        for include_reserved in [false, true] {
+            let table = if include_reserved {
+                &URI_EXTRA
+            } else {
+                &COMP_EXTRA
+            };
+            let first = first_escape_index(case, table);
+            assert_encode_matches_reference(case, first, include_reserved);
+            let mut expected_buf = vec![0xAAu8; case.len() * 6 + 32];
+            let expected_len =
+                reference_encode_latin1_into_slice(case, first, table, &mut expected_buf)
+                    .expect("reference fits");
+            let expected_units: Vec<u16> = expected_buf[..expected_len]
+                .iter()
+                .map(|&b| u16::from(b))
+                .collect();
+            let id = heap.strings.intern_latin1(case);
+            let out = if include_reserved {
+                encode_uri_id(&mut heap, id).expect("encodeURI")
+            } else {
+                encode_uri_component_id(&mut heap, id).expect("encodeURIComponent")
+            };
+            if first == case.len() {
+                assert_eq!(out, id);
+            }
+            assert_eq!(heap.strings.code_units(out), expected_units);
+        }
+    }
+}

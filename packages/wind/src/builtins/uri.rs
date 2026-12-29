@@ -93,6 +93,31 @@ const fn build_hex_pairs() -> [[u8; 2]; 256] {
 #[cfg(feature = "local-uri")]
 const HEX_PAIR: [[u8; 2]; 256] = build_hex_pairs();
 
+/// Packs each ASCII byte's output (low 24 bits) and length 1 or 3 (top 2 bits).
+/// Top-two-bit length shifts in one op and proves `<= 3` to elide slice bounds checks.
+#[cfg(feature = "local-uri")]
+const fn build_encode_quad(extra: &[u8; 256]) -> [u32; 128] {
+    let mut table = [0u32; 128];
+    let mut b = 0usize;
+    while b < 128 {
+        if extra[b] == 0 {
+            table[b] = (b as u32) | (1u32 << 30);
+        } else {
+            table[b] = (b'%' as u32)
+                | ((HEX[b >> 4] as u32) << 8)
+                | ((HEX[b & 0x0F] as u32) << 16)
+                | (3u32 << 30);
+        }
+        b += 1;
+    }
+    table
+}
+
+#[cfg(feature = "local-uri")]
+const COMP_QUAD: [u32; 128] = build_encode_quad(&COMP_EXTRA);
+#[cfg(feature = "local-uri")]
+const URI_QUAD: [u32; 128] = build_encode_quad(&URI_EXTRA);
+
 #[cfg(feature = "local-uri")]
 #[inline(always)]
 fn has_percent_u64(word: u64) -> bool {
@@ -188,35 +213,75 @@ fn flat_latin1_bytes(strings: &crate::string::StringArena, id: StringId) -> Opti
 /// Encodes Latin-1 bytes into `dst` in one pass with no allocations or unwind pads.
 /// Returns `None` if the encoded output does not fit in `dst`.
 #[cfg(feature = "local-uri")]
+#[inline]
 fn encode_latin1_into_slice(
     bytes: &[u8],
     first: usize,
-    table: &[u8; 256],
+    quad: &[u32; 128],
     dst: &mut [u8],
 ) -> Option<usize> {
     let total = dst.len();
     if first > total {
         return None;
     }
-    let (head, mut rest) = dst.split_at_mut(first);
-    if first <= 8 {
-        for (slot, &byte) in head.iter_mut().zip(&bytes[..first]) {
-            *slot = byte;
-        }
+    let len = bytes.len();
+    let (mut i, mut out) = if first < 4 && len >= 4 && total >= 16 {
+        (0, 0)
     } else {
-        head.copy_from_slice(&bytes[..first]);
+        if first > 8 {
+            dst[..first].copy_from_slice(&bytes[..first]);
+        } else if first > 0 && len >= 8 && total >= 8 {
+            dst[..8].copy_from_slice(&bytes[..8]);
+        } else if first > 0 {
+            for (slot, &byte) in dst[..first].iter_mut().zip(&bytes[..first]) {
+                *slot = byte;
+            }
+        }
+        (first, first)
+    };
+    if len >= 4 && total >= 16 {
+        let src_end = len - 4;
+        let dst_end = total - 16;
+        while i <= src_end && out <= dst_end {
+            let word = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap_or([0; 4]));
+            if word & 0x8080_8080 != 0 {
+                break;
+            }
+            let e0 = quad[(word & 0x7F) as usize];
+            let e1 = quad[((word >> 8) & 0x7F) as usize];
+            let e2 = quad[((word >> 16) & 0x7F) as usize];
+            let e3 = quad[((word >> 24) & 0x7F) as usize];
+            let l0 = (e0 >> 30) as usize;
+            let l1 = (e1 >> 30) as usize;
+            let l2 = (e2 >> 30) as usize;
+            let l3 = (e3 >> 30) as usize;
+            let o1 = l0;
+            let o2 = l0 + l1;
+            let o3 = o2 + l2;
+            let used = o2 + (l2 + l3);
+            let chunk = &mut dst[out..out + 16];
+            chunk[0..4].copy_from_slice(&e0.to_le_bytes());
+            chunk[o1..o1 + 4].copy_from_slice(&e1.to_le_bytes());
+            chunk[o2..o2 + 4].copy_from_slice(&e2.to_le_bytes());
+            chunk[o3..o3 + 4].copy_from_slice(&e3.to_le_bytes());
+            out += used;
+            i += 4;
+        }
     }
-    for &byte in &bytes[first..] {
-        let extra = table[usize::from(byte)];
-        if extra == 0 {
-            let (slot, next) = rest.split_first_mut()?;
-            *slot = byte;
-            rest = next;
-        } else if extra == 2 {
-            let (slot, next) = rest.split_first_chunk_mut::<3>()?;
-            let [h0, h1] = HEX_PAIR[usize::from(byte)];
-            *slot = [b'%', h0, h1];
-            rest = next;
+    let mut rest = &mut dst[out..];
+    for &byte in &bytes[i..] {
+        if byte < 128 {
+            let entry = quad[usize::from(byte)];
+            if (entry >> 30) == 1 {
+                let (slot, next) = rest.split_first_mut()?;
+                *slot = byte;
+                rest = next;
+            } else {
+                let (slot, next) = rest.split_first_chunk_mut::<3>()?;
+                let raw = entry.to_le_bytes();
+                *slot = [raw[0], raw[1], raw[2]];
+                rest = next;
+            }
         } else {
             let (slot, next) = rest.split_first_chunk_mut::<6>()?;
             let [a0, a1] = HEX_PAIR[usize::from(0xC0 | (byte >> 6))];
@@ -247,7 +312,12 @@ fn encode_latin1_long(
     let mut out = Vec::new();
     reserve_string_exact(&mut out, out_len, limit)?;
     out.resize(out_len, 0);
-    let _ = encode_latin1_into_slice(bytes, first, table, &mut out);
+    let quad = if core::ptr::eq(table, &URI_EXTRA) {
+        &URI_QUAD
+    } else {
+        &COMP_QUAD
+    };
+    let _ = encode_latin1_into_slice(bytes, first, quad, &mut out);
     Ok(out)
 }
 
@@ -503,10 +573,10 @@ fn encode_id_fast(
     id: StringId,
     include_reserved: bool,
 ) -> Result<StringId, JsError> {
-    let table = if include_reserved {
-        &URI_EXTRA
+    let (table, quad) = if include_reserved {
+        (&URI_EXTRA, &URI_QUAD)
     } else {
-        &COMP_EXTRA
+        (&COMP_EXTRA, &COMP_QUAD)
     };
     if !id.is_gc_managed() {
         if id.0 == 0 {
@@ -535,7 +605,7 @@ fn encode_id_fast(
     }
     if bytes.len() <= ENCODE_STACK_CAP {
         let mut buf = [0u8; ENCODE_STACK_CAP];
-        if let Some(out_len) = encode_latin1_into_slice(bytes, first, table, &mut buf) {
+        if let Some(out_len) = encode_latin1_into_slice(bytes, first, quad, &mut buf) {
             return Ok(heap.strings.intern_known_ascii(&buf[..out_len]));
         }
     }
