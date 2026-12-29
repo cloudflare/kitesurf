@@ -45,7 +45,6 @@ const BODY_MARGINS: [(&str, &[PropertyId]); 4] = [
     ("topmargin", &MARGIN_Y),
 ];
 
-// Sorted case-insensitively so the binary search stays O(log n).
 pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "align",
     "alignment-baseline",
@@ -356,40 +355,48 @@ fn ci_lookup<T: Copy>(value: &str, table: &[(&str, T)]) -> Option<T> {
         .map(|&(_, out)| out)
 }
 
-/// Whether `name_lower` is an HTML or SVG presentational hint attribute.
-pub fn is_presentational_hint_attr(name_lower: &str) -> bool {
-    may_be_hint_attr(name_lower) && contains_ci(PRESENTATIONAL_HINT_ATTRS, name_lower)
+/// Hash table of the hint attribute names: one plus the index of the name, zero if empty.
+static HINT_SLOTS: [u8; 256] = {
+    let mut slots = [0u8; 256];
+    let mut index = 0;
+    while index < PRESENTATIONAL_HINT_ATTRS.len() {
+        let mut slot = name_slot(PRESENTATIONAL_HINT_ATTRS[index].as_bytes());
+        while slots[slot] != 0 {
+            slot = (slot + 1) & 255;
+        }
+        index += 1;
+        slots[slot] = index as u8;
+    }
+    slots
+};
+
+/// The factors leave most slots of common names such as class, id, href and style empty.
+const fn name_slot(name: &[u8]) -> usize {
+    let first = (name[0] | 0x20) as usize;
+    let middle = (name[name.len() / 2] | 0x20) as usize;
+    let last = (name[name.len() - 1] | 0x20) as usize;
+    (first * 17 + middle * 5 + last * 23 + name.len() * 17) & 255
+}
+
+/// Whether `name` is an HTML or SVG presentational hint attribute. Runs for every attribute
+/// of the page.
+pub fn is_presentational_hint_attr(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut slot = name_slot(name.as_bytes());
+    while HINT_SLOTS[slot] != 0 {
+        let known = PRESENTATIONAL_HINT_ATTRS[usize::from(HINT_SLOTS[slot]) - 1];
+        if known.len() == name.len() && crate::ascii::eq_ci(known, name) {
+            return true;
+        }
+        slot = (slot + 1) & 255;
+    }
+    false
 }
 
 fn contains_ci(table: &[&str], name: &str) -> bool {
     table.binary_search_by(|probe| cmp_ci(probe, name)).is_ok()
-}
-
-/// Bit masks of the hint attribute name lengths, indexed by `name_slot`.
-static HINT_NAME_LENS: [u32; 64] = {
-    let mut lens = [0; 64];
-    let mut index = 0;
-    while index < PRESENTATIONAL_HINT_ATTRS.len() {
-        let name = PRESENTATIONAL_HINT_ATTRS[index].as_bytes();
-        lens[name_slot(name[0], name[name.len() - 1])] |= 1 << name.len();
-        index += 1;
-    }
-    lens
-};
-
-/// The factor keeps common names such as class, id, href and style out of the used slots.
-const fn name_slot(first: u8, last: u8) -> usize {
-    ((first | 0x20).wrapping_mul(27) ^ (last | 0x20)) as usize & 63
-}
-
-/// Runs for every attribute of the page, so most names must fail on one table lookup.
-fn may_be_hint_attr(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
-        return false;
-    };
-    let lens = HINT_NAME_LENS[name_slot(first, last)];
-    bytes.len() < 32 && lens >> bytes.len() & 1 != 0
 }
 
 /// Append the presentational hints declared by `node`'s attributes to `out`.
@@ -1094,7 +1101,7 @@ fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let tag = dom.tag_name(node).unwrap_or("");
     let geometry = ci_lookup(tag, SVG_GEOMETRY_ATTRS).unwrap_or(&[]);
     dom.for_each_attr_name(node, |name| {
-        if !may_be_hint_attr(name) {
+        if !is_presentational_hint_attr(name) {
             return;
         }
         let Some(raw) = dom.attr_value(node, name) else {
@@ -1417,9 +1424,6 @@ mod tests {
         ];
         for attr in plain {
             assert!(!is_presentational_hint_attr(attr), "{attr}");
-        }
-        for attr in ["class", "id", "href", "src", "style", "title", "value"] {
-            assert!(!may_be_hint_attr(attr), "{attr}");
         }
         assert!(SVG_PRESENTATION_ATTRS.is_sorted());
         for attr in SVG_PRESENTATION_ATTRS {
