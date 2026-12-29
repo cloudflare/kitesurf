@@ -2955,19 +2955,16 @@ impl LayoutEngine {
         found
     }
 
-    /// Whether a dirty node or a changed child list is inside a freed block, which in-place layout
-    /// cannot lay out around.
+    /// Whether a changed child list is inside a freed block, which in-place layout cannot lay out
+    /// around. A dirty text in a freed block is laid out with its block.
     fn edits_touch_freed(
         &self,
         doc: &Document,
-        dirty: &DirtyNodes<'_>,
         changes: &[wave_dom::child_changes::ChildChange],
     ) -> bool {
-        let touches = |node: NodeId| self.freed_ancestor(doc, node).is_some();
-        if dirty.nodes().iter().any(|&node| touches(node)) {
-            return true;
-        }
-        changes.iter().any(|change| touches(change.parent))
+        changes
+            .iter()
+            .any(|change| self.freed_ancestor(doc, change.parent).is_some())
     }
 
     /// Lay out the freed blocks that hold `node`, outermost first, and those below it.

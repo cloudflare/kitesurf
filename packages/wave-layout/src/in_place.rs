@@ -51,7 +51,7 @@ impl LayoutEngine {
         changes: &[ChildChange],
     ) -> bool {
         self.in_place_changed = false;
-        if self.fragments.has_freed_blocks() && self.edits_touch_freed(doc, dirty, changes) {
+        if self.fragments.has_freed_blocks() && self.edits_touch_freed(doc, changes) {
             return false;
         }
         let is_plain_page =
@@ -62,8 +62,25 @@ impl LayoutEngine {
         let Some(mut edits) = Edits::of(doc, dirty, changes) else {
             return false;
         };
-        let has_texts = !edits.texts.is_empty();
-        if edits.texts.len() > MAX_TEXTS || !(has_texts || edits.has_changes()) {
+        let mut freed: Vec<BoxId> = Vec::new();
+        if self.fragments.has_freed_blocks() {
+            let mut texts = Vec::with_capacity(edits.texts.len());
+            for &node in &edits.texts {
+                let Some(block) = self.freed_ancestor(doc, node) else {
+                    texts.push(node);
+                    continue;
+                };
+                let Some(box_id) = self.fragments.get(block).map(|fragment| fragment.box_id) else {
+                    return false;
+                };
+                if !freed.contains(&box_id) {
+                    freed.push(box_id);
+                }
+            }
+            edits.texts = texts;
+        }
+        let has_texts = !edits.texts.is_empty() || !freed.is_empty();
+        if edits.texts.len() + freed.len() > MAX_TEXTS || !(has_texts || edits.has_changes()) {
             return false;
         }
         let has_ruby_or_split = self.boxes.has_ruby() || self.boxes.has_split_inlines();
@@ -73,13 +90,17 @@ impl LayoutEngine {
         // Every edit leaves the lines of the old text behind, and without a pass nothing else drops
         // them.
         self.evict_far_text();
-        let is_done = self.lay_out_children(text, &mut edits) && {
-            let texts = self.find_texts(doc, &edits.texts);
-            texts.is_some_and(|texts| {
-                let mut texts = texts.into_iter();
-                texts.all(|id| self.lay_out_text(doc, text, id))
-            })
-        };
+        let is_done = self.lay_out_children(text, &mut edits)
+            && freed
+                .iter()
+                .all(|&box_id| self.lay_out_block(doc, text, box_id, NewContent::default()))
+            && {
+                let texts = self.find_texts(doc, &edits.texts);
+                texts.is_some_and(|texts| {
+                    let mut texts = texts.into_iter();
+                    texts.all(|id| self.lay_out_text(doc, text, id))
+                })
+            };
         self.cache.prepared.end_pass();
         if !is_done {
             return false;

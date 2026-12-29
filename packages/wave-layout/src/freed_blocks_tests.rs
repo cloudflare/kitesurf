@@ -171,6 +171,50 @@ fn edits_inside_a_freed_block_match_a_fresh_layout() {
 }
 
 #[test]
+fn a_text_edit_in_a_freed_block_matches_a_fresh_layout() {
+    let body = "<div class='spacer'></div><section id='far'>\
+                <p id='p' style='width:30px'>one</p></section>";
+    let mut page = Page::new(body, true);
+    let far = page.node("far");
+    assert!(page.is_freed(far));
+    let p = page.node("p");
+    let text = page
+        .doc
+        .links(p)
+        .and_then(|links| links.first_child())
+        .expect("text");
+    assert!(page.doc.set_text(text, "one two three"));
+    page.relayout();
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+}
+
+#[test]
+fn two_text_edits_in_a_freed_block_match_a_fresh_layout() {
+    let body = "<div class='spacer'></div><section id='far'>\
+                <p id='p' style='width:30px'>one</p></section>";
+    let mut page = Page::new(body, true);
+    let far = page.node("far");
+    assert!(page.is_freed(far));
+    let p = page.node("p");
+    let text = page
+        .doc
+        .links(p)
+        .and_then(|links| links.first_child())
+        .expect("text");
+    assert!(page.doc.set_text(text, "one two three"));
+    page.relayout();
+    assert!(!page.is_freed(far), "the block is laid out again");
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+    assert!(page.doc.set_text(text, "one two three four five"));
+    page.relayout();
+    assert!(!page.is_freed(far), "the block stays laid out");
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+}
+
+#[test]
 fn reads_after_freeing_match_a_fresh_layout_with_reused_ids() {
     let mut page = Page::new(BODY, true);
     let kept = Page::new(BODY, false);

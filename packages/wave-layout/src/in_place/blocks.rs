@@ -162,6 +162,10 @@ impl LayoutEngine {
         content: &NewContent,
     ) -> Option<bool> {
         let id = self.cache.last_fragment(block)?;
+        let is_freed = self.fragments.is_freed_block(id);
+        if is_freed {
+            self.fragments.remove_freed_block(id);
+        }
         let entry = *self.cache.layout_of(block, id)?;
         let flow = self.fragments.take_flow(id)?;
         if entry.flags & !KNOWN_FLAGS != 0 {
@@ -208,7 +212,21 @@ impl LayoutEngine {
             }
         };
         self.put_block(id, rect);
-        self.round_block(id, rect, &opened.kept, &fresh)?;
+        if is_freed {
+            let origin = self.origin_around(id);
+            let grid = self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT);
+            round_grid::round_subtree(
+                &mut self.fragments,
+                &self.boxes,
+                grid,
+                &mut self.round_backup,
+                id,
+                rect,
+                origin,
+            );
+        } else {
+            self.round_block(id, rect, &opened.kept, &fresh)?;
+        }
         let is_same = looks_the_same && self.waiting_in(id, &entry)? == waiting;
         if is_same {
             self.pass_on_last_baseline(id, old.last_baseline())?;

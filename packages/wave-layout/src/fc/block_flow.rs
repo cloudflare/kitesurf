@@ -495,6 +495,10 @@ impl LayoutCtx<'_> {
         if is_small && !is_linked {
             return None;
         }
+        // A freed block has no old fragment for any of its children, and lays them out fresh.
+        if id.is_none() && !in_place.is_resumed {
+            return None;
+        }
         in_place.needs_pass = true;
         id
     }
