@@ -513,6 +513,9 @@ enum MediaFeatureKind {
     AspectRatio,
     Resolution,
     Color,
+    Number,
+    /// Accepted keywords with whether each matches, and the boolean form.
+    Fixed(&'static [(&'static str, bool)], bool),
 }
 
 const MEDIA_FEATURES: &[(&str, MediaFeatureKind)] = &[
@@ -523,11 +526,84 @@ const MEDIA_FEATURES: &[(&str, MediaFeatureKind)] = &[
     ("pointer", MediaFeatureKind::Pointer),
     ("width", MediaFeatureKind::Length),
     ("height", MediaFeatureKind::Length),
+    ("device-width", MediaFeatureKind::Length),
+    ("device-height", MediaFeatureKind::Length),
     ("aspect-ratio", MediaFeatureKind::AspectRatio),
+    ("device-aspect-ratio", MediaFeatureKind::AspectRatio),
     ("resolution", MediaFeatureKind::Resolution),
     ("color", MediaFeatureKind::Color),
     ("monochrome", MediaFeatureKind::Color),
     ("color-index", MediaFeatureKind::Color),
+    ("grid", MediaFeatureKind::Number),
+    ("-webkit-transform-3d", MediaFeatureKind::Number),
+    ("-webkit-device-pixel-ratio", MediaFeatureKind::Number),
+    (
+        "update",
+        MediaFeatureKind::Fixed(&[("none", false), ("slow", false), ("fast", true)], true),
+    ),
+    (
+        "overflow-block",
+        MediaFeatureKind::Fixed(&[("none", false), ("scroll", true), ("paged", false)], true),
+    ),
+    (
+        "overflow-inline",
+        MediaFeatureKind::Fixed(&[("none", false), ("scroll", true)], true),
+    ),
+    (
+        "color-gamut",
+        MediaFeatureKind::Fixed(&[("srgb", true), ("p3", false), ("rec2020", false)], true),
+    ),
+    (
+        "dynamic-range",
+        MediaFeatureKind::Fixed(&[("standard", true), ("high", false)], true),
+    ),
+    (
+        "prefers-contrast",
+        MediaFeatureKind::Fixed(
+            &[
+                ("no-preference", true),
+                ("more", false),
+                ("less", false),
+                ("custom", false),
+            ],
+            false,
+        ),
+    ),
+    (
+        "prefers-reduced-transparency",
+        MediaFeatureKind::Fixed(&[("no-preference", true), ("reduce", false)], false),
+    ),
+    (
+        "forced-colors",
+        MediaFeatureKind::Fixed(&[("none", true), ("active", false)], false),
+    ),
+    (
+        "display-mode",
+        MediaFeatureKind::Fixed(
+            &[
+                ("browser", true),
+                ("fullscreen", false),
+                ("standalone", false),
+                ("minimal-ui", false),
+                ("window-controls-overlay", false),
+                ("tabbed", false),
+                ("picture-in-picture", false),
+                ("unframed", false),
+            ],
+            true,
+        ),
+    ),
+    (
+        "scripting",
+        MediaFeatureKind::Fixed(
+            &[("enabled", true), ("none", false), ("initial-only", false)],
+            true,
+        ),
+    ),
+    (
+        "scan",
+        MediaFeatureKind::Fixed(&[("progressive", false), ("interlace", false)], false),
+    ),
 ];
 
 fn feature_entry(token: &str) -> Option<(&'static str, MediaFeatureKind)> {
@@ -549,6 +625,12 @@ fn is_comparable(kind: MediaFeatureKind) -> bool {
 
 // Canonical name, kind and comparison operator for a media feature name.
 fn resolve_feature(name: &str) -> Option<(&'static str, MediaFeatureKind, &'static str)> {
+    if let Some(rest) = crate::values::calc::strip_prefix_ci(name, "-webkit-") {
+        let (base, op) = feature_bound(rest);
+        if crate::ascii::eq_ci(base, "device-pixel-ratio") {
+            return Some(("-webkit-device-pixel-ratio", MediaFeatureKind::Number, op));
+        }
+    }
     let any = crate::values::calc::strip_prefix_ci(name, "any-");
     let (candidate, op) = match any {
         Some(base) => (base, "="),
@@ -587,7 +669,25 @@ fn eval_named_feature(
             media.prefers_reduced_motion(),
         ),
         MediaFeatureKind::Hover | MediaFeatureKind::Pointer => interaction_matches(kind, value),
+        MediaFeatureKind::Fixed(values, _) => values
+            .iter()
+            .find(|(keyword, _)| crate::ascii::eq_ci(value, keyword))
+            .map(|(_, matches)| *matches),
         _ => compare_feature(known, op, value, media, limits),
+    }
+}
+
+// Boolean form of a media feature: its name alone in parentheses.
+fn boolean_feature(name: &str, media: &dyn MediaEnv) -> Option<bool> {
+    let (known, kind, op) = resolve_feature(name)?;
+    if op != "=" {
+        return None;
+    }
+    match kind {
+        MediaFeatureKind::Orientation | MediaFeatureKind::ColorScheme => Some(true),
+        MediaFeatureKind::ReducedMotion => Some(media.prefers_reduced_motion()),
+        MediaFeatureKind::Fixed(_, boolean) => Some(boolean),
+        _ => Some(feature_actual(known, media)? > 0.0),
     }
 }
 
@@ -628,11 +728,11 @@ pub(crate) fn feature_bound(name: &str) -> (&str, &'static str) {
 }
 
 #[inline(never)]
-fn feature_actual(base: &str, media: &dyn MediaEnv) -> Option<f32> {
-    match canonical_feature(base)? {
-        "width" => Some(media.viewport_width()),
-        "height" => Some(media.viewport_height()),
-        "aspect-ratio" => {
+fn feature_actual(known: &str, media: &dyn MediaEnv) -> Option<f32> {
+    match known {
+        "width" | "device-width" => Some(media.viewport_width()),
+        "height" | "device-height" => Some(media.viewport_height()),
+        "aspect-ratio" | "device-aspect-ratio" => {
             let height = media.viewport_height();
             if height == 0.0 {
                 Some(0.0)
@@ -640,10 +740,11 @@ fn feature_actual(base: &str, media: &dyn MediaEnv) -> Option<f32> {
                 Some(media.viewport_width() / height)
             }
         }
-        "resolution" => Some(media.device_pixel_ratio()),
+        "resolution" | "-webkit-device-pixel-ratio" => Some(media.device_pixel_ratio()),
         "color" => Some(f32::from(media.color_bits())),
-        // No target is monochrome or uses a color table.
-        "monochrome" | "color-index" => Some(0.0),
+        // No target is monochrome, uses a color table or has a grid.
+        "monochrome" | "color-index" | "grid" => Some(0.0),
+        "-webkit-transform-3d" => Some(1.0),
         _ => None,
     }
 }
@@ -656,11 +757,20 @@ fn compare_feature(
     media: &dyn MediaEnv,
     limits: &StyleLimits,
 ) -> Option<bool> {
-    let actual = feature_actual(base, media)?;
-    let target = match canonical_feature(base)? {
-        "aspect-ratio" => parse_ratio(raw)?,
+    let (known, _) = feature_entry(base)?;
+    let actual = feature_actual(known, media)?;
+    let target = match known {
+        "aspect-ratio" | "device-aspect-ratio" => parse_ratio(raw)?,
         "resolution" => parse_resolution(raw)?,
-        "color" | "monochrome" | "color-index" => crate::ascii::parse_css_f32(raw)?,
+        "grid" => match crate::ascii::parse_css_f32(raw) {
+            Some(number) if number == 0.0 || number == 1.0 => number,
+            _ => return None,
+        },
+        "color"
+        | "monochrome"
+        | "color-index"
+        | "-webkit-transform-3d"
+        | "-webkit-device-pixel-ratio" => crate::ascii::parse_css_f32(raw)?,
         _ => parse_length_px(raw, media, limits)?,
     };
     Some(cmp_op(actual, op, target))
@@ -790,8 +900,7 @@ fn eval_range_feature(inner: &str, media: &dyn MediaEnv, limits: &StyleLimits) -
             if interaction_base(name).is_some() {
                 Some(true)
             } else {
-                let base = canonical_feature(name)?;
-                Some(feature_actual(base, media)? > 0.0)
+                boolean_feature(name, media)
             }
         }
         [lhs, op, rhs] => {
@@ -1039,6 +1148,26 @@ mod tests {
 
     fn sup(cond: &str) -> bool {
         eval_supports_condition(cond, &StyleLimits::default())
+    }
+
+    #[test]
+    fn fixed_and_legacy_media_features() {
+        let limits = crate::limits::StyleLimits::default();
+        let media = crate::dom::DefaultMediaEnv {
+            width: 800.0,
+            height: 600.0,
+            dpr: 2.0,
+            ..Default::default()
+        };
+        let eval = |query: &str| eval_media_query_list(query, &media, &limits);
+        assert!(eval("(-webkit-min-device-pixel-ratio: 2)"));
+        assert!(eval("(min-device-width: 100px)"));
+        assert!(eval("(device-aspect-ratio: 4/3)"));
+        assert!(eval("(update: fast)"));
+        assert!(eval("(color-gamut: srgb)"));
+        assert!(eval("(scripting: enabled)"));
+        assert!(!eval("(update: bogus)"));
+        assert!(!eval("(prefers-contrast)"));
     }
 
     #[test]
