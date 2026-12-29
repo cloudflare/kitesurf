@@ -7,11 +7,15 @@
 
 use core::hash::{Hash, Hasher};
 
-use crate::hash::{SeededHasher, hash_u32, hash_u32_keyed, hash_u64, u32_keys};
+use crate::hash::{
+    SeededHasher, U32_ODD_HALVES, U32_SECRET0, U32_SECRET1, hash_u32, hash_u32_keyed,
+    hash_u32_mixed, hash_u64, u32_keys,
+};
 use crate::heap::Heap;
-use crate::value::{BigIntId, CANON_NAN, Value};
+use crate::value::{BigIntId, CANON_NAN, TAG_INT32, Value};
 
-const DOMAIN_INT: u64 = 0x1656_67b1_9e37_79f9;
+const DOMAIN_INT: u64 = U32_SECRET0 ^ TAG_INT32;
+const INT_KEY1: u64 = DOMAIN_INT ^ U32_SECRET1;
 const DOMAIN_OBJ: u64 = 0x5555_5555_a5a5_a5a5;
 const DOMAIN_NUMBER: u64 = 0x243f_6a88_85a3_08d3;
 const DOMAIN_BIGINT: u64 = 0x1319_8a2e_0370_7344;
@@ -36,6 +40,31 @@ pub(crate) fn hash_parts(
     hash_parts_with_seed(strings.seed(), value, strings, bigints)
 }
 
+/// Hashes a NaN-boxed `i32` value directly without stripping its tag or adding an offset.
+/// `DOMAIN_INT` cancels `U32_SECRET0 ^ TAG_INT32` so this matches `hash_i32_keyed` bit for bit.
+#[inline(always)]
+pub(crate) const fn hash_i32_value(seed: u64, value: Value) -> u32 {
+    hash_u32_mixed(value.to_bits() ^ seed, (seed ^ INT_KEY1) | U32_ODD_HALVES)
+}
+
+/// Hashes any key already known not to be an inline `i32`.
+/// Avoids a redundant `i32` branch on collection fast paths and keeps string hashing inline.
+#[inline(always)]
+pub(crate) fn hash_non_i32(
+    value: Value,
+    strings: &mut crate::string::StringArena,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
+) -> u32 {
+    if value.is_object() {
+        return hash_u32(strings.seed() ^ DOMAIN_OBJ, value.to_bits() as u32);
+    }
+    if let Some(id) = value.as_string() {
+        let seed = strings.seed();
+        return strings.hash_text(id, seed);
+    }
+    hash_parts_slow(strings.seed(), value, bigints)
+}
+
 #[inline(always)]
 pub(crate) fn hash_parts_with_seed(
     seed: u64,
@@ -44,7 +73,7 @@ pub(crate) fn hash_parts_with_seed(
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> u32 {
     if value.is_i32() {
-        return hash_u32(seed ^ DOMAIN_INT, (value.to_bits() as u32).wrapping_add(1));
+        return hash_i32_value(seed, value);
     }
     if value.is_object() {
         return hash_u32(seed ^ DOMAIN_OBJ, value.to_bits() as u32);
@@ -66,7 +95,7 @@ pub(crate) const fn i32_hash_keys(seed: u64) -> (u64, u64) {
 /// Matches `hash_parts_with_seed` bit-for-bit without re-deriving keys per item.
 #[inline(always)]
 pub(crate) const fn hash_i32_keyed(k0: u64, k1: u64, item: i32) -> u32 {
-    hash_u32_keyed(k0, k1, (item as u32).wrapping_add(1))
+    hash_u32_keyed(k0, k1, item as u32)
 }
 
 #[cold]
@@ -80,7 +109,7 @@ fn hash_parts_slow(
         let number = value.as_f64_unchecked();
         let int = number as i32;
         if f64::from(int) == number {
-            return hash_u32(seed ^ DOMAIN_INT, (int as u32).wrapping_add(1));
+            return hash_i32_value(seed, Value::from_i32(int));
         }
         let bits = if number.is_nan() {
             CANON_NAN
@@ -101,10 +130,20 @@ fn hash_parts_slow(
 }
 
 /// Objects, symbols, booleans, `null`, and `undefined` only match identical bit patterns.
-/// Knowing this lets scans reject mismatches inline without calling the slow path.
+/// Their top tags are the even offsets `0, 2, 4` from `0xFFF9`, so one test covers all.
 #[inline(always)]
 fn is_bit_unique(key: Value) -> bool {
-    key.is_object() || key.is_symbol() || key.is_bool() || key.is_nullish()
+    let d = ((key.to_bits() >> 48) as u32).wrapping_sub(0xFFF9);
+    d <= 4 && (d & 1) == 0
+}
+
+/// Compares a stored key against a bit-exact probe while keeping test comparison counts.
+/// Sound on `OrderedTable` keys because `canonical_key` normalizes integer doubles to `i32`.
+#[inline(always)]
+pub(crate) fn key_bits_eq(left: Value, right: Value) -> bool {
+    #[cfg(test)]
+    COMPARISONS.set(COMPARISONS.get() + 1);
+    left.to_bits() == right.to_bits()
 }
 
 /// Compares `left` and `right` with ECMAScript `SameValueZero`.
@@ -402,5 +441,32 @@ mod tests {
         let before = heap.strings.live_bytes();
         let _ = hash_value(Value::from_string(slice), &mut heap);
         assert_eq!(heap.strings.live_bytes(), before);
+    }
+
+    #[test]
+    fn i32_hash_paths_agree_bit_for_bit() {
+        let mut heap = Heap::new();
+        for seed in [0x1111_2222_3333_4444u64, 0xaaaa_bbbb_cccc_dddd, 1, u64::MAX] {
+            let (k0, k1) = i32_hash_keys(seed);
+            for n in [0, 1, -1, 42, 123_456, i32::MIN, i32::MAX] {
+                let direct = hash_i32_value(seed, Value::from_i32(n));
+                let keyed = hash_i32_keyed(k0, k1, n);
+                let from_int = hash_parts_with_seed(
+                    seed,
+                    Value::from_i32(n),
+                    &mut heap.strings,
+                    &heap.bigints,
+                );
+                let from_f64 = hash_parts_with_seed(
+                    seed,
+                    Value::from_f64(f64::from(n)),
+                    &mut heap.strings,
+                    &heap.bigints,
+                );
+                assert_eq!(direct, keyed, "seed={seed:#x} n={n}");
+                assert_eq!(direct, from_int, "seed={seed:#x} n={n}");
+                assert_eq!(direct, from_f64, "seed={seed:#x} n={n}");
+            }
+        }
     }
 }

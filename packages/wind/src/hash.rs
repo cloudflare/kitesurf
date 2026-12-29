@@ -16,6 +16,9 @@ const SECRET1: u64 = 0x8bb8_4b93_962e_acc9;
 const SECRET2: u64 = 0x4b33_a62e_d433_d4a3;
 const ODD_HALVES: u64 = 0x0000_0001_0000_0001;
 const MIX32_MUL: u32 = 0x85eb_ca6b;
+pub(crate) const U32_SECRET0: u64 = SECRET0;
+pub(crate) const U32_SECRET1: u64 = SECRET1;
+pub(crate) const U32_ODD_HALVES: u64 = ODD_HALVES;
 pub(crate) const STRING_HASH_DOMAIN: u64 = 0xa5a5_5a5a_3c6e_f372;
 
 static SEED: AtomicU64 = AtomicU64::new(0);
@@ -120,20 +123,26 @@ pub(crate) const fn hash_u64(seed: u64, value: u64) -> u64 {
 }
 
 /// Derives the `(k0, k1)` pair consumed by `hash_u32_keyed` for a domain-separated seed.
-/// Odd-half masking keeps both 32-bit halves of `k1` coprime to power-of-two tables.
+/// XOR derivation lets callers fold domain tags into `SECRET0` and `SECRET1` at compile time.
 #[inline(always)]
 pub(crate) const fn u32_keys(seed: u64) -> (u64, u64) {
-    (seed ^ SECRET0, seed.wrapping_add(SECRET1) | ODD_HALVES)
+    (seed ^ SECRET0, (seed ^ SECRET1) | ODD_HALVES)
+}
+
+/// Finishes a pre-XORed 64-bit keyed multiply with an invertible 32-bit mix.
+/// Rotating by 16 places the mixed upper product bits into the low bucket-index bits.
+#[inline(always)]
+pub(crate) const fn hash_u32_mixed(x_xor_k0: u64, k1: u64) -> u32 {
+    let mixed = x_xor_k0.wrapping_mul(k1);
+    let h = ((mixed >> 32) ^ (mixed >> 48)) as u32;
+    h.wrapping_mul(MIX32_MUL).rotate_right(16)
 }
 
 /// Pre-keyed multiply-shift hash with an invertible 32-bit finalizer for bulk loops.
 /// Breaks linear-stride progressions while using one 64-bit and one 32-bit multiply.
 #[inline(always)]
 pub(crate) const fn hash_u32_keyed(k0: u64, k1: u64, value: u32) -> u32 {
-    let mixed = ((value as u64) ^ k0).wrapping_mul(k1);
-    let h = (mixed >> 32) as u32;
-    let h = (h ^ (h >> 16)).wrapping_mul(MIX32_MUL);
-    h ^ (h >> 15)
+    hash_u32_mixed((value as u64) ^ k0, k1)
 }
 
 /// Keyed 32-bit hash for integer, object-id, and pre-hashed keys without pre-seed folding.
