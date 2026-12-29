@@ -8,7 +8,7 @@ use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 
-use super::{Fragment, FragmentId, FragmentTree, FreedBlock, LayoutCache};
+use super::{Fragment, FragmentId, FragmentTree, FreedBlock, LayoutCache, SlotKind};
 use crate::context::ConstraintSpace;
 use crate::DenseBits;
 
@@ -75,7 +75,9 @@ impl FragmentTree {
                 self.split_blocks.remove(&id);
             }
             self.evicted_layouts.remove(id);
+            self.evicted_shifts.remove(&id);
             self.partial_lines.remove(&id);
+            self.evicted_lines.remove(&id);
             self.flows.remove(id);
             if !self.pending_oofs.is_empty() {
                 self.pending_oofs.remove(&id);
@@ -127,8 +129,8 @@ impl FragmentTree {
     }
 
     fn remove_inline_entries_of(&mut self, node: NodeId, id: FragmentId) {
-        if self.inline_node_fragment.get(&node) == Some(&id) {
-            self.inline_node_fragment.remove(&node);
+        if self.node_fragments.get(SlotKind::Inline, &node) == Some(&id) {
+            self.node_fragments.remove(SlotKind::Inline, &node);
         }
         if self.letter_fragments.get(&node) == Some(&id) {
             self.letter_fragments.remove(&node);
@@ -140,11 +142,11 @@ impl FragmentTree {
 
     fn remove_freed_entries_of(&mut self, node: NodeId, freed: &FxHashSet<FragmentId>) {
         if self
-            .inline_node_fragment
-            .get(&node)
+            .node_fragments
+            .get(SlotKind::Inline, &node)
             .is_some_and(|id| freed.contains(id))
         {
-            self.inline_node_fragment.remove(&node);
+            self.node_fragments.remove(SlotKind::Inline, &node);
         }
         if self
             .letter_fragments
@@ -200,7 +202,8 @@ impl FragmentTree {
         self.freed_dirty = false;
         let arena = &self.fragments;
         let is_live = |id: &FragmentId| arena.get(id.index()).is_some();
-        self.inline_node_fragment.retain(|id| is_live(id));
+        self.node_fragments
+            .retain(SlotKind::Inline, |id| is_live(id));
         self.letter_fragments.retain(|_, id| is_live(id));
         self.inline_node_extra.retain(|_, ids| {
             ids.retain(|id| is_live(id));

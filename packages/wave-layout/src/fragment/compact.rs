@@ -141,6 +141,26 @@ impl FragmentTree {
         let items = lines.iter().flat_map(|line| self.line_items(line));
         let pieces: SmallVec<[(NodeId, PhysicalRect); 4]> =
             items.filter_map(inline_piece).collect();
+        if partial.is_none() && self.in_columns(id) {
+            let layout = self.evicted_layouts.get(id);
+            let vertical = layout.is_some_and(|layout| layout.space.writing_mode.is_vertical());
+            let shift = self.evicted_shift(id).unwrap_or_default();
+            let rows: Box<[(f32, f32)]> = lines
+                .iter()
+                .map(|line| {
+                    let (at, size) = if vertical {
+                        (line.rect.x, line.rect.width)
+                    } else {
+                        (line.rect.y, line.rect.height)
+                    };
+                    let start = at - if vertical { shift.0 } else { shift.1 };
+                    (start, start + size)
+                })
+                .collect();
+            if !rows.is_empty() {
+                self.evicted_lines.insert(id, rows);
+            }
+        }
         // A table cell places its content by this when only the rest of its row changes. It asks
         // before it moves the lines.
         if partial.is_none() {
@@ -261,6 +281,9 @@ impl FragmentTree {
                 self.set_evicted_shift(copy, old.evicted_shift(id).unwrap_or_default());
                 if let Some(&partial) = old.partial_lines.get(&id) {
                     self.partial_lines.insert(copy, partial);
+                }
+                if let Some(lines) = old.evicted_lines.get(&id) {
+                    self.evicted_lines.insert(copy, lines.clone());
                 }
             }
         }

@@ -1498,6 +1498,8 @@ pub struct FragmentTree {
     /// The kept rows of the very large texts that are partial. Almost none of the evicted texts
     /// have any, so they are kept apart.
     partial_lines: FxHashMap<FragmentId, PartialLines>,
+    /// Where the lines of text in columns that has none were, along its block axis.
+    pub(crate) evicted_lines: FxHashMap<FragmentId, Box<[(f32, f32)]>>,
     /// The collapsed margins of boxes that collapse through, which many blocks have. Kept apart
     /// from `extras` so that the large cold record is only made for the rare rest.
     collapsed_margins: ChunkedMap<(MarginStrut, MarginStrut)>,
@@ -1547,6 +1549,7 @@ impl FragmentTree {
         self.extras.shrink_to_fit();
         self.partial_lines.shrink_to_fit();
         self.evicted_shifts.shrink_to_fit();
+        self.evicted_lines.shrink_to_fit();
         self.node_fragments.shrink_to_fit();
         self.node_extra_fragments.shrink_to_fit();
         self.invalidate_child_index();
@@ -2043,8 +2046,9 @@ impl FragmentTree {
         };
         self.evicted_layouts.insert(id, layout);
         self.evicted_shifts.remove(&id);
-        if !self.partial_lines.is_empty() {
+        if !self.partial_lines.is_empty() || !self.evicted_lines.is_empty() {
             self.partial_lines.remove(&id);
+            self.evicted_lines.remove(&id);
         }
     }
 
@@ -2062,6 +2066,23 @@ impl FragmentTree {
         } else {
             self.evicted_shifts.insert(id, shift);
         }
+    }
+
+    /// Keep where the lines of a text that has none were, along its block axis.
+    pub(crate) fn set_evicted_lines(&mut self, id: FragmentId, lines: Vec<(f32, f32)>) {
+        if !lines.is_empty() && self.evicted_layouts.contains_key(id) {
+            self.evicted_lines.insert(id, lines.into());
+        }
+    }
+
+    /// Whether columns hold the fragment `id`, directly or around it.
+    pub(crate) fn in_columns(&self, id: FragmentId) -> bool {
+        std::iter::successors(Some(id), |&id| self.get(id)?.parent).any(|id| {
+            matches!(
+                self.get(id).map(Fragment::payload),
+                Some(FragmentPayload::Columns(_))
+            )
+        })
     }
 
     /// The kept rows of a text that has only some of its lines.
@@ -2090,6 +2111,9 @@ impl FragmentTree {
             self.set_evicted_shift(id, src.evicted_shift(src_id).unwrap_or_default());
             if let Some(partial) = src.partial_lines(src_id) {
                 self.partial_lines.insert(id, partial);
+            }
+            if let Some(lines) = src.evicted_lines.get(&src_id) {
+                self.evicted_lines.insert(id, lines.clone());
             }
         }
     }
@@ -2379,6 +2403,7 @@ impl FragmentTree {
                 self.evicted_layouts.remove(id);
                 self.evicted_shifts.remove(&id);
                 self.partial_lines.remove(&id);
+                self.evicted_lines.remove(&id);
                 self.freed_blocks.remove(&id);
                 self.flows.remove(id);
                 self.pending_oofs.remove(&id);
@@ -3022,6 +3047,7 @@ impl FragmentTree {
         self.evicted_layouts.remove(new_id);
         self.evicted_shifts.remove(&new_id);
         self.partial_lines.remove(&new_id);
+        self.evicted_lines.remove(&new_id);
         self.left_floats.remove(&new_id);
         self.replaced.insert(new_id, Some(old_id));
     }
@@ -3050,6 +3076,7 @@ impl FragmentTree {
             self.evicted_layouts.remove(id);
             self.evicted_shifts.remove(&id);
             self.partial_lines.remove(&id);
+            self.evicted_lines.remove(&id);
             self.flows.remove(id);
             self.clear_extras(id, |record| record.field_text = None);
             self.replaced.insert(id, None);

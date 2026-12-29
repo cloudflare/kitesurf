@@ -472,3 +472,24 @@ fn text_that_fits_exactly_does_not_wrap_in_a_box_with_negative_margins() {
         assert_link_on_one_line(&page, name);
     }
 }
+
+#[test]
+fn an_absolute_box_after_text_in_columns_stays_below_it() {
+    let body = "<div class='columns' style='columns:2;width:240px'>\
+        <p>one<br>two<br>three<br>four</p><p>five<br>six<br>seven</p>\
+        <div class='abs'>box</div></div>";
+    let body = format!("{STYLE}{body}");
+    let mut page = Page::new(&body, true);
+    let mut kept = Page::new(&body, false);
+    let rect = |page: &Page| -> Vec<[i32; 4]> {
+        let node = page.select(".abs")[0];
+        let rects = page.engine.client_rects(node);
+        rects.into_iter().map(units).collect()
+    };
+    assert!(evicted(&page) > 0, "the text starts without lines");
+    assert_eq!(rect(&page), rect(&kept), "before scrolling");
+    page.scroll_to(5000.0);
+    kept.scroll_to(5000.0);
+    assert_eq!(evicted(&page), 0, "the text has its lines in view");
+    assert_eq!(rect(&page), rect(&kept), "after scrolling");
+}

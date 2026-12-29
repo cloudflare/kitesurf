@@ -724,10 +724,28 @@ fn visit_breaks(
     let paragraphs_before = breaks.paragraphs.len();
     let mut tops = Vec::new();
     let mut lines_end = top;
-    for line in tree.lines_for(fragment) {
+    let kept = tree.lines_for(fragment);
+    let layout = tree.evicted_layout(id).filter(|_| kept.is_empty());
+    let shift = tree.evicted_shift(id).unwrap_or_default();
+    let shift = if axis.vertical { shift.0 } else { shift.1 };
+    let kept = kept.iter().map(|line| {
         let line_top = top + axis.child_offset(height, line.rect);
-        let line_bottom = line_top + axis.extent(line.rect);
-        if axis.extent(line.rect) > EPS {
+        (line_top, line_top + axis.extent(line.rect))
+    });
+    // Text without lines is cut where its lines were, as it would be with them.
+    let recorded = layout.map_or(&[][..], |_| {
+        tree.evicted_lines
+            .get(&id)
+            .map_or(&[][..], |lines| &lines[..])
+    });
+    let recorded = recorded.iter().map(|&(start, end)| {
+        let (start, end) = (start + shift, end + shift);
+        let reversed = axis.vertical && axis.reversed;
+        let line_top = top + if reversed { height - end } else { start };
+        (line_top, line_top + end - start)
+    });
+    for (line_top, line_bottom) in kept.chain(recorded) {
+        if line_bottom - line_top > EPS {
             breaks.cuts.push(line_top);
             breaks.cuts.push(line_bottom);
             breaks.avoid.push((line_top, line_bottom));

@@ -187,6 +187,7 @@ impl FragmentTree {
         let layout = self.evicted_layouts.remove(new);
         self.evicted_shifts.remove(&new);
         let partial = self.partial_lines.remove(&new);
+        let lines = self.evicted_lines.remove(&new);
         let overflow = self.get(old).map(|fragment| {
             let ink = fragment.ink_overflow(self);
             (ink, fragment.scroll_overflow(self))
@@ -217,6 +218,11 @@ impl FragmentTree {
                 None => {
                     self.partial_lines.remove(&old);
                 }
+            }
+            if let Some(lines) = lines {
+                self.evicted_lines.insert(old, lines);
+            } else {
+                self.evicted_lines.remove(&old);
             }
         }
     }

@@ -1861,6 +1861,17 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let content_end = edges.logical.block_start + ends.fold(0.0, f32::max) - end_trim;
         let lines_end = if retain_lines { 0.0 } else { content_end };
         ctx.fragments.keep_evicted_layout(fragment, space, lines_end);
+        if !retain_lines && (ctx.columns_depth > 0 || ctx.column_trial.is_some()) {
+            let top = edges.logical.block_start + synthetic_offset.1;
+            let lines = s.plans.iter().filter(|plan| plan.visible && !plan.hidden).map(|plan| {
+                let block = top + plan.block;
+                let height = (plan.ascent + plan.descent).max(plan.height);
+                let rect = logical_rect(edges.logical.inline_start, block, 0.0, height, container, style.writing_mode, Direction::Ltr);
+                let (start, size) = if style.writing_mode.is_vertical() { (rect.x, rect.width) } else { (rect.y, rect.height) };
+                (start, start + size)
+            }).collect();
+            ctx.fragments.set_evicted_lines(fragment, lines);
+        }
     }
     ctx.fragments.set_children(fragment, &s.children);
     for &piece in &evicted_pieces {
