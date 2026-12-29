@@ -106,3 +106,20 @@ fn math_functions_raise_a_box_like_the_length_they_give() {
     assert_eq!(top("min(2px, 50%)"), 2.0);
     assert_eq!(top("clamp(1px, 20%, 9px)"), 4.0);
 }
+
+#[test]
+fn a_first_line_style_applies_to_text_inside_a_span() {
+    let css = "p{margin:0;font-size:20px}p::first-line{color:red}";
+    for body in [
+        "<p id=a><span>x</span></p>",
+        "<p id=a><span>x <b>y</b></span> z <i>w</i></p>",
+        "<div style='float:left'><p id=a><span>x</span></p></div>",
+        "<div style='display:flex'><p id=a><span>x <b>y</b></span></p></div>",
+    ] {
+        let mut page = Page::new(css, body);
+        let height = page.rect("#a").map(|rect| rect.height);
+        assert!(height.is_some_and(|height| height > 10.0), "{body}");
+        let _ = page.engine.layout_document(&page.doc, &mut page.text);
+        assert_eq!(page.rect("#a").map(|rect| rect.height), height, "{body}");
+    }
+}
