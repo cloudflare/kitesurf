@@ -2253,17 +2253,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       const intraParent = oldParent === this;
       // Only live ranges read these indexes, and to find one the siblings are counted from the
       // first child on.
-      const tracksRanges = hasLiveRanges();
-      const oldIndex = oldParent && tracksRanges ? nodeIndexOf(child) : -1;
+      const oldIndex = oldParent && hasLiveRanges() ? nodeIndexOf(child) : -1;
       if (oldParent && oldIndex >= 0) {
         rangeBeforeRemove(oldParent, oldIndex, child);
       }
       dom.appendChildNode(this._id, child._id);
       bumpMutationSeq(undefined, true);
-      if (tracksRanges) {
-        const newIdx = dom.childCount(this._id) - 1;
-        if (newIdx >= 0) rangeAfterInsert(this, newIdx, 1);
-      }
       if (
         ksInternals.cdpDomActive &&
         oldParent &&
@@ -2383,19 +2378,16 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     } catch {}
     const intraParent = oldParent === this;
     // Only live ranges read these indexes, and to find one the siblings are counted from the
-    // first child on.
+    // first child on. An append moves no range: no offset is past the last child.
     const tracksRanges = hasLiveRanges();
     const insertBeforeOldIndex = oldParent && tracksRanges ? nodeIndexOf(newChild) : -1;
-    let refIndex = -1;
-    if (tracksRanges) {
-      refIndex = refChild ? nodeIndexOf(refChild) : dom.childCount(this._id);
-    }
+    const refIndex = refChild && tracksRanges ? nodeIndexOf(refChild) : -1;
     if (oldParent && insertBeforeOldIndex >= 0) {
       rangeBeforeRemove(oldParent, insertBeforeOldIndex, newChild);
     }
     dom.insertBeforeNode(this._id, newId, refId);
     bumpMutationSeq(undefined, true);
-    {
+    if (refIndex >= 0) {
       let landedIdx = refIndex;
       if (intraParent && insertBeforeOldIndex >= 0 && insertBeforeOldIndex < refIndex) {
         landedIdx = refIndex - 1;
