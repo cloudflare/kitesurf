@@ -239,15 +239,18 @@ enum SlotRule {
 
 fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
     Some(match shorthand {
-        Margin | Padding | Inset | BorderWidth | BorderStyle | BorderColor | CornerShape => {
-            Spec::Box4
-        }
+        Margin | Padding | Inset | BorderWidth | BorderStyle | BorderColor | CornerShape
+        | ScrollMargin | ScrollPadding => Spec::Box4,
         Gap
         | GridGap
         | MarginBlock
         | MarginInline
         | PaddingBlock
         | PaddingInline
+        | ScrollMarginBlock
+        | ScrollMarginInline
+        | ScrollPaddingBlock
+        | ScrollPaddingInline
         | InsetBlock
         | InsetInline
         | BorderBlockWidth
@@ -3624,6 +3627,24 @@ mod tests {
         let border = values(BorderBlock, "1px solid red");
         assert_eq!(border, ["1px", "solid", "red", "1px", "solid", "red"]);
         assert_eq!(props(BorderInline, "red").len(), 6);
+    }
+
+    #[test]
+    fn scroll_margin_and_padding_shorthands() {
+        assert_eq!(
+            values(ScrollMargin, "1px 2px"),
+            ["1px", "2px", "1px", "2px"]
+        );
+        assert_eq!(values(ScrollMarginBlock, "-1px 2px"), ["-1px", "2px"]);
+        assert!(expanded(ScrollMargin, "auto").is_empty());
+        assert!(expanded(ScrollMargin, "10%").is_empty());
+        assert_eq!(
+            values(ScrollPadding, "auto 10%"),
+            ["auto", "10%", "auto", "10%"]
+        );
+        assert_eq!(values(ScrollPaddingInline, "auto"), ["auto", "auto"]);
+        assert!(expanded(ScrollPadding, "-1px").is_empty());
+        assert!(expanded(ScrollPaddingBlock, "1px 2px 3px").is_empty());
     }
 
     #[test]

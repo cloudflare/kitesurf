@@ -38,6 +38,18 @@ enum Edge {
 
 const MARGIN: [PropertyId; 4] = [MarginTop, MarginRight, MarginBottom, MarginLeft];
 const PADDING: [PropertyId; 4] = [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft];
+const SCROLL_MARGIN: [PropertyId; 4] = [
+    ScrollMarginTop,
+    ScrollMarginRight,
+    ScrollMarginBottom,
+    ScrollMarginLeft,
+];
+const SCROLL_PADDING: [PropertyId; 4] = [
+    ScrollPaddingTop,
+    ScrollPaddingRight,
+    ScrollPaddingBottom,
+    ScrollPaddingLeft,
+];
 const INSET: [PropertyId; 4] = [Top, Right, Bottom, Left];
 const BORDER_WIDTH: [PropertyId; 4] = [
     BorderTopWidth,
@@ -173,6 +185,14 @@ logical_targets! {
     PaddingBlockEnd => Target::Side(&PADDING, Edge::BlockEnd),
     PaddingInlineStart => Target::Side(&PADDING, Edge::InlineStart),
     PaddingInlineEnd => Target::Side(&PADDING, Edge::InlineEnd),
+    ScrollMarginBlockStart => Target::Side(&SCROLL_MARGIN, Edge::BlockStart),
+    ScrollMarginBlockEnd => Target::Side(&SCROLL_MARGIN, Edge::BlockEnd),
+    ScrollMarginInlineStart => Target::Side(&SCROLL_MARGIN, Edge::InlineStart),
+    ScrollMarginInlineEnd => Target::Side(&SCROLL_MARGIN, Edge::InlineEnd),
+    ScrollPaddingBlockStart => Target::Side(&SCROLL_PADDING, Edge::BlockStart),
+    ScrollPaddingBlockEnd => Target::Side(&SCROLL_PADDING, Edge::BlockEnd),
+    ScrollPaddingInlineStart => Target::Side(&SCROLL_PADDING, Edge::InlineStart),
+    ScrollPaddingInlineEnd => Target::Side(&SCROLL_PADDING, Edge::InlineEnd),
     InsetBlockStart => Target::Side(&INSET, Edge::BlockStart),
     InsetBlockEnd => Target::Side(&INSET, Edge::BlockEnd),
     InsetInlineStart => Target::Side(&INSET, Edge::InlineStart),
@@ -381,6 +401,26 @@ mod tests {
         assert_eq!(
             resolve_logical_property(MaxBlockSize, HorizontalTb, Ltr),
             MaxHeight
+        );
+    }
+
+    #[test]
+    fn scroll_margins_and_paddings_map() {
+        assert_eq!(
+            resolve_logical_property(ScrollMarginBlockStart, VerticalRl, Ltr),
+            ScrollMarginRight
+        );
+        assert_eq!(
+            resolve_logical_property(ScrollMarginInlineEnd, HorizontalTb, Rtl),
+            ScrollMarginLeft
+        );
+        assert_eq!(
+            resolve_logical_property(ScrollPaddingBlockEnd, VerticalLr, Rtl),
+            ScrollPaddingRight
+        );
+        assert_eq!(
+            resolve_logical_property(ScrollPaddingInlineStart, SidewaysLr, Ltr),
+            ScrollPaddingBottom
         );
     }
 
