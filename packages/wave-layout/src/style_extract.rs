@@ -219,6 +219,8 @@ pub enum VerticalAlign {
         px: f32,
         pct: f32,
     },
+    /// A `min()`, `max()` or `clamp()` that needs the line height.
+    Math(LengthPct),
 }
 
 /// Bit flags packing boolean layout triggers on [`BoxStyle`].
@@ -2194,6 +2196,7 @@ style_hash_enum!(VerticalAlign {
     Self::Length(px) => [px] 8u8,
     Self::Percent(pct) => [pct] 9u8,
     Self::Calc { px, pct } => [px, pct] 10u8,
+    Self::Math(value) => [value] 11u8,
 });
 
 style_hash_enum!(LengthPct {
@@ -3085,9 +3088,7 @@ fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> Vertica
             LengthPct::Calc { px: 0.0, pct } => VerticalAlign::Percent(pct),
             LengthPct::Calc { px, pct: 0.0 } => VerticalAlign::Length(px),
             LengthPct::Calc { px, pct } => VerticalAlign::Calc { px, pct },
-            LengthPct::MinConstPct { .. }
-            | LengthPct::MaxConstPct { .. }
-            | LengthPct::CalcExpr(_) => VerticalAlign::Length(0.0),
+            value => VerticalAlign::Math(value),
         },
     }
 }

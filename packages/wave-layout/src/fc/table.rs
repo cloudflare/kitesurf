@@ -2834,7 +2834,7 @@ fn copy_cell_subtree(
 
 #[rustfmt::skip]
 pub(crate) fn baseline_aligned(va: VerticalAlign) -> bool {
-    matches!(va, VerticalAlign::Baseline | VerticalAlign::Length(_) | VerticalAlign::Percent(_))
+    matches!(va, VerticalAlign::Baseline | VerticalAlign::Length(_) | VerticalAlign::Percent(_) | VerticalAlign::Calc { .. } | VerticalAlign::Math(_))
 }
 
 /// How high the content of a laid out cell is. `natural` is what the cell took before it got its
@@ -2877,9 +2877,7 @@ fn apply_cell_vertical_align(
     mode: WritingMode,
 ) {
     let delta = match va {
-        VerticalAlign::Baseline | VerticalAlign::Length(_) | VerticalAlign::Percent(_) => {
-            row_baseline - cell_baseline
-        }
+        va if baseline_aligned(va) => row_baseline - cell_baseline,
         // Content that is higher than the cell stays at its top.
         VerticalAlign::Middle => (content_h - used).max(0.0) / 2.0,
         VerticalAlign::Bottom => (content_h - used).max(0.0),

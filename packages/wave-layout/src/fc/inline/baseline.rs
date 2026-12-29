@@ -349,6 +349,7 @@ impl BaselineShift {
             VerticalAlign::Length(px) => -px,
             VerticalAlign::Percent(pct) => -pct * line_height,
             VerticalAlign::Calc { px, pct } => -(px + pct * line_height),
+            VerticalAlign::Math(value) => -value.resolve(line_height),
             VerticalAlign::Middle => (over - under - parent().x_height) * 0.5,
             VerticalAlign::TextTop => over - parent().ascent,
             VerticalAlign::TextBottom => parent().descent - under,
