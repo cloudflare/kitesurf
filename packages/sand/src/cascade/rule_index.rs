@@ -1673,11 +1673,10 @@ fn substitution_at(bytes: &[u8], paren: usize) -> bool {
     if paren < 3 || bytes.get(paren) != Some(&b'(') {
         return false;
     }
-    let name = &bytes[paren - 3..paren];
-    if name.eq_ignore_ascii_case(b"var") || name.eq_ignore_ascii_case(b"env") {
-        return true;
-    }
-    paren >= 4 && (bytes[paren - 4] | 0x20) == b'a' && name.eq_ignore_ascii_case(b"ttr")
+    let start = paren - 3;
+    crate::values::var::is_func_at(bytes, start, b"var(")
+        || crate::values::var::is_func_at(bytes, start, b"env(")
+        || (start > 0 && crate::values::var::is_func_at(bytes, start - 1, b"attr("))
 }
 
 #[cfg(test)]
@@ -4644,11 +4643,14 @@ mod tests {
     #[test]
     fn contains_substitution_matches_window_scan() {
         fn reference(value: &str) -> bool {
-            value.as_bytes().windows(4).any(|window| {
-                window[3] == b'('
-                    && (window[..3].eq_ignore_ascii_case(b"var")
-                        || window[..3].eq_ignore_ascii_case(b"env"))
-            })
+            let lower = value.to_ascii_lowercase();
+            let named = |name: &str| {
+                lower.match_indices(name).any(|(at, _)| {
+                    let before = lower[..at].chars().next_back();
+                    !before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                })
+            };
+            named("var(") || named("env(")
         }
         let cases = [
             "",
@@ -4669,6 +4671,10 @@ mod tests {
             "content: \"vär(--x)\"",
             "日本語var(--x)",
             "日本語テキストのみ",
+            "-var(--x)",
+            "--env(x)",
+            "1px -var(--x) var(--y)",
+            "calc(1px -var(--x))",
             "varx(1) envx(2) foo(var(--a), env(--b))",
             "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((",
         ];
