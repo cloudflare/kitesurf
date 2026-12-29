@@ -759,6 +759,63 @@ impl ElementsArena {
         self.bump_layout_epoch();
         true
     }
+
+    /// Appends an unboxed integer into a preallocated dense round result without growing it.
+    /// Leaves other kinds, holes, and capacity growth to the cold out-of-line helpers.
+    #[inline(always)]
+    pub(crate) fn push_round_i32(&mut self, raw: u32, expect_len: u32, value: Value) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            !self.shared.contains(&raw),
+            "mutating shared elements {raw}"
+        );
+        if !value.is_i32() {
+            return false;
+        }
+        let Some(ElementsKind::PackedI32(data)) = self.slots.slot_mut(raw) else {
+            return false;
+        };
+        let len = data.len();
+        if (expect_len != u32::MAX && len != expect_len as usize) || len >= data.capacity() {
+            return false;
+        }
+        data.push(value.as_i32_unchecked());
+        true
+    }
+
+    /// Writes into an already-promoted boxed or float round result without bumping epochs.
+    /// Returns false when the slot needs promotion, inline writes, or capacity changes.
+    #[inline(always)]
+    pub(crate) fn store_round_non_i32(&mut self, raw: u32, index: u32, value: Value) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            !self.shared.contains(&raw),
+            "mutating shared elements {raw}"
+        );
+        let Some(slot) = self.slots.slot_mut(raw) else {
+            return false;
+        };
+        let pos = index as usize;
+        match slot {
+            ElementsKind::PackedValues(data) => {
+                let Some(dst) = data.get_mut(pos) else {
+                    return false;
+                };
+                *dst = value;
+                if value.is_gc_managed() {
+                    self.slots.note_write_at(raw, pos);
+                }
+                true
+            }
+            ElementsKind::PackedF64(data)
+                if value.is_number() && data.len() == pos && pos < data.capacity() =>
+            {
+                data.push(value.as_f64().unwrap_or(f64::NAN));
+                true
+            }
+            _ => false,
+        }
+    }
     /// Frees the elements buffer at `id`.
     #[inline]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {

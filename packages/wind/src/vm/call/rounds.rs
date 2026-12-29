@@ -5,13 +5,16 @@
 //! Runs built-ins that call a function for each element in the current interpreter loop. Most of
 //! these functions are shorter than the way into a nested loop and back, which each call took.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::builtins::array::{makes_plain_arrays, present_at, value_at};
-use crate::builtins::{array_with_len, elements_from_owned};
+use crate::builtins::{charge_dense_growth, elements_from_owned};
 use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, Heap, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::super::frame::{
     CallFrame, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
@@ -300,21 +303,21 @@ pub(super) fn start(
         let Some(length) = dense_length(vm, object) else {
             return Value::EMPTY.to_bits();
         };
-        let result = match method {
-            Method::MAP => match new_list(vm, source, length) {
-                Some(list) => list,
+        let (result, position) = match method {
+            Method::MAP => match new_map_list(vm, source, length) {
+                Some((list, elem_raw)) => (list, Value::from_bits(u64::from(elem_raw))),
                 None => return Value::EMPTY.to_bits(),
             },
-            Method::FILTER => match new_list(vm, source, 0) {
-                Some(list) => list,
+            Method::FILTER => match new_filter_list(vm, source, object, length) {
+                Some((list, elem_raw)) => (list, Value::from_bits(u64::from(elem_raw))),
                 None => return Value::EMPTY.to_bits(),
             },
-            Method::REDUCE => extra.unwrap_or(Value::EMPTY),
-            _ => Value::UNDEFINED,
+            Method::REDUCE => (extra.unwrap_or(Value::EMPTY), Value::UNDEFINED),
+            _ => (Value::UNDEFINED, Value::UNDEFINED),
         };
         (
             pack_state(method, length, write_argc, params > max_argc),
-            Value::UNDEFINED,
+            position,
             result,
             Value::UNDEFINED,
         )
@@ -352,13 +355,93 @@ fn dense_length(vm: &Vm, array: ObjectId) -> Option<u32> {
         kind => Some(kind.len()),
     }
 }
-/// Creates the array for the results. No script can see it before it is complete, so it holds
-/// them in the simplest form until then. A species of the page gets its elements one by one.
-fn new_list(vm: &mut Vm, source: Value, length: u32) -> Option<Value> {
+/// Preallocates a map result directly as unboxed ints to avoid a trailing repack copy.
+/// Promotes to floats or boxed values on the cold store path if a callback or hole requires it.
+fn new_map_list(vm: &mut Vm, source: Value, length: u32) -> Option<(Value, u32)> {
     if !makes_plain_arrays(vm, source) {
         return None;
     }
-    array_with_len(vm, length).ok()
+    if length == 0 {
+        return Some((crate::vm::new_array(vm, ElementsKind::Empty), 0));
+    }
+    let kind = if length <= 3 {
+        ElementsKind::InlineI32 {
+            len: 0,
+            data: [0; 3],
+        }
+    } else {
+        charge_dense_growth(vm, u64::from(length)).ok()?;
+        let bytes = (length as usize).saturating_mul(core::mem::size_of::<i32>());
+        if bytes >= 128 * 1024 {
+            vm.heap.ensure_room_below(bytes);
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(length as usize).ok()?;
+        ElementsKind::PackedI32(data)
+    };
+    let list = crate::vm::new_array(vm, kind);
+    let elem_raw = list
+        .as_object()
+        .and_then(|id| vm.heap.elements_of(id))
+        .map_or(0, ElementsId::raw);
+    Some((list, elem_raw))
+}
+
+/// Preallocates a filter result matching the element kind up to a 4 KiB cap.
+/// Avoids doubling reallocations on typical arrays while bounding waste on sparse filters.
+fn new_filter_list(
+    vm: &mut Vm,
+    source: Value,
+    object: ObjectId,
+    length: u32,
+) -> Option<(Value, u32)> {
+    if !makes_plain_arrays(vm, source) {
+        return None;
+    }
+    if length == 0 {
+        return Some((crate::vm::new_array(vm, ElementsKind::Empty), 0));
+    }
+    let source_kind = vm
+        .heap
+        .elements_of(object)
+        .and_then(|id| vm.heap.elements.get(id));
+    let kind = match source_kind {
+        Some(ElementsKind::PackedF64(_)) => {
+            let cap = (length as usize).min(512);
+            let mut data = Vec::new();
+            data.try_reserve_exact(cap).ok()?;
+            ElementsKind::PackedF64(data)
+        }
+        Some(ElementsKind::PackedValues(vals))
+            if vals.first().is_some_and(|v| !v.is_empty() && !v.is_i32()) =>
+        {
+            let cap = (length as usize).min(512);
+            let mut data = Vec::new();
+            data.try_reserve_exact(cap).ok()?;
+            ElementsKind::PackedValues(data)
+        }
+        Some(ElementsKind::InlineValue(v)) if !v.is_i32() => {
+            let mut data = Vec::new();
+            data.try_reserve_exact(length as usize).ok()?;
+            ElementsKind::PackedValues(data)
+        }
+        _ if length <= 3 => ElementsKind::InlineI32 {
+            len: 0,
+            data: [0; 3],
+        },
+        _ => {
+            let cap = (length as usize).min(1024);
+            let mut data = Vec::new();
+            data.try_reserve_exact(cap).ok()?;
+            ElementsKind::PackedI32(data)
+        }
+    };
+    let list = crate::vm::new_array(vm, kind);
+    let elem_raw = list
+        .as_object()
+        .and_then(|id| vm.heap.elements_of(id))
+        .map_or(0, ElementsId::raw);
+    Some((list, elem_raw))
 }
 /// Goes on with the built-in in whose function the top frame is, now that this returns `value`.
 /// `None` is for all other frames.
@@ -549,9 +632,9 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         finish_step_test(vm, window, write_argc);
         return true;
     }
-    let result = st[RESULT];
     let prev_elem = st[ELEMENT];
-    if packed & FLAG_NEEDS_ELEM != 0 {
+    let is_map = method == Method::MAP;
+    if !is_map {
         st[ELEMENT] = elem;
     }
     write_args(
@@ -561,13 +644,23 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         Value::from_i32(next_pos as i32),
         source,
     );
+    let result_elems = st[POSITION].to_bits() as u32;
     finish_step_test(vm, window, write_argc);
-    if method == Method::MAP {
-        store_heap(&mut vm.heap, result, next_pos - 1, value);
+    let (item, expect_len) = if is_map {
+        (value, next_pos - 1)
     } else if value.to_bits() == Value::TRUE.to_bits() {
-        append_heap(&mut vm.heap, result, prev_elem);
+        (prev_elem, u32::MAX)
+    } else {
+        return true;
+    };
+    if vm
+        .heap
+        .elements
+        .push_round_i32(result_elems, expect_len, item)
+    {
+        return true;
     }
-    true
+    finish_round_store_slow(vm, reg_base, item)
 }
 
 #[inline(always)]
@@ -600,7 +693,7 @@ fn go_on(
     if method == Method::REDUCE {
         regs[RESULT] = value;
     }
-    if let Some(done) = judge_fast(vm, method, pos, value, result, element) {
+    if let Some(done) = judge_fast(vm, method, pos, end_of(packed), value, result, element) {
         return finish_early(vm, window, done);
     }
     let next_pos = next_pos_of(packed);
@@ -640,6 +733,7 @@ fn judge_fast(
     vm: &mut Vm,
     method: Method,
     pos: i32,
+    end: u32,
     value: Value,
     result: Value,
     element: Value,
@@ -650,7 +744,7 @@ fn judge_fast(
         Method::SOME => is_truthy(vm, value).then_some(Value::TRUE),
         Method::EVERY => (!is_truthy(vm, value)).then_some(Value::FALSE),
         Method::MAP | Method::ARRAY_FROM => {
-            store_heap(&mut vm.heap, result, pos as u32, value);
+            store_heap_slow(&mut vm.heap, result, pos as u32, end, value);
             None
         }
         Method::FILTER => {
@@ -733,7 +827,7 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
         regs[RESULT] = value;
     }
     if !method.visits_entries()
-        && let Some(done) = judge_fast(vm, method, pos, value, result, element)
+        && let Some(done) = judge_fast(vm, method, pos, end_of(packed), value, result, element)
     {
         complete(vm, window, done);
         return ReturnOutcome::Resumed;
@@ -804,18 +898,122 @@ fn end_unusual(vm: &mut Vm, frame: CallFrame, value: Value) -> Value {
     }
 }
 
+#[cold]
 #[inline(never)]
-fn store_heap(heap: &mut Heap, list: Value, index: u32, value: Value) {
-    let elements = list.as_object().and_then(|id| heap.elements_of(id));
-    if let Some(elements) = elements
-        && let Some(mut kind) = heap.elements.get_mut_storing_at(elements, index, value)
-        && let ElementsKind::PackedValues(values) = &mut *kind
-        && let Some(slot) = values.get_mut(index as usize)
-    {
-        *slot = value;
+fn finish_round_store_slow(vm: &mut Vm, reg_base: u32, item: Value) -> bool {
+    let window = reg_base as usize - STATE;
+    let regs = state(vm, window);
+    let packed = regs[METHOD].to_bits();
+    let result = regs[RESULT];
+    let method = extra::method_of_round(packed);
+    if method == Method::MAP {
+        let index = next_pos_of(packed) - 2;
+        store_heap_slow(&mut vm.heap, result, index, end_of(packed), item);
+    } else {
+        append_heap(&mut vm.heap, result, item);
     }
+    true
 }
 
+#[cold]
+#[inline(never)]
+fn store_heap_slow(heap: &mut Heap, list: Value, index: u32, end: u32, value: Value) {
+    let Some(elements) = list.as_object().and_then(|id| heap.elements_of(id)) else {
+        return;
+    };
+    if heap
+        .elements
+        .store_round_non_i32(elements.raw(), index, value)
+    {
+        return;
+    }
+    let pos = index as usize;
+    let total = end as usize;
+    if total >= 16384
+        && matches!(
+            heap.elements.get(elements),
+            Some(ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_))
+        )
+    {
+        let need = total.saturating_mul(core::mem::size_of::<Value>());
+        heap.ensure_room_below(need);
+    }
+    heap.elements.with_mut(elements, |kind| match kind {
+        ElementsKind::InlineI32 { len, data }
+            if value.is_i32() && usize::from(*len) == pos && *len < 3 =>
+        {
+            data[pos] = value.as_i32_unchecked();
+            *len += 1;
+        }
+        ElementsKind::PackedI32(data)
+            if value.is_i32() && data.len() == pos && pos < data.capacity() =>
+        {
+            data.push(value.as_i32_unchecked());
+        }
+        ElementsKind::PackedF64(data)
+            if value.is_number() && data.len() == pos && pos < data.capacity() =>
+        {
+            data.push(value.as_f64().unwrap_or(f64::NAN));
+        }
+        ElementsKind::PackedValues(values) => {
+            if let Some(slot) = values.get_mut(pos) {
+                *slot = value;
+            }
+        }
+        ElementsKind::InlineI32 { len, data } if value.is_number() && usize::from(*len) == pos => {
+            let mut out = Vec::with_capacity(total);
+            for &v in ElementsKind::inline_i32_slice(*len, data) {
+                out.push(f64::from(v));
+            }
+            out.push(value.as_f64().unwrap_or(f64::NAN));
+            *kind = ElementsKind::PackedF64(out);
+        }
+        ElementsKind::PackedI32(data) if value.is_number() && data.len() == pos => {
+            let mut out = Vec::with_capacity(total);
+            for &v in data.iter() {
+                out.push(f64::from(v));
+            }
+            out.push(value.as_f64().unwrap_or(f64::NAN));
+            *kind = ElementsKind::PackedF64(out);
+        }
+        ElementsKind::InlineI32 { len, data } => {
+            let mut out = vec![Value::EMPTY; total];
+            for (dst, &v) in out
+                .iter_mut()
+                .zip(ElementsKind::inline_i32_slice(*len, data))
+            {
+                *dst = Value::from_i32(v);
+            }
+            if let Some(slot) = out.get_mut(pos) {
+                *slot = value;
+            }
+            *kind = ElementsKind::PackedValues(out);
+        }
+        ElementsKind::PackedI32(data) => {
+            let mut out = vec![Value::EMPTY; total];
+            for (dst, &v) in out.iter_mut().zip(data.iter()) {
+                *dst = Value::from_i32(v);
+            }
+            if let Some(slot) = out.get_mut(pos) {
+                *slot = value;
+            }
+            *kind = ElementsKind::PackedValues(out);
+        }
+        ElementsKind::PackedF64(data) => {
+            let mut out = vec![Value::EMPTY; total];
+            for (dst, &v) in out.iter_mut().zip(data.iter()) {
+                *dst = Value::from_f64(v);
+            }
+            if let Some(slot) = out.get_mut(pos) {
+                *slot = value;
+            }
+            *kind = ElementsKind::PackedValues(out);
+        }
+        _ => {}
+    });
+}
+
+#[cold]
 #[inline(never)]
 fn append_heap(heap: &mut Heap, list: Value, value: Value) {
     let Some(id) = list.as_object() else {
@@ -828,16 +1026,151 @@ fn append_heap(heap: &mut Heap, list: Value, value: Value) {
     }
 }
 
-/// Stores numbers without their tags once all results are known, as every other array does. The
-/// methods of arrays are faster for those.
-fn pack(vm: &mut Vm, list: Value) {
-    let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
-    if let Some(elements) = elements
-        && let Some(mut kind) = vm.heap.elements.get_mut(elements)
-        && let ElementsKind::PackedValues(values) = &mut *kind
-    {
-        let values = core::mem::take(values);
-        *kind = elements_from_owned(values);
+fn drop_empty_elements(vm: &mut Vm, id: ObjectId, elements: ElementsId) {
+    let mut header = vm.heap.header(id);
+    header.elements = None;
+    vm.heap.set_header(id, &header);
+    vm.heap.elements.free(elements);
+}
+
+/// Finalizes the result array's representation, skipping repacking when already dense and typed.
+/// Frees empty filter buffers and pads map results with trailing holes to the original length.
+fn pack(vm: &mut Vm, list: Value, method: Method, end: u32) {
+    let Some(id) = list.as_object() else {
+        return;
+    };
+    let Some(elements) = vm.heap.elements_of(id) else {
+        return;
+    };
+    let Some(kind) = vm.heap.elements.get(elements) else {
+        return;
+    };
+    if method == Method::FILTER {
+        match kind {
+            ElementsKind::Empty | ElementsKind::InlineI32 { len: 0, .. } => {
+                drop_empty_elements(vm, id, elements);
+            }
+            ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => {}
+            ElementsKind::PackedI32(data) if data.is_empty() => {
+                drop_empty_elements(vm, id, elements);
+            }
+            ElementsKind::PackedI32(data) if data.len() <= 3 => {
+                let mut inline = [0i32; 3];
+                let len = data.len() as u8;
+                inline[..data.len()].copy_from_slice(data);
+                vm.heap.elements.with_mut(elements, |slot| {
+                    *slot = ElementsKind::InlineI32 { len, data: inline };
+                });
+            }
+            ElementsKind::PackedI32(data)
+                if data.capacity() > 64 && data.len() * 4 < data.capacity() =>
+            {
+                vm.heap.elements.with_mut(elements, |slot| {
+                    if let ElementsKind::PackedI32(vec) = slot {
+                        vec.shrink_to_fit();
+                    }
+                });
+            }
+            ElementsKind::PackedI32(_) => {}
+            ElementsKind::PackedF64(data) if data.is_empty() => {
+                drop_empty_elements(vm, id, elements);
+            }
+            ElementsKind::PackedF64(data) if data.len() == 1 => {
+                let v = Value::from_f64(data[0]);
+                vm.heap.elements.with_mut(elements, |slot| {
+                    *slot = ElementsKind::InlineValue(v);
+                });
+            }
+            ElementsKind::PackedF64(data)
+                if data.capacity() > 64 && data.len() * 4 < data.capacity() =>
+            {
+                vm.heap.elements.with_mut(elements, |slot| {
+                    if let ElementsKind::PackedF64(vec) = slot {
+                        vec.shrink_to_fit();
+                    }
+                });
+            }
+            ElementsKind::PackedF64(_) => {}
+            ElementsKind::PackedValues(values) if values.is_empty() => {
+                drop_empty_elements(vm, id, elements);
+            }
+            ElementsKind::PackedValues(_) => {
+                vm.heap.elements.with_mut(elements, |slot| {
+                    if let ElementsKind::PackedValues(values) = slot {
+                        let values = core::mem::take(values);
+                        *slot = elements_from_owned(values);
+                    }
+                });
+            }
+            ElementsKind::Sparse(_) => {}
+        }
+        return;
+    }
+    let total = end as usize;
+    match kind {
+        ElementsKind::InlineI32 { len, .. } if usize::from(*len) == total => {}
+        ElementsKind::PackedI32(data) if data.len() == total => {
+            if total <= 3 {
+                let mut inline = [0i32; 3];
+                inline[..total].copy_from_slice(data);
+                vm.heap.elements.with_mut(elements, |slot| {
+                    *slot = ElementsKind::InlineI32 {
+                        len: total as u8,
+                        data: inline,
+                    };
+                });
+            }
+        }
+        ElementsKind::PackedF64(data) if data.len() == total => {
+            if total == 1 {
+                let v = Value::from_f64(data[0]);
+                vm.heap.elements.with_mut(elements, |slot| {
+                    *slot = ElementsKind::InlineValue(v);
+                });
+            }
+        }
+        ElementsKind::InlineI32 { .. }
+        | ElementsKind::PackedI32(_)
+        | ElementsKind::PackedF64(_) => {
+            let bytes = total.saturating_mul(core::mem::size_of::<Value>());
+            if bytes >= 128 * 1024 {
+                vm.heap.ensure_room_below(bytes);
+            }
+            vm.heap.elements.with_mut(elements, |slot| {
+                let mut out = vec![Value::EMPTY; total];
+                match slot {
+                    ElementsKind::InlineI32 { len, data } => {
+                        for (dst, &v) in out
+                            .iter_mut()
+                            .zip(ElementsKind::inline_i32_slice(*len, data))
+                        {
+                            *dst = Value::from_i32(v);
+                        }
+                    }
+                    ElementsKind::PackedI32(data) => {
+                        for (dst, &v) in out.iter_mut().zip(data.iter()) {
+                            *dst = Value::from_i32(v);
+                        }
+                    }
+                    ElementsKind::PackedF64(data) => {
+                        for (dst, &v) in out.iter_mut().zip(data.iter()) {
+                            *dst = Value::from_f64(v);
+                        }
+                    }
+                    _ => return,
+                }
+                *slot = ElementsKind::PackedValues(out);
+            });
+        }
+        ElementsKind::PackedValues(_) => {
+            vm.heap.elements.with_mut(elements, |slot| {
+                if let ElementsKind::PackedValues(values) = slot {
+                    let values = core::mem::take(values);
+                    *slot = elements_from_owned(values);
+                }
+            });
+        }
+        _ => {}
     }
 }
 
@@ -988,10 +1321,12 @@ fn look_up(
 /// The result after the last element, when none has ended the built-in before. Only `reduce` can
 /// fail here, if it got no first value and found no element either.
 fn finish(vm: &mut Vm, window: usize, method: Method) -> Result<Value, JsError> {
-    let result = state(vm, window)[RESULT];
+    let regs = state(vm, window);
+    let end = end_of(regs[METHOD].to_bits());
+    let result = regs[RESULT];
     Ok(match method {
         Method::MAP | Method::FILTER | Method::ARRAY_FROM => {
-            pack(vm, result);
+            pack(vm, result, method, end);
             result
         }
         Method::REDUCE if result.is_empty() => {
