@@ -1,0 +1,123 @@
+use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, Host, R, arg, err, sval, with_roots};
+    ArenaMutFixed, FLAG_CALLABLE, FLAG_EXOTIC, NativeSlots, ObjHeader, ObjectKind, Reaction,
+use crate::vm::ops::to_string_value_with_host;
+use super::jobs::{Job, enqueue};
+use super::{protocol, state};
+    let index = vm.heap.native_slots.alloc_raw(slots);
+    header.payload = u64::from(index);
+    header.aux_u32 = vm.intrinsics.promise.function_index;
+    if let Some(shape) = vm.intrinsics.promise.function_shape {
+    // Both slots are in the slab class this allocated, and the object is new, so the
+    // capacity check and the write barrier of `set_inline` have nothing to do.
+    vm.heap.set_inline_primitive(id, 0, Value::from_i32(length));
+        .set_inline_value(id, 1, Value::from_string(StringId::EMPTY));
+/// What a resolving function holds, read without copying the whole record, which the
+/// other variants make much larger than these three fields.
+#[inline(always)]
+fn resolving_slots(vm: &Vm, function: ObjectId) -> Option<(ObjectId, u32, bool)> {
+        NativeSlots::Resolving {
+            promise,
+            uses,
+            rejects,
+        } => Some((*promise, *uses, *rejects)),
+        _ => None,
+    }
+}
+
+pub(super) fn without_object(_vm: &mut Vm, _host: Host<'_>, _: Value, _: &[Value]) -> R<Value> {
+/// Settles the promise of a resolving function, unless its pair was already used up.
+#[inline(always)]
+fn call_resolving(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    uses: u32,
+    rejects: bool,
+    value: Value,
+) -> R<Value> {
+    if !state::use_resolving_functions(vm, promise, uses) {
+        return Ok(Value::UNDEFINED);
+    }
+    if rejects {
+        state::reject_promise(vm, host, promise, value);
+    } else {
+        state::resolve_promise(vm, host, promise, value);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Value]) -> R<Value> {
+    let resolving = resolving_slots(vm, function);
+        if let Some((promise, uses, rejects)) = resolving {
+            return call_resolving(vm, host, promise, uses, rejects, value);
+        }
+        let Some(slots) = slots(vm, function) else {
+            return Err(err(ErrorKind::InternalError, "function has no state"));
+        };
+            // A resolving function returned above, so this arm is only here for the match.
+            } => call_resolving(vm, host, promise, uses, rejects, value),
+                let pass_on = alloc(
+                    vm,
+                    NativeSlots::Outcome {
+                        value,
+                        throws: rejected,
+                    },
+                    0,
+                );
+                // A result that is no object makes `PromiseResolve(C, result)` a fresh
+                // promise that is fulfilled at once, so subscribing to it is one job and
+                // nothing else has to be allocated.
+                if let Some(handler) = pass_on.as_object()
+                    && !result.is_object()
+                    && protocol::is_intrinsic_ctor(vm, ctor)
+                    && protocol::protocol_is_intact(vm)
+                {
+                    let derived = state::new_promise(vm);
+                    let derived_value = Value::from_object(derived);
+                    vm.root_temp(derived_value);
+                    let reaction = Reaction::Handlers {
+                        on_fulfilled: Some(handler),
+                        on_rejected: None,
+                        target: ReactionTarget::Promise(derived),
+                    };
+                    enqueue(vm, host, Job::react(reaction, Ok(result)));
+                    return Ok(derived_value);
+                }
+                let promise = protocol::promise_resolve(vm, host, ctor, result)?;
+                vm.root_temp(promise);
+            NativeSlots::Outcome { value, throws } => {
+                if throws {
+                    Err(thrown_error(vm, value))
+                } else {
+                    Ok(value)
+                }
+            }
+            NativeSlots::ResolveUrl { referrer } => resolve_url(vm, host, referrer, value),
+/// Creates the `import.meta.resolve` of the module at the URL `referrer`. A page can keep it and
+/// call it at any time, so it asks the host of that call and not the loader of the module.
+pub(crate) fn module_url_resolver(vm: &mut Vm, referrer: Value) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(referrer);
+        let name = sval(vm, "resolve");
+        vm.root_temp(name);
+        let function = alloc(vm, NativeSlots::ResolveUrl { referrer }, 1);
+        if let Some(id) = function.as_object() {
+            vm.heap.set_inline(id, 1, name);
+        }
+        Ok(function)
+    })
+}
+
+fn resolve_url(vm: &mut Vm, host: Host<'_>, referrer: Value, specifier: Value) -> R<Value> {
+    let specifier = to_string_value_with_host(vm, host, specifier)?;
+    let text = |value: Value| {
+        let id = value.as_string()?;
+        Some(vm.heap.strings.to_rust_string_lossy(id))
+    };
+    let (specifier, referrer) = (text(specifier).unwrap_or_default(), text(referrer));
+    let url = host
+        .resolve_module(&specifier, referrer.as_deref(), None)
+        .map_err(|message| err(ErrorKind::TypeError, &message))?;
+    Ok(sval(vm, &url))
+}
+

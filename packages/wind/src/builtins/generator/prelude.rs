@@ -1,0 +1,51 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The helper bodies of the iterator prelude, compiled when one of them is first called.
+
+pub(super) const ITERATOR_HELPERS: &str = concat!(
+    r#"(function(shared,functionApply,PromiseCtor,promiseResolveIntrinsic,promiseThenIntrinsic,T"#,
+    r#"ypeErrorCtor,promiseResolve,promiseThen,promiseCapability){"use strict";var slotGet=shar"#,
+    r#"ed[5];function reflectApply(fn,thisArg,args){return functionApply.call(fn,thisArg,args);"#,
+    r#"}function isObject(v){return v!==null&&(typeof v==="object"||typeof v==="function");}fun"#,
+    r#"ction reject(cap,error){cap.reject(error);return cap.promise;}function afsClose(iterator"#,
+    r#"){try{var ret=iterator["return"];if(ret!==undefined&&ret!==null&&typeof ret==="function""#,
+    r#"){reflectApply(ret,iterator,[]);}}catch(e){}}function afsContinuation(rec,result,cap,clo"#,
+    r#"seOnRejection){var done;try{done=!!result["done"];}catch(e){cap.reject(e);return;}var cl"#,
+    r#"ose=done===false&&closeOnRejection;function fail(e){if(close){afsClose(rec.iterator);}ca"#,
+    r#"p.reject(e);}var value;try{value=result["value"];}catch(e){fail(e);return;}var valueWrap"#,
+    r#"per;try{valueWrapper=promiseResolve(value);}catch(e){fail(e);return;}var onRejected=func"#,
+    r#"tion(e){if(close){afsClose(rec.iterator);}throw e;};promiseThen(valueWrapper,function(v)"#,
+    r#"{return{value:v,done:done};},onRejected,cap);}function afsStep(target,op,arg,hasArg){var"#,
+    r#" rec=slotGet(target,2);if(rec===undefined){var bad=promiseCapability();return reject(bad"#,
+    r#",new TypeErrorCtor("AsyncFromSyncIterator method called on incompatible receiver"));}var"#,
+    r#" cap=promiseCapability();var method;if(op==="next"){method=rec.next;if(typeof method!=="f"#,
+    r#"unction"){return reject(cap,new TypeErrorCtor("iterator next is not callable"));}}else"#,
+    r#"{try{method=rec.iterator[op];}catch(e){return reject(cap,e);}if(method===undefined||meth"#,
+    r#"od===null){if(op==="return"){cap.resolve({value:arg,done:true});return cap.promise;}var "#,
+    r#"close;try{close=rec.iterator["return"];}catch(e){return reject(cap,e);}if(close!==undefi"#,
+    r#"ned&&close!==null){if(typeof close!=="function"){return reject(cap,new TypeErrorCtor("it"#,
+    r#"erator return is not callable"));}var closeResult;try{closeResult=reflectApply(close,rec"#,
+    r#".iterator,[]);}catch(e){return reject(cap,e);}if(!isObject(closeResult)){return reject(c"#,
+    r#"ap,new TypeErrorCtor("iterator return result is not an object"));}}return reject(cap,new"#,
+    r#" TypeErrorCtor("iterator throw is not callable"));}if(typeof method!=="function"){return"#,
+    r#" reject(cap,new TypeErrorCtor("iterator method is not callable"));}}var result;try{resul"#,
+    r#"t=reflectApply(method,rec.iterator,hasArg?[arg]:[]);}catch(e){return reject(cap,e);}if(!"#,
+    r#"isObject(result)){return reject(cap,new TypeErrorCtor("iterator result is not an object""#,
+    r#"));}afsContinuation(rec,result,cap,op!=="return");return cap.promise;}function asyncFro"#,
+    r#"mSyncNext(){return afsStep(this,"next",arguments[0],arguments.length>0);}function asyncF"#,
+    r#"romSyncReturn(){return afsStep(this,"return",arguments[0],arguments.length>0);}function "#,
+    r#"asyncFromSyncThrow(){return afsStep(this,"throw",arguments[0],arguments.length>0);}funct"#,
+    r#"ion symbolDispose(){var ret=this["return"];if(ret!==undefined&&ret!==null){if(typeof ret"#,
+    r#"!=="function"){throw new TypeErrorCtor("iterator return is not callable");}reflectApply("#,
+    r#"ret,this,[]);}}function asyncIterDispose(){var owner=this;return new PromiseCtor(functio"#,
+    r#"n(resolve,reject){var method;try{method=owner["return"];}catch(e){reject(e);return;}if(m"#,
+    r#"ethod===undefined||method===null){resolve(undefined);return;}if(typeof method!=="functio"#,
+    r#"n"){reject(new TypeErrorCtor("iterator return is not callable"));return;}var result;try{"#,
+    r#"result=reflectApply(method,owner,[]);}catch(e){reject(e);return;}var wrapped;try{wrapped"#,
+    r#"=reflectApply(promiseResolveIntrinsic,PromiseCtor,[result]);}catch(e){reject(e);return;}"#,
+    r#"reflectApply(promiseThenIntrinsic,wrapped,[function(){resolve(undefined);},reject]);});}"#,
+    r#"return[asyncFromSyncNext,asyncFromSyncReturn,asyncFromSyncThrow,symbolDispose,asyncIterD"#,
+    r#"ispose];})"#
+);

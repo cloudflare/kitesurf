@@ -1,0 +1,273 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! `Intl.DurationFormat` constructor, formatting, and resolved options.
+
+use super::super::formatter::{self, fields, word};
+use super::super::misc::{DURATION_UNITS, duration_fractional_text, duration_values, list_parts};
+use super::super::{
+    BRAND_DURATION_FORMAT, Host, Receiver, ResolvedOptions, add_method, canonicalize_locale_list,
+    finish_instance, get_option_enum, get_option_number, install_intl_class, join_fields,
+    numbering_system_name, options_object_strict, requested_parts, resolved_numbering_locale,
+    type_value_option, with_receiver,
+};
+use crate::builtins::{R, arg, err, with_roots};
+use crate::error::ErrorKind;
+use crate::value::Value;
+use crate::vm::Vm;
+
+fn duration_style_values(unit: &str) -> &'static [&'static str] {
+    match unit {
+        "hours" | "minutes" | "seconds" => &["long", "short", "narrow", "numeric", "2-digit"],
+        "milliseconds" | "microseconds" | "nanoseconds" => &["long", "short", "narrow", "numeric"],
+        _ => &["long", "short", "narrow"],
+    }
+}
+
+fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    with_receiver(
+        vm,
+        host,
+        this,
+        duration_format_ctor,
+        "DurationFormat",
+        false,
+        |vm, host, receiver| duration_format_init(vm, host, receiver, args),
+    )
+}
+
+fn duration_format_init(
+    vm: &mut Vm,
+    host: Host<'_>,
+    receiver: Receiver,
+    args: &[Value],
+) -> R<Value> {
+    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
+    let options = options_object_strict(vm, arg(args, 1))?;
+    formatter::locale_matcher(vm, host, options)?;
+    let numbering_option = type_value_option(vm, host, options, "numberingSystem")?;
+    let parsed = requested_parts(&locales);
+    let (numbering_system, _) = numbering_system_name(parsed.keyword("nu"), numbering_option);
+    let style = get_option_enum(
+        vm,
+        host,
+        options,
+        "style",
+        &["long", "short", "narrow", "digital"],
+    )?
+    .unwrap_or_else(|| "short".to_owned());
+    let mut unit_styles: Vec<String> = Vec::new();
+    let mut displays: Vec<String> = Vec::new();
+    let mut prev_numeric = false;
+    let mut hours_auto_explicit = false;
+    for unit in DURATION_UNITS {
+        let mut allowed: Vec<&str> = duration_style_values(unit).to_vec();
+        if style == "digital" && matches!(unit, "hours" | "minutes" | "seconds") {
+            allowed.push("numeric");
+            allowed.push("2-digit");
+        }
+        let chosen = get_option_enum(vm, host, options, unit, &allowed)?;
+        let display_option = get_option_enum(
+            vm,
+            host,
+            options,
+            &format!("{unit}Display"),
+            &["auto", "always"],
+        )?;
+        if unit == "hours" && display_option.as_deref() == Some("auto") {
+            hours_auto_explicit = true;
+        }
+        let display = match &display_option {
+            Some(value) => value.clone(),
+            None if unit == "minutes" && style == "digital" && hours_auto_explicit => {
+                "always".to_owned()
+            }
+            None => {
+                if chosen.is_some() {
+                    "always".to_owned()
+                } else {
+                    "auto".to_owned()
+                }
+            }
+        };
+        let mut resolved = match chosen {
+            Some(value) => value,
+            None => {
+                if prev_numeric {
+                    if matches!(unit, "minutes" | "seconds") {
+                        "2-digit".to_owned()
+                    } else if matches!(unit, "milliseconds" | "microseconds" | "nanoseconds") {
+                        "numeric".to_owned()
+                    } else {
+                        "short".to_owned()
+                    }
+                } else if style == "digital" && matches!(unit, "hours" | "minutes" | "seconds") {
+                    if unit == "hours" {
+                        "numeric".to_owned()
+                    } else {
+                        "2-digit".to_owned()
+                    }
+                } else if style == "digital"
+                    && matches!(unit, "milliseconds" | "microseconds" | "nanoseconds")
+                {
+                    "numeric".to_owned()
+                } else if style == "digital" {
+                    "short".to_owned()
+                } else {
+                    style.clone()
+                }
+            }
+        };
+        if prev_numeric && matches!(unit, "minutes" | "seconds") && resolved == "numeric" {
+            resolved = "2-digit".to_owned();
+        }
+        if prev_numeric && matches!(resolved.as_str(), "long" | "short" | "narrow") {
+            return Err(err(ErrorKind::RangeError, "invalid unit style ordering"));
+        }
+        prev_numeric = matches!(resolved.as_str(), "numeric" | "2-digit");
+        unit_styles.push(resolved);
+        displays.push(display);
+    }
+    let fractional = get_option_number(vm, host, options, "fractionalDigits", 0.0, 9.0)?
+        .map(|value| value as u32);
+    let locale = resolved_numbering_locale(&parsed, &numbering_system);
+    let mut fields = vec![
+        locale,
+        numbering_system,
+        style,
+        fractional.map(|v| v.to_string()).unwrap_or_default(),
+    ];
+    for index in 0..DURATION_UNITS.len() {
+        fields.push(unit_styles[index].clone());
+        fields.push(displays[index].clone());
+    }
+    finish_instance(vm, receiver, BRAND_DURATION_FORMAT, &join_fields(&fields))
+}
+
+fn format_parsed_duration(
+    vm: &mut Vm,
+    host: Host<'_>,
+    input: Value,
+    let values = duration_values(vm, host, input)?;
+    let any_negative = values.iter().any(|value| *value < 0.0);
+    let mut need_separator = false;
+    let mut display_negative_sign = true;
+    for index in 0..DURATION_UNITS.len() {
+        let unit = DURATION_UNITS[index];
+        let singular = unit.trim_end_matches('s');
+        let mut value = values[index];
+        let numeric_style = unit_style == "numeric" || unit_style == "2-digit";
+        let mut combined_text: Option<String> = None;
+        let mut combined_zero = false;
+        let mut max_frac = 3u32;
+        let mut min_frac = 0u32;
+        let mut rounding_mode = "halfExpand";
+            let exponent = match index {
+                6 => 9,
+                7 => 6,
+                _ => 3,
+            };
+            combined_text = Some(duration_fractional_text(&values, exponent));
+            combined_zero = match index {
+                6 => values[7] == 0.0 && values[8] == 0.0 && values[9] == 0.0 && values[6] == 0.0,
+                7 => values[8] == 0.0 && values[9] == 0.0 && values[7] == 0.0,
+                _ => values[9] == 0.0 && values[8] == 0.0,
+            };
+            max_frac = fractional_digits.unwrap_or(9);
+            min_frac = fractional_digits.unwrap_or(0);
+            rounding_mode = "trunc";
+        }
+        let display_required = index == 5
+            && need_separator
+                || values[6] != 0.0
+                || values[7] != 0.0
+                || values[8] != 0.0
+                || values[9] != 0.0);
+        let value_is_zero = if combined_text.is_some() {
+            combined_zero
+        } else {
+            value == 0.0
+        };
+            continue;
+        }
+        let sign_display = if display_negative_sign {
+            display_negative_sign = false;
+            if value_is_zero && any_negative {
+                value = -0.0;
+            }
+            "auto"
+        } else {
+            "never"
+        };
+            Some(text) => ParsedValue::of_text(text)?,
+        };
+        let spec = UnitFormatSpec {
+            unit: if numeric_style { None } else { Some(singular) },
+            min_int: if unit_style == "2-digit" { 2 } else { 1 },
+            min_frac,
+            max_frac,
+            use_grouping: !numeric_style,
+            rounding_mode,
+            sign_display,
+        };
+        } else {
+        }
+        if combined_text.is_some() {
+            break;
+        }
+    }
+        }
+    }
+}
+
+fn format_duration(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+}
+
+fn format_duration_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+}
+
+fn duration_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    with_roots(vm, |vm| {
+        let out = ResolvedOptions::new(vm);
+        out.text_or(vm, "locale", &fields, 0, "en")?;
+        out.text_or(vm, "numberingSystem", &fields, 1, "latn")?;
+        out.text_or(vm, "style", &fields, 2, "short")?;
+        for (index, unit) in DURATION_UNITS.iter().enumerate() {
+            out.text_or(vm, unit, &fields, 4 + index * 2, "short")?;
+            out.text_or(
+                vm,
+                &format!("{unit}Display"),
+                &fields,
+                5 + index * 2,
+                "auto",
+            )?;
+        }
+        if let Some(fractional) = fields.get(3)
+            && !fractional.is_empty()
+        {
+            out.value(
+                vm,
+                "fractionalDigits",
+                Value::from_i32(fractional.parse().unwrap_or(0)),
+            )?;
+        }
+        Ok(out.finish())
+    })
+}
+
+#[inline(never)]
+pub(in crate::builtins::intl) fn install_duration_format(vm: &mut Vm, intl: Value) {
+    install_intl_class(
+        vm,
+        intl,
+        "DurationFormat",
+        duration_format_ctor,
+        0,
+        |vm, pv| {
+            add_method(vm, pv, "format", format_duration, 1);
+            add_method(vm, pv, "formatToParts", format_duration_to_parts, 1);
+            add_method(vm, pv, "resolvedOptions", duration_resolved, 0);
+        },
+    );
+}
