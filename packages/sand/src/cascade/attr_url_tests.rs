@@ -6,7 +6,7 @@
 
 use super::{resolve_document, DocumentStyles};
 use crate::computed::StyleId;
-use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
+use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
 use crate::limits::SandConfig;
 use crate::properties::{
     longhands_for, lookup_property, lookup_shorthand, property_meta, property_table,
