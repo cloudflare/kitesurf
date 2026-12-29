@@ -10895,6 +10895,8 @@ mod tests {
                 None,
                 &attr_value,
             );
+            // Text that fits takes the place of the old one, so the old one has to go first.
+            doc.set_text(text, "");
             let text_value = format!("text-{i:04}-padding-padding-padding");
             doc.set_text(text, &text_value);
         }
@@ -13740,7 +13742,7 @@ a:link { color: rgb(2, 3, 4); }
         assert_eq!(
             doc.set_attr_outcome(
                 div,
-                local_name!("data-k"),
+                LocalName::from("data-k"),
                 NamespaceId::None,
                 None,
                 None,
@@ -13777,7 +13779,7 @@ a:link { color: rgb(2, 3, 4); }
         let mut doc = Document::from_html("<!doctype html><div id=d></div>");
         let div = doc.get_element_by_id("d").expect("div");
         doc.resolve_styles();
-        assert!(doc.set_attr(div, local_name!("data-k"), NamespaceId::None, None, "1"));
+        assert!(doc.set_attr(div, LocalName::from("data-k"), NamespaceId::None, None, "1"));
         doc.resolve_styles();
         let default = computed_color(&doc, div);
         doc.add_author_stylesheet("[data-k=\"1\"] { color: rgb(1, 2, 3) }");
@@ -13785,10 +13787,10 @@ a:link { color: rgb(2, 3, 4); }
         let matched = style::color::AbsoluteColor::srgb_legacy(1, 2, 3, 1.0);
         assert_ne!(default, matched);
         assert_eq!(computed_color(&doc, div), matched);
-        assert!(doc.set_attr(div, local_name!("data-k"), NamespaceId::None, None, "2"));
+        assert!(doc.set_attr(div, LocalName::from("data-k"), NamespaceId::None, None, "2"));
         doc.resolve_styles();
         assert_eq!(computed_color(&doc, div), default);
-        assert!(doc.set_attr(div, local_name!("data-k"), NamespaceId::None, None, "1"));
+        assert!(doc.set_attr(div, LocalName::from("data-k"), NamespaceId::None, None, "1"));
         doc.resolve_styles();
         assert_eq!(computed_color(&doc, div), matched);
     }

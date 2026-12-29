@@ -354,7 +354,9 @@ fn a_middle_aligned_cell_in_a_stretched_row_keeps_its_children() {
     let kept = Page::new(&body, false);
     let cells = page.select("td");
     assert!(
-        cells.iter().any(|&cell| page.rects(cell).y > 6000.0),
+        cells
+            .iter()
+            .any(|&cell| page.rects(cell).iter().any(|rect| rect.y > 6000.0)),
         "cells reach past the band"
     );
     assert!(
