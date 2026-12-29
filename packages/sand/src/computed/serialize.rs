@@ -1032,6 +1032,24 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
     match image {
         BgImage::None => "none".to_owned(),
         BgImage::Raw(r) => r.clone(),
+        BgImage::ImageSet(items) => {
+            let parts = items
+                .iter()
+                .map(|item| {
+                    let mut out = fmt_bg_image(&item.image, current, pool);
+                    if let Some(resolution) = &item.resolution {
+                        out.push(' ');
+                        out.push_str(resolution);
+                    }
+                    if let Some(type_fn) = &item.type_fn {
+                        out.push(' ');
+                        out.push_str(type_fn);
+                    }
+                    out
+                })
+                .collect::<Vec<_>>();
+            format!("image-set({})", parts.join(", "))
+        }
         BgImage::Url(url) => {
             let mut out = String::from("url(");
             serialize_string(url, &mut out);

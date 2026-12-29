@@ -14,8 +14,6 @@ use super::{
 use crate::computed::bg_filters::{parse_background_images, BgImage};
 use crate::computed::shapes::{clip_tokens, function, split_tokens, Sep as ListSep};
 use crate::computed::StylePool;
-use crate::limits::StyleLimits;
-use crate::values::calc::strip_prefix_ci;
 
 const CURSOR_KEYWORDS: &[&str] = &[
     "none",
@@ -71,18 +69,13 @@ const CURSOR_KIND: Syntax = Syntax::OneOf(&[
 static CURSOR_HOTSPOT: Syntax = Syntax::Seq(Sep::Space, &[NUMBER_ANY, NUMBER_ANY]);
 
 /// True for an image-set() whose options are all URLs.
-fn is_url_image_set(image: &BgImage, limits: &StyleLimits) -> bool {
-    let BgImage::Raw(raw) = image else {
+fn is_url_image_set(image: &BgImage) -> bool {
+    let BgImage::ImageSet(items) = image else {
         return false;
     };
-    raw.strip_prefix("image-set(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .and_then(|options| split_tokens(options, ListSep::Comma, limits, false))
-        .is_some_and(|options| {
-            options
-                .iter()
-                .all(|option| strip_prefix_ci(option.trim_ascii(), "url(").is_some())
-        })
+    items
+        .iter()
+        .all(|item| matches!(item.image, BgImage::Url(_)))
 }
 
 /// Stylo's CursorImage accepts only url() and image-set(), never gradients.
@@ -99,7 +92,7 @@ fn parse_cursor_image_set(
         parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits, pool)?;
     let mut images = images.into_iter();
     let image = images.next()?;
-    if images.next().is_some() || !is_url_image_set(&image, ctx.limits) {
+    if images.next().is_some() || !is_url_image_set(&image) {
         return None;
     }
     input.next_component()?;

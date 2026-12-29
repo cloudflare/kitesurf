@@ -12,7 +12,9 @@ use crate::properties::PropertyId;
 use crate::values::calc::ResolvedLengthPct;
 use crate::values::color::{Color, ColorSpace};
 
-use super::bg_filters::{BgImage, FilterOp, GradientStop, InterpMethod, LineDir, SideDir, StopPos};
+use super::bg_filters::{
+    BgImage, FilterOp, GradientStop, ImageSetItem, InterpMethod, LineDir, SideDir, StopPos,
+};
 use super::legacy_gradients::Legacy;
 use super::shapes::{BorderRadius, ClipPathSpec, ShapeCommand, ShapeControl, ShapeRadius};
 use super::shadows_transforms::{BoxShadow, TextShadow, TransformLength, TransformOp};
@@ -777,8 +779,11 @@ field_hash!(FilterOp;
     FilterOp::Url(url) => [url],
 );
 field_hash!(struct Legacy; Legacy { head, webkit } => [head, webkit]);
+field_hash!(struct ImageSetItem;
+    ImageSetItem { image, resolution, type_fn } => [image, resolution, type_fn]);
 field_hash!(BgImage;
     BgImage::None => [], BgImage::Url(url) => [url], BgImage::Raw(raw) => [raw],
+    BgImage::ImageSet(items) => [items],
     BgImage::LinearGradient { dir, stops, repeating, interp, legacy } =>
         [dir, stops, repeating, interp, legacy],
     BgImage::ConicGradient { from_deg, pos, stops, repeating, interp } =>

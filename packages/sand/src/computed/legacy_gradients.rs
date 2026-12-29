@@ -453,6 +453,18 @@ mod tests {
                 "-webkit-gradient(linear, 0% 0%, 100% 0%, color-stop(20%, red), color-stop(80%, blue))",
                 "-webkit-gradient(linear, 0% 0%, 100% 0%, color-stop(0.2, rgb(255, 0, 0)), color-stop(0.8, rgb(0, 0, 255)))",
             ),
+            (
+                "image-set(linear-gradient(red, blue) 1x)",
+                "image-set(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1dppx)",
+            ),
+            (
+                "image-set(url(a.png) 1x, -webkit-linear-gradient(top, red, blue) 2x)",
+                "image-set(url(\"a.png\") 1dppx, -webkit-linear-gradient(top, rgb(255, 0, 0), rgb(0, 0, 255)) 2dppx)",
+            ),
+            (
+                "image-set(linear-gradient(red, blue) type(\"image/png\") 1x)",
+                "image-set(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1dppx type(\"image/png\"))",
+            ),
         ] {
             assert_eq!(computed(input), expected, "{input}");
         }
@@ -467,6 +479,7 @@ mod tests {
             "-webkit-radial-gradient(left 10px top 20px, red, blue)",
             "-webkit-radial-gradient(circle 10px, red, blue)",
             "-webkit-gradient(linear, 0% 0%, 100% 0%, foo(red))",
+            "image-set(none 1x)",
         ] {
             assert_eq!(images(bad), None, "{bad}");
         }

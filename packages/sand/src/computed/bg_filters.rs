@@ -172,10 +172,17 @@ pub(crate) fn write_stop_color(
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ImageSetItem {
+    pub image: BgImage,
+    pub resolution: Option<String>,
+    pub type_fn: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
     None,
     Url(String),
     Raw(String),
+    ImageSet(Vec<ImageSetItem>),
     LinearGradient {
         dir: LineDir,
         stops: Vec<GradientStop>,
@@ -607,19 +614,9 @@ fn is_single_quoted_str(tok: &str, limits: &StyleLimits) -> bool {
                 && eof.kind == TokenKind::Eof)
     })
 }
-fn is_image_set_item_image(tok: &str, env: &Env, in_image_set: bool, pool: &mut StylePool) -> bool {
-    if is_single_quoted_str(tok, env.2) || parse_url(tok).is_some() {
-        return true;
-    }
-    if crate::ascii::eq_ci(tok, "none") {
-        return false;
-    }
-    if let Some((n, _)) = function(tok) {
-        if crate::ascii::eq_ci(n, "image-set") || crate::ascii::eq_ci(n, "-webkit-image-set") {
-            return false;
-        }
-    }
-    bg_layer(tok, env, in_image_set, pool).is_some()
+fn parse_quoted_string(tok: &str) -> Option<String> {
+    let inner = tok.get(1..tok.len().checked_sub(1)?)?;
+    Some(crate::syntax::unescape_css(inner).into_owned())
 }
 fn is_type_fn(tok: &str, limits: &StyleLimits) -> bool {
     function(tok).is_some_and(|(n, a)| {
@@ -639,41 +636,39 @@ fn parse_image_set(
         return None;
     }
     let deeper = Env(env.0, env.1, env.2, env.3.saturating_add(1));
-    let mut out = String::with_capacity(args.len() + 16);
-    out.push_str("image-set(");
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
         let toks = split_tokens(item, Sep::Whitespace, env.2, false)?;
         let &first = toks.first()?;
-        if toks.len() > 3 || !is_image_set_item_image(first, &deeper, in_image_set, pool) {
+        if toks.len() > 3 {
             return None;
         }
-        if is_single_quoted_str(first, env.2) {
-            out.push_str("url(");
-            out.push_str(first);
-            out.push(')');
+        let image = if is_single_quoted_str(first, env.2) {
+            BgImage::Url(parse_quoted_string(first)?)
         } else {
-            out.push_str(first);
-        }
-        let (mut has_res, mut has_type) = (false, false);
+            let image = bg_layer(first, &deeper, in_image_set, pool)?;
+            if matches!(image, BgImage::None) {
+                return None;
+            }
+            image
+        };
+        let (mut resolution, mut type_fn) = (None, None);
         for &tok in toks.get(1..).unwrap_or(&[]) {
-            if !has_res && is_resolution(tok) {
-                has_res = true;
-                out.push(' ');
-                out.push_str(&canon_resolution(tok));
-            } else if !has_type && is_type_fn(tok, env.2) {
-                has_type = true;
-                out.push(' ');
-                out.push_str(tok);
+            if resolution.is_none() && is_resolution(tok) {
+                resolution = Some(canon_resolution(tok));
+            } else if type_fn.is_none() && is_type_fn(tok, env.2) {
+                type_fn = Some(tok.to_owned());
             } else {
                 return None;
             }
         }
+        out.push(ImageSetItem {
+            image,
+            resolution,
+            type_fn,
+        });
     }
-    out.push(')');
-    is_complete_function(&out, env.2).then_some(BgImage::Raw(out))
+    Some(BgImage::ImageSet(out))
 }
 fn canon_resolution(tok: &str) -> String {
     let lower = tok.to_ascii_lowercase();
@@ -1884,7 +1879,11 @@ mod tests {
         );
         assert_eq!(
             images("image-set(\"a\" 1x)"),
-            Some(vec![BgImage::Raw("image-set(url(\"a\") 1dppx)".into())])
+            Some(vec![BgImage::ImageSet(vec![ImageSetItem {
+                image: BgImage::Url("a".into()),
+                resolution: Some("1dppx".into()),
+                type_fn: None,
+            }])])
         );
         assert_eq!(
             images("paint(foo, x)"),

@@ -306,6 +306,24 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
     match image {
         BgImage::None => out.push_str("none"),
         BgImage::Raw(r) => out.push_str(r),
+        BgImage::ImageSet(items) => {
+            out.push_str("image-set(");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_image(&item.image, pool, current, out);
+                if let Some(resolution) = &item.resolution {
+                    out.push(' ');
+                    out.push_str(resolution);
+                }
+                if let Some(type_fn) = &item.type_fn {
+                    out.push(' ');
+                    out.push_str(type_fn);
+                }
+            }
+            out.push(')');
+        }
         BgImage::Url(url) => {
             out.push_str("url(");
             serialize_string(url, out);
