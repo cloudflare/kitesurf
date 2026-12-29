@@ -381,3 +381,26 @@ fn editing_one_absolute_sibling_visits_linearly_and_matches_a_fresh_layout() {
         "4x the boxes took {small} -> {large} sibling visits"
     );
 }
+
+#[test]
+fn many_plain_children_keep_positioned_boxes_in_place() {
+    let mut html = String::from("<div id='cb' class='rel'>");
+    for index in 0..25 {
+        html.push_str(&format!("<p id='p{index}'></p>"));
+    }
+    html.push_str(
+        "<div id='d1'><b id='in1'></b><i id='a1'></i>\
+         <b id='nrel' class='rel'></b></div>\
+         <p id='sticky' style='position:sticky'></p>\
+         <div id='d2'><div id='d3'><i id='a2'></i></div></div>",
+    );
+    for index in 25..50 {
+        html.push_str(&format!("<p id='p{index}'></p>"));
+    }
+    html.push_str("</div>");
+    let (doc, engine) = layout_html(&html);
+    let mut expected: Vec<String> = (0..25).map(|index| format!("p{index}")).collect();
+    expected.extend(["a1", "d1", "sticky", "a2", "d2"].map(String::from));
+    expected.extend((25..50).map(|index| format!("p{index}")));
+    assert_eq!(child_ids_of(&doc, &engine, "cb"), expected);
+}

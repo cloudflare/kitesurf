@@ -146,14 +146,21 @@ fn number_boxes(
     placed: &[PlacedOof],
 ) -> FxHashMap<BoxId, Slot> {
     let boxes = ctx.boxes;
+    let ordered_count = siblings.len() + placed.len();
+    let mut wanted = FxHashSet::with_capacity_and_hasher(ordered_count + 1, FxBuildHasher);
+    wanted.insert(cb_box);
     let ordered = siblings
         .iter()
         .map(|sibling| sibling.box_id)
-        .chain(placed.iter().map(|oof| oof.box_id));
+        .chain(placed.iter().map(|oof| oof.box_id))
+        .inspect(|&box_id| {
+            wanted.insert(box_id);
+        });
     let branches = ancestors_below(boxes, cb_box, ordered);
+    wanted.reserve(branches.len());
+    wanted.extend(branches.iter().copied());
     let mut waiting: FxHashSet<BoxId> = placed.iter().map(|oof| oof.box_id).collect();
-    let ordered_count = siblings.len() + placed.len();
-    let mut slots = FxHashMap::with_capacity_and_hasher(ordered_count, FxBuildHasher);
+    let mut slots = FxHashMap::with_capacity_and_hasher(wanted.len(), FxBuildHasher);
     let mut position = 0u32;
     slots.insert(cb_box, Slot::leaf(position));
     // The containing block's own box is a sibling when a table or a sticky box wraps its
@@ -167,7 +174,9 @@ fn number_boxes(
         };
         position += 1;
         waiting.remove(&child);
-        slots.insert(child, Slot::leaf(position));
+        if wanted.contains(&child) {
+            slots.insert(child, Slot::leaf(position));
+        }
         if branches.contains(&child) {
             open.push(Frame::new(boxes, child, true));
             continue;
