@@ -3021,10 +3021,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 continue;
             }
             // A part rule's ancestor keys belong to the shadow host, not to this element.
-            let part_rule = in_shadow_tree && self.cache.part_rules.binary_search(&idx).is_ok();
-            if !part_rule
-                && rule_filter.flags & RuleFilter::ANCESTOR != 0
+            if rule_filter.flags & RuleFilter::ANCESTOR != 0
                 && !filter.matches_mask(rule_filter.ancestor_mask)
+                && !(in_shadow_tree && self.cache.part_rules.binary_search(&idx).is_ok())
             {
                 continue;
             }
