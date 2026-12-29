@@ -13,7 +13,7 @@ use wave_dom::NodeId;
 
 use super::{
     follow, needs_stand_in, u32_len, Fragment, FragmentGlyph, FragmentInit, FragmentPayload,
-    FragmentTree, LineBox, LineItem, PartialLines, NO_RARE,
+    FragmentTree, LineBox, LineItem, SlotKind, PartialLines, NO_RARE,
 };
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
@@ -308,7 +308,8 @@ impl FragmentTree {
             *id = current.unwrap_or(*id);
             current.is_some()
         };
-        self.inline_node_fragment.retain(|id| settle(id));
+        self.node_fragments
+            .retain(SlotKind::Inline, |id| settle(id));
         self.letter_fragments.retain(|_, id| settle(id));
         self.inline_node_extra.retain(|_, ids| {
             ids.retain(settle);

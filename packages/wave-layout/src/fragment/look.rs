@@ -8,7 +8,9 @@
 use smallvec::SmallVec;
 use wave_dom::NodeId;
 
-use super::{FragmentMark, FragmentPayload, FragmentTree, FLAG_CUSTOM_INK, FLAG_CUSTOM_SCROLL};
+use super::{
+    FragmentMark, FragmentPayload, FragmentTree, SlotKind, FLAG_CUSTOM_INK, FLAG_CUSTOM_SCROLL,
+};
 use crate::geometry::{PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId};
 
@@ -222,6 +224,6 @@ impl FragmentTree {
     /// Forget where a text was that is not on the page any more, or not where the last layout found
     /// it. Only a pass would do that otherwise.
     pub(crate) fn forget_inline_node(&mut self, node: NodeId) {
-        self.inline_node_fragment.remove(&node);
+        self.node_fragments.remove(SlotKind::Inline, &node);
     }
 }

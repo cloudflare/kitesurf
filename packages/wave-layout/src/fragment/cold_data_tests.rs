@@ -5,12 +5,14 @@
 //! Fragments with the same cold data share one record of it. No fragment may ever see a change that
 //! was meant for another one.
 
+use std::collections::HashMap;
+
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
-use super::{FragmentInit, FragmentTree};
+use super::{DenseNodeFragments, FragmentInit, FragmentTree, SlotKind};
 use crate::context::MarginStrut;
 use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::round_grid::RoundBackup;
@@ -263,7 +265,12 @@ fn ordinary_elements_have_next_to_no_cold_data_of_their_own() {
 fn a_layout_leaves_no_undo_log_behind() {
     let [(_, body), _] = ordinary(40);
     let mut page = Page::new(&body);
-    let texts = page.engine.fragments().inline_node_fragment.len();
+    let texts = page
+        .engine
+        .fragments()
+        .node_fragments
+        .iter(SlotKind::Inline)
+        .count();
     assert!(texts >= 40, "{texts} links and texts");
     assert_eq!(page.engine.fragments().inline_log.capacity(), 0);
     let changed = page.select(".row")[9];
@@ -286,5 +293,150 @@ fn a_changed_element_leaves_the_edges_of_the_others_alone() {
             fresh.layout();
             assert_eq!(page.boxes(), fresh.boxes(), "{name}: {own}");
         }
+    }
+}
+
+const FIRST: SlotKind = SlotKind::First;
+const INLINE: SlotKind = SlotKind::Inline;
+
+fn node_at(index: u32, generation: u8) -> NodeId {
+    NodeId::from_parts(index, generation).expect("node id")
+}
+
+fn fragment_at(index: u32) -> FragmentId {
+    FragmentId::from_index(index).expect("fragment id")
+}
+
+#[test]
+fn a_node_in_both_kinds_keeps_one_fragment_in_each() {
+    let mut table = DenseNodeFragments::default();
+    let at = node_at(70, 1);
+    let (first, inline) = (fragment_at(3), fragment_at(4));
+    assert_eq!(table.insert(FIRST, at, first), None);
+    assert_eq!(table.insert(INLINE, at, inline), None);
+    assert_eq!(table.get(FIRST, &at), Some(&first));
+    assert_eq!(table.get(INLINE, &at), Some(&inline));
+    assert_eq!(table.len(), 2);
+    assert_eq!(table.remove(FIRST, &at), Some(first));
+    assert_eq!(table.get(FIRST, &at), None);
+    assert_eq!(table.get(INLINE, &at), Some(&inline));
+    assert_eq!(table.insert(FIRST, at, first), None);
+    assert_eq!(table.remove(INLINE, &at), Some(inline));
+    assert_eq!(table.get(INLINE, &at), None);
+    assert_eq!(table.get(FIRST, &at), Some(&first));
+    assert_eq!(table.len(), 1);
+}
+
+#[test]
+fn a_reused_slot_misses_the_generation_before_it() {
+    let mut table = DenseNodeFragments::default();
+    let (old, new) = (node_at(9, 1), node_at(9, 2));
+    let (old_first, old_inline) = (fragment_at(1), fragment_at(2));
+    let (new_first, new_inline) = (fragment_at(3), fragment_at(4));
+    table.insert(FIRST, old, old_first);
+    table.insert(INLINE, old, old_inline);
+    assert_eq!(table.insert(FIRST, new, new_first), None);
+    assert_eq!(table.insert(INLINE, new, new_inline), None);
+    assert_eq!(table.get(FIRST, &new), Some(&new_first));
+    assert_eq!(table.get(INLINE, &new), Some(&new_inline));
+    assert_eq!(table.get(FIRST, &old), None);
+    // The inline kind still held the old generation, as a table of its own would.
+    assert_eq!(table.get(INLINE, &old), Some(&old_inline));
+    assert_eq!(table.remove(FIRST, &old), None);
+    assert_eq!(table.insert(FIRST, new, old_first), Some(new_first));
+}
+
+#[test]
+fn overflow_nodes_live_in_the_map() {
+    let mut table = DenseNodeFragments::default();
+    let (first, inline) = (fragment_at(5), fragment_at(6));
+    table.insert(FIRST, NodeId::OVERFLOW, first);
+    table.insert(INLINE, NodeId::OVERFLOW, inline);
+    assert_eq!(table.get(FIRST, &NodeId::OVERFLOW), Some(&first));
+    assert_eq!(table.get(INLINE, &NodeId::OVERFLOW), Some(&inline));
+    let found: Vec<_> = table.iter(FIRST).collect();
+    assert_eq!(found, [(NodeId::OVERFLOW, first)]);
+    assert_eq!(table.remove(INLINE, &NodeId::OVERFLOW), Some(inline));
+    assert_eq!(table.get(INLINE, &NodeId::OVERFLOW), None);
+    assert_eq!(table.len(), 1);
+    let far = node_at(5000, 3);
+    table.insert(FIRST, far, first);
+    assert_eq!(table.get(FIRST, &far), Some(&first));
+    assert_eq!(table.len(), 2);
+}
+
+#[test]
+fn each_kind_iterates_only_its_own_entries() {
+    let mut table = DenseNodeFragments::default();
+    let both = node_at(1, 1);
+    let (first_only, inline_only) = (node_at(2, 1), node_at(3, 1));
+    let (a, b, c, d) = (
+        fragment_at(1),
+        fragment_at(2),
+        fragment_at(3),
+        fragment_at(4),
+    );
+    table.insert(FIRST, both, a);
+    table.insert(INLINE, both, b);
+    table.insert(FIRST, first_only, c);
+    table.insert(INLINE, inline_only, d);
+    let first: Vec<_> = table.iter(FIRST).collect();
+    let inline: Vec<_> = table.iter(INLINE).collect();
+    assert_eq!(first, [(both, a), (first_only, c)]);
+    assert_eq!(inline, [(inline_only, d), (both, b)]);
+}
+
+#[test]
+fn retain_prunes_one_kind_and_keeps_the_other() {
+    let mut table = DenseNodeFragments::default();
+    let at = node_at(4, 2);
+    let (first, inline) = (fragment_at(1), fragment_at(2));
+    table.insert(FIRST, at, first);
+    table.insert(INLINE, at, inline);
+    table.retain(INLINE, |id| *id == inline);
+    assert_eq!(table.get(FIRST, &at), Some(&first));
+    assert_eq!(table.get(INLINE, &at), Some(&inline));
+    table.retain(INLINE, |_| false);
+    assert_eq!(table.get(INLINE, &at), None);
+    assert_eq!(table.get(FIRST, &at), Some(&first));
+    assert_eq!(table.len(), 1);
+}
+
+#[test]
+fn the_table_agrees_with_a_map_for_each_kind() {
+    let mut table = DenseNodeFragments::default();
+    let mut model: [HashMap<u32, (u8, FragmentId)>; 2] = [HashMap::default(), HashMap::default()];
+    let kinds = [FIRST, INLINE];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed >> 33
+    };
+    for step in 0..6000u32 {
+        let pick = next();
+        let kind = (pick & 1) as usize;
+        let index = ((pick >> 1) % 48) as u32;
+        let generation = (((pick >> 9) % 3) + 1) as u8;
+        let at = node_at(index, generation);
+        let id = fragment_at(((pick >> 12) % 24) as u32);
+        let current = model[kind]
+            .get(&index)
+            .filter(|(stored, _)| *stored == generation)
+            .map(|(_, id)| *id);
+        match (pick >> 24) % 4 {
+            0 | 1 => {
+                model[kind].insert(index, (generation, id));
+                assert_eq!(table.insert(kinds[kind], at, id), current, "insert {step}");
+            }
+            2 => {
+                if current.is_some() {
+                    model[kind].remove(&index);
+                }
+                assert_eq!(table.remove(kinds[kind], &at), current, "remove {step}");
+            }
+            _ => assert_eq!(table.get(kinds[kind], &at), current.as_ref(), "get {step}"),
+        }
+        let total: usize = model[0].len() + model[1].len();
+        assert_eq!(table.len(), total, "len {step}");
     }
 }

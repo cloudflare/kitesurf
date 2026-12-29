@@ -820,105 +820,150 @@ const NODE_CHUNK_SHIFT: u32 = 10;
 const NODE_CHUNK_LEN: usize = 1 << NODE_CHUNK_SHIFT;
 const NODE_CHUNK_MASK: usize = NODE_CHUNK_LEN - 1;
 
-/// One chunk of nodes: the fragment in each slot and the generation it was registered for.
-/// The arrays are built on the heap so growing never copies a chunk on the stack.
+/// Which of the two per-node fragment tables a slot belongs to: the first fragment of a node that
+/// has a box, or the fragment of text and inline elements.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SlotKind {
+    First,
+    Inline,
+}
+
+/// One chunk of nodes: the fragment, generation and kind bit of each slot, all on the heap.
 #[derive(Debug)]
 struct NodeChunk {
     fragments: Box<[Option<FragmentId>; NODE_CHUNK_LEN]>,
     generations: Box<[u8; NODE_CHUNK_LEN]>,
+    kinds: Box<[u64; NODE_CHUNK_LEN / 64]>,
+}
+
+fn chunk_array<T: Clone + Default, const N: usize>() -> Box<[T; N]> {
+    vec![T::default(); N]
+        .try_into()
+        .expect("chunk array length")
 }
 
 impl NodeChunk {
     fn new() -> Box<Self> {
-        let fragments: Box<[Option<FragmentId>; NODE_CHUNK_LEN]> = vec![None; NODE_CHUNK_LEN]
-            .try_into()
-            .expect("fragment chunk length");
-        let generations: Box<[u8; NODE_CHUNK_LEN]> = vec![0; NODE_CHUNK_LEN]
-            .try_into()
-            .expect("generation chunk length");
         Box::new(Self {
-            fragments,
-            generations,
+            fragments: chunk_array(),
+            generations: chunk_array(),
+            kinds: chunk_array(),
         })
+    }
+
+    fn kind(&self, slot: usize) -> SlotKind {
+        if self.kinds[slot >> 6] & (1u64 << (slot & 63)) == 0 {
+            return SlotKind::First;
+        }
+        SlotKind::Inline
     }
 }
 
-/// One fragment per node, indexed by `NodeId::index()` with a sparse fallback for `OVERFLOW`.
-/// Each slot keeps its generation, so a stale id misses.
+/// One fragment per node and kind, indexed by `NodeId::index()`. `overflow` holds the second kind
+/// of a node that has both and `NodeId::OVERFLOW`; a slot keeps its generation, so stale ids miss.
 #[derive(Debug, Default)]
 struct DenseNodeFragments {
     chunks: Vec<Option<Box<NodeChunk>>>,
-    overflow: FxHashMap<NodeId, FragmentId>,
+    overflow: FxHashMap<(SlotKind, u32), (u8, FragmentId)>,
     count: usize,
 }
 
 impl DenseNodeFragments {
-    fn get(&self, node: &NodeId) -> Option<&FragmentId> {
-        if *node == NodeId::OVERFLOW {
-            return self.overflow.get(node);
-        }
+    fn get(&self, kind: SlotKind, node: &NodeId) -> Option<&FragmentId> {
         let index = node.index() as usize;
-        let chunk = self.chunks.get(index >> NODE_CHUNK_SHIFT)?.as_deref()?;
-        let slot = index & NODE_CHUNK_MASK;
-        if chunk.generations[slot] != node.generation() {
+        if *node != NodeId::OVERFLOW {
+            let chunk = self.chunks.get(index >> NODE_CHUNK_SHIFT);
+            if let Some(chunk) = chunk.and_then(|e| e.as_deref()) {
+                let slot = index & NODE_CHUNK_MASK;
+                if chunk.generations[slot] == node.generation()
+                    && chunk.kind(slot) == kind
+                    && chunk.fragments[slot].is_some()
+                {
+                    return chunk.fragments[slot].as_ref();
+                }
+            }
+        }
+        if self.overflow.is_empty() {
             return None;
         }
-        chunk.fragments[slot].as_ref()
+        let (generation, id) = self.overflow.get(&(kind, index as u32))?;
+        (*generation == node.generation()).then_some(id)
     }
 
-    fn insert(&mut self, node: NodeId, id: FragmentId) -> Option<FragmentId> {
-        if node == NodeId::OVERFLOW {
-            let before = self.overflow.insert(node, id);
-            if before.is_none() {
-                self.count += 1;
-            }
-            return before;
-        }
+    fn insert(&mut self, kind: SlotKind, node: NodeId, id: FragmentId) -> Option<FragmentId> {
         let index = node.index() as usize;
         let chunk_index = index >> NODE_CHUNK_SHIFT;
-        if self.chunks.len() <= chunk_index {
-            self.chunks.resize_with(chunk_index + 1, || None);
-        }
-        let chunk = self.chunks[chunk_index].get_or_insert_with(NodeChunk::new);
         let slot = index & NODE_CHUNK_MASK;
         let generation = node.generation();
-        if chunk.generations[slot] != generation {
-            // Another generation held this slot: it is dropped without a previous value.
-            if chunk.fragments[slot].is_none() {
-                self.count += 1;
+        if node != NodeId::OVERFLOW {
+            if self.chunks.len() <= chunk_index {
+                self.chunks.resize_with(chunk_index + 1, || None);
             }
-            chunk.generations[slot] = generation;
-            chunk.fragments[slot] = Some(id);
-            return None;
+            let chunk = self.chunks[chunk_index].get_or_insert_with(NodeChunk::new);
+            let old = chunk.fragments[slot];
+            let old_generation = chunk.generations[slot];
+            let old_kind = chunk.kind(slot);
+            if old.is_some() && old_generation == generation && old_kind == kind {
+                return chunk.fragments[slot].replace(id);
+            }
+            if old.is_none() || old_generation != generation {
+                // Free or another generation: the map gives up this kind and keeps the other.
+                let previous = self.overflow_take(kind, node);
+                if old.is_none() || old_kind != kind {
+                    self.count += 1;
+                }
+                if let Some(old) = old.filter(|_| old_kind != kind) {
+                    let key = (old_kind, index as u32);
+                    self.overflow.insert(key, (old_generation, old));
+                }
+                let chunk = self.chunks[chunk_index].get_or_insert_with(NodeChunk::new);
+                chunk.generations[slot] = generation;
+                let bit = 1u64 << (slot & 63);
+                if kind == SlotKind::Inline {
+                    chunk.kinds[slot >> 6] |= bit;
+                } else {
+                    chunk.kinds[slot >> 6] &= !bit;
+                }
+                chunk.fragments[slot] = Some(id);
+                return previous;
+            }
         }
-        let previous = chunk.fragments[slot].replace(id);
-        if previous.is_none() {
-            self.count += 1;
-        }
-        previous
+        // The node has both kinds, or is `OVERFLOW`: this kind is held in the map.
+        let before = self.overflow.insert((kind, index as u32), (generation, id));
+        self.count += usize::from(before.is_none());
+        before
+            .filter(|(stored, _)| *stored == generation)
+            .map(|(_, old)| old)
     }
 
-    fn remove(&mut self, node: &NodeId) -> Option<FragmentId> {
-        if *node == NodeId::OVERFLOW {
-            let removed = self.overflow.remove(node);
-            if removed.is_some() {
-                self.count -= 1;
-            }
-            return removed;
-        }
+    fn remove(&mut self, kind: SlotKind, node: &NodeId) -> Option<FragmentId> {
         let index = node.index() as usize;
-        let chunk = self
-            .chunks
-            .get_mut(index >> NODE_CHUNK_SHIFT)?
-            .as_deref_mut()?;
-        let slot = index & NODE_CHUNK_MASK;
-        if chunk.generations[slot] != node.generation() {
+        if *node != NodeId::OVERFLOW {
+            let chunk = self.chunks.get_mut(index >> NODE_CHUNK_SHIFT);
+            if let Some(chunk) = chunk.and_then(|entry| entry.as_deref_mut()) {
+                let slot = index & NODE_CHUNK_MASK;
+                if chunk.fragments[slot].is_some()
+                    && chunk.generations[slot] == node.generation()
+                    && chunk.kind(slot) == kind
+                {
+                    let removed = chunk.fragments[slot].take();
+                    chunk.generations[slot] = 0;
+                    self.count -= 1;
+                    return removed;
+                }
+            }
+        }
+        let stored = self.overflow.get(&(kind, index as u32))?.0;
+        if stored != node.generation() {
             return None;
         }
-        let removed = chunk.fragments[slot].take()?;
-        chunk.generations[slot] = 0;
+        self.overflow_take(kind, *node)
+    }
+
+    fn overflow_take(&mut self, kind: SlotKind, node: NodeId) -> Option<FragmentId> {
+        let (generation, id) = self.overflow.remove(&(kind, node.index()))?;
         self.count -= 1;
-        Some(removed)
+        (generation == node.generation()).then_some(id)
     }
 
     fn clear(&mut self) {
@@ -943,7 +988,7 @@ impl DenseNodeFragments {
         self.overflow.shrink_to_fit();
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(&mut FragmentId) -> bool) {
+    fn retain(&mut self, kind: SlotKind, mut keep: impl FnMut(&mut FragmentId) -> bool) {
         let mut count = 0usize;
         for entry in &mut self.chunks {
             let Some(chunk) = entry.as_deref_mut() else {
@@ -951,48 +996,52 @@ impl DenseNodeFragments {
             };
             let mut live = 0usize;
             for slot in 0..NODE_CHUNK_LEN {
+                let matches = chunk.kind(slot) == kind;
                 let Some(id) = chunk.fragments[slot].as_mut() else {
                     continue;
                 };
-                if keep(id) {
-                    live += 1;
+                if matches && !keep(id) {
+                    chunk.fragments[slot] = None;
+                    chunk.generations[slot] = 0;
                     continue;
                 }
-                chunk.fragments[slot] = None;
-                chunk.generations[slot] = 0;
+                live += 1;
             }
             if live == 0 {
                 *entry = None;
             }
             count += live;
         }
-        self.overflow.retain(|_, id| keep(id));
+        self.overflow
+            .retain(|(entry_kind, _), (_, id)| *entry_kind != kind || keep(id));
         self.count = count + self.overflow.len();
     }
 
-    fn iter(&self) -> impl Iterator<Item = (NodeId, FragmentId)> + '_ {
+    fn iter(&self, kind: SlotKind) -> impl Iterator<Item = (NodeId, FragmentId)> + '_ {
         let dense = self
             .chunks
             .iter()
             .enumerate()
-            .filter_map(|(chunk_index, chunk)| {
-                let chunk = chunk.as_deref()?;
-                Some((chunk_index * NODE_CHUNK_LEN, chunk))
-            })
-            .flat_map(|(base, chunk)| {
+            .filter_map(|(chunk, entry)| Some((chunk * NODE_CHUNK_LEN, entry.as_deref()?)))
+            .flat_map(move |(base, chunk)| {
                 chunk
                     .fragments
                     .iter()
                     .zip(chunk.generations.iter())
                     .enumerate()
-                    .filter_map(move |(offset, (fragment, &generation))| {
-                        let id = (*fragment)?;
-                        let index = (base + offset) as u32;
-                        let node = NodeId::from_parts(index, generation)?;
-                        Some((node, id))
+                    .filter(move |(slot, _)| chunk.kind(*slot) == kind)
+                    .filter_map(move |(slot, (fragment, &generation))| {
+                        let node = NodeId::from_parts((base + slot) as u32, generation)?;
+                        Some((node, (*fragment)?))
                     })
             });
-        dense.chain(self.overflow.iter().map(|(&node, &id)| (node, id)))
+        let overflow =
+            self.overflow
+                .iter()
+                .filter_map(move |(&(entry_kind, index), &(generation, id))| {
+                    (entry_kind == kind).then(|| (NodeId::from_parts(index, generation)?, id))
+                });
+        dense.chain(overflow)
     }
 }
 
@@ -1389,9 +1438,8 @@ pub struct FragmentTree {
     wide_spans: rustc_hash::FxHashSet<NodeId>,
     root: Option<FragmentId>,
     viewport: PhysicalSize,
-    node_first_fragment: DenseNodeFragments,
+    node_fragments: DenseNodeFragments,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
-    inline_node_fragment: DenseNodeFragments,
     inline_node_extra: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_extra_seen: FxHashSet<(NodeId, FragmentId)>,
     inline_log: Vec<InlineChange>,
@@ -1401,7 +1449,7 @@ pub struct FragmentTree {
     #[cfg(test)]
     inline_log_peak: usize,
     /// Fragments of floated first letters, by the text node they start. The rest of that text
-    /// has its own fragment in `inline_node_fragment`, which holds one per node.
+    /// has its own fragment in `node_fragments`, which holds one per node.
     letter_fragments: FxHashMap<NodeId, FragmentId>,
     /// Blocks that hold the block children of an inline element, and that element.
     split_blocks: FxHashMap<FragmentId, NodeId>,
@@ -1453,8 +1501,7 @@ impl FragmentTree {
         Self::default()
     }
     pub fn clear(&mut self) {
-        self.node_first_fragment.clear();
-        self.inline_node_fragment.clear();
+        self.node_fragments.clear();
         *self = Self::default();
     }
     /// Give back spare room that the tree's vectors and maps grew for a larger page.
@@ -1469,9 +1516,8 @@ impl FragmentTree {
         self.extras.shrink_to_fit();
         self.partial_lines.shrink_to_fit();
         self.evicted_shifts.shrink_to_fit();
-        self.node_first_fragment.shrink_to_fit();
+        self.node_fragments.shrink_to_fit();
         self.node_extra_fragments.shrink_to_fit();
-        self.inline_node_fragment.shrink_to_fit();
         self.invalidate_child_index();
     }
     /// Make room for a tree about as large as `other`. After a small change most of it is copied,
@@ -1483,10 +1529,7 @@ impl FragmentTree {
         self.line_items.reserve(room(other.line_items.len()));
         self.shaped_glyphs.reserve(room(other.shaped_glyphs.len()));
         self.alloc_order.reserve(room(other.len()));
-        self.node_first_fragment
-            .reserve(other.node_first_fragment.len());
-        self.inline_node_fragment
-            .reserve(other.inline_node_fragment.len());
+        self.node_fragments.reserve(other.node_fragments.len());
     }
     /// The number of fragment ids given out so far, with those of dropped fragments. Every id is
     /// below it, so it is the length of a table by fragment.
@@ -1635,8 +1678,8 @@ impl FragmentTree {
         id
     }
     fn register_node_fragment(&mut self, node: NodeId, id: FragmentId) {
-        let Some(&first) = self.node_first_fragment.get(&node) else {
-            self.node_first_fragment.insert(node, id);
+        let Some(&first) = self.node_fragments.get(SlotKind::First, &node) else {
+            self.node_fragments.insert(SlotKind::First, node, id);
             return;
         };
         let list = self.node_extra_fragments.entry(node).or_insert_with(|| {
@@ -1649,8 +1692,8 @@ impl FragmentTree {
     fn unregister_node(&mut self, node_id: Option<NodeId>, id: FragmentId) {
         let Some(node) = node_id else { return };
         let Some(list) = self.node_extra_fragments.get_mut(&node) else {
-            if self.node_first_fragment.get(&node) == Some(&id) {
-                self.node_first_fragment.remove(&node);
+            if self.node_fragments.get(SlotKind::First, &node) == Some(&id) {
+                self.node_fragments.remove(SlotKind::First, &node);
             }
             return;
         };
@@ -1662,7 +1705,7 @@ impl FragmentTree {
             self.node_extra_fragments.remove(&node);
         }
         if let Some(first) = first {
-            self.node_first_fragment.insert(node, first);
+            self.node_fragments.insert(SlotKind::First, node, first);
         }
     }
     pub fn set_padding(&mut self, id: FragmentId, padding: PhysicalEdges) {
@@ -1945,7 +1988,7 @@ impl FragmentTree {
     }
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
-        let before = self.inline_node_fragment.insert(node, fragment);
+        let before = self.node_fragments.insert(SlotKind::Inline, node, fragment);
         self.log_inline(InlineChange::Line(node, before));
     }
 
@@ -2027,7 +2070,7 @@ impl FragmentTree {
     }
 
     pub fn register_inline_node_extra(&mut self, node: NodeId, fragment: FragmentId) {
-        let Some(&first) = self.inline_node_fragment.get(&node) else {
+        let Some(&first) = self.node_fragments.get(SlotKind::Inline, &node) else {
             self.register_inline_node(node, fragment);
             return;
         };
@@ -2051,7 +2094,7 @@ impl FragmentTree {
     }
 
     pub fn inline_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
-        let rest = self.inline_node_fragment.get(&node);
+        let rest = self.node_fragments.get(SlotKind::Inline, &node);
         rest.and_then(|&id| self.current(id))
             .or_else(|| self.current(*self.letter_fragments.get(&node)?))
             .or_else(|| self.split_parts(node).first().copied())
@@ -2140,7 +2183,7 @@ impl FragmentTree {
     pub fn inline_fragments_for_node(&self, node: NodeId) -> impl Iterator<Item = FragmentId> + '_ {
         let letter = self.letter_fragments.get(&node).into_iter();
         let parts = self.split_parts(node);
-        let single = self.inline_node_fragment.get(&node);
+        let single = self.node_fragments.get(SlotKind::Inline, &node);
         let single = single.filter(|_| parts.is_empty()).into_iter();
         let is_line = |id: &FragmentId| self.split_block_node(*id).is_none();
         let extra = self.inline_node_extra.get(&node).into_iter().flatten();
@@ -2335,10 +2378,10 @@ impl FragmentTree {
         match change {
             InlineChange::Line(node, before) => match before {
                 Some(fragment) => {
-                    self.inline_node_fragment.insert(node, fragment);
+                    self.node_fragments.insert(SlotKind::Inline, node, fragment);
                 }
                 None => {
-                    self.inline_node_fragment.remove(&node);
+                    self.node_fragments.remove(SlotKind::Inline, &node);
                 }
             },
             InlineChange::Letter(node, before) => {
@@ -2505,7 +2548,7 @@ impl FragmentTree {
                 index.entry(text).or_default().pieces.push(id);
             }
         }
-        let nodes = self.inline_node_fragment.iter();
+        let nodes = self.node_fragments.iter(SlotKind::Inline);
         let parts = self.split_parts.iter();
         let parts = parts.flat_map(|(&node, parts)| parts.iter().map(move |&id| (node, id)));
         for (node, id) in nodes.chain(parts) {
@@ -3294,8 +3337,8 @@ impl FragmentTree {
                 return list.as_slice();
             }
         }
-        self.node_first_fragment
-            .get(&node)
+        self.node_fragments
+            .get(SlotKind::First, &node)
             .map_or(&[], std::slice::from_ref)
     }
     pub(crate) fn note_wide_spans(&mut self, nodes: &[NodeId]) {
