@@ -1,0 +1,489 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Indexed elements storage with unboxed numeric fast paths and promotion.
+
+use core::ops::{Deref, DerefMut};
+
+use hashbrown::HashMap;
+use rustc_hash::FxBuildHasher;
+
+use super::arena::Arena;
+use crate::builtins::MAX_DENSE_ARRAY_LEN;
+use crate::value::{ElementsId, Value};
+
+/// Arrays stay dense within `MAX_DENSE_ARRAY_LEN` and `DENSE_MAX_GAP` holes after
+/// the end; writes beyond either bound switch to sparse storage, and lengths
+/// beyond the cap become sparse without allocating dense slots.
+pub const DENSE_MAX_GAP: u32 = 1024;
+
+/// Sparse elements map keyed by array index plus the logical array length.
+#[derive(Clone, Debug, Default)]
+pub struct SparseElements {
+    entries: HashMap<u32, Value, FxBuildHasher>,
+    length: u32,
+}
+
+impl SparseElements {
+    /// Creates an empty sparse map with a logical array length.
+    pub fn with_len(length: u32) -> Self {
+        Self {
+            entries: HashMap::default(),
+            length,
+        }
+    }
+
+    /// Returns the logical array length.
+    pub fn length(&self) -> u32 {
+        self.length
+    }
+
+    /// Updates the logical array length.
+    pub fn set_length(&mut self, length: u32) {
+        self.length = length;
+    }
+
+    /// Drops entries beyond `length` and updates the logical array length.
+    pub fn shrink(&mut self, length: u32) {
+        if length < self.length {
+            if self.length - length <= 64 {
+                for key in length..self.length {
+                    self.entries.remove(&key);
+                }
+            } else {
+                self.entries.retain(|key, _| *key < length);
+            }
+        }
+        self.length = length;
+    }
+}
+
+impl Deref for SparseElements {
+    type Target = HashMap<u32, Value, FxBuildHasher>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl DerefMut for SparseElements {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+/// Indexed elements storage with unboxed numeric fast paths.
+#[derive(Clone, Debug)]
+pub enum ElementsKind {
+    /// No elements allocated.
+    Empty,
+    /// Dense unboxed `i32` elements.
+    PackedI32(Vec<i32>),
+    /// Dense unboxed `f64` elements.
+    PackedF64(Vec<f64>),
+    /// Dense boxed values; holes are `Value::EMPTY`.
+    PackedValues(Vec<Value>),
+    /// Sparse index-to-value map.
+}
+
+/// Read-only dense view of an `ElementsKind`, borrowing packed storage and inline slices.
+#[derive(Clone, Copy)]
+pub enum DenseView<'a> {
+    Empty,
+    I32(&'a [i32]),
+    F64(&'a [f64]),
+    Values(&'a [Value]),
+}
+
+impl DenseView<'_> {
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::I32(data) => data.len(),
+            Self::F64(data) => data.len(),
+            Self::Values(data) => data.len(),
+        }
+    }
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn insert_value_at(data: &mut Vec<Value>, index: u32, value: Value) {
+    let position = index as usize;
+    debug_assert!(position < MAX_DENSE_ARRAY_LEN as usize);
+    if position >= MAX_DENSE_ARRAY_LEN as usize {
+        return;
+    }
+    if let Some(slot) = data.get_mut(position) {
+        *slot = value;
+        return;
+    }
+    data.resize(position, Value::EMPTY);
+    data.push(value);
+}
+
+fn convert_i32_to_f64(data: &[i32]) -> Vec<f64> {
+    data.iter().map(|&value| f64::from(value)).collect()
+}
+
+fn convert_i32_to_values(data: &[i32]) -> Vec<Value> {
+    data.iter().map(|&value| Value::from_i32(value)).collect()
+}
+
+fn convert_f64_to_values(data: &[f64]) -> Vec<Value> {
+    data.iter().map(|&value| Value::from_f64(value)).collect()
+}
+
+impl super::arena::BufferBytes for ElementsKind {
+    #[inline(always)]
+    fn buffer_bytes(&self) -> usize {
+        match self {
+            Self::PackedI32(data) => data.capacity() * core::mem::size_of::<i32>(),
+            Self::PackedF64(data) => data.capacity() * core::mem::size_of::<f64>(),
+            Self::PackedValues(data) => data.capacity() * core::mem::size_of::<Value>(),
+        }
+    }
+}
+impl ElementsKind {
+    /// Borrows the dense elements as a read-only view; sparse storage has none.
+    #[inline(always)]
+    pub fn as_dense(&self) -> Option<DenseView<'_>> {
+        Some(match self {
+            Self::Sparse(_) => return None,
+            Self::Empty => DenseView::Empty,
+            Self::PackedI32(data) => DenseView::I32(data),
+            Self::InlineI32 { len, data } => DenseView::I32(Self::inline_i32_slice(*len, data)),
+            Self::PackedF64(data) => DenseView::F64(data),
+            Self::PackedValues(data) => DenseView::Values(data),
+            Self::InlineValue(v) => DenseView::Values(core::slice::from_ref(v)),
+        })
+    }
+
+    /// Returns the dense length or sparse entry count.
+    #[inline(always)]
+    pub fn len(&self) -> u32 {
+        match self {
+            Self::Empty => 0,
+            Self::PackedI32(data) => data.len() as u32,
+            Self::PackedF64(data) => data.len() as u32,
+            Self::PackedValues(data) => data.len() as u32,
+            Self::Sparse(map) => map.length(),
+        }
+    }
+
+    /// Returns `true` when no elements are present.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads the element at `index`.
+    #[inline(always)]
+    pub fn get(&self, index: u32) -> Option<Value> {
+        match self {
+            Self::Empty => None,
+            Self::PackedI32(data) => data.get(index as usize).map(|&v| Value::from_i32(v)),
+            Self::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
+            Self::PackedValues(data) => data.get(index as usize).copied(),
+            Self::Sparse(map) => map.get(&index).copied(),
+        }
+    }
+
+    /// Writes an element, promoting the representation when needed.
+    #[inline]
+    pub fn set(&mut self, index: u32, value: Value) {
+        let position = index as usize;
+        let in_dense = position < MAX_DENSE_ARRAY_LEN as usize;
+        match self {
+            Self::PackedF64(data) if in_dense && value.is_number() && position <= data.len() => {
+                Self::set_f64(data, index, value.as_f64().unwrap_or(f64::NAN));
+                return;
+            }
+            Self::PackedI32(data) if in_dense && value.is_i32() && position <= data.len() => {
+                Self::set_i32(data, index, value.as_i32_unchecked());
+                return;
+            }
+            Self::PackedValues(data) if in_dense && position <= data.len() => {
+                if position == data.len() {
+                    data.push(value);
+                } else {
+                    data[position] = value;
+                }
+                return;
+            }
+            Self::Sparse(map) => {
+                map.insert(index, value);
+                if index >= map.length() {
+                    map.set_length(index.saturating_add(1));
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.set_slow(index, value);
+    }
+
+    #[inline(never)]
+    fn set_slow(&mut self, index: u32, value: Value) {
+        if index >= MAX_DENSE_ARRAY_LEN
+            || index as usize > self.len() as usize + DENSE_MAX_GAP as usize
+        {
+            self.set_sparse(index, value);
+            return;
+        }
+        match self {
+            Self::Empty => self.set_from_empty(index, value),
+            Self::PackedI32(data) => {
+                if value.is_i32() && index as usize <= data.len() {
+                    Self::set_i32(data, index, value.as_i32_unchecked());
+                    return;
+                }
+                if value.is_number() && index as usize <= data.len() {
+                    let mut converted = convert_i32_to_f64(data);
+                    Self::set_f64(&mut converted, index, value.as_f64().unwrap_or(f64::NAN));
+                    *self = Self::PackedF64(converted);
+                    return;
+                }
+                let mut converted = convert_i32_to_values(data);
+                insert_value_at(&mut converted, index, value);
+                *self = Self::PackedValues(converted);
+            }
+            Self::PackedF64(data) => {
+                if value.is_number() && index as usize <= data.len() {
+                    Self::set_f64(data, index, value.as_f64().unwrap_or(f64::NAN));
+                    return;
+                }
+                let mut converted = convert_f64_to_values(data);
+                insert_value_at(&mut converted, index, value);
+                *self = Self::PackedValues(converted);
+            }
+            Self::PackedValues(data) => insert_value_at(data, index, value),
+            Self::Sparse(map) => {
+                map.insert(index, value);
+                if index >= map.length() {
+                    map.set_length(index.saturating_add(1));
+                }
+            }
+        }
+    }
+
+    fn set_sparse(&mut self, index: u32, value: Value) {
+        if let Self::Sparse(map) = self {
+            map.insert(index, value);
+            if index >= map.length() {
+                map.set_length(index.saturating_add(1));
+            }
+            return;
+        }
+        let length = self.len().max(index.saturating_add(1));
+        let old = core::mem::replace(self, Self::Empty);
+        let mut next = old.into_sparse(length);
+        if let Self::Sparse(map) = &mut next {
+            map.insert(index, value);
+        }
+        *self = next;
+    }
+
+    /// Converts dense storage into a sparse map with a logical array length.
+    pub fn into_sparse(self, length: u32) -> Self {
+        match self {
+            Self::Empty => {}
+            Self::PackedI32(data) => {
+                for (index, value) in data.into_iter().enumerate() {
+                    if (index as u32) < length {
+                        map.entries.insert(index as u32, Value::from_i32(value));
+                    }
+                }
+            }
+            Self::PackedF64(data) => {
+                for (index, value) in data.into_iter().enumerate() {
+                    if (index as u32) < length {
+                        map.entries.insert(index as u32, Value::from_f64(value));
+                    }
+                }
+            }
+            Self::PackedValues(data) => {
+                for (index, value) in data.into_iter().enumerate() {
+                    if (index as u32) < length && !value.is_empty() {
+                        map.entries.insert(index as u32, value);
+                    }
+                }
+            }
+            Self::Sparse(mut old) => {
+                if length < old.length {
+                    old.entries.retain(|key, _| *key < length);
+                }
+                old.length = length;
+                return Self::Sparse(old);
+            }
+        }
+        Self::Sparse(map)
+    }
+
+    /// Replaces dense storage with a sparse map preserving entries below `length`.
+    pub fn make_sparse(&mut self, length: u32) {
+        let old = core::mem::replace(self, Self::Empty);
+        *self = old.into_sparse(length);
+    }
+
+    fn set_i32(data: &mut Vec<i32>, index: u32, value: i32) {
+        let position = index as usize;
+        if position == data.len() {
+            data.push(value);
+        } else {
+            data[position] = value;
+        }
+    }
+
+    fn set_from_empty(&mut self, index: u32, value: Value) {
+            return;
+        }
+        let mut data = Vec::new();
+        insert_value_at(&mut data, index, value);
+        *self = Self::PackedValues(data);
+    }
+
+    fn set_f64(data: &mut Vec<f64>, index: u32, value: f64) {
+        let position = index as usize;
+        if position == data.len() {
+            data.push(value);
+        } else {
+            data[position] = value;
+        }
+    }
+
+    /// Promotes `PackedI32` to `PackedF64`, reporting whether the result is `PackedF64`.
+    pub fn promote_to_f64(&mut self) -> bool {
+        match self {
+            Self::PackedI32(data) => {
+                let converted = convert_i32_to_f64(data);
+                *self = Self::PackedF64(converted);
+                true
+            }
+            Self::PackedF64(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Promotes packed numeric storage to `PackedValues`.
+    pub fn promote_to_values(&mut self) -> bool {
+        match self {
+            Self::PackedI32(data) => {
+                let converted = convert_i32_to_values(data);
+                *self = Self::PackedValues(converted);
+                true
+            }
+            Self::PackedF64(data) => {
+                let converted = convert_f64_to_values(data);
+                *self = Self::PackedValues(converted);
+                true
+            }
+            Self::Empty => {
+                *self = Self::PackedValues(Vec::new());
+                true
+            }
+            Self::PackedValues(_) => true,
+            Self::Sparse(_) => false,
+        }
+    }
+}
+
+/// Arena of elements buffers indexed by one-based `ElementsId`.
+#[derive(Clone, Debug, Default)]
+pub struct ElementsArena {
+    pub(super) spares: super::spare_elements::SpareElements,
+}
+
+impl ElementsArena {
+    /// Creates an empty elements arena.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+            spares: super::spare_elements::SpareElements::default(),
+    /// Allocates an elements buffer.
+    #[inline]
+    pub fn alloc(&mut self, kind: ElementsKind) -> ElementsId {
+    }
+
+    /// Borrows the elements buffer at `id`.
+    #[inline(always)]
+    pub fn get(&self, id: ElementsId) -> Option<&ElementsKind> {
+        self.slots.get_raw(id.raw())
+    }
+
+    /// Borrows the dense view of the elements buffer at `id`; sparse buffers have none.
+    #[inline(always)]
+    pub fn get_dense(&self, id: ElementsId) -> Option<DenseView<'_>> {
+        self.get(id).and_then(ElementsKind::as_dense)
+    }
+
+    /// Mutably borrows the elements buffer at `id`.
+    #[inline(always)]
+    pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+    /// Mutably borrows the elements buffer at `id` without changing its buffer bytes.
+    #[inline(always)]
+    pub fn get_mut_same_bytes(
+        &mut self,
+        id: ElementsId,
+    ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.slots.get_raw_mut_same_bytes(id.raw())
+    }
+
+    /// Frees the elements buffer at `id`.
+    #[inline]
+    pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {
+    }
+
+    /// Returns the number of live buffers.
+    pub fn live_len(&self) -> usize {
+        self.slots.live_len()
+    }
+
+    /// Returns the tracked buffer bytes of every live elements buffer.
+    #[inline(always)]
+    pub fn buffer_bytes(&self) -> usize {
+        self.slots.buffer_bytes()
+    }
+
+    }
+
+    /// Reads an element from the buffer at `id`.
+    #[inline(always)]
+    pub fn get_elem(&self, id: ElementsId, index: u32) -> Option<Value> {
+        self.get(id)?.get(index)
+    }
+
+    /// Writes an element into the buffer at `id`.
+    #[inline(always)]
+    pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
+    }
+
+    /// Pushes an element at the current dense length.
+    pub fn push(&mut self, id: ElementsId, value: Value) -> bool {
+        let Some(len) = self.get(id).map(ElementsKind::len) else {
+            return false;
+        };
+        self.set_elem(id, len, value)
+    }
+
+    /// Returns the length of the buffer at `id`.
+    #[inline(always)]
+    pub fn len(&self, id: ElementsId) -> u32 {
+        self.get(id).map(ElementsKind::len).unwrap_or(0)
+    }
+
+    /// Promotes the buffer at `id` to `PackedF64` when possible.
+    pub fn promote_to_f64(&mut self, id: ElementsId) -> bool {
+            .unwrap_or(false)
+    }
+
+    /// Promotes the buffer at `id` to `PackedValues` when possible.
+    pub fn promote_to_values(&mut self, id: ElementsId) -> bool {
+            .unwrap_or(false)
+    }
+}
