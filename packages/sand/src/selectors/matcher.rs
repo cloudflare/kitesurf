@@ -639,7 +639,7 @@ fn match_op<D: DomView>(
         SelectorOp::Attr(attr) => match_attr(dom, node, attr),
         SelectorOp::Pseudo(PseudoClass::State(state)) => state_matches(dom, node, *state),
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx, cache),
-        SelectorOp::Part(part) => match_part(dom, node, part),
+        SelectorOp::Part(part) => part_host(dom, node, part).is_some(),
         SelectorOp::Is(list) => return match_is(dom, node, list, ctx, cache),
         SelectorOp::Not(list) => return match_not(dom, node, list, ctx, cache),
         SelectorOp::Has(list) => match_has(dom, node, list, ctx, cache),
@@ -764,18 +764,15 @@ fn match_part_complex<D: DomView>(
     if !dom.is_element(node) {
         return MatchResult::Failed;
     }
-    let Some(host) = shadow_part_host(dom, node) else {
-        return MatchResult::Failed;
-    };
     let Some((host_ops, tail)) = prefix.split_at_checked(part_at) else {
         return MatchResult::Failed;
     };
     let Some((SelectorOp::Part(part), after)) = tail.split_first() else {
         return MatchResult::Failed;
     };
-    if !match_part(dom, node, part) {
+    let Some(host) = part_host(dom, node, part) else {
         return MatchResult::Failed;
-    }
+    };
     for (target, ops) in [(node, after), (host, host_ops)] {
         let compound = match_compound(dom, target, ops, ctx, cache);
         if compound != MatchResult::Matched {
@@ -785,23 +782,25 @@ fn match_part_complex<D: DomView>(
     match_complex(dom, host, rest, ctx, cache)
 }
 
+/// The host in the document tree through which `node` is visible as `part`.
 /// Cold: `::part()` selectors are rare, so the part scan stays out of `match_op`.
 #[cold]
 #[inline(never)]
-fn match_part<D: DomView>(dom: &D, node: NodeId, part: &str) -> bool {
+fn part_host<D: DomView>(dom: &D, node: NodeId, part: &str) -> Option<NodeId> {
+    let Some(host) = shadow_part_host(dom, node) else {
+        return nested_part_host(dom, node, part);
+    };
     part.split_ascii_whitespace()
         .all(|name| dom.has_part(node, name))
-        && in_shadow_tree(dom, node)
-}
-
-/// A part is exposed only when its element sits in a shadow tree whose host is in the
-/// document tree; deeper trees need `exportparts`, which Sand does not model.
-fn in_shadow_tree<D: DomView>(dom: &D, node: NodeId) -> bool {
-    shadow_part_host(dom, node).is_some()
+        .then_some(host)
 }
 
 /// The host of the shadow tree `node` sits in directly, when that host is in the document tree.
 fn shadow_part_host<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
+    direct_shadow_host(dom, node).and_then(|host| document_tree_host(dom, host))
+}
+
+fn direct_shadow_host<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
     if !dom.has_shadow_roots() {
         return None;
     }
@@ -815,9 +814,10 @@ fn shadow_part_host<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
             None => break dom.flat_parent(current)?,
         }
     };
-    if !dom.is_element(host) {
-        return None;
-    }
+    dom.is_element(host).then_some(host)
+}
+
+fn document_tree_host<D: DomView>(dom: &D, host: NodeId) -> Option<NodeId> {
     let mut ancestor = host;
     loop {
         match dom.parent(ancestor) {
@@ -826,6 +826,55 @@ fn shadow_part_host<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
             None => return (ancestor == dom.root()).then_some(host),
         }
     }
+}
+
+/// A part in a nested shadow tree is visible outside only through each host's `exportparts`.
+fn nested_part_host<D: DomView>(dom: &D, node: NodeId, part: &str) -> Option<NodeId> {
+    let mut names: Vec<String> = dom
+        .attr_value(node, "part")?
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut host = direct_shadow_host(dom, node)?;
+    loop {
+        let value = dom.attr_value(host, "exportparts")?;
+        names = export_parts(value, &names)?;
+        host = direct_shadow_host(dom, host)?;
+        if let Some(doc_host) = document_tree_host(dom, host) {
+            let matched = part
+                .split_ascii_whitespace()
+                .all(|want| names.iter().any(|name| name == want));
+            return matched.then_some(doc_host);
+        }
+    }
+}
+
+fn export_parts(value: &str, names: &[String]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (inner, outer) = match entry.split_once(':') {
+            Some((inner, outer)) => (inner.trim(), outer.trim()),
+            None => (entry, entry),
+        };
+        if inner.is_empty()
+            || outer.is_empty()
+            || inner.bytes().any(|b| b.is_ascii_whitespace())
+            || outer.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            continue;
+        }
+        if names.iter().any(|name| name == inner) {
+            out.push(outer.to_owned());
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// `:is()`/`:where()` stay out of `match_op` so its hot arms keep a small frame.
