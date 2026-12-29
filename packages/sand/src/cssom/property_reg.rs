@@ -228,6 +228,9 @@ impl PropertyRegistry {
             }
             i = j;
         }
+        self.sorted.clear();
+        self.length_context = false;
+        self.length_context_count = 0;
         let mut old: Vec<Option<PropertyRegistration>> = std::mem::take(&mut self.regs)
             .into_iter()
             .map(Some)
