@@ -251,7 +251,6 @@ struct AsciiHot {
     size_bits: u32,
     optical_size: bool,
     key: AsciiKey,
-    font_key: FontKey,
     units: u16,
     slot: usize,
 }
@@ -1623,7 +1622,7 @@ impl Shaper {
         &mut self,
         params: &ShapeRunParams<'_>,
         features: &ShapeFeatures,
-    ) -> Option<(usize, u16, FontKey)> {
+    ) -> Option<(usize, u16)> {
         #[cfg(test)]
         if self.ascii_disabled {
             return None;
@@ -1638,7 +1637,7 @@ impl Shaper {
                     .get(hot.slot)
                     .is_some_and(|slot| slot.key == hot.key)
             {
-                return Some((hot.slot, hot.units, hot.font_key));
+                return Some((hot.slot, hot.units));
             }
         }
         #[cfg(test)]
@@ -1663,11 +1662,10 @@ impl Shaper {
                 face_index: params.face_index,
                 variation: font_key.3,
             },
-            font_key,
             units: units_per_em,
             slot,
         });
-        Some((slot, units_per_em, font_key))
+        Some((slot, units_per_em))
     }
 
     /// Shape a pure ASCII horizontal run, scaled and spaced unless unit_only.
@@ -1678,7 +1676,14 @@ impl Shaper {
         out: &mut ShapedBuffer,
         unit_only: bool,
     ) -> Option<f32> {
-        let (slot, units_per_em, font_key) = self.ascii_prepare(&params, features)?;
+        let (slot, units_per_em) = self.ascii_prepare(&params, features)?;
+        let key = self.ascii_tables.get(slot)?.key;
+        let font_key: FontKey = (
+            key.font_id,
+            key.font_generation,
+            key.face_index,
+            key.variation,
+        );
         let bytes = params.text.as_bytes();
         let unit_scale = 1.0 / f32::from(units_per_em);
         let scale = if unit_only { 1.0 } else { params.font_size_px };
@@ -1754,7 +1759,14 @@ impl Shaper {
         trim_local_offset: usize,
         known_single_word: bool,
     ) -> Option<(f32, f32)> {
-        let (slot, units_per_em, font_key) = self.ascii_prepare(params, features)?;
+        let (slot, units_per_em) = self.ascii_prepare(params, features)?;
+        let key = self.ascii_tables.get(slot)?.key;
+        let font_key: FontKey = (
+            key.font_id,
+            key.font_generation,
+            key.face_index,
+            key.variation,
+        );
         let unit_scale = 1.0 / f32::from(units_per_em);
         let cacheable = self.cache.max_entries != 0
             && params.text.len() <= CACHEABLE_WORD_MAX_BYTES
