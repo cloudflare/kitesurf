@@ -88,7 +88,7 @@ pub fn paint_backgrounds<S: PaintSink>(
     let x1 = (border_rect.x + border_rect.width).min(viewport_clip.x + viewport_clip.width);
     let y1 = (border_rect.y + border_rect.height).min(viewport_clip.y + viewport_clip.height);
     let visible = rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0));
-    if visible.width > 0.0 && visible.height > 0.0 {
+    if visible.width > 0.0 && visible.height > 0.0 && !sink.bounds_outside(visible) {
         for layer in layers {
             match layer {
                 BackgroundLayer::Solid { color, clip } => {

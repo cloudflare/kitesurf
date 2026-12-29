@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! DOM scopes around fragments whose effects reach inline content.
+use std::collections::hash_map::Entry;
+
 use wave_dom::NodeId;
 use wave_layout::view::Piece;
 
@@ -56,12 +58,14 @@ impl<'a> PlanBuilder<'a> {
         node: NodeId,
         scratch: &mut PlanScratch,
     ) -> Option<DomScope> {
-        if let Some(cached) = scratch.dom_own_cache.get(&node) {
-            return *cached;
+        match scratch.dom_own_cache.entry(node) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let scope = self.compute_dom_scope_for_node(node);
+                entry.insert(scope);
+                scope
+            }
         }
-        let scope = self.compute_dom_scope_for_node(node);
-        scratch.dom_own_cache.insert(node, scope);
-        scope
     }
 
     fn compute_dom_scope_for_node(&self, node: NodeId) -> Option<DomScope> {

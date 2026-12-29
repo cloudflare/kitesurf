@@ -4,6 +4,7 @@
 
 //! Style-derived stacking facts; the one module that reads Stylo computed values.
 use style::properties::ComputedValues;
+use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::Overflow;
 use style::values::generics::ClipRectOrAuto;
 use wave_dom::{Document, NodeId};
@@ -13,6 +14,8 @@ pub(super) const FACT_FETCHED: u16 = 1 << 0;
 pub(super) const FACT_STYLE_PRESENT: u16 = 1 << 1;
 pub(super) const FACT_REACHES_OUT: u16 = 1 << 2;
 pub(super) const FACT_HAS_OUTLINE: u16 = 1 << 3;
+/// Style paints no box decoration, clip or mask; an ordinary box may skip its entry.
+pub(super) const FACT_NO_BOX_DECORATION: u16 = 1 << 4;
 pub(super) const FACT_FLEX_OR_GRID: u16 = 1 << 5;
 pub(super) const FACT_ATOMIC_INLINE: u16 = 1 << 6;
 pub(super) const FACT_CLIPS_X: u16 = 1 << 7;
@@ -25,10 +28,15 @@ pub(crate) fn compute_style_facts(
     clips_overflow: bool,
 ) -> u16 {
     use style::values::specified::box_::{DisplayInside, DisplayOutside};
+    use DisplayInside as DI;
     let mut facts = FACT_FETCHED | FACT_STYLE_PRESENT;
     let effects = cv.get_effects();
     let outline = crate::style_extract::extract_outline(cv);
-    if !effects.box_shadow.0.is_empty() || !effects.filter.0.is_empty() || outline.is_some() {
+    if !effects.box_shadow.0.is_empty()
+        || !cv.get_inherited_text().text_shadow.0.is_empty()
+        || !effects.filter.0.is_empty()
+        || outline.is_some()
+    {
         facts |= FACT_REACHES_OUT;
     }
     if outline.is_some() {
@@ -57,6 +65,26 @@ pub(crate) fn compute_style_facts(
         && matches!(&effects.clip, ClipRectOrAuto::Rect(_))
     {
         facts |= FACT_ABS_CLIP;
+    }
+    let inside = display.inside();
+    let table = matches!(
+        inside,
+        DI::Table | DI::TableCell | DI::TableRow | DI::TableRowGroup
+    ) || matches!(inside, DI::TableHeaderGroup | DI::TableFooterGroup)
+        || matches!(inside, DI::TableColumn | DI::TableColumnGroup);
+    let border = crate::style_extract::computed_border_widths(cv);
+    let no_border = border.top + border.right + border.bottom + border.left <= 0.0;
+    let plain = !crate::style_extract::has_background(cv)
+        && no_border
+        && outline.is_none()
+        && effects.box_shadow.0.is_empty()
+        && !crate::border_image::has_border_image_source(cv)
+        && crate::style_extract::extract_column_rule(cv).is_none()
+        && !crate::effects_replaced::has_mask_image(cv)
+        && matches!(cv.get_svg().clip_path, ClipPath::None)
+        && !table;
+    if plain {
+        facts |= FACT_NO_BOX_DECORATION;
     }
     facts
 }

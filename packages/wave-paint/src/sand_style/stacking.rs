@@ -12,8 +12,12 @@ use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::view::{LayoutView, Piece};
 use wave_layout::BoxId;
 
-use super::borders::extract_outline;
+use super::backgrounds::has_background;
+use super::borders::{computed_border_widths, extract_column_rule, extract_outline};
 use super::effects;
+use super::interaction::clip_path;
+use super::masks::{has_border_image_source, has_mask_image};
+use super::tables::{is_separated_borderless_table_part, is_table_style};
 use crate::effects_replaced::{push_effects, ActiveEffectGuard};
 use crate::style_extract::transform_is_singular;
 use crate::PaintSink;
@@ -58,6 +62,8 @@ pub const FACT_FETCHED: u16 = 1 << 0;
 pub const FACT_STYLE_PRESENT: u16 = 1 << 1;
 pub const FACT_REACHES_OUT: u16 = 1 << 2;
 pub const FACT_HAS_OUTLINE: u16 = 1 << 3;
+/// Style paints no box decoration, clip or mask; an ordinary box may skip its entry.
+pub const FACT_NO_BOX_DECORATION: u16 = 1 << 4;
 pub const FACT_FLEX_OR_GRID: u16 = 1 << 5;
 pub const FACT_ATOMIC_INLINE: u16 = 1 << 6;
 pub const FACT_CLIPS_X: u16 = 1 << 7;
@@ -96,7 +102,11 @@ pub fn compute_style_facts(
     let effects = pool.effects(paint.effects);
     let mut facts = FACT_FETCHED | FACT_STYLE_PRESENT;
     let outline = extract_outline(pool, style);
-    if !effects.box_shadows.is_empty() || !effects.filters.is_empty() || outline.is_some() {
+    if !effects.box_shadows.is_empty()
+        || !effects.text_shadows.is_empty()
+        || !effects.filters.is_empty()
+        || outline.is_some()
+    {
         facts |= FACT_REACHES_OUT;
     }
     if outline.is_some() {
@@ -124,6 +134,21 @@ pub fn compute_style_facts(
         )
     {
         facts |= FACT_ABS_CLIP;
+    }
+    let border = computed_border_widths(pool, style);
+    let is_plain = !has_background(pool, style)
+        && border.top + border.right + border.bottom + border.left <= 0.0
+        && outline.is_none()
+        && effects.box_shadows.is_empty()
+        && !has_border_image_source(pool, style)
+        && extract_column_rule(pool, style).is_none()
+        && !has_mask_image(pool, style)
+        && clip_path(pool, style).is_none()
+        && box_.display != DisplayMode::TableCell
+        && !is_table_style(pool, style)
+        && !is_separated_borderless_table_part(pool, style);
+    if is_plain {
+        facts |= FACT_NO_BOX_DECORATION;
     }
     facts
 }

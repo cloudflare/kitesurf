@@ -41,7 +41,7 @@ impl<'a> PlanBuilder<'a> {
         let visible = self.is_visible(id, facts, origin, transformed, &mut scratch.state);
         let z_index = self.view.z_index(id).unwrap_or(0);
         let outline_base = scratch.outline_entries.len();
-        if visible {
+        if visible && !self.skips_box_entry(id, root_phase, &mut scratch.state) {
             let entry = PaintEntry {
                 piece: id,
                 abs_origin: origin,
@@ -51,9 +51,9 @@ impl<'a> PlanBuilder<'a> {
                 z_index,
                 transformed,
             };
-            self.push_paint_entry(plan, entry, scratch);
-            self.schedule_outline(&entry, scratch);
-        } else {
+            let head = self.push_paint_entry(plan, entry, scratch);
+            self.schedule_outline(&entry, head, scratch);
+        } else if !visible {
             plan.culled_count += 1;
             if self.clips_both_axes(id, &mut scratch.state) {
                 return;
@@ -61,7 +61,7 @@ impl<'a> PlanBuilder<'a> {
         }
         let mut buckets = scratch.take_buckets();
         let skips_contents = facts.skips_contents;
-        if !skips_contents && self.view.has_lines(id) {
+        if visible && !skips_contents && self.view.has_lines(id) {
             let fg_clip = self.foreground_clip(entry_clip, id, origin, scratch);
             buckets.foreground.push(ContextItem {
                 id,
@@ -138,9 +138,12 @@ impl<'a> PlanBuilder<'a> {
             } else if item.pseudo_group != NO_PSEUDO_GROUP {
                 self.emit_pseudo_context(item, plan, scratch, outline_base);
             } else {
+                if !item.visible || self.skips_box_entry(item.id, item.phase, &mut scratch.state) {
+                    continue;
+                }
                 let entry = entry_from_item(item);
-                self.push_paint_entry(plan, entry, scratch);
-                self.schedule_outline(&entry, scratch);
+                let head = self.push_paint_entry(plan, entry, scratch);
+                self.schedule_outline(&entry, head, scratch);
             }
         }
         items.clear();
@@ -153,10 +156,10 @@ impl<'a> PlanBuilder<'a> {
         scratch: &mut PlanScratch,
         outline_base: usize,
     ) {
-        if item.visible {
+        if item.visible && !self.skips_box_entry(item.id, item.phase, &mut scratch.state) {
             let entry = entry_from_item(item);
-            self.push_paint_entry(plan, entry, scratch);
-            self.schedule_outline(&entry, scratch);
+            let head = self.push_paint_entry(plan, entry, scratch);
+            self.schedule_outline(&entry, head, scratch);
         }
         let group_index = item.pseudo_group as usize;
         let mut group = scratch.take_group(group_index);

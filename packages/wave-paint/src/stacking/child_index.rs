@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Per-parent child subtree bounds for cutting the stacking walk by viewport.
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
 use wave_layout::child_index::branchless_partition_point;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
@@ -16,6 +16,7 @@ use super::{
 
 const INDEX_CHILD_THRESHOLD: usize = 4;
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct ParentIndex {
     /// (child, suffix min top, prefix max bottom); unbounded slots carry the running values.
     spans: Box<[(Piece, f32, f32)]>,
@@ -178,8 +179,16 @@ impl PlanStyleCache {
             styles,
             cache: self,
         };
-        for piece in stale.into_iter().map(|id| view.piece(id)) {
-            index.parents.remove(&piece);
+        let stale: FxHashSet<Piece> = stale.into_iter().map(|id| view.piece(id)).collect();
+        for piece in &stale {
+            index.parents.remove(piece);
+        }
+        for &piece in &stale {
+            // The walk from a stale piece around this one comes through here.
+            let mut around = std::iter::successors(view.parent(piece), |&id| view.parent(id));
+            if around.any(|id| stale.contains(&id)) {
+                continue;
+            }
             let is_transformed = std::iter::successors(view.parent(piece), |&id| view.parent(id))
                 .any(|id| {
                     view.facts(id)

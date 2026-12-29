@@ -19,25 +19,30 @@ impl<'a> PlanBuilder<'a> {
     /// The frames around a fragment that the walk has reached. Most of a long page is out of view,
     /// so they are only worked out for what is painted.
     fn frame_head(&mut self, id: Piece, scratch: &mut PlanScratch) -> FrameHead {
+        if let Some(head) = scratch.state.base_head(id) {
+            return head;
+        }
         let mut pending = std::mem::take(&mut self.head_path_scratch);
-        let mut current = Some(id);
-        while let Some(id) = current {
-            if scratch.state.base_head(id).is_some() {
+        pending.push(id);
+        let mut current = self.view.parent(id);
+        while let Some(piece) = current {
+            if scratch.state.base_head(piece).is_some() {
                 break;
             }
-            pending.push(id);
-            current = self.view.parent(id);
+            pending.push(piece);
+            current = self.view.parent(piece);
         }
-        for id in pending.drain(..).rev() {
-            self.build_base_frames(id, scratch);
+        let mut head = None;
+        for piece in pending.drain(..).rev() {
+            head = self.build_base_frames(piece, scratch);
         }
         self.head_path_scratch = pending;
-        scratch.state.base_head(id).flatten()
+        head
     }
 
-    fn build_base_frames(&mut self, child_id: Piece, scratch: &mut PlanScratch) {
+    fn build_base_frames(&mut self, child_id: Piece, scratch: &mut PlanScratch) -> FrameHead {
         if self.view.border_box(child_id).is_none() {
-            return;
+            return None;
         }
         let mut head = None;
         if let Some(parent_id) = self.view.parent(child_id) {
@@ -59,6 +64,7 @@ impl<'a> PlanBuilder<'a> {
             head = Some(scratch.state.push_frame(FrameSpec::Effect(child_id), head));
         }
         scratch.state.set_base_head(child_id, head);
+        head
     }
 
     fn append_missing_dom_effects(
@@ -69,6 +75,11 @@ impl<'a> PlanBuilder<'a> {
     ) -> Option<u32> {
         if self.styles.is_none() || self.view.border_box(child_id).is_none() {
             return head;
+        }
+        if let Some(node) = self.view.node(child_id) {
+            if self.parent_head_carries_dom_effects(node, child_id, scratch) {
+                return head;
+            }
         }
         // A pseudo-element's box is a child of its element, whose own effects reach it even
         // when its containing block, and so its parent fragment, is further out.
@@ -119,17 +130,57 @@ impl<'a> PlanBuilder<'a> {
         head
     }
 
+    /// Whether the parent piece's base head already holds every scope the child's chain adds.
+    /// Only a single-piece DOM parent built by `build_base_frames` can guarantee that.
+    fn parent_head_carries_dom_effects(
+        &mut self,
+        node: NodeId,
+        child_id: Piece,
+        scratch: &mut PlanScratch,
+    ) -> bool {
+        let Some(parent_piece) = self.view.parent(child_id) else {
+            return false;
+        };
+        if parent_piece == self.root || self.view.border_box(parent_piece).is_none() {
+            return false;
+        }
+        let Some(parent_node) = self.view.node(parent_piece) else {
+            return false;
+        };
+        let Some(doc) = self.styles.map(|styles| styles.doc) else {
+            return false;
+        };
+        if doc.links(node).and_then(|links| links.parent) != Some(parent_node) {
+            return false;
+        }
+        let mut own = self.view.own_pieces(parent_node);
+        if own.next() != Some(parent_piece) || own.next().is_some() {
+            return false;
+        }
+        if self.view.inline_pieces(parent_node).next().is_some() {
+            return false;
+        }
+        if scratch.state.base_head(parent_piece).is_none() {
+            return false;
+        }
+        match self.dom_scope_for_node(parent_node, scratch) {
+            None => true,
+            Some(scope) => scope.node.is_none() && scope.fragment == parent_piece,
+        }
+    }
+
     pub(super) fn push_paint_entry(
         &mut self,
         plan: &mut StackingPlan,
         entry: PaintEntry,
         scratch: &mut PlanScratch,
-    ) {
+    ) -> FrameHead {
         let id = entry.piece;
         let head = self.frame_head(id, scratch);
         let extra_clip =
             entry.phase == PaintPhase::ForegroundAndLines && self.view.clips_overflow(id);
         self.push_paint_entry_with_head(plan, entry, head, extra_clip, scratch);
+        head
     }
 
     fn push_paint_entry_with_head(
@@ -173,7 +224,12 @@ impl<'a> PlanBuilder<'a> {
             .unwrap_or(false)
     }
 
-    pub(super) fn schedule_outline(&mut self, entry: &PaintEntry, scratch: &mut PlanScratch) {
+    pub(super) fn schedule_outline(
+        &mut self,
+        entry: &PaintEntry,
+        head: FrameHead,
+        scratch: &mut PlanScratch,
+    ) {
         if entry.phase == PaintPhase::ForegroundAndLines {
             return;
         }
@@ -186,7 +242,6 @@ impl<'a> PlanBuilder<'a> {
         }
         let mut outline = *entry;
         outline.phase = PaintPhase::Outline;
-        let head = self.frame_head(id, scratch);
         let base_head = if self.has_clip_path(id) {
             scratch.state.head_without_own_effect(head, id)
         } else {

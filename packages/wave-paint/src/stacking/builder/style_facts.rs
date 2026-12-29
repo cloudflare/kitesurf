@@ -8,8 +8,11 @@ use wave_layout::view::Piece;
 
 use super::super::child_index;
 use super::super::fragments::FragmentState;
+use super::super::plan::PaintPhase;
 use super::super::style_cache::StyleKey;
-use super::super::stylo::{compute_style_facts, FACT_FETCHED, FACT_FLEX_OR_GRID};
+use super::super::stylo::{
+    compute_style_facts, FACT_FETCHED, FACT_FLEX_OR_GRID, FACT_NO_BOX_DECORATION,
+};
 use super::PlanBuilder;
 
 impl<'a> PlanBuilder<'a> {
@@ -97,5 +100,43 @@ impl<'a> PlanBuilder<'a> {
 
     pub(super) fn is_flex_or_grid(&mut self, id: Piece, state: &mut FragmentState) -> bool {
         self.style_facts(id, state) & FACT_FLEX_OR_GRID != 0
+    }
+
+    /// Whether an ordinary element box has nothing of its own to paint in `phase`.
+    pub(super) fn skips_box_entry(
+        &mut self,
+        id: Piece,
+        phase: PaintPhase,
+        state: &mut FragmentState,
+    ) -> bool {
+        if phase == PaintPhase::ForegroundAndLines {
+            return false;
+        }
+        if self.style_facts(id, state) & FACT_NO_BOX_DECORATION == 0 {
+            return false;
+        }
+        let (Some(node), Some(styles)) = (self.view.node(id), self.styles) else {
+            return false;
+        };
+        let Some(el) = styles.doc.element(node) else {
+            return false;
+        };
+        if self.view.is_table_part(id)
+            || self
+                .view
+                .facts(id)
+                .is_some_and(|facts| facts.is_stacking_context)
+            || el.replaced().is_some()
+        {
+            return false;
+        }
+        if !el.ns().is_html() {
+            return false;
+        }
+        let tag: &str = styles.doc.tag_name(el);
+        let kept_tag = matches!(tag, "html" | "body" | "fieldset" | "img" | "svg" | "canvas")
+            || matches!(tag, "video" | "iframe" | "input" | "textarea")
+            || matches!(tag, "select" | "object" | "button");
+        !kept_tag
     }
 }

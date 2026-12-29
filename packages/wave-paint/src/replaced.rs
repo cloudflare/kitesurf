@@ -48,12 +48,7 @@ pub(super) fn paint_replaced_content<S: PaintSink>(
             )
         });
         if !paints_control {
-            let radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
-                style_extract::border_radii(cv, bounds)
-            });
-            if effects_replaced::replaced_clip_shape(bounds, radii).is_none() {
-                return;
-            }
+            return;
         }
     }
     let Some(Rounded(content_local)) = view.content_box(piece) else {

@@ -633,3 +633,160 @@ fn offscreen_box_shadow_element_is_not_culled() {
         "plain offscreen fragment is still culled"
     );
 }
+
+fn fragment_for(doc: &Document, layout: &wave_layout::LayoutEngine, selector: &str) -> FragmentId {
+    let node = doc.query_selector(doc.root(), selector).unwrap().unwrap();
+    layout.fragments().fragments_for_node(node)[0]
+}
+fn body_plan(body: &str) -> (Document, wave_layout::LayoutEngine, StackingPlan) {
+    let (doc, layout) = layout_html(&format!(
+        "<!doctype html><html><head><style>body{{margin:0}}</style></head><body>{body}</body></html>"
+    ));
+    let plan = build_stacking_plan_with_elliptical_radii(
+        layout.fragments(),
+        layout.scroll(),
+        viewport(),
+        Some(BoxStyles::new(&doc, None)),
+        &|_| [CornerRadius::ZERO; 4],
+    );
+    (doc, layout, plan)
+}
+
+fn assert_kept(body: &str, selector: &str, phase: PaintPhase) {
+    let (doc, layout, plan) = body_plan(body);
+    let fragment = fragment_for(&doc, &layout, selector);
+    let kept = plan
+        .entries
+        .iter()
+        .any(|entry| FragmentId::from(entry.piece) == fragment && entry.phase == phase);
+    assert!(kept, "{selector} must keep its {phase:?} entry");
+}
+
+#[test]
+fn plain_wrappers_around_a_colored_box_leave_one_entry() {
+    let (doc, layout, plan) = body_plan(
+        "<div id=outer style='width:100px;height:100px'>\
+           <div id=inner style='width:60px;height:60px'>\
+             <div id=box style='width:20px;height:20px;background:red'></div>\
+           </div></div>",
+    );
+    let pieces = ids(&plan);
+    assert!(!pieces.contains(&fragment_for(&doc, &layout, "#outer")));
+    assert!(!pieces.contains(&fragment_for(&doc, &layout, "#inner")));
+    let box_id = fragment_for(&doc, &layout, "#box");
+    assert_eq!(pieces.iter().filter(|&&id| id == box_id).count(), 1);
+}
+
+#[test]
+fn decorated_and_special_boxes_keep_their_entries() {
+    let box_phase = PaintPhase::BackgroundAndBorders;
+    for body in [
+        "<div id=t style='width:9px;height:9px;background:red'></div>",
+        "<div id=t style='width:9px;height:9px;border:1px solid'></div>",
+        "<div id=t style='width:9px;height:9px;box-shadow:1px 1px'></div>",
+        "<img id=t src=a.png width=20 height=10>",
+        "<input id=t>",
+        "<table style='border-collapse:collapse'><tr><td id=t>x</td></tr></table>",
+        "<div id=t style='width:9px;height:9px;opacity:.5'></div>",
+    ] {
+        assert_kept(body, "#t", box_phase);
+    }
+    let outline = "<div id=t style='width:9px;height:9px;outline:1px solid'></div>";
+    assert_kept(outline, "#t", PaintPhase::Outline);
+    let (doc, layout, plan) = body_plan("<ul style='margin:0'><li id=i>x</li></ul>");
+    let fragments = layout.fragments();
+    let marker = fragments
+        .children(fragment_for(&doc, &layout, "#i"))
+        .find(|&child| fragments.get(child).is_some_and(|f| f.node_id.is_none()))
+        .expect("marker fragment");
+    assert!(
+        ids(&plan).contains(&marker),
+        "li marker must keep its entry"
+    );
+}
+
+#[test]
+fn offscreen_context_skips_foreground_lines() {
+    let (doc, layout, plan) = body_plan(
+        "<div id=gone style='position:absolute;left:-90px;top:0;width:20px;height:20px;\
+         z-index:0'>x</div>",
+    );
+    let gone = fragment_for(&doc, &layout, "#gone");
+    assert!(
+        !plan
+            .entries
+            .iter()
+            .any(|entry| FragmentId::from(entry.piece) == gone
+                && entry.phase == PaintPhase::ForegroundAndLines),
+        "offscreen context lines add no foreground entry"
+    );
+}
+
+#[test]
+fn offscreen_context_keeps_foreground_line_reaching_view() {
+    let (doc, layout, plan) = body_plan(
+        "<div id=reach style='position:absolute;left:-90px;top:0;width:20px;height:20px;\
+         z-index:0;white-space:nowrap'>WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW</div>",
+    );
+    let reach = fragment_for(&doc, &layout, "#reach");
+    assert!(
+        plan.entries.iter().any(|entry| {
+            FragmentId::from(entry.piece) == reach && entry.phase == PaintPhase::ForegroundAndLines
+        }),
+        "nowrap line reaching the viewport keeps its foreground entry"
+    );
+}
+
+#[test]
+fn text_out_of_view_keeps_its_lines_when_a_shadow_reaches_view() {
+    for context in ["", "z-index:0;"] {
+        let html = format!(
+            "<div id=far style='position:absolute;{context}left:-90px;top:0;width:20px;\
+             text-shadow:100px 0 red'>x</div>"
+        );
+        let (doc, layout, plan) = body_plan(&html);
+        let far = fragment_for(&doc, &layout, "#far");
+        assert!(
+            plan.entries.iter().any(|entry| {
+                FragmentId::from(entry.piece) == far
+                    && entry.phase == PaintPhase::ForegroundAndLines
+            }),
+            "'{context}'"
+        );
+    }
+}
+
+#[test]
+fn repair_matches_full_build_with_nested_and_repeated_stale_pieces() {
+    use super::child_index::ChildIndex;
+    use super::PlanStyleCache;
+    use wave_layout::view::LayoutView;
+    let mut tree = FragmentTree::new();
+    let root = add(&mut tree, rect(0.0, 0.0, 500.0, 500.0));
+    tree.set_root(root);
+    let leaves = |tree: &mut FragmentTree, parent: FragmentId, width: f32| {
+        for i in 0..4 {
+            child(tree, parent, rect(0.0, (i + 1) as f32 * 10.0, width, 5.0));
+        }
+    };
+    let outer = child(&mut tree, root, rect(0.0, 0.0, 400.0, 400.0));
+    leaves(&mut tree, root, 50.0);
+    let inner = child(&mut tree, outer, rect(0.0, 0.0, 300.0, 300.0));
+    leaves(&mut tree, outer, 40.0);
+    let leaf = child(&mut tree, inner, rect(0.0, 0.0, 200.0, 200.0));
+    leaves(&mut tree, inner, 30.0);
+    let mut cache = PlanStyleCache::default();
+    let view = LayoutView::for_paint(&tree);
+    cache.index = Some(ChildIndex::build(view, None, &mut cache));
+    let added = child(&mut tree, inner, rect(0.0, 110.0, 60.0, 20.0));
+    leaves(&mut tree, added, 10.0);
+    edit(&mut tree, leaf).border_rect = rect(5.0, 7.0, 180.0, 190.0);
+    let stale = vec![outer, inner, leaf, added, outer];
+    let view = LayoutView::for_paint(&tree);
+    cache.repair(view, None, Some(stale));
+    let repaired = cache.index.take().expect("repaired index");
+    let mut fresh_cache = PlanStyleCache::default();
+    let view = LayoutView::for_paint(&tree);
+    let fresh = ChildIndex::build(view, None, &mut fresh_cache);
+    assert_eq!(repaired.parents, fresh.parents);
+}

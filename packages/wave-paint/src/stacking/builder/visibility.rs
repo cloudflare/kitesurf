@@ -28,14 +28,31 @@ impl<'a> PlanBuilder<'a> {
         if rects_intersect(rect, self.viewport_clip) || !self.has_lines(id) {
             return Some(rect);
         }
-        Some(ink_rect(self.line_ink(id, ink), facts.border, origin))
+        Some(ink_rect(
+            self.line_ink(id, ink, facts.border, origin),
+            facts.border,
+            origin,
+        ))
     }
 
-    /// The ink of a piece's lines: a long nowrap line paints past the box that holds it.
-    fn line_ink(&self, id: Piece, ink: PhysicalRect) -> PhysicalRect {
+    /// The ink of a piece's lines: a long nowrap line paints past the box that holds it. Stops once
+    /// the ink reaches the viewport, since the caller only tests whether it does.
+    fn line_ink(
+        &self,
+        id: Piece,
+        ink: PhysicalRect,
+        border: PhysicalRect,
+        origin: PhysicalPoint,
+    ) -> PhysicalRect {
         let mut union = ink;
+        let reaches = |union: PhysicalRect| {
+            rects_intersect(ink_rect(union, border, origin), self.viewport_clip)
+        };
         for (line, items) in self.view.lines_with_items(id) {
             union = union_rect(union, line.rect);
+            if reaches(union) {
+                return union;
+            }
             for item in items {
                 let LineItem::TextRun {
                     x,
@@ -48,6 +65,9 @@ impl<'a> PlanBuilder<'a> {
                     continue;
                 };
                 union = union_rect(union, run_rect(line.rect, *x, *y, *width, *is_vertical));
+                if reaches(union) {
+                    return union;
+                }
             }
         }
         union
