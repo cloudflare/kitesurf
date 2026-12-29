@@ -2698,6 +2698,8 @@ mod tests {
             parse_display("block math"),
             Some((DisplayMode::Block, false))
         );
+        assert_eq!(parse_display("inline/**/block"), None);
+        assert_eq!(parse_flex_wrap("wrap/**/balance"), Some(FlexWrap::Balance));
         assert_eq!(parse_flex_wrap("wrap/**/reverse"), None);
         assert_eq!(
             parse_color_scheme("light/**/dark").map(|v| (v.bits, v.names)),
