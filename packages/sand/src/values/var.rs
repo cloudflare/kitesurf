@@ -142,7 +142,7 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<(&'a str, Option
             };
             stack.push((index, slot, guard));
         } else if c == b')' {
-            if let Some((open, Some(slot))) = stack.pop() {
+            if let Some((open, Some(slot), _)) = stack.pop() {
                 if let Some(entry) = found.get_mut(slot) {
                     entry.0 = input.get(open + 1..index).and_then(var_name_of);
                 }
@@ -1938,7 +1938,7 @@ mod tests {
         );
         let mut refs = Vec::new();
         collect_var_references("var(/*c*/ --x)", &mut refs);
-        assert_eq!(refs, vec!["--x"]);
+        assert_eq!(refs, vec![("--x", None)]);
     }
 
     #[test]
