@@ -4,7 +4,7 @@
 
 //! Legacy HTML presentational attributes and SVG presentation attributes as declarations.
 
-use crate::computed::serialize::fmt_px;
+use crate::computed::serialize::{fmt_num, fmt_px};
 use crate::dom::{DomView, NamespaceId, NodeId};
 use crate::properties::{lookup_property, PropertyId};
 use std::cmp::Ordering;
@@ -387,24 +387,43 @@ fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         push_dimension(dom, node, out, "height", &[Height]);
     }
     if image_input || RATIO_TAGS.contains(&tag) {
-        let width = dom.attr_value(node, "width").and_then(positive_integer);
-        let height = dom.attr_value(node, "height").and_then(positive_integer);
+        let width = dom.attr_value(node, "width").and_then(absolute_dimension);
+        let height = dom.attr_value(node, "height").and_then(absolute_dimension);
         if let (Some(width), Some(height)) = (width, height) {
             let mut value = String::from("auto ");
-            push_u32(&mut value, width);
+            value.push_str(&fmt_num(width));
             value.push('/');
-            push_u32(&mut value, height);
+            value.push_str(&fmt_num(height));
             out.push((AspectRatio, value));
         }
     }
 }
 
-fn positive_integer(raw: &str) -> Option<u32> {
-    let value = raw.trim_ascii();
-    let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-    digits
-        .then_some(value.parse::<u32>().ok().filter(|n| *n > 0))
-        .flatten()
+/// HTML's dimension rules: a leading number is absolute unless `%` or `*` follows.
+fn absolute_dimension(raw: &str) -> Option<f32> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        i += 1;
+    }
+    let start = i;
+    if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    let value = crate::ascii::parse_css_f32(&raw[start..i])?;
+    if matches!(bytes.get(i), Some(b'%' | b'*')) {
+        return None;
+    }
+    (value > 0.0 && value.is_finite()).then_some(value)
 }
 
 fn push_u32(out: &mut String, mut value: u32) {
@@ -1138,5 +1157,17 @@ mod tests {
         assert_eq!(hint(&dom, group, Cx), None);
         let div = element(&mut dom, "div", &[("fill", "red")]);
         assert_eq!(hint(&dom, div, Fill), None);
+    }
+
+    #[test]
+    fn image_aspect_ratio_dimensions() {
+        let mut dom = TestDom::new();
+        let img = element(&mut dom, "img", &[("width", "100px"), ("height", "50px")]);
+        assert_hint(&dom, img, AspectRatio, "auto 100/50");
+        assert_hint(&dom, img, Width, "100px");
+        let percent = element(&mut dom, "img", &[("width", "50%"), ("height", "10")]);
+        assert_eq!(hint(&dom, percent, AspectRatio), None);
+        let zero = element(&mut dom, "img", &[("width", "0"), ("height", "10")]);
+        assert_eq!(hint(&dom, zero, AspectRatio), None);
     }
 }
