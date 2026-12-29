@@ -6182,7 +6182,7 @@ mod tests {
         let paint = styles.pool.paint(b.paint);
         assert_eq!(
             styles.pool.color_rgba8(paint.color),
-            Rgba8::rgba(245, 245, 245, 255)
+            Rgba8::rgba(255, 255, 255, 255)
         );
         assert_eq!(
             styles.pool.color_rgba8(paint.background_color),
