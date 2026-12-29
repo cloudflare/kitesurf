@@ -1107,7 +1107,14 @@ impl Vm {
                 number::Ext => ext_arm!(self, host, pin, word, ipc, pc),
                 // This is the default of the jump table, which also covers all higher numbers.
                 // `verify_chunk` lets none of them through.
+                #[cfg(target_arch = "wasm32")]
                 _ => return ENDED,
+                #[cfg(not(target_arch = "wasm32"))]
+                _ => {
+                    // SAFETY: `VerifiedChunkBody` rejects bytes 56 and 72+; jumps land on
+                    // starts; `rewrite_global_word` keeps words valid (Kani: verify_dispatch).
+                    unsafe { core::hint::unreachable_unchecked() }
+                }
             }
         }
     }

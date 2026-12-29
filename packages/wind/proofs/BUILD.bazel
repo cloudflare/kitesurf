@@ -154,6 +154,23 @@ sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs
     tags = ["manual"],
 )
 
+# Extract the real global-unquickening helpers from swap.rs for the dispatch
+# proof so Kani checks the exact post-verification code writer.
+genrule(
+    name = "swap_stored_word_rs",
+    srcs = ["//packages/wind:src/compiler/swap.rs"],
+    outs = ["swap_stored_word.inc.rs"],
+    cmd = """
+s=$(location //packages/wind:src/compiler/swap.rs)
+out=$(location swap_stored_word.inc.rs)
+grep -Fq 'pub(crate) fn stored_word(' "$$s"
+grep -Fq 'pub(crate) fn try_stored_word(' "$$s"
+awk '/^pub\\(crate\\) fn stored_word\\(/ { p=1 } p { print } /^pub\\(crate\\) fn try_stored_word\\(/ { seen=1 } /^}$$/ && seen { exit }' "$$s" > "$$out"
+grep -Fq 'Opcode::GetGlobalIc' "$$out"
+""",
+    tags = ["manual"],
+)
+
 kani_proof_test(
     name = "smoke_pass",
     expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
@@ -376,6 +393,93 @@ _hot_proof_test(
     expect_output = "Concrete playback unit test for",
 )
 
+kani_proof_test(
+    name = "verify_dispatch_rewrite_global_word",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_SWAP_STORED_WORD": ":swap_stored_word.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_rewrite_global_word_preserves_valid_opcodes"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 600,
+    size = "large",
+    src = "verify_dispatch.rs",
+    srcs = WIND_PROOF_SRCS + ["//packages/wind:src/compiler/bytecode/verified.rs"],
+)
+
+kani_proof_test(
+    name = "verify_dispatch_invalid_opcode",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_SWAP_STORED_WORD": ":swap_stored_word.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_verify_chunk_rejects_invalid_opcode"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 600,
+    size = "large",
+    src = "verify_dispatch.rs",
+    srcs = WIND_PROOF_SRCS + ["//packages/wind:src/compiler/bytecode/verified.rs"],
+)
+
+kani_proof_test(
+    name = "verify_dispatch_handler_pc",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_SWAP_STORED_WORD": ":swap_stored_word.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_verify_chunk_checks_handler_pc_and_body_start"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 600,
+    size = "large",
+    src = "verify_dispatch.rs",
+    srcs = WIND_PROOF_SRCS + ["//packages/wind:src/compiler/bytecode/verified.rs"],
+)
+
+kani_proof_test(
+    name = "verify_dispatch_terminal",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_SWAP_STORED_WORD": ":swap_stored_word.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_verify_chunk_requires_terminal_return_or_throw"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 600,
+    size = "large",
+    src = "verify_dispatch.rs",
+    srcs = WIND_PROOF_SRCS + ["//packages/wind:src/compiler/bytecode/verified.rs"],
+)
+
+test_suite(
+    name = "verify_dispatch",
+    tags = ["manual"],
+    tests = [
+        ":verify_dispatch_rewrite_global_word",
+        ":verify_dispatch_invalid_opcode",
+        ":verify_dispatch_handler_pc",
+        ":verify_dispatch_terminal",
+    ],
+)
+
 test_suite(
     name = "hot_opcodes",
     tags = ["manual"],
@@ -403,6 +507,7 @@ test_suite(
         ":verify_reg1_bx_reg_mutant_fails",
         ":verify_reg2_ic_mutant_fails",
         ":verify_return_mutant_fails",
+        ":verify_dispatch",
     ],
 )
 
