@@ -5,12 +5,13 @@
 //! Blocks far from the screen lose their children, and get the same layout back when read.
 
 use super::{LayoutEngine, FragmentId};
-use crate::fragment::FREE_VISITS;
-use crate::geometry::PhysicalRect;
+use crate::fc::inline::{render_line_calls, reset_render_line_calls};
+use crate::fragment::{FragmentPayload::EvictedInline, FragmentTree, FREE_VISITS};
+use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::BoxId;
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
-use wave_dom::{Document, NodeId};
+use wave_dom::{Document, NodeId, NodeKind};
 use wave_text::TextContext;
 
 const HEAD: &str = "<!doctype html><html><head><style>\
@@ -418,4 +419,203 @@ fn nested_freed_blocks_visit_each_node_twice() {
     );
     page.materialize_all();
     page.assert_matches(&kept);
+}
+
+const FEATURE_STYLE: &str = "\
+    p { margin: 0; width: 240px; } section { margin: 0; }\
+    .pad { padding: 2px 4px; border: 1px solid black; } .rel { position: relative; top: 2px; left: 3px; }\
+    .sup { vertical-align: super; } .indent { text-indent: 14px; } .center { text-align: center; } .rtl { direction: rtl; }\
+    .pre { white-space: pre; } .f { float: left; width: 30px; height: 30px; } .ib { display: inline-block; width: 24px; height: 18px; }\
+    ul { margin: 0; padding-left: 18px; } .first::first-letter { font-weight: bold; } .fl::first-line { font-weight: bold; }";
+
+fn feature_blocks() -> String {
+    let w = "words that wrap over several lines of the paragraph ";
+    format!(
+        "<section><p>{w}{w}</p><p>2</p></section><section><p>text <a href='#'>a</a> <code>c</code></p><p>2</p></section><section><p>one<br>two<wbr>three</p><p>2</p></section><section><p>   </p><p>2</p></section>\
+         <section><ul><li>one<ul><li>a</li><li>b</li></ul></li><li>two</li></ul></section><section><table><tr><td>a</td><td>b</td></tr></table></section><section><p>a <span class='ib'></span> <img width='12' height='12'> b</p><p>2</p></section><section><div class='f'></div><p>beside {w}</p></section>\
+         <section><p><span class='pad'>padded {w}</span></p><p>2</p></section><section><p class='indent'>{w}{w}</p><p>2</p></section><section><p class='first'>first {w}</p><p>2</p></section><section><p class='fl'>fl {w}</p><p>2</p></section>\
+         <section><p class='rtl'>שלום עולם {w}</p><p>2</p></section><section><p>a <span class='rel'>rel</span> b {w}</p><p>2</p></section><section><p>a <span class='sup'>sup</span> b {w}</p><p>2</p></section><section><p><ruby>kan<rt>kan</rt></ruby> {w}</p><p>2</p></section>\
+         <section><p class='pre'>pre  text\n  spaces</p><p>2</p></section><section><p class='center'>{w}{w}</p><p>2</p></section>"
+    )
+}
+
+fn build(style: &str, body: &str, doctype: bool, evict: bool) -> Page {
+    let d = if doctype { "<!doctype html>" } else { "" };
+    let base = format!("body,p{{margin:0}}.spacer{{height:6000px}}{style}");
+    let html = format!("{d}<html><head><style>{base}</style></head><body>{body}</body></html>");
+    let mut doc = Document::from_html(&html);
+    doc.resolve_styles();
+    let (mut text, mut engine) = (TextContext::new(), LayoutEngine::new());
+    engine.set_inline_eviction_enabled(evict);
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    Page { doc, text, engine }
+}
+
+impl Page {
+    fn materialize_block(&mut self, node: NodeId) -> bool {
+        let Self { doc, text, engine } = self;
+        engine.ensure_block_materialized(doc, text, node)
+    }
+
+    fn shape(&mut self, node: NodeId) {
+        let Self { doc, text, engine } = self;
+        for id in engine.fragments().fragments_for_node(node).to_vec() {
+            engine.ensure_inline_shaped(doc, text, id);
+        }
+    }
+
+    fn text_child(&self, node: NodeId) -> Option<NodeId> {
+        let child = self.doc.links(node)?.first_child()?;
+        (self.doc.links(child)?.kind == NodeKind::Text).then_some(child)
+    }
+}
+
+fn rect(page: &Page, node: NodeId) -> Option<PhysicalRect> {
+    page.engine.bounding_client_rect(node)
+}
+fn at(x: f32, y: f32) -> PhysicalPoint {
+    PhysicalPoint { x, y }
+}
+
+fn evicted_inline(tree: &FragmentTree, node: NodeId) -> bool {
+    let payload = |id| tree.get(id).map(|f| f.payload());
+    let evicted = |id| matches!(payload(id), Some(EvictedInline { .. }));
+    tree.fragments_for_node(node).iter().any(|&id| evicted(id))
+}
+
+fn assert_same_rects(p: &mut Page, k: &mut Page) {
+    let (nodes, kept) = (p.select("*"), k.select("*"));
+    assert_eq!(nodes.len(), kept.len());
+    for (node, kn) in nodes.into_iter().zip(kept) {
+        p.materialize_block(node);
+        if evicted_inline(p.engine.fragments(), node) {
+            assert_eq!(rect(p, node), rect(k, kn), "record {node:?}");
+        }
+        p.shape(node);
+        assert_eq!(rect(p, node), rect(k, kn), "{node:?}");
+        let (Some(text), Some(kt)) = (p.text_child(node), k.text_child(kn)) else {
+            continue;
+        };
+        p.shape(text);
+        k.shape(kt);
+        let (got, want) = (p.engine.client_rects(text), k.engine.client_rects(kt));
+        assert_eq!(got, want, "{node:?}");
+    }
+}
+
+#[test]
+fn replayed_far_blocks_match_an_engine_that_never_frees() {
+    for doctype in [true, false] {
+        let body = format!("<div class='spacer'></div>{}", feature_blocks().repeat(2));
+        let mut page = build(FEATURE_STYLE, &body, doctype, true);
+        let mut kept = build(FEATURE_STYLE, &body, doctype, false);
+        let sections = page.select("section");
+        let far = sections.into_iter().find(|&s| page.is_freed(s));
+        assert!(page.materialize(far.expect("far")), "laid out");
+        assert_same_rects(&mut page, &mut kept);
+        for y in [7000.0, 0.0] {
+            page.engine.drop_far_lines();
+            for side in [&mut page, &mut kept] {
+                side.engine.set_page_scroll(0.0, y);
+                let Page { doc, text, engine } = side;
+                engine.ensure_visible_inline_shaped(doc, text);
+            }
+            assert_same_rects(&mut page, &mut kept);
+        }
+    }
+}
+
+#[test]
+fn a_rect_read_in_a_far_block_shapes_no_text_that_its_records_cover() {
+    let body = "<div class='spacer'></div>\
+        <section id='plain'><p>one two three four five six seven eight nine ten</p><p>two</p></section>\
+        <section id='atomic'><p>a <span style='display:inline-block;width:20px;height:20px'></span> b</p>\
+        <p>two</p></section>";
+    let mut page = build("", body, true, true);
+    let (plain, atomic) = (page.node("plain"), page.node("atomic"));
+    assert!(page.is_freed(plain) && page.is_freed(atomic), "freed");
+    let reads = |page: &mut Page, selector: &str| {
+        let p = page.select(selector)[0];
+        reset_render_line_calls();
+        assert!(page.materialize_block(p));
+        let _ = rect(page, p);
+        render_line_calls()
+    };
+    assert_eq!(reads(&mut page, "#plain p"), 0, "the records cover it");
+    assert!(reads(&mut page, "#atomic p") > 0, "an atomic inline shapes");
+}
+
+#[test]
+fn hits_carets_and_selection_rects_in_a_replayed_block_match() {
+    let body = format!("<div class='spacer'></div>{}", feature_blocks().repeat(2));
+    let mut page = build(FEATURE_STYLE, &body, true, true);
+    let mut kept = build(FEATURE_STYLE, &body, true, false);
+    let (sections, kept_sections) = (page.select("section"), kept.select("section"));
+    let index = sections.iter().position(|&s| page.is_freed(s));
+    let index = index.expect("a far section is freed");
+    let (section, kept_section) = (sections[index], kept_sections[index]);
+    let ps = page.doc.query_selector_all(section, "p").expect("valid");
+    let kept_ps = kept.doc.query_selector_all(kept_section, "p");
+    let (p, kept_p) = (ps[0], kept_ps.expect("valid")[0]);
+    assert!(page.materialize_block(p), "the block is laid out again");
+    page.shape(p);
+    kept.shape(kept_p);
+    let (text, kept_text) = (page.text_child(p), kept.text_child(kept_p));
+    let (text, kept_text) = (text.expect("text"), kept_text.expect("text"));
+    let bounds = rect(&kept, kept_p).expect("rect");
+    let (e, ke) = (&page.engine, &kept.engine);
+    for fx in [0.1, 0.5, 0.9] {
+        for fy in [0.25, 0.75] {
+            let point = at(bounds.x + bounds.width * fx, bounds.y + bounds.height * fy);
+            let (hit, kept_hit) = (e.hit_test(point), ke.hit_test(point));
+            assert_eq!(hit.map(|h| h.node_id), kept_hit.map(|h| h.node_id));
+            let caret = e.caret_from_point(&page.doc, point);
+            let kept_caret = ke.caret_from_point(&kept.doc, point);
+            assert_eq!(caret, kept_caret, "{point:?}");
+        }
+    }
+    let offsets = 0..page.doc.text(text).map_or(0, |v| v.encode_utf16().count());
+    let (doc, txt) = (&page.doc, &page.text);
+    let found = e.text_rects(doc, txt, text, offsets.clone());
+    let (kdoc, ktxt) = (&kept.doc, &kept.text);
+    let expected = ke.text_rects(kdoc, ktxt, kept_text, offsets);
+    assert_eq!(found, expected, "selection rects");
+}
+
+#[test]
+fn changed_fonts_and_widths_drop_the_records() {
+    let body = "<div class='spacer'></div>\
+        <section><p>one two three four five six seven eight nine ten eleven twelve</p>\
+        <p>more words that wrap over lines of this paragraph</p></section>";
+    let mut page = build("", body, true, true);
+    let mut kept = build("", body, true, false);
+    let far = page.select("section")[0];
+    assert!(page.is_freed(far), "the section is far");
+    page.materialize(far);
+    assert_same_rects(&mut page, &mut kept);
+    for width in [320.0, 900.0] {
+        for side in [&mut page, &mut kept] {
+            let mut v = side.doc.viewport();
+            v.width = width;
+            side.doc.set_viewport(v);
+            side.relayout();
+        }
+        assert_same_rects(&mut page, &mut kept);
+    }
+    for side in [&mut page, &mut kept] {
+        let f = &mut side.text.fonts;
+        let font = f.register_font_bytes(font_bytes(), Some("B"), Vec::new());
+        font.expect("font");
+        f.set_generic_family(wave_text::fonts::GenericFamily::Serif, "B");
+        side.relayout();
+    }
+    assert_same_rects(&mut page, &mut kept);
+}
+
+fn font_bytes() -> Vec<u8> {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let path = format!("{dir}/../engine/public/fonts/Arimo.ttf");
+    let fallback = std::fs::read("packages/engine/public/fonts/Arimo.ttf");
+    let read = std::fs::read(&path);
+    read.or(fallback).unwrap_or_else(|e| panic!("{path}: {e}"))
 }

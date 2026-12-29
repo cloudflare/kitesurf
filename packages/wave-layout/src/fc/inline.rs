@@ -2000,7 +2000,7 @@ fn replay_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, node_id: Option<NodeId>
     let inline_origin = if establishes_bfc { 0.0 } else { space.bfc_inline_offset + edges.logical.inline_start };
     let own_band = (inline_origin, inline_origin + inline);
     let band = exclusions.available_band(block_origin, border_block, own_band);
-    if band.0 > own_band.0 + FIT_SLACK || band.1 < own_band.1 - FIT_SLACK || space.keeps_inline_block(space.abs_block_y, border_block) { return None; }
+    if band.0 > own_band.0 + FIT_SLACK || band.1 < own_band.1 - FIT_SLACK { return None; }
     let mut seen: SmallVec<[NodeId; 8]> = SmallVec::new(); let root = ctx.boxes.get(box_id).copied()?;
     if root.kind == BoxKind::Text { let nid = root.node_id?; if !has_text_content(ctx.box_text(box_id), style.white_space) { return None; } seen.push(nid); }
     else if root.is_inline_dom_direct() { let root_space = ctx.boxes.style_by_id(root.style_id).white_space; let doc = ctx.doc?; replay_dom_nodes(ctx, doc, node_id?, root_space, &mut seen)?; }
@@ -5310,6 +5310,10 @@ fn plan_baseline(style: &BoxStyle, edges: Edges, plan: Plan) -> f32 {
 
 #[cfg(test)]
 thread_local! { static RENDER_LINE_CALLS: std::cell::Cell<u32> = std::cell::Cell::new(0); }
+#[cfg(test)]
+pub(crate) fn render_line_calls() -> u32 { RENDER_LINE_CALLS.with(std::cell::Cell::get) }
+#[cfg(test)]
+pub(crate) fn reset_render_line_calls() { RENDER_LINE_CALLS.with(|count| count.set(0)); }
 
 fn render_line(
     ctx: &mut LayoutCtx<'_>,
@@ -8583,6 +8587,8 @@ mod tests {
 }
 }
 pub(crate) use inner::PreparedInlines;
+#[cfg(test)]
+pub(crate) use inner::{render_line_calls, reset_render_line_calls};
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, has_native_look,
     leading_extents, node_language, resolve_style_font, rounded_metrics, run_font_box,
