@@ -74,9 +74,25 @@ static MASK_ORIGIN_KEYWORD: Syntax = Syntax::Keywords(&[
 ]);
 static MASK_ORIGIN: Syntax = comma_repeat(&MASK_ORIGIN_KEYWORD, usize::MAX);
 
-static CLIP_KEYWORD: Syntax =
-    Syntax::Keywords(&["border-box", "padding-box", "content-box", "text"]);
+static CLIP_VISUAL: Syntax = Syntax::Keywords(&["border-box", "padding-box", "content-box"]);
+static CLIP_TEXT_AREA: Syntax = Syntax::AnyOrder(&[
+    Syntax::Keywords(&["border-area"]),
+    Syntax::Keywords(&["text"]),
+]);
+static CLIP_KEYWORD: Syntax = Syntax::OneOf(&[CLIP_VISUAL, CLIP_TEXT_AREA]);
 static BACKGROUND_CLIP: Syntax = comma_repeat(&CLIP_KEYWORD, usize::MAX);
+static WEBKIT_CLIP_KEYWORD: Syntax = Syntax::OneOf(&[CLIP_VISUAL, Syntax::Keywords(&["text"])]);
+pub(crate) static WEBKIT_BACKGROUND_CLIP: Syntax = comma_repeat(&WEBKIT_CLIP_KEYWORD, usize::MAX);
+static WEBKIT_ORIGIN_KEYWORD: Syntax = Syntax::OneOf(&[
+    BOX_KEYWORD,
+    Syntax::Alias(&[
+        ("content", "content-box"),
+        ("padding", "padding-box"),
+        ("border", "border-box"),
+    ]),
+]);
+pub(crate) static WEBKIT_BACKGROUND_ORIGIN: Syntax =
+    comma_repeat(&WEBKIT_ORIGIN_KEYWORD, usize::MAX);
 
 static BLEND_KEYWORD: Syntax = Syntax::Keywords(&[
     "normal",
@@ -343,6 +359,17 @@ mod tests {
                 Some("padding-box"),
             ),
             (PropertyId::BackgroundClip, "text", Some("text")),
+            (
+                PropertyId::BackgroundClip,
+                "border-area",
+                Some("border-area"),
+            ),
+            (
+                PropertyId::BackgroundClip,
+                "text border-area",
+                Some("border-area text"),
+            ),
+            (PropertyId::BackgroundClip, "border-box text", None),
             (
                 PropertyId::BackgroundClip,
                 "content-box, border-box, padding-box",

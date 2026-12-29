@@ -4411,7 +4411,12 @@ fn apply_one(
             writing_mode: s.box_style.writing_mode,
             parent_ext,
         };
-        let Some(value) = parse_ext(prop, v, pool, &ext_ctx) else {
+        let syntax =
+            parse::ext_syntax_for(prop, alias).or_else(|| ext::row(prop).map(|row| row.syntax));
+        let Some(syntax) = syntax else {
+            return false;
+        };
+        let Some(value) = ext::parse(syntax, v, pool, &ext_ctx) else {
             return false;
         };
         s.set_ext(prop, value, pool);
@@ -5102,7 +5107,22 @@ pub(crate) fn longhand_accepts_alias(
     if parse_css_wide(trimmed).is_some() || contains_substitution(trimmed) {
         return true;
     }
-    alias == parse::ALIAS_WEBKIT_WRITING_MODE && parse::parse_webkit_writing_mode(trimmed).is_some()
+    if alias == parse::ALIAS_WEBKIT_WRITING_MODE {
+        return parse::parse_webkit_writing_mode(trimmed).is_some();
+    }
+    let Some(syntax) = parse::ext_syntax_for(prop, alias) else {
+        return false;
+    };
+    let ctx = ValueCtx::syntax(limits);
+    let ext_ctx = ext::ExtCtx {
+        eval: &ctx.eval,
+        dark_mode: ctx.env.dark_mode,
+        limits,
+        writing_mode: crate::computed::WritingMode::HorizontalTb,
+        parent_ext: ExtId(0),
+    };
+    let mut pool = StylePool::new();
+    ext::parse(syntax, trimmed, &mut pool, &ext_ctx).is_some()
 }
 
 /// Answer whether a longhand accepts a value through its real parser.

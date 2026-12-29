@@ -791,12 +791,33 @@ pub(super) fn parse_color_scheme(v: &str) -> Option<u8> {
 
 pub(crate) const ALIAS_NONE: u32 = 0;
 pub(crate) const ALIAS_WEBKIT_WRITING_MODE: u32 = 1;
+pub(crate) const ALIAS_WEBKIT_BACKGROUND_CLIP: u32 = 2;
+pub(crate) const ALIAS_WEBKIT_BACKGROUND_ORIGIN: u32 = 3;
 
 pub(crate) fn alias_kind(name: &str) -> u32 {
     if crate::ascii::eq_ci(name, "-webkit-writing-mode") {
         ALIAS_WEBKIT_WRITING_MODE
+    } else if crate::ascii::eq_ci(name, "-webkit-background-clip") {
+        ALIAS_WEBKIT_BACKGROUND_CLIP
+    } else if crate::ascii::eq_ci(name, "-webkit-background-origin") {
+        ALIAS_WEBKIT_BACKGROUND_ORIGIN
     } else {
         ALIAS_NONE
+    }
+}
+
+pub(crate) fn ext_syntax_for(
+    prop: PropertyId,
+    alias: u32,
+) -> Option<&'static crate::properties::ext::Syntax> {
+    match (prop, alias) {
+        (PropertyId::BackgroundClip, ALIAS_WEBKIT_BACKGROUND_CLIP) => {
+            Some(&crate::properties::ext::backgrounds::WEBKIT_BACKGROUND_CLIP)
+        }
+        (PropertyId::BackgroundOrigin, ALIAS_WEBKIT_BACKGROUND_ORIGIN) => {
+            Some(&crate::properties::ext::backgrounds::WEBKIT_BACKGROUND_ORIGIN)
+        }
+        _ => None,
     }
 }
 
@@ -2018,6 +2039,14 @@ mod tests {
         assert_eq!(
             alias_kind("-webkit-writing-mode"),
             ALIAS_WEBKIT_WRITING_MODE
+        );
+        assert_eq!(
+            alias_kind("-webkit-background-clip"),
+            ALIAS_WEBKIT_BACKGROUND_CLIP
+        );
+        assert_eq!(
+            alias_kind("-webkit-background-origin"),
+            ALIAS_WEBKIT_BACKGROUND_ORIGIN
         );
     }
 
