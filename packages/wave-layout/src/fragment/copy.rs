@@ -10,7 +10,7 @@ use wave_dom::NodeId;
 
 use super::{
     EvictedText, Fragment, FragmentExtras, FragmentPayload, FragmentTree, LineBox, LineItem,
-    SlotKind, FLAG_OWNS_RARE, NO_RARE,
+    SlotKind, FLAG_HAS_TRANSFORM, FLAG_OWNS_RARE, NO_RARE,
 };
 use crate::fc::replay::copy_pending;
 use crate::sort::sort_keyed;
@@ -212,6 +212,7 @@ impl FragmentTree {
         }
         if let Some(transform) = src.transforms.get(&src_id).copied() {
             self.transforms.insert(new_id, transform);
+            self.mark_flag(new_id, FLAG_HAS_TRANSFORM, true);
         }
         if let Some(&margins) = src.collapsed_margins.get(src_id) {
             self.collapsed_margins.insert(new_id, margins);

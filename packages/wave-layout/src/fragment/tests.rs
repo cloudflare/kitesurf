@@ -104,6 +104,26 @@ fn chunked_map_retains_entries_and_frees_empty_chunks() {
 }
 
 #[test]
+fn chunked_map_renames_entries_and_frees_the_old_chunks() {
+    let mut map: super::ChunkedMap<u32> = super::ChunkedMap::default();
+    for index in [1u32, 2, 256, 300, 512] {
+        map.insert(fragment_id(index), index);
+    }
+    map.rename(|id| match id.index() {
+        1 => Some(fragment_id(300)),
+        2 => Some(fragment_id(1)),
+        256 => None,
+        300 => Some(fragment_id(300)),
+        index => Some(fragment_id(2)),
+    });
+    assert_eq!(map.len(), 3);
+    assert_eq!(map.chunk_count(), 2);
+    assert!(map.chunks[2].is_none());
+    let entries: Vec<_> = map.iter().map(|(id, &value)| (id.index(), value)).collect();
+    assert_eq!(entries, vec![(1, 2), (2, 512), (300, 300)]);
+}
+
+#[test]
 fn chunked_map_counts_defaults_edits_and_retains_entries() {
     let mut map: super::ChunkedMap<u32> = super::ChunkedMap::default();
     assert_eq!(map.len(), 0);
@@ -595,6 +615,14 @@ fn dense_table_keeps_both_kinds_and_new_generations() {
     assert_eq!(table.get(SlotKind::First, &old), None);
     assert_eq!(table.get(SlotKind::First, &new), Some(&frag(4)));
     assert_eq!(table.len(), 1);
+    let both = node(5, 1);
+    assert_eq!(table.insert(SlotKind::First, both, frag(5)), None);
+    assert_eq!(table.insert(SlotKind::Inline, both, frag(6)), None);
+    assert_eq!(table.remove(SlotKind::First, &both), Some(frag(5)));
+    assert_eq!(table.get(SlotKind::Inline, &both), Some(&frag(6)));
+    table.retain(SlotKind::Inline, |_| false);
+    assert_eq!(table.get(SlotKind::Inline, &both), None);
+    assert_eq!(table.len(), 1);
 }
 
 #[test]
@@ -613,6 +641,10 @@ fn single_kind_fragments_never_touch_the_overflow_map() {
     assert_eq!(super::OVERFLOW_TAKES.with(|count| count.get()), 0);
     assert_eq!(table.insert(SlotKind::First, node(20, 1), frag(30)), None);
     assert_eq!(table.insert(SlotKind::Inline, node(20, 1), frag(31)), None);
+    assert_eq!(table.insert(SlotKind::First, node(21, 1), frag(33)), None);
+    assert_eq!(table.insert(SlotKind::Inline, node(22, 1), frag(34)), None);
+    assert_eq!(table.remove(SlotKind::First, &node(21, 1)), Some(frag(33)));
+    assert_eq!(table.remove(SlotKind::Inline, &node(22, 1)), Some(frag(34)));
     assert_eq!(super::OVERFLOW_TAKES.with(|count| count.get()), 0);
     assert_eq!(table.insert(SlotKind::First, node(20, 2), frag(32)), None);
     assert_eq!(super::OVERFLOW_TAKES.with(|count| count.get()), 1);

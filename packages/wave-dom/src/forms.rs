@@ -4,7 +4,7 @@ use crate::flat_tree;
 use crate::{
     CaretHint, Damage, Document, EL_IS_LINK, ElementData, ElementState, FormControlState,
     FragmentKey, FxHashMap, FxHashSet, LocalName, NamespaceId, NodeId, NodeKind, ReplacedData, Url,
-    is_text_field, keep_edits, tag_has_state_work,
+    is_form_control_element, is_text_field, keep_edits, tag_has_state_work,
 };
 use markup5ever::local_name;
 
@@ -1137,11 +1137,7 @@ pub(super) fn static_element_state(doc: &Document, node: NodeId, el: &ElementDat
     if !html || !name.contains('-') {
         state.insert(ElementState::DEFINED);
     }
-    let is_control = html
-        && matches!(
-            name,
-            "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
-        );
+    let is_control = is_form_control_element(&doc.attr_pool, el);
     if is_control {
         let disabled_ancestor = doc
             .rare_doc

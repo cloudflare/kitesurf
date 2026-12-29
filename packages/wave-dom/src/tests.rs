@@ -285,6 +285,26 @@ fn removing_slotted_nodes_and_slot_keeps_slot_maps_and_generations_sound() {
 }
 
 #[test]
+fn retired_node_slot_rejects_its_last_generation() {
+    let mut doc = Document::new();
+    let mut last = NodeId::OVERFLOW;
+    for _ in 0..255 {
+        let id = doc.create_node(NodeKind::Comment);
+        doc.remove_node(id);
+        // The id that the slot gives out next names no node yet.
+        let next = NodeId::from_parts(id.index(), id.generation().wrapping_add(1));
+        assert!(next.is_none_or(|next| doc.links(next).is_none()));
+        last = id;
+    }
+    assert_eq!(last.generation(), u8::MAX);
+    assert!(doc.links(last).is_none());
+    assert!(doc.element(last).is_none());
+    let fresh = doc.create_node(NodeKind::Comment);
+    assert!(doc.links(fresh).is_some());
+    assert_ne!(fresh.index(), last.index());
+}
+
+#[test]
 fn append_and_insert_reject_cycles_and_non_childable_nodes() {
     let mut doc = Document::new();
     let root = doc.root();

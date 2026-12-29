@@ -73,11 +73,15 @@ pub(super) struct Chunk<V> {
 
 impl<V> Chunk<V> {
     fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
         Self {
             index: [0; 256],
             present: [0; 4],
-            slots: Vec::new(),
-            entries: Vec::new(),
+            slots: Vec::with_capacity(capacity),
+            entries: Vec::with_capacity(capacity),
         }
     }
 
@@ -292,6 +296,43 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
             }
         }
         self.len -= removed;
+    }
+
+    /// Move each entry to the id that `rename` returns for it and drop it when there is none.
+    /// Each old chunk goes as soon as it is read, and a new chunk is made at its final size.
+    pub(crate) fn rename(&mut self, rename: impl Fn(K) -> Option<K>) {
+        let mut counts: Vec<usize> = Vec::new();
+        for (id, _) in self.iter() {
+            if let Some(id) = rename(id) {
+                let chunk_index = (id.slot() >> 8) as usize;
+                if chunk_index >= counts.len() {
+                    counts.resize(chunk_index + 1, 0);
+                }
+                counts[chunk_index] += 1;
+            }
+        }
+        let old = std::mem::take(&mut self.chunks);
+        let old_len = old.len();
+        self.len = 0;
+        self.chunks.resize_with(counts.len().max(old_len), || None);
+        for (base, chunk) in (0u32..).step_by(256).zip(old) {
+            let Some(chunk) = chunk else {
+                continue;
+            };
+            for (slot, value) in chunk.slots.into_iter().zip(chunk.entries) {
+                let id = K::from_slot(base + u32::from(slot)).expect("a stored slot has an id");
+                let Some(new_id) = rename(id) else {
+                    continue;
+                };
+                let chunk_index = (new_id.slot() >> 8) as usize;
+                let capacity = counts[chunk_index].min(256);
+                let chunk = self.chunks[chunk_index]
+                    .get_or_insert_with(|| Box::new(Chunk::with_capacity(capacity)));
+                if chunk.insert((new_id.slot() & 255) as u8, value) {
+                    self.len += 1;
+                }
+            }
+        }
     }
 }
 

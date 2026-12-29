@@ -255,6 +255,10 @@ const FLAG_FREED_BLOCK: u32 = 1 << 25;
 pub(crate) const SUBTREE_EVICTED: u32 = 1 << 26;
 pub(crate) const SUBTREE_SHAPED: u32 = 1 << 27;
 pub(crate) const SUBTREE_STICKY: u32 = 1 << 28;
+/// Has an entry in `transforms`.
+const FLAG_HAS_TRANSFORM: u32 = 1 << 29;
+/// Has a record in `extras`.
+const FLAG_HAS_EXTRAS: u32 = 1 << 30;
 const SUBTREE_MARKS: u32 = SUBTREE_EVICTED | SUBTREE_SHAPED | SUBTREE_STICKY;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
@@ -977,6 +981,8 @@ pub struct FragmentTree {
     viewport: PhysicalSize,
     node_fragments: DenseNodeFragments,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
+    /// Nodes that have a list in `node_extra_fragments` or `split_parts`, or had one once.
+    node_extra_nodes: DenseBits,
     inline_node_extra: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_extra_seen: FxHashSet<(NodeId, FragmentId)>,
     inline_log: Vec<InlineChange>,
@@ -1149,6 +1155,7 @@ impl FragmentTree {
             self.node_fragments.insert(SlotKind::First, node, id);
             return;
         };
+        self.node_extra_nodes.insert(node.index());
         let list = self.node_extra_fragments.entry(node).or_insert_with(|| {
             let mut v = SmallVec::new();
             v.push(first);
@@ -1214,14 +1221,25 @@ impl FragmentTree {
         }
     }
 
+    /// Set or clear `mask` on the fragment of `id`, when it is still in the tree.
+    fn mark_flag(&mut self, id: FragmentId, mask: u32, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_flag(mask, value);
+        }
+    }
+
     /// The cold record of `id`, when it has any cold data at all.
     #[inline]
     fn extras_of(&self, id: FragmentId) -> Option<&FragmentExtras> {
+        if self.get(id).is_some_and(|f| f.flags & FLAG_HAS_EXTRAS == 0) {
+            return None;
+        }
         self.extras.get(&id).map(|record| &**record)
     }
 
     /// The cold record of `id`, made when it has none yet.
     fn extras_entry(&mut self, id: FragmentId) -> &mut FragmentExtras {
+        self.mark_flag(id, FLAG_HAS_EXTRAS, true);
         self.extras.entry(id).or_default()
     }
 
@@ -1229,6 +1247,7 @@ impl FragmentTree {
     fn prune_extras(&mut self, id: FragmentId) {
         if self.extras.get(&id).is_some_and(|record| record.is_empty()) {
             self.extras.remove(&id);
+            self.mark_flag(id, FLAG_HAS_EXTRAS, false);
         }
     }
 
@@ -1251,6 +1270,7 @@ impl FragmentTree {
         }
         self.drop_extras(id);
         forget(&mut self.transforms, id);
+        self.mark_flag(id, FLAG_HAS_TRANSFORM | FLAG_HAS_EXTRAS, false);
         forget(&mut self.split_blocks, id);
         forget(&mut self.replaced, id);
         forget(&mut self.evicted_text, id);
@@ -1359,9 +1379,11 @@ impl FragmentTree {
             Some(matrix) => {
                 self.transforms
                     .insert(id, FragmentTransform { matrix, origin_pct });
+                self.mark_flag(id, FLAG_HAS_TRANSFORM, true);
             }
             None => {
                 self.transforms.remove(&id);
+                self.mark_flag(id, FLAG_HAS_TRANSFORM, false);
             }
         }
     }
@@ -1371,10 +1393,18 @@ impl FragmentTree {
     }
 
     pub fn transform(&self, id: FragmentId) -> Option<[f32; 6]> {
+        let flags = self.get(id).map_or(u32::MAX, |f| f.flags);
+        if flags & FLAG_HAS_TRANSFORM == 0 {
+            return None;
+        }
         self.transforms.get(&id).map(|transform| transform.matrix)
     }
 
     pub fn transform_origin_pct(&self, id: FragmentId) -> [f32; 2] {
+        let flags = self.get(id).map_or(u32::MAX, |f| f.flags);
+        if flags & FLAG_HAS_TRANSFORM == 0 {
+            return [0.5, 0.5];
+        }
         self.transforms
             .get(&id)
             .map_or([0.5, 0.5], |transform| transform.origin_pct)
@@ -1669,7 +1699,7 @@ impl FragmentTree {
     /// The parts of the inline element `node`, if blocks split it.
     #[inline]
     pub fn split_parts(&self, node: NodeId) -> SmallVec<[FragmentId; 4]> {
-        if self.split_parts.is_empty() {
+        if !self.node_extra_nodes.contains(node.index()) {
             return SmallVec::new();
         }
         let parts = self.split_parts.get(&node).into_iter().flatten();
@@ -1882,6 +1912,7 @@ impl FragmentTree {
         }
         self.unregister_node(new.node_id, new_id);
         self.transforms.remove(&new_id);
+        self.mark_flag(new_id, FLAG_HAS_TRANSFORM, false);
         self.remove_perspective(new_id);
         self.split_blocks.remove(&new_id);
         self.evicted_layouts.remove(new_id);
@@ -1911,6 +1942,7 @@ impl FragmentTree {
                 grandchild = self.get(next_id).and_then(|f| f.next_sibling);
             }
             self.transforms.remove(&id);
+            self.mark_flag(id, FLAG_HAS_TRANSFORM, false);
             self.remove_perspective(id);
             self.split_blocks.remove(&id);
             self.evicted_layouts.remove(id);
@@ -2060,7 +2092,7 @@ impl FragmentTree {
     }
 
     pub fn fragments_for_node(&self, node: NodeId) -> &[FragmentId] {
-        if !self.node_extra_fragments.is_empty() {
+        if self.node_extra_nodes.contains(node.index()) {
             if let Some(list) = self.node_extra_fragments.get(&node) {
                 return list.as_slice();
             }

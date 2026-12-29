@@ -241,11 +241,7 @@ impl LayoutCache {
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
         self.measures.keep_boxes(&new_id);
         self.prepared = PreparedInlines::default();
-        for (box_id, entry) in std::mem::take(&mut self.last).into_entries() {
-            if let Some(box_id) = new_id(box_id) {
-                self.last.insert(box_id, entry);
-            }
-        }
+        self.last.rename(new_id);
     }
 
     /// Drop the layouts whose fragments are gone, checking only the boxes of the freed fragments.

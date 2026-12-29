@@ -143,6 +143,7 @@ impl FragmentTree {
             .unwrap_or(&[])
             .iter()
             .position(|&part| box_of(part) == own_box);
+        self.node_extra_nodes.insert(node.index());
         let parts = self.split_parts.entry(node).or_default();
         let Some(index) = older else {
             parts.push(fragment);

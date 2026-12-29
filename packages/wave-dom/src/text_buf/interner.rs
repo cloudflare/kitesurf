@@ -204,14 +204,15 @@ impl StringInterner {
             return "";
         }
         let span = self.spans[id.index() as usize];
-        if span == DEFERRED {
+        // Chunk `u16::MAX` is the deferred sentinel; no buffer span reaches it.
+        if span.chunk == DEFERRED.chunk {
             return self
                 .deferred
                 .texts
                 .get(&id.index())
                 .map_or("", DeferredText::text);
         }
-        self.buffer.get(span)
+        self.buffer.get_stored(span)
     }
 
     /// Number of unique strings currently interned.
@@ -309,7 +310,8 @@ impl StringInterner {
 
     /// The text an indexed string holds. A deferred one has no text in the buffer.
     fn text_of(&self, interned: InternedStr) -> &str {
-        self.buffer.get(self.spans[interned.index() as usize])
+        self.buffer
+            .get_stored(self.spans[interned.index() as usize])
     }
 
     fn insert_bucket(&mut self, hash: u64, interned: InternedStr) {

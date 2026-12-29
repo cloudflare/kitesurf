@@ -1623,7 +1623,7 @@ fn outer_flags(html: &str) -> u32 {
     doc.resolve_styles();
     let mut text = TextContext::new();
     let mut engine = LayoutEngine::new();
-    let _ = engine.layout_document(&doc, &mut text);
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
     let node = node_id(&doc, "outer");
     let id = engine.fragments().fragments_for_node(node)[0];
     let box_id = engine.fragments().get(id).expect("outer fragment").box_id;
@@ -1648,7 +1648,11 @@ fn deep_sticky_and_evicted_text_reach_the_outer_cache_entry() {
 }
 
 fn outer_walk(html: &str) -> u32 {
-    let (doc, engine) = layout_html(html);
+    let mut doc = Document::from_html(html);
+    doc.resolve_styles();
+    let mut text = TextContext::new();
+    let mut engine = LayoutEngine::new();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
     let node = node_id(&doc, "outer");
     let id = engine.fragments().fragments_for_node(node)[0];
     let tree = engine.fragments();

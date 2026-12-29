@@ -4,7 +4,6 @@
 
 //! Per-parent child subtree bounds for cutting the stacking walk by viewport.
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::hash_map::Entry;
 use wave_layout::child_index::branchless_partition_point;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 use wave_layout::FragmentId;
@@ -25,7 +24,8 @@ pub(super) struct ParentIndex {
 }
 
 impl ParentIndex {
-    fn new(mut spans: Vec<(Piece, f32, f32)>) -> Self {
+    fn new(source: &[(Piece, f32, f32)]) -> Self {
+        let mut spans = source.to_vec();
         let mut unbounded = Vec::new();
         let mut max_bottom = f32::NEG_INFINITY;
         for (slot, span) in spans.iter_mut().enumerate() {
@@ -99,6 +99,8 @@ struct Walk<'a> {
     view: LayoutView<'a>,
     styles: Option<BoxStyles<'a>>,
     cache: &'a mut PlanStyleCache,
+    /// One span stack shared by every open frame, each frame owning `[spans_start..]`.
+    spans: Vec<(Piece, f32, f32)>,
 }
 
 impl ChildIndex {
@@ -116,6 +118,7 @@ impl ChildIndex {
             view,
             styles,
             cache,
+            spans: Vec::new(),
         };
         let root_y = view.border_box(root).map_or(0.0, |Rounded(b)| b.y);
         let Some(first) = Frame::new(&mut walk, root, root_y, false) else {
@@ -146,18 +149,19 @@ impl ChildIndex {
             }
             let Some(frame) = stack.pop() else { break };
             band = (frame.top, frame.bottom);
-            if let Some(parent) = stack.last_mut() {
-                parent
-                    .spans
-                    .push((frame.id, frame.top - parent.y, frame.bottom - parent.y));
-                parent.top = parent.top.min(frame.top);
-                parent.bottom = parent.bottom.max(frame.bottom);
-            }
-            if frame.spans.len() >= INDEX_CHILD_THRESHOLD {
-                indexed.push((frame.id, ParentIndex::new(frame.spans)));
+            let start = frame.spans_start;
+            if walk.spans.len() - start >= INDEX_CHILD_THRESHOLD {
+                indexed.push((frame.id, ParentIndex::new(&walk.spans[start..])));
             } else if !self.parents.is_empty() {
                 // The id can be that of a freed parent, whose children are not these.
                 self.parents.remove(&frame.id);
+            }
+            walk.spans.truncate(start);
+            if let Some(parent) = stack.last_mut() {
+                walk.spans
+                    .push((frame.id, frame.top - parent.y, frame.bottom - parent.y));
+                parent.top = parent.top.min(frame.top);
+                parent.bottom = parent.bottom.max(frame.bottom);
             }
         }
         self.parents.extend(indexed);
@@ -181,6 +185,7 @@ impl PlanStyleCache {
             view,
             styles,
             cache: self,
+            spans: Vec::new(),
         };
         let stale: FxHashSet<Piece> = stale.into_iter().map(|id| view.piece(id)).collect();
         for piece in &stale {
@@ -245,7 +250,7 @@ struct Frame {
     transformed: bool,
     top: f32,
     bottom: f32,
-    spans: Vec<(Piece, f32, f32)>,
+    spans_start: usize,
     next: Option<Piece>,
 }
 
@@ -276,7 +281,7 @@ impl Frame {
             transformed,
             top,
             bottom,
-            spans: Vec::new(),
+            spans_start: walk.spans.len(),
             next: facts.first_child,
         })
     }
@@ -308,24 +313,17 @@ pub(super) fn cached(
     key: StyleKey,
     compute: impl FnOnce() -> u16,
 ) -> u16 {
-    let has_room = cache.entries.len() < PLAN_STYLE_CACHE_ENTRIES;
-    match cache.entries.entry(id) {
-        Entry::Occupied(mut slot) => {
-            let cached = *slot.get();
-            if key != StyleKey::default() && cached.key == key {
-                cached.facts
-            } else {
-                let facts = compute();
-                slot.insert(StyleCacheEntry { key, facts });
-                facts
-            }
-        }
-        Entry::Vacant(slot) => {
-            let facts = compute();
-            if has_room {
-                slot.insert(StyleCacheEntry { key, facts });
-            }
-            facts
+    let at = id.index() as usize % PLAN_STYLE_CACHE_ENTRIES;
+    if at >= cache.entries.len() {
+        cache.entries.resize(at + 1, None);
+    }
+    let slot = &mut cache.entries[at];
+    if let Some((cached_piece, cached)) = *slot {
+        if cached_piece == id && key != StyleKey::default() && cached.key == key {
+            return cached.facts;
         }
     }
+    let facts = compute();
+    *slot = Some((id, StyleCacheEntry { key, facts }));
+    facts
 }

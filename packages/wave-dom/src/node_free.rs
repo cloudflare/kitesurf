@@ -1,4 +1,5 @@
 //! Node and subtree release, and the payload predicates that go with it.
+use crate::names::{TAG_FORM_CONTROL, TAG_PLAIN_STATE};
 use crate::{
     AttrPool, Damage, Document, ElementData, ElementState, FormControlState, FragmentKey,
     FxHashSet, LocalName, NO_PAYLOAD, NamespaceId, NodeId, NodeKind, PseudoElement, TreeLinks,
@@ -290,21 +291,21 @@ pub(super) fn has_state_from_children(name: &LocalName) -> bool {
         || *name == local_name!("datalist")
 }
 
+pub(super) fn is_form_control_tag(name: &LocalName) -> bool {
+    matches!(
+        &**name,
+        "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
+    )
+}
+
 pub(super) fn is_form_control_element(pool: &AttrPool, el: &ElementData) -> bool {
-    el.ns().is_html()
-        && matches!(
-            &**pool.tag_name(el),
-            "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
-        )
+    el.ns().is_html() && pool.names.has(el.name, TAG_FORM_CONTROL)
 }
 
 /// Whether an element's name can give it any state beyond defined, readonly and link.
 #[inline]
 pub(super) fn tag_has_state_work(pool: &AttrPool, el: &ElementData) -> bool {
-    if !el.ns().is_html() {
-        return false;
-    }
-    !is_plain_state_tag(pool.tag_name(el))
+    el.ns().is_html() && !pool.names.has(el.name, TAG_PLAIN_STATE)
 }
 
 #[rustfmt::skip]

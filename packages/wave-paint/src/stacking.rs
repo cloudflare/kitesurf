@@ -130,7 +130,7 @@ pub fn build_stacking_plan_into(
         builder.emit_context(
             root,
             root_origin,
-            None,
+            0,
             PaintPhase::BackgroundAndBorders,
             plan,
             &mut scratch,

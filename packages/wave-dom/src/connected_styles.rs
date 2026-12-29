@@ -1,6 +1,13 @@
 //! Connected `<style>` accounting for the document's style elements.
 use crate::Document;
+use crate::names::TAG_STYLE;
 use crate::{NodeId, NodeKind};
+use markup5ever::LocalName;
+
+/// The one HTML tag whose elements are style sheets.
+pub(super) fn is_style_tag(name: &LocalName) -> bool {
+    &**name == "style"
+}
 
 impl Document {
     #[inline]
@@ -27,7 +34,7 @@ impl Document {
 
     pub(super) fn is_style_element(&self, id: NodeId) -> bool {
         self.element(id)
-            .is_some_and(|el| el.ns().is_html() && &**self.tag_name(el) == "style")
+            .is_some_and(|el| el.ns().is_html() && self.attr_pool.names.has(el.name, TAG_STYLE))
     }
 
     fn subtree_style_count(&self, root: NodeId) -> u32 {
@@ -69,7 +76,7 @@ impl Document {
         self.push_children(root, &mut stack);
         while let Some(id) = stack.pop() {
             if let Some(el) = self.element(id) {
-                if el.ns().is_html() && &**self.tag_name(el) == "style" {
+                if el.ns().is_html() && self.attr_pool.names.has(el.name, TAG_STYLE) {
                     count += 1;
                 }
                 if let Some(shadow) = el.shadow_root() {

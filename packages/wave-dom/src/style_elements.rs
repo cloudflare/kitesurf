@@ -2,6 +2,7 @@
 use crate::attr_references;
 use crate::css_compat;
 use crate::linked_rules;
+use crate::names::TAG_STYLE;
 use crate::selector_features::SelectorFeatures;
 use crate::sheets::sheet_has_page_wide_rules;
 use crate::{
@@ -586,5 +587,5 @@ impl Document {
 }
 pub(super) fn is_style_element(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "style")
+        .is_some_and(|el| el.ns().is_html() && doc.attr_pool.names.has(el.name, TAG_STYLE))
 }

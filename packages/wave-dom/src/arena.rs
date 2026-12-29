@@ -314,6 +314,14 @@ impl<T: Default> ElementArena<T> {
         self.chunks.get_mut(chunk_index)?.get_mut(offset)
     }
 
+    /// Borrow the value at `index` without testing the occupied bit, for a slot that a live element
+    /// node owns: `free_payload` frees an element's payload together with the node.
+    #[inline(always)]
+    pub fn get_live(&self, index: u32) -> Option<&T> {
+        let (chunk_index, offset) = ChunkStore::<T>::locate(index);
+        self.chunks.get(chunk_index)?.get(offset)
+    }
+
     /// Total number of slots ever issued by this arena.
     pub fn len(&self) -> usize {
         self.slots_allocated as usize
@@ -379,7 +387,7 @@ impl NodeArena {
             if let Some(slot) = self.store.get_mut(index) {
                 if slot.vacant {
                     let next_free = slot.parent.map_or(NO_FREE, NodeId::index);
-                    value.generation = slot.generation;
+                    value.generation = slot.data_word(4) as u8;
                     value.vacant = false;
                     *slot = value;
                     self.free_head = next_free;
@@ -403,10 +411,12 @@ impl NodeArena {
         if slot.vacant {
             return None;
         }
+        // Generation 0 matches no id, so the slot keeps the one of its next node as its payload.
         let retired = slot.generation == u8::MAX;
-        let next_generation = slot.generation.saturating_add(1).max(1);
+        let next_generation = slot.generation.wrapping_add(1);
         let mut vacant = TreeLinks::new(NodeKind::Document);
-        vacant.generation = next_generation;
+        vacant.generation = 0;
+        vacant.set_payload_idx(u32::from(next_generation));
         vacant.vacant = true;
         vacant.parent = NodeId::from_index(free_head);
         let previous = std::mem::replace(slot, vacant);
@@ -433,6 +443,19 @@ impl NodeArena {
     #[inline(always)]
     pub fn get_mut(&mut self, index: u32) -> Option<&mut TreeLinks> {
         self.store.get_mut(index).filter(|slot| !slot.vacant)
+    }
+
+    /// Borrow the links at `index` without testing the vacant bit, for a caller that compares the
+    /// generation and refuses 0, which every vacant slot holds.
+    #[inline(always)]
+    pub fn get_raw(&self, index: u32) -> Option<&TreeLinks> {
+        self.store.get(index)
+    }
+
+    /// Mutably borrow the links at `index`, on the same terms as [`Self::get_raw`].
+    #[inline(always)]
+    pub fn get_raw_mut(&mut self, index: u32) -> Option<&mut TreeLinks> {
+        self.store.get_mut(index)
     }
 
     /// Total number of slots ever issued by this arena.

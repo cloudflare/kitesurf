@@ -3,7 +3,6 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Style facts cache keyed by what they depend on, shared across print pages.
-use rustc_hash::FxHashMap;
 use style::properties::ComputedValues;
 use wave_dom::NodeId;
 use wave_layout::view::Piece;
@@ -58,7 +57,9 @@ pub(super) struct StyleCacheEntry {
 /// and the per-parent child bounds built once for the same layout.
 #[derive(Default)]
 pub struct PlanStyleCache {
-    pub(super) entries: FxHashMap<Piece, StyleCacheEntry>,
+    /// Direct-mapped slots by piece index, up to the highest one used. A colliding piece
+    /// computes its facts again.
+    pub(super) entries: Vec<Option<(Piece, StyleCacheEntry)>>,
     pub(super) index: Option<ChildIndex>,
     /// How often the whole page was indexed, so that tests can prove an index was kept.
     pub index_builds: u32,

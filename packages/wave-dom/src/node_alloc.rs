@@ -3,8 +3,9 @@ use crate::Document;
 use crate::{
     Damage, DocTypeData, ElementData, ElementDataWrapper, ElementState, LocalName, MAX_NODES,
     NO_PAYLOAD, NamespaceId, NodeId, NodeKind, PiData, Prefix, RareDocumentData, ShadowRootData,
-    ShadowRootMode, TreeLinks, has_state_from_children, is_plain_state_tag, is_valid_shadow_host,
+    ShadowRootMode, TreeLinks, is_valid_shadow_host,
 };
+use crate::names::{TAG_PLAIN_STATE, TAG_STATE_FROM_CHILDREN, TAG_STYLE};
 use markup5ever::{local_name, Namespace};
 
 impl Document {
@@ -90,13 +91,14 @@ impl Document {
         if !self.can_alloc_node() {
             return NodeId::OVERFLOW;
         }
+        let name = self.attr_pool.names.key(&local_name, ns);
+        let has = |flag| ns.is_html() && self.attr_pool.names.has(name, flag);
+        let is_plain = !ns.is_html() || has(TAG_PLAIN_STATE);
+        let from_children = has(TAG_STATE_FROM_CHILDREN);
+        let is_style = has(TAG_STYLE);
         let is_base = ns.is_html() && local_name == local_name!("base");
-        let is_style = ns.is_html() && local_name == local_name!("style");
         let is_selectedcontent = ns.is_html() && local_name == local_name!("selectedcontent");
         let is_iframe = str::eq_ignore_ascii_case(&local_name, "iframe");
-        let is_plain = !ns.is_html() || is_plain_state_tag(&local_name);
-        let from_children = ns.is_html() && has_state_from_children(&local_name);
-        let name = self.attr_pool.names.key(&local_name, ns);
         let payload_idx = self.alloc_element_payload(ElementData::new(name, prefix));
         let mut links = TreeLinks::new(NodeKind::Element);
         links.set_payload_idx(payload_idx);

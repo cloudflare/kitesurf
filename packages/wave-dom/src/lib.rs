@@ -1166,8 +1166,8 @@ impl Document {
     pub fn links(&self, node: NodeId) -> Option<&TreeLinks> {
         #[cfg(test)]
         LINK_READS.set(LINK_READS.get() + 1);
-        let links = self.nodes.get(node.index())?;
-        (links.generation == node.generation()).then_some(links)
+        let links = self.nodes.get_raw(node.index())?;
+        (links.generation == node.generation() && links.generation != 0).then_some(links)
     }
 
     /// Return the last child of `parent`, using the first child's circular back-link.
@@ -1194,7 +1194,7 @@ impl Document {
     #[inline]
     pub fn element(&self, node: NodeId) -> Option<&ElementData> {
         let links = self.links(node)?;
-        self.elements.get(Self::element_payload_of(links)?)
+        self.elements.get_live(Self::element_payload_of(links)?)
     }
 
     /// Borrow the element at arena slot `index`, or `None` when it is not an element.
@@ -1534,8 +1534,8 @@ impl Document {
 
     #[inline]
     fn links_mut(&mut self, node: NodeId) -> Option<&mut TreeLinks> {
-        let links = self.nodes.get_mut(node.index())?;
-        (links.generation == node.generation()).then_some(links)
+        let links = self.nodes.get_raw_mut(node.index())?;
+        (links.generation == node.generation() && links.generation != 0).then_some(links)
     }
 
     fn set_prev_sibling_raw(&mut self, node: NodeId, prev: Option<NodeId>) {

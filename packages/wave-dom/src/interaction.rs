@@ -1,6 +1,13 @@
 //! Element state, focus, hover, active and text-selection state.
 use crate::Document;
+use crate::names::TAG_STATE_CONTROL;
 use crate::{Damage, ElementState, NodeId, TextSelection, managed_static_state, static_element_state};
+use markup5ever::LocalName;
+
+/// Tags whose validity refresh also updates the form control state.
+pub(super) fn is_state_control_tag(name: &LocalName) -> bool {
+    matches!(&**name, "input" | "select" | "textarea" | "button")
+}
 
 impl Document {
     /// Whether any stylesheet rule depends on the given element state bits.
@@ -286,11 +293,7 @@ impl Document {
     pub(super) fn refresh_element_state(&mut self, node: NodeId) -> bool {
         let new_state = self.state_now(node);
         let is_control = self.element(node).is_some_and(|el| {
-            el.ns().is_html()
-                && matches!(
-                    &**self.tag_name(el),
-                    "input" | "select" | "textarea" | "button"
-                )
+            el.ns().is_html() && self.attr_pool.names.has(el.name, TAG_STATE_CONTROL)
         });
         let Some((el, new_state)) = self.element_mut(node).zip(new_state) else {
             return false;

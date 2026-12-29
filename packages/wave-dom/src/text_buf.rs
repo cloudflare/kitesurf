@@ -111,10 +111,23 @@ impl TextBuffer {
         if span.is_empty() {
             return "";
         }
-        let chunk = self.chunk(span.chunk);
+        Self::slice(self.chunk(span.chunk), span)
+    }
+
+    /// Borrow the text covered by `span` in a buffer with no frozen chunks, which is the buffer of
+    /// a `StringInterner`: nothing calls `sheet_source` or `compact_from` on it.
+    #[inline]
+    pub(crate) fn get_stored(&self, span: TextSpan) -> &str {
+        if span.is_empty() {
+            return "";
+        }
+        Self::slice(&self.chunks[span.chunk as usize], span)
+    }
+
+    #[inline(always)]
+    fn slice(chunk: &str, span: TextSpan) -> &str {
         let start = span.offset as usize;
-        let end = start + span.len as usize;
-        &chunk[start..end]
+        &chunk[start..start + span.len as usize]
     }
 
     #[inline]

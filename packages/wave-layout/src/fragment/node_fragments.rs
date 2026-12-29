@@ -33,6 +33,7 @@ pub(super) struct NodeChunk {
     generations: [u8; NODE_CHUNK_LEN],
     kinds: u64,
     used: u64,
+    overflow: u64,
 }
 
 impl NodeChunk {
@@ -42,6 +43,7 @@ impl NodeChunk {
             generations: [0; NODE_CHUNK_LEN],
             kinds: 0,
             used: 0,
+            overflow: 0,
         })
     }
 
@@ -59,6 +61,18 @@ impl NodeChunk {
     }
 }
 
+fn set_overflow_bit(chunks: &mut [Option<Box<NodeChunk>>], index: u32, on: bool) {
+    if index == NodeId::OVERFLOW.index() {
+        return;
+    }
+    let bit = 1u64 << (index as usize & NODE_CHUNK_MASK);
+    let entry = &mut chunks[index as usize >> NODE_CHUNK_SHIFT];
+    if let Some(chunk) = entry.as_deref_mut() {
+        chunk.overflow = (chunk.overflow & !bit) | if on { bit } else { 0 };
+    }
+    let _ = entry.take_if(|chunk| !on && chunk.used == 0 && chunk.overflow == 0);
+}
+
 /// One fragment per node and kind, indexed by `NodeId::index()`. `overflow` holds the second kind
 /// of a node that has both and `NodeId::OVERFLOW`; a slot keeps its generation, so stale ids miss.
 #[derive(Debug, Default)]
@@ -69,6 +83,13 @@ pub(super) struct DenseNodeFragments {
 }
 
 impl DenseNodeFragments {
+    fn has_overflow_bit(&self, index: usize) -> bool {
+        self.chunks
+            .get(index >> NODE_CHUNK_SHIFT)
+            .and_then(|entry| entry.as_deref())
+            .is_some_and(|chunk| chunk.overflow & (1u64 << (index & NODE_CHUNK_MASK)) != 0)
+    }
+
     #[inline]
     pub(super) fn get(&self, kind: SlotKind, node: &NodeId) -> Option<&FragmentId> {
         if *node != NodeId::OVERFLOW {
@@ -85,9 +106,10 @@ impl DenseNodeFragments {
                 {
                     return chunk.fragments[slot].as_ref();
                 }
+                if chunk.overflow & (1u64 << slot) != 0 {
+                    return self.overflow_get(kind, node);
+                }
             }
-        }
-        if self.overflow.is_empty() {
             return None;
         }
         self.overflow_get(kind, node)
@@ -127,7 +149,7 @@ impl DenseNodeFragments {
             let (old, old_generation, old_kind) = old.unwrap_or((None, 0, SlotKind::First));
             if old.is_none() || old_generation != generation {
                 // Free or another generation: the map gives up this kind and keeps the other.
-                let previous = if self.overflow.is_empty() {
+                let previous = if !self.has_overflow_bit(index) {
                     None
                 } else {
                     self.overflow_take(kind, node)
@@ -138,6 +160,7 @@ impl DenseNodeFragments {
                 if let Some(old) = old.filter(|_| old_kind != kind) {
                     let key = (old_kind, index as u32);
                     self.overflow.insert(key, (old_generation, old));
+                    set_overflow_bit(&mut self.chunks, index as u32, true);
                 }
                 if self.chunks[chunk_index].is_none() {
                     self.chunks[chunk_index] = Some(NodeChunk::new());
@@ -159,6 +182,7 @@ impl DenseNodeFragments {
         }
         // The node has both kinds, or is `OVERFLOW`: this kind is held in the map.
         let before = self.overflow.insert((kind, index as u32), (generation, id));
+        set_overflow_bit(&mut self.chunks, index as u32, true);
         self.count += usize::from(before.is_none());
         before
             .filter(|(stored, _)| *stored == generation)
@@ -177,16 +201,16 @@ impl DenseNodeFragments {
                 });
                 if let Some(chunk) = chunk {
                     let removed = chunk.take(slot);
-                    if chunk.used == 0 {
+                    if chunk.used == 0 && chunk.overflow == 0 {
                         *entry = None;
                     }
                     self.count -= 1;
                     return removed;
                 }
             }
-        }
-        if self.overflow.is_empty() {
-            return None;
+            if !self.has_overflow_bit(index) {
+                return None;
+            }
         }
         let stored = self.overflow.get(&(kind, index as u32))?.0;
         if stored != node.generation() {
@@ -200,6 +224,10 @@ impl DenseNodeFragments {
         OVERFLOW_TAKES.with(|count| count.set(count.get() + 1));
         let (generation, id) = self.overflow.remove(&(kind, node.index()))?;
         self.count -= 1;
+        let other = [SlotKind::First, SlotKind::Inline][usize::from(kind == SlotKind::First)];
+        if !self.overflow.contains_key(&(other, node.index())) {
+            set_overflow_bit(&mut self.chunks, node.index(), false);
+        }
         (generation == node.generation()).then_some(id)
     }
 
@@ -243,12 +271,16 @@ impl DenseNodeFragments {
                 }
             }
             count += chunk.used.count_ones() as usize;
-            if chunk.used == 0 {
-                *entry = None;
-            }
+            chunk.overflow = 0;
         }
         self.overflow
             .retain(|(entry_kind, _), (_, id)| *entry_kind != kind || keep(id));
+        for &(_, index) in self.overflow.keys() {
+            set_overflow_bit(&mut self.chunks, index, true);
+        }
+        for entry in &mut self.chunks {
+            entry.take_if(|chunk| chunk.used == 0 && chunk.overflow == 0);
+        }
         self.count = count + self.overflow.len();
     }
 
