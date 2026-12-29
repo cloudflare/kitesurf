@@ -900,21 +900,75 @@ fn escaped_before(bytes: &[u8], i: usize) -> bool {
     back % 2 == 1
 }
 
-const URL_FUNCS: &[&str] = &[
-    "url",
-    "src",
-    "image-set",
-    "-webkit-image-set",
-    "image",
-    "cross-fade",
-];
-
-fn is_url_func(raw: &str) -> bool {
-    let name = unescape_css(raw);
-    URL_FUNCS.iter().any(|f| crate::ascii::eq_ci(&name, f))
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UrlFunc {
+    Url,
+    ImageSet,
+    Image,
 }
 
-/// True when a tainted span overlaps a URL function or URL token in the value.
+fn url_func_kind(raw: &str) -> Option<UrlFunc> {
+    let decoded = unescape_css(raw);
+    let name = decoded.as_ref();
+    if crate::ascii::eq_ci(name, "url") || crate::ascii::eq_ci(name, "src") {
+        return Some(UrlFunc::Url);
+    }
+    if crate::ascii::eq_ci(name, "image-set") || crate::ascii::eq_ci(name, "-webkit-image-set") {
+        return Some(UrlFunc::ImageSet);
+    }
+    if crate::ascii::eq_ci(name, "image") || crate::ascii::eq_ci(name, "cross-fade") {
+        return Some(UrlFunc::Image);
+    }
+    None
+}
+
+fn resolution_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start;
+    if matches!(bytes.get(j), Some(b'+' | b'-')) {
+        j += 1;
+    }
+    let mut digits = 0usize;
+    while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+        j += 1;
+        digits += 1;
+    }
+    if bytes.get(j) == Some(&b'.') {
+        j += 1;
+        while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(j), Some(b'e' | b'E')) {
+        let mut k = j + 1;
+        if matches!(bytes.get(k), Some(b'+' | b'-')) {
+            k += 1;
+        }
+        let mut exp = 0usize;
+        while bytes.get(k).is_some_and(u8::is_ascii_digit) {
+            k += 1;
+            exp += 1;
+        }
+        if exp > 0 {
+            j = k;
+        }
+    }
+    let unit_start = j;
+    while bytes.get(j).is_some_and(u8::is_ascii_alphabetic) {
+        j += 1;
+    }
+    let unit = &bytes[unit_start..j];
+    let resolution = unit.eq_ignore_ascii_case(b"x")
+        || unit.eq_ignore_ascii_case(b"dpi")
+        || unit.eq_ignore_ascii_case(b"dpcm")
+        || unit.eq_ignore_ascii_case(b"dppx");
+    resolution.then_some(j)
+}
+
+/// True when a tainted span overlaps a URL function, URL string, or image-set resolution/type.
 fn spans_hit_url(text: &str, spans: &[(usize, usize)], _limits: &StyleLimits) -> bool {
     use crate::syntax::fast_scan::{scan_ident, starts_ident};
     if spans.is_empty() {
@@ -930,33 +984,73 @@ fn spans_hit_url(text: &str, spans: &[(usize, usize)], _limits: &StyleLimits) ->
     };
     let mut i = 0;
     let mut depth = 0usize;
+    let mut frames: InlineVec<(usize, UrlFunc, usize), 4> = InlineVec::new();
     while i < len {
+        if bytes[i] == b')' && frames.last().is_some_and(|&(close, _, _)| close == i + 1) {
+            frames.pop();
+        }
         let byte = bytes[i];
-        let opaque =
-            byte == b'"' || byte == b'\'' || (byte == b'/' && bytes.get(i + 1) == Some(&b'*'));
-        let next_opaque = if opaque {
-            skip_opaque(bytes, i, len)
-        } else {
-            None
-        };
-        if let Some(next) = next_opaque {
-            i = next.max(i + 1);
+        if byte == b'"' || byte == b'\'' {
+            let next = skip_opaque(bytes, i, len).unwrap_or(i + 1).max(i + 1);
+            if !frames.is_empty() && overlaps(i, next) {
+                return true;
+            }
+            i = next;
+            continue;
+        }
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_opaque(bytes, i, len).unwrap_or(i + 1).max(i + 1);
             continue;
         }
         let prev = bytes.get(i.wrapping_sub(1)).copied().unwrap_or(0);
         let at_start = i == 0 || (!ident_byte(prev) && prev != b'#' && prev != b'@');
         if at_start && starts_ident(bytes, i, len) {
             let end = scan_ident(bytes, i, len);
-            if bytes.get(end) != Some(&b'(') || !is_url_func(text.get(i..end).unwrap_or("")) {
+            if bytes.get(end) != Some(&b'(') {
                 i = end.max(i + 1);
                 continue;
             }
+            let raw_name = text.get(i..end).unwrap_or("");
             let close = skip_balanced(bytes, end, len, b'(').max(end + 1);
-            if overlaps(i, close) {
-                return true;
+            match url_func_kind(raw_name) {
+                Some(UrlFunc::Url) => {
+                    if overlaps(i, close) {
+                        return true;
+                    }
+                    i = close;
+                    continue;
+                }
+                Some(kind) => {
+                    frames.push((close, kind, depth));
+                    i = end;
+                    continue;
+                }
+                None => {
+                    if frames.last().is_some_and(|&(_, kind, entry_depth)| {
+                        kind == UrlFunc::ImageSet && depth == entry_depth + 1
+                    }) && unescape_css(raw_name).as_ref().eq_ignore_ascii_case("type")
+                    {
+                        if overlaps(i, close) {
+                            return true;
+                        }
+                        i = close;
+                        continue;
+                    }
+                    i = end.max(i + 1);
+                    continue;
+                }
             }
-            i = close;
-            continue;
+        }
+        if frames.last().is_some_and(|&(_, kind, entry_depth)| {
+            kind == UrlFunc::ImageSet && depth == entry_depth + 1
+        }) {
+            if let Some(end) = resolution_end(bytes, i) {
+                if overlaps(i, end) {
+                    return true;
+                }
+                i = end;
+                continue;
+            }
         }
         let escaped = if byte == b'\\' {
             skip_opaque(bytes, i, len)
@@ -1640,6 +1734,36 @@ mod tests {
         let mut out = String::new();
         let got = substitute_into_with_limit(&input, &sources, &limits, &mut out);
         assert!(got.is_err(), "depth-6 var() + depth-6 calc(): {got:?}");
+    }
+
+    #[test]
+    fn tainted_attr_only_blocks_urls_and_image_set_choices() {
+        let no_custom = |_: &str| None;
+        let attr = |name: &str| match name {
+            "data-c" => Some("red"),
+            "data-x" => Some("https://example.invalid/secret"),
+            "data-r" => Some("2x"),
+            "data-q" => Some("\"image/png\""),
+            _ => None,
+        };
+        let sources = sources(&no_custom, &attr);
+        let limits = StyleLimits::default();
+        let ok = |input: &str| substitute_with_limit(input, &sources, &limits);
+        assert_eq!(
+            ok("image-set(linear-gradient(attr(data-c type(<color>)),blue) 1x)"),
+            Ok(("image-set(linear-gradient(red,blue) 1x)".to_owned(), true))
+        );
+        assert!(ok("image(linear-gradient(attr(data-c type(<color>)),blue))").is_ok());
+        assert!(ok("cross-fade(linear-gradient(attr(data-c type(<color>)),blue), url(a))").is_ok());
+        for bad in [
+            "image-set(url(attr(data-x)))",
+            "image-set(attr(data-x) 1x)",
+            "image(attr(data-x))",
+            "image-set(linear-gradient(red,blue) attr(data-r type(<resolution>)))",
+            "image-set(url(a) type(attr(data-q type(<string>))))",
+        ] {
+            assert_eq!(ok(bad), Err(VarError::Malformed), "{bad}");
+        }
     }
 
     #[test]
