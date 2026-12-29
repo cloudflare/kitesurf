@@ -12,21 +12,10 @@ use super::BoxTree;
 use crate::BoxId;
 
 /// The new ids of the boxes that look the same to layout in both trees, with everything in them
-/// and with the boxes around them. The index is the old id.
+/// and with the boxes around them. The index is the old id. A pair's id is written as soon as the
+/// pair is found and cleared if the pair or a box in it changed, so only intact pairs stay kept.
 #[derive(Debug)]
 pub(crate) struct KeptBoxes(Vec<Option<BoxId>>);
-
-/// A box that pairs up with one in the new tree. The parent index carries the one bit that says
-/// whether the pair is intact, so a pair costs twelve bytes where a flag of its own cost sixteen.
-#[derive(Clone, Copy)]
-struct Pair {
-    old: BoxId,
-    new: BoxId,
-    parent: u32,
-}
-
-/// Set on `Pair::parent` when a box in the pair changed, came or went.
-const NOT_INTACT: u32 = 1 << 31;
 
 impl KeptBoxes {
     pub(crate) fn between(old: &BoxTree, new: &BoxTree) -> Self {
@@ -37,21 +26,16 @@ impl KeptBoxes {
             return Self(Vec::new());
         }
         let mut kept = Self(vec![None; old.boxes.len()]);
-        let count = old.boxes.len().min(new.boxes.len());
-        let mut pairs = Vec::with_capacity(count);
-        pairs.push(Pair::new(old_root, new_root, 0));
-        let mut index = 0;
-        while index < pairs.len() {
-            pair_children(old, new, &mut pairs, index as u32);
-            index += 1;
-        }
-        for index in (0..pairs.len()).rev() {
-            let pair = pairs[index];
-            if pair.is_intact() {
-                kept.0[pair.old.index() as usize] = Some(pair.new);
-            } else {
-                pairs[pair.parent()].mark_changed();
+        kept.0[old_root.index() as usize] = Some(new_root);
+        let mut current = Some(old_root);
+        while let Some(old_id) = current {
+            let paired = kept.0[old_id.index() as usize];
+            let mut child = None;
+            if let Some(new_id) = paired {
+                pair_children(old, new, &mut kept, old_id, new_id);
+                child = old.get(old_id).and_then(|node| node.first_child);
             }
+            current = child.or_else(|| next_sibling_up(old, old_id));
         }
         kept
     }
@@ -67,26 +51,6 @@ impl KeptBoxes {
     }
 }
 
-impl Pair {
-    fn new(old: BoxId, new: BoxId, parent: u32) -> Self {
-        Self { old, new, parent }
-    }
-
-    /// Whether no box in it changed, came or went.
-    fn is_intact(self) -> bool {
-        self.parent & NOT_INTACT == 0
-    }
-
-    fn parent(self) -> usize {
-        (self.parent & !NOT_INTACT) as usize
-    }
-
-    /// Record that a box in it changed, came or went.
-    fn mark_changed(&mut self) {
-        self.parent |= NOT_INTACT;
-    }
-}
-
 /// First lines tie a layout to boxes elsewhere on the page. Ruby anywhere on it changes how lines
 /// without ruby are laid out.
 fn affects_all_layouts(old: &BoxTree, new: &BoxTree) -> bool {
@@ -97,37 +61,55 @@ fn affects_all_layouts(old: &BoxTree, new: &BoxTree) -> bool {
 
 /// Pair the children of a pair, or none if the two differ, because layout also reads the styles of
 /// ancestors. Boxes without a node have no name, so they only pair up before the first change.
-fn pair_children(old: &BoxTree, new: &BoxTree, pairs: &mut Vec<Pair>, parent: u32) {
-    let pair = pairs[parent as usize];
-    if !looks_same(old, pair.old, new, pair.new) {
-        pairs[parent as usize].mark_changed();
+fn pair_children(old: &BoxTree, new: &BoxTree, kept: &mut KeptBoxes, old_id: BoxId, new_id: BoxId) {
+    if !looks_same(old, old_id, new, new_id) {
+        mark_changed(old, kept, old_id);
         return;
     }
-    let (mut before, mut after) = (old.children(pair.old), new.children(pair.new));
-    loop {
+    let (mut before, mut after) = (old.children(old_id), new.children(new_id));
+    let (old_tail, new_tail) = loop {
         match (before.next(), after.next()) {
             (Some(a), Some(b)) if node_of(old, a) == node_of(new, b) => {
-                pairs.push(Pair::new(a, b, parent));
+                kept.0[a.index() as usize] = Some(b);
             }
-            (old_tail, new_tail) => {
-                let intact = old_tail.is_none() && new_tail.is_none();
-                if intact {
-                    return;
-                }
-                pairs[parent as usize].mark_changed();
-                let mut unpaired: FxHashMap<NodeId, BoxId> = new_tail
-                    .into_iter()
-                    .chain(after)
-                    .filter_map(|id| Some((node_of(new, id)?, id)))
-                    .collect();
-                pairs.extend(old_tail.into_iter().chain(before).filter_map(|id| {
-                    let new_id = unpaired.remove(&node_of(old, id)?)?;
-                    Some(Pair::new(id, new_id, parent))
-                }));
-                return;
-            }
+            tails => break tails,
+        }
+    };
+    if old_tail.is_some() || new_tail.is_some() {
+        mark_changed(old, kept, old_id);
+        let mut unpaired: FxHashMap<NodeId, BoxId> = new_tail
+            .into_iter()
+            .chain(after)
+            .filter_map(|id| Some((node_of(new, id)?, id)))
+            .collect();
+        let tail = old_tail
+            .into_iter()
+            .chain(before)
+            .filter_map(|id| Some((id, unpaired.remove(&node_of(old, id)?)?)));
+        for (a, b) in tail {
+            kept.0[a.index() as usize] = Some(b);
         }
     }
+}
+
+/// Clear the kept id of a pair that changed and of its ancestors, which hold that change.
+fn mark_changed(old: &BoxTree, kept: &mut KeptBoxes, id: BoxId) {
+    let mut current = Some(id);
+    while let Some(at) = current {
+        if kept.0[at.index() as usize].take().is_none() {
+            return;
+        }
+        current = old.get(at).and_then(|node| node.parent);
+    }
+}
+
+/// The next box of the old tree in pre-order once the subtree of `id` is done.
+fn next_sibling_up(old: &BoxTree, id: BoxId) -> Option<BoxId> {
+    let mut node = old.get(id)?;
+    while node.next_sibling.is_none() {
+        node = old.get(node.parent?)?;
+    }
+    node.next_sibling
 }
 
 fn node_of(tree: &BoxTree, id: BoxId) -> Option<NodeId> {
@@ -151,3 +133,88 @@ fn looks_same(old: &BoxTree, old_id: BoxId, new: &BoxTree, new_id: BoxId) -> boo
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use crate::box_builder::build_box_tree;
+    use wave_dom::Document;
+
+    /// The breadth-first walk over a list of pairs, as it was before the walk over the old tree.
+    fn between_reference(old: &BoxTree, new: &BoxTree) -> Vec<Option<BoxId>> {
+        const CHANGED: u32 = 1 << 31;
+        let Some((old_root, new_root)) = old.root.zip(new.root) else {
+            return Vec::new();
+        };
+        if affects_all_layouts(old, new) {
+            return Vec::new();
+        }
+        let mut kept = vec![None; old.boxes.len()];
+        let mut pairs: Vec<(BoxId, BoxId, u32)> = vec![(old_root, new_root, 0)];
+        let mut index = 0;
+        while index < pairs.len() {
+            let (old_id, new_id) = (pairs[index].0, pairs[index].1);
+            let parent = index as u32;
+            index += 1;
+            if !looks_same(old, old_id, new, new_id) {
+                pairs[parent as usize].2 |= CHANGED;
+                continue;
+            }
+            let (mut before, mut after) = (old.children(old_id), new.children(new_id));
+            let (old_tail, new_tail) = loop {
+                match (before.next(), after.next()) {
+                    (Some(a), Some(b)) if node_of(old, a) == node_of(new, b) => {
+                        pairs.push((a, b, parent));
+                    }
+                    tails => break tails,
+                }
+            };
+            if old_tail.is_some() || new_tail.is_some() {
+                pairs[parent as usize].2 |= CHANGED;
+                let mut unpaired: FxHashMap<NodeId, BoxId> = new_tail
+                    .into_iter()
+                    .chain(after)
+                    .filter_map(|id| Some((node_of(new, id)?, id)))
+                    .collect();
+                for id in old_tail.into_iter().chain(before) {
+                    if let Some(b) = node_of(old, id).and_then(|node| unpaired.remove(&node)) {
+                        pairs.push((id, b, parent));
+                    }
+                }
+            }
+        }
+        for index in (0..pairs.len()).rev() {
+            let (old_id, new_id, parent) = pairs[index];
+            if parent & CHANGED == 0 {
+                kept[old_id.index() as usize] = Some(new_id);
+            } else {
+                pairs[(parent & !CHANGED) as usize].2 |= CHANGED;
+            }
+        }
+        kept
+    }
+
+    #[test]
+    fn the_walk_keeps_what_the_pair_list_kept() {
+        let pages = [
+            ("<p>a</p><p>b</p><p>c</p>", "<p>a</p><p>b</p>"),
+            ("<p>a</p><p>b</p>", "<p>a</p><p>new</p><p>b</p>"),
+            ("<ul><li>one</li><li>two</li></ul>", "<ul><li>one</li></ul>"),
+            ("<div><b>a</b><b>b</b></div>", "<div><b>b</b></div>"),
+        ];
+        for (before, after) in pages {
+            let [old, new] = [before, after].map(|body| {
+                let mut doc = Document::from_html(&format!("<body>{body}</body>"));
+                doc.resolve_styles();
+                build_box_tree(&doc)
+            });
+            let kept = KeptBoxes::between(&old, &new);
+            assert_eq!(kept.0, between_reference(&old, &new), "{before} -> {after}");
+            for index in 0..old.boxes.len() as u32 {
+                let id = BoxId::from_index(index).expect("id");
+                assert_eq!(kept.new_id(id), kept.0[index as usize]);
+            }
+            assert_eq!(kept.iter().count(), kept.0.iter().flatten().count());
+        }
+    }
+}
