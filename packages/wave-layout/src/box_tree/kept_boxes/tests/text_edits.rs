@@ -73,7 +73,14 @@ impl Page {
         let different = boxes[0].iter().zip(&boxes[1]).find(|(a, b)| a != b);
         assert!(different.is_none(), "{label}: {different:#?}");
         assert_eq!(boxes[0].len(), boxes[1].len(), "{label}");
+        // Nothing in a freed block has a rect until someone reads it.
+        let freed = [freed_nodes(&self.engine), freed_nodes(&fresh)].concat();
+        let parent = |&node: &NodeId| self.doc.links(node).and_then(|links| links.parent);
         for node in self.select("body *") {
+            let mut around = std::iter::successors(parent(&node), parent);
+            if around.any(|node| freed.contains(&node)) {
+                continue;
+            }
             let rects = [&self.engine, &fresh].map(|engine| engine.client_rects(node));
             assert_eq!(rects[0], rects[1], "{label}: {node:?}");
             let bounds = [&self.engine, &fresh].map(|engine| engine.bounding_client_rect(node));

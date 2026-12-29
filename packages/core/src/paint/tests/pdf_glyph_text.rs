@@ -14,9 +14,9 @@ use crate::DomHandle;
 
 /// The glyph text of each glyph run, as the per-glyph text slices in draw order.
 #[derive(Default)]
-struct GlyphTexts {
+pub(super) struct GlyphTexts {
     pending: Option<Vec<String>>,
-    runs: Vec<(usize, Option<Vec<String>>)>,
+    pub(super) runs: Vec<(usize, Option<Vec<String>>)>,
     ranges: Vec<Vec<Range<usize>>>,
 }
 

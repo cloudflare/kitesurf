@@ -6,14 +6,14 @@
 
 #![cfg(test)]
 
-use std::ops::Range;
-
 use crate::paint::pdf::{
     plan_pages, record_doc_pdf_page, PageSize, PageSizes, PdfPageBuffer, PlannedPage,
 };
-use crate::paint::scene_decode::{decode, SceneVisitor};
+use crate::paint::scene_decode::decode;
 use crate::paint::scene_record::RecordingScene;
 use crate::DomHandle;
+
+use super::pdf_glyph_text::GlyphTexts;
 
 const PAGE: PageSize = PageSize {
     width: 816,
@@ -271,18 +271,6 @@ const FAR_SIZES: PageSizes = PageSizes {
     later: None,
 };
 
-/// Glyph text runs of one page's scene.
-#[derive(Default)]
-struct PdfText {
-    runs: Vec<String>,
-}
-
-impl SceneVisitor for PdfText {
-    fn on_glyph_text(&mut self, text: &str, _: &[Range<usize>]) {
-        self.runs.push(text.to_string());
-    }
-}
-
 /// The glyph text of each planned page, recorded as PDF page scenes.
 fn page_texts(dom: &DomHandle, pages: &[PlannedPage]) -> Vec<String> {
     let (mut fonts, mut images) = Default::default();
@@ -305,9 +293,10 @@ fn page_texts(dom: &DomHandle, pages: &[PlannedPage]) -> Vec<String> {
                 &mut Vec::new(),
                 buffer,
             );
-            let mut texts = PdfText::default();
+            let mut texts = GlyphTexts::default();
             decode(&out, &mut texts).unwrap();
-            texts.runs.concat()
+            let runs = texts.runs.into_iter();
+            runs.filter_map(|(_, text)| text).flatten().collect()
         })
         .collect()
 }
