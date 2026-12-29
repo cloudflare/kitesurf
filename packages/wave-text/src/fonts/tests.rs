@@ -1,9 +1,12 @@
+use super::decode::{decode_font_blob, validate_woff1_bounds, validate_woff2_bounds, MAX_FONT_BYTES};
+use super::glyph_geometry::{metrics_from_skrifa, sanitize_size};
+use super::match_score::{
+    font_style_match_score, stretch_match_score_range, style_match_score, weight_match_score,
+};
 use super::{
-    decode_font_blob, font_style_match_score, metrics_from_skrifa, sanitize_size,
-    stretch_match_score_range, style_match_score, validate_woff1_bounds, validate_woff2_bounds,
-    weight_match_score, Blob, FontError, FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
+    Blob, FontError, FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
     FontStyle::{Italic, Normal, Oblique},
-    GenericFamily, UnicodeRange, MAX_FONT_BYTES,
+    GenericFamily, UnicodeRange,
 };
 use skrifa::instance::{LocationRef, Size};
 use skrifa::metrics::Metrics;
