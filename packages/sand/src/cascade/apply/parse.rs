@@ -816,19 +816,23 @@ pub(super) fn parse_color_scheme(v: &str) -> Option<ColorSchemeValue> {
     let limits = StyleLimits::default();
     let mut names: Vec<String> = Vec::new();
     let mut bits = 0u8;
-    let (mut only, mut normal) = (false, false);
+    let (mut only, mut normal, mut trailing_only) = (false, false, false);
     with_tokens(trimmed, &limits, |tokens| {
         for token in tokens {
             match token.kind {
                 TokenKind::Whitespace | TokenKind::Eof => {}
                 TokenKind::Ident => {
+                    if trailing_only {
+                        return None;
+                    }
                     let raw = token.span.slice(trimmed);
                     let word = crate::syntax::unescape_css(raw);
                     if crate::ascii::eq_ci(&word, "only") {
-                        if only || !names.is_empty() {
+                        if only {
                             return None;
                         }
                         only = true;
+                        trailing_only = !names.is_empty();
                     } else if crate::ascii::eq_ci(&word, "normal") {
                         if normal || only || !names.is_empty() {
                             return None;
