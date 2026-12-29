@@ -354,31 +354,22 @@ pub(crate) fn parse_one_property(
     let end = start.saturating_add(at.decl_len as usize);
     let end = end.min(sheet.decls.len());
     let decls = sheet.decls.get(start..end)?;
-    let syntax = decls
-        .iter()
-        .rev()
-        .filter(|decl| {
-            !decl.important
-                && decl
-                    .name_span
-                    .slice(src)
-                    .trim()
-                    .eq_ignore_ascii_case("syntax")
-        })
-        .find_map(|decl| parse_syntax_value(decl.value_span.slice(src)))?;
-    let inherits = decls
-        .iter()
-        .rev()
-        .filter(|decl| {
-            !decl.important
-                && decl
-                    .name_span
-                    .slice(src)
-                    .trim()
-                    .eq_ignore_ascii_case("inherits")
-        })
-        .find_map(|decl| parse_inherits(decl.value_span.slice(src)))?;
-    let initial_value = match decls
+    let mut syntax = None;
+    let mut inherits = None;
+    for decl in decls.iter().rev() {
+        if decl.important {
+            continue;
+        }
+        let key = decl.name_span.slice(src).trim();
+        let value = decl.value_span.slice(src);
+        if syntax.is_none() && key.eq_ignore_ascii_case("syntax") {
+            syntax = parse_syntax_value(value);
+        } else if inherits.is_none() && key.eq_ignore_ascii_case("inherits") {
+            inherits = parse_inherits(value);
+        }
+    }
+    let (syntax, inherits) = (syntax?, inherits?);
+    let initial_value = decls
         .iter()
         .rev()
         .filter(|decl| {
@@ -389,11 +380,10 @@ pub(crate) fn parse_one_property(
                     .trim()
                     .eq_ignore_ascii_case("initial-value")
         })
-        .find_map(|decl| parse_initial_value(&syntax, decl.value_span.slice(src).trim(), limits))
-    {
-        Some(value) => Some(value),
-        None if matches!(syntax, PropertySyntax::Universal) => None,
-        None => return None,
+        .find_map(|decl| parse_initial_value(&syntax, decl.value_span.slice(src).trim(), limits));
+    let initial_value = match initial_value {
+        None if !matches!(syntax, PropertySyntax::Universal) => return None,
+        value => value,
     };
     let mut prefixed = String::with_capacity(name.len() + 2);
     prefixed.push_str("--");
