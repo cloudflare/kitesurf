@@ -395,12 +395,7 @@ impl LayoutCtx<'_> {
             let Some(child) = self.fragments.get(id).copied() else {
                 continue;
             };
-            // Columns without lines do not know the baseline of the last one until they are shaped.
-            let is_kept = matches!(
-                child.payload(),
-                FragmentPayload::Sticky(_) | FragmentPayload::Columns(_)
-            );
-            if child.is_float() || is_kept {
+            if child.is_float() || matches!(child.payload(), FragmentPayload::Sticky(_)) {
                 can_free = false;
                 break;
             }

@@ -1163,6 +1163,14 @@ pub(crate) struct EvictedLayout {
     pub(crate) lines_end: f32,
 }
 
+/// Where a line of a text without lines was, along the block axis of the text.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvictedLine {
+    pub(crate) start: f32,
+    pub(crate) end: f32,
+    pub(crate) baseline: f32,
+}
+
 /// What a block needs to lay its children out again after they were freed.
 #[derive(Clone, Debug)]
 pub(crate) struct FreedBlock {
@@ -1542,7 +1550,7 @@ pub struct FragmentTree {
     /// have any, so they are kept apart.
     partial_lines: FxHashMap<FragmentId, PartialLines>,
     /// Where the lines of text in columns that has none were, along its block axis.
-    pub(crate) evicted_lines: FxHashMap<FragmentId, Box<[(f32, f32)]>>,
+    pub(crate) evicted_lines: FxHashMap<FragmentId, Box<[EvictedLine]>>,
     /// The collapsed margins of boxes that collapse through, which many blocks have. Kept apart
     /// from `extras` so that the large cold record is only made for the rare rest.
     collapsed_margins: ChunkedMap<(MarginStrut, MarginStrut)>,
@@ -2182,7 +2190,7 @@ impl FragmentTree {
     }
 
     /// Keep where the lines of a text that has none were, along its block axis.
-    pub(crate) fn set_evicted_lines(&mut self, id: FragmentId, lines: Vec<(f32, f32)>) {
+    pub(crate) fn set_evicted_lines(&mut self, id: FragmentId, lines: Vec<EvictedLine>) {
         if !lines.is_empty() && self.evicted_layouts.contains_key(id) {
             self.evicted_lines.insert(id, lines.into());
         }

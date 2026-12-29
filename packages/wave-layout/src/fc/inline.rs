@@ -43,7 +43,7 @@ use crate::fc::block::{align_content_shift, cell_block_sizing, clear_flags, logi
 use crate::fc::align::{inline_start_side, PhysSide};
 use crate::fc::inline_block_baseline::inline_block_baseline;
 use crate::fc::{union_rect, LayoutCtx};
-use crate::fragment::{needs_stand_in, FragmentInit, FragmentPayload, LineBox, LineItem};
+use crate::fragment::{needs_stand_in, EvictedLine, FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::sort::sort_keyed;
 use crate::geometry::{ceil_to_layout_unit, Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_inline, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPct, LengthPctAuto, ListStyleType, OverflowMode, OverflowWrap, PositionKind, TextAlign, TextWrapStyle, VerticalAlign};
@@ -1940,7 +1940,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 let height = (plan.ascent + plan.descent).max(plan.height);
                 let rect = logical_rect(edges.logical.inline_start, block, 0.0, height, container, style.writing_mode, Direction::Ltr);
                 let (start, size) = if style.writing_mode.is_vertical() { (rect.x, rect.width) } else { (rect.y, rect.height) };
-                (start, start + size)
+                let baseline = start + block_baseline(style.writing_mode, plan.ascent, plan.descent);
+                EvictedLine { start, end: start + size, baseline }
             }).collect();
             ctx.fragments.set_evicted_lines(fragment, lines);
         }

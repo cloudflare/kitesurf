@@ -629,6 +629,11 @@ fn far_text_across_the_page_flow_keeps_its_size() {
         format!("<p>a <span style='display: inline-block'>{vertical}</span></p>"),
         format!("<div {columns}><span>{vertical}</span></div>"),
         format!("<div {columns}><span>narrow lorem ipsum wide wide</span></div>"),
+        format!(
+            "<p style='display: inline-block'>a</p><span style='display: inline-block'>\
+             <span style='display: block; columns: 3; width: 120px'>\
+             lorem lorem narrow wide ipsum dolor sit amet lorem</span></span> after"
+        ),
     ] {
         let body = format!("<div class='spacer'></div><section>{content}</section>");
         let mut page = Page::new(&body, true);

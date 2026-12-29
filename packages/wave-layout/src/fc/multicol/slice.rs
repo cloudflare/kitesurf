@@ -132,6 +132,8 @@ struct Cut {
 pub(super) struct Cuts {
     cuts: FxHashMap<FragmentId, Cut>,
     fresh: FxHashSet<FragmentId>,
+    /// The first piece of a cut text without lines, and how far its lines are moved in this one.
+    strips: FxHashMap<FragmentId, (FragmentId, f32)>,
 }
 
 impl Cuts {
@@ -739,12 +741,12 @@ fn visit_breaks(
             .map_or(&[][..], |lines| &lines[..])
     });
     let is_crosswise = mode.is_vertical() != axis.vertical;
-    let recorded = recorded.iter().map(|&(start, end)| {
+    let recorded = recorded.iter().map(|line| {
         // These lines run along the columns, so no cut goes between two of them.
         if is_crosswise {
             return (top, bottom);
         }
-        let (start, end) = (start + shift, end + shift);
+        let (start, end) = (line.start + shift, line.end + shift);
         let reversed = axis.vertical && axis.reversed;
         let line_top = top + if reversed { height - end } else { start };
         (line_top, line_top + end - start)
@@ -1460,6 +1462,38 @@ fn update_piece_baselines(
     }
 }
 
+/// Take the baselines of both pieces of a text without lines from where its lines were. Only the
+/// first piece of it knows that, so the others keep how far they are from there.
+fn cut_evicted_baselines(
+    tree: &mut FragmentTree,
+    made: &mut Cuts,
+    (top, bottom): (FragmentId, FragmentId),
+    cut: f32,
+    rest_at: f32,
+) {
+    let own_shift = tree.evicted_shift(top).unwrap_or_default().1;
+    let (strip, shift) = *made.strips.get(&top).unwrap_or(&(top, own_shift));
+    made.strips.insert(bottom, (strip, shift - rest_at));
+    let Some(lines) = tree.evicted_lines.get(&strip) else {
+        return;
+    };
+    let from = lines.partition_point(|line| line.start + shift < -EPS);
+    let to = lines.partition_point(|line| line.end + shift <= cut + EPS);
+    let ends = |range: std::ops::Range<usize>, shift: f32| {
+        let lines = lines.get(range)?;
+        let (first, last) = (lines.first()?, lines.last()?);
+        Some((first.baseline + shift, last.baseline + shift))
+    };
+    let of_top = ends(from..to, shift);
+    let of_bottom = ends(to..lines.len(), shift - rest_at);
+    for (id, baselines) in [(top, of_top), (bottom, of_bottom)] {
+        if let Some(piece) = tree.get_mut(id) {
+            piece.set_first_baseline(baselines.map(|(first, _)| first));
+            piece.set_last_baseline(baselines.map(|(_, last)| last));
+        }
+    }
+}
+
 /// Split `frag_id` where its column ends, returning the continuation fragment.
 pub(super) fn split_fragment(
     boxes: &BoxTree,
@@ -1752,9 +1786,13 @@ fn split_fragment_at(
     }
     tree.set_children(frag_id, &top_children);
     tree.set_children(bottom_id, &bottom_children);
-    if evicted.is_none() && fragment.last_baseline().is_some() {
-        update_piece_baselines(tree, frag_id, mode, axis);
-        update_piece_baselines(tree, bottom_id, mode, axis);
+    if fragment.last_baseline().is_some() {
+        if evicted.is_none() {
+            update_piece_baselines(tree, frag_id, mode, axis);
+            update_piece_baselines(tree, bottom_id, mode, axis);
+        } else if !axis.vertical && !mode.is_vertical() {
+            cut_evicted_baselines(tree, made, (frag_id, bottom_id), cut_local, rest_at);
+        }
     }
     Some(bottom_id)
 }

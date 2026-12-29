@@ -12,8 +12,9 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::{
-    follow, needs_stand_in, u32_len, Fragment, FragmentGlyph, FragmentInit, FragmentMark,
-    FragmentPayload, FragmentTree, LineBox, LineItem, SlotKind, PartialLines, NO_RARE,
+    follow, needs_stand_in, u32_len, EvictedLine, Fragment, FragmentGlyph, FragmentInit,
+    FragmentMark, FragmentPayload, FragmentTree, LineBox, LineItem, PartialLines, SlotKind,
+    NO_RARE,
 };
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
@@ -145,7 +146,7 @@ impl FragmentTree {
             let layout = self.evicted_layouts.get(id);
             let vertical = layout.is_some_and(|layout| layout.space.writing_mode.is_vertical());
             let shift = self.evicted_shift(id).unwrap_or_default();
-            let rows: Box<[(f32, f32)]> = lines
+            let rows: Box<[EvictedLine]> = lines
                 .iter()
                 .map(|line| {
                     let (at, size) = if vertical {
@@ -154,7 +155,11 @@ impl FragmentTree {
                         (line.rect.y, line.rect.height)
                     };
                     let start = at - if vertical { shift.0 } else { shift.1 };
-                    (start, start + size)
+                    EvictedLine {
+                        start,
+                        end: start + size,
+                        baseline: start + line.baseline,
+                    }
                 })
                 .collect();
             if !rows.is_empty() {
