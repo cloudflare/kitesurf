@@ -155,6 +155,9 @@ impl ChildIndex {
             }
             if frame.spans.len() >= INDEX_CHILD_THRESHOLD {
                 indexed.push((frame.id, ParentIndex::new(frame.spans)));
+            } else if !self.parents.is_empty() {
+                // The id can be that of a freed parent, whose children are not these.
+                self.parents.remove(&frame.id);
             }
         }
         self.parents.extend(indexed);
@@ -163,8 +166,8 @@ impl ChildIndex {
 }
 
 impl PlanStyleCache {
-    /// Index the subtrees in `stale` again and keep the rest. The index goes when `stale` is `None`
-    /// or a subtree now reaches past its own box, since the bands above it are then too small.
+    /// Index the subtrees in `stale` again, keep the rest and widen their ancestors' bands.
+    /// The index goes when `stale` is `None`.
     pub fn repair(
         &mut self,
         view: LayoutView,
@@ -197,9 +200,39 @@ impl PlanStyleCache {
             let Some(root) = Frame::new(&mut walk, piece, 0.0, is_transformed) else {
                 continue;
             };
-            let own_band = (root.top, root.bottom);
-            if index.add_subtree(&mut walk, root) != own_band {
-                return;
+            let band = index.add_subtree(&mut walk, root);
+            let mut child = piece;
+            let mut y = 0.0f32;
+            while let Some(parent) = view.parent(child) {
+                let parent_y = y - view.border_box(child).map_or(0.0, |Rounded(b)| b.y);
+                let span = (band.0 - parent_y, band.1 - parent_y);
+                if let Some(parent_index) = index.parents.get_mut(&parent) {
+                    let Some(k) = parent_index.spans.iter().position(|s| s.0 == child) else {
+                        return;
+                    };
+                    let slot = k as u32;
+                    let place = parent_index.unbounded.binary_search(&slot);
+                    if place.is_ok() {
+                        break;
+                    }
+                    if span.0.is_finite() && span.1.is_finite() {
+                        if parent_index.spans[k].1 <= span.0 && parent_index.spans[k].2 >= span.1 {
+                            break;
+                        }
+                        for s in &mut parent_index.spans[..=k] {
+                            s.1 = s.1.min(span.0);
+                        }
+                        for s in &mut parent_index.spans[k..] {
+                            s.2 = s.2.max(span.1);
+                        }
+                    } else if let Err(at) = place {
+                        let mut unbounded = parent_index.unbounded.to_vec();
+                        unbounded.insert(at, slot);
+                        parent_index.unbounded = unbounded.into_boxed_slice();
+                    }
+                }
+                child = parent;
+                y = parent_y;
             }
         }
         self.index = Some(index);

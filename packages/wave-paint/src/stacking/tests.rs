@@ -759,7 +759,7 @@ fn text_out_of_view_keeps_its_lines_when_a_shadow_reaches_view() {
 #[test]
 fn repair_matches_full_build_with_nested_and_repeated_stale_pieces() {
     use super::child_index::ChildIndex;
-    use super::PlanStyleCache;
+    use super::{build_stacking_plan_into, PlanStyleCache};
     use wave_layout::view::LayoutView;
     let mut tree = FragmentTree::new();
     let root = add(&mut tree, rect(0.0, 0.0, 500.0, 500.0));
@@ -784,9 +784,44 @@ fn repair_matches_full_build_with_nested_and_repeated_stale_pieces() {
     let stale = vec![outer, inner, leaf, added, outer];
     let view = LayoutView::for_paint(&tree);
     cache.repair(view, None, Some(stale));
-    let repaired = cache.index.take().expect("repaired index");
+    let repaired = cache.index.as_ref().expect("repaired index");
     let mut fresh_cache = PlanStyleCache::default();
     let view = LayoutView::for_paint(&tree);
     let fresh = ChildIndex::build(view, None, &mut fresh_cache);
     assert_eq!(repaired.parents, fresh.parents);
+    tree.set_ink_overflow(leaf, rect(0.0, -100.0, 100.0, 50.0));
+    let view = LayoutView::for_paint(&tree);
+    cache.repair(view, None, Some(vec![leaf]));
+    let clip = rect(0.0, -80.0, 200.0, 20.0);
+    let scroll = ScrollState::default();
+    let no_radii = |_: wave_layout::view::Piece| [CornerRadius::ZERO; 4];
+    let mut plan = StackingPlan::default();
+    let view = LayoutView::for_paint(&tree);
+    build_stacking_plan_into(
+        &mut plan,
+        view,
+        &scroll,
+        clip,
+        None,
+        &no_radii,
+        Some(&mut cache),
+    );
+    assert_eq!(cache.index_builds, 1, "repair rebuilt the index");
+    assert!(
+        ids(&plan).contains(&leaf),
+        "the ink reaching the view is painted"
+    );
+    let mut fresh_plan = StackingPlan::default();
+    let mut fresh_cache = PlanStyleCache::default();
+    let view = LayoutView::for_paint(&tree);
+    build_stacking_plan_into(
+        &mut fresh_plan,
+        view,
+        &scroll,
+        clip,
+        None,
+        &no_radii,
+        Some(&mut fresh_cache),
+    );
+    assert_eq!(ids(&plan), ids(&fresh_plan));
 }
