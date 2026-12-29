@@ -439,9 +439,19 @@ fn counter_token_parts(tok: &str) -> Option<(bool, Vec<String>)> {
     }
     let parts = parts
         .iter()
-        .map(|part| part.trim_ascii().to_owned())
+        .map(|part| without_symbolic(part.trim_ascii()))
         .collect();
     Some((multi, parts))
+}
+
+/// Drops the default `symbolic` type from a symbols() counter style.
+fn without_symbolic(part: &str) -> String {
+    strip_prefix_ci(part, "symbols(")
+        .and_then(|inner| strip_prefix_ci(inner.trim_ascii_start(), "symbolic"))
+        .map_or_else(
+            || part.to_owned(),
+            |rest| format!("symbols({}", rest.trim_ascii_start()),
+        )
 }
 
 fn write_counter_token(tok: &str, out: &mut String) -> bool {
