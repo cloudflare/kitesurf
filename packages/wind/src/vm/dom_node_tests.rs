@@ -4,7 +4,11 @@
 
 //! Tests for DOM node wrappers and ordinary-object semantics.
 
+use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
 use std::cell::Cell;
 use std::thread_local;
 
@@ -12,8 +16,9 @@ use crate::DefaultHost;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 use crate::host::HostHooks;
+use crate::module::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
 use crate::realm::Realm;
-use crate::value::{ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 use crate::vm::ic::{FastTarget, GETTER_SLOTS, getter_at, setter_at};
 
@@ -515,4 +520,226 @@ fn native_setter_preserves_error_stack_and_fuel() {
         .expect_err("fuel exhaustion");
     assert_eq!(error.message.as_str(), crate::vm::FUEL_EXHAUSTED_MESSAGE);
     assert!(realm.vm.is_terminated());
+}
+
+#[derive(Default)]
+struct DomHost {
+    preserve: Vec<Value>,
+    swept: Vec<u64>,
+}
+
+impl HostHooks<Vm> for DomHost {
+    fn visit_roots(&mut self, _vm: &Vm, visit: &mut dyn FnMut(Value)) {
+        for &value in &self.preserve {
+            visit(value);
+        }
+    }
+
+    fn on_dom_node_swept(&mut self, payload: u64) {
+        self.swept.push(payload);
+    }
+}
+
+#[test]
+fn dom_node_wrapper_survives_gc_through_visit_roots() {
+    let mut realm = Realm::new().expect("realm");
+    let proto = realm.vm.intrinsics.object_proto;
+    let id = realm.vm.alloc_dom_node(0xD0, proto);
+    let mut host = DomHost {
+        preserve: vec![Value::from_object(id)],
+        ..DomHost::default()
+    };
+    realm.vm.collect_young(&mut host);
+    assert!(realm.vm.heap.is_live(id));
+    assert!(host.swept.is_empty());
+    realm.vm.collect_garbage(&mut host);
+    assert!(realm.vm.heap.is_live(id));
+    assert!(host.swept.is_empty());
+    host.preserve.clear();
+    realm.vm.collect_garbage(&mut host);
+    assert!(!realm.vm.heap.is_live(id));
+    assert_eq!(host.swept, [0xD0]);
+}
+
+#[test]
+fn unpreserved_dom_nodes_are_swept_on_young_and_full_gc() {
+    let mut realm = Realm::new().expect("realm");
+    let proto = realm.vm.intrinsics.object_proto;
+    let young = realm.vm.alloc_dom_node(0x101, proto);
+    let mut host = DomHost::default();
+    realm.vm.collect_young(&mut host);
+    assert!(!realm.vm.heap.is_live(young));
+    assert_eq!(host.swept, [0x101]);
+
+    let full = realm.vm.alloc_dom_node(0x202, proto);
+    let atom = realm.vm.atoms.intern("expando");
+    let host_ref = &mut DefaultHost;
+    realm.vm.with_root(Value::from_object(full), |vm| {
+        crate::vm::property::set_property(
+            vm,
+            host_ref,
+            Value::from_object(full),
+            atom,
+            Value::from_i32(7),
+            false,
+        )
+        .expect("expando");
+    });
+    assert!(realm.vm.heap.dom_node_has_expandos(full));
+    host.swept.clear();
+    realm.vm.collect_garbage(&mut host);
+    assert!(!realm.vm.heap.is_live(full));
+    assert_eq!(host.swept, [0x202]);
+}
+
+#[test]
+fn dom_node_old_wrapper_keeps_young_expando_via_visit_roots() {
+    let mut realm = Realm::new().expect("realm");
+    let proto = realm.vm.intrinsics.object_proto;
+    let node = realm.vm.alloc_dom_node(0x303, proto);
+    let mut host = DomHost {
+        preserve: vec![Value::from_object(node)],
+        ..DomHost::default()
+    };
+    realm.vm.collect_young(&mut host);
+    let child_atom = realm.vm.atoms.intern("child");
+    let tag_atom = realm.vm.atoms.intern("tag");
+    let child_id = realm.vm.with_rooted([Value::from_object(node)], |vm| {
+        let child = vm.alloc_plain_object(SlabClass::Class3, ShapeId::EMPTY);
+        let child_id = child.as_object().expect("child object");
+        let base = vm.enter_roots();
+        vm.root_temp(child);
+        let host = &mut DefaultHost;
+        crate::vm::property::set_property(vm, host, child, tag_atom, Value::from_i32(42), false)
+            .expect("tag");
+        crate::vm::property::set_property(
+            vm,
+            host,
+            Value::from_object(node),
+            child_atom,
+            child,
+            false,
+        )
+        .expect("child");
+        vm.exit_roots(base);
+        child_id
+    });
+    let read_tag = |vm: &mut Vm| {
+        let host = &mut DefaultHost;
+        let child = crate::vm::get_property(vm, host, Value::from_object(node), child_atom)
+            .expect("child read");
+        assert_eq!(child.as_object(), Some(child_id));
+        let tag = crate::vm::get_property(vm, host, child, tag_atom).expect("tag read");
+        assert_eq!(tag.as_i32(), Some(42));
+    };
+    realm.vm.collect_young(&mut host);
+    assert!(realm.vm.heap.is_live(node));
+    assert!(realm.vm.heap.is_live(child_id));
+    assert!(host.swept.is_empty());
+    read_tag(&mut realm.vm);
+    realm.vm.collect_garbage(&mut host);
+    assert!(realm.vm.heap.is_live(node));
+    assert!(realm.vm.heap.is_live(child_id));
+    assert!(host.swept.is_empty());
+    read_tag(&mut realm.vm);
+    host.preserve.clear();
+    realm.vm.collect_garbage(&mut host);
+    assert!(!realm.vm.heap.is_live(node));
+    assert!(!realm.vm.heap.is_live(child_id));
+    assert_eq!(host.swept, [0x303]);
+}
+
+type SharedState = Rc<RefCell<(Vec<Value>, Vec<u64>)>>;
+
+thread_local! {
+    static MODULE_SHARED: RefCell<Option<SharedState>> = const { RefCell::new(None) };
+    static MODULE_NODES: Cell<(Option<ObjectId>, Option<ObjectId>)> =
+        const { Cell::new((None, None)) };
+}
+
+struct SharedDomHost {
+    shared: SharedState,
+}
+
+impl HostHooks<Vm> for SharedDomHost {
+    fn visit_roots(&mut self, _vm: &Vm, visit: &mut dyn FnMut(Value)) {
+        for &value in &self.shared.borrow().0 {
+            visit(value);
+        }
+    }
+
+    fn on_dom_node_swept(&mut self, payload: u64) {
+        self.shared.borrow_mut().1.push(payload);
+    }
+}
+
+fn module_run_gc_check(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let proto = vm.intrinsics.object_proto;
+    let kept = vm.alloc_dom_node(0x501, proto);
+    let shared = MODULE_SHARED
+        .with(|cell| cell.borrow().clone())
+        .expect("shared state");
+    shared.borrow_mut().0.push(Value::from_object(kept));
+    let dead = vm.with_root(Value::from_object(kept), |vm| {
+        vm.alloc_dom_node(0x502, proto)
+    });
+    MODULE_NODES.with(|cell| cell.set((Some(kept), Some(dead))));
+    vm.collect_garbage(host);
+    Ok(Value::UNDEFINED)
+}
+
+struct SingleModuleLoader;
+
+impl ModuleSourceLoader for SingleModuleLoader {
+    fn resolve_specifier(
+        &mut self,
+        specifier: &str,
+        _referrer: Option<&str>,
+        _mod_type: Option<&str>,
+    ) -> Result<String, JsError> {
+        Ok(String::from(specifier))
+    }
+
+    fn load_source(&mut self, url: &str, _mod_type: Option<&str>) -> Result<ModuleSource, JsError> {
+        assert_eq!(url, "entry.js");
+        Ok(ModuleSource::Source(String::from("runGcCheck();")))
+    }
+}
+
+#[test]
+fn module_eval_forwards_visit_roots_and_on_dom_node_swept() {
+    let shared: SharedState = Rc::new(RefCell::new((Vec::new(), Vec::new())));
+    MODULE_SHARED.with(|cell| *cell.borrow_mut() = Some(shared.clone()));
+    MODULE_NODES.with(|cell| cell.set((None, None)));
+    let mut host = SharedDomHost {
+        shared: shared.clone(),
+    };
+    let mut realm = Realm::new().expect("realm");
+    let atom = realm.vm.atoms.intern("runGcCheck");
+    let func = realm.vm.register_native(atom, module_run_gc_check);
+    realm.vm.declare_global(atom, func, true);
+    let mut loader = SingleModuleLoader;
+    let intrinsics = realm.intrinsics;
+    let mut runtime = ModuleRuntime::new();
+    runtime
+        .load_and_evaluate_vm_with_host(
+            &mut realm.vm,
+            intrinsics,
+            &mut loader,
+            &mut host,
+            "entry.js",
+        )
+        .expect("module eval");
+    let (kept, dead) = MODULE_NODES.with(|cell| cell.get());
+    let kept = kept.expect("kept node");
+    let dead = dead.expect("dead node");
+    assert!(realm.vm.heap.is_live(kept));
+    assert!(!realm.vm.heap.is_live(dead));
+    assert_eq!(shared.borrow().1, vec![0x502]);
+    MODULE_SHARED.with(|cell| *cell.borrow_mut() = None);
 }

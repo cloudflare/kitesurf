@@ -773,7 +773,9 @@ impl Vm {
         let mut header = ObjHeader::new(ObjectKind::DomNode);
         header.payload = payload;
         header.proto = proto;
-        self.rooted_alloc_object(SlabClass::Class0, header)
+        let id = self.rooted_alloc_object(SlabClass::Class0, header);
+        self.heap.external.add_dom_node();
+        id
     }
 
     /// Returns the opaque embedder payload of `id` when it is a `DomNode`.

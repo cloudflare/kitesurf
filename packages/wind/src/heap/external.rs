@@ -43,6 +43,7 @@ pub(crate) struct ExternalBinary {
     bytes: usize,
     buffer_bytes: usize,
     wrappers: usize,
+    dom_nodes: usize,
     code: usize,
     /// Texts in `code` that the table of chunks has not been told of yet.
     /// A collection of the heap alone cannot reach that table.
@@ -76,6 +77,22 @@ impl ExternalBinary {
 
     pub(crate) fn remove_wrapper(&mut self) {
         self.wrappers = self.wrappers.saturating_sub(1);
+    }
+
+    pub(crate) fn dom_nodes(&self) -> usize {
+        self.dom_nodes
+    }
+
+    pub(crate) fn has_dom_nodes(&self) -> bool {
+        self.dom_nodes > 0
+    }
+
+    pub(crate) fn add_dom_node(&mut self) {
+        self.dom_nodes += 1;
+    }
+
+    pub(crate) fn remove_dom_node(&mut self) {
+        self.dom_nodes = self.dom_nodes.saturating_sub(1);
     }
 
     pub(super) fn trim(&mut self) {

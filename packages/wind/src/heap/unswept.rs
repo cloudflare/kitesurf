@@ -107,6 +107,7 @@ impl Heap {
             || self.object_count() < MIN_OBJECTS
             || bytes_before < MIN_LIVE_BYTES
             || self.external.has_host_objects()
+            || self.external.has_dom_nodes()
         {
             return false;
         }

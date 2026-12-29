@@ -119,7 +119,9 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         host_buffer_write(vm: &mut Vm, h: HostHandle, offset: u32, src: &[u8]) -> bool;
         host_buffer_op(vm: &mut Vm, h: HostHandle, view: Option<BufferViewSpec>, method: &str, args: &[Value]) -> Option<Res<Value>>;
         before_gc(vm: &mut Vm) -> ();
+        visit_roots(vm: &Vm, visit: &mut dyn FnMut(Value)) -> ();
         on_host_object_swept(h: HostHandle) -> ();
+        on_dom_node_swept(payload: u64) -> ();
         on_external_object_swept(h: HostHandle) -> ();
         on_promise_rejection(vm: &mut Vm, promise: crate::value::ObjectId, op: RejectionOp) -> ();
     }

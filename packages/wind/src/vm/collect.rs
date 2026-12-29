@@ -226,6 +226,7 @@ impl Vm {
             heap: &self.heap,
         };
         self.visit_data_roots(&mut |value| sink.add(value));
+        host.visit_roots(&*self, &mut |value| sink.add(value));
         self.chunks
             .visit_new_constants(&mut |value| sink.add(value));
         #[cfg(test)]

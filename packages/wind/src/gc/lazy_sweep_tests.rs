@@ -189,6 +189,42 @@ fn host_wrappers_fall_back_to_eager_sweep_even_on_large_heaps() {
     assert!(heap.miscounted().is_empty());
 }
 
+struct RecordingDomHost(Vec<u64>);
+
+impl HostHooks<()> for RecordingDomHost {
+    fn on_dom_node_swept(&mut self, payload: u64) {
+        self.0.push(payload);
+    }
+}
+
+#[test]
+fn dom_nodes_fall_back_to_eager_sweep_even_on_large_heaps() {
+    let mut heap = Heap::new();
+    waste_objects(&mut heap, 190_000);
+    let mut header = ObjHeader::new(ObjectKind::DomNode);
+    header.payload = 42;
+    heap.alloc_object(SlabClass::Class0, header);
+    heap.external.add_dom_node();
+    let mut host = RecordingDomHost(Vec::new());
+    collect_due(&mut heap, &[], &mut host);
+    assert!(heap.unswept.is_none());
+    assert_eq!(host.0, vec![42]);
+    assert!(!heap.external.has_dom_nodes());
+    assert!(heap.miscounted().is_empty());
+
+    let mut uncounted = ObjHeader::new(ObjectKind::DomNode);
+    uncounted.payload = 43;
+    let id = heap.alloc_object(SlabClass::Class0, uncounted);
+    heap.roots.push(Value::from_object(id));
+    let miscounted = heap.miscounted();
+    assert!(
+        miscounted
+            .iter()
+            .any(|&(name, counted, live)| name == "dom_nodes" && counted == 0 && live == 1),
+        "{miscounted:?}"
+    );
+}
+
 #[test]
 fn lazy_sweep_invalidates_own_keys_and_split_cache_and_frees_shared_elements_once() {
     let mut engine = Engine::new().expect("engine");
