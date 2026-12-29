@@ -1036,6 +1036,7 @@ struct ComputedStyleSlot {
 }
 
 const STYLE_SLOTS: usize = 64;
+const REPEAT_SLOTS: usize = 64;
 
 /// The prepared contents of a box tree. Style ids in them hold for as long as it does.
 pub(crate) struct PreparedInlines {
@@ -1044,6 +1045,9 @@ pub(crate) struct PreparedInlines {
     /// Style ids by the address of the computed style, cleared at every pass boundary because a
     /// restyle can free a style and give its address to another one.
     computed_styles: [ComputedStyleSlot; STYLE_SLOTS],
+    /// Whether a box can repeat, by box, cleared at every pass boundary because the box tree
+    /// and its styles can change between passes.
+    repeat_slots: [(Option<BoxId>, bool); REPEAT_SLOTS],
 }
 
 impl Default for PreparedInlines {
@@ -1052,6 +1056,7 @@ impl Default for PreparedInlines {
             kept: Store::default(),
             recent: Store::default(),
             computed_styles: [ComputedStyleSlot::default(); STYLE_SLOTS],
+            repeat_slots: [(None, false); REPEAT_SLOTS],
         }
     }
 }
@@ -1071,6 +1076,7 @@ impl std::fmt::Debug for PreparedInlines {
 impl PreparedInlines {
     pub(crate) fn begin_pass(&mut self) {
         self.computed_styles = [ComputedStyleSlot::default(); STYLE_SLOTS];
+        self.repeat_slots = [(None, false); REPEAT_SLOTS];
     }
 
     pub(crate) fn computed_style(&self, key: usize) -> Option<StyleId> {
@@ -1173,7 +1179,7 @@ pub(super) fn prepare(
     // The first line gets its style from sources that every pass collects again.
     let can_outlive_pass = !ctx.first_line_sources.contains_key(&root);
     // Only boxes that a flex, grid, table or shrink-to-fit context can ask again keep content.
-    if can_outlive_pass && !may_repeat(ctx, root) {
+    if can_outlive_pass && !may_repeat(ctx.boxes, ctx.doc, root, &mut ctx.cache.prepared) {
         return;
     }
     // Ruby overhang reads the raw items after a restore; nothing else does.
@@ -1267,52 +1273,75 @@ pub(super) fn prepare(
 }
 
 /// Whether a box can be measured or laid out again in this pass: a flex, grid, table,
-/// shrink-to-fit or multi-column ancestor, or a shrink-to-fit box of its own.
-fn may_repeat(ctx: &LayoutCtx<'_>, root: BoxId) -> bool {
-    let boxes = ctx.boxes;
-    let doc = ctx.doc;
+/// shrink-to-fit or multi-column ancestor, or a shrink-to-fit box of its own. Answers are
+/// kept by box for the pass, so a paragraph pays for the walk up its ancestors once.
+fn may_repeat(
+    boxes: &BoxTree,
+    doc: Option<&wave_dom::Document>,
+    root: BoxId,
+    cache: &mut PreparedInlines,
+) -> bool {
     let mut current = Some(root);
-    while let Some(id) = current {
+    let mut walked = [None; 16];
+    let mut count = 0usize;
+    let answer = loop {
+        let Some(id) = current else { break false };
+        let slot = cache.repeat_slots[id.index() as usize & (REPEAT_SLOTS - 1)];
+        if let (Some(cached), repeat) = slot {
+            if cached == id {
+                break repeat;
+            }
+        }
         let Some(node) = boxes.get(id) else {
-            return false;
+            break false;
         };
-        let style = boxes.style_by_id(node.style_id);
-        let is_button = node.node_id.is_some_and(|n| {
-            doc.is_some_and(|d| {
-                d.element(n)
-                    .is_some_and(|el| el.ns().is_html() && &**d.tag_name(el) == "button")
-            })
-        });
-        if is_button
-            || matches!(
-                node.kind,
-                BoxKind::InlineBlock
-                    | BoxKind::Flex
-                    | BoxKind::Grid
-                    | BoxKind::Table
-                    | BoxKind::AnonymousTableWrapper
-                    | BoxKind::TableRowGroup
-                    | BoxKind::TableHeaderGroup
-                    | BoxKind::TableFooterGroup
-                    | BoxKind::TableRow
-                    | BoxKind::TableCell
-                    | BoxKind::TableCaption
-                    | BoxKind::Ruby
-            )
-            || style.float != FloatSide::None
-            || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
-            || style.width.is_intrinsic_size()
-            || style.height.is_intrinsic_size()
-            || style.width.is_auto_basis_calc()
-            || style.height.is_auto_basis_calc()
-            || style.column_count() > 0
-            || style.column_width().is_some()
-        {
-            return true;
+        if let Some(slot) = walked.get_mut(count) {
+            *slot = Some(id);
+            count += 1;
+        }
+        if repeats_itself(boxes, doc, node) {
+            break true;
         }
         current = node.parent;
+    };
+    for id in walked.iter().take(count).flatten() {
+        cache.repeat_slots[id.index() as usize & (REPEAT_SLOTS - 1)] = (Some(*id), answer);
     }
-    false
+    answer
+}
+
+fn repeats_itself(boxes: &BoxTree, doc: Option<&wave_dom::Document>, node: &BoxNode) -> bool {
+    let style = boxes.style_by_id(node.style_id);
+    let is_button = node.node_id.is_some_and(|n| {
+        doc.is_some_and(|d| {
+            d.element(n)
+                .is_some_and(|el| el.ns().is_html() && &**d.tag_name(el) == "button")
+        })
+    });
+    is_button
+        || matches!(
+            node.kind,
+            BoxKind::InlineBlock
+                | BoxKind::Flex
+                | BoxKind::Grid
+                | BoxKind::Table
+                | BoxKind::AnonymousTableWrapper
+                | BoxKind::TableRowGroup
+                | BoxKind::TableHeaderGroup
+                | BoxKind::TableFooterGroup
+                | BoxKind::TableRow
+                | BoxKind::TableCell
+                | BoxKind::TableCaption
+                | BoxKind::Ruby
+        )
+        || style.float != FloatSide::None
+        || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+        || style.width.is_intrinsic_size()
+        || style.height.is_intrinsic_size()
+        || style.width.is_auto_basis_calc()
+        || style.height.is_auto_basis_calc()
+        || style.column_count() > 0
+        || style.column_width().is_some()
 }
 
 fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {

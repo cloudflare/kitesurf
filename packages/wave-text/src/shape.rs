@@ -239,6 +239,34 @@ struct AsciiSlot {
     table: Option<AsciiTable>,
 }
 
+/// The inputs and result of the last ASCII table lookup: the face, its variation inputs, and
+/// the table slot they resolved to.
+#[derive(Clone, Copy)]
+struct AsciiHot {
+    font_id: u32,
+    font_generation: u32,
+    face_index: u32,
+    weight_bits: u32,
+    size_bits: u32,
+    optical_size: bool,
+    key: AsciiKey,
+    font_key: FontKey,
+    units: u16,
+    slot: usize,
+}
+
+impl AsciiHot {
+    #[inline]
+    fn matches(&self, params: &ShapeRunParams<'_>) -> bool {
+        self.font_id == params.font_id
+            && self.font_generation == params.font_generation
+            && self.face_index == params.face_index
+            && self.weight_bits == params.options.weight.to_bits()
+            && self.size_bits == params.font_size_px.to_bits()
+            && self.optical_size == params.options.optical_size
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PairKey {
     font_id: u32,
@@ -288,6 +316,42 @@ impl WordShapeEntry {
 #[inline]
 fn has_font_data(params: &ShapeRunParams<'_>) -> bool {
     !params.font_bytes.is_empty() || params.font_blob.is_some()
+}
+
+/// Whether `features` equals `ShapeFeatures::default()`, without building one to compare.
+#[inline]
+fn features_are_default(features: &ShapeFeatures) -> bool {
+    features.caps == CapsMode::Normal
+        && !features.small_caps
+        && !features.unicase_small_caps
+        && !features.synthetic_caps
+        && features.extra_features.is_empty()
+        && features.language.is_none()
+}
+
+/// Whether every byte is printable ASCII (`0x20..=0x7E`), eight bytes at a time.
+#[inline]
+fn ascii_printable(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        if word & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+        let low = word & 0x6060_6060_6060_6060;
+        if low.wrapping_sub(0x0101_0101_0101_0101) & !low & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+        let del = word ^ 0x7F7F_7F7F_7F7F_7F7F;
+        if del.wrapping_sub(0x0101_0101_0101_0101) & !del & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+    }
+    rest.iter()
+        .all(|&byte| (ASCII_MIN..=ASCII_MAX).contains(&byte))
 }
 
 #[inline]
@@ -593,12 +657,16 @@ pub struct Shaper {
     base_axes: Option<((u32, u32, u32), bool, bool, bool)>,
     font_cache: FxHashMap<FontKey, Font>,
     last_font: Option<(FontKey, u16)>,
+    /// The face and table of the last ASCII run, so the next run of it skips the lookups.
+    ascii_last: Option<AsciiHot>,
     plan_cache: FxHashMap<PlanKey, ShapePlan>,
     pair_cache: FxHashMap<PairKey, bool>,
     ascii_tables: Vec<AsciiSlot>,
     ascii_last_slot: usize,
     #[cfg(test)]
     ascii_disabled: bool,
+    #[cfg(test)]
+    ascii_slow_lookups: u64,
     ascii_hits: u64,
     context_text: String,
     context_runs: u64,
@@ -635,12 +703,15 @@ impl Shaper {
             base_axes: None,
             font_cache: FxHashMap::default(),
             last_font: None,
+            ascii_last: None,
             plan_cache: FxHashMap::default(),
             pair_cache: FxHashMap::default(),
             ascii_tables: Vec::new(),
             ascii_last_slot: 0,
             #[cfg(test)]
             ascii_disabled: false,
+            #[cfg(test)]
+            ascii_slow_lookups: 0,
             ascii_hits: 0,
             context_text: String::new(),
             context_runs: 0,
@@ -1218,6 +1289,7 @@ impl Shaper {
         self.plan_cache.clear();
         self.font_cache.clear();
         self.last_font = None;
+        self.ascii_last = None;
         self.base_font_cache.clear();
         self.base_axes = None;
         self.buffer = Buffer::new();
@@ -1307,6 +1379,7 @@ impl Shaper {
                 self.base_axes = None;
                 self.font_cache.clear();
                 self.last_font = None;
+                self.ascii_last = None;
             }
             let source: harfrust::font::Source = match params.font_blob {
                 Some(blob) => {
@@ -1389,19 +1462,23 @@ impl Shaper {
                 return Some((font_key, units));
             }
         }
-        if !self.font_cache.contains_key(&font_key) {
-            if self.font_cache.len() >= 16 {
-                self.font_cache.clear();
-                self.last_font = None;
-            }
-            let base = self
-                .base_font_cache
-                .get(&base_key)
-                .and_then(|entry| entry.font.as_ref())?;
-            let instance = apply_variations(base, params, has_wght, has_opsz);
-            self.font_cache.insert(font_key, instance);
+        if let Some(font) = self.font_cache.get(&font_key) {
+            let units = font.units_per_em();
+            self.last_font = Some((font_key, units));
+            return Some((font_key, units));
         }
-        let units = self.font_cache.get(&font_key).map_or(0, Font::units_per_em);
+        if self.font_cache.len() >= 16 {
+            self.font_cache.clear();
+            self.last_font = None;
+            self.ascii_last = None;
+        }
+        let base = self
+            .base_font_cache
+            .get(&base_key)
+            .and_then(|entry| entry.font.as_ref())?;
+        let instance = apply_variations(base, params, has_wght, has_opsz);
+        let units = instance.units_per_em();
+        self.font_cache.insert(font_key, instance);
         self.last_font = Some((font_key, units));
         Some((font_key, units))
     }
@@ -1483,16 +1560,12 @@ impl Shaper {
         if params.is_rtl
             || params.is_vertical
             || !params.options.kerning
-            || *features != ShapeFeatures::default()
+            || !features_are_default(features)
             || !has_font_data(params)
         {
             return false;
         }
-        let bytes = params.text.as_bytes();
-        !bytes.is_empty()
-            && bytes
-                .iter()
-                .all(|&byte| byte >= ASCII_MIN && byte <= ASCII_MAX)
+        ascii_printable(params.text.as_bytes())
     }
 
     #[inline]
@@ -1557,11 +1630,43 @@ impl Shaper {
         if !Self::ascii_eligible(params, features) {
             return None;
         }
+        if let Some(hot) = self.ascii_last {
+            if hot.matches(params) {
+                if self
+                    .ascii_tables
+                    .get(hot.slot)
+                    .is_some_and(|slot| slot.key == hot.key)
+                {
+                    return Some((hot.slot, hot.units, hot.font_key));
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            self.ascii_slow_lookups = self.ascii_slow_lookups.saturating_add(1);
+        }
         let (font_key, units_per_em) = self.font_instance(params)?;
         if units_per_em == 0 {
             return None;
         }
         let slot = self.ascii_table_slot(params, font_key)?;
+        self.ascii_last = Some(AsciiHot {
+            font_id: params.font_id,
+            font_generation: params.font_generation,
+            face_index: params.face_index,
+            weight_bits: params.options.weight.to_bits(),
+            size_bits: params.font_size_px.to_bits(),
+            optical_size: params.options.optical_size,
+            key: AsciiKey {
+                font_id: params.font_id,
+                font_generation: params.font_generation,
+                face_index: params.face_index,
+                variation: font_key.3,
+            },
+            font_key,
+            units: units_per_em,
+            slot,
+        });
         Some((slot, units_per_em, font_key))
     }
 
@@ -4008,6 +4113,75 @@ mod tests {
             assert_eq!(got.0.to_bits(), want.0.to_bits(), "{text} total");
             assert_eq!(got.1.to_bits(), want.1.to_bits(), "{text} trailing");
         }
+    }
+
+    #[test]
+    fn ascii_hot_lookup_matches_reference_across_text_and_styles() {
+        let bytes = real_font_bytes("NotoSans.ttf");
+        let cases = [
+            ("plain ASCII", 0.0, 0.0, false),
+            ("caf\u{e9}", 0.0, 0.0, false),
+            ("a\tb", 0.0, 0.0, false),
+            ("spaced", 0.5, 1.25, false),
+            ("soft\u{00AD}hyphen", 0.0, 0.0, false),
+            ("\u{05E9}\u{05DC}\u{05D5}\u{05DD}", 0.0, 0.0, false),
+            ("rtl", 0.0, 0.0, true),
+        ];
+        let mut fast = Shaper::new();
+        let mut reference = Shaper::new();
+        reference.ascii_disabled = true;
+        for (text, letter, word, rtl) in cases {
+            let mut p = params(text);
+            p.font_id = 7;
+            p.font_bytes = &bytes;
+            p.font_size_px = 16.0;
+            p.letter_spacing = letter;
+            p.word_spacing = word;
+            p.is_rtl = rtl;
+            let got = shape_one(&mut fast, p);
+            let want = shape_one(&mut reference, p);
+            assert_buffer_bit_equal(&got, &want, text);
+        }
+        // Two styles in one word, then back to the first: each style looks its face up once.
+        let mut a = params("word");
+        a.font_id = 7;
+        a.font_bytes = &bytes;
+        a.font_size_px = 16.0;
+        let mut b = a;
+        b.font_size_px = 23.5;
+        b.options.weight = 700.0;
+        for style in [a, b, a, b] {
+            let got = shape_one(&mut fast, style);
+            let want = shape_one(&mut reference, style);
+            assert_buffer_bit_equal(&got, &want, "word");
+        }
+    }
+
+    #[test]
+    fn ascii_repeats_skip_the_font_lookup() {
+        let bytes = real_font_bytes("NotoSans.ttf");
+        let mut shaper = Shaper::new();
+        let mut p = params("hello");
+        p.font_id = 7;
+        p.font_bytes = &bytes;
+        p.font_size_px = 16.0;
+        let _ = shape_one(&mut shaper, p);
+        let (slow, hits) = (shaper.ascii_slow_lookups, shaper.ascii_hits);
+        for _ in 0..10 {
+            let _ = shape_one(&mut shaper, p);
+        }
+        assert_eq!(shaper.ascii_slow_lookups, slow, "repeats reuse the table");
+        assert_eq!(shaper.ascii_hits, hits + 10);
+        let mut other = p;
+        other.font_size_px = 23.5;
+        let _ = shape_one(&mut shaper, other);
+        assert_eq!(
+            shaper.ascii_slow_lookups,
+            slow + 1,
+            "a new style looks up once"
+        );
+        let _ = shape_one(&mut shaper, other);
+        assert_eq!(shaper.ascii_slow_lookups, slow + 1);
     }
 
     #[test]
