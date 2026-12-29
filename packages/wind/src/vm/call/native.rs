@@ -564,6 +564,9 @@ fn get_prototype_of_shortcut(vm: &Vm, first: Value) -> Value {
     let Some(id) = first.as_object() else {
         return Value::EMPTY;
     };
+    if vm.global_object == Some(id) {
+        return Value::EMPTY;
+    }
     let Some((word0, _, word3)) = vm.heap.array_header_words(id) else {
         return Value::EMPTY;
     };

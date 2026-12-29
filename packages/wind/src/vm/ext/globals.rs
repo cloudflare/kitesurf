@@ -12,7 +12,6 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{Opcode, decode_a, decode_bx, decode_op};
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
-use crate::module::namespace::is_module_slot;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -120,7 +119,6 @@ fn store(vm: &mut Vm, atom: Atom, slot: u16, value: Value) -> bool {
     if vm.set_global_at(slot, value) {
         return true;
     }
-    let bare = direct_eval::is_lexical_global(vm, atom)
-        || vm.atoms.resolve(atom).is_some_and(is_module_slot);
+    let bare = direct_eval::is_lexical_global(vm, atom) || vm.is_module_slot_atom(atom);
     vm.locate_global(slot, bare) && vm.set_global_at(slot, value)
 }

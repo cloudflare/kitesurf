@@ -632,9 +632,17 @@ fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> 
 fn view_dictionary(vm: &mut Vm, cells: *mut u64, atom: Atom, id: ObjectId) -> Value {
     let base = view_cell_base(id);
     // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
-    // only trailing free pages), and no `cells` reallocation runs before these two loads.
-    let (word0, word1) = unsafe { (*cells.add(base as usize), *cells.add(base as usize + 1)) };
-    if word0 as u32 != ShapeId::DICT.0 {
+    // only trailing free pages), and no `cells` reallocation runs before these three loads.
+    let (word0, word1, word3) = unsafe {
+        (
+            *cells.add(base as usize),
+            *cells.add(base as usize + 1),
+            *cells.add(base as usize + 3),
+        )
+    };
+    if word0 as u32 != ShapeId::DICT.0
+        || !super::prop_policy::dict_cache_allows(((word3 >> 16) & 0xFF) as u8)
+    {
         return Value::EMPTY;
     }
     let Some(dict) = vm.heap.dicts.get_raw((word1 >> 32) as u32) else {
@@ -690,7 +698,14 @@ fn view_proto_get(
     unsafe_code,
     reason = "indexes verifier-bounded PIC table through raw pics pointer"
 )]
-fn view_pic_get(view: RawView, vm: &mut Vm, atom: Atom, table_index: u32, id: ObjectId) -> Value {
+fn view_pic_get(
+    view: RawView,
+    vm: &mut Vm,
+    atom: Atom,
+    table_index: u32,
+    recv: Value,
+    id: ObjectId,
+) -> Value {
     let shape = header_word(view.cells, id, 0) as u32;
     let start_idx = 'scan: {
         // SAFETY: `table_index < pics.len()` per `verify_chunk` and `alloc_pic`; the active
@@ -724,7 +739,7 @@ fn view_pic_get(view: RawView, vm: &mut Vm, atom: Atom, table_index: u32, id: Ob
         }
         slot_idx
     };
-    view_pic_rest(vm, view.cells, table_index, atom, id, start_idx)
+    view_pic_rest(vm, view.cells, table_index, atom, recv, id, start_idx)
 }
 
 /// Scans PIC slots starting at `start_idx` for non-own cache kinds or slots beyond the first two.
@@ -735,6 +750,7 @@ fn view_pic_rest(
     cells: *mut u64,
     table_index: u32,
     atom: Atom,
+    recv: Value,
     id: ObjectId,
     start_idx: usize,
 ) -> Value {
@@ -808,6 +824,7 @@ fn view_pic_rest(
                     shape_word,
                     header_word(cells, id, 3),
                     atom,
+                    recv,
                     id,
                     slot,
                     aux & OWN_ACCESSOR_PAIR_BIT != 0,
@@ -821,6 +838,7 @@ fn view_pic_rest(
                     shape_word,
                     header_word(cells, id, 3),
                     atom,
+                    recv,
                     id,
                     slot,
                 );
@@ -841,6 +859,7 @@ fn fast_get_object_rest(
     ic_index: u8,
     slot_aux: u64,
     kind: u32,
+    recv: Value,
     id: ObjectId,
 ) -> Value {
     if is_own(kind) {
@@ -853,7 +872,7 @@ fn fast_get_object_rest(
     }
     if kind == IcKind::Polymorphic as u32 {
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
-        return view_pic_get(view, vm, atom, (slot_aux >> 32) as u32, id);
+        return view_pic_get(view, vm, atom, (slot_aux >> 32) as u32, recv, id);
     }
     match kind {
         k if k == IcKind::Dictionary as u32 => {
@@ -863,7 +882,7 @@ fn fast_get_object_rest(
         k if k == IcKind::OwnAccessor as u32
             || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
         {
-            eval_accessor_fast(vm, view.cells, ic_index, slot_aux, id)
+            eval_accessor_fast(vm, view.cells, ic_index, slot_aux, recv, id)
         }
         k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
             view_elsewhere(vm, view.cells, ic_index, slot_aux as u32, id)
@@ -938,7 +957,7 @@ pub(crate) fn fast_get_other(
         if kind == IcKind::ProtoConst as u32 {
             return view_proto_get(view.cells, vm, ic_index, slot_aux, id);
         }
-        return fast_get_object_rest(vm, view, ic_index, slot_aux, kind, id);
+        return fast_get_object_rest(vm, view, ic_index, slot_aux, kind, obj, id);
     }
     fast_get_primitive_rest(vm, ic_index, slot_aux, kind, obj)
 }
@@ -991,7 +1010,9 @@ pub(crate) fn fast_method_get(
             }
             return MethodHit::Miss;
         }
-        return MethodHit::from_value(fast_get_object_rest(vm, view, ic_index, slot_aux, kind, id));
+        return MethodHit::from_value(fast_get_object_rest(
+            vm, view, ic_index, slot_aux, kind, obj, id,
+        ));
     }
     let member_kind = if let Some(id) = obj.as_string() {
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;

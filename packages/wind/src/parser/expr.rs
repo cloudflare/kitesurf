@@ -10,11 +10,13 @@ mod number_array;
 mod object;
 mod primary;
 
+pub(crate) use arrow::{ArrowCache, ParenArrow};
+#[cfg(test)]
+pub(crate) use arrow::{add_arrow_scan_bytes, take_arrow_work};
 pub(crate) use object::{MethodModifiers, ParsedKey, is_property_key_start, method_arity};
-
 use super::ast::{AssignOp, BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp, UpdateOp};
 use super::lexer::{Kw, Punct, TokenKind};
-use super::{MAX_CHAIN_LENGTH, Parser};
+use super::Parser;
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
@@ -291,19 +293,13 @@ impl Parser<'_> {
     ) -> Result<ExprId, JsError> {
         let mut operands: smallvec::SmallVec<[ExprId; 4]> = smallvec::SmallVec::new();
         operands.push(first);
-        let mut links = 0u32;
         loop {
-            let op_span = self.cur.span;
             self.bump()?;
             let right = self.parse_unary_expression()?;
             if self.is_private_name(right) {
                 return Err(self.private_name_error(self.arena.expr(right).span));
             }
             operands.push(right);
-            links += 1;
-            if links > MAX_CHAIN_LENGTH {
-                return Err(self.depth_limit_error(op_span));
-            }
             let Some(next) = self.binary_op(allow_in) else {
                 break;
             };
@@ -424,16 +420,9 @@ impl Parser<'_> {
     #[inline(never)]
     fn parse_unary_expression_inner(&mut self) -> Result<ExprId, JsError> {
         let mut ops: PrefixOps = Vec::new();
-        loop {
-            let start = self.cur.span.start;
-            let Some(op) = self.prefix_op() else {
-                break;
-            };
+        while let Some(op) = self.prefix_op() {
             self.bump()?;
             ops.push(op);
-            if ops.len() as u32 > MAX_CHAIN_LENGTH {
-                return Err(self.depth_limit_error(Span::new(start, start)));
-            }
         }
         let expr = self.parse_update_expression()?;
         self.apply_prefix_ops(&ops, expr)
@@ -451,7 +440,7 @@ impl Parser<'_> {
             Kw::Typeof => PrefixOp::Unary(UnaryOp::Typeof, start),
             Punct::PlusPlus => PrefixOp::Update(UpdateOp::Increment, start),
             Punct::MinusMinus => PrefixOp::Update(UpdateOp::Decrement, start),
-            _ if self.at_contextual("await") && self.ctx.allow_await => PrefixOp::Await(start),
+            _ if self.ctx.allow_await && self.at_contextual("await") => PrefixOp::Await(start),
             _ => return None,
         };
         Some(op)

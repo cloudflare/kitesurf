@@ -11,8 +11,8 @@ pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
-    collect_js_iterator, fast_prototype, find_plain, is_bound_value, mark_shortcuts,
-    raise_regexp_error, replace_in_loop, sort_in_loop, trivial_sub_comparator, unwind_bound_chain,
+    collect_js_iterator, fast_prototype, find_plain, mark_shortcuts, raise_regexp_error,
+    replace_in_loop, resolve_bound_new_target, sort_in_loop, trivial_sub_comparator,
     with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use call::{
@@ -27,6 +27,7 @@ pub(crate) use instance_of::constructor_prototype;
 pub(crate) use call_cold::{is_private_atom, value_is_constructor};
 pub(crate) mod ext;
 pub(crate) use ext::define_on_window;
+pub use ext::is_language_global;
 pub(crate) use ext::sync_global_definition;
 mod code;
 mod code_store;
@@ -84,7 +85,7 @@ pub(crate) mod slot;
 mod stack_guard;
 mod string_key;
 mod super_construct;
-pub(crate) use stack_guard::NativeCallGuard;
+pub(crate) use stack_guard::{NativeCallGuard, StackWeightGuard};
 mod instance_of;
 pub(crate) mod upvalue;
 mod wide_ops;
@@ -141,7 +142,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ExtOp, Opcode, VerifiedChunkBody, encode_abx};
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, TerminationReason};
 use crate::heap::{Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::realm::Intrinsics;
@@ -155,6 +156,7 @@ pub const MAX_TIER_UP_INTERVAL: u32 = 65_536;
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = crate::builtins::MAX_DENSE_ARRAY_LEN;
 pub const FUEL_EXHAUSTED_MESSAGE: &str =
     "RuntimeLimitError: reached the maximum number of iteration loops on this execution";
+pub const POISONED_VM_MESSAGE: &str = "VM instance is poisoned after an internal panic";
 /// Native work units per fuel step: one dense element or string code unit is a unit, and an
 /// element access through the property protocol (`ELEMENT_ACCESS_WORK`) is a quarter step.
 pub(crate) const NATIVE_WORK_PER_STEP: u64 = 32;
@@ -206,11 +208,6 @@ pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
     [encode_abx(Opcode::Ext, op as u8, arg0), payload]
 }
 
-/// Encodes a `NewObject` immediate from a slab class and template shape.
-pub fn encode_new_object(class: SlabClass, shape: ShapeId) -> u16 {
-    ((class as u16) << 13) | (shape.0 as u16 & 0x0FFF)
-}
-
 /// Decodes the cold sub-opcode byte from an `Opcode::Ext` header.
 pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
     ExtOp::from_byte(byte)
@@ -230,7 +227,14 @@ pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let shape = if presized {
         ShapeId::EMPTY
     } else {
-        ShapeId(u32::from(low))
+        let candidate = ShapeId(u32::from(low));
+        if candidate == ShapeId::EMPTY
+            || (candidate.is_dynamic() && vm.heap.shapes.shape(candidate).is_some())
+        {
+            candidate
+        } else {
+            ShapeId::EMPTY
+        }
     };
     let id = if shape == ShapeId::EMPTY {
         #[cfg(not(feature = "gc_zeal"))]
@@ -380,6 +384,7 @@ pub struct Vm {
     pub(crate) parked_gen: iter::ParkedSlot,
     pub(crate) frames: Vec<CallFrame>,
     pub(crate) cold_frames: Vec<CallFrameCold>,
+    pub(crate) cold_frames_free: Vec<u16>,
     pub(crate) handle_stack: Vec<Value>,
     // Module namespaces use the heap's longer-lived keep-alive list.
     // WeakRef and host cache roots expire together at a completed checkpoint.
@@ -391,6 +396,10 @@ pub struct Vm {
     pub global_index: GlobalIndex,
     /// Engine-internal globals (`__ks*`) are kept out of the global object and page lookup.
     pub(crate) hidden_globals: FxHashMap<Atom, Value>,
+    /// Atoms of module slots and hidden traps, which no property write may reach.
+    pub(crate) module_slot_bits: Vec<u64>,
+    /// Atoms named by loaded modules, which their graph holds without visiting them.
+    pub(crate) module_atoms: Vec<Atom>,
     pub(crate) source_tables: crate::builtins::error::stack::SourceTables,
     pub(crate) installing_builtins: bool,
     /// Mangled module binding atom -> (namespace global atom, export atom).
@@ -418,6 +427,8 @@ pub struct Vm {
     pub(crate) pending_rejection: Option<ObjectId>,
     pub(crate) pending_thrown_value: Option<Value>,
     pub(crate) pending_thrown_error: Option<JsError>,
+    pub(crate) terminated: Option<TerminationReason>,
+    pub(crate) termination_error: Option<JsError>,
     pub fuel: u64,
     pub(crate) work_remainder: u64,
     pub(crate) regex_work_remainder: u64,
@@ -509,12 +520,22 @@ impl Default for Vm {
 }
 
 impl Vm {
-    /// Creates an empty VM.
+    /// Creates an empty VM keyed by the instance hash seed.
     pub fn new() -> Self {
+        Self::with_atom_seed(crate::hash::seed())
+    }
+
+    /// Re-keys the atom table with the runtime instance hash seed.
+    pub fn rekey(&mut self) {
+        self.atoms.set_seed(crate::hash::seed());
+    }
+
+    /// Creates an empty VM with an explicit atom seed (0 during build-time preinit).
+    pub(crate) fn with_atom_seed(seed: u64) -> Self {
         Self {
             call_cache: call::CallCache::new(),
             heap: Heap::new(),
-            atoms: AtomTable::with_known_names(),
+            atoms: AtomTable::with_known_names_with_seed(seed),
             pinned_atoms_end: 0,
             atoms_watermark: 0,
             chunks: ChunkArena::new(),
@@ -540,6 +561,7 @@ impl Vm {
             parked_gen: iter::ParkedSlot::empty(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
+            cold_frames_free: Vec::new(),
             handle_stack: Vec::new(),
             kept_targets: FxHashSet::default(),
             job_epoch: 0,
@@ -548,6 +570,8 @@ impl Vm {
             globals: Vec::new(),
             global_index: GlobalIndex::default(),
             hidden_globals: FxHashMap::default(),
+            module_slot_bits: Vec::new(),
+            module_atoms: Vec::new(),
             source_tables: Default::default(),
             installing_builtins: false,
             live_globals: FxHashMap::default(),
@@ -570,6 +594,8 @@ impl Vm {
             pending_rejection: None,
             pending_thrown_value: None,
             pending_thrown_error: None,
+            terminated: None,
+            termination_error: None,
             fuel: u64::MAX,
             work_remainder: 0,
             regex_work_remainder: 0,
@@ -809,9 +835,172 @@ impl Vm {
     /// Fractional charges belong to one evaluation. A fresh entry must not inherit
     /// the tail of the previous entry's budget.
     pub fn reset_fuel(&mut self, fuel: u64) {
-        self.fuel = fuel;
+        if self.terminated == Some(TerminationReason::Poisoned) {
+            return;
+        }
+        if matches!(self.terminated, Some(TerminationReason::FuelExhausted)) {
+            self.terminated = None;
+            self.termination_error = None;
+        }
+        if self.terminated.is_none() {
+            self.fuel = fuel;
+        }
         self.work_remainder = 0;
         self.regex_work_remainder = 0;
+    }
+
+    /// Allocates a cold-frame slot below the `u16::MAX` sentinel, reusing interior holes
+    /// left by out-of-order pops so `cold_frames` stays bounded by active stack depth.
+    pub(crate) fn alloc_cold_frame(
+        &mut self,
+        mut entry: CallFrameCold,
+    ) -> Option<frame::ColdFrameId> {
+        entry.occupied = true;
+        while let Some(slot) = self.cold_frames_free.pop() {
+            let idx = usize::from(slot);
+            if let Some(cell) = self.cold_frames.get_mut(idx)
+                && !cell.occupied
+            {
+                *cell = entry;
+                return frame::ColdFrameId::new(slot);
+            }
+        }
+        let next = u16::try_from(self.cold_frames.len()).ok()?;
+        let id = frame::ColdFrameId::new(next)?;
+        self.cold_frames.push(entry);
+        Some(id)
+    }
+
+    /// Releases a cold-frame slot and trims trailing free entries or records the hole for reuse.
+    pub(crate) fn free_cold_frame(&mut self, index: u16) {
+        let idx = usize::from(index);
+        if let Some(cell) = self.cold_frames.get_mut(idx) {
+            *cell = CallFrameCold::new();
+        } else {
+            return;
+        }
+        while self.cold_frames.last().is_some_and(|cell| !cell.occupied) {
+            self.cold_frames.pop();
+        }
+        if self.cold_frames.is_empty() {
+            self.cold_frames_free.clear();
+        } else if idx < self.cold_frames.len() {
+            self.cold_frames_free.push(index);
+        }
+    }
+
+    /// Returns whether this VM was poisoned by a Rust panic unwind.
+    #[inline(always)]
+    pub fn is_poisoned(&self) -> bool {
+        self.terminated == Some(TerminationReason::Poisoned)
+    }
+
+    /// Permanently poisons the VM after an unwind so subsequent evaluations fail cleanly.
+    #[cold]
+    #[inline(never)]
+    pub fn poison(&mut self) {
+        let _ = self.terminate(
+            TerminationReason::Poisoned,
+            crate::error::error(ErrorKind::InternalError, POISONED_VM_MESSAGE),
+        );
+    }
+
+    /// Enters an unwind-sensitive critical section. Dropping the guard without calling `disarm`
+    /// marks the VM poisoned so corrupted state is never executed again.
+    #[inline]
+    pub fn begin_critical_section(&mut self) -> PoisonGuard<'_> {
+        PoisonGuard::new(self)
+    }
+
+    /// Marks the VM fatally terminated with an uncatchable error that unwinds past all JS
+    /// handlers (`try`/`catch`/`finally`, `async`, and `Promise`). Zeroes `fuel` so hot loops
+    /// abort without an extra branch.
+    #[cold]
+    #[inline(never)]
+    pub fn terminate(&mut self, reason: TerminationReason, error: JsError) -> JsError {
+        if self.terminated.is_none() || reason == TerminationReason::Poisoned {
+            self.terminated = Some(reason);
+            self.termination_error = Some(error.clone());
+        }
+        let recorded = self.termination_error.clone().unwrap_or(error);
+        if reason != TerminationReason::CrossingStack {
+            self.fuel = 0;
+            self.work_remainder = 0;
+            self.regex_work_remainder = 0;
+        }
+        self.pending_error = None;
+        self.pending_throw = None;
+        self.clear_pending_thrown();
+        recorded
+    }
+
+    /// Clears a crossing-stack termination after the custom element callback returns.
+    pub fn clear_crossing_stack_termination(&mut self) {
+        if self.terminated == Some(TerminationReason::CrossingStack) {
+            self.terminated = None;
+            self.termination_error = None;
+        }
+    }
+
+    /// Returns whether execution stopped with termination, an engine error, or a thrown value.
+    #[inline(always)]
+    pub(crate) fn has_failure(&self) -> bool {
+        self.is_terminated() || self.pending_error.is_some() || self.pending_throw.is_some()
+    }
+
+    /// Returns whether the VM is in an uncatchable terminated state.
+    #[inline(always)]
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.is_some()
+    }
+
+    /// Returns the active termination reason, if any.
+    #[inline(always)]
+    pub fn termination_reason(&self) -> Option<TerminationReason> {
+        self.terminated
+    }
+
+    /// Returns the active termination error when the VM is terminated.
+    #[inline(always)]
+    pub(crate) fn terminated_error(&self) -> Option<JsError> {
+        self.terminated?;
+        Some(self.terminated_error_cold())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn terminated_error_cold(&self) -> JsError {
+        if let Some(error) = &self.termination_error {
+            return error.clone();
+        }
+        if self.terminated == Some(TerminationReason::Poisoned) {
+            return crate::error::error(ErrorKind::InternalError, POISONED_VM_MESSAGE);
+        }
+        exception::fuel_error()
+    }
+
+    /// Checks whether the VM may run new JS/script work, refusing poisoned or terminated VMs
+    /// and clearing stale fuel termination when the caller refilled `vm.fuel` directly.
+    #[inline(always)]
+    pub(crate) fn check_runnable(&mut self) -> Result<(), JsError> {
+        if self.terminated.is_none() {
+            return Ok(());
+        }
+        self.check_runnable_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_runnable_cold(&mut self) -> Result<(), JsError> {
+        if self.terminated == Some(TerminationReason::FuelExhausted)
+            && self.fuel > 0
+            && self.no_call_active()
+        {
+            self.terminated = None;
+            self.termination_error = None;
+            return Ok(());
+        }
+        Err(self.terminated_error_cold())
     }
 
     /// Remaining regex work units under the current fuel, or `u64::MAX` when unbounded.
@@ -821,25 +1010,30 @@ impl Vm {
         regex_budget_of(self.fuel, self.regex_work_remainder)
     }
 
-    /// Marks the fuel budget exhausted and returns the loop-limit error.
+    /// Marks the fuel budget exhausted and returns the uncatchable loop-limit error.
     pub(crate) fn exhaust_fuel(&mut self) -> JsError {
-        self.fuel = 0;
-        self.work_remainder = 0;
-        self.regex_work_remainder = 0;
-        exception::fuel_error()
+        self.terminate(TerminationReason::FuelExhausted, exception::fuel_error())
     }
 
     /// Spends native work from the back-edge fuel and fails like an exhausted loop once it is
     /// gone, so builtins that loop in Rust stay under the same deterministic budget.
     pub(crate) fn charge_work(&mut self, units: u64) -> Result<(), JsError> {
-        if units == 0 || self.fuel == u64::MAX {
+        let fuel = self.fuel;
+        if fuel == u64::MAX {
             return Ok(());
+        }
+        if units == 0 {
+            return if fuel == 0 {
+                Err(self.exhaust_fuel())
+            } else {
+                Ok(())
+            };
         }
         let total = self.work_remainder.saturating_add(units);
         self.work_remainder = total % NATIVE_WORK_PER_STEP;
-        self.fuel = self.fuel.saturating_sub(total / NATIVE_WORK_PER_STEP);
+        self.fuel = fuel.saturating_sub(total / NATIVE_WORK_PER_STEP);
         if self.fuel == 0 {
-            return Err(exception::fuel_error());
+            return Err(self.exhaust_fuel());
         }
         Ok(())
     }
@@ -866,31 +1060,31 @@ impl Vm {
     /// Promise jobs always pay `NATIVE_WORK_PER_STEP`, which leaves the remainder invariant.
     #[inline(always)]
     pub(crate) fn charge_one_step(&mut self) -> Result<(), JsError> {
-        if self.fuel == u64::MAX {
+        let fuel = self.fuel;
+        if fuel == u64::MAX {
             return Ok(());
         }
-        if self.fuel <= 1 {
-            self.fuel = 0;
-            return Err(exception::fuel_error());
+        if fuel <= 1 {
+            return Err(self.exhaust_fuel());
         }
-        self.fuel -= 1;
+        self.fuel = fuel - 1;
         Ok(())
     }
 
     /// Spends regex work from the back-edge fuel like native work, with its own unit scale.
     pub(crate) fn charge_regex_work(&mut self, units: u64) -> Result<(), JsError> {
-        if self.fuel == u64::MAX {
+        let fuel = self.fuel;
+        if fuel == u64::MAX {
             return Ok(());
         }
         let total = self.regex_work_remainder.saturating_add(units);
         self.regex_work_remainder = total % REGEX_WORK_PER_STEP;
-        self.fuel = self.fuel.saturating_sub(total / REGEX_WORK_PER_STEP);
+        self.fuel = fuel.saturating_sub(total / REGEX_WORK_PER_STEP);
         if self.fuel == 0 {
-            return Err(exception::fuel_error());
+            return Err(self.exhaust_fuel());
         }
         Ok(())
     }
-
     /// Runs `f` with `value` rooted in its own heap root frame.
     pub(crate) fn with_root<T>(&mut self, value: Value, f: impl FnOnce(&mut Vm) -> T) -> T {
         let base = self.enter_roots();
@@ -914,21 +1108,21 @@ impl Vm {
         }
     }
 
-    /// Looks up a global binding by atom.
+    /// Looks up a page global binding by atom.
     pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
-        if self.is_hidden_global_atom(atom) {
-            return self
-                .hidden_globals
-                .get(&atom)
-                .map(|&value| GlobalBinding::new(atom, value, true));
-        }
-        self.ordinary_global_binding(atom)
+        let slot = self.global_index.get(atom)?;
+        self.globals.get(slot as usize).copied()
+    }
+
+    /// Reads an engine-internal global. Page code can never see or change it.
+    pub fn hidden_global(&self, atom: Atom) -> Option<Value> {
+        self.hidden_globals.get(&atom).copied()
     }
 
     pub(crate) fn is_hidden_global_atom(&self, atom: Atom) -> bool {
         self.atoms
             .resolve(atom)
-            .is_some_and(|name| name.starts_with("__ks") || name.starts_with("\0ks"))
+            .is_some_and(|name| name.starts_with("__ks") || name.starts_with("\0ks_"))
     }
 
     pub(crate) fn hidden_globals_allowed(&self) -> bool {
@@ -939,8 +1133,48 @@ impl Vm {
                 .is_some_and(|frame| self.chunks.is_builtin(frame.chunk()))
     }
 
+    /// Writes an engine-internal global. Page code can never see or change it.
     pub fn declare_hidden(&mut self, atom: Atom, value: Value) {
         self.hidden_globals.insert(atom, value);
+    }
+
+    /// Reads a global by its kind: engine-internal names are hidden, page names are bindings.
+    pub fn global_value_of(&self, atom: Atom) -> Option<Value> {
+        if self.is_hidden_global_atom(atom) {
+            self.hidden_global(atom)
+        } else {
+            self.global_binding(atom).map(|binding| binding.value)
+        }
+    }
+
+    /// Declares a global by its kind: engine-internal names are hidden, page names are bindings.
+    pub fn declare_global_of(&mut self, atom: Atom, value: Value, defined: bool) {
+        if self.is_hidden_global_atom(atom) {
+            self.declare_hidden(atom, value);
+        } else {
+            self.declare_global(atom, value, defined);
+        }
+    }
+
+    /// Marks an atom as an engine module slot or hidden trap key.
+    pub(crate) fn mark_module_slot_atom(&mut self, atom: Atom) {
+        if atom.is_symbol() {
+            return;
+        }
+        let word = atom.0 as usize / 64;
+        if self.module_slot_bits.len() <= word {
+            self.module_slot_bits.resize(word + 1, 0);
+        }
+        self.module_slot_bits[word] |= 1u64 << (atom.0 % 64);
+    }
+
+    /// Whether `atom` is an engine module slot or hidden trap key.
+    #[inline]
+    pub(crate) fn is_module_slot_atom(&self, atom: Atom) -> bool {
+        let word = atom.0 as usize / 64;
+        self.module_slot_bits
+            .get(word)
+            .is_some_and(|bits| bits & (1u64 << (atom.0 % 64)) != 0)
     }
 
     /// Replaces the hidden engine globals and returns the previous map.
@@ -1011,6 +1245,38 @@ impl Vm {
     }
 }
 
+/// RAII guard that poisons a `Vm` if dropped while armed (for example during a Rust unwind).
+pub struct PoisonGuard<'a> {
+    vm: &'a mut Vm,
+    armed: bool,
+}
+
+impl<'a> PoisonGuard<'a> {
+    #[inline]
+    pub fn new(vm: &'a mut Vm) -> Self {
+        Self { vm, armed: true }
+    }
+
+    #[inline]
+    pub fn vm(&mut self) -> &mut Vm {
+        self.vm
+    }
+
+    /// Disarms the guard after the critical section completes cleanly.
+    #[inline]
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoisonGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.vm.poison();
+        }
+    }
+}
+
 pub(crate) fn make_closure_value(vm: &mut Vm, chunk: ChunkId) -> ObjectId {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
@@ -1023,3 +1289,7 @@ pub(crate) fn make_closure_value(vm: &mut Vm, chunk: ChunkId) -> ObjectId {
 mod page_semantics_tests;
 #[cfg(test)]
 mod safety_tests;
+#[cfg(test)]
+mod exotic_dict_tests;
+#[cfg(test)]
+mod security_budget_tests;

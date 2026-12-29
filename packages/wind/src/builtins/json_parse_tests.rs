@@ -983,3 +983,30 @@ fn reviver_nested_interleaved_and_context() {
         r#"{"a":{"b":1}}"#
     );
 }
+
+#[test]
+fn parse_reviver_arities_match_for_deep_and_empty_text() {
+    let script = r#"
+        function run(s) {
+            var plain = JSON.stringify(JSON.parse(s));
+            var oneLog = [];
+            var one = JSON.stringify(JSON.parse(s, function(k) {
+                oneLog.push(k + ':' + (arguments[2] && arguments[2].source));
+                return arguments[1];
+            }));
+            var two = JSON.stringify(JSON.parse(s, function(k, v) { return v; }));
+            var log = [];
+            var three = JSON.stringify(JSON.parse(s, function(k, v, ctx) {
+                log.push(k + ':' + (ctx && ctx.source));
+                return v;
+            }));
+            return [plain, one, two, three,
+                oneLog.join('|') === log.join('|'), log.join('|')].join(' ; ');
+        }
+        run('{"a":{"b":[1,"x",{"c":null}]}}') + ' # ' + run('""')
+    "#;
+    assert_eq!(
+        eval(script),
+        r#"{"a":{"b":[1,"x",{"c":null}]}} ; {"a":{"b":[1,"x",{"c":null}]}} ; {"a":{"b":[1,"x",{"c":null}]}} ; {"a":{"b":[1,"x",{"c":null}]}} ; true ; 0:1|1:"x"|c:null|2:undefined|b:undefined|a:undefined|:undefined # "" ; "" ; "" ; "" ; true ; :"""#
+    );
+}

@@ -132,7 +132,7 @@ impl BufferArena {
             self.occupied.insert(raw);
             return raw;
         }
-        let raw = self.slots.len() as u32;
+        let raw = super::budget::checked_arena_slot(self.slots.len());
         self.slots.push(value);
         self.occupied.resize(self.slots.len());
         self.occupied.insert(raw);

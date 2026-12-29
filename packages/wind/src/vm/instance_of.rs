@@ -188,7 +188,7 @@ pub(super) fn native_proto_shape(vm: &mut Vm) -> ShapeId {
     if let Some(shape) = vm.constructor_shapes.native_proto_shape {
         return shape;
     }
-    let shape = vm.heap.shapes.transition(
+    let shape = vm.heap.shapes.transition_engine(
         ShapeId::EMPTY,
         Atom::PROTOTYPE,
         crate::shape::PropertyFlags::NONE,
@@ -204,15 +204,17 @@ pub(super) fn closure_proto_shape(vm: &mut Vm) -> ShapeId {
         return shape;
     }
     let cfg = crate::shape::PropertyFlags::CONFIGURABLE;
-    let s1 = vm.heap.shapes.transition(ShapeId::EMPTY, Atom::LENGTH, cfg);
-    let s2 = vm.heap.shapes.transition(s1, Atom::NAME, cfg);
-    let s3 = vm
+    let s1 = vm
         .heap
         .shapes
-        .transition(s2, Atom::PROTOTYPE, crate::shape::PropertyFlags::WRITABLE);
-    if s3.is_dynamic() {
-        vm.constructor_shapes.closure_proto_shape = Some(s3);
-    }
+        .transition_engine(ShapeId::EMPTY, Atom::LENGTH, cfg);
+    let s2 = vm.heap.shapes.transition_engine(s1, Atom::NAME, cfg);
+    let s3 = vm.heap.shapes.transition_engine(
+        s2,
+        Atom::PROTOTYPE,
+        crate::shape::PropertyFlags::WRITABLE,
+    );
+    vm.constructor_shapes.closure_proto_shape = Some(s3);
     s3
 }
 
@@ -225,10 +227,8 @@ pub(crate) fn fn_proto_shape(vm: &mut Vm) -> ShapeId {
     let shape = vm
         .heap
         .shapes
-        .transition(ShapeId::EMPTY, Atom::CONSTRUCTOR, flags);
-    if shape.is_dynamic() {
-        vm.constructor_shapes.fn_proto_shape = Some(shape);
-    }
+        .transition_engine(ShapeId::EMPTY, Atom::CONSTRUCTOR, flags);
+    vm.constructor_shapes.fn_proto_shape = Some(shape);
     shape
 }
 
@@ -237,15 +237,16 @@ pub(crate) fn class_ctor_shape(vm: &mut Vm) -> ShapeId {
         return shape;
     }
     let cfg = crate::shape::PropertyFlags::CONFIGURABLE;
-    let s1 = vm.heap.shapes.transition(ShapeId::EMPTY, Atom::LENGTH, cfg);
-    let s2 = vm.heap.shapes.transition(s1, Atom::NAME, cfg);
-    let s3 = vm
+    let s1 = vm
         .heap
         .shapes
-        .transition(s2, Atom::PROTOTYPE, crate::shape::PropertyFlags::NONE);
-    if s3.is_dynamic() {
-        vm.constructor_shapes.class_ctor_shape = Some(s3);
-    }
+        .transition_engine(ShapeId::EMPTY, Atom::LENGTH, cfg);
+    let s2 = vm.heap.shapes.transition_engine(s1, Atom::NAME, cfg);
+    let s3 =
+        vm.heap
+            .shapes
+            .transition_engine(s2, Atom::PROTOTYPE, crate::shape::PropertyFlags::NONE);
+    vm.constructor_shapes.class_ctor_shape = Some(s3);
     s3
 }
 
@@ -276,6 +277,9 @@ pub(super) fn cached_field_init_target(vm: &Vm, constructor: ObjectId) -> Option
 pub(super) fn cache_field_init_target(vm: &mut Vm, constructor: ObjectId, target: Target) {
     let gc_count = vm.heap.gc_count();
     let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return;
+    }
     let table = vm
         .constructor_shapes
         .field_init_targets
@@ -501,6 +505,9 @@ pub(super) fn cache_ctor_entry(
     upvals: usize,
     upvals_len: u32,
 ) {
+    if vm.chunks.evictions() == u32::MAX {
+        return;
+    }
     let Some((callee_shape, slot_bits, dict_layout, proto_bits)) =
         ctor_proto_slot(vm, callee, proto)
     else {
@@ -543,6 +550,9 @@ pub(super) fn cache_builtin_ctor_entry(
     tag: u8,
     hops: u32,
 ) {
+    if vm.chunks.evictions() == u32::MAX {
+        return;
+    }
     let Some((callee_shape, slot_bits, dict_layout, proto_bits)) =
         ctor_proto_slot(vm, callee, proto)
     else {

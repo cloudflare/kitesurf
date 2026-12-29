@@ -144,7 +144,7 @@ import {
   documentBaseURI,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
-import { ksInternals } from "./internals.js";
+import { ksInternals, nativeDate } from "./internals.js";
 import { withCustomElementReactions } from "./custom-element-reactions.js";
 
 function ksState() {
@@ -2934,7 +2934,7 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
   // The response's Last-Modified header isn't kept, so this is the current
   // time, in the spec's format.
   get lastModified() {
-    return formatLastModified(new Date());
+    return formatLastModified(new nativeDate());
   },
   // The legacy colors reflect the body's text, link, vlink, alink and
   // bgcolor attributes, with null as "". Without a body they read "" and

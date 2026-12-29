@@ -4,9 +4,10 @@
 
 use std::sync::Arc;
 
-use super::{STATIC_LATIN1, JsStringData, StringArena, ascii};
+use super::{JsStringData, STATIC_LATIN1, StringArena, ascii, invalid_string_length};
 use crate::builtins::regexp_cache::{advance_string_index, is_high_surrogate, is_low_surrogate};
 use crate::compiler::bytecode::SourceText;
+use crate::error::JsError;
 use crate::value::StringId;
 
 /// Verified ASCII byte slice (`< 0x80`) borrowed from string storage without `unsafe`.
@@ -225,6 +226,9 @@ impl StringArena {
             short_cache: super::short_cache::ShortCacheSlot::default(),
             text_places: super::text_places::TextPlaceSlot::empty(),
             call_limit: 0,
+            max_string_units: 0,
+            #[cfg(test)]
+            max_total_bytes: 0,
             buffers: Vec::new(),
             buffer_free: Vec::new(),
             wide: None,
@@ -347,8 +351,8 @@ impl StringArena {
         }
     }
 
-    fn stored(&mut self, id: StringId) -> Stored<'_> {
-        let (root, offset, len) = self.resolve_flat(id);
+    fn try_stored(&mut self, id: StringId) -> Result<Stored<'_>, JsError> {
+        let (root, offset, len) = self.try_resolve_flat(id)?;
         let range = offset as usize..offset as usize + len as usize;
         let Some(data) = self.get(root) else {
             // The other strings are static. They are empty or one ASCII character, and their id
@@ -359,7 +363,7 @@ impl StringArena {
             } else {
                 &STATIC_LATIN1[raw - 1..raw]
             };
-            return Stored::Ascii(AsciiSlice(bytes));
+            return Ok(Stored::Ascii(AsciiSlice(bytes)));
         };
         let stored = match data {
             data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => data
@@ -395,7 +399,7 @@ impl StringArena {
             }
             JsStringData::Slice { .. } | JsStringData::Rope { .. } => None,
         };
-        stored.unwrap_or(Stored::Ascii(AsciiSlice(&[])))
+        stored.ok_or_else(invalid_string_length)
     }
 
     /// Fast path for slicing a flat string into a slice view or inline short ASCII copy.
@@ -681,18 +685,34 @@ impl StringArena {
         read: &mut dyn FnMut(TextView<'_>) -> T,
     ) -> T {
         let mut slot = None;
-        self.with_view_slow_dyn(id, wide, &mut |view| slot = Some(read(view)));
+        if self
+            .try_with_view_slow_dyn(id, wide, &mut |view| slot = Some(read(view)))
+            .is_err()
+        {
+            slot = Some(read(TextView::Ascii(AsciiSlice(&[]))));
+        }
         slot.expect("with_view_slow calls once")
     }
 
     #[cold]
     #[inline(never)]
     #[optimize(size)]
-    fn with_view_slow_dyn(&mut self, id: StringId, wide: bool, read: &mut dyn FnMut(TextView<'_>)) {
+    pub(crate) fn try_with_view_slow_dyn(
+        &mut self,
+        id: StringId,
+        wide: bool,
+        read: &mut dyn FnMut(TextView<'_>),
+    ) -> Result<(), JsError> {
         let widened = self.view.id == id;
-        let bytes = match self.stored(id) {
-            Stored::Ascii(text) if !wide => return read(TextView::Ascii(text)),
-            Stored::Utf16(units) => return read(TextView::Wide(units)),
+        let bytes = match self.try_stored(id)? {
+            Stored::Ascii(text) if !wide => {
+                read(TextView::Ascii(text));
+                return Ok(());
+            }
+            Stored::Utf16(units) => {
+                read(TextView::Wide(units));
+                return Ok(());
+            }
             Stored::Wide(slice) => {
                 let len = slice.len();
                 if len < CACHED_LENGTH {
@@ -700,13 +720,15 @@ impl StringArena {
                     for (slot, unit) in units.iter_mut().zip(slice.iter()) {
                         *slot = unit;
                     }
-                    return read(TextView::Wide(&units[..len]));
+                    read(TextView::Wide(&units[..len]));
+                    return Ok(());
                 }
                 if !widened {
                     let units = slice.to_vec().into_boxed_slice();
                     self.view = ViewCache { id, units };
                 }
-                return read(TextView::Wide(&self.view.units));
+                read(TextView::Wide(&self.view.units));
+                return Ok(());
             }
             Stored::Ascii(text) => text.as_bytes(),
             Stored::Latin1(bytes) => bytes,
@@ -716,13 +738,15 @@ impl StringArena {
             for (unit, &byte) in units.iter_mut().zip(bytes) {
                 *unit = u16::from(byte);
             }
-            return read(TextView::Wide(&units[..bytes.len()]));
+            read(TextView::Wide(&units[..bytes.len()]));
+            return Ok(());
         }
         if !widened {
             let units = bytes.iter().map(|&byte| u16::from(byte)).collect();
             self.view = ViewCache { id, units };
         }
-        read(TextView::Wide(&self.view.units))
+        read(TextView::Wide(&self.view.units));
+        Ok(())
     }
 }
 

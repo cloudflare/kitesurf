@@ -12,6 +12,7 @@ import { globalizeForBoa } from "./boa-classic.ts";
 import { getInternalState, sendUpstreamEvent } from "./internal-state.js";
 import { importModule, startupInsertedBaked } from "./startup-probe.ts";
 import { nativeSetTimeout } from "./native-scheduling.ts";
+import { blobText } from "./native-http.ts";
 import {
   decodeClassicScriptSource,
   fetchInsertedScript,
@@ -37,6 +38,7 @@ import {
   reportOnly,
 } from "./script-policy.ts";
 import { state } from "./state.ts";
+import { nativeDateNow } from "./internals.ts";
 
 // Bound Boa parse input by bytes, and fetches by a count far past any chunk graph (large
 // apps insert ~70): the byte budget only applies after a fetch, and every element gets its
@@ -188,11 +190,11 @@ const writtenIdle = (): Promise<void> =>
 // A written script can write more, so the drain re-checks instead of awaiting
 // a snapshot. On timeout DCL goes ahead without the stragglers.
 export async function drainWrittenScripts(timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + (timeoutMs > 0 ? timeoutMs : 0);
+  const deadline = nativeDateNow() + (timeoutMs > 0 ? timeoutMs : 0);
   while (writtenCurrent || writtenQueue.length > 0) {
-    if (Date.now() > deadline) return false;
+    if (nativeDateNow() > deadline) return false;
     const expired = new Promise<"t">((r) => {
-      nativeSetTimeout(() => r("t"), Math.max(1, deadline - Date.now()));
+      nativeSetTimeout(() => r("t"), Math.max(1, deadline - nativeDateNow()));
     });
     const idle = writtenIdle().then(() => "d" as const);
     if ((await Promise.race([idle, expired])) === "t") return false;
@@ -392,7 +394,7 @@ async function fetchBlobModuleBody(
   const blob = pendingBlobModules.get(url) ?? state.blobUrls.get(url);
   pendingBlobModules.delete(url);
   if (!blob) throw new TypeError(`Failed to fetch dynamically imported module: ${url}`);
-  return { source: await blob.text(), moduleType: expectedModuleType ?? "javascript" };
+  return { source: await blobText(blob), moduleType: expectedModuleType ?? "javascript" };
 }
 
 const moduleBodyInflight = new Map<string, Promise<GatedModuleBody>>();

@@ -7,9 +7,9 @@ import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
 const PAGE = "<!doctype html><html><body><p>pre-nav scope</p></body></html>";
-const SEED = "globalThis.__ks_pre_nav_owner = 'owner';";
+const SEED = "globalThis.__test_pre_nav_owner = 'owner';";
 const readOwner = (): string | null =>
-  (globalThis as { __ks_pre_nav_owner?: string }).__ks_pre_nav_owner ?? null;
+  (globalThis as { __test_pre_nav_owner?: string }).__test_pre_nav_owner ?? null;
 
 test("a session-scoped pre-nav script runs on its target and dies with it", async ({
   page,

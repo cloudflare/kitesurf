@@ -397,7 +397,7 @@ fn resolve_heritage(
             return Ok((Some(parent_id), Some(proto_id)));
         }
     }
-    if !call_cold::value_is_constructor(vm, heritage) {
+    if !call_cold::value_is_constructor(vm, heritage)? {
         return Err(property_errors::not_a_base_class(vm, heritage));
     }
     let value = property::get_property(vm, host, heritage, vm.atom_prototype)?;

@@ -643,11 +643,11 @@ fn proxy_own_keys_and_array_like_charge_native_work() {
         .eval_source_named(&mut host, &source, None)
         .expect("proxy");
     let id = proxy.as_object().expect("object");
-    realm.vm.fuel = 2;
+    realm.vm.reset_fuel(2);
     let error =
         super::proxy_own_keys(&mut realm.vm, &mut host, id).expect_err("ownKeys must charge fuel");
     assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
-    realm.vm.fuel = u64::MAX;
+    realm.vm.reset_fuel(u64::MAX);
     assert_eq!(
         super::proxy_own_keys(&mut realm.vm, &mut host, id)
             .expect("ownKeys")
@@ -658,7 +658,7 @@ fn proxy_own_keys_and_array_like_charge_native_work() {
         .vm
         .eval_source_named(&mut host, "({ length: 1000 })", None)
         .expect("array-like");
-    realm.vm.fuel = 1;
+    realm.vm.reset_fuel(1);
     let error = super::create_list_from_array_like(&mut realm.vm, &mut host, array_like, false)
         .expect_err("array-like must charge fuel");
     assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
@@ -797,6 +797,266 @@ fn proxy_trap_cache_preserves_revoked_invariants_and_nested_proxies() {
             "TypeError:Cannot perform operation on a revoked proxy|",
             "TypeError:Cannot perform operation on a revoked proxy|inner:z,inner:z,inner:z"
         )
+    );
+}
+
+#[test]
+fn deep_proxy_trap_chains_throw_range_error_across_all_traps() {
+    let source = r#"
+(() => {
+  const depth = 600;
+  const wrap = (handler) => {
+    let p = {};
+    for (let i = 0; i < depth; i++) p = new Proxy(p, handler);
+    return p;
+  };
+  const attempt = (fn) => {
+    try { fn(); return "ok"; } catch (e) { return e.name; }
+  };
+  const out = [
+    attempt(() => Object.getPrototypeOf(wrap({
+      getPrototypeOf(t) { return Object.getPrototypeOf(t); },
+    }))),
+    attempt(() => Object.setPrototypeOf(wrap({
+      setPrototypeOf(t, p) { return Reflect.setPrototypeOf(t, p); },
+    }), null)),
+    attempt(() => Object.isExtensible(wrap({
+      isExtensible(t) { return Reflect.isExtensible(t); },
+    }))),
+    attempt(() => Object.preventExtensions(wrap({
+      preventExtensions(t) { return Reflect.preventExtensions(t); },
+    }))),
+    attempt(() => Object.getOwnPropertyDescriptor(wrap({
+      getOwnPropertyDescriptor(t, k) { return Reflect.getOwnPropertyDescriptor(t, k); },
+    }), "a")),
+    attempt(() => Object.defineProperty(wrap({
+      defineProperty(t, k, d) { return Reflect.defineProperty(t, k, d); },
+    }), "a", { value: 1 })),
+    attempt(() => Reflect.ownKeys(wrap({
+      ownKeys(t) { return Reflect.ownKeys(t); },
+    }))),
+  ];
+  let empty = { k: 7 };
+  for (let i = 0; i < 2000; i++) empty = new Proxy(empty, {});
+  out.push(String(Object.isExtensible(empty)));
+  out.push(Reflect.ownKeys(empty).join(","));
+  let shallow = { x: 1 };
+  for (let i = 0; i < 4; i++) {
+    shallow = new Proxy(shallow, { isExtensible(t) { return Reflect.isExtensible(t); } });
+  }
+  out.push(String(Object.isExtensible(shallow)));
+  return out.join("|");
+})()
+"#;
+    assert_eq!(
+        eval(source),
+        "RangeError|RangeError|RangeError|RangeError|RangeError|RangeError|RangeError|true|k|true"
+    );
+}
+
+#[test]
+fn array_like_lazy_growth_handles_nested_large_lengths_without_oom() {
+    let source = r#"
+(() => {
+  let depth = 0;
+  const bad = {
+    length: 1000000,
+    get 0() {
+      depth++;
+      if (depth < 24) {
+        return Reflect.apply(() => 0, null, bad);
+      }
+      throw new RangeError("stopped");
+    },
+  };
+  try {
+    Reflect.apply(() => 0, null, bad);
+    return "no";
+  } catch (e) {
+    return e.name + ":" + e.message + ":" + depth;
+  }
+})()
+"#;
+    assert_eq!(eval(source), "RangeError:stopped:24");
+}
+
+#[test]
+fn revoke_proxy_clears_target_and_ignores_non_proxy_objects() {
+    let mut realm = crate::Realm::new().expect("realm");
+    let mut host = crate::DefaultHost;
+    let rev = realm
+        .vm
+        .eval_source_named(&mut host, "Proxy.revocable({ secret: 1 }, {})", None)
+        .expect("revocable");
+    let proxy_atom = realm.vm.atoms.intern("proxy");
+    let revoke_atom = realm.vm.atoms.intern("revoke");
+    let proxy = crate::vm::get_property(&mut realm.vm, &mut host, rev, proxy_atom).expect("proxy");
+    let revoke =
+        crate::vm::get_property(&mut realm.vm, &mut host, rev, revoke_atom).expect("revoke");
+    let proxy_id = proxy.as_object().expect("proxy id");
+    let raw = super::proxy_data_id(realm.vm.heap.header(proxy_id)).expect("proxy slot");
+    let before = *realm.vm.heap.proxies.get_raw(raw).expect("before");
+    assert!(!before.revoked && before.target.is_object() && before.handler.is_object());
+    realm
+        .vm
+        .call_value(revoke, crate::value::Value::UNDEFINED, &[], &mut host)
+        .expect("revoke");
+    let after = *realm.vm.heap.proxies.get_raw(raw).expect("after");
+    assert!(after.revoked);
+    assert!(after.target.is_null());
+    assert!(after.handler.is_null());
+    let plain = realm
+        .vm
+        .eval_source_named(&mut host, "({ a: 1 })", None)
+        .expect("plain");
+    let native_atom = realm.vm.atoms.intern("__ks_proxy_revoke_native");
+    let native = realm.vm.hidden_global(native_atom).expect("revoke native");
+    realm
+        .vm
+        .call_value(native, crate::value::Value::UNDEFINED, &[plain], &mut host)
+        .expect("non-proxy revoke must not touch proxy arena");
+}
+
+#[test]
+fn proxy_own_keys_duplicate_key_still_throws_type_error() {
+    let error = crate::eval_fresh(
+        "Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return ['a', 'a']; } }))",
+    )
+    .expect_err("duplicate ownKeys");
+    assert_eq!(error.kind, crate::error::ErrorKind::TypeError);
+}
+
+fn full_gc(
+    vm: &mut crate::vm::Vm,
+    host: &mut dyn crate::host::HostHooks<crate::vm::Vm>,
+    _this: crate::value::Value,
+    _args: &[crate::value::Value],
+) -> Result<crate::value::Value, crate::error::JsError> {
+    vm.collect_garbage(host);
+    Ok(crate::value::Value::UNDEFINED)
+}
+
+const REUSE: &str = "function reuse() {
+    full();
+    const junk = [];
+    for (let i = 0; i < 64; i++) junk.push({ junk: i }, () => i, [i]);
+    return junk.length;
+}";
+
+fn gc_engine() -> crate::Engine {
+    let mut engine = crate::Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("full");
+    let full = vm.register_native(atom, full_gc as crate::vm::NativeFnPtr);
+    vm.declare_global(atom, full, true);
+    engine
+        .eval_script(&format!("{REUSE}; 0"))
+        .expect("reuse helper");
+    engine
+}
+
+fn assert_kept(name: &str, source: &str, expected: &str) {
+    let mut engine = gc_engine();
+    let wrapped = format!("(() => {{ try {{ {source} }} catch (e) {{ return 'threw ' + e }} }})()");
+    assert_eq!(
+        engine.eval_script(&wrapped).expect("eval"),
+        expected,
+        "{name}"
+    );
+}
+
+#[test]
+fn reflect_define_property_keeps_a_fresh_descriptor_value_while_the_trap_getter_runs() {
+    // reflect_method roots desc fields before proxy_define_own_property, so this covers the
+    // trap path; the unrooted splice path is covered in ops_tests.
+    let source = r#"
+        let leaked;
+        const proxy = new Proxy({}, {
+            get defineProperty() {
+                reuse();
+                return (t, k, d) => { leaked = d.value; return true; };
+            },
+        });
+        const desc = { get value() { return "kept_" + "x".repeat(8); } };
+        Reflect.defineProperty(proxy, "a", desc);
+        return String(leaked);
+    "#;
+    assert_kept("reflect defineProperty", source, "kept_xxxxxxxx");
+}
+
+#[test]
+fn nested_proxy_descriptors_keep_target_values_across_is_extensible() {
+    // The inner trap returns a fresh string held only by the nested guard's popped frame.
+    let source = r#"
+        const target = {};
+        Object.defineProperty(target, "a", {
+            value: "secret_" + "x".repeat(64), writable: false, configurable: false,
+        });
+        const inner = new Proxy(target, {
+            getOwnPropertyDescriptor() {
+                return { value: "secret_" + "x".repeat(64), writable: false, configurable: false };
+            },
+            isExtensible() {
+                full();
+                const junk = [];
+                for (let i = 0; i < 512; i++) junk.push("y".repeat(70) + (i % 10));
+                return true;
+            },
+        });
+        const outerGet = new Proxy(inner, {
+            getOwnPropertyDescriptor() {
+                return { value: "secret_" + "x".repeat(64), writable: false, configurable: false };
+            },
+        });
+        const desc = Object.getOwnPropertyDescriptor(outerGet, "a");
+        return desc ? String(desc.value) : "none";
+    "#;
+    assert_kept(
+        "nested proxy descriptors",
+        source,
+        &format!("secret_{}", "x".repeat(64)),
+    );
+}
+
+#[test]
+fn proxy_set_prototype_of_keeps_proto_across_the_trap_getter() {
+    // The proto is allocated in Rust with no root; the trap getter's reuse() sweeps it.
+    let mut engine = gc_engine();
+    let setup = "globalThis.proxy = new Proxy({}, {
+            get setPrototypeOf() {
+                reuse();
+                return (t, p) => { globalThis.seen = p; return true; };
+            },
+        });
+        0";
+    engine.eval_script(setup).expect("setup");
+    {
+        let host = &mut crate::DefaultHost;
+        let vm = &mut engine.realm_mut().vm;
+        let proxy = vm
+            .eval_source_named(&mut *host, "proxy", None)
+            .expect("proxy");
+        let proxy_id = proxy.as_object().expect("proxy id");
+        let proto =
+            vm.alloc_plain_object(crate::heap::SlabClass::Class1, crate::value::ShapeId::EMPTY);
+        let proto_id = proto.as_object().expect("proto id");
+        let atom = vm.intern("tag");
+        let value = crate::builtins::sval(vm, "proto");
+        crate::builtins::object::define_data(
+            vm,
+            proto_id,
+            atom,
+            value,
+            crate::shape::PropertyFlags::DEFAULT,
+        )
+        .expect("define tag");
+        let result = crate::builtins::object::set_proto(vm, &mut *host, proxy_id, Some(proto_id))
+            .expect("set proto");
+        assert!(result);
+    }
+    assert_eq!(
+        engine.eval_script("seen && seen.tag").expect("seen"),
+        "proto"
     );
 }
 

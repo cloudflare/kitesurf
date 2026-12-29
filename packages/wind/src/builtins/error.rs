@@ -8,18 +8,27 @@ pub(crate) mod stack;
 
 use crate::atom::Atom;
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_ERROR, ObjectKind, SlabClass};
+use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 
-use super::object::{add_method, define_data, get_global, is_callable, own_entry, set_function_meta};
+use super::object::{add_method, define_data, get_global, is_callable, set_function_meta};
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, ctor, err, fresh_object, make_array_owned, sval, to_str,
     to_text, with_roots,
 };
+
+#[cfg(test)]
+#[rustfmt::skip]
+pub(crate) fn gc_native(
+    vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _: Value, _: &[Value],
+) -> R<Value> {
+    vm.collect_garbage(host);
+    Ok(Value::UNDEFINED)
+}
 
 #[rustfmt::skip]
 mod imp {
@@ -32,64 +41,10 @@ fn atom(vm: &mut Vm, name: &str) -> Atom {
     vm.atoms.intern(name)
 }
 
-#[optimize(size)]
-fn hidden_data_own(vm: &mut Vm, id: ObjectId, name: &str) -> bool {
-    let key = atom(vm, name);
-    own_entry(vm, id, key).is_some_and(|entry| {
-        !entry.flags.is_accessor() && !entry.flags.contains(PropertyFlags::ENUMERABLE)
-    })
-}
-
-#[optimize(size)]
-fn raw_error_mark(vm: &mut Vm, id: ObjectId) -> bool {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary {
-        return false;
-    }
-    if header.flags & FLAG_ERROR != 0 {
-        return true;
-    }
-    hidden_data_own(vm, id, "error") && hidden_data_own(vm, id, "suppressed")
-}
-
 /// Returns whether `id` is an ECMAScript error object for `Error.isError` and `toString`.
 #[optimize(size)]
-pub(crate) fn is_error_object(vm: &mut Vm, id: ObjectId) -> bool {
-    if raw_error_mark(vm, id) {
-        return true;
-    }
-    // SuppressedError and default derived subclasses do not set the flag;
-    // accept their custom prototypes and hidden markers, not plain fakes.
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary {
-        return false;
-    }
-    let Some(parent) = header.proto else {
-        return false;
-    };
-    if vm.intrinsics.error_proto == Some(parent) {
-        return false;
-    }
-    !raw_error_mark(vm, parent) && inherits_error_proto(vm, id)
-}
-
-#[optimize(size)]
-fn inherits_error_proto(vm: &Vm, id: ObjectId) -> bool {
-    let Some(target) = vm.intrinsics.error_proto else {
-        return false;
-    };
-    let mut cursor = vm.heap.header(id).proto;
-    while let Some(current) = cursor {
-        if current == target {
-            return true;
-        }
-        let header = vm.heap.header(current);
-        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-            break;
-        }
-        cursor = header.proto;
-    }
-    false
+pub(crate) fn is_error_object(vm: &Vm, id: ObjectId) -> bool {
+    stack::is_error_header(&vm.heap.header(id))
 }
 
 #[optimize(size)]
@@ -680,6 +635,35 @@ mod tests {
         for (source, expected) in rows {
             assert_eq!(run(source), *expected, "{source}");
         }
+    }
+    #[test]
+    fn is_error_rejects_forged_brand_shapes_and_accepts_genuine_subclasses() {
+        let source = r#"
+            const fakeSup = Object.defineProperties({}, {
+                error: { value: 1, enumerable: false },
+                suppressed: { value: 2, enumerable: false },
+            });
+            const fakeProto1 = Object.create(Error.prototype);
+            const fakeProto2 = Object.create(Object.create(Error.prototype));
+            class Sub extends Error {}
+            class SubSup extends SuppressedError {}
+            [
+                Error.isError(fakeSup),
+                Object.prototype.toString.call(fakeSup),
+                Error.isError(fakeProto1),
+                Error.isError(fakeProto2),
+                Object.prototype.toString.call(fakeProto2),
+                Error.isError(new SuppressedError(1, 2, "m")),
+                Error.isError(new AggregateError([], "a")),
+                Error.isError(new Sub("s")),
+                Error.isError(new SubSup(1, 2, "ss")),
+                Object.prototype.toString.call(new Sub("s")),
+            ].join("|")
+        "#;
+        assert_eq!(
+            run(source),
+            "false|[object Object]|false|false|[object Object]|true|true|true|true|[object Error]"
+        );
     }
     #[test]
     fn shaped_errors_match_chrome_descriptors_and_order() {

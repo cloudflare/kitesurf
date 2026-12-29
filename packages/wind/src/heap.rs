@@ -7,6 +7,7 @@
 pub(crate) mod accounting;
 pub(crate) mod arena;
 pub(crate) mod bits;
+pub mod budget;
 mod buffer_arena;
 pub mod data;
 mod clone;
@@ -48,8 +49,8 @@ pub(crate) use promise::{
 };
 pub use promise::{PromiseData, PromiseState};
 pub use room::{
-    CELL_TABLE, cell_table_hint, clear_cell_table_hint, set_room_request, set_zeroed_bytes_alloc,
-    take_room_request,
+    CELL_TABLE, cell_table_hint, clear_cell_table_hint, clear_cell_table_hint_if, set_room_request,
+    set_zeroed_bytes_alloc, take_room_request,
 };
 pub(crate) use room::try_alloc_zeroed_bytes;
 pub(crate) use trace::{Edges, Trace};
@@ -240,6 +241,7 @@ pub struct Heap {
     pub(crate) pending_finalizations: Vec<Value>,
     live_bytes: usize,
     last_room_request: (usize, usize),
+    cell_table_ptr: usize,
     alloc_count: u64,
     freed_count: u64,
     gc_count: u64,
@@ -329,6 +331,7 @@ impl Heap {
             pending_finalizations: Vec::new(),
             live_bytes: 0,
             last_room_request: (0, 0),
+            cell_table_ptr: 0,
             alloc_count: 0,
             freed_count: 0,
             gc_count: 0,
@@ -401,17 +404,19 @@ impl Heap {
         let buffers = self.buffer_bytes();
         let buf_room = self.pace.buffer_at().saturating_sub(buffers);
         if self.pace.full_at() == 0 {
-            return self.gc_threshold.min(live.saturating_add(buf_room));
+            self.gc_threshold.min(live.saturating_add(buf_room))
+        } else {
+            let non_buffer = live.saturating_sub(buffers);
+            let obj_room = self.pace.non_buffer_next_at().saturating_sub(non_buffer);
+            live.saturating_add(obj_room.min(buf_room))
         }
-        let non_buffer = live.saturating_sub(buffers);
-        let obj_room = self.pace.non_buffer_next_at().saturating_sub(non_buffer);
-        live.saturating_add(obj_room.min(buf_room))
     }
 
     #[inline(always)]
     pub(crate) fn gc_due(&self) -> bool {
         let live = self.live_bytes();
-        live >= self.effective_gc_threshold(live)
+        let tracked = live + self.elements.spares_capacity_bytes();
+        tracked >= self.effective_gc_threshold(live)
     }
 
     /// Returns the number of objects that no collection has freed yet.
@@ -860,7 +865,10 @@ impl Heap {
             registered,
             pinned: false,
         });
-        SymbolId(raw + SymbolId::WELL_KNOWN_COUNT - 1)
+        let id = raw
+            .checked_add(SymbolId::WELL_KNOWN_COUNT - 1)
+            .expect("symbol 32-bit handle space exhausted");
+        SymbolId(id)
     }
 
     /// Keeps a symbol alive for as long as the heap, because the host stores its id.
@@ -962,6 +970,12 @@ impl Heap {
     /// Clears the `KeepDuringJob` set after the job boundary.
     pub fn clear_keep_during_job(&mut self) {
         self.keep_during_job.clear();
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        room::clear_cell_table_hint_if(core::mem::replace(&mut self.cell_table_ptr, 0));
     }
 }
 

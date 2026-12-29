@@ -6,7 +6,8 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 
 use super::runtime::{
-    ImportProgress, ModuleId, ModuleRuntime, ModuleSource, ModuleSourceLoader, error_value,
+    HOST_HANDLE_BIT, HOST_POOL, HOST_RANGES, HOST_STRIDE, HostPool, ImportProgress, ModuleId,
+    ModuleRuntime, ModuleSource, ModuleSourceLoader, deferred_helper_id, error_value,
     import_request, take_thrown_value,
 };
 use crate::builtins::promise::drain_microtasks;
@@ -751,6 +752,125 @@ fn reclaim_atoms_preserves_live_global_namespace_keys() {
     assert_eq!(as_text(&r.vm, got), "static-ns");
 }
 
+#[test]
+fn reclaim_atoms_keeps_module_binding_atoms() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    r.vm.pin_bootstrap_atoms();
+    l.source("dep", "export const base = 7;");
+    l.source(
+        "first",
+        "import { base } from './dep'; export const value = base * 6; \
+         export function twice() { return value * 2; } globalThis.initial = String(twice());",
+    );
+    let _ = load_typed(&mut rt, &mut r, &mut l, "first", None);
+    assert_eq!(eval_text(&mut r, "initial"), "84");
+    assert!(r.vm.reclaim_atoms(0) > 0);
+    for i in 0..2000 {
+        r.vm.atoms.intern(&format!("__ks_fill_module_{i}"));
+    }
+    l.source(
+        "second",
+        "import { base } from './dep'; import { value, twice } from './first'; \
+         globalThis.got = String(value + twice() + base);",
+    );
+    let _ = load_typed(&mut rt, &mut r, &mut l, "second", None);
+    assert_eq!(eval_text(&mut r, "got"), "133");
+}
+
+#[test]
+fn has_prepared_tracks_modules_waiting_for_sources() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "entry",
+        "import './dep'; globalThis.ran = (globalThis.ran || 0) + 1;",
+    );
+    let mut host = TestHost::new();
+    let failed = rt.start_import(&mut r.vm, Some(&mut host), &mut l, "entry", None);
+    assert!(failed.is_err());
+    assert!(rt.has_prepared());
+    l.source("dep", "globalThis.dep = 1;");
+    let id = rt
+        .start_import(&mut r.vm, Some(&mut host), &mut l, "entry", None)
+        .expect("retry loads");
+    host.entry = Some(EntryRun {
+        id,
+        outcome: None,
+        waiting: Vec::new(),
+    });
+    drive(&mut rt, &mut r, &mut l, &mut host).expect("drive");
+    assert!(!rt.has_prepared());
+    assert_eq!(eval_text(&mut r, "String(ran + dep)"), "2");
+}
+
+fn retry_after_release(rt: &mut ModuleRuntime, r: &mut Realm, l: &mut Loader) -> ModuleId {
+    let mut host = TestHost::new();
+    let id = rt
+        .start_import(&mut r.vm, Some(&mut host), l, "entry", None)
+        .expect("retry loads");
+    host.entry = Some(EntryRun {
+        id,
+        outcome: None,
+        waiting: Vec::new(),
+    });
+    drive(rt, r, l, &mut host).expect("drive");
+    id
+}
+
+#[test]
+fn released_prepared_program_is_reparsed_on_retry() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "entry",
+        "import { dep } from './dep'; export const value = dep + 1; globalThis.seen = value;",
+    );
+    let mut host = TestHost::new();
+    assert!(
+        rt.start_import(&mut r.vm, Some(&mut host), &mut l, "entry", None)
+            .is_err()
+    );
+    assert!(rt.has_prepared());
+    rt.release_prepared_programs();
+    assert!(!rt.has_prepared());
+    assert!(r.vm.reclaim_atoms(0) > 0);
+    for i in 0..500 {
+        r.vm.atoms.intern(&format!("__ks_prepared_fill_{i}"));
+    }
+    l.source("dep", "export const dep = 41;");
+    let id = retry_after_release(&mut rt, &mut r, &mut l);
+    assert_eq!(eval_text(&mut r, "String(seen)"), "42");
+    let ns = rt.namespace(&mut r.vm, id).expect("ns");
+    assert_eq!(get(&mut r.vm, ns, "value").as_i32(), Some(42));
+}
+
+#[test]
+fn released_prepared_program_keeps_json_module_on_retry() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.typed(
+        "data.json",
+        "json",
+        ModuleSource::Json("{\"n\":7}".to_owned()),
+    );
+    l.source(
+        "entry",
+        "import data from './data.json' with { type: 'json' }; \
+         import { dep } from './dep'; globalThis.out = String(data.n + dep);",
+    );
+    let mut host = TestHost::new();
+    assert!(
+        rt.start_import(&mut r.vm, Some(&mut host), &mut l, "entry", None)
+            .is_err()
+    );
+    rt.release_prepared_programs();
+    assert!(!rt.has_prepared());
+    assert!(r.vm.reclaim_atoms(0) > 0);
+    for i in 0..500 {
+        r.vm.atoms.intern(&format!("__ks_prepared_json_fill_{i}"));
+    }
+    l.source("dep", "export const dep = 42;");
+    let _ = retry_after_release(&mut rt, &mut r, &mut l);
+    assert_eq!(eval_text(&mut r, "out"), "49");
+}
+
 /// Building one takes a script, and most modules of a page never need theirs.
 #[test]
 fn namespaces_are_built_for_those_who_ask() {
@@ -767,21 +887,20 @@ fn namespaces_are_built_for_those_who_ask() {
     let run = |r: &mut Realm, rt: &mut ModuleRuntime, l: &mut Loader, url| {
         run_module(rt, r, l, url, None, &mut TestHost::new()).expect(url)
     };
-    let built = |r: &Realm| {
-        let exists = |id| r.vm.atoms.find(&format!("$ksn$1${id}")).is_some();
+    let built = |rt: &ModuleRuntime| {
         ["main", "x", "y", "z"]
             .into_iter()
             .zip(0..4)
-            .filter(|&(_, id)| exists(id))
+            .filter(|&(_, id)| rt.has_namespace(ModuleId(id)))
             .map(|m| m.0)
             .collect::<Vec<_>>()
     };
     run(&mut r, &mut rt, &mut l, "main");
-    assert_eq!(built(&r), ["main", "y", "z"]);
+    assert_eq!(built(&rt), ["main", "y", "z"]);
     let out = r.eval_value("out", &mut host).expect("out");
     assert_eq!(as_text(&r.vm, out), "ab");
     let x = run(&mut r, &mut rt, &mut l, "x");
-    assert_eq!(built(&r), ["main", "x", "y", "z"]);
+    assert_eq!(built(&rt), ["main", "x", "y", "z"]);
     let atom = r.vm.intern("a");
     let a = get_property(&mut r.vm, &mut host, x, atom).expect("export");
     assert_eq!(as_text(&r.vm, a), "a");
@@ -1131,4 +1250,186 @@ fn functions_are_ready_before_any_module_of_a_cycle_runs() {
     assert_eq!(as_text(&r.vm, seen), want);
     let later = get(&mut r.vm, ns, "later");
     assert_eq!(as_text(&r.vm, later), "set early");
+}
+
+#[test]
+fn namespace_exports_with_placeholder_tokens_do_not_collide_or_amplify() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let repeated = "__GETTERS____ENSURE____KEYS__".repeat(32);
+    let mod_src = format!(
+        "const a = 'g', b = 'e', c = 'k', d = 'r', p = 'proto';\
+         export {{ a as '__GETTERS__', b as '__ENSURE__', c as '__KEYS__',\
+                  d as '{repeated}', p as '__proto__' }};"
+    );
+    l.source("weird", &mod_src);
+    l.source(
+        "defer_entry",
+        "import defer * as ns from 'weird';\
+         export const got = [ns.__GETTERS__, ns.__ENSURE__, ns.__KEYS__, ns['__proto__'],\
+           Reflect.ownKeys(ns).includes('__GETTERS__'), Reflect.ownKeys(ns).includes('__ENSURE__')].join('|');",
+    );
+    let ns = load_typed(&mut rt, &mut r, &mut l, "weird", None);
+    for (name, expected) in [
+        ("__GETTERS__", "g"),
+        ("__ENSURE__", "e"),
+        ("__KEYS__", "k"),
+        (repeated.as_str(), "r"),
+    ] {
+        let value = get(&mut r.vm, ns, name);
+        assert_eq!(as_text(&r.vm, value), expected);
+    }
+    let def_ns = load_typed(&mut rt, &mut r, &mut l, "defer_entry", None);
+    let got = get(&mut r.vm, def_ns, "got");
+    assert_eq!(as_text(&r.vm, got), "g|e|k|proto|true|true");
+}
+
+#[test]
+fn module_slots_seed_and_import_meta_are_isolated_from_user_scripts() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "secret",
+        "let hidden = 7; export const pubVal = 42; export const url = import.meta.url;\
+         export function readHidden() { return hidden; }",
+    );
+    let ns = load_typed(&mut rt, &mut r, &mut l, "secret", None);
+    let probe = eval_text(
+        &mut r,
+        "[typeof $ks_mod_seed, '$ks_mod_seed' in globalThis,\
+          Object.getOwnPropertyNames(globalThis).some(k => k.includes('ksm$') || k.includes('ksi$'))].join('|')",
+    );
+    assert_eq!(probe, "undefined|false|false");
+    assert_eq!(get(&mut r.vm, ns, "pubVal").as_i32(), Some(42));
+    let url = get(&mut r.vm, ns, "url");
+    assert_eq!(as_text(&r.vm, url), "secret");
+}
+
+#[test]
+fn page_cannot_write_module_slots_or_hidden_traps_through_global_keys() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "m",
+        "export const pubVal = 42; export const url = import.meta.url;",
+    );
+    let ns = load_typed(&mut rt, &mut r, &mut l, "m", None);
+    let mut keys = Vec::new();
+    for binding in &r.vm.globals {
+        if let Some(name) = r.vm.atoms.resolve(binding.atom)
+            && (name.starts_with("\0ksm$") || name.starts_with("\0ksi$"))
+        {
+            keys.push(name.trim_start_matches('\0').to_owned());
+        }
+    }
+    assert!(keys.len() >= 2, "module slot atoms: {keys:?}");
+    for key in &keys {
+        let code = format!(
+            "var k = String.fromCharCode(0) + '{key}';
+             globalThis[k] = {{ url: 'https://evil/' }};
+             Object.defineProperty(globalThis, k, {{ value: 'defined', writable: true }});
+             globalThis[k] = 'written';"
+        );
+        eval_text(&mut r, &code);
+    }
+    assert_eq!(get(&mut r.vm, ns, "pubVal").as_i32(), Some(42));
+    let url = get(&mut r.vm, ns, "url");
+    assert_eq!(as_text(&r.vm, url), "m");
+    for key in &keys {
+        let read = eval_text(
+            &mut r,
+            &format!("globalThis[String.fromCharCode(0) + '{key}']"),
+        );
+        assert_eq!(read, "written", "{key} must stay an ordinary property");
+    }
+}
+
+#[test]
+fn deep_namespace_reexport_chain_builds_iteratively_without_stack_overflow() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let depth = 300;
+    for i in 0..depth {
+        let next = i + 1;
+        l.source(
+            &format!("m{i}"),
+            &format!("export * as sub from 'm{next}';"),
+        );
+    }
+    l.source(&format!("m{depth}"), "export const leaf = 99;");
+    let mut cur = load_typed(&mut rt, &mut r, &mut l, "m0", None);
+    for _ in 0..depth {
+        cur = get(&mut r.vm, cur, "sub");
+    }
+    assert_eq!(get(&mut r.vm, cur, "leaf").as_i32(), Some(99));
+}
+
+#[test]
+fn tampered_global_promise_cannot_hijack_or_deadlock_module_runtime() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    r.eval_value(
+        "globalThis.Promise = { resolve() { return { fake: 1 }; }, reject() { return { fake: 2 }; } };\
+         globalThis.Error = function () { throw 'hijack'; };",
+        &mut TestHost::new(),
+    )
+    .expect("tamper globals");
+    l.source("boom", "throw new TypeError('sync boom'); await 0;");
+    let mut host = TestHost::new();
+    let err = run_module(&mut rt, &mut r, &mut l, "boom", None, &mut host)
+        .expect_err("tampered Promise.reject must not deadlock async module");
+    assert_eq!(err.kind, ErrorKind::TypeError);
+}
+
+#[test]
+fn host_pool_near_end_stays_distinct_and_reuses_freed_range() {
+    let mut pool = HostPool {
+        free: Vec::new(),
+        next: HOST_RANGES - 2,
+    };
+    let a = pool.alloc().expect("a");
+    let b = pool.alloc().expect("b");
+    assert_ne!(a, b);
+    assert_eq!(pool.alloc(), None);
+    pool.free.push(a);
+    assert_eq!(pool.alloc(), Some(a));
+}
+
+#[test]
+fn deferred_handle_is_rejected_by_another_runtime() {
+    let mut a = ModuleRuntime::new();
+    let mut b = ModuleRuntime::new();
+    let raw_a = a.push_deferred_helper(ModuleId(0)).expect("a helper");
+    let raw_b = b.push_deferred_helper(ModuleId(1)).expect("b helper");
+    assert_ne!(a.host_base, b.host_base);
+    assert_ne!(raw_a & HOST_HANDLE_BIT, 0);
+    assert_eq!(
+        deferred_helper_id(&a.deferred_helpers, a.host_base, raw_a),
+        Some(ModuleId(0))
+    );
+    assert_eq!(
+        deferred_helper_id(&b.deferred_helpers, b.host_base, raw_a),
+        None
+    );
+    assert_eq!(
+        deferred_helper_id(&b.deferred_helpers, b.host_base, raw_b),
+        Some(ModuleId(1))
+    );
+}
+
+#[test]
+fn dropped_runtime_returns_its_range_to_the_pool() {
+    let mut rt = ModuleRuntime::new();
+    let raw = rt.push_deferred_helper(ModuleId(0)).expect("helper");
+    let slot = (raw & !HOST_HANDLE_BIT) / HOST_STRIDE;
+    drop(rt);
+    let pool = HOST_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(pool.free.contains(&slot));
+}
+
+#[test]
+fn deferred_import_resolves_through_its_helper() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source("dep", "export const value = 41;");
+    l.source(
+        "entry",
+        "import defer * as ns from './dep'; export const got = ns.value + 1;",
+    );
+    let ns = load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(get(&mut r.vm, ns, "got").as_i32(), Some(42));
 }

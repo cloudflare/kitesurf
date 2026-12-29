@@ -82,8 +82,8 @@ fn registry_object(vm: &mut Vm) -> ObjectId {
         return id;
     }
     let atom = vm.atoms.intern(REGISTRY_KEY);
-    if let Some(binding) = vm.global_binding(atom)
-        && let Some(id) = binding.value.as_object()
+    if let Some(value) = vm.hidden_global(atom)
+        && let Some(id) = value.as_object()
     {
         vm.symbol_registry = Some(id);
         return id;

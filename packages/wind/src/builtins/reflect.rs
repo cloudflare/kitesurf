@@ -261,7 +261,10 @@ pub fn object_set(
         }
         let mut writable = true;
         let mut current = Some(id);
+        let hop_roots = vm.heap.roots.len();
         while let Some(obj) = current {
+            vm.heap.roots.truncate(hop_roots);
+            vm.root_temp(Value::from_object(obj));
             if is_proxy(vm, obj) {
                 return proxy::proxy_set(vm, host, obj, atom, value, receiver);
             }
@@ -295,6 +298,7 @@ pub fn object_set(
             writable = desc.writable.unwrap_or(false);
             break;
         }
+        vm.heap.roots.truncate(hop_roots);
         if !writable || !receiver.is_object() {
             return Ok(false);
         }

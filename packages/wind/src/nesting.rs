@@ -54,9 +54,14 @@ const NO_STAGE: Stage = Stage {
 struct Anchor {
     addr: usize,
     weight: usize,
+    depth: u32,
 }
 
-const NO_ANCHOR: Anchor = Anchor { addr: 0, weight: 0 };
+const NO_ANCHOR: Anchor = Anchor {
+    addr: 0,
+    weight: 0,
+    depth: 0,
+};
 
 thread_local! {
     /// Highest depth known to be inside the budget; `u32::MAX` when no stage is active.
@@ -64,7 +69,6 @@ thread_local! {
     static STAGE: Cell<Stage> = const { Cell::new(NO_STAGE) };
     static ANCHOR: Cell<Anchor> = const { Cell::new(NO_ANCHOR) };
 }
-
 #[inline(always)]
 fn probe_addr() -> usize {
     let probe = 0u8;
@@ -101,18 +105,87 @@ impl Drop for StageGuard {
     }
 }
 
-/// Raises the stack anchor to an outer entry's base address and records the guarded stack weight.
-pub(crate) fn set_anchor(addr: usize, weight: u32) {
-    let weight = 512 * weight as usize;
+/// Pushes one guarded stack entry onto the thread-wide anchor, accumulating weight across realms.
+pub(crate) fn push_anchor(addr: usize, weight_delta: u32) {
+    let delta = 512usize.saturating_mul(weight_delta as usize);
     ANCHOR.with(|cell| {
         let current = cell.get();
-        let addr = if current.addr == 0 || addr > current.addr {
+        let next_addr = if current.depth == 0 || current.addr == 0 || addr > current.addr {
             addr
         } else {
             current.addr
         };
-        cell.set(Anchor { addr, weight });
+        cell.set(Anchor {
+            addr: next_addr,
+            weight: current.weight.saturating_add(delta),
+            depth: current.depth.saturating_add(1),
+        });
     });
+}
+
+/// Pops one guarded stack entry from the thread-wide anchor without clobbering outer realms.
+pub(crate) fn pop_anchor(weight_delta: u32) {
+    let delta = 512usize.saturating_mul(weight_delta as usize);
+    ANCHOR.with(|cell| {
+        let current = cell.get();
+        let depth = current.depth.saturating_sub(1);
+        if depth == 0 {
+            cell.set(NO_ANCHOR);
+        } else {
+            cell.set(Anchor {
+                addr: current.addr,
+                weight: current.weight.saturating_sub(delta),
+                depth,
+            });
+        }
+    });
+}
+
+/// Adds `weight_delta` units to the active thread-wide anchor without changing its depth.
+pub(crate) fn add_anchor_weight(weight_delta: u32) {
+    let delta = 512usize.saturating_mul(weight_delta as usize);
+    ANCHOR.with(|cell| {
+        let current = cell.get();
+        if current.depth == 0 {
+            return;
+        }
+        cell.set(Anchor {
+            weight: current.weight.saturating_add(delta),
+            ..current
+        });
+    });
+}
+
+/// Removes `weight_delta` units added by `add_anchor_weight`.
+pub(crate) fn remove_anchor_weight(weight_delta: u32) {
+    let delta = 512usize.saturating_mul(weight_delta as usize);
+    ANCHOR.with(|cell| {
+        let current = cell.get();
+        if current.depth == 0 {
+            return;
+        }
+        cell.set(Anchor {
+            weight: current.weight.saturating_sub(delta),
+            ..current
+        });
+    });
+}
+
+/// Returns `(base_addr, cumulative_weight_bytes)` for the active thread-wide stack anchor.
+pub(crate) fn active_anchor(fallback_addr: usize) -> (usize, usize) {
+    ANCHOR.with(|cell| {
+        let current = cell.get();
+        if current.depth == 0 {
+            (fallback_addr, 0)
+        } else {
+            let addr = if current.addr == 0 {
+                fallback_addr
+            } else {
+                current.addr
+            };
+            (addr, current.weight)
+        }
+    })
 }
 
 /// Starts a stack budget for one parse or compile stage.
@@ -124,6 +197,7 @@ pub(crate) fn start() -> StageGuard {
             cell.set(Anchor {
                 addr: probe,
                 weight: current.weight,
+                depth: current.depth,
             });
             (probe, current.weight)
         } else {
@@ -328,6 +402,7 @@ mod tests {
         let anchor = Anchor {
             addr: probe_addr(),
             weight: BUDGET - 12 * 1024,
+            depth: 1,
         };
         ANCHOR.with(|cell| cell.set(anchor));
         let stage = start();
@@ -335,6 +410,24 @@ mod tests {
         drop(stage);
         ANCHOR.with(|cell| cell.set(previous));
         assert!(safe <= 1);
+    }
+
+    #[test]
+    fn nested_anchor_pop_preserves_outer_realm_weight() {
+        let previous = ANCHOR.with(Cell::get);
+        ANCHOR.with(|cell| cell.set(NO_ANCHOR));
+        let outer_addr = probe_addr().saturating_add(4096);
+        let inner_addr = probe_addr();
+        push_anchor(outer_addr, 500);
+        push_anchor(inner_addr, 1);
+        assert_eq!(active_anchor(0), (outer_addr, 501 * 512));
+        pop_anchor(1);
+        assert_eq!(active_anchor(0), (outer_addr, 500 * 512));
+        assert_eq!(limit_error_kind(), ErrorKind::RangeError);
+        pop_anchor(500);
+        assert_eq!(active_anchor(0), (0, 0));
+        assert_eq!(limit_error_kind(), ErrorKind::SyntaxError);
+        ANCHOR.with(|cell| cell.set(previous));
     }
 
     #[test]

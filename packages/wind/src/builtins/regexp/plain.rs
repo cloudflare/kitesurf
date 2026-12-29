@@ -25,7 +25,10 @@ pub(super) fn match_shape(vm: &mut Vm) -> ShapeId {
     let mut shape = ShapeId::DENSE_ARRAY;
     for name in ["index", "input", "groups"] {
         let atom = vm.atoms.intern(name);
-        shape = vm.heap.shapes.transition(shape, atom, PFlags::DEFAULT);
+        shape = vm
+            .heap
+            .shapes
+            .transition_engine(shape, atom, PFlags::DEFAULT);
     }
     vm.heap.regexp_lookups.match_shape = Some(shape);
     shape
@@ -415,12 +418,12 @@ fn exec_all_global(
     })
 }
 
-fn template_is_plain(strings: &mut crate::string::StringArena, template: Sid) -> bool {
-    match strings.read(template) {
+fn template_is_plain(strings: &mut crate::string::StringArena, template: Sid) -> R<bool> {
+    Ok(match strings.try_read(template)? {
         Text::Latin1(bytes) => !bytes.contains(&b'$'),
         Text::Utf16(units) => !units.contains(&DOLLAR),
         Text::Wide(wide) => !wide.iter().any(|unit| unit == DOLLAR),
-    }
+    })
 }
 
 pub(super) fn match_strings(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
@@ -675,21 +678,12 @@ struct Output {
 impl Output {
     /// Most replacements change little, so the result is about as long as the input.
     /// Text that is not Latin-1 starts over in another buffer anyway.
-    fn for_input(input: Text<'_>) -> Self {
+    fn for_input(input: Text<'_>) -> R<Self> {
         let text = match input {
-            Text::Latin1(bytes) => TextBuilder::with_capacity(bytes.len()),
+            Text::Latin1(bytes) => TextBuilder::try_with_capacity(bytes.len())?,
             Text::Utf16(_) | Text::Wide(_) => TextBuilder::default(),
         };
-        Self { text, copied: 0 }
-    }
-
-    /// A short template can ask for more text than there is memory. The script gets an error then,
-    /// where growing the buffer without asking first would end the whole program.
-    fn make_room(&mut self, more: usize) -> R<()> {
-        if self.text.len() + more > MAX_STRING_UNITS as usize || !self.text.try_reserve(more) {
-            return Err(err(ErrorKind::RangeError, "Invalid string length"));
-        }
-        Ok(())
+        Ok(Self { text, copied: 0 })
     }
 
     fn push(&mut self, text: Text<'_>) -> R<()> {
@@ -698,9 +692,7 @@ impl Output {
         if text.len() == 0 {
             return Ok(());
         }
-        self.make_room(text.len())?;
-        self.text.push_text(text);
-        Ok(())
+        self.text.try_push_text(text)
     }
 
     /// Copies the text between the last match and this one, and skips the match.
@@ -712,20 +704,18 @@ impl Output {
     }
 
     fn push_value(&mut self, vm: &mut Vm, host: H<'_>, value: V) -> R<()> {
-        let id = match value.as_string() {
-            Some(id) => id,
-            None if self.text.push_primitive(&vm.heap.strings, value) => return Ok(()),
-            None => to_str(vm, host, value)?,
-        };
-        self.make_room(vm.heap.strings.len(id) as usize)?;
-        self.text.push_string(&vm.heap.strings, id);
-        Ok(())
+        if self.text.try_push_primitive(&vm.heap.strings, value)? {
+            return Ok(());
+        }
+        let id = to_str(vm, host, value)?;
+        self.text.try_push_string(&vm.heap.strings, id)
     }
 
     fn finish(mut self, vm: &mut Vm, input: Sid) -> R<V> {
         let end = vm.heap.strings.len(input);
-        self.keep(vm.heap.strings.read(input), &(end..end))?;
-        Ok(sv(self.text.finish(&mut vm.heap.strings)))
+        let text = vm.heap.strings.try_read(input)?;
+        self.keep(text, &(end..end))?;
+        Ok(sv(self.text.try_finish(&mut vm.heap.strings)?))
     }
 }
 
@@ -758,7 +748,7 @@ fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[Reg
     with_roots(vm, |vm| {
         vm.root_temp(sv(input));
         vm.root_temp(function);
-        let mut out = Output::for_input(vm.heap.strings.read(input));
+        let mut out = Output::for_input(vm.heap.strings.try_read(input)?)?;
         with_callback_dyn(
             vm,
             host,
@@ -770,7 +760,7 @@ fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[Reg
                     let args = replacer_args(vm, host, input, matched)?;
                     let value = replacer.call_all(vm, host, &args)?;
                     vm.root_temp(value);
-                    out.keep(vm.heap.strings.read(input), &matched.range)?;
+                    out.keep(vm.heap.strings.try_read(input)?, &matched.range)?;
                     out.push_value(vm, host, value)?;
                     vm.heap.roots.truncate(roots);
                 }
@@ -811,7 +801,7 @@ fn call_replacer_ranges_fallback(
     with_roots(vm, |vm| {
         vm.root_temp(sv(input));
         vm.root_temp(function);
-        let mut out = Output::for_input(vm.heap.strings.read(input));
+        let mut out = Output::for_input(vm.heap.strings.try_read(input)?)?;
         with_callback_dyn(
             vm,
             host,
@@ -829,7 +819,7 @@ fn call_replacer_ranges_fallback(
                     let value =
                         replacer.call(vm, host, &[slice_val, num(range.start), sv(input)])?;
                     vm.root_temp(value);
-                    out.keep(vm.heap.strings.read(input), range)?;
+                    out.keep(vm.heap.strings.try_read(input)?, range)?;
                     out.push_value(vm, host, value)?;
                     vm.heap.roots.truncate(roots);
                 }
@@ -844,13 +834,16 @@ fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V>
     let first = found.first();
     let groups = first.map_or(0, |first| first.captures.len());
     let named = first.is_some_and(|first| !first.named_groups.is_empty());
-    let (text, template) = vm.heap.strings.read_pair(input, template);
-    let parts = match template {
-        Text::Latin1(bytes) => parts_of(Units::Bytes(bytes), groups, named),
-        Text::Utf16(units) => parts_of(Units::Wide(units), groups, named),
-        Text::Wide(wide) => parts_of(Units::Wide(&wide.to_vec()), groups, named),
+    let parts = {
+        let (_, text) = vm.heap.strings.try_read_pair(input, template)?;
+        match text {
+            Text::Latin1(bytes) => parts_of(Units::Bytes(bytes), groups, named),
+            Text::Utf16(units) => parts_of(Units::Wide(units), groups, named),
+            Text::Wide(wide) => parts_of(Units::Wide(&wide.try_to_vec()?), groups, named),
+        }
     };
-    let mut out = Output::for_input(text);
+    let (text, template) = vm.heap.strings.try_read_pair(input, template)?;
+    let mut out = Output::for_input(text)?;
     for matched in found {
         out.keep(text, &matched.range)?;
         for part in &parts {
@@ -870,7 +863,7 @@ const PLAIN_REPLACE_FLAT_MAX: usize = 256 * 1024;
 fn expand_plain_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u32>]) -> R<V> {
     let both_ascii = vm.heap.strings.is_ascii(input) && vm.heap.strings.is_ascii(template);
     if let (Text::Latin1(in_bytes), Text::Latin1(tpl_bytes)) =
-        vm.heap.strings.read_pair(input, template)
+        vm.heap.strings.try_read_pair(input, template)?
     {
         let mut matched_len = 0usize;
         for range in ranges {
@@ -914,13 +907,16 @@ fn expand_plain_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u
 /// Parses template references once and appends each match range in order.
 #[inline(never)]
 fn expand_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u32>]) -> R<V> {
-    let (text, template) = vm.heap.strings.read_pair(input, template);
-    let parts = match template {
-        Text::Latin1(bytes) => parts_of(Units::Bytes(bytes), 0, false),
-        Text::Utf16(units) => parts_of(Units::Wide(units), 0, false),
-        Text::Wide(wide) => parts_of(Units::Wide(&wide.to_vec()), 0, false),
+    let parts = {
+        let (_, text) = vm.heap.strings.try_read_pair(input, template)?;
+        match text {
+            Text::Latin1(bytes) => parts_of(Units::Bytes(bytes), 0, false),
+            Text::Utf16(units) => parts_of(Units::Wide(units), 0, false),
+            Text::Wide(wide) => parts_of(Units::Wide(&wide.try_to_vec()?), 0, false),
+        }
     };
-    let mut out = Output::for_input(text);
+    let (text, template) = vm.heap.strings.try_read_pair(input, template)?;
+    let mut out = Output::for_input(text)?;
     for matched in ranges {
         out.keep(text, matched)?;
         for part in &parts {
@@ -963,10 +959,10 @@ fn replace_complex(
 ) -> R<V> {
     let global = plain.flags.0 & Flags::GLOBAL != 0;
     if global {
-        let ranges_only = matches!(
-            replacement,
-            Replacement::Template(t) if template_is_plain(&mut vm.heap.strings, t)
-        );
+        let ranges_only = match replacement {
+            Replacement::Template(t) => template_is_plain(&mut vm.heap.strings, t)?,
+            Replacement::Function(_) => false,
+        };
         return match exec_all_global(vm, plain, input, ranges_only)? {
             engine::GlobalMatches::Empty => Ok(sv(input)),
             engine::GlobalMatches::Ranges(mut ranges) => match replacement {
@@ -988,7 +984,7 @@ fn replace_complex(
         };
     }
     if let Replacement::Template(template) = replacement
-        && template_is_plain(&mut vm.heap.strings, template)
+        && template_is_plain(&mut vm.heap.strings, template)?
     {
         return match exec_range_plain(vm, plain, input)? {
             None => Ok(sv(input)),

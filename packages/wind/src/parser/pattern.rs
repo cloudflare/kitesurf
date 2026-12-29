@@ -6,6 +6,8 @@
 
 pub(crate) use super::decl_scope::collect_pat_names;
 
+use super::decl_scope::{FEW_NAMES, resolve_obj_error};
+
 use smallvec::SmallVec;
 
 use super::ast::{ArrayElem, ExprId, ExprKind, ForHead, PatId, PatKind, PatProp, PropAst, Range};
@@ -14,6 +16,7 @@ use super::{Parser, Punct};
 use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
+use crate::small_map::SmallSet;
 
 /// Hard reserved words, sorted for binary search.
 const HARD_KEYWORDS: [&str; 36] = [
@@ -59,8 +62,7 @@ fn is_hard_keyword_name(name: &str) -> bool {
     HARD_KEYWORDS.binary_search(&name).is_ok()
 }
 
-fn is_strict_reserved_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
+fn is_strict_reserved_name(bytes: &[u8]) -> bool {
     match bytes.len() {
         3 => bytes == b"let",
         5 => bytes == b"yield",
@@ -93,11 +95,11 @@ pub(crate) struct FormalParams {
 
 impl Parser<'_> {
     #[inline]
-    pub(crate) fn token_identifier_text(&self, atom: Atom, span: Span, has_escape: bool) -> &str {
+    pub(crate) fn token_identifier_bytes(&self, atom: Atom, span: Span, has_escape: bool) -> &[u8] {
         if has_escape {
-            self.atom_text(atom)
+            self.atom_text(atom).as_bytes()
         } else {
-            self.slice(span)
+            self.span_bytes(span)
         }
     }
 
@@ -105,15 +107,15 @@ impl Parser<'_> {
     #[optimize(size)]
     pub(crate) fn check_reserved_word(
         &self,
-        name: &str,
+        name: &[u8],
         span: Span,
         await_reserved: bool,
         yield_reserved: bool,
     ) -> Result<(), JsError> {
-        if await_reserved && name == "await" {
+        if await_reserved && name == b"await" {
             return Err(JsError::syntax("Unexpected reserved word 'await'", span));
         }
-        if yield_reserved && name == "yield" {
+        if yield_reserved && name == b"yield" {
             return Err(JsError::syntax("Unexpected reserved word 'yield'", span));
         }
         Ok(())
@@ -140,17 +142,17 @@ impl Parser<'_> {
         if !matches!(first, b'a' | b'y' | b'l' | b'p' | b's' | b'i') {
             return Ok(());
         }
-        let name = self.slice(span);
-        if first == b'a' && name == "arguments" {
+        let name = self.span_bytes(span);
+        if first == b'a' && name == b"arguments" {
             self.note_arguments_reference(span)?;
         }
         if !self.strict && !self.ctx.await_reserved && !self.ctx.yield_reserved {
             return Ok(());
         }
-        if self.ctx.await_reserved && first == b'a' && name == "await" {
+        if self.ctx.await_reserved && first == b'a' && name == b"await" {
             return Err(syntax_error("Unexpected reserved word 'await'", span));
         }
-        if self.ctx.yield_reserved && first == b'y' && name == "yield" {
+        if self.ctx.yield_reserved && first == b'y' && name == b"yield" {
             return Err(syntax_error("Unexpected reserved word 'yield'", span));
         }
         if self.strict && is_strict_reserved_name(name) {
@@ -170,10 +172,11 @@ impl Parser<'_> {
         if self.atom_text(atom) == "arguments" {
             self.note_arguments_reference(span)?;
         }
-        let name = self.atom_text(atom);
-        if is_hard_keyword_name(name) {
+        let text = self.atom_text(atom);
+        if is_hard_keyword_name(text) {
             return Err(syntax_error("Unexpected reserved word", span));
         }
+        let name = text.as_bytes();
         self.check_reserved_word(name, span, self.ctx.await_reserved, self.ctx.yield_reserved)?;
         if self.strict && is_strict_reserved_name(name) {
             return Err(syntax_error("Unexpected strict mode reserved word", span));
@@ -206,17 +209,17 @@ impl Parser<'_> {
         if !is_lexical && !strict {
             return Ok(());
         }
-        let name = self.token_identifier_text(atom, span, has_escape);
-        let Some(&first) = name.as_bytes().first() else {
+        let name = self.token_identifier_bytes(atom, span, has_escape);
+        let Some(&first) = name.first() else {
             return Ok(());
         };
-        if is_lexical && first == b'l' && name == "let" {
+        if is_lexical && first == b'l' && name == b"let" {
             return Err(syntax_error(
                 "let is disallowed as a lexically bound name",
                 span,
             ));
         }
-        if strict && matches!(first, b'a' | b'e') && (name == "eval" || name == "arguments") {
+        if strict && matches!(first, b'a' | b'e') && (name == b"eval" || name == b"arguments") {
             return Err(syntax_error(
                 "Unexpected eval or arguments in strict mode",
                 span,
@@ -227,12 +230,12 @@ impl Parser<'_> {
 
     #[optimize(size)]
     pub(crate) fn check_strict_binding_name(&self, atom: Atom, span: Span) -> Result<(), JsError> {
-        let escaped = self.slice(span).as_bytes().contains(&b'\\');
-        let name = self.token_identifier_text(atom, span, escaped);
-        if escaped && is_hard_keyword_name(name) {
+        let escaped = self.span_bytes(span).contains(&b'\\');
+        if escaped && is_hard_keyword_name(self.atom_text(atom)) {
             return Err(JsError::syntax("Unexpected reserved word", span));
         }
-        if is_strict_reserved_name(name) || name == "eval" || name == "arguments" {
+        let name = self.token_identifier_bytes(atom, span, escaped);
+        if is_strict_reserved_name(name) || name == b"eval" || name == b"arguments" {
             return Err(JsError::syntax(
                 "Unexpected strict mode reserved word",
                 span,
@@ -495,8 +498,13 @@ impl Parser<'_> {
         names: &[BoundName],
         span: Span,
     ) -> Result<(), JsError> {
+        let mut seen: SmallSet<Atom> = SmallSet::default();
         for (index, &(atom, name_span)) in names.iter().enumerate() {
-            let duplicate = names[..index].iter().any(|&(other, _)| other == atom);
+            let duplicate = if names.len() <= FEW_NAMES {
+                names[..index].iter().any(|&(other, _)| other == atom)
+            } else {
+                !seen.insert(atom)
+            };
             if duplicate {
                 let err_span = if name_span.start == name_span.end {
                     span
@@ -595,7 +603,7 @@ impl Parser<'_> {
         if let Some(props) = object {
             self.check_object_target(props, span)?;
             if !self.pending_obj_errors.is_empty() {
-                self.pending_obj_errors.retain(|&(id, _)| id != expr);
+                resolve_obj_error(&mut self.pending_obj_errors, expr);
             }
             return Ok(());
         }

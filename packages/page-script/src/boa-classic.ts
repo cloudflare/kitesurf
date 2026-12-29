@@ -6,18 +6,23 @@
 
 import { extractTopLevelDecls } from "@kitesurf/script-gate";
 
-const BLOCKED_GLOBAL_NAMES = new Set(["window", "globalThis", "self"]);
-
 // An inserted script runs in Wind and a parser script in V8, so neither sees the `let`, `const` and
 // class declarations of the other. Wind itself puts each `var` and function on window.
 export function globalizeForBoa(source: string): string {
   const scan = extractTopLevelDecls(source);
-  const skipped = new Set([...scan.varNames, ...BLOCKED_GLOBAL_NAMES]);
-  const copies = scan.names
-    .filter((name) => !skipped.has(name))
-    .map(
-      (name) =>
-        `try { if (typeof ${name} !== "undefined") window.${name} = ${name}; } catch (e) {}`,
-    );
-  return copies.length === 0 ? source : `${source}\n${copies.join("\n")}\n`;
+  let copies = "";
+  for (let nameIndex = 0; nameIndex < scan.names.length; nameIndex++) {
+    const name = scan.names[nameIndex];
+    if (name === undefined || isSkippedGlobalName(name, scan.varNames)) continue;
+    copies += `try { if (typeof ${name} !== "undefined") window.${name} = ${name}; } catch (e) {}\n`;
+  }
+  return copies === "" ? source : `${source}\n${copies}`;
+}
+
+function isSkippedGlobalName(name: string, varNames: readonly string[]): boolean {
+  if (name === "window" || name === "globalThis" || name === "self") return true;
+  for (let index = 0; index < varNames.length; index++) {
+    if (varNames[index] === name) return true;
+  }
+  return false;
 }

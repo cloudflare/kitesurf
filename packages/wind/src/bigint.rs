@@ -6,10 +6,9 @@
 
 use core::cmp::Ordering;
 use core::fmt;
-use core::ops::{
-    Add, AddAssign, BitAnd, BitOr, BitXor, Div, Mul, MulAssign, Neg, Not, Rem, Shl, Shr, Sub,
-    SubAssign,
-};
+use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Rem, Shl, Shr, Sub, SubAssign};
+#[cfg(test)]
+use core::ops::{BitAnd, BitOr, BitXor, Not};
 mod arith;
 mod radix;
 pub(crate) mod small;
@@ -24,6 +23,7 @@ use arith::{
 #[cfg(test)]
 use arith::mul_schoolbook;
 pub const MAX_BIGINT_BITS: u64 = (1u64 << 30) - 64;
+const BITWISE_STACK_LIMBS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BigIntOverflow;
@@ -40,10 +40,12 @@ pub(crate) fn try_vec_zeroed(len: usize) -> Result<Vec<u64>, BigIntOverflow> {
     Ok(vec)
 }
 
+pub(crate) fn check_bits_within(bits: u64, limit: u64) -> Result<(), BigIntOverflow> {
+    (bits <= limit).then_some(()).ok_or(BigIntOverflow)
+}
+
 pub(crate) fn check_bits(bits: u64) -> Result<(), BigIntOverflow> {
-    (bits <= MAX_BIGINT_BITS)
-        .then_some(())
-        .ok_or(BigIntOverflow)
+    check_bits_within(bits, MAX_BIGINT_BITS)
 }
 
 /// The sign of a [`BigInt`].
@@ -116,14 +118,17 @@ impl BigUint {
             limbs: Limbs::Heap(limbs),
         }
     }
-    pub(crate) fn from_u64_slice(limbs: &[u64]) -> BigUint {
+    pub(crate) fn try_from_u64_slice(limbs: &[u64]) -> Result<BigUint, BigIntOverflow> {
         match arith::trim_slice(limbs) {
-            [] => BigUint::ZERO,
-            &[v] => BigUint::from(v),
-            trimmed => BigUint {
+            [] => Ok(BigUint::ZERO),
+            &[v] => Ok(BigUint::from(v)),
+            trimmed => Ok(BigUint {
                 limbs: Limbs::Heap(Box::from(trimmed)),
-            },
+            }),
         }
+    }
+    pub(crate) fn from_u64_slice(limbs: &[u64]) -> BigUint {
+        BigUint::try_from_u64_slice(limbs).expect("BigInt overflow")
     }
     pub(crate) fn heap_limbs(&self) -> Option<&[u64]> {
         match &self.limbs {
@@ -135,6 +140,19 @@ impl BigUint {
         match &self.limbs {
             Limbs::Inline(lo, hi) => inline_u64(*lo, *hi),
             Limbs::Heap(data) => data[0],
+        }
+    }
+    fn limb_at(&self, index: usize) -> u64 {
+        match &self.limbs {
+            Limbs::Inline(0, 0) => 0,
+            Limbs::Inline(lo, hi) => {
+                if index == 0 {
+                    inline_u64(*lo, *hi)
+                } else {
+                    0
+                }
+            }
+            Limbs::Heap(data) => data.get(index).copied().unwrap_or(0),
         }
     }
     #[inline(always)]
@@ -179,6 +197,23 @@ impl BigUint {
                 .get(index)
                 .is_some_and(|&limb| (limb >> (bit % 64)) & 1 != 0)
         })
+    }
+    fn bit_sub_one(&self, bit: u64) -> bool {
+        let Ok(index) = usize::try_from(bit / 64) else {
+            return false;
+        };
+        let offset = (bit % 64) as u32;
+        let mut lowest = 0usize;
+        while self.limb_at(lowest) == 0 {
+            lowest += 1;
+        }
+        if index < lowest {
+            return true;
+        }
+        if index == lowest {
+            return (self.limb_at(lowest).wrapping_sub(1) >> offset) & 1 != 0;
+        }
+        (self.limb_at(index) >> offset) & 1 != 0
     }
     pub fn iter_u32_digits(&self) -> U32Digits<'_> {
         match &self.limbs {
@@ -277,6 +312,9 @@ impl BigUint {
             (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
                 let a = inline_u64(*alo, *ahi);
                 let b = inline_u64(*blo, *bhi);
+                if a < b {
+                    return Err(BigIntOverflow);
+                }
                 return Ok(BigUint::from(a - b));
             }
             (Limbs::Heap(a), Limbs::Heap(b)) => sub_limbs(a, b)?,
@@ -333,30 +371,32 @@ impl BigUint {
             }
         }
     }
-    fn shift_left(&self, shift: u64) -> BigUint {
-        if shift == 0 {
-            return self.clone();
+    pub fn checked_shl(&self, shift: u64) -> Result<BigUint, BigIntOverflow> {
+        if shift == 0 || self.is_zero() {
+            return Ok(self.clone());
         }
+        check_bits(self.bits().checked_add(shift).ok_or(BigIntOverflow)?)?;
         if let Some(a) = self.as_u64()
             && shift < 64
         {
             let lo = a << shift;
             let hi = a >> (64 - shift);
-            return BigUint::from_u64_pair(lo, hi);
+            return Ok(BigUint::from_u64_pair(lo, hi));
         }
-        let limbs = self.with_u64_limbs(|limbs| shl_limbs(limbs, shift).expect("BigInt overflow"));
-        BigUint::from_u64_vec(limbs)
+        let limbs = self.with_u64_limbs(|limbs| shl_limbs(limbs, shift))?;
+        Ok(BigUint::from_u64_vec(limbs))
     }
-    fn shift_right(&self, shift: u64) -> BigUint {
+    pub fn checked_shr(&self, shift: u64) -> Result<BigUint, BigIntOverflow> {
         if shift == 0 {
-            return self.clone();
+            return Ok(self.clone());
         }
         if let Some(a) = self.as_u64()
             && shift < 64
         {
-            return BigUint::from(a >> shift);
+            return Ok(BigUint::from(a >> shift));
         }
-        BigUint::from_u64_vec(self.with_u64_limbs(|limbs| shr_limbs(limbs, shift)))
+        let limbs = self.with_u64_limbs(|limbs| shr_limbs(limbs, shift));
+        Ok(BigUint::from_u64_vec(limbs))
     }
 }
 
@@ -453,6 +493,13 @@ impl BigInt {
     pub fn new(sign: Sign, digits: Vec<u32>) -> BigInt {
         BigInt::from_biguint(sign, BigUint::new(digits))
     }
+    pub(crate) fn try_from_u64_slice(sign: Sign, limbs: &[u64]) -> Result<BigInt, BigIntOverflow> {
+        Ok(BigInt::from_biguint(
+            sign,
+            BigUint::try_from_u64_slice(limbs)?,
+        ))
+    }
+    #[cfg(test)]
     pub(crate) fn from_u64_slice(sign: Sign, limbs: &[u64]) -> BigInt {
         BigInt::from_biguint(sign, BigUint::from_u64_slice(limbs))
     }
@@ -479,7 +526,7 @@ impl BigInt {
         match self.sign {
             Sign::Zero => false,
             Sign::Plus => self.mag.bit(bit),
-            Sign::Minus => !(&self.mag - &BigUint::ONE).bit(bit),
+            Sign::Minus => !self.mag.bit_sub_one(bit),
         }
     }
     pub fn iter_u32_digits(&self) -> U32Digits<'_> {
@@ -519,14 +566,18 @@ impl BigInt {
     pub fn parse_bytes(buf: &[u8], radix: u32) -> Option<BigInt> {
         Self::try_parse_bytes(buf, radix).ok().flatten()
     }
-    pub fn to_str_radix(&self, radix: u32) -> String {
-        let magnitude = self.mag.to_str_radix(radix);
-        if self.sign == Sign::Minus {
-            format!("-{magnitude}")
-        } else {
-            magnitude
+    pub fn try_to_str_radix(&self, radix: u32) -> Result<String, BigIntOverflow> {
+        let magnitude = self.mag.try_to_str_radix(radix)?;
+        if self.sign != Sign::Minus {
+            return Ok(magnitude);
         }
+        Ok(format!("-{magnitude}"))
     }
+    pub fn to_str_radix(&self, radix: u32) -> String {
+        self.try_to_str_radix(radix)
+            .expect("BigInt formatting overflow")
+    }
+    #[cfg(test)]
     pub fn pow(&self, exponent: u32) -> BigInt {
         self.checked_pow(exponent).expect("BigInt overflow")
     }
@@ -566,39 +617,130 @@ impl BigInt {
         if self.sign == Sign::Zero || shift == 0 {
             return Ok(self.clone());
         }
-        check_bits(self.bits().checked_add(shift).ok_or(BigIntOverflow)?)?;
-        if let (Some(a), true) = (self.mag.as_u64(), shift < 64) {
-            let lo = a << shift;
-            let hi = a >> (64 - shift);
-            let mag = BigUint::from_u64_pair(lo, hi);
-            return Ok(BigInt::from_biguint(self.sign, mag));
-        }
-        let limbs = self.mag.with_u64_limbs(|limbs| shl_limbs(limbs, shift))?;
-        Ok(BigInt::from_biguint(
-            self.sign,
-            BigUint::from_u64_vec(limbs),
-        ))
+        let mag = self.mag.checked_shl(shift)?;
+        Ok(BigInt::from_biguint(self.sign, mag))
     }
-    fn shift_left(&self, shift: u64) -> BigInt {
-        if self.sign == Sign::Zero {
-            return BigInt::ZERO;
+    pub fn checked_shr(&self, shift: u64) -> Result<BigInt, BigIntOverflow> {
+        if self.sign == Sign::Zero || shift == 0 {
+            return Ok(self.clone());
         }
-        BigInt::from_biguint(self.sign, self.mag.shift_left(shift))
+        let quotient = self.mag.checked_shr(shift)?;
+        if self.sign == Sign::Plus {
+            return Ok(BigInt::from_biguint(Sign::Plus, quotient));
+        }
+        let low = self.mag.with_u64_limbs(|limbs| any_low_bits(limbs, shift));
+        let mag = if low {
+            quotient.checked_add(&BigUint::ONE)?
+        } else {
+            quotient
+        };
+        Ok(BigInt::from_biguint(Sign::Minus, mag))
     }
-    fn shift_right(&self, shift: u64) -> BigInt {
-        let quotient = self.mag.shift_right(shift);
+    pub fn checked_not(&self) -> Result<BigInt, BigIntOverflow> {
+        self.checked_not_within(MAX_BIGINT_BITS)
+    }
+    pub(crate) fn checked_not_within(&self, limit: u64) -> Result<BigInt, BigIntOverflow> {
         match self.sign {
-            Sign::Zero => BigInt::ZERO,
-            Sign::Plus => BigInt::from_biguint(Sign::Plus, quotient),
+            Sign::Zero => {
+                check_bits_within(1, limit)?;
+                Ok(BigInt::NEG_ONE)
+            }
+            Sign::Plus => {
+                let bits = self.bits().checked_add(1).ok_or(BigIntOverflow)?;
+                check_bits_within(bits, limit)?;
+                let mag = self.mag.checked_add(&BigUint::ONE)?;
+                Ok(BigInt::from_biguint(Sign::Minus, mag))
+            }
             Sign::Minus => {
-                let mut quotient = quotient;
-                let low = self.mag.with_u64_limbs(|limbs| any_low_bits(limbs, shift));
-                if low {
-                    quotient += 1u8;
-                }
-                BigInt::from_biguint(Sign::Minus, quotient)
+                let mag = self.mag.checked_sub(&BigUint::ONE)?;
+                Ok(BigInt::from_biguint(Sign::Plus, mag))
             }
         }
+    }
+    pub fn checked_bitand(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {
+        self.checked_bitwise(rhs, |a, b| a & b)
+    }
+    pub fn checked_bitor(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {
+        self.checked_bitwise(rhs, |a, b| a | b)
+    }
+    pub fn checked_bitxor(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {
+        self.checked_bitwise(rhs, |a, b| a ^ b)
+    }
+    pub fn checked_bitwise(
+        &self,
+        rhs: &BigInt,
+        op: impl Fn(u64, u64) -> u64,
+    ) -> Result<BigInt, BigIntOverflow> {
+        self.checked_bitwise_within(rhs, op, MAX_BIGINT_BITS)
+    }
+    pub(crate) fn checked_bitwise_within(
+        &self,
+        rhs: &BigInt,
+        op: impl Fn(u64, u64) -> u64,
+        limit: u64,
+    ) -> Result<BigInt, BigIntOverflow> {
+        if self.sign != Sign::Minus
+            && rhs.sign != Sign::Minus
+            && let (Some(a), Some(b)) = (self.mag.to_u64(), rhs.mag.to_u64())
+        {
+            let mag = BigUint::from(op(a, b));
+            check_bits_within(mag.bits(), limit)?;
+            return Ok(BigInt::from_biguint(Sign::Plus, mag));
+        }
+        let len = self.mag.limb_len().max(rhs.mag.limb_len()) + 1;
+        if len <= BITWISE_STACK_LIMBS {
+            let mut buf = [0u64; BITWISE_STACK_LIMBS];
+            let mut x = TwosCursor::new(self);
+            let mut y = TwosCursor::new(rhs);
+            for slot in &mut buf[..len] {
+                *slot = op(x.next_limb(), y.next_limb());
+            }
+            let negative = buf[len - 1] != 0;
+            if negative {
+                twos_negate(&mut buf[..len]);
+            }
+            let mag = BigUint::from_u64_slice(&buf[..len]);
+            check_bits_within(mag.bits(), limit)?;
+            return Ok(BigInt::from_biguint(
+                if negative { Sign::Minus } else { Sign::Plus },
+                mag,
+            ));
+        }
+        let mut result = vec![0u64; len];
+        let mut x = TwosCursor::new(self);
+        let mut y = TwosCursor::new(rhs);
+        for slot in result.iter_mut() {
+            *slot = op(x.next_limb(), y.next_limb());
+        }
+        let negative = result[len - 1] != 0;
+        if negative {
+            twos_negate(&mut result);
+        }
+        let mag = BigUint::from_u64_vec(result);
+        check_bits_within(mag.bits(), limit)?;
+        Ok(BigInt::from_biguint(
+            if negative { Sign::Minus } else { Sign::Plus },
+            mag,
+        ))
+    }
+    pub fn checked_div(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {
+        if rhs.is_zero() {
+            return Err(BigIntOverflow);
+        }
+        let (quotient, _) = self.mag.try_div_rem(&rhs.mag)?;
+        let sign = if self.sign == rhs.sign {
+            Sign::Plus
+        } else {
+            Sign::Minus
+        };
+        Ok(BigInt::from_biguint(sign, quotient))
+    }
+    pub fn checked_rem(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {
+        if rhs.is_zero() {
+            return Err(BigIntOverflow);
+        }
+        let (_, remainder) = self.mag.try_div_rem(&rhs.mag)?;
+        Ok(BigInt::from_biguint(self.sign, remainder))
     }
     fn from_signed(value: i128) -> BigInt {
         let mag = BigUint::from(value.unsigned_abs());
@@ -758,41 +900,39 @@ fn combine(
         },
     }
 }
+#[cfg(test)]
 impl Add<&BigInt> for &BigInt {
     type Output = BigInt;
     fn add(self, rhs: &BigInt) -> BigInt {
         self.checked_add(rhs).expect("BigInt overflow")
     }
 }
+#[cfg(test)]
 impl Sub<&BigInt> for &BigInt {
     type Output = BigInt;
     fn sub(self, rhs: &BigInt) -> BigInt {
         self.checked_sub(rhs).expect("BigInt overflow")
     }
 }
+#[cfg(test)]
 impl Mul<&BigInt> for &BigInt {
     type Output = BigInt;
     fn mul(self, rhs: &BigInt) -> BigInt {
         self.checked_mul(rhs).expect("BigInt overflow")
     }
 }
+#[cfg(test)]
 impl Div<&BigInt> for &BigInt {
     type Output = BigInt;
     fn div(self, rhs: &BigInt) -> BigInt {
-        let (quotient, _) = self.mag.div_rem(&rhs.mag);
-        let sign = if self.sign == rhs.sign {
-            Sign::Plus
-        } else {
-            Sign::Minus
-        };
-        BigInt::from_biguint(sign, quotient)
+        self.checked_div(rhs).expect("BigInt overflow")
     }
 }
+#[cfg(test)]
 impl Rem<&BigInt> for &BigInt {
     type Output = BigInt;
     fn rem(self, rhs: &BigInt) -> BigInt {
-        let (_, remainder) = self.mag.div_rem(&rhs.mag);
-        BigInt::from_biguint(self.sign, remainder)
+        self.checked_rem(rhs).expect("BigInt overflow")
     }
 }
 macro_rules! binop_combos {
@@ -822,10 +962,15 @@ binop_combos!(Sub, sub, BigUint);
 binop_combos!(Mul, mul, BigUint);
 binop_combos!(Div, div, BigUint);
 binop_combos!(Rem, rem, BigUint);
+#[cfg(test)]
 binop_combos!(Add, add, BigInt);
+#[cfg(test)]
 binop_combos!(Sub, sub, BigInt);
+#[cfg(test)]
 binop_combos!(Mul, mul, BigInt);
+#[cfg(test)]
 binop_combos!(Div, div, BigInt);
+#[cfg(test)]
 binop_combos!(Rem, rem, BigInt);
 macro_rules! assign_ops {
     ($t:ty, $trait:ident, $method:ident, $op:tt) => {
@@ -843,8 +988,11 @@ macro_rules! assign_ops {
 assign_ops!(BigUint, AddAssign, add_assign, +);
 assign_ops!(BigUint, SubAssign, sub_assign, -);
 assign_ops!(BigUint, MulAssign, mul_assign, *);
+#[cfg(test)]
 assign_ops!(BigInt, AddAssign, add_assign, +);
+#[cfg(test)]
 assign_ops!(BigInt, SubAssign, sub_assign, -);
+#[cfg(test)]
 assign_ops!(BigInt, MulAssign, mul_assign, *);
 impl AddAssign<u8> for BigUint {
     fn add_assign(&mut self, rhs: u8) {
@@ -871,126 +1019,134 @@ impl Neg for BigInt {
         -&self
     }
 }
+#[cfg(test)]
 impl Not for &BigInt {
     type Output = BigInt;
     fn not(self) -> BigInt {
-        match self.sign {
-            Sign::Zero => BigInt::NEG_ONE,
-            Sign::Plus => BigInt::from_biguint(Sign::Minus, &self.mag + &BigUint::ONE),
-            Sign::Minus => BigInt::from_biguint(Sign::Plus, &self.mag - &BigUint::ONE),
-        }
+        self.checked_not().expect("BigInt overflow")
     }
 }
+#[cfg(test)]
 impl Not for BigInt {
     type Output = BigInt;
     fn not(self) -> BigInt {
         !&self
     }
 }
-fn twos_limbs(value: &BigInt, len: usize) -> Vec<u64> {
-    let mut out = vec![0u64; len];
-    match value.sign {
-        Sign::Minus => {
-            let reduced = &value.mag - &BigUint::ONE;
-            reduced.with_u64_limbs(|digits| {
-                for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = !digits.get(i).copied().unwrap_or(0);
-                }
-            });
-        }
-        _ => {
-            value.mag.with_u64_limbs(|digits| {
-                out[..digits.len()].copy_from_slice(digits);
-            });
-        }
-    }
-    out
+struct TwosCursor<'a> {
+    mag: &'a BigUint,
+    negate: bool,
+    index: usize,
+    carry: bool,
 }
-fn bitwise(x: &BigInt, y: &BigInt, op: impl Fn(u64, u64) -> u64) -> BigInt {
-    if x.sign != Sign::Minus
-        && y.sign != Sign::Minus
-        && let (Some(a), Some(b)) = (x.mag.as_u64(), y.mag.as_u64())
-    {
-        let mag = BigUint::from(op(a, b));
-        return BigInt::from_biguint(Sign::Plus, mag);
+impl<'a> TwosCursor<'a> {
+    fn new(value: &'a BigInt) -> Self {
+        let negate = value.sign == Sign::Minus;
+        TwosCursor {
+            mag: &value.mag,
+            negate,
+            index: 0,
+            carry: negate,
+        }
     }
-    let len = x.mag.limb_len().max(y.mag.limb_len()) + 1;
-    let a = twos_limbs(x, len);
-    let b = twos_limbs(y, len);
-    let mut result: Vec<u64> = a.iter().zip(b.iter()).map(|(&l, &r)| op(l, r)).collect();
-    if result[len - 1] == 0 {
-        return BigInt::from_biguint(Sign::Plus, BigUint::from_u64_vec(result));
+    fn next_limb(&mut self) -> u64 {
+        let raw = self.mag.limb_at(self.index);
+        self.index += 1;
+        if !self.negate {
+            return raw;
+        }
+        let (sum, wrapped) = (!raw).overflowing_add(u64::from(self.carry));
+        self.carry = wrapped;
+        sum
     }
-    for limb in result.iter_mut() {
-        *limb = !*limb;
-    }
+}
+fn twos_negate(limbs: &mut [u64]) {
     let mut carry = true;
-    for limb in result.iter_mut() {
-        let (sum, wrapped) = limb.overflowing_add(u64::from(carry));
+    for limb in limbs.iter_mut() {
+        let (sum, wrapped) = (!*limb).overflowing_add(u64::from(carry));
         *limb = sum;
         carry = wrapped;
     }
-    BigInt::from_biguint(Sign::Minus, BigUint::from_u64_vec(result))
 }
+#[cfg(test)]
 impl BitAnd<&BigInt> for &BigInt {
     type Output = BigInt;
     fn bitand(self, rhs: &BigInt) -> BigInt {
-        bitwise(self, rhs, |a, b| a & b)
+        self.checked_bitand(rhs).expect("BigInt overflow")
     }
 }
+#[cfg(test)]
 impl BitOr<&BigInt> for &BigInt {
     type Output = BigInt;
     fn bitor(self, rhs: &BigInt) -> BigInt {
-        bitwise(self, rhs, |a, b| a | b)
+        self.checked_bitor(rhs).expect("BigInt overflow")
     }
 }
+#[cfg(test)]
 impl BitXor<&BigInt> for &BigInt {
     type Output = BigInt;
     fn bitxor(self, rhs: &BigInt) -> BigInt {
-        bitwise(self, rhs, |a, b| a ^ b)
+        self.checked_bitxor(rhs).expect("BigInt overflow")
     }
 }
+#[cfg(test)]
 binop_combos!(BitAnd, bitand, BigInt);
+#[cfg(test)]
 binop_combos!(BitOr, bitor, BigInt);
+#[cfg(test)]
 binop_combos!(BitXor, bitxor, BigInt);
 macro_rules! impl_shift_ops {
     ($t:ty, $($shift:ty),* $(,)?) => {
         $(
             impl Shl<$shift> for &$t {
                 type Output = $t;
-                fn shl(self, rhs: $shift) -> $t { self.shift_left(rhs as u64) }
+                fn shl(self, rhs: $shift) -> $t {
+                    self.checked_shl(rhs as u64).expect("BigInt overflow")
+                }
             }
             impl Shl<$shift> for $t {
                 type Output = $t;
-                fn shl(self, rhs: $shift) -> $t { self.shift_left(rhs as u64) }
+                fn shl(self, rhs: $shift) -> $t {
+                    self.checked_shl(rhs as u64).expect("BigInt overflow")
+                }
             }
             impl Shr<$shift> for &$t {
                 type Output = $t;
-                fn shr(self, rhs: $shift) -> $t { self.shift_right(rhs as u64) }
+                fn shr(self, rhs: $shift) -> $t {
+                    self.checked_shr(rhs as u64).expect("BigInt overflow")
+                }
             }
             impl Shr<$shift> for $t {
                 type Output = $t;
-                fn shr(self, rhs: $shift) -> $t { self.shift_right(rhs as u64) }
+                fn shr(self, rhs: $shift) -> $t {
+                    self.checked_shr(rhs as u64).expect("BigInt overflow")
+                }
             }
         )*
     };
 }
 impl_shift_ops!(BigUint, u32, u64, usize);
+#[cfg(test)]
 impl_shift_ops!(BigInt, u32, u64, usize);
+#[cfg(test)]
 impl Sub<i32> for &BigInt {
     type Output = BigInt;
     fn sub(self, rhs: i32) -> BigInt {
         self - BigInt::from(rhs)
     }
 }
+#[cfg(test)]
 impl Shl<i32> for BigInt {
     type Output = BigInt;
     fn shl(self, rhs: i32) -> BigInt {
         debug_assert!(rhs >= 0);
-        self.shift_left(rhs as u64)
+        self.checked_shl(rhs as u64).expect("BigInt overflow")
     }
 }
 
 #[cfg(test)]
 #[path = "bigint_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "bigint/d4_tests.rs"]
+mod d4_tests;

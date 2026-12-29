@@ -39,6 +39,26 @@ pub(super) fn compile_or_spill<T>(
     result
 }
 
+/// Error for a register count that no longer fits the 255-register file.
+pub(crate) fn out_of_registers() -> PError {
+    PError::new(ErrorKind::SyntaxError, OUT_OF_REGISTERS)
+}
+
+/// Error for a call whose argument count no longer fits the 16-bit frame count.
+pub(crate) fn too_many_arguments() -> PError {
+    PError::new(ErrorKind::SyntaxError, "too many call arguments")
+}
+
+/// Converts a checked register count into a `u16` instruction operand.
+pub(crate) fn reg_count(count: usize) -> Result<u16, PError> {
+    u16::try_from(count).map_err(|_| out_of_registers())
+}
+
+/// Converts a checked register index into a `u8` register operand.
+pub(crate) fn reg_index(index: usize) -> Result<u8, PError> {
+    u8::try_from(index).map_err(|_| out_of_registers())
+}
+
 impl Compiler<'_> {
     /// Whether `count` values may sit in registers side by side. Long lists take the path
     /// without a window while spilling, or each item would move all the items before it.
@@ -46,22 +66,27 @@ impl Compiler<'_> {
         !self.spill || count <= usize::from(RESERVE)
     }
 
-    pub(crate) fn temps_fit(&self, count: u16) -> bool {
+    pub(crate) fn temps_fit(&self, count: usize) -> bool {
         let ctx = self.ctx();
-        self.window_allowed(usize::from(count))
-            && u32::from(ctx.locals_next) + u32::from(ctx.temp_live) + u32::from(count)
-                <= u32::from(MAX_LOCAL_REG)
+        let used = usize::from(ctx.locals_next) + usize::from(ctx.temp_live);
+        self.window_allowed(count)
+            && used
+                .checked_add(count)
+                .is_some_and(|total| total <= usize::from(MAX_LOCAL_REG))
     }
 
-    pub(crate) fn window_fits(&self, dst: u8, after: u16) -> bool {
+    pub(crate) fn window_fits(&self, dst: u8, after: usize) -> bool {
         let ctx = self.ctx();
-        let temp_start = u32::from(ctx.locals_next) + u32::from(ctx.temp_live);
-        let needed = if u32::from(dst) + 1 == temp_start {
-            temp_start + u32::from(after)
+        let temp_start = usize::from(ctx.locals_next) + usize::from(ctx.temp_live);
+        let needed = if usize::from(dst) + 1 == temp_start {
+            temp_start.checked_add(after)
         } else {
-            temp_start + 1 + u32::from(after)
+            temp_start
+                .checked_add(1)
+                .and_then(|base| base.checked_add(after))
         };
-        self.window_allowed(usize::from(after)) && needed <= u32::from(MAX_LOCAL_REG)
+        self.window_allowed(after)
+            && needed.is_some_and(|needed| needed <= usize::from(MAX_LOCAL_REG))
     }
 
     #[inline]

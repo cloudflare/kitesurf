@@ -54,10 +54,13 @@ pub(crate) fn fast_prototype(
     atom: crate::atom::Atom,
 ) -> Option<Option<ObjectId>> {
     let header = vm.heap.header(callee);
-    if header.shape == ShapeId::PROXY {
+    if header.kind == ObjectKind::Proxy {
         return None;
     }
     if header.shape == ShapeId::DICT {
+        if !super::prop_policy::dict_cache_allows(header.kind.as_u8()) {
+            return None;
+        }
         let dict = vm.heap.dicts.get_raw(header.aux)?;
         let entry = dict.get(atom)?;
         if entry.flags.is_accessor() {
@@ -138,7 +141,9 @@ pub(crate) use callback::{
     with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use enter::{FastCall, push_call, push_closure_fast, push_fn_call_fast};
-pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
+pub(crate) use forward::{
+    apply_arguments, bound_function, is_bound_value, resolve_bound_new_target, unwind_bound_chain,
+};
 pub(crate) use leave::{FastReturn, IterReturn, fast_return, finish_method_call, return_iter_result};
 pub(crate) use native::{mark_shortcuts, native_getter_magic, raise_regexp_error, run_fast_getter};
 pub(crate) use rounds::finish_round;
@@ -191,6 +196,7 @@ pub(super) fn push_from_rust(
     this: Value,
     args: &[Value],
 ) -> Result<(), JsError> {
+    vm.check_runnable()?;
     if vm.parked_gen.is_some() {
         super::iter::spill_parked(vm);
     }
@@ -265,8 +271,10 @@ fn push_js_frame(
         return fail_call(vm, instr_pc, error);
     };
     if construct {
-        if !super::call_cold::closure_is_constructor(vm, callee) {
-            return fail_constructor(vm, instr_pc, Value::from_object(callee));
+        match super::call_cold::closure_is_constructor(vm, callee) {
+            Ok(true) => {}
+            Ok(false) => return fail_constructor(vm, instr_pc, Value::from_object(callee)),
+            Err(error) => return fail_call(vm, instr_pc, error),
         }
         if header.flags & crate::builtins::function::FLAG_BOUND != 0 {
             return super_call::construct_bound_slow(vm, host, callee, site);
@@ -324,7 +332,10 @@ fn push_js_frame(
         match super_call::push_inherited(vm, callee, site) {
             SuperPush::Pushed => return CallOutcome::Pushed,
             SuperPush::Fallback => {}
-            SuperPush::OutOfFuel => return fail_call(vm, instr_pc, exception::fuel_error()),
+            SuperPush::OutOfFuel => {
+                let error = vm.exhaust_fuel();
+                return fail_call(vm, instr_pc, error);
+            }
         }
         let args = read_call_args(vm, caller_base + usize::from(a) + 1, argc);
         let new_target = Value::from_object(callee);
@@ -362,10 +373,10 @@ fn push_js_frame(
         (Value::EMPTY, FRAME_IS_CONSTRUCT | FRAME_IS_SAMPLED)
     } else {
         let proto_atom = vm.atom_prototype;
-        let proto = property::get_property(vm, host, Value::from_object(callee), proto_atom)
-            .ok()
-            .and_then(|value| value.as_object())
-            .or(vm.intrinsics.object_proto);
+        let proto = match property::get_property(vm, host, Value::from_object(callee), proto_atom) {
+            Ok(value) => value.as_object().or(vm.intrinsics.object_proto),
+            Err(error) => return fail_call(vm, instr_pc, error),
+        };
         let (instance, sampled) = instance::create(vm, proto);
         (instance, FRAME_IS_CONSTRUCT | sampled)
     };
@@ -683,6 +694,9 @@ fn call_known_slow(
         return fail_callee_ran(vm, instr_pc, callee);
     };
     vm.safe_point(host);
+    if vm.is_terminated() {
+        return Ran::Unhandled;
+    }
     if let Some(native) = Native::find(vm, callee_id)
         && !native.forwards()
     {
@@ -774,6 +788,9 @@ fn construct_any(
         return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, slot);
     };
     vm.safe_point(host);
+    if vm.is_terminated() {
+        return Ran::Unhandled;
+    }
     // Direct `new Array(n)` cannot throw for non-negative i32 lengths and uses the fixed
     // Array.prototype, so skip SmallVec arg copying and native dispatch.
     if Some(callee_id) == vm.intrinsics.array_ctor && argc <= 1 {
@@ -949,17 +966,20 @@ fn invoke_closure_frame(
     if vm.heap.header(callee).flags & FLAG_CTOR != 0 {
         return Err(call_text::class_without_new(vm, callee, chunk));
     }
+    if args.len() > usize::from(u16::MAX) {
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+    }
     let (strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
     if generator {
-        let argc = args.len().min(u16::MAX as usize) as u16;
+        let argc = args.len() as u16;
         return super::iter::create_suspended_generator(vm, host, callee, this, args, argc, true);
     }
     if is_async {
         return super::iter::call_async_fn(vm, host, callee, this, args);
     }
     push_invoke_frame(vm, callee, chunk, this, args)?;
-    vm.run_to_completion(host)
+    vm.run_to_completion_guarded(host)
 }
 pub(crate) fn call_value_inner(
     vm: &mut Vm,
@@ -979,18 +999,58 @@ pub(crate) fn call_value_inner(
     let header = vm.heap.header(id);
     match header.kind {
         ObjectKind::Closure => invoke_closure_frame(vm, host, id, this, args),
+        _ => call_non_closure(vm, host, id, header, callee, this, args),
+    }
+}
+
+/// Calls a native, host or proxy callee with its values rooted. Kept out of line so the
+/// closure path's frame stays small.
+#[inline(never)]
+fn call_non_closure(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: crate::value::ObjectId,
+    header: ObjHeader,
+    callee: Value,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    match header.kind {
         ObjectKind::NativeFn => {
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 return Err(JsError::new(ErrorKind::InternalError, ERR_NATIVE_MISSING));
             };
-            native.call(vm, host, id, this, args)
+            let base = root_call(vm, callee, this, args);
+            let result = native.call(vm, host, id, this, args);
+            vm.exit_roots(base);
+            result
         }
         ObjectKind::Host if is_host_callable(&header) => {
-            host.host_call(vm, header.host_handle(), this, args)
+            let base = root_call(vm, callee, this, args);
+            let result = host.host_call(vm, header.host_handle(), this, args);
+            vm.exit_roots(base);
+            result
         }
-        ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, id, this, args),
+        ObjectKind::Proxy => {
+            let base = root_call(vm, callee, this, args);
+            let result = crate::builtins::proxy::proxy_apply(vm, host, id, this, args);
+            vm.exit_roots(base);
+            result
+        }
         _ => Err(call_text::value_not_a_function(vm, callee)),
     }
+}
+
+/// Roots a call from Rust that gets no frame. A call from bytecode has its values in registers.
+#[inline]
+fn root_call(vm: &mut Vm, callee: Value, this: Value, args: &[Value]) -> usize {
+    let base = vm.enter_roots();
+    vm.root_temp(callee);
+    vm.root_temp(this);
+    for &arg in args {
+        vm.root_temp(arg);
+    }
+    base
 }
 #[cfg(test)]
 mod tests;

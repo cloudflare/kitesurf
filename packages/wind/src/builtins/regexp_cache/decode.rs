@@ -12,6 +12,12 @@ use super::{
 };
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
+const MAX_DECODED_LENGTH: usize = 2_097_152;
+const INITIAL_DECODE_CAPACITY: usize = 4096;
+
+fn too_long() -> JsError {
+    JsError::new(ErrorKind::SyntaxError, "Regular expression is too long")
+}
 
 fn invalid_escape() -> JsError {
     JsError::new(ErrorKind::SyntaxError, "Invalid unicode escape")
@@ -60,10 +66,14 @@ fn decode_unicode_escape(units: &[u16], slash: usize) -> Result<(Vec<u32>, usize
     if units.get(cursor) == Some(&u16::from(b'{')) {
         let start = cursor + 1;
         let mut end = start;
+        while units.get(end) == Some(&u16::from(b'0')) {
+            end += 1;
+        }
+        let mut digits = end - start;
         let mut value = 0u32;
         while let Some(&unit) = units.get(end) {
             if unit == u16::from(b'}') {
-                if end == start || value > 0x10_FFFF {
+                if digits == 0 || value > 0x10_FFFF {
                     return Err(invalid_escape());
                 }
                 if (0xD800..=0xDFFF).contains(&value) {
@@ -77,6 +87,7 @@ fn decode_unicode_escape(units: &[u16], slash: usize) -> Result<(Vec<u32>, usize
                 return Err(invalid_escape());
             };
             value = value.saturating_mul(16).saturating_add(digit);
+            digits = digits.saturating_add(1);
             end += 1;
         }
         return Err(invalid_escape());
@@ -105,10 +116,13 @@ fn decode_unicode_escape(units: &[u16], slash: usize) -> Result<(Vec<u32>, usize
 }
 
 fn decode_units(units: &[u16], unicode: bool) -> Result<Vec<u32>, JsError> {
-    let mut out = Vec::with_capacity(units.len());
+    let mut out = Vec::with_capacity(units.len().min(INITIAL_DECODE_CAPACITY));
     let mut index = 0usize;
     let mut in_class = false;
     while index < units.len() {
+        if out.len() > MAX_DECODED_LENGTH {
+            return Err(too_long());
+        }
         let unit = units[index];
         if unit == u16::from(b'\\') {
             if unicode {
@@ -157,6 +171,9 @@ fn decode_units(units: &[u16], unicode: bool) -> Result<Vec<u32>, JsError> {
         }
         out.push(u32::from(unit));
         index += 1;
+    }
+    if out.len() > MAX_DECODED_LENGTH {
+        return Err(too_long());
     }
     Ok(out)
 }

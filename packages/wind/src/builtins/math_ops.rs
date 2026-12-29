@@ -598,12 +598,15 @@ fn accumulate_state(state: SumState, value: f64) -> SumState {
 #[optimize(size)]
 fn add_exact(total: &mut BigInt, value: f64) {
     let (mantissa, e2) = decode_positive(value.abs());
-    let term = BigInt::from(mantissa) << (e2 + 1074) as u32;
-    if value < 0.0 {
-        *total -= term;
+    let term = BigInt::from(mantissa)
+        .checked_shl((e2 + 1074) as u64)
+        .expect("BigInt overflow");
+    let next = if value < 0.0 {
+        total.checked_sub(&term)
     } else {
-        *total += term;
-    }
+        total.checked_add(&term)
+    };
+    *total = next.expect("BigInt overflow");
 }
 
 #[optimize(size)]

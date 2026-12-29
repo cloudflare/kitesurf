@@ -37,6 +37,21 @@ const SOURCE = `(function () {
   } catch (e) {
     out.windError = e.name + ":" + e.message;
   }
+  var sameMessage = new Error(v8Error.message);
+  var sameTypes = {};
+  sameTypes[Symbol.iterator] = function () { throw sameMessage; };
+  try {
+    new PerformanceObserver(function () {}).observe({ entryTypes: sameTypes });
+  } catch (e) {
+    out.sameMessage = e !== v8Error && e.name === "Error" && e.message === v8Error.message;
+  }
+  var primitiveSame = {};
+  primitiveSame[Symbol.iterator] = function () { throw String(v8Error.message); };
+  try {
+    new PerformanceObserver(function () {}).observe({ entryTypes: primitiveSame });
+  } catch (e) {
+    out.primitiveSame = typeof e === "string" && e === v8Error.message;
+  }
   return JSON.stringify(out);
 })()`;
 
@@ -53,5 +68,7 @@ test("a Wind callback rethrows a V8 error as the same object", async ({ page }) 
     hasMessage: true,
     primitive: "string:ks-primitive",
     windError: "Error:ks-wind-error",
+    sameMessage: true,
+    primitiveSame: true,
   });
 }, 60_000);

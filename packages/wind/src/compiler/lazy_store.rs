@@ -791,8 +791,11 @@ impl<'a> Compiler<'a> {
         let parse_flags = lazy_span_flags(func, strict);
         let (full_start, full_end) = shifted_bounds(span, self.lazy_origin)
             .ok_or_else(|| internal("lazy span out of range"))?;
-        let length = self.function_length(params) as u16;
-        u16::try_from(params.len).map_err(|_| internal("too many function parameters"))?;
+        if params.len as usize > crate::compiler::bytecode::MAX_PARAM_COUNT {
+            return Err(internal("too many function parameters").into());
+        }
+        let length = u16::try_from(self.function_length(params))
+            .map_err(|_| internal("too many function parameters"))?;
         let chunk_flags =
             extra_flags | (parse_flags & (FLAG_STRICT | FLAG_ARROW | FLAG_GENERATOR | FLAG_ASYNC));
         let mut binding_ids: SmallVec<[u32; 8]> = SmallVec::new();
@@ -881,7 +884,7 @@ impl<'a> Compiler<'a> {
             return Err(internal("missing lazy store").into());
         };
         let (plan_start, plan_len) = store.push_plan(&binding_ids, &descs);
-        let priv_idx = store.push_privates(&privates);
+        let priv_idx = store.push_privates(&privates).map_err(PError::from)?;
         let entry = NewLazyEntry {
             script,
             source_start: full_start,

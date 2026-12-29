@@ -15,10 +15,10 @@ use self::methods::{
 };
 use super::formatter::{self, choice, state_fields};
 use super::{
-    BRAND_DATE_TIME_FORMAT, CALENDARS, Host, add_method, canonicalize_locale_list,
+    BRAND_DATE_TIME_FORMAT, CALENDARS, Host, Receiver, add_method, canonicalize_locale_list,
     canonicalize_uvalue, finish_instance, get_option_bool, get_option_enum, get_option_number,
     get_option_string, install_intl_class, join_fields, numbering_system_name, options_object,
-    receiver_for_call, requested_parts, split_fields, tables, type_value_option,
+    requested_parts, split_fields, tables, type_value_option, with_receiver,
 };
 use super::parts::Digits;
 use crate::builtins::date_math;
@@ -238,14 +238,23 @@ fn default_numbering_system(language: &str) -> &'static str {
 }
 
 fn date_time_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(
+    with_receiver(
         vm,
         host,
         this,
         date_time_format_ctor,
         "DateTimeFormat",
         true,
-    )?;
+        |vm, host, receiver| date_time_format_init(vm, host, receiver, args),
+    )
+}
+
+fn date_time_format_init(
+    vm: &mut Vm,
+    host: Host<'_>,
+    receiver: Receiver,
+    args: &[Value],
+) -> R<Value> {
     let config = build_config(vm, host, arg(args, 0), arg(args, 1))?;
     finish_instance(vm, receiver, BRAND_DATE_TIME_FORMAT, &config.encode())
 }

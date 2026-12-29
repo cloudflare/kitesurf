@@ -20,6 +20,8 @@ use wind::vm::Vm;
 pub mod strings;
 #[path = "wind_bridge/dom_fast.rs"]
 pub mod dom_fast;
+#[path = "wind_bridge/security.rs"]
+pub(crate) mod security;
 #[path = "wind_bridge/callbacks.rs"]
 mod callbacks;
 #[cfg(test)]
@@ -63,6 +65,12 @@ pub struct IndexSnapshot {
 pub struct HostOwnKeys {
     pub keys: Vec<Value>,
     pub ran_js: bool,
+}
+
+/// Reserves exact room for converted host own keys, reporting a RangeError on failure.
+pub(crate) fn reserve_own_keys(out: &mut Vec<Value>, count: usize) -> Result<(), JsError> {
+    out.reserve_exact(count);
+    Ok(())
 }
 
 /// Own property descriptor from a V8 host object, with a ran-JS flag.
@@ -136,6 +144,7 @@ fn lease_flags(info: HostPropInfo) -> u8 {
 pub struct BridgeCaches {
     leases: PropLeaseTable,
     epoch: u32,
+    gc_count: u64,
     key_ids: Vec<u32>,
     key_ids_reclaim_gen: u64,
     index_leases: IndexLeases,
@@ -155,6 +164,7 @@ impl BridgeCaches {
         Self {
             leases: PropLeaseTable::new(),
             epoch: 1,
+            gc_count: 0,
             key_ids: Vec::new(),
             key_ids_reclaim_gen: 0,
             index_leases: IndexLeases::new(),
@@ -178,20 +188,39 @@ impl BridgeCaches {
 /// Host bridge holding V8 key ids and the property lease table.
 pub struct WindBridgeHost<B: V8HostCallbacks> {
     backend: B,
-    caches: BridgeCaches,
+    caches: Box<BridgeCaches>,
 }
 
 impl<B: V8HostCallbacks> WindBridgeHost<B> {
     /// Builds a bridge over `backend` with fresh caches.
     pub fn new(backend: B) -> Self {
-        Self::with_caches(backend, BridgeCaches::new())
+        Self {
+            backend,
+            caches: Box::new(BridgeCaches::new()),
+        }
     }
-    /// Builds a bridge over `backend` using existing `caches`.
-    pub fn with_caches(backend: B, caches: BridgeCaches) -> Self {
-        Self { backend, caches }
+    /// Builds a bridge over `backend` taking ownership of heap-allocated `caches`.
+    pub fn with_boxed_caches(backend: B, caches: Box<BridgeCaches>, vm: &Vm) -> Self {
+        let mut host = Self { backend, caches };
+        host.sync_collection(vm);
+        host
     }
-    /// Returns the caches for another host to reuse.
-    pub fn into_caches(self) -> BridgeCaches {
+    /// Drops cached handles and leases after a collection ran while this host was inactive.
+    pub fn sync_collection(&mut self, vm: &Vm) {
+        let gc_count = vm.heap.gc_count();
+        if self.caches.gc_count == gc_count {
+            return;
+        }
+        self.caches.gc_count = gc_count;
+        self.invalidate_leases();
+        self.caches.index_backoff.clear();
+        self.caches.own_keys.clear();
+        self.caches.own_desc.clear();
+        self.caches.has_cache.clear();
+        self.caches.dom.clear();
+    }
+    /// Returns the heap-allocated caches so another host can reuse them without copying.
+    pub fn into_boxed_caches(self) -> Box<BridgeCaches> {
         self.caches
     }
     /// Returns the backend for host-side conversion or test inspection.
@@ -242,11 +271,28 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         }
         let text = vm.atoms.resolve(atom)?.to_owned();
         let id = self.backend.intern_key(&text);
+        if id == 0 {
+            return None;
+        }
         if self.caches.key_ids.len() <= raw {
             self.caches.key_ids.resize(raw + 1, 0);
         }
         self.caches.key_ids[raw] = id;
         Some(id)
+    }
+
+    fn atom_key_value(vm: &mut Vm, key: Atom) -> Option<Value> {
+        let text = vm.atoms.resolve(key)?.to_owned();
+        if wind::names::has_stand_in(&text) {
+            let units = wind::names::to_units(&text);
+            let mut scratch = Vec::new();
+            return Some(Value::from_string(strings::intern_units(
+                vm,
+                &units,
+                &mut scratch,
+            )));
+        }
+        Some(Value::from_string(strings::intern_string(vm, text)))
     }
 
     fn lease_val_from(&mut self, value: Value, info: HostPropInfo) -> Option<LeaseVal> {
@@ -364,6 +410,13 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         self.caches.epoch = self.caches.epoch.wrapping_add(1).max(1);
     }
 
+    /// Drops caches keyed by a handle whose slot may be reused by the next object to cross.
+    fn invalidate_swept_handle(&mut self, h: HostHandle) {
+        self.advance_epoch();
+        self.caches.index_leases.remove(h.raw());
+        self.caches.index_backoff.remove(&h.raw());
+    }
+
     fn sync_reflection_job(&mut self, vm: &Vm) {
         if self.caches.reflection_job != vm.job_epoch() {
             self.caches.own_keys.clear();
@@ -403,6 +456,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             }
         }
         if let Some(snapshot) = self.backend.index_snapshot(vm, slot) {
+            self.sync_collection(vm);
             let values = snapshot.values;
             if values.is_empty() || values.len() > INDEX_LEASE_MAX {
                 self.caches.index_backoff.insert(slot, 64);
@@ -423,8 +477,17 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         Ok(false)
     }
 
-    fn finish_v8<T>(&mut self, _vm: &mut Vm, result: Result<T, JsError>) -> Result<T, JsError> {
+    fn finish_v8<T>(&mut self, vm: &mut Vm, result: Result<T, JsError>) -> Result<T, JsError> {
+        self.sync_collection(vm);
         self.invalidate_leases();
+        if result.is_ok() {
+            if let Some(error) = vm.take_pending_error() {
+                return Err(error);
+            }
+        }
+        if result.is_ok() && vm.is_terminated() {
+            return Err(security::string_length_error());
+        }
         result
     }
 
@@ -454,7 +517,10 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             return self.dynamic_get(vm, h, recv, Value::from_symbol(sym));
         }
         let Some(key_id) = self.key_id_for(vm, key) else {
-            return Ok(Value::UNDEFINED);
+            let Some(key_val) = Self::atom_key_value(vm, key) else {
+                return Ok(Value::UNDEFINED);
+            };
+            return vm.with_rooted([key_val], |vm| self.dynamic_get(vm, h, recv, key_val));
         };
         let slot = h.raw();
         self.flush_dirty_leases(vm)?;
@@ -476,6 +542,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             self.caches.leases.remove(slot, key_id, epoch);
         }
         let result = self.backend.get_prop(vm, slot, recv, key_id);
+        self.sync_collection(vm);
         let (value, info) = match result {
             Ok(found) => found,
             Err(error) => {
@@ -499,6 +566,12 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                     .record(slot, key_id, flags, val, self.caches.epoch, 0, 0, slot);
             }
         }
+        if let Some(error) = vm.take_pending_error() {
+            return Err(error);
+        }
+        if vm.is_terminated() {
+            return Err(security::string_length_error());
+        }
         Ok(value)
     }
 
@@ -518,10 +591,17 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             return self.finish_v8(vm, result);
         }
         let Some(key_id) = self.key_id_for(vm, key) else {
-            return Ok(false);
+            let Some(key_val) = Self::atom_key_value(vm, key) else {
+                return Ok(false);
+            };
+            return vm.with_rooted([key_val, val], |vm| {
+                self.flush_dirty_leases(vm)?;
+                let result = self.backend.set_prop_value(vm, h.raw(), key_val, val);
+                self.finish_v8(vm, result)
+            });
         };
         let slot = h.raw();
-        if key != Atom::LENGTH {
+        if key != Atom::LENGTH && !val.is_string() {
             if let Some(lease) = self.lease_val_from(val, HostPropInfo::default()) {
                 let epoch = self.caches.epoch;
                 match self
@@ -730,8 +810,15 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         }
         self.flush_dirty_leases(vm)?;
         let result = self.backend.own_keys(vm, slot);
+        self.sync_collection(vm);
         match result {
             Ok(keys) => {
+                if let Some(error) = vm.take_pending_error() {
+                    return Err(error);
+                }
+                if vm.is_terminated() {
+                    return Err(security::string_length_error());
+                }
                 if keys.ran_js {
                     self.finish_v8(vm, Ok(()))?;
                 } else {
@@ -769,8 +856,15 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         }
         self.flush_dirty_leases(vm)?;
         let result = self.backend.get_own_desc(vm, slot, key);
+        self.sync_collection(vm);
         match result {
             Ok(desc) => {
+                if let Some(error) = vm.take_pending_error() {
+                    return Err(error);
+                }
+                if vm.is_terminated() {
+                    return Err(security::string_length_error());
+                }
                 if desc.ran_js {
                     self.invalidate_leases();
                 } else {
@@ -843,10 +937,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
     }
 
     fn on_host_object_swept(&mut self, h: HostHandle) {
-        // The next object to cross can get this handle, and every cache is keyed by it.
-        self.advance_epoch();
-        self.caches.index_leases.remove(h.raw());
-        self.caches.index_backoff.remove(&h.raw());
+        self.invalidate_swept_handle(h);
         self.backend.on_swept(h.raw());
     }
     fn host_buffer_len(&mut self, vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
@@ -876,6 +967,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         Some(self.finish_v8(vm, result))
     }
     fn on_external_object_swept(&mut self, h: HostHandle) {
+        self.invalidate_swept_handle(h);
         self.backend.on_external_swept(h);
     }
     fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {

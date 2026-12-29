@@ -1000,3 +1000,41 @@ fn packed_f64_push_steps_capacity_4_to_16_to_64_with_exact_bytes() {
         heap.elements.recompute_bytes()
     );
 }
+
+#[test]
+fn notice_buffers_detects_growth_in_all_variable_buffer_arenas() {
+    let mut heap = Heap::new();
+    heap.expect_growth();
+    heap.strings.call_limit = 64;
+    for i in 0..4096u32 {
+        let mut reg = FinalizationRegistryData::default();
+        reg.registrations.push(FinalizationRegistration {
+            target: Value::UNDEFINED,
+            held: Value::from_i32(i as i32),
+            unregister_token: Value::UNDEFINED,
+        });
+        heap.finalization_registries.alloc_raw(reg);
+    }
+    heap.notice_buffers();
+    assert_eq!(heap.call_limit(), 0);
+
+    heap.expect_growth();
+    heap.strings.call_limit = 64;
+    for _ in 0..4096 {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    heap.notice_buffers();
+    assert_eq!(heap.call_limit(), 0);
+}
+
+#[test]
+fn cell_table_cas_isolates_heaps() {
+    // Guarded CAS clear must not wipe another heap's cell-table hint.
+    super::clear_cell_table_hint();
+    assert!(room::claim_cell_table_hint(0, 0x1000));
+    assert!(!room::claim_cell_table_hint(0, 0x2000));
+    assert!(!super::clear_cell_table_hint_if(0x2000));
+    assert_eq!(super::cell_table_hint(), 0x1000);
+    assert!(super::clear_cell_table_hint_if(0x1000));
+    assert_eq!(super::cell_table_hint(), 0);
+}

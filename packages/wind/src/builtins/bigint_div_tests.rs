@@ -61,8 +61,8 @@ fn check_all_signs(scratch: &mut DivisionScratch, x_mag: &BigUint, y_mag: &BigUi
     ] {
         let x = BigInt::from_biguint(x_sign, x_mag.clone());
         let y = BigInt::from_biguint(y_sign, y_mag.clone());
-        assert_eq!(rem(scratch, &x, &y), &x % &y, "rem {x} % {y}");
-        assert_eq!(div(scratch, &x, &y), &x / &y, "div {x} / {y}");
+        assert_eq!(try_rem(scratch, &x, &y).unwrap(), &x % &y, "rem {x} % {y}");
+        assert_eq!(try_div(scratch, &x, &y).unwrap(), &x / &y, "div {x} / {y}");
     }
 }
 
@@ -233,7 +233,8 @@ fn mul_mod_and_div_rem_1_to_80_limbs_dirty_scratch_and_gc_cache() {
     let dirty_x = BigInt::from_u64_slice(Sign::Plus, &[u64::MAX; 16]);
     let dirty_y = BigInt::from_u64_slice(Sign::Plus, &[u64::MAX; 16]);
     let dirty_m = BigInt::from_u64_slice(Sign::Plus, &[u64::MAX; 32]);
-    let dirty = mul_mod_fast(&mut scratch, &dirty_x, &dirty_y, &dirty_m, 0, 0, false)
+    let dirty = try_mul_mod_fast(&mut scratch, &dirty_x, &dirty_y, &dirty_m, 0, 0, false)
+        .unwrap()
         .expect("dirty product");
     assert_eq!(dirty, &dirty_x * &dirty_y % &dirty_m);
     let sizes = [1usize, 2, 4, 6, 8, 9, 16, 32, 64, 80];
@@ -255,8 +256,8 @@ fn mul_mod_and_div_rem_1_to_80_limbs_dirty_scratch_and_gc_cache() {
             let y = BigInt::from_u64_slice(ys, &y_limbs);
             let prod = &x * &y % &m;
             let sq = &x * &x % &m;
-            let got = mul_mod_fast(&mut scratch, &x, &y, &m, m_id, 1, false);
-            let got_sq = mul_mod_fast(&mut scratch, &x, &x, &m, m_id, 1, true);
+            let got = try_mul_mod_fast(&mut scratch, &x, &y, &m, m_id, 1, false).unwrap();
+            let got_sq = try_mul_mod_fast(&mut scratch, &x, &x, &m, m_id, 1, true).unwrap();
             if n <= MAX_DIVISOR_LIMBS && n > 1 {
                 assert_eq!(got.expect("mul_mod"), prod, "mul_mod {n} {xs:?} {ys:?}");
                 assert_eq!(got_sq.expect("sqr mod"), sq, "sqr_mod {n} {xs:?}");
@@ -264,9 +265,15 @@ fn mul_mod_and_div_rem_1_to_80_limbs_dirty_scratch_and_gc_cache() {
                 assert!(got.is_none(), "mul_mod fallback {n}");
                 assert!(got_sq.is_none(), "sqr_mod fallback {n}");
             }
-            let rem = rem_fast(&mut scratch, &x, &y, y_id, 1).unwrap_or_else(|| x.clone());
+            let rem = try_rem_fast(&mut scratch, &x, &y, y_id, 1)
+                .unwrap()
+                .unwrap_or_else(|| x.clone());
             assert_eq!(rem, &x % &y, "rem {n} {xs:?} {ys:?}");
-            assert_eq!(div_fast(&mut scratch, &x, &y, y_id, 1), &x / &y, "div {n}");
+            assert_eq!(
+                try_div_fast(&mut scratch, &x, &y, y_id, 1).unwrap(),
+                &x / &y,
+                "div {n}"
+            );
         }
         let q_limbs = limbs_with_top(&mut rng, n);
         let q = BigInt::from_u64_slice(Sign::Plus, &q_limbs);
@@ -275,10 +282,12 @@ fn mul_mod_and_div_rem_1_to_80_limbs_dirty_scratch_and_gc_cache() {
             let x = &base + &BigInt::from(delta);
             for ys in [Sign::Plus, Sign::Minus] {
                 let y = BigInt::from_u64_slice(ys, &m_limbs);
-                let rem = rem_fast(&mut scratch, &x, &y, m_id, 1).unwrap_or_else(|| x.clone());
+                let rem = try_rem_fast(&mut scratch, &x, &y, m_id, 1)
+                    .unwrap()
+                    .unwrap_or_else(|| x.clone());
                 assert_eq!(rem, &x % &y, "rem exact {n} {delta}");
                 assert_eq!(
-                    div_fast(&mut scratch, &x, &y, m_id, 1),
+                    try_div_fast(&mut scratch, &x, &y, m_id, 1).unwrap(),
                     &x / &y,
                     "div exact {n}"
                 );
@@ -303,18 +312,21 @@ fn mul_mod_and_div_rem_1_to_80_limbs_dirty_scratch_and_gc_cache() {
         for same in [false, true] {
             let rhs = if same { &x } else { &y };
             let expected = if same { &x * &x % &m } else { &x * &y % &m };
-            let got =
-                mul_mod_fast(&mut scratch, &x, rhs, &m, m_id, 1, same).expect("zero limbs mul_mod");
+            let got = try_mul_mod_fast(&mut scratch, &x, rhs, &m, m_id, 1, same)
+                .unwrap()
+                .expect("zero limbs mul_mod");
             assert_eq!(got, expected, "zero limbs mul_mod {n} {same}");
         }
         let mut xd_limbs = vec![0u64; n + 2];
         xd_limbs[n + 1] = 3;
         xd_limbs[1] = 1;
         let xd = BigInt::from_u64_slice(Sign::Plus, &xd_limbs);
-        let rem = rem_fast(&mut scratch, &xd, &y, y_id, 1).unwrap_or_else(|| xd.clone());
+        let rem = try_rem_fast(&mut scratch, &xd, &y, y_id, 1)
+            .unwrap()
+            .unwrap_or_else(|| xd.clone());
         assert_eq!(rem, &xd % &y, "zero limbs rem {n}");
         assert_eq!(
-            div_fast(&mut scratch, &xd, &y, y_id, 1),
+            try_div_fast(&mut scratch, &xd, &y, y_id, 1).unwrap(),
             &xd / &y,
             "zero limbs div {n}"
         );
@@ -333,7 +345,9 @@ fn mul_mod_and_div_rem_1_to_80_limbs_dirty_scratch_and_gc_cache() {
         (cache_id, 3, &m2, &x % &m2),
         (0, 0, &m1, &x % &m1),
     ] {
-        let got = rem_fast(&mut scratch, &x, m, id, gc).unwrap_or_else(|| x.clone());
+        let got = try_rem_fast(&mut scratch, &x, m, id, gc)
+            .unwrap()
+            .unwrap_or_else(|| x.clone());
         assert_eq!(got, expected, "cache {id} {gc}");
     }
 }

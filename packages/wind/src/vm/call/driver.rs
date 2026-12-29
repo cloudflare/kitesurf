@@ -253,7 +253,7 @@ pub(super) fn run_loop(
         let RunStep::Return(value) = step else {
             continue;
         };
-        if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+        if vm.has_failure() {
             return Err(vm.take_failure(host));
         }
         if vm.pending_thrown_error.is_some() {

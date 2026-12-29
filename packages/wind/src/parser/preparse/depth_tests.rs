@@ -233,6 +233,19 @@ fn preparse_all_14_shapes_match_full_parser() {
             );
             let deep_body = (shape.body)(8_000);
             let deep_src = wrap_only(&deep_body);
+            if shape.name == "unary" {
+                for engine in [&mut eager, &mut forced] {
+                    assert_eq!(
+                        engine
+                            .eval_script(&format!("{deep_src} wrap()"))
+                            .expect(shape.name),
+                        shape.expected,
+                        "deep {}",
+                        shape.name
+                    );
+                }
+                continue;
+            }
             let full_err = parse_lazy(&deep_src, 0).expect_err(shape.name);
             let prep_err = parse_lazy(&deep_src, 1).expect_err(shape.name);
             assert_eq!(full_err.kind, ErrorKind::SyntaxError, "{}", shape.name);
@@ -326,7 +339,7 @@ fn preparse_depth_fallback_skips_nested_retries_and_keeps_siblings() {
 #[test]
 fn preparse_unary_and_exp_chains_match_full_parser() {
     run_deep(|| {
-        let unary_ok = format!("function f() {{ return {}1; }} f()", "!".repeat(1024));
+        let unary_ok = format!("function f() {{ return {}1; }} f()", "!".repeat(5000));
         let (program, atoms) = parse_lazy(&unary_ok, 1).expect("unary ok");
         assert!(
             named_function(&program, &atoms, "f")
@@ -337,12 +350,7 @@ fn preparse_unary_and_exp_chains_match_full_parser() {
             forced_engine().eval_script(&unary_ok).expect("unary eval"),
             "true"
         );
-        let unary_bad = format!("function f() {{ return {}1; }}", "!".repeat(1025));
-        for min in [0, 1] {
-            let err = parse_lazy(&unary_bad, min).expect_err("unary too long");
-            assert_eq!(err.message, "Maximum parser nesting depth exceeded");
-        }
-        let exp_ok = format!("function f() {{ return {}1; }}", "1 ** ".repeat(1024));
+        let exp_ok = format!("function f() {{ return {}1; }}", "1 ** ".repeat(5000));
         parse_lazy(&exp_ok, 0).expect("exp full");
         let (program, atoms) = parse_lazy(&exp_ok, 1).expect("exp preparse");
         assert!(
@@ -350,11 +358,6 @@ fn preparse_unary_and_exp_chains_match_full_parser() {
                 .lazy
                 .has(LazyBits::PREPARSED)
         );
-        let exp_bad = format!("function f() {{ return {}1; }}", "1 ** ".repeat(1025));
-        for min in [0, 1] {
-            let err = parse_lazy(&exp_bad, min).expect_err("exp too long");
-            assert_eq!(err.message, "Maximum parser nesting depth exceeded");
-        }
         let valid = [
             (
                 "function f(x) { 'use strict'; return delete !x && delete x++; } f(1)",
@@ -423,6 +426,17 @@ fn preparse_indirect_eval_and_first_call_with_50_nested_calls() {
             let deep_body = (shape.body)(8_000);
             let deep_def = format!("{pad}function wrap() {{ {deep_body} }}");
             let deep_script = format!("deep(50, () => ev({deep_def:?}))");
+            if shape.name == "unary" {
+                assert_eq!(
+                    eager.eval_script(&deep_script).expect(shape.name),
+                    "undefined"
+                );
+                assert_eq!(
+                    lazy.eval_script(&deep_script).expect(shape.name),
+                    "undefined"
+                );
+                continue;
+            }
             let eager_err = eager.eval_script(&deep_script).expect_err(shape.name);
             let lazy_err = lazy.eval_script(&deep_script).expect_err(shape.name);
             assert_eq!(eager_err.kind, lazy_err.kind, "{}", shape.name);

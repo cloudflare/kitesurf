@@ -241,20 +241,6 @@ fn species_target(
 }
 
 #[inline(never)]
-fn empty_results(len: u64) -> R<Vec<Value>> {
-    let too_long = || err(ErrorKind::RangeError, "Invalid array length");
-    if len > MAX_ARRAY_MATERIALIZE_LEN {
-        return Err(too_long());
-    }
-    let mut results = Vec::new();
-    results
-        .try_reserve_exact(len as usize)
-        .map_err(|_| too_long())?;
-    results.resize(len as usize, Value::EMPTY);
-    Ok(results)
-}
-
-#[inline(never)]
 fn finish_results(vm: &mut Vm, target: Option<Value>, results: Vec<Value>) -> R<Value> {
     match target {
         Some(result) => Ok(result),
@@ -271,19 +257,23 @@ fn rooted_results(vm: &mut Vm, start: usize) -> R<Value> {
 
 fn map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
     let target = species_target(vm, host, list.source, list.len)?;
-    let mut results = match target {
-        Some(_) => Vec::new(),
-        None => empty_results(list.len)?,
-    };
+    let mut results = Vec::new();
     for index in 0..list.len {
+        let iter_roots = vm.heap.roots.len();
         let Some(value) = present_at(vm, host, list.source, index)? else {
+            if target.is_none() {
+                results.push(Value::EMPTY);
+            }
             continue;
         };
         let mapped = list.call(vm, host, index, value)?;
         vm.root_temp(mapped);
         match target {
-            Some(result) => create_data_property_or_throw(vm, host, result, index, mapped)?,
-            None => results[index as usize] = mapped,
+            Some(result) => {
+                create_data_property_or_throw(vm, host, result, index, mapped)?;
+                vm.heap.roots.truncate(iter_roots);
+            }
+            None => results.push(mapped),
         }
     }
     finish_results(vm, target, results)
@@ -315,11 +305,139 @@ fn filter_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>
     }
 }
 
+/// A rooted plain array holding collected values while JS can run, instead of the root stack.
+struct RootedList {
+    _array: Value,
+    elements: ElementsId,
+}
+
+impl RootedList {
+    fn new(vm: &mut Vm, cap: usize) -> R<Self> {
+        let kind = ElementsKind::PackedValues(Vec::with_capacity(cap));
+        let array = crate::vm::new_array(vm, kind);
+        vm.root_temp(array);
+        let elements = array
+            .as_object()
+            .and_then(|id| vm.heap.elements_of(id))
+            .ok_or_else(|| err(ErrorKind::InternalError, "rooted list has no elements"))?;
+        Ok(Self {
+            _array: array,
+            elements,
+        })
+    }
+
+    fn extend(&mut self, vm: &mut Vm, values: &[Value]) -> R<()> {
+        let Some(mut kind) = vm.heap.elements.get_mut(self.elements) else {
+            return Err(err(
+                ErrorKind::InternalError,
+                "rooted list lost its elements",
+            ));
+        };
+        let ElementsKind::PackedValues(data) = &mut *kind else {
+            return Err(err(
+                ErrorKind::InternalError,
+                "rooted list changed its elements",
+            ));
+        };
+        data.extend_from_slice(values);
+        Ok(())
+    }
+
+    fn push(&mut self, vm: &mut Vm, value: Value) -> R<()> {
+        self.extend(vm, &[value])
+    }
+
+    fn len(&self, vm: &Vm) -> usize {
+        match vm.heap.elements.get(self.elements) {
+            Some(ElementsKind::PackedValues(data)) => data.len(),
+            _ => 0,
+        }
+    }
+
+    /// Reads one value, so the heap borrow ends before the caller runs page code.
+    fn value_at(&self, vm: &Vm, index: usize) -> Option<Value> {
+        match vm.heap.elements.get(self.elements) {
+            Some(ElementsKind::PackedValues(data)) => data.get(index).copied(),
+            _ => None,
+        }
+    }
+
+    /// Defines the list's values on `target` one at a time, keeping them rooted in the list
+    /// while page code runs.
+    fn define_on(&self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<()> {
+        let len = self.len(vm);
+        for index in 0..len {
+            let Some(value) = self.value_at(vm, index) else {
+                return Err(err(
+                    ErrorKind::InternalError,
+                    "rooted list lost its elements",
+                ));
+            };
+            if value.is_empty() {
+                continue;
+            }
+            create_data_property_or_throw(vm, host, target, index as u64, value)?;
+        }
+        Ok(())
+    }
+
+    fn extend_dense(&mut self, vm: &mut Vm, value: Value, len: u64) -> R<bool> {
+        if dense_concat_kind(vm, value, len).is_none() {
+            return Ok(false);
+        }
+        // Safe to take the buffer out: nothing before it is put back allocates on the Wind heap,
+        // so no collection can see the list empty, and each guard re-totals heap.elements bytes.
+        let Some(mut kind) = vm.heap.elements.get_mut(self.elements) else {
+            return Err(err(
+                ErrorKind::InternalError,
+                "rooted list lost its elements",
+            ));
+        };
+        let ElementsKind::PackedValues(data) = &mut *kind else {
+            return Err(err(
+                ErrorKind::InternalError,
+                "rooted list changed its elements",
+            ));
+        };
+        let mut taken = core::mem::take(data);
+        drop(kind);
+        let result = match dense_concat_kind(vm, value, len) {
+            Some(kind) => append_dense_kind(kind, &mut taken),
+            None => false,
+        };
+        let Some(mut kind) = vm.heap.elements.get_mut(self.elements) else {
+            return Err(err(
+                ErrorKind::InternalError,
+                "rooted list lost its elements",
+            ));
+        };
+        let ElementsKind::PackedValues(data) = &mut *kind else {
+            return Err(err(
+                ErrorKind::InternalError,
+                "rooted list changed its elements",
+            ));
+        };
+        *data = taken;
+        Ok(result)
+    }
+
+    fn into_values(self, vm: &mut Vm) -> Vec<Value> {
+        let Some(mut kind) = vm.heap.elements.get_mut(self.elements) else {
+            return Vec::new();
+        };
+        match &mut *kind {
+            ElementsKind::PackedValues(data) => core::mem::take(data),
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[optimize(size)]
 fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
     let target = species_target(vm, host, list.source, 0)?;
-    let mut out: Vec<Value> = Vec::new();
+    let mut out = RootedList::new(vm, 0)?;
     for index in 0..list.len {
+        let iter_roots = vm.heap.roots.len();
         let Some(value) = present_at(vm, host, list.source, index)? else {
             continue;
         };
@@ -329,15 +447,20 @@ fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'
             let mapped_len = length_of(vm, host, mapped)?;
             flatten_into(vm, host, mapped, mapped_len, 0, &mut out)?;
         } else {
-            out.push(mapped);
+            out.push(vm, mapped)?;
         }
+        vm.heap.roots.truncate(iter_roots);
     }
     match target {
         Some(result) => {
-            define_values(vm, host, result, &out, 0)?;
+            out.define_on(vm, host, result)?;
             Ok(result)
         }
-        None => make_array_owned(vm, out),
+        None => {
+            // make_array_owned roots every value before its first Wind heap allocation.
+            let values = out.into_values(vm);
+            make_array_owned(vm, values)
+        }
     }
 }
 
@@ -449,19 +572,13 @@ struct FlatFrame {
     next: u64,
 }
 
+const MAX_FLAT_STACK: usize = 10_000;
+
 /// Appends the elements of a plain hole-free dense array of exactly `len` elements and charges
 /// the element accesses the generic path would. Returns false for anything else.
-fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut Vec<Value>) -> R<bool> {
-    let Some(kind) = dense_concat_kind(vm, value, len) else {
+fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut RootedList) -> R<bool> {
+    if !out.extend_dense(vm, value, len)? {
         return Ok(false);
-    };
-    let first = out.len();
-    if !append_dense_kind(kind, out) {
-        return Ok(false);
-    }
-    // A later callback or getter can collect, so the appended values have to be rooted.
-    for &value in out[first..].iter().filter(|value| value.is_gc_managed()) {
-        vm.root_temp(value);
     }
     vm.charge_work(len * 2 * ELEMENT_ACCESS_WORK)?;
     Ok(true)
@@ -473,7 +590,7 @@ fn flatten_into(
     source: Value,
     len: u64,
     depth: u32,
-    out: &mut Vec<Value>,
+    out: &mut RootedList,
 ) -> R<()> {
     if depth == 0 {
         if extend_dense(vm, source, len, out)? {
@@ -481,21 +598,24 @@ fn flatten_into(
         }
         for index in 0..len {
             if let Some(value) = present_at(vm, host, source, index)? {
-                vm.root_temp(value);
-                out.push(value);
+                out.push(vm, value)?;
             }
         }
         return Ok(());
     }
-    let mut stack = vec![FlatFrame {
+    let stack_roots = vm.heap.roots.len();
+    vm.root_temp(source);
+    let mut stack = Vec::new();
+    stack.push(FlatFrame {
         source,
         len,
         depth,
         next: 0,
-    }];
+    });
     while let Some(top) = stack.last_mut() {
         if top.next >= top.len {
             stack.pop();
+            vm.heap.roots.truncate(stack_roots + stack.len());
             continue;
         }
         let index = top.next;
@@ -505,11 +625,19 @@ fn flatten_into(
         let Some(value) = present_at(vm, host, current, index)? else {
             continue;
         };
+        let roots = vm.heap.roots.len();
         vm.root_temp(value);
         if remaining > 0 && is_array_value(vm, host, value)? {
             let nested_len = length_of(vm, host, value)?;
             if remaining == 1 && extend_dense(vm, value, nested_len, out)? {
+                vm.heap.roots.truncate(roots);
                 continue;
+            }
+            if stack.len() >= MAX_FLAT_STACK {
+                return Err(err(
+                    ErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                ));
             }
             stack.push(FlatFrame {
                 source: value,
@@ -518,7 +646,8 @@ fn flatten_into(
                 next: 0,
             });
         } else {
-            out.push(value);
+            out.push(vm, value)?;
+            vm.heap.roots.truncate(roots);
         }
     }
     Ok(())
@@ -531,20 +660,24 @@ fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let len = length_of(vm, host, this)?;
         let depth = flat_depth(vm, host, arg(args, 0))?;
         let target = species_target(vm, host, this, 0)?;
-        let mut out: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
+        let mut out = RootedList::new(vm, len.min(4096) as usize)?;
         flatten_into(vm, host, this, len, depth, &mut out)?;
         match target {
             Some(result) => {
-                define_values(vm, host, result, &out, 0)?;
+                out.define_on(vm, host, result)?;
                 Ok(result)
             }
-            None => make_array_owned(vm, out),
+            None => {
+                // make_array_owned roots every value before its first Wind heap allocation.
+                let values = out.into_values(vm);
+                make_array_owned(vm, values)
+            }
         }
     })
 }
 
 #[inline]
-fn append_dense_kind(kind: &ElementsKind, out: &mut Vec<Value>) -> bool {
+pub(super) fn append_dense_kind(kind: &ElementsKind, out: &mut Vec<Value>) -> bool {
     match kind {
         ElementsKind::PackedValues(data) => out.extend_from_slice(data),
         ElementsKind::PackedI32(data) => {
@@ -587,9 +720,6 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
             write_length(vm, host, result, count)?;
             return Ok(result);
         }
-        if count > u64::from(u32::MAX) {
-            return Err(err(ErrorKind::RangeError, "Invalid array length"));
-        }
         ops::slice_to_array(vm, host, this, start, end, len)
     })
 }
@@ -616,21 +746,19 @@ fn concat_store(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Option<Value>,
-    values: &mut Vec<Value>,
+    values: &mut RootedList,
     next: &mut u64,
     value: Option<Value>,
 ) -> R<()> {
     match (target, value) {
         (Some(result), Some(value)) => {
+            let roots = vm.heap.roots.len();
             vm.root_temp(value);
             create_data_property_or_throw(vm, host, result, *next, value)?;
+            vm.heap.roots.truncate(roots);
         }
-        (None, Some(value)) => {
-            // A later getter can collect before make_array_owned roots the list.
-            vm.root_temp(value);
-            values.push(value);
-        }
-        (None, None) => values.push(Value::EMPTY),
+        (None, Some(value)) => values.push(vm, value)?,
+        (None, None) => values.push(vm, Value::EMPTY)?,
         _ => {}
     }
     *next = next
@@ -645,9 +773,8 @@ fn concat_item_into(
     host: &mut dyn HostHooks<Vm>,
     item: Value,
     target: Option<Value>,
-    values: &mut Vec<Value>,
+    values: &mut RootedList,
     next: &mut u64,
-    more: bool,
 ) -> R<()> {
     if !is_concat_spreadable(vm, host, item)? {
         return concat_store(vm, host, target, values, next, Some(item));
@@ -656,27 +783,19 @@ fn concat_item_into(
     if u128::from(*next) + u128::from(len) > u128::from(MAX_SAFE_LENGTH_U64) {
         return Err(err(ErrorKind::TypeError, "Invalid array length"));
     }
+    // V8 skips iterating spreadable items whose length exceeds u32::MAX without advancing
+    // `next`, after the 2^53 - 1 overflow check, so match that instead of looping to OOM.
+    if len > u64::from(u32::MAX) {
+        return Ok(());
+    }
     if target.is_none()
-        && let Some(kind) = dense_concat_kind(vm, item, len)
+        && dense_concat_kind(vm, item, len).is_some()
+        && values.extend_dense(vm, item, len)?
     {
-        let first = values.len();
-        let holds_values = matches!(
-            kind,
-            ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
-        );
-        let appended = append_dense_kind(kind, values);
-        if appended && more && holds_values {
-            // A getter of a later argument can empty this array and collect.
-            for &value in values[first..].iter().filter(|value| value.is_gc_managed()) {
-                vm.root_temp(value);
-            }
-        }
-        if appended {
-            *next = next
-                .checked_add(len)
-                .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
-            return Ok(());
-        }
+        *next = next
+            .checked_add(len)
+            .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
+        return Ok(());
     }
     for index in 0..len {
         let value = present_at(vm, host, item, index)?;
@@ -716,27 +835,21 @@ fn array_concat(
         vm.root_temp(this);
         root_args(vm, args);
         let target = species_target(vm, host, this, 0)?;
-        let mut values: Vec<Value> = Vec::new();
+        let mut values = RootedList::new(vm, 0)?;
         let mut next = 0u64;
-        concat_item_into(
-            vm,
-            host,
-            this,
-            target,
-            &mut values,
-            &mut next,
-            !args.is_empty(),
-        )?;
-        for (index, &item) in args.iter().enumerate() {
-            let more = index + 1 < args.len();
-            concat_item_into(vm, host, item, target, &mut values, &mut next, more)?;
+        concat_item_into(vm, host, this, target, &mut values, &mut next)?;
+        for &item in args.iter() {
+            concat_item_into(vm, host, item, target, &mut values, &mut next)?;
         }
         match target {
             Some(result) => {
                 write_length(vm, host, result, next)?;
                 Ok(result)
             }
-            None => make_array_owned(vm, values),
+            None => {
+                let values = values.into_values(vm);
+                make_array_owned(vm, values)
+            }
         }
     })
 }

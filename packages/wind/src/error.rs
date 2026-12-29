@@ -27,6 +27,13 @@ impl Span {
     pub const fn point(self) -> Self {
         Self::new(self.start, self.start)
     }
+
+    /// Whether `other` lies within this span.
+    /// Both endpoints count, so a point at either end is inside.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
 }
 
 /// Native ECMAScript error kinds.
@@ -41,6 +48,19 @@ pub enum ErrorKind {
     EvalError,
     AggregateError,
     InternalError,
+}
+
+/// Fatal, uncatchable VM termination reason that unwinds past all JS handlers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TerminationReason {
+    /// Execution fuel budget exhausted.
+    FuelExhausted,
+    /// Heap or allocation memory budget exhausted.
+    MemoryLimit,
+    /// VM was poisoned by a Rust panic unwind.
+    Poisoned,
+    /// A crossing stack overflow ended a custom element callback.
+    CrossingStack,
 }
 
 /// Error message text that borrows static literals and owns runtime text.
@@ -217,6 +237,13 @@ impl JsError {
 #[inline(never)]
 pub(crate) fn error(kind: ErrorKind, text: &'static str) -> JsError {
     JsError::from_static(kind, text)
+}
+
+/// Creates a `RangeError` with a static message.
+#[cold]
+#[inline(never)]
+pub(crate) fn range_error(text: &'static str) -> JsError {
+    error(ErrorKind::RangeError, text)
 }
 
 /// Builds an error by joining static/runtime string parts without `core::fmt`.

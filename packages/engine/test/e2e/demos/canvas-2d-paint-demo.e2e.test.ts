@@ -21,7 +21,15 @@ test("a canvas drawn after its last push shows in the next frame", async ({ page
   await setContent(
     page,
     `<body style="margin:0"><canvas id=c width=40 height=40></canvas><script>
-      globalThis[Symbol.for("kitesurf.internals")].canvasPushMs = ${PUSH_BACKSTOP_MS};
+      // The canvas periodic push fires every 66ms; stretch short page timers past the test so
+      // only the scene record's pending-push drain can paint a draw after the last push.
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = (fn, ms, ...args) =>
+        realSetTimeout(
+          fn,
+          (Number(ms) || 0) < ${PUSH_BACKSTOP_MS} ? ${PUSH_BACKSTOP_MS} : ms,
+          ...args,
+        );
       const ctx = c.getContext("2d");
       globalThis.draw = (color) => { ctx.fillStyle = color; ctx.fillRect(0, 0, 40, 40); };
     </script>`,

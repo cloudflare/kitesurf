@@ -494,13 +494,14 @@ impl<T: BufferBytes> Arena<T> {
     #[inline(never)]
     fn push_slot_cold(&mut self, value: T) -> u32 {
         let len = self.slots.len();
+        let raw = super::budget::checked_arena_slot(len);
         if len.saturating_mul(Self::SLOT_BYTES) >= QUARTER_GROW_BYTES {
             self.slots.reserve_exact((len / 4).max(1));
         } else {
             self.slots.reserve(1);
         }
         self.slots.push(Some(value));
-        (self.slots.len() - 1) as u32
+        raw
     }
 
     #[inline(always)]

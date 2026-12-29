@@ -179,7 +179,9 @@ pub(super) fn sub_limbs(a: &[u64], b: &[u64]) -> Result<Vec<u64>, BigIntOverflow
         out.push(diff);
         borrow = wrapped;
     }
-    assert!(!borrow, "attempt to subtract with overflow");
+    if borrow {
+        return Err(BigIntOverflow);
+    }
     Ok(out)
 }
 

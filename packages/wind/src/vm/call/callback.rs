@@ -21,7 +21,7 @@ use super::super::frame::{
     FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
 use super::super::{ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm};
-use super::start::{Place, closure_parts, find_plain, pass, push, target_cached};
+use super::start::{Place, Target, closure_parts, find_plain, pass, push, target_cached};
 use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_invoke_frame};
 
 #[path = "driver.rs"]
@@ -266,7 +266,7 @@ fn run_invoked_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value,
         let RunStep::Return(value) = vm.run_bytecode_unguarded(host) else {
             continue;
         };
-        if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+        if vm.has_failure() {
             return Err(vm.take_failure(host));
         }
         vm.clear_pending_thrown();
@@ -322,6 +322,16 @@ pub(crate) fn with_microtask_drain<T>(
     })
 }
 
+#[cold]
+#[inline(never)]
+fn reaction_target_cold(vm: &mut Vm, handler: ObjectId) -> Option<Target> {
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(handler));
+    let target = find_plain(vm, handler);
+    vm.exit_roots(base);
+    target
+}
+
 /// Pushes a plain reaction handler frame when the stack and cache allow it, returning the
 /// caller's frame depth so a failed run can pop the frames the handler pushed.
 #[inline(always)]
@@ -333,7 +343,8 @@ fn push_reaction_handler(vm: &mut Vm, handler: ObjectId, arg0: Value) -> Option<
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
-    let target = target_cached(vm, handler, index, chunk, marks)?;
+    let target = target_cached(vm, handler, index, chunk, marks)
+        .or_else(|| reaction_target_cold(vm, handler))?;
     if target.entry.has(Entry::ASYNC_SYNC) {
         return None;
     }
@@ -422,7 +433,7 @@ fn run_reaction_frame_slot(
 
 #[inline(always)]
 fn settle_reaction(vm: &mut Vm, callers: usize, value: Value) -> Result<Value, Value> {
-    if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+    if vm.has_failure() {
         return Err(take_reaction_error(vm, callers));
     }
     if vm.pending_thrown_error.is_some() {
@@ -435,6 +446,11 @@ fn settle_reaction(vm: &mut Vm, callers: usize, value: Value) -> Result<Value, V
 #[inline(never)]
 fn take_reaction_error(vm: &mut Vm, callers: usize) -> Value {
     driver::pop_frames(vm, callers);
+    if vm.is_terminated() {
+        vm.pending_throw = None;
+        vm.clear_pending_thrown();
+        return Value::UNDEFINED;
+    }
     let thrown = vm.pending_throw.take();
     if let Some(error) = vm.pending_error.take() {
         return crate::vm::caught_value(vm, &error);

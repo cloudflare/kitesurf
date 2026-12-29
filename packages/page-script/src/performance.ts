@@ -7,7 +7,7 @@
 // User Timing methods and PerformanceObserver are built here. Classes are made
 // inside the installer so page instanceof checks stay in one realm.
 
-import { ksInternals } from "./internals.ts";
+import { ksInternals, nativeDateNow } from "./internals.ts";
 
 /** Entry types this implementation can produce or observe. */
 const SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
@@ -129,7 +129,7 @@ export function installPerformanceTimeline(
   const { now: hostNow, timeOrigin: hostTimeOrigin, schedule, domException } = host;
   // workerd reports timeOrigin 0 and an epoch-based now(); anchor one page clock at install so
   // now() is elapsed time and timeOrigin is a non-zero epoch timestamp.
-  const pageTimeOrigin = hostTimeOrigin > 0 ? hostTimeOrigin : Date.now();
+  const pageTimeOrigin = hostTimeOrigin > 0 ? hostTimeOrigin : nativeDateNow();
   // rAF callbacks and document timelines read this so they share performance.now()'s base.
   ksInternals.pageTimeOriginMs = pageTimeOrigin;
   const clock = (): number =>
@@ -969,14 +969,14 @@ export function installPerformanceTimeline(
       this.#frameTiming = frameClock.timing;
     }
     __ksMarkLoadEvent(): void {
-      const markedAt = Date.now();
+      const markedAt = nativeDateNow();
       this.#frameTiming.loadEventStart = markedAt;
       this.#frameTiming.loadEventEnd = markedAt;
     }
   }
 
   markDocumentTimingImpl = (phase: DocumentTimingPhase): void => {
-    const now = Math.max(navigationStart, Math.floor(Date.now()));
+    const now = Math.max(navigationStart, Math.floor(nativeDateNow()));
     if (phase === "domContentLoadedStart") {
       timing.domInteractive = now;
       timing.domContentLoadedEventStart = now;
@@ -992,7 +992,7 @@ export function installPerformanceTimeline(
   };
 
   createFramePerformanceImpl = () => {
-    const frameTimeOrigin = Date.now();
+    const frameTimeOrigin = nativeDateNow();
     // Date.now() is millisecond-granular and a same-origin frame's load event is dispatched
     // synchronously after install, so now() must come from the high-resolution clock to stay
     // strictly positive (hr-time/test_cross_frame_start.html).

@@ -125,15 +125,15 @@ fn callbacks_flat_and_errors() {
 }
 
 #[test]
-fn map_constructs_species_before_applying_materialize_cap() {
+fn map_constructs_species_and_maps_past_the_old_cap() {
     let rows: &[(&str, &str)] = &[
         (
             "var proxy = new Proxy([], { get(t, property) { if (property === \"length\") return Infinity; function fake(length) { throw new Error(\"invoked:\" + length) } fake[Symbol.species] = fake; return fake } }); try { Array.prototype.map.call(proxy, function(){}) } catch (e) { e.message }",
             "invoked:9007199254740991",
         ),
         (
-            "try { Array.prototype.map.call({length: Infinity}, function(){}) } catch (e) { e.constructor.name }",
-            "RangeError",
+            "Array.prototype.map.call({ length: 1048577, 0: 7 }, function(x){ return x }).length",
+            "1048577",
         ),
         (
             "[1,2,3].map(function(x){ return x * 2 }).join(\",\")",
@@ -324,4 +324,200 @@ fn names_that_only_look_like_indices_do_not_count_for_the_length() {
         );
         assert_eq!(eval(&source), "2,3,3,name,2,3,3", "{name}");
     }
+}
+
+#[test]
+fn flat_and_flat_map_build_results_up_to_the_array_result_cap() {
+    let flat = "var a = new Array(600000).fill(1); [a, a].flat().length";
+    assert_eq!(eval(flat), "1200000");
+    let mapped = "var a = new Array(600000).fill(1); \
+                  [a, a].flatMap(function (x) { return x; }).length";
+    assert_eq!(eval(mapped), "1200000");
+    assert_eq!(eval("[[1, 2], [3, [4]]].flat().join()"), "1,2,3,4");
+    assert_eq!(
+        eval("[1, 2].flatMap(function (x) { return [x, x]; }).join()"),
+        "1,1,2,2"
+    );
+}
+
+#[test]
+fn map_keeps_mapped_values_rooted_across_species_define_property() {
+    let source = "var source = [1, 2, 3]; \
+        function Species(len) { return new Proxy(new Array(len), { \
+            defineProperty: function (t, k, d) { \
+                for (var i = 0; i < 5000; i++) { ({ a: {}, b: 'x' + i }); } \
+                return Reflect.defineProperty(t, k, d); } }); } \
+        source.constructor = { [Symbol.species]: Species }; \
+        var mapped = source.map(function (x) { return { v: x }; }); \
+        [mapped[0].v, mapped[1].v, mapped[2].v, mapped.length].join(',')";
+    assert_eq!(eval(source), "1,2,3,3");
+}
+
+#[test]
+fn flat_accepts_deep_nesting_and_rejects_cycles() {
+    let deep = "var a = 1; for (var i = 0; i < 1000; i++) a = [a]; \
+                String(a.flat(Infinity))";
+    assert_eq!(eval(deep), "1");
+    let cyclic = "var c = []; c[0] = c; \
+                  try { c.flat(Infinity); 'none' } catch (e) { e.name }";
+    assert_eq!(eval(cyclic), "RangeError");
+}
+
+#[test]
+fn page_cannot_shadow_the_cold_array_prelude_implementation() {
+    let control = r#"
+        globalThis["\0ks_array_cold_impl_control"] = function (magic, self, a, b) {
+            return "hijacked:" + magic;
+        };
+        String([1, 2, 3].with(0, 9))
+    "#;
+    assert_eq!(eval(control), "9,2,3");
+    let hijack = r#"
+        globalThis["\0ks_array_cold_impl"] = function (magic, self, a, b) {
+            return "hijacked:" + magic;
+        };
+        String([1, 2, 3].with(0, 9))
+    "#;
+    assert_eq!(eval(hijack), "9,2,3");
+}
+
+#[test]
+fn huge_array_like_lengths_throw_before_elements_or_callbacks() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var flag=false,o={length:9007199254740991};Object.defineProperty(o,'0',{get:function(){flag=true;return 1}});var cb=function(){flag=true};try{Array.prototype.map.call(o,cb);'none'}catch(e){e.name+'|'+e.message+'|'+flag}",
+            "RangeError|Invalid array length|false",
+        ),
+        (
+            "var flag=false,o={length:9007199254740991};Object.defineProperty(o,'0',{get:function(){flag=true;return 1}});try{Array.prototype.slice.call(o,0);'none'}catch(e){e.name+'|'+e.message+'|'+flag}",
+            "RangeError|Invalid array length|false",
+        ),
+        (
+            "var flag=false,o={length:9007199254740991};Object.defineProperty(o,'0',{get:function(){flag=true;return 1}});try{Array.prototype.toSorted.call(o);'none'}catch(e){e.name+'|'+e.message+'|'+flag}",
+            "RangeError|Invalid array length|false",
+        ),
+        (
+            "Array.prototype.map.call({0:2,length:1},function(x){return x+1}).join()+'|'+Array.prototype.slice.call({0:2,length:1}).join()+'|'+Array.prototype.toSorted.call({0:2,1:1,length:2}).join()",
+            "3|2|1,2",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn flat_map_species_target_does_not_keep_a_copy() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var src = new Array(100000).fill('x'); src.constructor = { [Symbol.species]: function() { return new Proxy({}, { defineProperty: function() { throw new Error('stop') } }) } };")
+        .expect("setup");
+    let before = engine.realm().vm.heap.live_bytes();
+    let error = engine
+        .eval_script("src.flatMap(function(x){ return x })")
+        .expect_err("species target must throw");
+    assert!(error.to_string().contains("stop"), "{error}");
+    // The collected values lived in a rooted array that is garbage once the throw unwinds.
+    let mut host = crate::DefaultHost;
+    engine.realm_mut().vm.collect_garbage(&mut host);
+    let after = engine.realm().vm.heap.live_bytes();
+    let grew = after.saturating_sub(before);
+    assert!(grew < 256 * 1024, "flatMap kept {grew} bytes");
+}
+
+#[test]
+fn map_claimed_length_does_not_preallocate() {
+    let source = "(() => { const p = new Proxy({length: 4294967295}, { has(){ throw new Error('stop') } }); try { Array.prototype.map.call(p, function(){}); return 'ok' } catch(e) { return e.message } })()";
+    assert_eq!(eval(source), "stop");
+}
+
+#[test]
+fn concat_skips_spreadable_items_above_u32_max() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "(() => { const r = Array.prototype.concat.call(\
+             {[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}, [1]); \
+             return [Array.isArray(r), r.length, r[0]].join(','); })()",
+            "true,1,1",
+        ),
+        (
+            "(() => { const log = []; const p = new Proxy(\
+             {[Symbol.isConcatSpreadable]: true, 0: 'a', length: 2**32}, { \
+             get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); }, \
+             has(t, k) { log.push('has:' + String(k)); return Reflect.has(t, k); } }); \
+             const r = Array.prototype.concat.call(p, [1]); \
+             return JSON.stringify(r) + '|' + log.join(','); })()",
+            "[1]|get:Symbol(Symbol.isConcatSpreadable),get:length",
+        ),
+        (
+            "(() => { try { [1].concat({[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}); \
+             return 'ok'; } catch (e) { return e.name; } })()",
+            "TypeError",
+        ),
+        (
+            "JSON.stringify([1].concat(\
+             {[Symbol.isConcatSpreadable]: true, 0: 'a', length: 2**53 - 2}, [2]))",
+            "[1,2]",
+        ),
+        (
+            "JSON.stringify(Array.prototype.concat.call(\
+             {[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}, \
+             {[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}))",
+            "[]",
+        ),
+        (
+            "(() => { function C() { return {}; } const a = []; \
+             a.constructor = { [Symbol.species]: C }; \
+             return JSON.stringify(a.concat(\
+             {[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}, [1])); })()",
+            "{\"0\":1,\"length\":1}",
+        ),
+        (
+            "(() => { const p = new Proxy(\
+             {[Symbol.isConcatSpreadable]: true, length: 2**32 - 1}, \
+             { has(t, k) { throw new Error('has:' + String(k)); } }); \
+             try { Array.prototype.concat.call(p, [1]); return 'ok'; } \
+             catch (e) { return e.message; } })()",
+            "has:0",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn flat_species_define_trap_collection_keeps_values() {
+    let source = "(function(){
+        var src = [];
+        for (var i = 0; i < 64; i++) {
+            (function(i){ Object.defineProperty(src, i, { configurable: true, get: function(){ return [{ i: i }, 's' + i]; } }); })(i);
+        }
+        src.constructor = { [Symbol.species]: function(){ return new Proxy({}, { defineProperty: function(t, k, d){ var junk = { j: k }; junk.s = 'x' + k; t[k] = d.value; return true; } }); } };
+        var r = Array.prototype.flat.call(src);
+        var ok = 0;
+        for (var i = 0; i < 64; i++) {
+            var o = r[2 * i];
+            if (o && o.i === i && r[2 * i + 1] === 's' + i) ok++;
+        }
+        return String(ok);
+    })()";
+    assert_eq!(eval(source), "64");
+}
+
+#[test]
+fn flat_map_species_define_trap_collection_keeps_values() {
+    let source = "(function(){
+        var src = new Array(64);
+        for (var i = 0; i < 64; i++) src[i] = i;
+        src.constructor = { [Symbol.species]: function(){ return new Proxy({}, { defineProperty: function(t, k, d){ var junk = { j: k }; junk.s = 'x' + k; t[k] = d.value; return true; } }); } };
+        var r = src.flatMap(function(x){ return [{ i: x }, 's' + x]; });
+        var ok = 0;
+        for (var i = 0; i < 64; i++) {
+            var o = r[2 * i];
+            if (o && o.i === i && r[2 * i + 1] === 's' + i) ok++;
+        }
+        return String(ok);
+    })()";
+    assert_eq!(eval(source), "64");
 }

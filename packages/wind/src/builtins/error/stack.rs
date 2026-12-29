@@ -103,28 +103,48 @@ fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
     kept_frames(outside.skip(1), limit)
 }
 
+/// Returns whether `header` carries the unforgeable `[[ErrorData]]` brand.
+#[inline(always)]
+pub(crate) fn is_error_header(header: &ObjHeader) -> bool {
+    header.kind == ObjectKind::Ordinary && header.flags & FLAG_ERROR != 0
+}
+
+/// Returns the inline `stack_traces` slot only for genuine Error headers with `FLAG_EXOTIC`.
+#[inline(always)]
+pub(crate) fn error_trace_slot(header: &ObjHeader) -> Option<u32> {
+    (is_error_header(header) && header.flags & FLAG_EXOTIC != 0).then(|| payload_index(header))
+}
+
+#[inline(always)]
+fn set_error_trace_slot(header: &mut ObjHeader, slot: u32) {
+    debug_assert!(is_error_header(header));
+    header.payload = u64::from(slot);
+    header.flags |= FLAG_EXOTIC;
+}
+
+#[inline(always)]
+fn clear_error_trace_slot(header: &mut ObjHeader) -> Option<u32> {
+    let slot = error_trace_slot(header)?;
+    header.payload = 0;
+    header.flags &= !FLAG_EXOTIC;
+    Some(slot)
+}
+
 #[optimize(size)]
 fn free_existing_trace(vm: &mut Vm, id: ObjectId) {
-    let header = vm.heap.header(id);
-    let exotic = header.flags & FLAG_EXOTIC != 0;
-    let mut traced = header.flags & FLAG_TRACE != 0;
-    if !exotic && !traced {
+    let mut next = vm.heap.header(id);
+    let inline_slot = clear_error_trace_slot(&mut next);
+    let traced = next.flags & FLAG_TRACE != 0;
+    if inline_slot.is_none() && !traced {
         return;
     }
-    if exotic {
-        vm.heap.stack_traces.free_raw(payload_index(&header));
-    }
-    if traced && let Some(slot) = vm.heap.stack_trace_objects.remove(&id) {
+    if let Some(slot) = inline_slot {
         vm.heap.stack_traces.free_raw(slot);
-    } else {
-        traced = false;
-    }
-    let mut next = header;
-    if exotic {
-        next.payload = 0;
-        next.flags &= !FLAG_EXOTIC;
     }
     if traced {
+        if let Some(slot) = vm.heap.stack_trace_objects.remove(&id) {
+            vm.heap.stack_traces.free_raw(slot);
+        }
         next.flags &= !FLAG_TRACE;
     }
     vm.heap.set_header(id, &next);
@@ -133,9 +153,8 @@ fn free_existing_trace(vm: &mut Vm, id: ObjectId) {
 #[optimize(size)]
 fn attach_trace(vm: &mut Vm, id: ObjectId, slot: u32) {
     let mut next = vm.heap.header(id);
-    if next.kind == ObjectKind::Ordinary && next.flags & FLAG_ERROR != 0 {
-        next.payload = u64::from(slot);
-        next.flags |= FLAG_EXOTIC;
+    if is_error_header(&next) {
+        set_error_trace_slot(&mut next, slot);
     } else {
         vm.heap.stack_trace_objects.insert(id, slot);
         next.flags |= FLAG_TRACE;
@@ -188,6 +207,7 @@ pub(crate) fn set_message(vm: &mut Vm, id: ObjectId, text: StringId) {
 #[optimize(size)]
 pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     let mut header = vm.heap.header(id);
+    debug_assert_eq!(header.kind, ObjectKind::Ordinary);
     header.flags |= FLAG_ERROR;
     vm.heap.set_header(id, &header);
     let frames = stack_limit(vm).map(|limit| limited_frames(vm, limit));
@@ -226,8 +246,7 @@ pub(crate) fn alloc_error_unrooted(
                 .heap
                 .stack_traces
                 .alloc_raw(StackTraceData::Frames(frames, text));
-            header.payload = u64::from(slot);
-            header.flags |= FLAG_EXOTIC;
+            set_error_trace_slot(&mut header, slot);
         }
         vm.heap.alloc_pair_object(header, first, second)
     };
@@ -245,8 +264,7 @@ pub(crate) fn alloc_error_unrooted(
                 .stack_traces
                 .alloc_raw(StackTraceData::Frames(frames, text));
             let mut next = vm.heap.header(id);
-            next.payload = u64::from(slot);
-            next.flags |= FLAG_EXOTIC;
+            set_error_trace_slot(&mut next, slot);
             vm.heap.set_header(id, &next);
         }
         vm.exit_roots(base);
@@ -502,7 +520,11 @@ pub(super) fn finish_with_prepare(
     {
         *trace = StackTraceData::Text(text);
     }
-    let Some(result) = call_sites::prepare(vm, host, Value::from_object(id), rows)? else {
+    let prepared = with_roots(vm, |vm| {
+        vm.root_temp(value);
+        call_sites::prepare(vm, host, Value::from_object(id), rows)
+    })?;
+    let Some(result) = prepared else {
         return Ok(value);
     };
     store_override(vm, id, result);
@@ -515,7 +537,7 @@ pub(super) fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
     if header.flags & FLAG_TRACE != 0 {
         return vm.heap.stack_trace_objects.get(&id).copied();
     }
-    (header.flags & FLAG_EXOTIC != 0).then(|| payload_index(&header))
+    error_trace_slot(&header)
 }
 
 #[optimize(size)]
@@ -993,5 +1015,51 @@ mod tests {
                         try { forever() } catch (e) { saved = e }";
         let read = "saved.name + '|' + (saved.stack.split('\\n    at forever').length - 1)";
         assert_eq!(after(overflow, read), "RangeError|64");
+    }
+
+    #[test]
+    fn capture_stack_trace_and_stack_accessor_do_not_corrupt_exotic_native_functions() {
+        let source = r#"
+            const victim = new Error("victim-msg");
+            let resolveFn;
+            let settled = null;
+            const p = new Promise((resolve) => { resolveFn = resolve; });
+            p.then((v) => { settled = v; });
+            const desc = Object.getOwnPropertyDescriptor(victim, "stack");
+            const beforeGet = desc.get.call(resolveFn);
+            Error.captureStackTrace(resolveFn);
+            const captured = typeof resolveFn.stack === "string";
+            const afterVictim = victim.stack.startsWith("Error: victim-msg");
+            const second = new Error("second-msg");
+            resolveFn.stack = "custom-resolve-stack";
+            resolveFn(42);
+            [
+                beforeGet === undefined,
+                captured,
+                afterVictim,
+                victim.stack.startsWith("Error: victim-msg"),
+                second.stack.startsWith("Error: second-msg"),
+                resolveFn.stack === "custom-resolve-stack",
+            ].join("|")
+        "#;
+        let mut engine = Engine::new().expect("engine");
+        let out = engine.eval_script(source).expect("exotic native fn");
+        assert_eq!(out, "true|true|true|true|true|true");
+        let settled = engine.eval_script("String(settled)").expect("settled");
+        assert_eq!(settled, "42");
+    }
+
+    #[test]
+    fn prepare_stack_trace_keeps_the_formatted_stack_across_gc() {
+        let mut engine = Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.intern("gc");
+        let value = vm.register_native(atom, crate::builtins::error::gc_native);
+        vm.declare_global(atom, value, true);
+        let source = "var junk; Error.prepareStackTrace = function (error) { gc(); \
+                      for (var i = 0; i < 64; i++) junk = 'j' + i; return error.stack; }; \
+                      function inner() { return new Error('m') } saved = inner(); saved.stack";
+        let text = run(&mut engine, source);
+        assert!(text.starts_with("Error: m\n    at inner"), "{text}");
     }
 }

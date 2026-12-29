@@ -116,7 +116,7 @@ pub(super) fn species_constructor(vm: &mut Vm, host: Host<'_>, object: Value) ->
     if species.is_nullish() {
         return Ok(default);
     }
-    if !value_is_constructor(vm, species) {
+    if !value_is_constructor(vm, species)? {
         return Err(err(ErrorKind::TypeError, "species is not a constructor"));
     }
     vm.root_temp(species);
@@ -133,7 +133,7 @@ pub(super) fn new_capability(vm: &mut Vm, host: Host<'_>, ctor: Value) -> R<Capa
         let target = ReactionTarget::Promise(id);
         return Ok(Capability { promise, target });
     }
-    if !value_is_constructor(vm, ctor) {
+    if !value_is_constructor(vm, ctor)? {
         let message = "Promise capability constructor must be a constructor";
         return Err(err(ErrorKind::TypeError, message));
     }

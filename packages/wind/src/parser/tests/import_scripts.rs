@@ -82,7 +82,7 @@ fn a_script_that_does_not_parse_gives_none() {
 
 #[test]
 fn deep_nesting_gives_none_instead_of_overflowing() {
-    for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("f(", ")"), ("!", "")] {
+    for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("f(", ")")] {
         let source = format!(
             "importScripts('a.js');{}1{}",
             open.repeat(100_000),
@@ -95,29 +95,37 @@ fn deep_nesting_gives_none_instead_of_overflowing() {
 }
 
 #[test]
-fn nesting_up_to_the_walk_limit_is_searched() {
-    // Each sum adds one level, and the parser accepts long sums. The limits show the levels that
-    // the code around the sum adds.
-    for (open, close, limit) in [
-        ("", "", 1020),
-        ("var a = ", "", 1019),
-        ("for (var a = ", ";;) {}", 1019),
-        ("{", "}", 1018),
-        ("switch (0) { case 0: ", "}", 1018),
-        ("`${", "}`", 1018),
-        ("f(", ")", 1018),
-        ("({ a: ", "})", 1017),
-        ("({ [", "]: 1 })", 1017),
-        ("function f() { ", "}", 1017),
-        ("class A { static { ", "} }", 1017),
-    ] {
-        let nested = |count: usize| {
-            let sum = " + 1".repeat(count);
-            urls(&format!("{open}importScripts('a.js'){sum}{close}"))
-        };
-        assert_eq!(nested(limit), ["a.js"], "{open} at the limit");
-        assert_eq!(nested(limit + 1), Vec::<String>::new(), "{open} over it");
-    }
+fn nesting_within_the_stack_budget_is_searched() {
+    let nested = |open: &str, close: &str, count: usize| {
+        let bangs = "!".repeat(count);
+        urls(&format!("{open}{bangs}importScripts('a.js'){close}"))
+    };
+    assert_eq!(nested("(", ")", 100), ["a.js"]);
+    assert_eq!(nested("function f() { ", "}", 100), ["a.js"]);
+    assert_eq!(nested("", "", 5000), ["a.js"]);
+    assert_eq!(
+        urls(&format!("importScripts('a.js');{}1", "1 ** ".repeat(5000))),
+        ["a.js"]
+    );
+}
+
+#[test]
+fn deep_iterative_spines_are_searched_without_aborting() {
+    let sum = format!("importScripts('a.js'){};", " + 1".repeat(1500));
+    assert_eq!(urls(&sum), ["a.js"]);
+    let ternary = format!("{}importScripts('a.js')", "x ? 1 : ".repeat(1500));
+    assert_eq!(urls(&ternary), ["a.js"]);
+    let member = format!("importScripts('a.js'){}", ".x".repeat(1500));
+    assert_eq!(urls(&member), ["a.js"]);
+    let call = format!("importScripts('a.js'){}", "()".repeat(1500));
+    assert_eq!(urls(&call), ["a.js"]);
+    let labels: String = (0..1500).map(|i| format!("l{i}: ")).collect();
+    assert_eq!(urls(&format!("{labels}importScripts('a.js');")), ["a.js"]);
+    let ifs = format!(
+        "if (0) ;{} importScripts('a.js');",
+        " else if (0) ;".repeat(1500)
+    );
+    assert_eq!(urls(&ifs), ["a.js"]);
 }
 
 #[test]

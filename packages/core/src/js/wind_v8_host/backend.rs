@@ -16,11 +16,16 @@ use wind::value::{ObjectId, StringId, Value};
 use wind::vm::Vm;
 
 use super::convert::{
-    copy_plain_list, host_object_for_slot, v8_kind_to_wind, v8_to_wind, wind_to_v8, wind_to_v8_in,
-    with_nested_host,
+    check_crossing, copy_plain_list, host_object_for_slot, v8_kind_to_wind, v8_to_wind, wind_to_v8,
+    wind_to_v8_in, with_nested_host,
 };
 use super::glue::{self, V8Kind};
 use super::handles::{Shared, SharedRef, VmSwap, crossing_error};
+use super::roots::VmRootScope;
+use crate::js::wind_bridge::security::{
+    KEY_FLAG_BLOCKED, is_blocked_host_key, is_blocked_host_key_bytes, is_blocked_host_key_utf16,
+    is_blocked_symbol_key, is_readonly_host_key_bytes,
+};
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
 
 #[path = "backend/hooks.rs"]
@@ -30,23 +35,43 @@ pub(super) fn enter_crossing<'a>(
     vm: &'a mut Vm,
     shared: &SharedRef,
 ) -> Result<VmSwap<'a>, JsError> {
-    VmSwap::enter(vm, shared.clone()).ok_or_else(crossing_error)
+    check_crossing(vm)?;
+    if VmSwap::reserve(vm, shared) {
+        return Ok(VmSwap::finish_enter(vm, shared.clone()));
+    }
+    if super::handles::in_reaction() {
+        let reason = wind::error::TerminationReason::CrossingStack;
+        return Err(vm.terminate(reason, crossing_error()));
+    }
+    Err(crossing_error())
 }
 
 /// Per-realm V8 host implementation over the shared handle table.
 pub(crate) struct V8Host {
     shared: SharedRef,
+    global_handle: u32,
+    is_frame: bool,
 }
 
 impl V8Host {
-    pub(crate) fn new(target: JsValue) -> Self {
+    pub(crate) fn new_for_realm(target: JsValue, is_frame: bool) -> Self {
+        let shared = Shared::new_for_realm(target, is_frame);
+        let global_handle = shared.borrow().global_handle;
         Self {
-            shared: Shared::new(target),
+            shared,
+            global_handle,
+            is_frame,
         }
     }
 
     pub(crate) fn from_shared(shared: SharedRef) -> Self {
-        Self { shared }
+        let global_handle = shared.borrow().global_handle;
+        let is_frame = shared.borrow().is_frame;
+        Self {
+            shared,
+            global_handle,
+            is_frame,
+        }
     }
 
     pub(crate) fn shared(&self) -> &SharedRef {
@@ -61,8 +86,207 @@ impl V8Host {
         self.shared.borrow().lookup(slot)
     }
 
+    #[inline(always)]
     fn is_global(&self, slot: u32) -> bool {
-        slot == self.shared.borrow().global_handle
+        slot == self.global_handle
+    }
+
+    fn blocks_language_name(&self, name: &str) -> bool {
+        wind::vm::is_language_global(name)
+            && (!self.is_frame || !matches!(name, "DisposableStack" | "AsyncDisposableStack"))
+    }
+
+    fn language_global_key(&self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError> {
+        if slot != self.global_handle {
+            return Ok(false);
+        }
+        let Some(id) = key.as_string() else {
+            return Ok(false);
+        };
+        let is_language = if let Some(bytes) = vm.heap.string_latin1_bytes(id) {
+            std::str::from_utf8(bytes).is_ok_and(|name| self.blocks_language_name(name))
+        } else {
+            // An ASCII name can also be stored as UTF-16.
+            String::from_utf16(&vm.heap.string_code_units(id))
+                .is_ok_and(|name| self.blocks_language_name(&name))
+        };
+        if !is_language {
+            return Ok(false);
+        }
+        let mut scope = VmRootScope::enter(vm);
+        scope.root(key);
+        let key_js = wind_key_value(scope.vm(), &self.shared, key);
+        let changed = {
+            let _swap = enter_crossing(scope.vm(), &self.shared)?;
+            glue::language_changed(&key_js)
+        };
+        Ok(!changed)
+    }
+
+    /// A language name on the global handle stands for Wind's own property on the page global,
+    /// never V8's copy. A missing own property reads as undefined.
+    fn language_global_read(&mut self, vm: &mut Vm, key: Value) -> Result<Value, JsError> {
+        let Some(global) = vm.global_object.map(Value::from_object) else {
+            return Ok(Value::UNDEFINED);
+        };
+        let mut scope = VmRootScope::enter(vm);
+        scope.root(global);
+        scope.root(key);
+        let mut host = wind::DefaultHost;
+        let desc = wind::vm::get_own_property_desc(scope.vm(), &mut host, global, key)?;
+        let Some(desc) = desc else {
+            return Ok(Value::UNDEFINED);
+        };
+        let getter = desc
+            .get
+            .filter(|&get| wind::vm::is_callable(scope.vm(), get));
+        let Some(getter) = getter else {
+            return Ok(desc.value.unwrap_or(Value::UNDEFINED));
+        };
+        scope.root(getter);
+        let shared = self.shared.clone();
+        super::convert::with_nested_host(scope.vm(), &shared, |vm, host| {
+            vm.call_value(getter, global, &[], host)
+        })
+    }
+
+    fn language_global_has(&mut self, vm: &mut Vm, key: Value) -> Result<bool, JsError> {
+        let Some(global) = vm.global_object.map(Value::from_object) else {
+            return Ok(false);
+        };
+        let mut scope = VmRootScope::enter(vm);
+        scope.root(key);
+        let mut host = wind::DefaultHost;
+        let desc = wind::vm::get_own_property_desc(scope.vm(), &mut host, global, key)?;
+        Ok(desc.is_some())
+    }
+
+    fn language_global_desc(
+        &mut self,
+        vm: &mut Vm,
+        key: Value,
+    ) -> Result<Option<PropDesc>, JsError> {
+        let Some(global) = vm.global_object.map(Value::from_object) else {
+            return Ok(None);
+        };
+        let mut scope = VmRootScope::enter(vm);
+        scope.root(key);
+        let mut host = wind::DefaultHost;
+        wind::vm::get_own_property_desc(scope.vm(), &mut host, global, key)
+    }
+
+    fn language_global_write(
+        &mut self,
+        vm: &mut Vm,
+        key: Value,
+        value: Value,
+    ) -> Result<bool, JsError> {
+        let Some(global) = vm.global_object.map(Value::from_object) else {
+            return Ok(false);
+        };
+        let mut scope = VmRootScope::enter(vm);
+        scope.root(global);
+        scope.root(key);
+        scope.root(value);
+        let mut host = wind::DefaultHost;
+        let own = wind::vm::get_own_property_desc(scope.vm(), &mut host, global, key)?;
+        let Some(own) = own else {
+            let desc = PropDesc::data(value, true, true, true);
+            return wind::vm::define_own_property(scope.vm(), &mut host, global, key, &desc);
+        };
+        if let Some(setter) = own
+            .set
+            .filter(|&set| wind::vm::is_callable(scope.vm(), set))
+        {
+            scope.root(setter);
+            let shared = self.shared.clone();
+            super::convert::with_nested_host(scope.vm(), &shared, |vm, host| {
+                vm.call_value(setter, global, &[value], host)
+            })?;
+            return Ok(true);
+        }
+        if own.get.is_some() || own.set.is_some() || own.writable == Some(false) {
+            return Ok(false);
+        }
+        let desc = PropDesc {
+            value: Some(value),
+            writable: None,
+            get: None,
+            set: None,
+            enumerable: None,
+            configurable: None,
+        };
+        wind::vm::define_own_property(scope.vm(), &mut host, global, key, &desc)
+    }
+
+    fn language_global_define(
+        &mut self,
+        vm: &mut Vm,
+        key: Value,
+        desc: &PropDesc,
+    ) -> Result<bool, JsError> {
+        let Some(global) = vm.global_object.map(Value::from_object) else {
+            return Ok(false);
+        };
+        let mut scope = VmRootScope::enter(vm);
+        scope.root(global);
+        scope.root(key);
+        for field in [desc.value, desc.get, desc.set].into_iter().flatten() {
+            scope.root(field);
+        }
+        let mut host = wind::DefaultHost;
+        wind::vm::define_own_property(scope.vm(), &mut host, global, key, desc)
+    }
+
+    fn language_global_delete(&mut self, vm: &mut Vm, key: Value) -> Result<bool, JsError> {
+        let Some(global) = vm.global_object.map(Value::from_object) else {
+            return Ok(true);
+        };
+        let mut scope = VmRootScope::enter(vm);
+        scope.root(global);
+        scope.root(key);
+        let mut host = wind::DefaultHost;
+        wind::vm::delete_element(scope.vm(), &mut host, global, key)
+    }
+
+    fn is_blocked_v8_key(&self, key: &JsValue) -> bool {
+        if let Some(name) = key.as_string() {
+            return is_blocked_host_key(&name) || self.blocks_language_name(&name);
+        }
+        if let Ok(sym) = key.clone().dyn_into::<js_sys::Symbol>() {
+            return js_sys::Symbol::key_for(&sym)
+                .as_string()
+                .is_some_and(|name| is_blocked_symbol_key(&name));
+        }
+        false
+    }
+
+    fn blocks_global_value(&self, vm: &mut Vm, slot: u32, key: Value, write: bool) -> bool {
+        if slot != self.global_handle {
+            return false;
+        }
+        if let Some(id) = key.as_string() {
+            if let Some(bytes) = vm.heap.string_latin1_bytes(id) {
+                return bytes.len() >= 5
+                    && (is_blocked_host_key_bytes(bytes)
+                        || (write && is_readonly_host_key_bytes(bytes)));
+            }
+            let units = vm.heap.string_code_units(id);
+            return is_blocked_host_key_utf16(&units);
+        }
+        if let Some(sym) = key.as_symbol() {
+            return wind::builtins::symbol::key_for_symbol(vm, sym)
+                .is_some_and(|name| is_blocked_symbol_key(&name));
+        }
+        false
+    }
+
+    fn blocks_global_value_key(&self, vm: &mut Vm, slot: u32, key: Value) -> bool {
+        self.blocks_global_value(vm, slot, key, false)
+    }
+
+    fn blocks_global_write_value_key(&self, vm: &mut Vm, slot: u32, key: Value) -> bool {
+        self.blocks_global_value(vm, slot, key, true)
     }
 
     fn property_value(
@@ -144,7 +368,7 @@ impl V8Host {
         };
         let value_js = wind_to_v8(vm, &self.shared, value);
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::set(&target, key_js, &value_js)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -171,7 +395,9 @@ fn dom_key_shadowed(
     let shadowed = match key_js {
         Some(key_js) => {
             crate::js::wind_dom_fastpath::count_shadow_check();
-            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+            let Some(_swap) = VmSwap::enter(vm, shared.clone()) else {
+                return true;
+            };
             glue::is_shadowed(target, &key_js)
         }
         None => true,
@@ -224,7 +450,12 @@ pub(crate) fn js_error_from_v8(error: &JsValue) -> JsError {
 }
 
 pub(crate) fn v8_error_to_wind(vm: &mut Vm, shared: &SharedRef, error: &JsValue) -> JsError {
-    let converted = js_error_from_v8(error);
+    let converted = {
+        match VmSwap::enter(vm, shared.clone()) {
+            Some(_swap) => js_error_from_v8(error),
+            None => crossing_error(),
+        }
+    };
     shared
         .borrow_mut()
         .record_v8_error(converted.clone(), error);
@@ -303,7 +534,7 @@ fn get_v8_property(
 ) -> Result<JsValue, JsError> {
     let _arm = ArmV8Ran;
     let value = {
-        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+        let _swap = enter_crossing(vm, shared)?;
         glue::get(target, key, receiver)
     };
     read_result(vm, shared, value)
@@ -355,9 +586,28 @@ impl V8HostCallbacks for V8Host {
         recv: Value,
         key_id: u32,
     ) -> Result<(Value, HostPropInfo), JsError> {
-        let Some(key) = self.shared.borrow().key_text(key_id) else {
+        let Some((key, flags)) = self.shared.borrow().key_text_and_flags(key_id) else {
             return Ok((Value::UNDEFINED, HostPropInfo::default()));
         };
+        if slot == self.global_handle {
+            if (flags & KEY_FLAG_BLOCKED) != 0 {
+                return Ok((Value::UNDEFINED, HostPropInfo::default()));
+            }
+            if self.blocks_language_name(&key) {
+                let units: Vec<u16> = key.encode_utf16().collect();
+                let wind_key = self.intern_string(vm, &units);
+                if self.language_global_key(vm, slot, wind_key)? {
+                    let value = self.language_global_read(vm, wind_key)?;
+                    return Ok((
+                        value,
+                        HostPropInfo {
+                            ran_js: true,
+                            ..HostPropInfo::default()
+                        },
+                    ));
+                }
+            }
+        }
         let Some(target) = self.value(slot) else {
             return Ok((Value::UNDEFINED, HostPropInfo::default()));
         };
@@ -367,7 +617,7 @@ impl V8HostCallbacks for V8Host {
         };
         let _arm = ArmV8Ran;
         let (value_js, mut info) = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             glue::get_with_info(&target, &key_js, recv_js.as_ref())
         };
         let value_js = read_result(vm, &self.shared, value_js)?;
@@ -395,6 +645,12 @@ impl V8HostCallbacks for V8Host {
         recv: Value,
         key: Value,
     ) -> Result<Value, JsError> {
+        if self.language_global_key(vm, slot, key)? {
+            return self.language_global_read(vm, key);
+        }
+        if self.blocks_global_value_key(vm, slot, key) {
+            return Ok(Value::UNDEFINED);
+        }
         let Some(target) = self.value(slot) else {
             return Ok(Value::UNDEFINED);
         };
@@ -414,6 +670,21 @@ impl V8HostCallbacks for V8Host {
         key_id: u32,
         value: Value,
     ) -> Result<bool, JsError> {
+        let Some((text, flags)) = self.shared.borrow().key_text_and_flags(key_id) else {
+            return Ok(false);
+        };
+        if slot == self.global_handle {
+            if flags != 0 {
+                return Ok(false);
+            }
+            if self.blocks_language_name(&text) {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let key = self.intern_string(vm, &units);
+                if self.language_global_key(vm, slot, key)? {
+                    return self.language_global_write(vm, key, value);
+                }
+            }
+        }
         let Some(key_js) = self.shared.borrow_mut().key_string(key_id) else {
             return Ok(false);
         };
@@ -427,6 +698,12 @@ impl V8HostCallbacks for V8Host {
         key: Value,
         value: Value,
     ) -> Result<bool, JsError> {
+        if self.language_global_key(vm, slot, key)? {
+            return self.language_global_write(vm, key, value);
+        }
+        if self.blocks_global_write_value_key(vm, slot, key) {
+            return Ok(false);
+        }
         let key_js = wind_key_value(vm, &self.shared, key);
         self.set_v8_property(vm, slot, &key_js, value)
     }
@@ -454,7 +731,7 @@ impl V8HostCallbacks for V8Host {
         let key = JsValue::from_f64(f64::from(idx));
         let value_js = wind_to_v8(vm, &self.shared, value);
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::set(&target, &key, &value_js)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -503,25 +780,38 @@ impl V8HostCallbacks for V8Host {
             };
             let key_js = JsValue::from_str(key);
             if class == "globalThis" {
-                super::handles::global_value(key)
-            } else {
-                let (proto, ctor) = match class {
-                    "Math" => (super::handles::global_value("Math"), None),
-                    "Uint8Array" => {
-                        let ctor = super::handles::global_value("Uint8Array");
-                        (super::handles::prop_of(&ctor, "prototype"), Some(ctor))
-                    }
-                    _ => {
+                let uri_slot = match key {
+                    "encodeURI" => Some(0),
+                    "decodeURI" => Some(1),
+                    "encodeURIComponent" => Some(2),
+                    "decodeURIComponent" => Some(3),
+                    "escape" => Some(4),
+                    "unescape" => Some(5),
+                    _ => None,
+                };
+                if let Some(slot) = uri_slot {
+                    self.shared.borrow().v8_uri_globals[slot].clone()
+                } else {
+                    let target = {
                         let state = self.shared.borrow();
-                        let proto = match class {
-                            "Object" => state.v8_object_proto.clone(),
-                            _ => state.v8_classes.proto(class)?.clone(),
-                        };
-                        let ctor = match class {
-                            "Object" => None,
-                            _ => state.v8_classes.ctor(class).cloned(),
-                        };
-                        (proto, ctor)
+                        state.lookup(state.global_handle)
+                    }?;
+                    Reflect::get(&target, &key_js).ok()?
+                }
+            } else {
+                let (proto, ctor) = {
+                    let state = self.shared.borrow();
+                    match class {
+                        "Math" => (state.v8_math.clone(), None),
+                        "Uint8Array" => (
+                            state.v8_uint8_proto.clone(),
+                            Some(state.v8_uint8_ctor.clone()),
+                        ),
+                        "Object" => (state.v8_object_proto.clone(), None),
+                        _ => (
+                            state.v8_classes.proto(class)?.clone(),
+                            state.v8_classes.ctor(class).cloned(),
+                        ),
                     }
                 };
                 let desc = match own_descriptor(&proto, &key_js) {
@@ -564,14 +854,16 @@ impl V8HostCallbacks for V8Host {
             .dyn_into()
             .map_err(|_| type_error("host value is not a constructor"))?;
         let copies_lists = js_sys::Object::is(&callee, &self.shared.borrow().v8_url_search_params);
-        let array = Array::new();
+        let mut converted = Vec::with_capacity(args.len());
         for &arg in args {
             let copy = copies_lists.then(|| copy_plain_list(vm, &self.shared, arg, 1));
             let arg = copy
                 .flatten()
                 .unwrap_or_else(|| wind_to_v8(vm, &self.shared, arg));
-            array.push(&arg);
+            check_crossing(vm)?;
+            converted.push(arg);
         }
+        let array: Array = glue::arg_array(&converted).unchecked_into();
         let new_target_js = if !new_target.is_undefined() && new_target.is_object() {
             let shared = self.shared.clone();
             with_nested_host(vm, &shared, |vm, host| {
@@ -581,7 +873,7 @@ impl V8HostCallbacks for V8Host {
             JsValue::UNDEFINED
         };
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             match new_target_js.dyn_ref::<Function>() {
                 Some(new_target_fn) => {
                     Reflect::construct_with_new_target(&function, &array, new_target_fn)
@@ -606,7 +898,10 @@ impl V8HostCallbacks for V8Host {
         let lhs_js = wind_to_v8(vm, &self.shared, lhs);
         let _arm = ArmV8Ran;
         let has_instance = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = match enter_crossing(vm, &self.shared) {
+                Ok(swap) => swap,
+                Err(error) => return Some(Err(error)),
+            };
             let has_instance_key: JsValue = js_sys::Symbol::has_instance().into();
             match Reflect::get(&ctor, &has_instance_key) {
                 Err(error) => Err(error),
@@ -630,7 +925,10 @@ impl V8HostCallbacks for V8Host {
             return Some(Ok(false));
         }
         let ctor_proto = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = match enter_crossing(vm, &self.shared) {
+                Ok(swap) => swap,
+                Err(error) => return Some(Err(error)),
+            };
             Reflect::get(&ctor, &JsValue::from_str("prototype"))
         };
         let ctor_proto = match ctor_proto {
@@ -643,8 +941,17 @@ impl V8HostCallbacks for V8Host {
             )));
         }
         let found = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
-            let mut cur = Object::get_prototype_of(&lhs_js);
+            let _swap = match enter_crossing(vm, &self.shared) {
+                Ok(swap) => swap,
+                Err(error) => return Some(Err(error)),
+            };
+            let mut cur = match Reflect::get_prototype_of(&lhs_js) {
+                Ok(proto) => JsValue::from(proto),
+                Err(error) => {
+                    drop(_swap);
+                    return Some(Err(v8_error_to_wind(vm, &self.shared, &error)));
+                }
+            };
             let mut found = false;
             for _ in 0..256 {
                 if cur.is_null() || cur.is_undefined() {
@@ -654,7 +961,13 @@ impl V8HostCallbacks for V8Host {
                     found = true;
                     break;
                 }
-                cur = Object::get_prototype_of(&cur);
+                cur = match Reflect::get_prototype_of(&cur) {
+                    Ok(proto) => JsValue::from(proto),
+                    Err(error) => {
+                        drop(_swap);
+                        return Some(Err(v8_error_to_wind(vm, &self.shared, &error)));
+                    }
+                };
             }
             found
         };
@@ -662,19 +975,28 @@ impl V8HostCallbacks for V8Host {
     }
 
     fn has_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError> {
+        if self.language_global_key(vm, slot, key)? {
+            return self.language_global_has(vm, key);
+        }
+        if self.blocks_global_value_key(vm, slot, key) {
+            return Ok(false);
+        }
         let Some(target) = self.value(slot) else {
             return Ok(false);
         };
         let key_js = wind_key_value(vm, &self.shared, key);
         let _arm = ArmV8Ran;
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::has(&target, &key_js)
         };
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn has_runs_traps(&mut self, slot: u32) -> bool {
+        if slot == self.global_handle {
+            return true;
+        }
         let Some(target) = self.value(slot) else {
             return false;
         };
@@ -683,6 +1005,12 @@ impl V8HostCallbacks for V8Host {
     }
 
     fn delete_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError> {
+        if self.language_global_key(vm, slot, key)? {
+            return self.language_global_delete(vm, key);
+        }
+        if self.blocks_global_write_value_key(vm, slot, key) {
+            return Ok(false);
+        }
         let Some(target) = self.value(slot) else {
             return Ok(true);
         };
@@ -691,7 +1019,7 @@ impl V8HostCallbacks for V8Host {
         };
         let key_js = wind_key_value(vm, &self.shared, key);
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::delete_property(object, &key_js)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -707,21 +1035,40 @@ impl V8HostCallbacks for V8Host {
         };
         let _arm = ArmV8Ran;
         let (keys, ran_js) = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             let keys = Reflect::own_keys(&target);
             let ran_js = glue::runs_traps(&target, false);
             (keys, ran_js)
         };
         let keys = keys.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
         let shared = self.shared.clone();
-        let mut out = Vec::with_capacity(keys.length() as usize);
+        let is_global = self.is_global(slot);
+        let mut scope = VmRootScope::enter(vm);
+        let mut out = Vec::new();
+        crate::js::wind_bridge::reserve_own_keys(&mut out, keys.length() as usize)?;
         for index in 0..keys.length() {
-            out.push(v8_to_wind(vm, &shared, &keys.get(index)));
+            let key_v8 = keys.get(index);
+            if is_global && self.is_blocked_v8_key(&key_v8) {
+                continue;
+            }
+            let converted = v8_to_wind(scope.vm(), &shared, &key_v8);
+            scope.root(converted);
+            out.push(converted);
         }
         Ok(HostOwnKeys { keys: out, ran_js })
     }
 
     fn get_own_desc(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<HostOwnDesc, JsError> {
+        if self.language_global_key(vm, slot, key)? {
+            let desc = self.language_global_desc(vm, key)?;
+            return Ok(HostOwnDesc { desc, ran_js: true });
+        }
+        if self.blocks_global_value_key(vm, slot, key) {
+            return Ok(HostOwnDesc {
+                desc: None,
+                ran_js: false,
+            });
+        }
         let Some(target) = self.value(slot) else {
             return Ok(HostOwnDesc {
                 desc: None,
@@ -731,7 +1078,7 @@ impl V8HostCallbacks for V8Host {
         let key_js = wind_key_value(vm, &self.shared, key);
         let _arm = ArmV8Ran;
         let (desc, ran_js) = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             let desc = own_descriptor(&target, &key_js);
             let ran_js = glue::runs_traps(&target, false);
             (desc, ran_js)
@@ -743,20 +1090,34 @@ impl V8HostCallbacks for V8Host {
         let Some(desc) = desc else {
             return Ok(HostOwnDesc { desc: None, ran_js });
         };
+        let mut scope = VmRootScope::enter(vm);
         let accessor = field_own_value(&desc, &FIELD_GET).is_some()
             || field_own_value(&desc, &FIELD_SET).is_some();
         let get = accessor.then(|| {
-            field_js(&desc, &FIELD_GET)
+            let converted = field_js(&desc, &FIELD_GET)
                 .filter(JsValue::is_function)
-                .map_or(Value::UNDEFINED, |v| v8_to_wind(vm, &self.shared, &v))
+                .map_or(Value::UNDEFINED, |v| {
+                    v8_to_wind(scope.vm(), &self.shared, &v)
+                });
+            scope.root(converted);
+            converted
         });
         let set = accessor.then(|| {
-            field_js(&desc, &FIELD_SET)
+            let converted = field_js(&desc, &FIELD_SET)
                 .filter(JsValue::is_function)
-                .map_or(Value::UNDEFINED, |v| v8_to_wind(vm, &self.shared, &v))
+                .map_or(Value::UNDEFINED, |v| {
+                    v8_to_wind(scope.vm(), &self.shared, &v)
+                });
+            scope.root(converted);
+            converted
+        });
+        let value = field_js(&desc, &FIELD_VALUE).map(|v| {
+            let converted = v8_to_wind(scope.vm(), &self.shared, &v);
+            scope.root(converted);
+            converted
         });
         let prop = PropDesc {
-            value: field_js(&desc, &FIELD_VALUE).map(|v| v8_to_wind(vm, &self.shared, &v)),
+            value,
             get,
             set,
             writable: field_bool(&desc, &FIELD_WRITABLE),
@@ -776,6 +1137,12 @@ impl V8HostCallbacks for V8Host {
         key: Value,
         desc: PropDesc,
     ) -> Result<bool, JsError> {
+        if self.language_global_key(vm, slot, key)? {
+            return self.language_global_define(vm, key, &desc);
+        }
+        if self.blocks_global_write_value_key(vm, slot, key) {
+            return Ok(false);
+        }
         let Some(target) = self.value(slot) else {
             return Ok(false);
         };
@@ -783,7 +1150,7 @@ impl V8HostCallbacks for V8Host {
             return Ok(false);
         };
         let key_js = wind_key_value(vm, &self.shared, key);
-        let descriptor = Object::new();
+        let descriptor = glue::null_object();
         set_descriptor_field(vm, &self.shared, &descriptor, &FIELD_VALUE, desc.value);
         set_descriptor_field(vm, &self.shared, &descriptor, &FIELD_GET, desc.get);
         set_descriptor_field(vm, &self.shared, &descriptor, &FIELD_SET, desc.set);
@@ -791,7 +1158,7 @@ impl V8HostCallbacks for V8Host {
         set_bool_field(&descriptor, &FIELD_ENUMERABLE, desc.enumerable);
         set_bool_field(&descriptor, &FIELD_CONFIGURABLE, desc.configurable);
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::define_property(object, &key_js, &descriptor)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -823,7 +1190,7 @@ impl V8HostCallbacks for V8Host {
         };
         let _arm = ArmV8Ran;
         let proto = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::get_prototype_of(&target)
         };
         let proto = proto.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
@@ -848,7 +1215,7 @@ impl V8HostCallbacks for V8Host {
             wind_to_v8(vm, &self.shared, Value::from_object(id))
         });
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::set_prototype_of(object, &proto_js)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -864,7 +1231,7 @@ impl V8HostCallbacks for V8Host {
         };
         let _arm = ArmV8Ran;
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::is_extensible(object)
         };
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
@@ -875,8 +1242,11 @@ impl V8HostCallbacks for V8Host {
             return Ok(false);
         };
         let _arm = ArmV8Ran;
-        let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
-        Ok(js_sys::Array::is_array(&target))
+        let result = {
+            let _swap = enter_crossing(vm, &self.shared)?;
+            glue::is_array(&target)
+        };
+        result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
     fn on_swept(&mut self, slot: u32) {
@@ -980,12 +1350,15 @@ fn set_descriptor_field(
 ) {
     if let Some(value) = value {
         let v8 = wind_to_v8(vm, shared, value);
-        let _ = name.with(|key| Reflect::set(object, key, &v8));
+        if vm.pending_error.is_some() || vm.is_terminated() {
+            return;
+        }
+        let _ = name.with(|key| glue::set_own_data(object, key, &v8));
     }
 }
 
 fn set_bool_field(object: &Object, name: &'static LocalKey<JsValue>, value: Option<bool>) {
     if let Some(value) = value {
-        let _ = name.with(|key| Reflect::set(object, key, &JsValue::from_bool(value)));
+        let _ = name.with(|key| glue::set_own_data(object, key, &JsValue::from_bool(value)));
     }
 }

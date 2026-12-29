@@ -10,7 +10,7 @@ use super::*;
 use super::join::{self, COMMA};
 use crate::builtins::{Host, err, fresh_object, make_array, to_str};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
-use crate::string::{Text, TextBuilder};
+use crate::string::{Text, TextBuilder, invalid_string_length};
 use crate::value::{ShapeId, StringId, Value};
 use crate::vm::{get_property, ops, set_property};
 
@@ -55,7 +55,7 @@ pub(super) fn join_to_value(
         }
         let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
         write_join_parts(vm, host, target, len, sep.as_text(), &mut out)?;
-        let (id, buf) = out.finish_pooled(&mut vm.heap.strings);
+        let (id, buf) = out.try_finish_pooled(&mut vm.heap.strings)?;
         vm.scratch.put_bytes(buf);
         Ok(Value::from_string(id))
     })();
@@ -126,6 +126,9 @@ fn write_join_parts(
         if let Some(id) = dense {
             let (next, work) = join::push_dense_run(&vm.heap, id, index, len, separator, out);
             vm.charge_work(work)?;
+            if out.is_failed() {
+                return Err(invalid_string_length());
+            }
             if next != index {
                 index = next;
                 continue;
@@ -137,6 +140,9 @@ fn write_join_parts(
         }
         let value = get_at(vm, host, target, index)?;
         append_join_element(vm, host, value, out)?;
+        if out.is_failed() {
+            return Err(invalid_string_length());
+        }
         vm.charge_work((out.len() - written) as u64)?;
         index += 1;
     }
@@ -180,9 +186,6 @@ pub(super) fn splice(
         let len = length_of(vm, host, this)?;
         let (start, delete_count, items) = splice_plan(vm, host, args, len)?;
         let target = species_create(vm, host, this, delete_count)?;
-        if target.is_none() && delete_count > u64::from(u32::MAX) {
-            return Err(err(ErrorKind::RangeError, "Invalid array length"));
-        }
         if target.is_none()
             && let (Ok(start32), Ok(delete32)) = (u32::try_from(start), u32::try_from(delete_count))
             && let moved = (len - start) + items.len() as u64
@@ -283,7 +286,7 @@ fn splice_generic(
         species_target,
     } = *plan;
     let deleted_end = start + delete_count;
-    let mut removed: Vec<Value> = Vec::new();
+    let mut removed = Vec::new();
     for index in start..deleted_end {
         if let Some(value) = present_at(vm, host, target_value, index)? {
             vm.root_temp(value);
@@ -513,9 +516,6 @@ pub(super) fn slice_to_array(
         vm.charge_work(end.saturating_sub(start))?;
         return array_from_kind(vm, sliced);
     }
-    if end.saturating_sub(start) > MAX_ARRAY_MATERIALIZE_LEN {
-        return Err(err(ErrorKind::RangeError, "Invalid array length"));
-    }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         let mut values: Vec<Value> = Vec::new();
@@ -698,7 +698,7 @@ pub(super) fn sorted(
         vm.root_temp(this);
         vm.root_temp(comparator);
         let len = length_of(vm, host, this)?;
-        if len > MAX_ARRAY_MATERIALIZE_LEN {
+        if len > u64::from(u32::MAX) {
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let (mut values, undefined_count) = collect_sortable(vm, host, this, len, false)?;

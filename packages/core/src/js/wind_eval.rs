@@ -238,14 +238,14 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
     /// Declares a global binding holding `value`.
     pub fn register_global(&mut self, name: &str, value: Value) {
         let atom = self.realm.vm.intern(name);
-        self.realm.vm.declare_global(atom, value, true);
+        self.realm.vm.declare_global_of(atom, value, true);
     }
 
     /// Registers a native function as a global binding and returns its callable value.
     pub fn register_native_global(&mut self, name: &str, func: NativeFnPtr) -> Value {
         let atom = self.realm.vm.intern(name);
         let native = self.realm.vm.register_native(atom, func);
-        self.realm.vm.declare_global(atom, native, true);
+        self.realm.vm.declare_global_of(atom, native, true);
         native
     }
 
@@ -264,10 +264,7 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
     /// Looks up a global binding value by name.
     pub fn global_value(&mut self, name: &str) -> Option<Value> {
         let atom = self.realm.vm.intern(name);
-        self.realm
-            .vm
-            .global_binding(atom)
-            .map(|binding| binding.value)
+        self.realm.vm.global_value_of(atom)
     }
 
     /// Formats a value with ECMAScript `ToString` semantics.
@@ -366,12 +363,12 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
     ) -> Result<T, JsError> {
         let saved = self.realm.vm.fuel;
         let budget = self.budget.max_back_edge_steps;
-        if budget != u64::MAX {
-            self.realm.vm.reset_fuel(budget);
-        }
+        self.realm.vm.reset_fuel(budget);
         let result = run(self);
         let remaining = self.realm.vm.fuel;
-        self.realm.vm.reset_fuel(saved);
+        if !self.realm.vm.is_terminated() {
+            self.realm.vm.reset_fuel(saved);
+        }
         self.stats.fuel_used = if budget == u64::MAX {
             0
         } else {
@@ -660,6 +657,62 @@ mod tests {
         assert!(host.is_object());
         let kind = ctx.eval_script("typeof doc").expect("host typeof");
         assert_eq!(ctx.value_to_string(kind).expect("text"), "object");
+    }
+
+    #[test]
+    fn hidden_globals_are_found_by_engine_helpers_and_ignore_page_writes() {
+        let names = [
+            "__ks_async_func_proto",
+            "__ks_generator_func_proto",
+            "__ks_async_gen_func_proto",
+            "__ks_intl_number_format",
+            "__ks_intl_date_time_format",
+        ];
+        let writers = [
+            "let {name} = 1; 0",
+            "var {name} = 1; 0",
+            "{name} = 1; 0",
+            "Object.defineProperty(globalThis, '{name}', { value: 1 }); 0",
+        ];
+        for (index, name) in names.into_iter().enumerate() {
+            for writer in writers {
+                let mut ctx = WindEvalContext::new_page().expect("page");
+                if index >= 3 {
+                    ctx.register_global(name, Value::from_i32(9));
+                }
+                let atom = ctx.vm_mut().intern(name);
+                let original = ctx.vm().hidden_global(atom).expect(name);
+                let found = ctx.global_value(name).expect("engine finds hidden global");
+                assert_eq!(found.to_bits(), original.to_bits(), "{name}");
+                let typeof_value = ctx.eval_script(&format!("typeof {name}")).expect("typeof");
+                assert_eq!(
+                    ctx.value_to_string(typeof_value).expect("text"),
+                    "undefined",
+                    "{name}"
+                );
+                let read = ctx
+                    .eval_script(name)
+                    .expect_err("page cannot read hidden name");
+                assert_eq!(read.kind, ErrorKind::ReferenceError, "{name}");
+                let source = writer.replace("{name}", name);
+                ctx.eval_script(&source).expect("page write");
+                let after = ctx.vm().hidden_global(atom).expect("hidden global kept");
+                assert_eq!(after.to_bits(), original.to_bits(), "{name} after {source}");
+                let still = ctx
+                    .global_value(name)
+                    .expect("engine still finds hidden global");
+                assert_eq!(still.to_bits(), original.to_bits(), "{name} after {source}");
+            }
+        }
+        let mut ctx = WindEvalContext::new_page().expect("page");
+        let native = ctx.register_native_global("__ks_probe_native", native_increment);
+        assert!(native.is_object());
+        let atom = ctx.vm_mut().intern("__ks_probe_native");
+        assert_eq!(
+            ctx.vm().hidden_global(atom).map(Value::to_bits),
+            Some(native.to_bits())
+        );
+        assert!(ctx.global_value("__ks_probe_native").is_some());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkStorage, Opcode, SpanTable, SwappedChunk, VerifiedChunkBody, decode_op,
+    ChunkBody, ChunkStorage, ExtOp, Opcode, SpanTable, SwappedChunk, VerifiedChunkBody, decode_op,
     encode_abx, encode_sjx,
 };
 use crate::compiler::{deserialize_chunk, restore_chunk, serialize_chunk, verify_chunk};
@@ -662,4 +662,27 @@ fn evicting_every_chunk_after_each_statement_keeps_the_result() {
     assert!(evicted > 0, "no chunk was evicted");
     assert_eq!(evicting, plain);
     assert!(plain.ends_with("42|12|0,1,2,18|5"), "{plain}");
+}
+
+#[test]
+fn verify_rejects_a_suspend_that_keeps_more_registers_than_the_chunk_has() {
+    let await_chunk = |src: u8, in_use: u8| ChunkBody {
+        max_regs: 2,
+        code: vec![
+            encode_abx(Opcode::Ext, ExtOp::Await as u8, 0),
+            u32::from(src) | (u32::from(in_use) << 8),
+            encode_abx(Opcode::Return, 0, 0),
+        ]
+        .into(),
+        ..ChunkBody::default()
+    };
+    verify_chunk(&await_chunk(1, 2)).expect("in use within the chunk");
+    assert!(
+        verify_chunk(&await_chunk(1, 3)).is_err(),
+        "in use beyond the chunk"
+    );
+    assert!(
+        verify_chunk(&await_chunk(2, 2)).is_err(),
+        "source register beyond the chunk"
+    );
 }

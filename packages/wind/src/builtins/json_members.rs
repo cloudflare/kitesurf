@@ -13,6 +13,7 @@ use super::buf::{
     JsonBuf, inline_value_ok, is_plain_ordinary, write_i32_to_buf, write_quoted_words_cur,
     write_scalar_cur,
 };
+use crate::string::ChunkCursor;
 use super::stringify::{
     FastError, Indent, JsonSink, Serializer, is_latin1_key, write_escaped, write_json_key,
     write_utf16_json,
@@ -518,14 +519,19 @@ pub(super) fn write_characters(
     depth: usize,
     first: &mut bool,
 ) {
-    let text = heap.get_inline(id, 0).and_then(Value::as_string);
-    let units = text.map_or_else(Vec::new, |text| heap.strings.code_units(text));
-    for (index, &unit) in units.iter().enumerate() {
+    let Some(text) = heap.get_inline(id, 0).and_then(Value::as_string) else {
+        return;
+    };
+    let len = heap.strings.len(text);
+    let mut cursor = ChunkCursor::new(&heap.strings, text, 0, len);
+    let mut index = 0usize;
+    while let Some(unit) = cursor.next_unit() {
         indent.member_separator(out, *first, depth);
         *first = false;
         push_index_key(out, index as u32);
         indent.colon(out);
         write_utf16_json(out, &[unit]);
+        index += 1;
     }
 }
 

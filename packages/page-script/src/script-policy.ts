@@ -17,6 +17,7 @@ import {
   type ScriptGateDecision,
   type ModuleType,
 } from "@kitesurf/script-gate";
+import { stringIndexOf, stringSlice } from "@kitesurf/script-gate/intrinsics";
 import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
 import { startupCsp, startupMetaCsp } from "./startup-probe.ts";
 import { state } from "./state.ts";
@@ -187,8 +188,8 @@ export function parserRedirectGate(meta: InsertedScriptMetadata): InsertedRedire
 }
 
 function stripFragment(url: string): string {
-  const hash = url.indexOf("#");
-  return hash === -1 ? url : url.slice(0, hash);
+  const hash = stringIndexOf(url, "#");
+  return hash === -1 ? url : stringSlice(url, 0, hash);
 }
 
 async function responseAllowed(

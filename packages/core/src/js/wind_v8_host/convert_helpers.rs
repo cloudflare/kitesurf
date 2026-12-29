@@ -5,14 +5,24 @@
 use js_sys::{Array, Reflect};
 use wasm_bindgen::JsValue;
 use wind::host::HostHandle;
-use wind::value::{ObjectId, Value};
+use wind::value::Value;
 use wind::vm::Vm;
 
+use super::super::classes::IntrinsicSlot;
 use super::super::handles::{SharedRef, V8_ERROR_NAMES, VmSwap};
+use super::super::roots::RootedObject;
 
-pub(super) fn attach_host_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue, id: ObjectId) {
+pub(super) fn attach_host_proto(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    value: &JsValue,
+    target: RootedObject,
+    raw: u32,
+) {
     let proto = {
-        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+        let Some(_swap) = VmSwap::enter(vm, shared.clone()) else {
+            return;
+        };
         Reflect::get_prototype_of(value)
     };
     let Ok(proto) = proto else {
@@ -32,10 +42,14 @@ pub(super) fn attach_host_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue
     let Some(proto_id) = proto_id else {
         return;
     };
+    let id = target.id();
     if !vm.heap.is_live(id) {
         return;
     }
     let mut header = vm.heap.header(id);
+    if header.kind != wind::heap::ObjectKind::Host || header.host_handle().raw() != raw {
+        return;
+    }
     header.proto = Some(proto_id);
     vm.heap.set_header(id, &header);
 }
@@ -63,33 +77,32 @@ pub(crate) fn host_object_for_slot(
     wrapper
 }
 
-// Places in the list of intrinsics that `V8IntrinsicSnapshot::capture` makes.
-const ERROR_SUBCLASS_CTORS: usize = 10;
-const OBJECT_CTOR: usize = 17;
-const ARRAY_CTOR: usize = 18;
-const ERROR_CTOR: usize = 19;
-
-/// The constructor of V8 for one of Wind's, while the page has not replaced the global of that
-/// name. `Function` stays Wind's own, because it compiles code.
+/// The V8 constructor corresponding to a Wind intrinsic, strictly allowlisted to non-code-gen
+/// constructors (`Object`, `Array`, `Error`, and the 6 error subclasses). `Function`,
+/// `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction`, `eval`, `Reflect`, and `Proxy`
+/// always stay Wind's own.
 pub(super) fn shared_constructor(vm: &Vm, shared: &SharedRef, value: Value) -> Option<JsValue> {
     let id = value.as_object()?;
-    if !vm.heap.is_live(id) {
+    if !vm.heap.is_live(id) || vm.heap.kind_of(id) != wind::heap::ObjectKind::NativeFn {
         return None;
     }
     let header = vm.heap.header(id);
     let name = vm.natives.get(header.aux_u32 as usize)?.name;
-    let binding = vm.global_binding(name)?;
-    if binding.value.to_bits() != value.to_bits() {
+    let binding = vm.global_value_of(name)?;
+    if binding.to_bits() != value.to_bits() {
         return None;
     }
     let name = vm.atoms.resolve(name)?;
-    let index = match name {
-        "Object" => OBJECT_CTOR,
-        "Array" => ARRAY_CTOR,
-        "Error" => ERROR_CTOR,
-        name => ERROR_SUBCLASS_CTORS + V8_ERROR_NAMES.iter().position(|known| *known == name)?,
+    let slot = match name {
+        "Object" => IntrinsicSlot::ObjectCtor,
+        "Array" => IntrinsicSlot::ArrayCtor,
+        "Error" => IntrinsicSlot::ErrorCtor,
+        name => {
+            let offset = V8_ERROR_NAMES.iter().position(|known| *known == name)?;
+            IntrinsicSlot::from_index(IntrinsicSlot::TypeErrorCtor as usize + offset)?
+        }
     };
-    shared.borrow().v8_classes.intrinsic_value(index).cloned()
+    shared.borrow().v8_classes.intrinsic_value(slot).cloned()
 }
 
 /// Copies an array of plain values, or of `depth` levels of such arrays, for a constructor that
@@ -101,7 +114,8 @@ pub(crate) fn copy_plain_list(
     depth: u32,
 ) -> Option<JsValue> {
     let items = wind::vm::plain_array_items(vm, value)?;
-    let copy = Array::new_with_length(items.len() as u32);
+    let count = u32::try_from(items.len()).ok()?;
+    let copy = Array::new_with_length(count);
     for (index, item) in (0u32..).zip(items) {
         let item = if item.is_object() {
             copy_plain_list(vm, shared, item, depth.checked_sub(1)?)?
@@ -110,6 +124,9 @@ pub(crate) fn copy_plain_list(
         } else {
             super::wind_to_v8(vm, shared, item)
         };
+        if vm.pending_error.is_some() || vm.is_terminated() {
+            return None;
+        }
         copy.set(index, item);
     }
     Some(copy.into())

@@ -188,13 +188,16 @@ export function createInternalState(): KitesurfInternalState {
 // shared state record is reachable from page source scope, so it must not hold the sender.
 let upstreamSender: UpstreamSender | null = null;
 
-export function sendUpstreamEvent(message: UpstreamMessage): void {
+/** Returns false when the sender threw. */
+export function sendUpstreamEvent(message: UpstreamMessage): boolean {
   const sender = upstreamSender;
-  if (!sender) return;
+  if (!sender) return true;
   try {
     sender(message);
+    return true;
   } catch {
     // The duplicated session callback may already be disposed during teardown.
+    return false;
   }
 }
 
@@ -322,14 +325,53 @@ export interface KitesurfInternals {
   memprofReset?: () => void;
 }
 
-// The one KitesurfInternals record, with no prototype, so a missing hook reads as undefined. The
-// wasm and the e2e tests have no import, so it is also on globalThis under a registered symbol:
-// non-enumerable and non-writable. Its fields stay writable for the tests that stub a hook.
+// The one KitesurfInternals record, with no prototype, shared only via module import and
+// explicit Wasm initialization (`ks_init_host_hooks`) — never published on `globalThis`.
 const ksInternals: KitesurfInternals = Object.create(null);
-Object.defineProperty(globalThis, Symbol.for("kitesurf.internals"), { value: ksInternals });
+
+const SEALED_HOOK_KEYS: readonly (keyof KitesurfInternals)[] = [
+  "reportException",
+  "nativeImport",
+  "fetchModuleSource",
+  "wrapBoaFunction",
+  "wrapBoaMethod",
+  "bridgeHelper",
+  "pumpDueTimers",
+  "nextTimerDelay",
+  "formBehindProxy",
+  "createElementNoUpgrade",
+  "inScriptlessDocument",
+];
+
+let internalHooksSealed = false;
+
+export function sealInternalHooks(): void {
+  if (internalHooksSealed) return;
+  internalHooksSealed = true;
+  for (const key of SEALED_HOOK_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(ksInternals, key)) continue;
+    const desc = Object.getOwnPropertyDescriptor(ksInternals, key);
+    if (!desc || desc.configurable === false) continue;
+    Object.defineProperty(ksInternals, key, {
+      value: desc.value,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      configurable: false,
+    });
+  }
+}
 
 export function getInternals(): KitesurfInternals {
   return ksInternals;
+}
+
+// Stamps the parent's clock sample onto the record; Date.now() can freeze within a turn, so
+// animation time and the wasm core floor to the highest sample seen.
+export function updateClockFloor(timestamp: unknown): void {
+  if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) return;
+  if (!ksInternals.clockFloorMs || timestamp > ksInternals.clockFloorMs) {
+    ksInternals.clockFloorMs = timestamp;
+  }
 }
 
 export function getInternalState(): KitesurfInternalState {

@@ -127,8 +127,11 @@ fn run_reduce(
     };
     let step_base = vm.heap.roots.len();
     vm.root_temp(acc);
+    let iter_roots = vm.heap.roots.len() - 1;
     let limit = if reverse { -1 } else { i64::from(len) };
     while index != limit {
+        vm.heap.roots.truncate(iter_roots);
+        vm.root_temp(acc);
         let k = index as u32;
         let value = get_iter_value(vm, host, this, k)?;
         vm.root_temp(value);
@@ -176,6 +179,7 @@ fn run_predicate(
             }
             _ => {}
         }
+        vm.heap.roots.truncate(step_base);
     }
     match mode {
         CbMode::Every => Ok(b(true)),
@@ -259,18 +263,22 @@ fn ta_callback(
                     let mapped = vm.call_value(callback, this_arg, &[value, key, this], host)?;
                     vm.root_temp(mapped);
                     set_result_element(vm, host, result, index, mapped)?;
+                    vm.heap.roots.truncate(step_base);
                 }
                 Ok(result)
             }
             CbMode::Filter => {
                 let mut kept = Vec::new();
                 for index in 0..len {
+                    let iter_roots = vm.heap.roots.len();
                     let value = get_iter_value(vm, host, this, index)?;
                     vm.root_temp(value);
                     let key = Value::from_number(f64::from(index));
                     let selected = vm.call_value(callback, this_arg, &[value, key, this], host)?;
                     if to_bool(vm, selected) {
                         kept.push(value);
+                    } else {
+                        vm.heap.roots.truncate(iter_roots);
                     }
                 }
                 let count =

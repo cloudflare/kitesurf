@@ -65,6 +65,16 @@ fn alloc_result(vm: &mut Vm, pc: u32, res: Result<BigInt, JsError>) -> OpResult 
 
 #[cold]
 #[inline(never)]
+fn overflow_error(vm: &mut Vm, pc: u32) -> OpResult {
+    exception::raise_error(
+        vm,
+        pc,
+        JsError::new(ErrorKind::RangeError, "Maximum BigInt size exceeded"),
+    )
+}
+
+#[cold]
+#[inline(never)]
 fn add_large(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
     let res = {
         let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
@@ -199,13 +209,16 @@ pub(super) fn rem(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
             return OpResult::Value(left);
         }
         let gc_count = vm.heap.gc_count();
-        bigint_div::rem_fast(
+        match bigint_div::try_rem_fast(
             &mut vm.bigint_scratch,
             a,
             b,
             right.bigint_raw_unchecked(),
             gc_count,
-        )
+        ) {
+            Ok(value) => value,
+            Err(_) => return overflow_error(vm, pc),
+        }
     };
     match res {
         None => OpResult::Value(left),
@@ -226,13 +239,16 @@ pub(super) fn div(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
             return OpResult::Value(left);
         }
         let gc_count = vm.heap.gc_count();
-        bigint_div::div_fast(
+        match bigint_div::try_div_fast(
             &mut vm.bigint_scratch,
             a,
             b,
             right.bigint_raw_unchecked(),
             gc_count,
-        )
+        ) {
+            Ok(value) => value,
+            Err(_) => return overflow_error(vm, pc),
+        }
     };
     OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(res)))
 }
@@ -258,7 +274,7 @@ pub(super) fn mul_mod(
                 return OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(BigInt::ZERO)));
             }
             let gc_count = vm.heap.gc_count();
-            bigint_div::mul_mod_fast(
+            bigint_div::try_mul_mod_fast(
                 &mut vm.bigint_scratch,
                 x,
                 y,
@@ -268,8 +284,10 @@ pub(super) fn mul_mod(
                 is_pow2 || a.to_bits() == b.to_bits(),
             )
         };
-        if let Some(big) = res {
-            return OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big)));
+        match res {
+            Ok(Some(big)) => return OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big))),
+            Ok(None) => {}
+            Err(_) => return overflow_error(vm, pc),
         }
     }
     mul_mod_slow(vm, host, a, b, m, is_pow2, pc)

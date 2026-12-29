@@ -143,16 +143,6 @@ pub(crate) struct GlobalCache {
 impl Vm {
     /// Creates or updates a global binding.
     pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
-        if self.is_hidden_global_atom(atom) && self.hidden_globals_allowed() {
-            self.hidden_globals.insert(atom, value);
-            return;
-        }
-        self.declare_ordinary_global(atom, value, defined);
-    }
-
-    /// Writes only to page-visible bindings so property sync and data scripts cannot touch
-    /// `hidden_globals` even when a builtin frame sits on the call stack.
-    pub(crate) fn declare_ordinary_global(&mut self, atom: Atom, value: Value, defined: bool) {
         let fresh = GlobalBinding::new(atom, value, defined);
         if let Some(slot) = self.global_index.get(atom) {
             let binding = &mut self.globals[slot as usize];
@@ -177,32 +167,13 @@ impl Vm {
         self.global_index.insert(atom, slot);
     }
 
-    /// Reads only page-visible bindings so page lookups and declarations never observe
-    /// engine-internal entries stored in `hidden_globals`.
-    pub(crate) fn ordinary_global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
-        let slot = self.global_index.get(atom)?;
-        self.globals.get(slot as usize).copied()
-    }
-
-    /// Reads only `hidden_globals` so page variables of the same name cannot spoof or
-    /// shadow engine-internal values.
-    pub(crate) fn hidden_global(&self, atom: Atom) -> Option<Value> {
-        self.hidden_globals.get(&atom).copied()
-    }
-
-    /// Resolves a hidden global by name without interning a new atom when absent.
-    /// Keeps engine lookups read-only and isolated from page globals of the same name.
-    pub(crate) fn hidden_global_named(&self, name: &str) -> Option<Value> {
-        let atom = self.atoms.lookup(name)?;
-        self.hidden_global(atom)
-    }
-
     /// Reports whether a bytecode global access resolves against `hidden_globals`.
-    /// `\0ks` is invalid in JS syntax and compiler-only; `__ks` is hidden only in engine code.
+    /// `\0ks_` is invalid in JS syntax and compiler-only; `__ks` is hidden only in engine code.
     pub(crate) fn uses_hidden_global(&self, atom: Atom) -> bool {
-        self.atoms.resolve(atom).is_some_and(|name| {
-            name.starts_with("\0ks") || (name.starts_with("__ks") && self.hidden_globals_allowed())
-        })
+        let Some(name) = self.atoms.resolve(atom) else {
+            return false;
+        };
+        name.starts_with("\0ks_") || (name.starts_with("__ks") && self.hidden_globals_allowed())
     }
 
     /// Removes the binding of `atom`. Other bindings stay where they are, because the code
@@ -223,14 +194,6 @@ impl Vm {
         } else if !cache.by_name {
             cache.free.push(slot);
         }
-    }
-
-    /// Removes a temporary bootstrap global binding.
-    pub(crate) fn remove_global(&mut self, atom: Atom) {
-        if self.hidden_globals_allowed() {
-            self.hidden_globals.remove(&atom);
-        }
-        self.remove_binding(atom);
     }
 
     /// Reads the binding in `slot`, or `EMPTY` when the name has to be looked up: it may be
@@ -377,7 +340,7 @@ impl Vm {
         };
         self.remove_binding(atom);
         self.global_cache.vacated.remove(&atom);
-        self.declare_ordinary_global(atom, value, defined);
+        self.declare_global(atom, value, defined);
     }
 
     /// Switches global lookups to name resolution for embedders that swap realm tables.
@@ -818,40 +781,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn host_resolve_globals_by_name_requires_idle_vm_and_is_idempotent() {
+    fn resolve_realm() -> (Realm, ResolveHost) {
         let mut realm = Realm::new().expect("realm");
         let callable = realm.vm.alloc_host_object(HostHandle::new(1), true);
         let atom = realm.vm.intern("flip");
         realm.vm.declare_global(atom, callable, true);
-        let mut host = ResolveHost;
+        (realm, ResolveHost)
+    }
 
+    #[test]
+    fn host_resolve_globals_by_name_requires_idle_vm_and_is_idempotent() {
+        let (mut nested_realm, mut nested_host) = resolve_realm();
         let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            realm.vm.eval_source(
+            nested_realm.vm.eval_source(
                 "var x = 1; ({ valueOf() { return flip(); } }) + 0",
-                &mut host,
+                &mut nested_host,
             )
         }));
         assert!(nested.is_err());
-        assert!(!realm.vm.globals_by_name());
-        assert!(realm.vm.frames.is_empty());
+        assert!(nested_realm.vm.is_poisoned());
+        assert_eq!(nested_realm.vm.suspended_exec_depth, 0);
+        assert!(!nested_realm.vm.globals_by_name());
+        assert!(nested_realm.vm.frames.is_empty());
 
+        let (mut direct_realm, mut direct_host) = resolve_realm();
         let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            realm.vm.eval_source("flip()", &mut host)
+            direct_realm.vm.eval_source("flip()", &mut direct_host)
         }));
         assert!(direct.is_err());
-        assert!(!realm.vm.globals_by_name());
-        assert!(realm.vm.frames.is_empty());
+        assert!(direct_realm.vm.is_poisoned());
+        assert_eq!(direct_realm.vm.suspended_exec_depth, 0);
+        assert!(!direct_realm.vm.globals_by_name());
+        assert!(direct_realm.vm.frames.is_empty());
 
+        let (mut suspended_realm, suspended_host) = resolve_realm();
         let suspended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            realm
+            suspended_realm
                 .vm
                 .with_suspended_exec_state(|vm| vm.resolve_globals_by_name())
         }));
         assert!(suspended.is_err());
-        assert_eq!(realm.vm.suspended_exec_depth, 0);
-        assert!(!realm.vm.globals_by_name());
+        assert_eq!(suspended_realm.vm.suspended_exec_depth, 0);
+        assert!(!suspended_realm.vm.globals_by_name());
 
+        // Suspended-state unwinding restores the VM without a run guard, so it stays usable.
+        let mut realm = suspended_realm;
+        let mut host = suspended_host;
         realm.vm.resolve_globals_by_name();
         assert!(realm.vm.globals_by_name());
 

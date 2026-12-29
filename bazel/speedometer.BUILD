@@ -1,4 +1,4 @@
-# The prebuilt pages that packages/wind-bench/pages.mjs loads.
+# The prebuilt pages that packages/wind/bench/pages.mjs loads.
 exports_files(["LICENSE"])
 
 filegroup(

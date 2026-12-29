@@ -48,7 +48,13 @@ fn a_caught_panic_leaves_all_callers_their_registers() {
         "const small = () => survive(() => boom());
          const big = (n) => {{ const caught = small(); return [caught, [{items}].length].join() }}; big(1)"
     );
-    assert_eq!(engine.eval_script(&source).expect("script"), "1,40");
+    let err = engine
+        .eval_script(&source)
+        .expect_err("panic unwind must poison the VM");
+    assert_eq!(err.kind, ErrorKind::InternalError);
+    assert_eq!(err.message, crate::vm::POISONED_VM_MESSAGE);
+    assert!(engine.realm().vm.is_poisoned());
+    assert!(engine.realm().vm.frames.is_empty());
 }
 
 #[test]

@@ -260,7 +260,7 @@ fn on_first(
             .expect("evict gen")
     );
     assert!(!vm.parked_gen.is_parked());
-    assert_eq!(vm.chunks.evictions(), 0);
+    assert_eq!(vm.chunks.evictions(), u32::MAX);
     Ok(Value::UNDEFINED)
 }
 
@@ -333,7 +333,7 @@ fn call_ctor_field_init_parked_and_pos_caches_are_dropped_on_swap() {
     assert!(vm.evict_chunk(stack_chunk, store.as_ref()).expect("stack"));
     vm.chunks.set_evictions_for_test(u32::MAX);
     assert!(vm.evict_chunk(other_chunk, store.as_ref()).expect("other"));
-    assert_eq!(vm.chunks.evictions(), 0);
+    assert_eq!(vm.chunks.evictions(), u32::MAX);
     assert_eq!(
         call_global(vm, "plainFn", &[Value::from_i32(5)]),
         Value::from_i32(15)
@@ -442,7 +442,7 @@ fn sweep_clears_call_and_getter_caches_before_truncate_wrap() {
             .set_evictions_for_test(base_evictions.wrapping_sub(k));
         call_global(vm, "triggerTruncate", &[trunc_src]);
     }
-    assert_eq!(vm.chunks.evictions(), base_evictions);
+    assert_eq!(vm.chunks.evictions(), u32::MAX);
     assert_eq!(call_global(vm, "callNew", &[]), Value::from_i32(22));
     assert!(crate::vm::ic::probe_shape_getter(vm, Value::from_object(old_getter_id)).is_none());
     assert!(crate::vm::ic::probe_shape_getter(vm, new_getter_val).is_none());

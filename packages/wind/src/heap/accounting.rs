@@ -37,7 +37,14 @@ impl super::Heap {
             | self.maps.has_grown()
             | self.sets.has_grown()
             | self.array_buffers.has_grown()
-            | self.bigints.has_grown();
+            | self.bigints.has_grown()
+            | self.weak_maps.has_grown()
+            | self.weak_sets.has_grown()
+            | self.finalization_registries.has_grown()
+            | self.promises.has_grown()
+            | self.generators.has_grown()
+            | self.arguments.has_grown()
+            | self.stack_traces.has_grown();
         if grown {
             self.ask_for_look();
         }
@@ -51,6 +58,13 @@ impl super::Heap {
         self.sets.expect_growth();
         self.array_buffers.expect_growth();
         self.bigints.expect_growth();
+        self.weak_maps.expect_growth();
+        self.weak_sets.expect_growth();
+        self.finalization_registries.expect_growth();
+        self.promises.expect_growth();
+        self.generators.expect_growth();
+        self.arguments.expect_growth();
+        self.stack_traces.expect_growth();
     }
 
     #[inline(always)]

@@ -23,6 +23,8 @@ pub(crate) mod wind_eval;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wind_eval_exports;
 pub(crate) mod wind_runtime;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) mod reentry_stats;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wind_v8_host;
 pub(crate) mod wind_wasm_exports;

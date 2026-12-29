@@ -237,6 +237,9 @@ pub(super) fn run(
                 }
                 None => outcome,
             };
+            if let Some(error) = vm.terminated_error() {
+                return Err(error);
+            }
             match (target, outcome) {
                 (ReactionTarget::Nothing, _) => Ok(()),
                 (ReactionTarget::Promise(derived), Ok(value)) => {

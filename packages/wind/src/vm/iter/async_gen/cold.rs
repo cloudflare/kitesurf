@@ -35,18 +35,8 @@ pub(super) fn advance_slow(
 
 #[cold]
 #[inline(never)]
-pub(super) fn fail_for_await_step(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    reaction: Reaction,
-    stack_overflow: bool,
-) {
-    let error = if stack_overflow {
-        stack_error()
-    } else {
-        crate::vm::exception::fuel_error()
-    };
-    let reason = caught_value(vm, &error);
+pub(super) fn fail_for_await_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, reaction: Reaction) {
+    let reason = caught_value(vm, &stack_error());
     vm.root_temp(reason);
     enqueue_reaction(vm, host, reaction, Err(reason));
 }
@@ -66,10 +56,6 @@ pub(super) fn finish_delegated(
         Waiting::Wait => None,
         Waiting::Done => {
             set_state(vm, generator, AsyncState::SuspendedYield);
-            None
-        }
-        Waiting::Failed(reason) => {
-            finish_body(vm, host, generator, Err(reason));
             None
         }
     }
@@ -95,7 +81,6 @@ pub(super) fn finish_yield_slow(
         Waiting::Resume(op, sent) => drive(vm, host, generator, op, sent, guarded),
         Waiting::Wait => {}
         Waiting::Done => set_state(vm, generator, AsyncState::SuspendedYield),
-        Waiting::Failed(reason) => finish_body(vm, host, generator, Err(reason)),
     }
     vm.exit_roots(base);
 }

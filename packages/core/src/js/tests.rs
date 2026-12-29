@@ -5,3 +5,4 @@
 //! Tests for the js stage; they use crate internals.
 
 mod import_scripts;
+mod layer1_security;

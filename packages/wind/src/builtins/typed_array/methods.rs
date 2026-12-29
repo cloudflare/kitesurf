@@ -22,7 +22,8 @@ use crate::atom::Atom;
 use crate::builtins::object::b;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::builtins::typed_array_ops::{self, TypedArrayKind as Kind, TypedElement};
-use crate::builtins::{R, arg, array_len, number_ops, sval, to_bool, to_text, with_roots};
+use crate::builtins::{R, arg, array_len, number_ops, to_bool, to_str, to_text, with_roots};
+use crate::string::{Text, TextBuilder};
 use crate::builtins::to_num;
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
@@ -112,10 +113,15 @@ pub(super) fn collect_iterable_values(
 
 #[inline(never)]
 fn default_ta_ctor(vm: &mut Vm, kind: Kind) -> R<Value> {
-    vm.intrinsics.typed_array_ctors[usize::from(kind.code())]
-        .map(Value::from_object)
-        .filter(|value| value_is_constructor(vm, *value))
-        .ok_or_else(|| te("missing TypedArray constructor"))
+    let Some(value) =
+        vm.intrinsics.typed_array_ctors[usize::from(kind.code())].map(Value::from_object)
+    else {
+        return Err(te("missing TypedArray constructor"));
+    };
+    if !value_is_constructor(vm, value)? {
+        return Err(te("missing TypedArray constructor"));
+    }
+    Ok(value)
 }
 
 #[inline(never)]
@@ -258,7 +264,7 @@ fn construct_from_ctor(vm: &mut Vm, host: HostRef<'_>, ctor: Value, len: u32) ->
 }
 
 pub(super) fn ta_from(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    if !value_is_constructor(vm, this) {
+    if !value_is_constructor(vm, this)? {
         return Err(te("TypedArray.from receiver is not a constructor"));
     }
     let source = arg(args, 0);
@@ -300,11 +306,13 @@ pub(super) fn ta_from(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
         let step_base = vm.heap.roots.len();
         for index in 0..len {
             vm.heap.roots.truncate(step_base);
+            let iter_roots = vm.heap.roots.len();
             vm.charge_work(ELEMENT_ACCESS_WORK)?;
             let key = Value::from_number(f64::from(index));
             let value = get_element(vm, host, source, key)?;
             vm.root_temp(value);
             set_mapped(vm, host, target, index, value, mapper, this_arg)?;
+            vm.heap.roots.truncate(iter_roots);
         }
         Ok(target)
     })
@@ -326,12 +334,15 @@ fn set_mapped(
     }
     let key = Value::from_number(f64::from(index));
     let mapped = vm.call_value(mapper, this_arg, &[value, key], host)?;
+    let roots = vm.heap.roots.len();
     vm.root_temp(mapped);
-    set_result_element(vm, host, target, index, mapped)
+    let stored = set_result_element(vm, host, target, index, mapped);
+    vm.heap.roots.truncate(roots);
+    stored
 }
 
 pub(super) fn ta_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    if !value_is_constructor(vm, this) {
+    if !value_is_constructor(vm, this)? {
         return Err(te("TypedArray.of receiver is not a constructor"));
     }
     let len = u32::try_from(args.len()).map_err(|_| re("TypedArray length too large"))?;
@@ -855,34 +866,45 @@ pub(super) fn join_typed(
 ) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let mut out = String::new();
+        let sep_units: Vec<u16> = if separator.is_ascii() {
+            Vec::new()
+        } else {
+            separator.encode_utf16().collect()
+        };
+        let sep_text = if separator.is_ascii() {
+            Text::Latin1(separator.as_bytes())
+        } else {
+            Text::Utf16(&sep_units)
+        };
+        let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
         let step_base = vm.heap.roots.len();
         for index in 0..len {
             vm.heap.roots.truncate(step_base);
+            let iter_roots = vm.heap.roots.len();
             if index > 0 {
-                out.push_str(separator);
+                out.push_text(sep_text);
             }
             let Some(value) = get_iter_element(vm, host, this, index)? else {
                 continue;
             };
             vm.root_temp(value);
-            let text = match mode {
-                JoinMode::Text => to_text(vm, host, value)?,
+            let text_id = match mode {
+                JoinMode::Text => to_str(vm, host, value)?,
                 JoinMode::Locale => {
-                    if value.is_undefined() {
-                        continue;
-                    }
                     let atom = vm.atoms.intern("toLocaleString");
                     let func = get_property(vm, host, value, atom)?;
                     let locale_args = [arg(args, 0), arg(args, 1)];
                     let called = vm.call_value(func, value, &locale_args, host)?;
                     vm.root_temp(called);
-                    to_text(vm, host, called)?
+                    to_str(vm, host, called)?
                 }
             };
-            out.push_str(&text);
+            out.push_string(&vm.heap.strings, text_id);
+            vm.heap.roots.truncate(iter_roots);
         }
-        Ok(sval(vm, &out))
+        let (id, buf) = out.try_finish_pooled(&mut vm.heap.strings)?;
+        vm.scratch.put_bytes(buf);
+        Ok(Value::from_string(id))
     })
 }
 

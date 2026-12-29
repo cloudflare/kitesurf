@@ -127,15 +127,14 @@ fn set_caller_pc(vm: &mut Vm, resume_pc: u32) {
 }
 
 #[inline(always)]
-fn new_target_cold(vm: &mut Vm, target: &Target, new_target: Value) -> (u16, u16) {
+fn new_target_cold(vm: &mut Vm, target: &Target, new_target: Value) -> Option<(u16, u16)> {
     if target.entry.has(Entry::NEEDS_NEW_TARGET) && new_target.as_object() != Some(target.closure) {
-        let cold_idx = vm.cold_frames.len() as u16;
         let mut cold = CallFrameCold::new();
         cold.new_target = new_target;
-        vm.cold_frames.push(cold);
-        (FRAME_HAS_COLD, cold_idx)
+        let cold_idx = vm.alloc_cold_frame(cold)?.raw();
+        Some((FRAME_HAS_COLD, cold_idx))
     } else {
-        (0, u16::MAX)
+        Some((0, u16::MAX))
     }
 }
 
@@ -191,18 +190,22 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         let base = caller.reg_base() as usize + usize::from(a);
         let class = SlabClass::from_u8(tag).unwrap_or(SlabClass::Class4);
         let proto = Value(proto_bits).as_object();
+        let trivial = slot_class & CTOR_TRIVIAL_BIT != 0;
+        let target = if trivial {
+            None
+        } else {
+            match ctor_cache_target(vm, cache_slot) {
+                Some(parts) => Some(parts),
+                None => return PackedResume::NONE,
+            }
+        };
         #[cfg(not(feature = "gc_zeal"))]
         let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);
         #[cfg(feature = "gc_zeal")]
         let inst = vm.alloc_ordinary_empty(class, proto);
-        if slot_class & CTOR_TRIVIAL_BIT != 0 {
+        let Some((chunk, entry, body, code, upvals, upvals_len)) = target else {
             store_reg(vm, base, Value::from_object(inst));
             return PackedResume::same_frame(vm, base - usize::from(a), resume_pc);
-        }
-        let Some((chunk, entry, body, code, upvals, upvals_len)) =
-            ctor_cache_target(vm, cache_slot)
-        else {
-            return PackedResume::NONE;
         };
         store_reg(vm, base, Value::from_object(inst));
         if let Some(caller) = vm.frames.get_mut(depth - 1) {
@@ -752,8 +755,10 @@ fn push_super_fast(vm: &mut Vm, word: u32, payload: u32, resume_pc: u32) -> Pack
         };
         instance::create_inline(vm, Some(proto))
     };
+    let Some((cold_flag, cold_idx)) = new_target_cold(vm, &target, new_target) else {
+        return PackedResume::NONE;
+    };
     set_caller_pc(vm, resume_pc);
-    let (cold_flag, cold_idx) = new_target_cold(vm, &target, new_target);
     let top = vm.register_top();
     let place = Place {
         ret_dst: dest,
@@ -971,8 +976,10 @@ fn push_constructor(vm: &mut Vm, start: Start) -> PushOutcome {
         };
         instance::create(vm, Some(proto))
     };
+    let Some((cold_flag, cold_idx)) = new_target_cold(vm, &target, start.new_target) else {
+        return PushOutcome::Fallback;
+    };
     set_caller_pc(vm, start.resume_pc);
-    let (cold_flag, cold_idx) = new_target_cold(vm, &target, start.new_target);
     let base = vm.register_top();
     let place = Place {
         ret_dst: start.dest,

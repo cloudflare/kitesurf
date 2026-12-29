@@ -26,7 +26,7 @@ fn setup(src: Vec<Src>, entry: &str) -> (ModuleGraph, L, ModuleId) {
     let mut l = L(src, AtomTable::new(), 0);
     let g = ModuleGraph::default();
     let src = src_of(&l.0, entry, None);
-    let id = g.add_module(entry, None, info(src, &mut l.1));
+    let id = g.add_module(entry, None, info(src, &mut l.1)).unwrap();
     g.prefetch(id, &mut l).unwrap();
     (g, l, id)
 }
@@ -385,7 +385,7 @@ fn five_thousand_module_chain_links_resolves_and_collects_exports() {
             star_exports: if last { Vec::new() } else { vec![0] },
             has_tla: false,
         };
-        ids.push(g.add_module(&format!("m{i}"), None, info));
+        ids.push(g.add_module(&format!("m{i}"), None, info).unwrap());
     }
     for i in 0..(count as usize - 1) {
         g.bind_request(ids[i], 0, ids[i + 1]).unwrap();
@@ -407,4 +407,26 @@ fn five_thousand_module_chain_links_resolves_and_collects_exports() {
     assert_eq!(h.0.len(), count as usize);
     assert_eq!(h.0[0], ids[ids.len() - 1]);
     assert_eq!(h.0[h.0.len() - 1], ids[0]);
+}
+
+#[test]
+fn module_ids_fail_cleanly_at_an_injected_ceiling_without_reuse() {
+    let g = ModuleGraph::default();
+    g.state.borrow_mut().max_id = Some(0);
+    let first = g
+        .add_module("m0", None, ModuleStaticInfo::default())
+        .unwrap();
+    assert_eq!(first, ModuleId(0));
+    let error = g
+        .add_module("m1", None, ModuleStaticInfo::default())
+        .expect_err("id space exhausted");
+    assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
+    assert!(error.to_string().contains("maximum number of modules"));
+    assert_eq!(g.state.borrow().records.len(), 1);
+    assert!(g.lookup_module("m1", None).is_none());
+    assert_eq!(
+        g.add_module("m0", None, ModuleStaticInfo::default())
+            .unwrap(),
+        first
+    );
 }

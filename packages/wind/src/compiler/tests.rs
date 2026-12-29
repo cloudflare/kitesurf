@@ -32,6 +32,7 @@ mod hoisting;
 mod init_order;
 mod large_calls;
 mod limits;
+mod branch_limits;
 mod loop_lexical;
 mod new_class_expr;
 mod nesting_chains;

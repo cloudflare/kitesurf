@@ -31,8 +31,7 @@ use super::string_ops;
 use super::{SYMBOL_ITERATOR, require_coercible};
 use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty, finish_split_array};
 use crate::builtins::{
-    Host, R, arg, err, fresh_object, global_fn, make_array_owned, method, sval, to_num, to_str,
-    with_roots,
+    Host, R, arg, err, fresh_object, global_fn, make_array_owned, method, sval, to_str, with_roots,
 };
 use crate::vm::name_lists::{find_split, insert_split, mark_split_seen};
 
@@ -167,16 +166,11 @@ fn s_match_all(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
     symbol_call(vm, host, this, args, SymbolOp::MatchAll)
 }
 
-fn to_index(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u32> {
-    Ok(to_num(vm, host, value)?.max(0.0).min(f64::from(u32::MAX)) as u32)
-}
-
 fn s_iter(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let input = to_str(vm, host, receiver)?;
     let proto = vm
-        .global_binding(Atom::STRING_ITER_PROTO)
-        .map(|binding| binding.value)
+        .hidden_global(Atom::STRING_ITER_PROTO)
         .and_then(Value::as_object)
         .ok_or_else(|| {
             err(
@@ -201,28 +195,40 @@ fn s_iter(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     })
 }
 
-fn s_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+fn s_iter_next(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, "bad iterator receiver"));
     };
     let target = own_entry(vm, id, Atom::STRING_ITER_TARGET)
+        .filter(|entry| !entry.flags.is_accessor())
         .ok_or_else(|| err(ErrorKind::TypeError, "bad iterator receiver"))?
         .value;
     let input = target
         .as_string()
         .ok_or_else(|| err(ErrorKind::TypeError, "invalid String iterator"))?;
     let index_value = own_entry(vm, id, Atom::STRING_ITER_INDEX)
+        .filter(|entry| !entry.flags.is_accessor())
         .ok_or_else(|| err(ErrorKind::TypeError, "bad iterator receiver"))?
         .value;
-    let index = to_index(vm, host, index_value)?;
-    let Some((id, next)) = vm.heap.strings.next_code_point(input, index) else {
+    let index = match index_value.as_i32() {
+        Some(index) => index.max(0) as u32,
+        None => index_value
+            .as_f64()
+            .map_or(0, |number| number.max(0.0).min(f64::from(u32::MAX)) as u32),
+    };
+    let Some((piece_id, next)) = vm.heap.strings.next_code_point(input, index) else {
         return crate::vm::make_iter_result(vm, Value::UNDEFINED, true);
     };
-    let piece = sv(id);
+    let piece = sv(piece_id);
     with_roots(vm, |vm| {
         vm.root_temp(piece);
-        let index = Atom::STRING_ITER_INDEX;
-        crate::vm::set_property(vm, host, this, index, Value::from_u32(next), false)?;
+        define_data(
+            vm,
+            id,
+            Atom::STRING_ITER_INDEX,
+            Value::from_u32(next),
+            PropertyFlags::WRITABLE,
+        )?;
         crate::vm::make_iter_result(vm, piece, false)
     })
 }
@@ -390,6 +396,18 @@ fn split_multi_byte_latin1(
     }
     vm.charge_work(u64::from(input_len) + 1)?;
     let share = mark_split_seen(vm, input, sep, lim);
+    let target = (lim as usize).min(starts.len().saturating_add(1));
+    let mut parts = string_ops::BudgetedArrayBuilder::with_capacity(target, lim as usize)?;
+    let mut from = 0u32;
+    for start in starts {
+        parts.push(sv(vm.heap.strings.slice(input, from, start - from)))?;
+        from = start + sep_len;
+    }
+    if parts.len() < lim as usize {
+        parts.push(sv(vm.heap.strings.slice(input, from, input_len - from)))?;
+    }
+    let parts = parts.into_vec();
+    vm.charge_work(parts.len() as u64)?;
     #[cfg(feature = "gc_zeal")]
     let root_base = {
         let base = vm.enter_roots();
@@ -398,16 +416,6 @@ fn split_multi_byte_latin1(
         base
     };
     let holder = alloc_shared_owner_empty(vm);
-    let mut parts: Vec<Value> = Vec::with_capacity((lim as usize).min(starts.len() + 1));
-    let mut from = 0u32;
-    for start in starts {
-        parts.push(sv(vm.heap.strings.slice(input, from, start - from)));
-        from = start + sep_len;
-    }
-    if parts.len() < lim as usize {
-        parts.push(sv(vm.heap.strings.slice(input, from, input_len - from)));
-    }
-    vm.charge_work(parts.len() as u64)?;
     let (array, shared) = finish_split_array(vm, holder, parts, share);
     if let Some((owner, elements)) = shared {
         insert_split(vm, input, sep, lim, owner, elements);
@@ -448,6 +456,7 @@ fn split_single_byte_inner(
     lim: u32,
 ) -> Value {
     let share = mark_split_seen(vm, input, sep, lim);
+    let parts = string_ops::split_flat_byte(&mut vm.heap, input, needle, lim as usize);
     #[cfg(feature = "gc_zeal")]
     let root_base = {
         let base = vm.enter_roots();
@@ -456,7 +465,6 @@ fn split_single_byte_inner(
         base
     };
     let holder = alloc_shared_owner_empty(vm);
-    let parts = string_ops::split_flat_byte(&mut vm.heap, input, needle, lim as usize);
     let (array, shared) = finish_split_array(vm, holder, parts, share);
     if let Some((owner, elements)) = shared {
         insert_split(vm, input, sep, lim, owner, elements);
@@ -601,8 +609,8 @@ fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
         }
         vm.charge_work(u64::from(vm.heap.strings.len(input)))?;
         let share = cacheable && mark_split_seen(vm, input, separator_id, lim);
-        let holder = alloc_shared_owner_empty(vm);
         let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), lim as usize);
+        let holder = alloc_shared_owner_empty(vm);
         vm.charge_work(parts.len() as u64)?;
         let (array, shared) = finish_split_array(vm, holder, parts, share);
         if let Some((owner, elements)) = shared {
@@ -716,12 +724,12 @@ pub(super) fn install_extra(vm: &mut Vm, host: Host<'_>, proto: Value) {
             vm.root_temp(orig_fn);
             vm.root_temp(orig_next);
             let atom = vm.atoms.intern("__ks_string_iter_fn");
-            vm.declare_global(atom, orig_fn, true);
+            vm.declare_hidden(atom, orig_fn);
             let atom = vm.atoms.intern("__ks_string_iter_next");
-            vm.declare_global(atom, orig_next, true);
+            vm.declare_hidden(atom, orig_next);
         }
     }
-    vm.declare_global(Atom::STRING_ITER_PROTO, string_iter_proto_value, true);
+    vm.declare_hidden(Atom::STRING_ITER_PROTO, string_iter_proto_value);
     let _ = global_fn(vm, "encodeURI", g_encode_uri);
     let _ = global_fn(vm, "encodeURIComponent", g_encode_comp);
     let _ = global_fn(vm, "decodeURI", g_decode_uri);

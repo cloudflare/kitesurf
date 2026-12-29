@@ -336,6 +336,81 @@ fn long_arithmetic_string_and_logical_chains_compile_and_run() {
 }
 
 #[test]
+fn logical_chains_assigned_to_a_local_compile_and_run() {
+    let cases = [
+        ("||", "1", "1"),
+        ("||", "0", "1"),
+        ("||", "null", "1"),
+        ("&&", "1", "1"),
+        ("&&", "0", "0"),
+        ("&&", "null", "null"),
+        ("??", "1", "1"),
+        ("??", "0", "0"),
+        ("??", "null", "1"),
+    ];
+    for (op, input, expected) in cases {
+        for count in 1..=3 {
+            let chain = format!("{op}1").repeat(count);
+            let source = format!("function f(a){{let x;x=a{chain};return x}}f({input})");
+            assert_eq!(run_deep_source(source), expected, "{op} {count} {input}");
+        }
+    }
+    for (op, input) in [("||", "0"), ("&&", "1"), ("??", "null")] {
+        let chain = format!("{op}1").repeat(50_000);
+        let source = format!("function f(a){{let x;x=a{chain};return x}}f({input})");
+        assert_eq!(run_deep_source(source), "1", "{op}");
+    }
+}
+
+#[test]
+fn long_unary_and_exponent_chains_run_and_deep_nesting_still_errors() {
+    for (source, expected) in [
+        (format!("{}1", "!".repeat(5000)), "true"),
+        (format!("{}1", "1 ** ".repeat(5000)), "1"),
+    ] {
+        assert_eq!(run_deep_source(source), expected);
+    }
+    let exp_deep = format!("{}1", "1 ** ".repeat(66_000));
+    let error = run_on_stack(NESTING_TEST_STACK, move || {
+        let error = crate::eval_fresh(&exp_deep).expect_err("deep exp");
+        error.message.to_string()
+    });
+    assert!(error.contains("too many local variables"), "got {error}");
+}
+
+#[test]
+fn a_long_unary_chain_that_throws_keeps_the_old_value() {
+    let chain = "- ".repeat(41);
+    let source = format!("let x = 1n; try {{ x = + {chain}x }} catch {{}} x === 1n");
+    assert_eq!(run_deep_source(source), "true");
+}
+
+#[test]
+fn long_chains_do_not_write_partial_results() {
+    for source in [
+        "let x = 1n; try { x = + -x } catch {} x === 1n",
+        "let x = 1n; let o = { valueOf() { return 2n; } }; try { x = + -o } catch {} x === 1n",
+        "let x = 1n; let o = { valueOf() { throw new Error('boom'); } }; try { x = !~o } catch {} x === 1n",
+    ] {
+        assert_eq!(crate::eval_fresh(source).expect(source), "true", "{source}");
+    }
+    let mut chain = String::from("x = ");
+    for i in 0..40 {
+        if i == 20 {
+            chain.push_str("o ** ");
+        } else {
+            chain.push_str("1 ** ");
+        }
+    }
+    chain.push('1');
+    let source = format!(
+        "let x = 1n; let o = {{ valueOf() {{ throw new Error('boom'); }} }}; \
+         try {{ {chain}; }} catch {{}} x === 1n"
+    );
+    assert_eq!(crate::eval_fresh(&source).expect("exp chain"), "true");
+}
+
+#[test]
 fn long_binary_chains_evaluate_in_operand_order() {
     for count in [40usize, 5000] {
         let mid = count / 2;

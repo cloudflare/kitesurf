@@ -162,8 +162,10 @@ impl Drop for ActiveJobGuard<'_> {
 }
 
 fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> {
+    vm.check_runnable()?;
     vm.safe_point(host);
-    match job.0 {
+    vm.take_pending_error().map_or(Ok(()), Err)?;
+    let outcome = match job.0 {
         Kind::Callback(callback) => run_callback(vm, host, callback),
         Kind::React {
             reaction,
@@ -184,7 +186,10 @@ fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> 
             Ok(())
         }
         Kind::ReportRejection(promise) => report_rejection_job(vm, host, promise),
-    }
+    };
+    outcome?;
+    vm.take_pending_error().map_or(Ok(()), Err)?;
+    Ok(())
 }
 
 /// Runs one job to its end. Promise jobs pay one step of fuel each, or a chain that keeps
@@ -251,6 +256,9 @@ fn call_then_job(
         && vm.intrinsics.promise.then == Some(then);
     if !matches {
         call_then_cold(vm, host, promise, thenable, then, root_base);
+        if let Some(error) = vm.terminated_error() {
+            return Err(error);
+        }
         return Ok(());
     }
     if (word >> 32) as u32 == PROMISE_INLINE_FULFILLED {
@@ -364,6 +372,9 @@ fn run_react(
             run_element_job(vm, host, combinator, index, rejected, result, root_base);
         }
     }
+    if let Some(error) = vm.terminated_error() {
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -402,6 +413,10 @@ fn run_handlers_fast(
     };
     vm.root_temp(Value::from_object(derived));
     let outcome = crate::vm::call_reaction_handler_slot(vm, host, handler, value);
+    if let Some(error) = vm.terminated_error() {
+        vm.heap.roots.truncate(root_base);
+        return Err(error);
+    }
     settle_handler_outcome(vm, host, derived, outcome);
     vm.heap.roots.truncate(root_base);
     Ok(())
@@ -542,9 +557,11 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
     let root_base = vm.heap.roots.len();
     let mut count = 0usize;
     while count < max_steps {
+        vm.take_pending_error().map_or(Ok(()), Err)?;
         if vm.microtasks.is_empty() {
             break;
         }
+        vm.check_runnable()?;
         vm.safe_point(host);
         let Some(front) = vm.microtasks.front() else {
             break;
@@ -574,6 +591,7 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
                 run_cold_job(vm, host, job, root_base)?;
             }
         }
+        vm.take_pending_error().map_or(Ok(()), Err)?;
         count += 1;
     }
     if vm.microtasks.is_empty() && vm.microtasks.capacity() > 1024 {
@@ -585,6 +603,9 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
 /// Drains queued promise and `queueMicrotask` jobs in FIFO order. An error ends the drain
 /// and leaves the rest queued, so that the embedder can report it before it goes on.
 pub fn drain_microtasks(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
+    if vm.is_poisoned() {
+        vm.check_runnable()?;
+    }
     if max_steps == 0 || vm.microtasks.is_empty() {
         return Ok(0);
     }
@@ -680,5 +701,27 @@ impl MicrotaskQueue {
             }
             Ok(count)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_microtasks;
+    use crate::realm::Realm;
+    use crate::DefaultHost;
+
+    #[test]
+    fn a_large_promise_queue_drains() {
+        let mut realm = Realm::new().expect("realm");
+        let host = &mut DefaultHost;
+        realm
+            .vm
+            .eval_source(
+                "for (let i = 0; i < 300000; i++) Promise.resolve(i).then(() => {});",
+                host,
+            )
+            .expect("queue jobs");
+        let ran = drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
+        assert_eq!(ran, 300_000);
     }
 }

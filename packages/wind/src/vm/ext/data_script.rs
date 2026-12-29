@@ -128,7 +128,7 @@ fn assign_global(
 ) -> Result<Value, JsError> {
     let atom = vm.atoms.intern(ident);
     if direct_eval::is_lexical_global(vm, atom)
-        && !vm.ordinary_global_binding(atom).is_some_and(|b| b.defined)
+        && !vm.global_binding(atom).is_some_and(|b| b.defined)
     {
         return Err(direct_eval::tdz_error(vm, atom));
     }
@@ -182,7 +182,7 @@ fn bind_global(
         DeclKind::Let | DeclKind::Const => {
             direct_eval::declare_global_lexical(vm, atom, kind == DeclKind::Const);
             vm.forget_place(atom);
-            vm.declare_ordinary_global(atom, value, true);
+            vm.declare_global(atom, value, true);
         }
     }
     Ok(())

@@ -29,7 +29,7 @@ use crate::heap::{CompiledHandle, ElementsKind, ObjectKind, RegExpData, SlabClas
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags as Flags;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
-use crate::string::push_units;
+use crate::string::{TextBuilder, push_units};
 use crate::value::{ObjectId as Oid, ShapeId, StringId as Sid, SymbolId, Value as V};
 use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_property};
 
@@ -129,10 +129,10 @@ fn species_constructor(vm: &mut Vm, host: H<'_>, object: V) -> R<V> {
     if species.is_nullish() { return Ok(default); }
     if is_constructor_value(vm, species) { Ok(species) } else { Err(type_err("species is not a constructor")) }
 }
-fn advance_index(input: &[u16], index: u64, unicode: bool) -> u64 {
+fn advance_index(vm: &Vm, input: Sid, index: u64, unicode: bool) -> u64 {
     match u32::try_from(index) {
-        Ok(at) if (at as usize) < input.len() => {
-            u64::from(advance_string_index(input, at, unicode))
+        Ok(at) if u64::from(at) < u64::from(vm.heap.strings.len(input)) => {
+            u64::from(iterator::advance_units(vm, input, at, unicode))
         }
         _ => index.saturating_add(1),
     }
@@ -340,6 +340,7 @@ fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         match regexp_id(vm, pattern) {
             Some(id) => {
                 let (_, data, flags) = regexp_data(vm, V::from_object(id))?;
+                vm.root_temp(sv(data.source));
                 source_sid = Some(data.source);
                 if flags_arg.is_undefined() { bits = flags; } else { flags_value = Some(flags_arg); }
             }
@@ -421,7 +422,10 @@ flag_getters! {
 #[rustfmt::skip]
 fn regexp_source_get(vm: &mut Vm, _: H<'_>, this: V, _: &[V]) -> R<V> {
     let id = this.as_object().ok_or_else(|| type_err(BAD))?;
-    if vm.heap.kind_of(id) == ObjectKind::RegExp { let source = regexp_data(vm, this)?.1.source; return Ok(sv(escape_regexp_source(&mut vm.heap, source))); }
+    if vm.heap.kind_of(id) == ObjectKind::RegExp {
+        let source = regexp_data(vm, this)?.1.source;
+        return Ok(sv(escape_regexp_source(&mut vm.heap, source)?));
+    }
     if Some(id) == vm.intrinsics.regexp_proto { return Ok(sval(vm, "(?:)")); }
     Err(type_err(BAD))
 }
@@ -451,7 +455,7 @@ pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         let limit = if limit_arg.is_undefined() { u64::from(u32::MAX) } else { u64::from(to_uint32(to_num(vm, host, limit_arg)?)) };
         if limit == 0 { return make_array(vm, &[]); }
         let unicode = flags.contains('u') || flags.contains('v');
-        let units = vm.heap.strings.code_units(input); let size = units.len();
+        let units = vm.heap.strings.try_code_units(input)?; let size = units.len();
         if size == 0 { let probe = exec_abstract(vm, host, splitter, input)?; return if probe.is_nullish() { make_array(vm, &[input_value]) } else { make_array(vm, &[]) }; }
         let size32 = size as u32;
         let (mut parts, mut p, mut q): (Vec<V>, u32, u32) = (Vec::new(), 0, 0);
@@ -489,23 +493,18 @@ fn regexp_to_string(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let source = prop(vm, host, this, "source")?; vm.root_temp(source);
-        let source_id = to_str(vm, host, source)?;
+        let source_id = to_str(vm, host, source)?; vm.root_temp(sv(source_id));
         let flags = prop(vm, host, this, "flags")?; vm.root_temp(flags);
         let flags_id = to_str(vm, host, flags)?;
-        if vm.heap.strings.is_ascii(source_id) && vm.heap.strings.is_ascii(flags_id) {
-            let source = vm.heap.strings.to_rust_string_lossy(source_id);
-            let flags = vm.heap.strings.to_rust_string_lossy(flags_id);
-            return Ok(sval(vm, &format!("/{source}/{flags}")));
-        }
-        let capacity = 2
-            + vm.heap.strings.len(source_id) as usize
-            + vm.heap.strings.len(flags_id) as usize;
-        let mut units = Vec::with_capacity(capacity);
-        units.push(u16::from(b'/'));
-        units.extend(vm.heap.strings.code_units(source_id));
-        units.push(u16::from(b'/'));
-        units.extend(vm.heap.strings.code_units(flags_id));
-        Ok(V::from_string(vm.heap.strings.intern_utf16(&units)))
+        let source_len = vm.heap.strings.len(source_id);
+        let flags_len = vm.heap.strings.len(flags_id);
+        let capacity = (source_len as usize).saturating_add(flags_len as usize).saturating_add(2);
+        let mut text = TextBuilder::try_with_capacity(capacity)?;
+        text.try_push_byte(b'/')?;
+        text.try_push_string(&vm.heap.strings, source_id)?;
+        text.try_push_byte(b'/')?;
+        text.try_push_string(&vm.heap.strings, flags_id)?;
+        Ok(sv(text.try_finish(&mut vm.heap.strings)?))
     })
 }
 
@@ -651,7 +650,6 @@ fn build_indices(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) ->
 #[rustfmt::skip]
 fn collect_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid, opts: u8) -> R<Vec<V>> {
     set_li(vm, host, rx, 0)?;
-    let units = vm.heap.strings.code_units(input);
     let unicode = opts & UNICODE != 0;
     let mut results = Vec::new();
     loop {
@@ -661,7 +659,8 @@ fn collect_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid, opts: u8) -> R<Vec<V
         let match_id = result_zero(vm, host, result)?;
         if vm.heap.strings.len(match_id) == 0 {
             let last = get_last_index(vm, host, rx)?;
-            let next = advance_index(&units, to_length(vm, host, last)?, unicode);
+            let idx = to_length(vm, host, last)?;
+            let next = advance_index(vm, input, idx, unicode);
             set_last_index(vm, host, rx, vnum(next))?;
         }
         let value = if opts & STRINGS != 0 { sv(match_id) } else { result };
@@ -778,7 +777,7 @@ fn substitute(
                 let value = prop(vm, h, named, name)?;
                 if !value.is_undefined() {
                     let id = to_str(vm, h, value)?;
-                    push_units(&mut out, &vm.heap.strings.code_units(id))?;
+                    push_units(&mut out, &vm.heap.strings.try_code_units(id)?)?;
                 }
             }
             Part::Before => push_units(&mut out, &input[..pos.min(input.len())])?,
@@ -827,7 +826,10 @@ fn repl_units(vm: &mut Vm, h: H<'_>, job: &ReplaceJob, at: (Sid, usize), caps: &
     if let Some(function) = job.function {
         let matched = sv(matched);
         vm.root_temp(matched);
-        let mut args = Vec::with_capacity(caps.len() + 4);
+        let mut args = Vec::new();
+        if args.try_reserve_exact(caps.len() + 4).is_err() {
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
+        }
         args.push(matched);
         args.extend_from_slice(caps);
         args.push(V::from_number(pos as f64));
@@ -839,11 +841,14 @@ fn repl_units(vm: &mut Vm, h: H<'_>, job: &ReplaceJob, at: (Sid, usize), caps: &
         let replaced = vm.call_value(function, this_arg, &args, h)?;
         vm.root_temp(replaced);
         let id = to_str(vm, h, replaced)?;
-        return Ok(vm.heap.strings.code_units(id));
+        return vm.heap.strings.try_code_units(id);
     }
     if named.is_null() { return Err(type_err("named capture groups must be an object")); }
-    let matched = vm.heap.strings.code_units(matched);
-    let captures: Vec<Option<Vec<u16>>> = caps.iter().map(|v| v.as_string().map(|id| vm.heap.strings.code_units(id))).collect();
+    let matched = vm.heap.strings.try_code_units(matched)?;
+    let captures = caps
+        .iter()
+        .map(|v| v.as_string().map(|id| vm.heap.strings.try_code_units(id)).transpose())
+        .collect::<R<Vec<Option<Vec<u16>>>>>()?;
     substitute(vm, h, job, &matched, pos, &captures, named)
 }
 
@@ -854,6 +859,7 @@ fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut Replace
         let length = prop(vm, host, result, "length")?;
         let count = usize::try_from(to_length(vm, host, length)?).unwrap_or(usize::MAX).saturating_sub(1);
         let matched = result_zero(vm, host, result)?;
+        vm.root_temp(sv(matched));
         let match_len = vm.heap.strings.len(matched) as usize;
         let index = prop(vm, host, result, "index")?;
         let number = to_num(vm, host, index)?;
@@ -896,7 +902,7 @@ pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
             return plain::replace(vm, host, plain, input, replacement);
         }
         let template = match replacement {
-            Replacement::Template(id) => vm.heap.strings.code_units(id),
+            Replacement::Template(id) => vm.heap.strings.try_code_units(id)?,
             Replacement::Function(_) => Vec::new(),
         };
         let flags = flags_string(vm, host, this)?;
@@ -906,10 +912,10 @@ pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
             let result = exec_abstract(vm, host, this, input)?;
             if result.is_nullish() { Vec::new() } else { vec![result] }
         };
-        let mut job = ReplaceJob { input_id: input, input_units: vm.heap.strings.code_units(input), template, function, output: Vec::new(), next_source: 0 };
+        let mut job = ReplaceJob { input_id: input, input_units: vm.heap.strings.try_code_units(input)?, template, function, output: Vec::new(), next_source: 0 };
         for result in results { process_replace_result(vm, host, result, &mut job)?; }
         if let Some(tail) = job.input_units.get(job.next_source..) { push_units(&mut job.output, tail)?; }
-        Ok(sv(vm.heap.strings.intern_utf16(&job.output)))
+        Ok(sv(vm.heap.strings.try_adopt_utf16(job.output)?))
     })
 }
 
@@ -917,7 +923,7 @@ pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 #[rustfmt::skip]
 pub fn regexp_escape(vm: &mut Vm, _: H<'_>, _: V, args: &[V]) -> R<V> {
     let input = arg(args, 0).as_string().ok_or_else(|| type_err("escape needs string"))?;
-    Ok(sv(escape_regexp_pattern(&mut vm.heap, input)))
+    Ok(sv(escape_regexp_pattern(&mut vm.heap, input)?))
 }
 
 #[cfg(test)]

@@ -11,6 +11,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 const hoisted = vi.hoisted(() => ({
   pageTurns: 0,
   bridgeJobs: 0,
+  // The engine's captured clock, moved by the rAF cadence cases; null means the real clock.
+  clock: null as number | null,
 }));
 
 vi.mock("../../page-script/src/wasm-glue.js", () => ({
@@ -40,6 +42,10 @@ vi.mock("../../page-script/src/native-scheduling.ts", async (importOriginal) => 
       return actual.yieldToPageTasks(ms);
     },
   };
+});
+vi.mock("../../page-script/src/internals.ts", async (importOriginal) => {
+  const actual = (await importOriginal()) as any;
+  return { ...actual, nativeDateNow: () => hoisted.clock ?? actual.nativeDateNow() };
 });
 
 let pageTasks: any;
@@ -189,7 +195,7 @@ describe("pumpAnimationFrames cadence", () => {
   it("keeps self-driven chained rAF on the full 16ms cadence", () => {
     cadenceClock += 100_000;
     let now = cadenceClock;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    hoisted.clock = now;
     let secondFired = false;
     let firstId = 0;
     let secondId = 0;
@@ -200,32 +206,36 @@ describe("pumpAnimationFrames cadence", () => {
         });
       });
       now += 16;
+      hoisted.clock = now;
       expect(pageTasks.pumpAnimationFrames()).toBe(1);
       expect(secondFired).toBe(false);
 
       // The 4ms jitter slack belongs to external drivers, not self-driven rAF.
       now += 12;
+      hoisted.clock = now;
       expect(pageTasks.pumpAnimationFrames()).toBe(0);
       expect(secondFired).toBe(false);
 
       now += 3;
+      hoisted.clock = now;
       expect(pageTasks.pumpAnimationFrames()).toBe(0);
       expect(secondFired).toBe(false);
 
       now += 1;
+      hoisted.clock = now;
       expect(pageTasks.pumpAnimationFrames()).toBe(1);
       expect(secondFired).toBe(true);
     } finally {
       if (firstId) rafGlobal.cancelAnimationFrame(firstId);
       if (secondId) rafGlobal.cancelAnimationFrame(secondId);
-      nowSpy.mockRestore();
+      hoisted.clock = null;
     }
   });
 
   it("retains the 4ms jitter slack for external frame drivers", () => {
     cadenceClock += 100_000;
     let now = cadenceClock;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    hoisted.clock = now;
     let secondFired = false;
     let firstId = 0;
     let secondId = 0;
@@ -237,10 +247,12 @@ describe("pumpAnimationFrames cadence", () => {
         });
       });
       now += 16;
+      hoisted.clock = now;
       expect(pageTasks.pumpAnimationFrames()).toBe(1);
       expect(secondFired).toBe(false);
 
       now += 12;
+      hoisted.clock = now;
       pageTasks.beginRafDriverTurn(16);
       expect(pageTasks.pumpAnimationFrames()).toBe(1);
       expect(secondFired).toBe(true);
@@ -248,7 +260,7 @@ describe("pumpAnimationFrames cadence", () => {
       pageTasks.endRafDriverTurn();
       if (firstId) rafGlobal.cancelAnimationFrame(firstId);
       if (secondId) rafGlobal.cancelAnimationFrame(secondId);
-      nowSpy.mockRestore();
+      hoisted.clock = null;
     }
   });
 });

@@ -154,7 +154,11 @@ impl StringArena {
         }
         let eq = match (self.data_text(a), self.data_text(b)) {
             (Some(a), Some(b)) => a.eq_text(b),
-            _ => self.code_units(left) == self.code_units(right),
+            _ => {
+                let mut lc = super::ChunkCursor::new(self, left, 0, alen);
+                let mut rc = super::ChunkCursor::new(self, right, 0, blen);
+                lc.eq_units(&mut rc)
+            }
         };
         (u64::from(min_len) << 2) | u64::from(eq)
     }

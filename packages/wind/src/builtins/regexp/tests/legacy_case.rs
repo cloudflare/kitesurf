@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::check;
-use crate::builtins::regexp_cache::RegExpCache;
+use crate::builtins::regexp_cache::CompiledRegExp;
 use crate::parser::RegExpFlags as Flags;
 
 /// The code units each class matches under the `i` flag, as V8 reports them. The long s (17f)
@@ -40,7 +40,7 @@ fn classes_match_the_same_units_as_in_v8() {
     let every_unit: Vec<u16> = (0..=u16::MAX).collect();
     for &(pattern, expected) in CLASSES {
         let units: Vec<u16> = pattern.encode_utf16().collect();
-        let compiled = RegExpCache::new().compile(&units, Flags(Flags::IGNORE_CASE));
+        let compiled = CompiledRegExp::compile_with(&units, Flags(Flags::IGNORE_CASE), Vec::new());
         let compiled = compiled.expect(pattern);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for found in compiled.regex.find_from_ucs2(&every_unit, 0) {

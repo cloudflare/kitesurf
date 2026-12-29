@@ -13,6 +13,10 @@ impl Clone for Vm {
     fn clone(&self) -> Self {
         assert!(self.frames.is_empty(), "cannot clone Vm with active frames");
         assert!(
+            !self.is_terminated(),
+            "cannot clone a terminated or poisoned Vm"
+        );
+        assert!(
             self.parked_gen.is_none(),
             "cannot clone Vm with a parked generator"
         );
@@ -45,6 +49,7 @@ impl Clone for Vm {
             parked_gen: super::iter::ParkedSlot::empty(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
+            cold_frames_free: Vec::new(),
             handle_stack: self.handle_stack.clone(),
             kept_targets: self.kept_targets.clone(),
             job_epoch: self.job_epoch,
@@ -53,6 +58,8 @@ impl Clone for Vm {
             globals: self.globals.clone(),
             global_index: self.global_index.clone(),
             hidden_globals: self.hidden_globals.clone(),
+            module_slot_bits: self.module_slot_bits.clone(),
+            module_atoms: self.module_atoms.clone(),
             source_tables: self.source_tables.clone(),
             installing_builtins: self.installing_builtins,
             live_globals: self.live_globals.clone(),
@@ -75,6 +82,8 @@ impl Clone for Vm {
             pending_rejection: self.pending_rejection,
             pending_thrown_value: self.pending_thrown_value,
             pending_thrown_error: self.pending_thrown_error.clone(),
+            terminated: None,
+            termination_error: None,
             fuel: self.fuel,
             work_remainder: self.work_remainder,
             regex_work_remainder: self.regex_work_remainder,

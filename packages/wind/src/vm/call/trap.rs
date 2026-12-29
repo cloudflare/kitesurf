@@ -551,6 +551,7 @@ fn invoke_trap_fast(
         ));
     };
     let vm = &mut *guard.vm;
+    vm.check_runnable()?;
     if vm.parked_gen.is_some() {
         super::super::iter::spill_parked(vm);
     }

@@ -94,6 +94,7 @@ pub(crate) struct SourceTables {
     prepare_atom: Option<Atom>,
     prepare_atoms_len: usize,
     prepare_gc: u64,
+    prepare_reclaims: u64,
 }
 
 impl Default for SourceTables {
@@ -104,6 +105,7 @@ impl Default for SourceTables {
             prepare_atom: None,
             prepare_atoms_len: usize::MAX,
             prepare_gc: u64::MAX,
+            prepare_reclaims: u64::MAX,
         }
     }
 }
@@ -242,17 +244,22 @@ impl SourceTables {
     }
 
     /// Returns the `"prepareStackTrace"` atom if interned, avoiding repeated string hashing.
-    /// Re-checks `AtomTable::find` whenever `atoms.live_len()` or `gc_count` changes.
+    /// Re-checks `AtomTable::find` when the live count, reclaim count or `gc_count` changes.
     pub(super) fn prepare_stack_trace_atom(
         &mut self,
         atoms: &AtomTable,
         gc_count: u64,
     ) -> Option<Atom> {
         let live = atoms.live_len();
-        if self.prepare_atoms_len != live || self.prepare_gc != gc_count {
+        let reclaims = atoms.reclaims();
+        if self.prepare_atoms_len != live
+            || self.prepare_gc != gc_count
+            || self.prepare_reclaims != reclaims
+        {
             self.prepare_atom = atoms.find("prepareStackTrace");
             self.prepare_atoms_len = live;
             self.prepare_gc = gc_count;
+            self.prepare_reclaims = reclaims;
         }
         self.prepare_atom
     }
@@ -399,5 +406,19 @@ mod tests {
         assert_eq!(tables.tables.len(), MAX_TABLES);
         tables.drop_unused();
         assert_eq!(tables.tables.len(), 1);
+    }
+
+    #[test]
+    fn prepare_stack_trace_atom_survives_a_reclaim_and_new_name() {
+        let mut atoms = crate::atom::AtomTable::with_known_names();
+        let gc = 0;
+        let probe = atoms.intern("__ks_prepare_probe");
+        let mut tables = SourceTables::default();
+        assert!(tables.prepare_stack_trace_atom(&atoms, gc).is_none());
+        let mut live = vec![true; atoms.len()];
+        live[probe.0 as usize] = false;
+        assert!(atoms.reclaim(&live) > 0);
+        let found = atoms.intern("prepareStackTrace");
+        assert_eq!(tables.prepare_stack_trace_atom(&atoms, gc), Some(found));
     }
 }

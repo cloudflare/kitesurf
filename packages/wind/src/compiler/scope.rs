@@ -14,7 +14,7 @@ use crate::compiler::bytecode::UpvalueDesc;
 use crate::compiler::emit::FuncCtx;
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
-use crate::parser::ast::visit::{AstVisitor, walk_stmt};
+use crate::parser::ast::visit::AstVisitor;
 use crate::parser::ast::*;
 
 mod early_reads;
@@ -134,7 +134,6 @@ impl ScopeFrame {
             cache: None,
         }
     }
-
     pub(crate) fn reset_for_reuse(&mut self, start_reg: u8, wide_start: u16) {
         self.bindings.clear();
         self.atoms.clear();
@@ -187,6 +186,15 @@ impl ScopeFrame {
         self.ids = Some(ids);
     }
 
+    fn find_binding_mut(&mut self, atom: Atom) -> Option<&mut Binding> {
+        let slot = if let Some(index) = &self.index {
+            *index.get(&atom)? as usize
+        } else {
+            self.bindings.iter().position(|b| b.atom == atom)?
+        };
+        self.bindings.get_mut(slot)
+    }
+
     pub(crate) fn update_param_slot(
         &mut self,
         atom: Atom,
@@ -197,7 +205,7 @@ impl ScopeFrame {
         if self.atom_mask & (1u64 << (atom.0 & 63)) == 0 {
             return false;
         }
-        let Some(binding) = self.bindings.iter_mut().find(|b| b.atom == atom) else {
+        let Some(binding) = self.find_binding_mut(atom) else {
             return false;
         };
         binding.reg = reg;
@@ -211,7 +219,7 @@ impl ScopeFrame {
         if self.atom_mask & (1u64 << (atom.0 & 63)) == 0 {
             return false;
         }
-        let Some(binding) = self.bindings.iter_mut().find(|b| b.atom == atom) else {
+        let Some(binding) = self.find_binding_mut(atom) else {
             return false;
         };
         binding.reg = reg;
@@ -283,9 +291,53 @@ pub(crate) struct AnnexBWrite {
     pub source_wide: Option<u16>,
 }
 
+enum NameItem {
+    Pat(PatId),
+    Name(Atom, Span),
+}
+
 /// Collects identifier names bound by a pattern.
 pub(crate) fn pattern_names(arena: &AstArena, pat: PatId, out: &mut NameList) {
-    crate::parser::decl_scope::collect_pat_names(arena, pat, None, out);
+    if pat.is_none() {
+        return;
+    }
+    let mut pending: SmallVec<[NameItem; 8]> = SmallVec::new();
+    pending.push(NameItem::Pat(pat));
+    while let Some(item) = pending.pop() {
+        let id = match item {
+            NameItem::Name(atom, span) => {
+                out.push((atom, span));
+                continue;
+            }
+            NameItem::Pat(id) => id,
+        };
+        if id.is_none() {
+            continue;
+        }
+        let node = arena.pat(id);
+        match &node.kind {
+            PatKind::Ident(atom) => out.push((*atom, node.span)),
+            PatKind::Array { elems } => {
+                for &elem in arena.pat_items(*elems).iter().rev() {
+                    pending.push(NameItem::Pat(elem));
+                }
+            }
+            PatKind::Object { props } => {
+                for prop in arena.pat_props(*props).iter().rev() {
+                    match prop {
+                        PatProp::KeyValue { value, .. } => pending.push(NameItem::Pat(*value)),
+                        PatProp::Shorthand { name, .. } => {
+                            pending.push(NameItem::Name(*name, node.span));
+                        }
+                        PatProp::Rest(rest) => pending.push(NameItem::Pat(*rest)),
+                    }
+                }
+            }
+            PatKind::Default { pat: inner, .. } | PatKind::Rest(inner) => {
+                pending.push(NameItem::Pat(*inner));
+            }
+        }
+    }
 }
 
 fn push_lex(out: &mut LexDecls, atom: Atom, kind: BindingKind, init_pos: u32) {
@@ -324,12 +376,12 @@ struct DirectDecl {
 #[optimize(size)]
 fn scan_direct_decls(
     arena: &AstArena,
-    stmts: &[StmtId],
+    stmts: impl IntoIterator<Item = StmtId>,
     include_functions: bool,
     mut visit: impl FnMut(DirectDecl),
 ) {
     let mut names = NameList::new();
-    for &stmt_id in stmts {
+    for stmt_id in stmts {
         if stmt_id.is_none() {
             continue;
         }
@@ -389,7 +441,7 @@ fn scan_direct_decls(
 /// Collects direct block-level lexical declarations.
 pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexDecls {
     let mut out = LexDecls::new();
-    scan_direct_decls(arena, stmts, true, |decl| {
+    scan_direct_decls(arena, stmts.iter().copied(), true, |decl| {
         push_lex(&mut out, decl.atom, decl.kind, decl.init_pos);
     });
     out
@@ -397,121 +449,267 @@ pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexD
 
 type BlockerList = SmallVec<[(Atom, StmtId); 8]>;
 
-struct AnnexBWalker<'a> {
+enum AnnexTask {
+    Stmt(StmtId),
+    StmtList { range: Range, index: u32 },
+    SwitchList { cases: Range, case: u32 },
+    RootList { index: u32 },
+    FunctionDecl(FnId, bool, bool),
+    IfBranch(StmtId),
+    CatchBody { param: PatId, body: StmtId },
+    TruncateAncestors(usize),
+    PopBlocker,
+}
+
+const _: () = assert!(core::mem::size_of::<AnnexTask>() <= 16);
+
+struct AnnexBWalker<'a, 'b> {
     arena: &'a AstArena,
     sloppy: bool,
     out: &'a mut SmallVec<[(Atom, BindingKind); 8]>,
     ancestors: SmallVec<[Atom; 8]>,
     /// Direct declarations of each enclosing statement list, outermost first.
     blockers: SmallVec<[BlockerList; 2]>,
+    tasks: SmallVec<[AnnexTask; 8]>,
+    root: &'b [StmtId],
 }
 
-impl AstVisitor for AnnexBWalker<'_> {
+impl<'a, 'b> AstVisitor for AnnexBWalker<'a, 'b> {
     fn visit_expr(&mut self, _: &AstArena, _: ExprId) {}
     fn visit_function(&mut self, _: &AstArena, _: FnId) {}
     fn visit_class(&mut self, _: &AstArena, _: ClassId) {}
 
+    fn visit_stmt(&mut self, _: &AstArena, stmt_id: StmtId) {
+        if stmt_id.is_none() {
+            return;
+        }
+        self.tasks.push(AnnexTask::Stmt(stmt_id));
+        self.drain();
+    }
+}
+
+impl<'a, 'b> AnnexBWalker<'a, 'b> {
+    fn drain(&mut self) {
+        while let Some(task) = self.tasks.pop() {
+            self.step(task);
+        }
+    }
+
     #[optimize(size)]
-    fn visit_stmt(&mut self, arena: &AstArena, stmt_id: StmtId) {
+    fn step(&mut self, task: AnnexTask) {
+        let arena = self.arena;
+        match task {
+            AnnexTask::Stmt(id) => self.step_stmt(arena, id),
+            AnnexTask::StmtList { range, index } => self.step_list(arena, range, index),
+            AnnexTask::SwitchList { cases, case } => {
+                self.step_switch_list(arena, cases, case);
+            }
+            AnnexTask::RootList { index } => self.step_root_list(index),
+            AnnexTask::FunctionDecl(func, root, direct) => {
+                self.function_decl(func, root, direct);
+            }
+            AnnexTask::IfBranch(stmt_id) => {
+                if stmt_id.is_none() {
+                    return;
+                }
+                if let StmtKind::FunctionDecl { func } = arena.stmt(stmt_id).kind {
+                    if self.sloppy {
+                        self.function_decl(func, false, false);
+                    }
+                } else {
+                    self.tasks.push(AnnexTask::Stmt(stmt_id));
+                }
+            }
+            AnnexTask::CatchBody { param, body } => {
+                let base = self.ancestors.len();
+                if self.sloppy
+                    && !param.is_none()
+                    && !matches!(arena.pat(param).kind, PatKind::Ident(_))
+                {
+                    let mut names = NameList::new();
+                    pattern_names(arena, param, &mut names);
+                    for &(atom, _) in &names {
+                        self.ancestors.push(atom);
+                    }
+                }
+                self.tasks.push(AnnexTask::TruncateAncestors(base));
+                self.tasks.push(AnnexTask::Stmt(body));
+            }
+            AnnexTask::TruncateAncestors(base) => self.ancestors.truncate(base),
+            AnnexTask::PopBlocker => {
+                self.blockers.pop();
+            }
+        }
+    }
+
+    #[optimize(size)]
+    fn step_stmt(&mut self, arena: &'a AstArena, stmt_id: StmtId) {
         if stmt_id.is_none() {
             return;
         }
         match &arena.stmt(stmt_id).kind {
-            StmtKind::Block { body } => {
-                let stmts = arena.stmt_items(*body);
-                self.walk_list(stmts, false);
-            }
+            StmtKind::Block { body } => self.push_list(*body),
             StmtKind::VarDecl {
                 kind: VarKind::Var,
                 decls,
             } => self.head_names(VarKind::Var, *decls),
-            StmtKind::If { .. } => self.walk_if(stmt_id),
+            StmtKind::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                if !alternate.is_none() {
+                    self.tasks.push(AnnexTask::IfBranch(*alternate));
+                }
+                self.tasks.push(AnnexTask::IfBranch(*consequent));
+            }
             StmtKind::For { init, body, .. } => {
                 let base = self.ancestors.len();
                 if let ForInit::Var(kind, decls) = init {
                     self.head_names(*kind, *decls);
                 }
-                self.visit_stmt(arena, *body);
-                self.ancestors.truncate(base);
+                self.tasks.push(AnnexTask::TruncateAncestors(base));
+                self.tasks.push(AnnexTask::Stmt(*body));
             }
             StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
                 let base = self.ancestors.len();
                 if let ForHead::Var(kind, decls) = left {
                     self.head_names(*kind, *decls);
                 }
-                self.visit_stmt(arena, *body);
-                self.ancestors.truncate(base);
+                self.tasks.push(AnnexTask::TruncateAncestors(base));
+                self.tasks.push(AnnexTask::Stmt(*body));
             }
-            StmtKind::Labeled { body, .. } => {
-                let mut cur = *body;
+            StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
+                self.tasks.push(AnnexTask::Stmt(*body));
+            }
+            StmtKind::With { body, .. } => self.tasks.push(AnnexTask::Stmt(*body)),
+            StmtKind::Labeled { .. } => {
+                let mut cur = stmt_id;
                 while let StmtKind::Labeled { body, .. } = arena.stmt(cur).kind {
                     cur = body;
                 }
                 if !matches!(arena.stmt(cur).kind, StmtKind::FunctionDecl { .. }) {
-                    self.visit_stmt(arena, cur);
+                    self.tasks.push(AnnexTask::Stmt(cur));
                 }
             }
-            StmtKind::Switch { cases, .. } => {
-                let case_list: SmallVec<[StmtId; 8]> = arena
-                    .cases(*cases)
-                    .iter()
-                    .flat_map(|case| arena.stmt_items(case.consequent).iter().copied())
-                    .collect();
-                self.walk_list(&case_list, false);
-            }
+            StmtKind::Switch { cases, .. } => self.push_switch_list(*cases),
             StmtKind::Try {
                 block,
                 handler,
                 finalizer,
             } => {
-                self.visit_stmt(arena, *block);
+                self.tasks.push(AnnexTask::Stmt(*finalizer));
                 if let Some(clause) = handler {
-                    let base = self.ancestors.len();
-                    if self.sloppy
-                        && !clause.param.is_none()
-                        && !matches!(arena.pat(clause.param).kind, PatKind::Ident(_))
-                    {
-                        let mut names = NameList::new();
-                        pattern_names(arena, clause.param, &mut names);
-                        for &(atom, _) in &names {
-                            self.ancestors.push(atom);
-                        }
-                    }
-                    self.visit_stmt(arena, clause.body);
-                    self.ancestors.truncate(base);
+                    self.tasks.push(AnnexTask::CatchBody {
+                        param: clause.param,
+                        body: clause.body,
+                    });
                 }
-                self.visit_stmt(arena, *finalizer);
+                self.tasks.push(AnnexTask::Stmt(*block));
             }
-            _ => walk_stmt(self, arena, stmt_id),
+            _ => {}
         }
     }
-}
 
-impl AnnexBWalker<'_> {
-    fn walk_list(&mut self, stmts: &[StmtId], root: bool) {
+    fn step_list(&mut self, arena: &'a AstArena, range: Range, index: u32) {
+        let stmts = arena.stmt_items(range);
+        let Some(&stmt_id) = stmts.get(index as usize) else {
+            return;
+        };
+        if (index as usize) + 1 < stmts.len() {
+            self.tasks.push(AnnexTask::StmtList {
+                range,
+                index: index + 1,
+            });
+        }
+        if stmt_id.is_none() {
+            return;
+        }
+        if let StmtKind::FunctionDecl { func } = arena.stmt(stmt_id).kind {
+            if self.sloppy {
+                self.tasks.push(AnnexTask::FunctionDecl(func, false, true));
+            }
+            return;
+        }
+        self.tasks.push(AnnexTask::Stmt(stmt_id));
+    }
+
+    fn step_root_list(&mut self, index: u32) {
+        let stmts = self.root;
+        let Some(&stmt_id) = stmts.get(index as usize) else {
+            return;
+        };
+        if (index as usize) + 1 < stmts.len() {
+            self.tasks.push(AnnexTask::RootList { index: index + 1 });
+        }
+        if stmt_id.is_none() {
+            return;
+        }
+        if let StmtKind::FunctionDecl { func } = self.arena.stmt(stmt_id).kind {
+            self.tasks.push(AnnexTask::FunctionDecl(func, true, true));
+            return;
+        }
+        self.tasks.push(AnnexTask::Stmt(stmt_id));
+    }
+
+    fn step_switch_list(&mut self, arena: &'a AstArena, cases: Range, case: u32) {
+        let list = arena.cases(cases);
+        let Some(case_ast) = list.get(case as usize) else {
+            return;
+        };
+        if (case as usize) + 1 < list.len() {
+            self.tasks.push(AnnexTask::SwitchList {
+                cases,
+                case: case + 1,
+            });
+        }
+        if case_ast.consequent.len != 0 {
+            self.tasks.push(AnnexTask::StmtList {
+                range: case_ast.consequent,
+                index: 0,
+            });
+        }
+    }
+
+    fn push_blocker(&mut self, stmts: impl IntoIterator<Item = StmtId>, functions: bool) {
+        if !self.sloppy {
+            return;
+        }
         let arena = self.arena;
-        if self.sloppy {
-            self.blockers.push(SmallVec::new());
-            if let Some(list) = self.blockers.last_mut() {
-                scan_direct_decls(arena, stmts, !root, |decl| {
-                    list.push((decl.atom, decl.stmt));
-                });
-            }
+        self.blockers.push(SmallVec::new());
+        if let Some(list) = self.blockers.last_mut() {
+            scan_direct_decls(arena, stmts, functions, |decl| {
+                list.push((decl.atom, decl.stmt));
+            });
         }
-        for &stmt_id in stmts {
-            if stmt_id.is_none() {
-                continue;
-            }
-            if let StmtKind::FunctionDecl { func } = arena.stmt(stmt_id).kind {
-                if root || self.sloppy {
-                    self.function_decl(func, root, true);
-                }
-                continue;
-            }
-            self.visit_stmt(arena, stmt_id);
+        self.tasks.push(AnnexTask::PopBlocker);
+    }
+
+    fn push_list(&mut self, range: Range) {
+        let arena = self.arena;
+        self.push_blocker(arena.stmt_items(range).iter().copied(), true);
+        if range.len != 0 {
+            self.tasks.push(AnnexTask::StmtList { range, index: 0 });
         }
-        if self.sloppy {
-            self.blockers.pop();
+    }
+
+    fn push_switch_list(&mut self, cases: Range) {
+        let arena = self.arena;
+        let stmts = arena
+            .cases(cases)
+            .iter()
+            .flat_map(|case| arena.stmt_items(case.consequent).iter().copied());
+        self.push_blocker(stmts, true);
+        if cases.len != 0 {
+            self.tasks.push(AnnexTask::SwitchList { cases, case: 0 });
+        }
+    }
+
+    fn start_root(&mut self) {
+        let stmts = self.root;
+        self.push_blocker(stmts.iter().copied(), false);
+        if !stmts.is_empty() {
+            self.tasks.push(AnnexTask::RootList { index: 0 });
         }
     }
 
@@ -561,44 +759,6 @@ impl AnnexBWalker<'_> {
         self.out.push((atom, BindingKind::Var));
     }
 
-    fn walk_if(&mut self, mut id: StmtId) {
-        let arena = self.arena;
-        loop {
-            let StmtKind::If {
-                consequent,
-                alternate,
-                ..
-            } = arena.stmt(id).kind
-            else {
-                return;
-            };
-            self.walk_if_branch(consequent);
-            if alternate.is_none() {
-                return;
-            }
-            if matches!(arena.stmt(alternate).kind, StmtKind::If { .. }) {
-                id = alternate;
-            } else {
-                self.walk_if_branch(alternate);
-                return;
-            }
-        }
-    }
-
-    fn walk_if_branch(&mut self, stmt_id: StmtId) {
-        if stmt_id.is_none() {
-            return;
-        }
-        let arena = self.arena;
-        if let StmtKind::FunctionDecl { func } = arena.stmt(stmt_id).kind {
-            if self.sloppy {
-                self.function_decl(func, false, false);
-            }
-        } else {
-            self.visit_stmt(arena, stmt_id);
-        }
-    }
-
     #[optimize(size)]
     fn head_names(&mut self, kind: VarKind, decls: Range) {
         if kind != VarKind::Var && !self.sloppy {
@@ -625,15 +785,44 @@ pub(crate) fn collect_function_vars(
     sloppy: bool,
 ) -> SmallVec<[(Atom, BindingKind); 8]> {
     let mut out = SmallVec::new();
+    if !list_needs_annex_b(arena, stmts) {
+        return out;
+    }
     let mut walker = AnnexBWalker {
         arena,
         sloppy,
         out: &mut out,
         ancestors: SmallVec::new(),
         blockers: SmallVec::new(),
+        tasks: SmallVec::new(),
+        root: stmts,
     };
-    walker.walk_list(stmts, true);
+    walker.start_root();
+    walker.drain();
+    drop(walker);
     out
+}
+
+/// Cheaply rules out statement lists the Annex B walker cannot change.
+fn list_needs_annex_b(arena: &AstArena, stmts: &[StmtId]) -> bool {
+    stmts.iter().any(|&stmt| {
+        !stmt.is_none()
+            && !matches!(
+                &arena.stmt(stmt).kind,
+                StmtKind::Empty
+                    | StmtKind::Break { .. }
+                    | StmtKind::Continue { .. }
+                    | StmtKind::Debugger
+                    | StmtKind::Expr { .. }
+                    | StmtKind::Throw { .. }
+                    | StmtKind::Return { .. }
+                    | StmtKind::ClassDecl { .. }
+                    | StmtKind::VarDecl {
+                        kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                        ..
+                    }
+            )
+    })
 }
 
 /// Finds `atom` in the innermost owned scope frame of `ctx`.

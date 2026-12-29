@@ -346,41 +346,45 @@ pub(super) fn record_match_id(vm: &mut Vm, rx_id: Oid, input: Sid, matched: &Reg
 }
 
 pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
-    let id = this.as_object().ok_or_else(|| type_err(BAD))?;
-    let Some(proto) = vm.intrinsics.regexp_proto else {
-        return Err(type_err(BAD));
-    };
-    if vm.heap.kind_of(id) != ObjectKind::RegExp || vm.heap.proto_of(id) != Some(proto) {
-        return Err(type_err(BAD));
-    }
-    let pattern = arg(args, 0);
-    let flags_arg = arg(args, 1);
-    let (source, bits) = match regexp_id(vm, pattern) {
-        Some(pattern_id) => {
-            if !flags_arg.is_undefined() {
-                return Err(type_err("RegExp.prototype.compile flags must be undefined"));
+    with_roots(vm, |vm| {
+        let id = this.as_object().ok_or_else(|| type_err(BAD))?;
+        let Some(proto) = vm.intrinsics.regexp_proto else {
+            return Err(type_err(BAD));
+        };
+        if vm.heap.kind_of(id) != ObjectKind::RegExp || vm.heap.proto_of(id) != Some(proto) {
+            return Err(type_err(BAD));
+        }
+        let pattern = arg(args, 0);
+        let flags_arg = arg(args, 1);
+        let (source, bits) = match regexp_id(vm, pattern) {
+            Some(pattern_id) => {
+                if !flags_arg.is_undefined() {
+                    return Err(type_err("RegExp.prototype.compile flags must be undefined"));
+                }
+                let (_, data, flags) = regexp_data(vm, V::from_object(pattern_id))?;
+                vm.root_temp(sv(data.source));
+                (data.source, flags)
             }
-            let (_, data, flags) = regexp_data(vm, V::from_object(pattern_id))?;
-            (data.source, flags)
-        }
-        None => {
-            let source = if pattern.is_undefined() {
-                Sid::EMPTY
-            } else {
-                to_str(vm, host, pattern)?
-            };
-            let bits = if flags_arg.is_undefined() {
-                Flags(0)
-            } else {
-                parse_flags(vm, host, flags_arg)?
-            };
-            (source, bits)
-        }
-    };
-    let compiled = compiled_for(vm, source, bits)?;
-    let mut header = vm.heap.header(id);
-    header.set_regexp(source, bits.0, compiled);
-    vm.heap.set_header(id, &header);
-    set_last_index(vm, host, this, V0)?;
-    Ok(this)
+            None => {
+                let source = if pattern.is_undefined() {
+                    Sid::EMPTY
+                } else {
+                    to_str(vm, host, pattern)?
+                };
+                vm.root_temp(sv(source));
+                let bits = if flags_arg.is_undefined() {
+                    Flags(0)
+                } else {
+                    parse_flags(vm, host, flags_arg)?
+                };
+                (source, bits)
+            }
+        };
+        let compiled = compiled_for(vm, source, bits)?;
+        let mut header = vm.heap.header(id);
+        header.set_regexp(source, bits.0, compiled);
+        vm.heap.set_header(id, &header);
+        set_last_index(vm, host, this, V0)?;
+        Ok(this)
+    })
 }

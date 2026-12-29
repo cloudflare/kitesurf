@@ -101,7 +101,11 @@ scripts.all("/corp-script.js", (c) => {
   const policy = c.req.query("policy");
   const headers: Record<string, string> = { "content-type": JS };
   if (policy !== undefined) headers["cross-origin-resource-policy"] = policy;
-  return c.body("globalThis.__ks_corp_ran = (globalThis.__ks_corp_ran || 0) + 1;", 200, headers);
+  return c.body(
+    "globalThis.__test_corp_ran = (globalThis.__test_corp_ran || 0) + 1;",
+    200,
+    headers,
+  );
 });
 
 scripts.all("/corp-script-page.html", (c) => {

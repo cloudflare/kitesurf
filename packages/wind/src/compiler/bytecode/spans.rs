@@ -533,11 +533,13 @@ impl SpanReader<'_> {
             MANY_WORDS => self.read_number()?,
             fewer => fewer + 1,
         };
-        self.length = self.read_number()? as u32;
+        let count = usize::try_from(count).ok()?;
+        let length = u32::try_from(self.read_number()?).ok()?;
+        self.length = length;
         self.start = self.start.wrapping_add(unzigzag((head >> 2) as u32));
         self.first = self.end;
-        self.end += count as usize;
-        Some(count as usize)
+        self.end = self.end.checked_add(count)?;
+        Some(count)
     }
 
     /// Like `step`, but refuses a run that is empty or longer than `max`.
@@ -551,7 +553,7 @@ impl SpanReader<'_> {
             return None;
         }
         let count = count as usize;
-        self.length = self.read_number()? as u32;
+        self.length = u32::try_from(self.read_number()?).ok()?;
         self.start = self.start.wrapping_add(unzigzag((head >> 2) as u32));
         self.first = self.end;
         self.end = self.end.checked_add(count)?;

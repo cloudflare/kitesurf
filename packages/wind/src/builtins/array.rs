@@ -32,9 +32,9 @@ use super::array_ops;
 use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
 use super::object::{define_accessor, define_data};
 use super::{
-    FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_dense_values,
-    alloc_proto, arg, array_len, charge_dense_growth, ctor, ensure_elements, err, fresh_object,
-    grow_dense_values, make_array_owned, to_bool, to_num, with_roots,
+    FALSE, Host, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_dense_values, alloc_proto, arg, array_len,
+    charge_dense_growth, ctor, ensure_elements, err, fresh_object, grow_dense_values,
+    make_array_owned, to_bool, to_num, with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::{
@@ -56,8 +56,8 @@ pub(crate) use generic::{
 };
 use generic::{
     array_length_writable, charged_dense, charged_dense_range, create_data_property_or_throw,
-    define_values, delete_at, dense_mutable, index_atom, is_callable, proto_range_clear, put_at,
-    shiftable, species_create, to_object,
+    delete_at, dense_mutable, index_atom, is_callable, proto_range_clear, put_at, shiftable,
+    species_create, to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
@@ -830,6 +830,7 @@ pub(super) fn array_reverse(
         let mut lower = 0u64;
         let middle = len / 2;
         while lower < middle {
+            let iter_roots = vm.heap.roots.len();
             let upper = len - 1 - lower;
             let low = present_at(vm, host, this, lower)?;
             if let Some(value) = low {
@@ -849,6 +850,7 @@ pub(super) fn array_reverse(
             } else if high.is_some() {
                 delete_at(vm, host, this, upper)?;
             }
+            vm.heap.roots.truncate(iter_roots);
             lower += 1;
         }
         Ok(this)

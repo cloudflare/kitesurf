@@ -9,11 +9,16 @@ use eval_host::{EvalHost, eval_hooks};
 
 use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_into_heap;
-use crate::builtins::promise::module_url_resolver;
+use crate::builtins::object::define_data;
+use crate::builtins::promise::{
+    module_url_resolver, new_rejected_promise_deferred, new_resolved_promise,
+    report_deferred_rejection,
+};
 use crate::builtins::sval;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
 use crate::host::{HostHandle, HostHooks};
+use crate::shape::PropertyFlags;
 pub use crate::module::graph::ModuleId;
 use crate::module::graph::{
     BindingName, EvaluationError, ModuleGraph, ModuleKey, ModuleLoader, ModuleRequest,
@@ -21,8 +26,8 @@ use crate::module::graph::{
 };
 use crate::module::host_namespace::{prepare_namespace, register_live_exports};
 use crate::module::namespace::{
-    build_deferred_namespace, build_namespace, collect_export_names, defer_helper_atom, dns_atom,
-    mangle_atom, ns_atom, run_chunk,
+    build_deferred_namespace, build_namespace, collect_export_names, dns_atom, mangle_atom,
+    ns_atom, run_chunk,
 };
 use crate::compiler::{compile_linked_module, module_root_bindings};
 use crate::parser::ast::Program;
@@ -30,21 +35,67 @@ use crate::parser::parse_module_with_proposals;
 use crate::realm::{Intrinsics, Realm};
 use crate::value::{ChunkId, Value};
 use crate::SmallMap;
-use crate::vm::{Vm, get_property, set_property};
+use crate::vm::{Vm, get_property};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 type Res<T> = Result<T, JsError>;
 
-const HOST_STRIDE: u32 = 1 << 16;
+pub(super) const HOST_STRIDE: u32 = 1 << 16;
 /// Keeps these handles apart from the ones of the embedder, which it counts up from zero.
-const HOST_HANDLE_BIT: u32 = 1 << 31;
+pub(super) const HOST_HANDLE_BIT: u32 = 1 << 31;
+pub(super) const HOST_RANGES: u32 = HOST_HANDLE_BIT / HOST_STRIDE;
 const SYNC_MICROTASK_STEPS: usize = 4096;
-static NEXT_HOST_BASE: AtomicU32 = AtomicU32::new(1);
-fn next_host_base() -> u32 {
-    NEXT_HOST_BASE
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_mul(HOST_STRIDE)
-        | HOST_HANDLE_BIT
+static NEXT_MODULE_SEED: AtomicU32 = AtomicU32::new(1);
+fn next_module_seed() -> u32 {
+    loop {
+        let current = NEXT_MODULE_SEED.load(Ordering::Relaxed);
+        let next = if current == u32::MAX { 1 } else { current + 1 };
+        if NEXT_MODULE_SEED
+            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return current;
+        }
+    }
+}
+
+pub(super) struct HostPool {
+    pub(super) free: Vec<u32>,
+    pub(super) next: u32,
+}
+impl HostPool {
+    pub(super) fn alloc(&mut self) -> Option<u32> {
+        let slot = self.next;
+        if slot < HOST_RANGES {
+            self.next = slot + 1;
+            return Some(slot);
+        }
+        self.free.pop()
+    }
+}
+/// Tracks which handle ranges live runtimes own, so ranges never overlap and are reused.
+pub(super) static HOST_POOL: Mutex<HostPool> = Mutex::new(HostPool {
+    free: Vec::new(),
+    next: 0,
+});
+
+fn alloc_host_base() -> Res<u32> {
+    let mut pool = HOST_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = pool
+        .alloc()
+        .ok_or_else(|| internal("module host range pool exhausted"))?;
+    Ok((slot * HOST_STRIDE) | HOST_HANDLE_BIT)
+}
+
+fn free_host_base(base: u32) {
+    let slot = (base & !HOST_HANDLE_BIT) / HOST_STRIDE;
+    let mut pool = HOST_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.free.push(slot);
+}
+
+pub(super) fn deferred_helper_id(helpers: &[ModuleId], base: u32, raw: u32) -> Option<ModuleId> {
+    helpers.get(raw.checked_sub(base)? as usize).copied()
 }
 
 fn err(kind: ErrorKind, message: &str) -> JsError {
@@ -98,7 +149,7 @@ enum PreparedKind {
 }
 
 struct PreparedSource {
-    program: Program,
+    program: Option<Program>,
     source: String,
 }
 
@@ -107,46 +158,46 @@ pub enum ImportProgress {
     Waiting(Vec<Value>),
 }
 
+#[derive(Default)]
 pub struct ModuleRuntime {
     graph: ModuleGraph,
     prepared: Prepared,
     modules: Modules,
     namespaces: SmallMap<ModuleId, Value>,
     deferred_namespaces: SmallMap<ModuleId, Value>,
-    deferred_helpers: Vec<ModuleId>,
-    host_base: u32,
+    pub(super) deferred_helpers: Vec<ModuleId>,
+    // 0 until the first deferred helper, then a HOST_HANDLE_BIT base.
+    pub(super) host_base: u32,
     seed: u32,
     pending_async: Vec<(ModuleId, Value)>,
 }
 
-impl Default for ModuleRuntime {
-    fn default() -> Self {
-        Self {
-            graph: ModuleGraph::default(),
-            prepared: Prepared::default(),
-            modules: Modules::default(),
-            namespaces: SmallMap::default(),
-            deferred_namespaces: SmallMap::default(),
-            deferred_helpers: Vec::new(),
-            host_base: next_host_base(),
-            seed: 0,
-            pending_async: Vec::new(),
+impl Drop for ModuleRuntime {
+    fn drop(&mut self) {
+        if self.host_base != 0 {
+            free_host_base(self.host_base);
         }
     }
 }
 
+/// Keeps the names that live bindings and export resolution hold as atoms.
+fn record_module_atoms(vm: &mut Vm, info: &ModuleStaticInfo) {
+    for &(_, _, atom) in &info.imports {
+        vm.module_atoms.push(atom);
+    }
+    for &(_, atom) in &info.local_exports {
+        vm.module_atoms.push(atom);
+    }
+}
 fn default_module_info(vm: &mut Vm) -> ModuleStaticInfo {
     let atom = vm.atoms.intern("*default*");
     let mut info = ModuleStaticInfo::default();
     info.local_exports.push(("default".to_owned(), atom));
     info
 }
-fn set_prop(vm: &mut Vm, object: Value, atom: Atom, value: Value) -> Res<()> {
-    set_property(vm, &mut crate::DefaultHost, object, atom, value, false).map(|_| ())
-}
-
 fn import_meta_atom(vm: &mut Vm, seed: u32, id: ModuleId) -> Atom {
-    vm.atoms.intern(&format!("$ksi${seed}${}", id.0))
+    let name = format!("\0ksi${seed}${}", id.0);
+    crate::module::namespace::intern_module_slot_atom(vm, &name)
 }
 
 /// Resolves each root binding to its mangled global name and lists the slots to declare.
@@ -237,7 +288,7 @@ fn prepare_module(
                 info,
                 PreparedModule {
                     kind: PreparedKind::Source(PreparedSource {
-                        program,
+                        program: Some(program),
                         source: text,
                     }),
                 },
@@ -277,6 +328,7 @@ impl ModuleLoader for GraphLoader<'_, '_> {
             None => &mut crate::DefaultHost,
         };
         let (info, prepared) = prepare_module(self.vm, self.intrinsics, mod_type, source, host)?;
+        record_module_atoms(self.vm, &info);
         self.prepared
             .insert((url.to_owned(), mod_type.map(str::to_owned)), prepared);
         Ok(info)
@@ -297,48 +349,35 @@ pub fn take_thrown_value(vm: &mut Vm, error: &JsError) -> Option<Value> {
 }
 
 pub fn error_value(vm: &mut Vm, error: &JsError) -> Value {
-    let name = match error.kind {
-        ErrorKind::SyntaxError => "SyntaxError",
-        ErrorKind::TypeError => "TypeError",
-        ErrorKind::ReferenceError => "ReferenceError",
-        ErrorKind::RangeError => "RangeError",
-        _ => "Error",
-    };
-    let atom = vm.atoms.intern(name);
-    let message = sval(vm, &error.message);
-    vm.heap.keep_alive_until_job_end(message);
-    let Some(ctor) = vm.global_binding(atom).map(|binding| binding.value) else {
-        return message;
-    };
-    let value = vm
-        .call_value(ctor, Value::UNDEFINED, &[message], &mut crate::DefaultHost)
-        .unwrap_or(message);
+    let value = crate::vm::caught_value(vm, error);
     vm.heap.keep_alive_until_job_end(value);
     value
 }
 
-fn promise_from_value(vm: &mut Vm, value: Value, fulfilled: bool) -> Res<Value> {
-    let atom = vm.atoms.intern("Promise");
-    let promise = vm
-        .global_binding(atom)
-        .ok_or_else(|| internal("Promise constructor is missing"))?
-        .value;
-    let name = if fulfilled { "resolve" } else { "reject" };
-    let method_atom = vm.atoms.intern(name);
-    let method = get_property(vm, &mut crate::DefaultHost, promise, method_atom)?;
-    let result = vm.call_value(method, promise, &[value], &mut crate::DefaultHost)?;
+fn promise_from_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    fulfilled: bool,
+) -> Value {
+    let id = if fulfilled {
+        new_resolved_promise(vm, host, value)
+    } else {
+        let id = new_rejected_promise_deferred(vm, value);
+        report_deferred_rejection(vm, host, id);
+        id
+    };
+    let result = Value::from_object(id);
     vm.heap.keep_alive_until_job_end(result);
-    Ok(result)
+    result
 }
 
-fn settle_import(vm: &mut Vm, outcome: Res<Value>) -> Res<Value> {
+fn settle_import(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, outcome: Res<Value>) -> Value {
     match outcome {
-        Ok(namespace) => promise_from_value(vm, namespace, true),
+        Ok(namespace) => promise_from_value(vm, host, namespace, true),
         Err(error) => {
-            let reason = vm
-                .take_thrown_value(&error)
-                .unwrap_or_else(|| error_value(vm, &error));
-            promise_from_value(vm, reason, false)
+            let reason = error_value(vm, &error);
+            promise_from_value(vm, host, reason, false)
         }
     }
 }
@@ -471,7 +510,7 @@ impl ModuleRuntime {
                 Ok(_) => {}
             }
         }
-        self.ensure_seed(vm);
+        self.ensure_seed();
         let seed = self.seed;
         let id = match self.graph.lookup_module(url, module_type) {
             Some(id) => id,
@@ -484,7 +523,8 @@ impl ModuleRuntime {
                     };
                     prepare_module(vm, intrinsics, module_type, source, hooks)?
                 };
-                let id = self.graph.add_module(url, module_type, info);
+                record_module_atoms(vm, &info);
+                let id = self.graph.add_module(url, module_type, info)?;
                 self.prepared
                     .insert((url.to_owned(), module_type.map(str::to_owned)), prepared);
                 id
@@ -560,7 +600,18 @@ impl ModuleRuntime {
                         unroot_promise(vm, promise);
                         settled.push((module, Err(failure)));
                     }
-                    _ => index += 1,
+                    Some((PromiseState::Pending, _)) => index += 1,
+                    None => {
+                        self.pending_async.remove(index);
+                        unroot_promise(vm, promise);
+                        settled.push((
+                            module,
+                            Err(EvaluationError::from(JsError::new(
+                                ErrorKind::InternalError,
+                                "async module did not return a promise",
+                            ))),
+                        ));
+                    }
                 }
             }
             if settled.is_empty() {
@@ -635,16 +686,38 @@ impl ModuleRuntime {
         self.graph.lookup_module(url, mod_type)
     }
 
+    /// Whether any loaded module still holds a parsed AST waiting to be compiled.
+    pub fn has_prepared(&self) -> bool {
+        self.prepared.values().any(|prepared| {
+            matches!(&prepared.kind, PreparedKind::Source(source) if source.program.is_some())
+        })
+    }
+
+    /// Drops the parsed ASTs of prepared modules, keeping the text to parse them again.
+    pub fn release_prepared_programs(&mut self) {
+        for prepared in self.prepared.values_mut() {
+            if let PreparedKind::Source(source) = &mut prepared.kind {
+                source.program = None;
+            }
+        }
+    }
+
     pub fn namespace(&mut self, vm: &mut Vm, id: ModuleId) -> Res<Value> {
         self.namespace_of(vm, id, false)
     }
 
-    fn push_deferred_helper(&mut self, module: ModuleId) -> Res<u32> {
+    pub(super) fn push_deferred_helper(&mut self, module: ModuleId) -> Res<u32> {
         let index = self.deferred_helpers.len();
         if index >= HOST_STRIDE as usize {
             return Err(internal("module host table overflow"));
         }
-        let raw = self.host_base + index as u32;
+        if self.host_base == 0 {
+            self.host_base = alloc_host_base()?;
+        }
+        let raw = self
+            .host_base
+            .checked_add(index as u32)
+            .ok_or_else(|| internal("module host table overflow"))?;
         self.deferred_helpers.push(module);
         Ok(raw)
     }
@@ -662,21 +735,18 @@ impl ModuleRuntime {
         let url = loader.resolve_specifier(&text, referrer_url, mod_type.as_deref())?;
         let outcome =
             self.load_and_evaluate_vm_with_host_typed(vm, None, &url, mod_type.as_deref(), loader);
-        settle_import(vm, outcome)
+        Ok(settle_import(vm, &mut crate::DefaultHost, outcome))
     }
 
-    fn ensure_seed(&mut self, vm: &mut Vm) {
-        if self.seed != 0 {
-            return;
+    #[cfg(test)]
+    pub(crate) fn has_namespace(&self, id: ModuleId) -> bool {
+        self.namespaces.contains_key(&id)
+    }
+
+    fn ensure_seed(&mut self) {
+        if self.seed == 0 {
+            self.seed = next_module_seed();
         }
-        let atom = vm.atoms.intern("$ks_mod_seed");
-        let current = vm
-            .global_binding(atom)
-            .and_then(|binding| binding.value.as_i32())
-            .unwrap_or(0);
-        let next = current.wrapping_add(1).max(1);
-        vm.declare_global(atom, Value::from_i32(next), true);
-        self.seed = next as u32;
     }
 
     fn process_reachable(
@@ -702,12 +772,19 @@ impl ModuleRuntime {
                 .ok_or_else(|| internal("missing prepared module"))?;
             let kind = match prepared.kind {
                 PreparedKind::Source(source) => {
+                    let program = match source.program {
+                        Some(program) => program,
+                        None => parse_module_with_proposals(
+                            &source.source,
+                            &mut vm.atoms,
+                            vm.proposals,
+                        )?,
+                    };
                     let meta = import_meta_atom(vm, seed, id);
-                    let (rename, globals) =
-                        predeclare_source(vm, seed, &self.graph, id, &source.program)?;
+                    let (rename, globals) = predeclare_source(vm, seed, &self.graph, id, &program)?;
                     let first = vm.chunks.mark();
                     let (link, body) = compile_linked_module(
-                        &source.program,
+                        &program,
                         &mut vm.heap,
                         &mut vm.atoms,
                         &mut vm.chunks,
@@ -801,63 +878,91 @@ impl ModuleRuntime {
         Ok(())
     }
 
-    /// Returns a namespace object of a linked module. Building one compiles a script, and most
-    /// modules need none, so it happens when something first asks.
+    /// Returns a namespace object of a linked module, building re-exported namespaces iteratively.
     fn namespace_of(&mut self, vm: &mut Vm, id: ModuleId, deferred: bool) -> Res<Value> {
-        let built = if deferred {
-            &self.deferred_namespaces
-        } else {
-            &self.namespaces
-        };
-        if let Some(&value) = built.get(&id) {
-            return Ok(value);
-        }
-        let seed = self.seed;
-        let kind = self.modules.get(&id).copied();
-        let mut names = Vec::new();
-        let value = match kind.ok_or_else(|| internal("module is not linked"))? {
-            ModuleKind::Namespace(value) => value,
-            _ => {
-                names = collect_export_names(&self.graph, id)?;
-                if deferred {
-                    self.declare_deferred_helper(vm, seed, id)?;
-                    build_deferred_namespace(vm, seed, &self.graph, id, &names)?
-                } else {
-                    build_namespace(vm, seed, &self.graph, id, &names)?
+        let mut work = vec![(id, deferred)];
+        let mut built: FxHashMap<(ModuleId, bool), Value> = FxHashMap::default();
+        let mut entry_value = None;
+        while let Some((cur_id, cur_deferred)) = work.pop() {
+            let existing = if cur_deferred {
+                self.deferred_namespaces
+                    .get(&cur_id)
+                    .or_else(|| built.get(&(cur_id, true)))
+                    .copied()
+            } else {
+                self.namespaces
+                    .get(&cur_id)
+                    .or_else(|| built.get(&(cur_id, false)))
+                    .copied()
+            };
+            if let Some(value) = existing {
+                if cur_id == id && cur_deferred == deferred && entry_value.is_none() {
+                    entry_value = Some(value);
+                }
+                continue;
+            }
+            let seed = self.seed;
+            let kind = self
+                .modules
+                .get(&cur_id)
+                .copied()
+                .ok_or_else(|| internal("module is not linked"))?;
+            let mut names = Vec::new();
+            let value = match kind {
+                ModuleKind::Namespace(value) => value,
+                _ => {
+                    names = collect_export_names(&self.graph, cur_id)?;
+                    if cur_deferred {
+                        let helper = self.create_deferred_helper(vm, cur_id)?;
+                        build_deferred_namespace(vm, seed, &self.graph, cur_id, &names, helper)?
+                    } else {
+                        build_namespace(vm, seed, &self.graph, cur_id, &names)?
+                    }
+                }
+            };
+            built.insert((cur_id, cur_deferred), value);
+            if cur_id == id && cur_deferred == deferred && entry_value.is_none() {
+                entry_value = Some(value);
+            }
+            // An export can be a namespace itself, which the object finds by its hidden slot.
+            for name in names {
+                let resolved = self.graph.resolve_export(cur_id, &name)?;
+                match resolved.map(|resolved| (resolved.module, resolved.binding)) {
+                    Some((module, BindingName::Namespace))
+                        if !self.namespaces.contains_key(&module)
+                            && !built.contains_key(&(module, false)) =>
+                    {
+                        work.push((module, false));
+                    }
+                    Some((module, BindingName::DeferredNamespace))
+                        if !self.deferred_namespaces.contains_key(&module)
+                            && !built.contains_key(&(module, true)) =>
+                    {
+                        work.push((module, true));
+                    }
+                    _ => {}
                 }
             }
-        };
-        let global = if deferred {
-            self.deferred_namespaces.insert(id, value);
-            dns_atom(vm, seed, id)
-        } else {
-            self.namespaces.insert(id, value);
-            ns_atom(vm, seed, id)
-        };
-        vm.declare_global(global, value, true);
-        // An export can be a namespace itself, which the object finds by its global name.
-        for name in names {
-            let resolved = self.graph.resolve_export(id, &name)?;
-            match resolved.map(|resolved| (resolved.module, resolved.binding)) {
-                Some((module, BindingName::Namespace)) => self.namespace_of(vm, module, false)?,
-                Some((module, BindingName::DeferredNamespace)) => {
-                    self.namespace_of(vm, module, true)?
-                }
-                _ => continue,
-            };
         }
-        Ok(value)
+        for ((module, deferred), value) in built {
+            let global = if deferred {
+                self.deferred_namespaces.insert(module, value);
+                dns_atom(vm, self.seed, module)
+            } else {
+                self.namespaces.insert(module, value);
+                ns_atom(vm, self.seed, module)
+            };
+            vm.declare_global(global, value, true);
+        }
+        entry_value.ok_or_else(|| internal("module namespace missing"))
     }
 
-    fn declare_deferred_helper(&mut self, vm: &mut Vm, seed: u32, id: ModuleId) -> Res<()> {
+    fn create_deferred_helper(&mut self, vm: &mut Vm, id: ModuleId) -> Res<Value> {
         let raw = self.push_deferred_helper(id)?;
         let helper = vm.alloc_host_object(HostHandle::new(raw), true);
         vm.heap.keep_alive_until_job_end(helper);
-        let atom = defer_helper_atom(vm, seed, id);
-        vm.declare_global(atom, helper, true);
-        Ok(())
+        Ok(helper)
     }
-
     fn build_import_meta(&mut self, vm: &mut Vm, seed: u32, id: ModuleId, url: &str) -> Res<Atom> {
         let mut header = ObjHeader::new(ObjectKind::Ordinary);
         header.proto = None;
@@ -867,11 +972,11 @@ impl ModuleRuntime {
         let url_value = sval(vm, url);
         vm.heap.keep_alive_until_job_end(url_value);
         let url_atom = vm.atoms.intern("url");
-        set_prop(vm, object_value, url_atom, url_value)?;
+        let _ = define_data(vm, object, url_atom, url_value, PropertyFlags::DEFAULT)?;
         let resolve = module_url_resolver(vm, url_value)?;
         vm.heap.keep_alive_until_job_end(resolve);
         let resolve_atom = vm.atoms.intern("resolve");
-        set_prop(vm, object_value, resolve_atom, resolve)?;
+        let _ = define_data(vm, object, resolve_atom, resolve, PropertyFlags::DEFAULT)?;
         let global = import_meta_atom(vm, seed, id);
         vm.declare_global(global, object_value, true);
         Ok(global)

@@ -33,7 +33,7 @@ test("a throwing V8 getter throws into boa, with its own error", async ({ page }
   });
 });
 
-test("?ks_boa_lenient=1 keeps the legacy undefined for a throwing getter", async ({ page }) => {
+test("?ks_boa_lenient=1 cannot weaken host exception strictness", async ({ page }) => {
   await page.goto("http://127.0.0.1:8787/__fixtures/dynimport.html?ks_boa_lenient=1", {
     waitUntil: "load",
     timeout: 30000,
@@ -42,7 +42,8 @@ test("?ks_boa_lenient=1 keeps the legacy undefined for a throwing getter", async
     try { return ["value", String(document.evaluate("1", document, null, XPathResult.NUMBER_TYPE, null).singleNodeValue)]; }
     catch (e) { return ["threw", e.name]; }
   })()`)) as unknown;
-  expect(out).toStrictEqual(["value", "undefined"]);
+  // Host exception strictness is fixed on: a page URL parameter must not swallow it.
+  expect(out).toStrictEqual(["threw", "TypeError"]);
 });
 
 test("a V8 accessor's descriptor keeps its get/set, so the prototype-read fallback works", async ({

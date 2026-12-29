@@ -549,6 +549,9 @@ impl AstArena {
 
     pub(crate) fn push_class(&mut self, class: ClassAst) -> ClassId {
         self.has_cold_lists = true;
+        if self.classes.len() == self.classes.capacity() {
+            grow_arena_list(&mut self.classes, FNS_QUARTER_AT);
+        }
         let id = ClassId(self.classes.len() as u32);
         self.classes.push(class);
         id
@@ -556,6 +559,9 @@ impl AstArena {
 
     pub(crate) fn push_prop(&mut self, prop: PropAst) -> PropId {
         self.has_cold_lists = true;
+        if self.props.len() == self.props.capacity() {
+            grow_arena_list(&mut self.props, FNS_QUARTER_AT);
+        }
         let id = PropId(self.props.len() as u32);
         self.props.push(prop);
         id
@@ -563,16 +569,19 @@ impl AstArena {
 
     pub(crate) fn push_module_item(&mut self, item: ModuleItem) -> ModuleItemId {
         self.has_cold_lists = true;
+        if self.module_items.len() == self.module_items.capacity() {
+            grow_arena_list(&mut self.module_items, FNS_QUARTER_AT);
+        }
         let id = ModuleItemId(self.module_items.len() as u32);
         self.module_items.push(item);
         id
     }
 
-    pub(crate) fn intern_str(&mut self, text: &str) -> StrId {
+    pub(crate) fn intern_str(&mut self, text: &str) -> Result<StrId, crate::parser::PError> {
         self.strings.push_str(text)
     }
 
-    pub(crate) fn intern_units(&mut self, units: &[u16]) -> StrId {
+    pub(crate) fn intern_units(&mut self, units: &[u16]) -> Result<StrId, crate::parser::PError> {
         self.strings.push_utf16(units)
     }
 

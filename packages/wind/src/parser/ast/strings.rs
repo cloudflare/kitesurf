@@ -9,6 +9,12 @@
 
 use super::StrId;
 use super::arena::reset_vec;
+use crate::error::ErrorKind;
+use crate::parser::PError;
+
+fn too_long() -> PError {
+    PError::new(ErrorKind::RangeError, "Invalid string length")
+}
 
 const STR_KIND_MASK: u32 = 3 << 30;
 const STR_LEN_MASK: u32 = !STR_KIND_MASK;
@@ -39,7 +45,7 @@ pub struct StringPool {
 }
 
 fn reserve_quarter_bytes<T>(list: &mut Vec<T>, extra: usize, min_len: usize) {
-    if list.len() + extra > list.capacity() && list.len() >= min_len {
+    if list.len().saturating_add(extra) > list.capacity() && list.len() >= min_len {
         list.reserve_exact((list.len() / 4).max(extra));
     }
 }
@@ -102,33 +108,39 @@ impl StringPool {
         self.source = None;
     }
 
-    fn push_span(&mut self, start: u32, kind_len: u32) -> StrId {
+    fn push_span(&mut self, start: u32, kind_len: u32) -> Result<StrId, PError> {
+        if self.strs.len() >= u32::MAX as usize {
+            return Err(too_long());
+        }
         reserve_quarter_bytes(&mut self.strs, 1, STR_SPANS_QUARTER);
         self.strs.push(StrSpan { start, kind_len });
-        StrId(self.strs.len() as u32)
+        Ok(StrId(self.strs.len() as u32))
     }
 
     /// Interns a slice of UTF-16 code units and returns its stable id.
     /// ASCII-only units are stored as bytes; other units keep UTF-16.
-    pub fn push_utf16(&mut self, units: &[u16]) -> StrId {
+    pub fn push_utf16(&mut self, units: &[u16]) -> Result<StrId, PError> {
         if units.is_empty() {
-            return StrId(0);
+            return Ok(StrId(0));
+        }
+        if units.len() > STR_LEN_MASK as usize {
+            return Err(too_long());
         }
         if units.iter().all(|&u| u < 0x80) {
+            let start = u32::try_from(self.ascii.len()).map_err(|_| too_long())?;
             reserve_quarter_bytes(&mut self.ascii, units.len(), STR_QUARTER_BYTES);
-            let start = self.ascii.len() as u32;
             self.ascii.extend(units.iter().map(|&u| u as u8));
             return self.push_span(start, STR_ASCII | units.len() as u32);
         }
+        let start = u32::try_from(self.utf16.len()).map_err(|_| too_long())?;
         reserve_quarter_bytes(&mut self.utf16, units.len(), STR_QUARTER_BYTES / 2);
-        let start = self.utf16.len() as u32;
         self.utf16.extend_from_slice(units);
         self.push_span(start, STR_UTF16 | units.len() as u32)
     }
 
-    pub fn push_str(&mut self, text: &str) -> StrId {
+    pub fn push_str(&mut self, text: &str) -> Result<StrId, PError> {
         if text.is_empty() {
-            return StrId(0);
+            return Ok(StrId(0));
         }
         if text.is_ascii() {
             return self.push_ascii(text.as_bytes());
@@ -136,9 +148,14 @@ impl StringPool {
         self.push_utf16(&text.encode_utf16().collect::<Vec<_>>())
     }
 
-    pub(crate) fn push_source_ascii(&mut self, source: &str, start: usize, len: usize) -> StrId {
+    pub(crate) fn push_source_ascii(
+        &mut self,
+        source: &str,
+        start: usize,
+        len: usize,
+    ) -> Result<StrId, PError> {
         if len == 0 {
-            return StrId(0);
+            return Ok(StrId(0));
         }
         if self.source.is_some() && len <= STR_LEN_MASK as usize && start <= u32::MAX as usize {
             return self.push_span(start as u32, STR_SOURCE_ASCII | len as u32);
@@ -146,12 +163,15 @@ impl StringPool {
         self.push_ascii(&source.as_bytes()[start..start + len])
     }
 
-    pub(crate) fn push_ascii(&mut self, bytes: &[u8]) -> StrId {
+    pub(crate) fn push_ascii(&mut self, bytes: &[u8]) -> Result<StrId, PError> {
         if bytes.is_empty() {
-            return StrId(0);
+            return Ok(StrId(0));
         }
+        if bytes.len() > STR_LEN_MASK as usize {
+            return Err(too_long());
+        }
+        let start = u32::try_from(self.ascii.len()).map_err(|_| too_long())?;
         reserve_quarter_bytes(&mut self.ascii, bytes.len(), STR_QUARTER_BYTES);
-        let start = self.ascii.len() as u32;
         self.ascii.extend_from_slice(bytes);
         self.push_span(start, STR_ASCII | bytes.len() as u32)
     }

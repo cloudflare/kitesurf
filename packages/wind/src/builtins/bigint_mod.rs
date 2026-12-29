@@ -166,15 +166,19 @@ pub(crate) fn reduce_slices(
 }
 
 #[inline(never)]
-pub(crate) fn rem_slices(x_sign: Sign, x_buf: &[u64], y_buf: &[u64]) -> Option<BigInt> {
+pub(crate) fn rem_slices(
+    x_sign: Sign,
+    x_buf: &[u64],
+    y_buf: &[u64],
+) -> Result<Option<BigInt>, crate::bigint::BigIntOverflow> {
     if x_buf.len() > 2 * y_buf.len() {
-        return None;
+        return Ok(None);
     }
     let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
     if !reduce_slices(x_buf, y_buf, &mut out) {
-        return None;
+        return Ok(None);
     }
-    Some(BigInt::from_u64_slice(x_sign, &out))
+    Ok(Some(BigInt::try_from_u64_slice(x_sign, &out)?))
 }
 
 /// Computes `x % y` via pseudo-Mersenne folding when `|y| = 2^b - c` ($b \ge 128$,
@@ -199,7 +203,7 @@ pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
         if !reduce_slices(x_buf, y_buf, &mut out) {
             return None;
         }
-        Some(BigInt::from_u64_slice(x.sign(), &out))
+        BigInt::try_from_u64_slice(x.sign(), &out).ok()
     })
 }
 
@@ -259,7 +263,7 @@ mod tests {
                 assert_eq!(value, expected, "bigint_mod::rem mismatch for {x} % {y}");
             }
             assert_eq!(
-                bigint_div::rem(&mut scratch, &x, &y),
+                bigint_div::try_rem(&mut scratch, &x, &y).unwrap(),
                 expected,
                 "bigint_div::rem mismatch for {x} % {y}"
             );

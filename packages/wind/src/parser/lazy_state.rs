@@ -12,8 +12,8 @@ use crate::atom::{Atom, AtomTable};
 use crate::compiler::scope::{NameList, collect_block_lexicals, collect_function_vars, pattern_names};
 use crate::error::{JsError, Span};
 use crate::parser::ast::{
-    AstArena, ExprId, ExprKind, FnId, ForHead, ForInit, LazyBits, MemberProp, PatId, Program,
-    Range, StmtId, StmtKind, SwitchCase, VarKind,
+    AstArena, ExprId, ExprKind, ForHead, ForInit, LazyBits, MemberProp, PatId, Program, Range,
+    StmtId, StmtKind, SwitchCase, VarKind,
 };
 use crate::parser::lexer::Lexer;
 use crate::parser::{EvalRules, FuncContext, PError, PResult, Parser, decl_scope, preparse};
@@ -97,26 +97,6 @@ pub(crate) fn parse_script_rules_with_scratch(
     result.map_err(PError::into_inner)
 }
 
-pub(crate) fn parse_dynamic_function_with_scratch(
-    source: &str,
-    atoms: &mut AtomTable,
-    proposals: bool,
-    expected_body_open: u32,
-    skip_lazy_refs: bool,
-    arena: Option<AstArena>,
-    lazy_refs: &mut Option<Box<LazyRefs>>,
-) -> Result<(Program, FnId), JsError> {
-    let _nesting = crate::nesting::start();
-    let mut parser = Parser::new_with_scratch(source, atoms, false, false, arena, lazy_refs.take())
-        .map_err(PError::into_inner)?;
-    parser.proposals = proposals;
-    parser.skip_lazy_refs = skip_lazy_refs;
-    parser.skip_lazy_blocks = skip_lazy_refs;
-    let (result, refs) = parser.into_dynamic_function_program(expected_body_open);
-    *lazy_refs = refs;
-    result.map_err(PError::into_inner)
-}
-
 impl<'a> Parser<'a> {
     pub(crate) fn new_with_scratch(
         source: &'a str,
@@ -183,7 +163,8 @@ impl<'a> Parser<'a> {
             has_var: false,
             eval_privates: Vec::new(),
             failed_arrows: SmallSet::default(),
-            no_arrow_range: (0, 0),
+            arrow_cache: super::expr::ArrowCache::default(),
+            brace_ends: rustc_hash::FxHashMap::default(),
             decode_surrogates: false,
             proposals: false,
             skip_lazy_blocks: false,

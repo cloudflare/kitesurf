@@ -14,8 +14,8 @@ use crate::vm::{NativeFnPtr, Vm, get_property, set_element, set_property};
 use std::borrow::Cow;
 
 use super::{
-    FALSE, MAX_ARRAY_MATERIALIZE_LEN, R, TRUE, arg, array_len, ctor, err, fresh_object,
-    make_array_owned, proxy, sval, with_roots,
+    FALSE, R, TRUE, arg, array_len, ctor, err, fresh_object, make_array_owned, proxy, sval,
+    with_roots,
 };
 
 // Once a closure has real length and name properties, a missing one was deleted.
@@ -197,7 +197,6 @@ pub(crate) fn own_enumerable_keys(vm: &mut Vm, host: Host<'_>, target: Value) ->
         });
     }
     if is_proxy_header(header) {
-        crate::vm::property_cold::normalize_proxy(vm, id, header);
         let candidates = proxy::proxy_own_keys(vm, host, id)?;
         return with_roots(vm, |vm| {
             for &key in &candidates {
@@ -524,9 +523,6 @@ pub(super) fn own_key_list(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Vec<
     let Some(id) = target.as_object() else {
         let Some(string_id) = target.as_string() else { return Ok(Vec::new()) };
         let len = vm.heap.strings.len(string_id);
-        if u64::from(len) > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "Invalid array length"));
-        }
         vm.charge_work(u64::from(len))?;
         let mut keys = Vec::new();
         if keys.try_reserve_exact(len as usize + 1).is_err() {
@@ -847,6 +843,18 @@ fn proto_has_own_property(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Valu
 fn proto_property_is_enumerable(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     Ok(b(proto_own_value(vm, host, this, arg(args, 0))?.is_some_and(|e| e.flags.contains(ENUM))))
 }
+fn proto_is_prototype_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let Some(start) = arg(args, 0).as_object() else { return Ok(FALSE); };
+    let wanted = nn(this)?;
+    let wanted_id = wanted.as_object();
+    with_roots(vm, |vm| {
+        vm.root_temp(wanted);
+        let found = for_each_proto(vm, host, start, false, |_vm, _host, proto| {
+            Ok(if Some(proto) == wanted_id { ProtoStep::Done(()) } else { ProtoStep::Continue })
+        })?;
+        Ok(b(found.is_some()))
+    })
+}
 #[optimize(size)]
 fn legacy_define(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], getter: bool) -> R<Value> {
     let id = require_object(nn(this)?, "this is not an object")?; let func = arg(args, 1);
@@ -867,16 +875,20 @@ fn legacy_lookup(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], gette
     let Some(id) = this.as_object() else { return Ok(Value::UNDEFINED) };
     with_roots(vm, |vm| {
         if let KeyKind::Atom(atom) = key { vm.root_atom(atom); }
-        let step_base = vm.heap.roots.len();
-        let mut current = Value::from_object(id); vm.root_temp(current);
-        loop {
-            if let Some(entry) = own_lookup(vm, host, current, key)? { return Ok(if !entry.flags.is_accessor() { Value::UNDEFINED } else if getter { entry.value } else { entry.setter }); }
-            let cid = require_object(current, "invalid object")?; let h = vm.heap.header(cid);
-            let next = if is_proxy_header(h) { proxy::proxy_get_prototype_of(vm, host, cid)? } else if h.kind == ObjectKind::Host { host.host_get_proto(vm, h.host_handle())? } else { h.proto };
-            let Some(next) = next else { return Ok(Value::UNDEFINED) };
-            vm.heap.roots.truncate(step_base);
-            current = Value::from_object(next); vm.root_temp(current);
-        }
+        let found = for_each_proto(vm, host, id, true, |vm, host, obj| {
+            if let Some(entry) = own_lookup(vm, host, Value::from_object(obj), key)? {
+                let out = if !entry.flags.is_accessor() {
+                    Value::UNDEFINED
+                } else if getter {
+                    entry.value
+                } else {
+                    entry.setter
+                };
+                return Ok(ProtoStep::Done(out));
+            }
+            Ok(ProtoStep::Continue)
+        })?;
+        Ok(found.unwrap_or(Value::UNDEFINED))
     })
 }
 fn proto_lookup_getter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { legacy_lookup(vm, host, this, args, true) }
@@ -972,7 +984,7 @@ pub(crate) use define_props::{create_shortcut, define_properties_shortcut};
 pub(crate) use descriptor::store_accessor_in_shape;
 pub(crate) use keys::{get_own_property_symbols_shortcut, own_keys, own_keys_into, KeyFilter};
 pub(crate) use proto::{get_proto, is_prototype_of_shortcut, set_proto};
-use proto::{object_proto_value, object_set_prototype_of, proto_is_prototype_of, refused_proto};
+use proto::{ProtoStep, for_each_proto, object_proto_value, object_set_prototype_of, refused_proto};
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     element_value, Desc, KeyKind, add_accessor, add_method, b, builtin_tag, define_accessor,

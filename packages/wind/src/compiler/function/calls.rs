@@ -9,6 +9,7 @@ use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::LargeCall;
 use crate::compiler::scope::Resolved;
+use crate::compiler::spill::{out_of_registers, reg_count, reg_index};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -38,25 +39,32 @@ impl<'a> Compiler<'a> {
     pub(super) fn prepare_window_base(
         &mut self,
         dst: u8,
-        after: u16,
+        after: usize,
         span: Span,
     ) -> Result<u8, JsError> {
-        let temp_start = self.ctx().locals_next + self.ctx().temp_live;
-        if u16::from(dst) + 1 == temp_start {
-            let base = u16::from(dst);
-            if base + 1 + after > crate::compiler::emit::MAX_LOCAL_REG {
-                return Err(JsError::new(
-                    ErrorKind::SyntaxError,
-                    crate::compiler::spill::OUT_OF_REGISTERS,
-                ));
+        let ctx = self.ctx();
+        let temp_start = usize::from(ctx.locals_next) + usize::from(ctx.temp_live);
+        if usize::from(dst) + 1 == temp_start {
+            let needed = usize::from(dst)
+                .checked_add(1)
+                .and_then(|value| value.checked_add(after))
+                .ok_or_else(out_of_registers)?;
+            if needed > usize::from(crate::compiler::emit::MAX_LOCAL_REG) {
+                return Err(out_of_registers());
             }
+            let count = reg_count(1 + after)?;
+            let temp_live = ctx
+                .temp_live
+                .checked_add(count)
+                .ok_or_else(out_of_registers)?;
+            let max_regs = ctx.max_regs.max(reg_count(needed)?);
             let f = self.ctx_mut();
-            f.temp_live += 1 + after;
-            f.max_regs = f.max_regs.max(base + 1 + after);
+            f.temp_live = temp_live;
+            f.max_regs = max_regs;
             let _ = span;
             return Ok(dst);
         }
-        self.alloc_temps(1 + after, span)
+        self.alloc_temps(reg_count(1 + after)?, span)
     }
 
     pub(super) fn stmt_is_direct_super_call(arena: &AstArena, stmt: StmtId) -> bool {
@@ -142,7 +150,7 @@ impl<'a> Compiler<'a> {
         }
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
         if self.args_have_spread(args) {
             if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
                 if let ExprKind::Member {
@@ -192,6 +200,9 @@ impl<'a> Compiler<'a> {
         }
         let inner = crate::compiler::expr::unwrap_paren(self.arena, callee);
         let dynamic_callee = self.is_dynamic_name(inner)?;
+        if self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
+            return self.emit_large_direct_eval(dst, callee, arg_ids, span);
+        }
         if !dynamic_callee
             && !self.is_direct_eval_callee(callee)
             && !self.window_fits(dst, 1 + argc)
@@ -208,7 +219,8 @@ impl<'a> Compiler<'a> {
                 return result;
             }
             let base = self.prepare_window_base(dst, 1 + argc, span)?;
-            let result = self.emit_plain_call_window(base, argc, callee, arg_ids, span);
+            let count = reg_index(argc)?;
+            let result = self.emit_plain_call_window(base, count, callee, arg_ids, span);
             return self.finish_window(dst, base, mark, result, span);
         }
         let base = self.prepare_call_base(dst, span)?;
@@ -222,13 +234,14 @@ impl<'a> Compiler<'a> {
             }
             for (offset, &arg) in arg_ids.iter().enumerate() {
                 let reg = self.alloc_temp(span)?;
-                debug_assert_eq!(u16::from(reg), u16::from(base) + 2 + offset as u16);
+                debug_assert_eq!(usize::from(reg), usize::from(base) + 2 + offset);
                 self.compile_expr_to(arg, reg)?;
             }
+            let count = reg_index(argc)?;
             if direct_eval {
-                self.emit_direct_eval(base, argc as u8, false, span)?;
+                self.emit_direct_eval(base, count, false, span)?;
             } else {
-                self.emit_abc(Opcode::Call, base, argc as u8, NO_RECEIVER, span);
+                self.emit_abc(Opcode::Call, base, count, NO_RECEIVER, span);
             }
             Ok(())
         })();
@@ -243,7 +256,10 @@ impl<'a> Compiler<'a> {
         arg_ids: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
+        if self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
+            return self.emit_large_direct_eval(dst, callee, arg_ids, span);
+        }
         let mark = self.temp_mark();
         let base = self.prepare_window_base(dst, 1 + argc, span)?;
         let node = self.arena.expr(callee);
@@ -288,10 +304,10 @@ impl<'a> Compiler<'a> {
         }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         if self.is_direct_eval_callee(callee) {
-            self.emit_direct_eval(base, argc as u8, true, span)?;
+            self.emit_direct_eval(base, reg_index(argc)?, true, span)?;
         } else {
-            let payload = (base + 2) as u32 | ((argc as u32) << 8);
-            self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+            let payload = u32::from(base + 2) | (u32::from(reg_count(argc)?) << 8);
+            self.emit_ext(ExtOp::CallSpread, u16::from(base), payload, span);
         }
         self.emit_mov(dst, base, span);
         self.free_temps(mark);
@@ -301,7 +317,7 @@ impl<'a> Compiler<'a> {
     fn emit_plain_call_window(
         &mut self,
         base: u8,
-        argc: u16,
+        argc: u8,
         callee: ExprId,
         arg_ids: &[ExprId],
         span: Span,
@@ -310,10 +326,28 @@ impl<'a> Compiler<'a> {
         self.emit_callee(callee, base, span)?;
         self.emit_call_args(base + 2, arg_ids, false, span)?;
         if is_direct_eval {
-            self.emit_direct_eval(base, argc as u8, false, span)?;
+            self.emit_direct_eval(base, argc, false, span)?;
         } else {
-            self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+            self.emit_abc(Opcode::Call, base, argc, 0, span);
         }
+        Ok(())
+    }
+
+    #[optimize(size)]
+    fn emit_large_direct_eval(
+        &mut self,
+        dst: u8,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.prepare_window_base(dst, 2, span)?;
+        self.emit_callee(callee, base, span)?;
+        self.emit_argument_array(base + 2, arg_ids, span)?;
+        self.emit_direct_eval(base, 1, true, span)?;
+        self.emit_mov(dst, base, span);
+        self.free_temps(mark);
         Ok(())
     }
 
@@ -350,7 +384,7 @@ impl<'a> Compiler<'a> {
     fn emit_super_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
         let mark = self.temp_mark();
         let (this, new_target) = self.emit_captured_constructor(span)?;
         let payload = if self.args_have_spread(args) || !self.temps_fit(argc.max(1)) {
@@ -358,9 +392,9 @@ impl<'a> Compiler<'a> {
             self.emit_argument_array(flat, arg_ids, span)?;
             u32::from(flat) | (1u32 << 16)
         } else {
-            let base = self.alloc_temps(argc.max(1), span)?;
+            let base = self.alloc_temps(reg_count(argc.max(1))?, span)?;
             self.emit_call_args(base, arg_ids, false, span)?;
-            base as u32 | ((argc as u32) << 8)
+            u32::from(base) | (u32::from(reg_count(argc)?) << 8)
         };
         let dest = u16::from(dst) | (u16::from(this) << 8);
         let payload = payload | (u32::from(new_target) << 24);
@@ -425,13 +459,13 @@ impl<'a> Compiler<'a> {
             self.emit_apply_arguments(base, list, callee, arg_ids[0], span)?;
             return Ok(());
         }
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
         let has_spread = self.args_have_spread(args);
         if !self.temps_fit(2 + argc) {
             return self.emit_large_method_call(0, callee, arg_ids, false, span);
         }
         if has_spread {
-            let base = self.alloc_temps(2 + argc, span)?;
+            let base = self.alloc_temps(reg_count(2 + argc)?, span)?;
             self.fill_spread_method_window(base, callee, arg_ids, span)?;
             return Ok(());
         }
@@ -584,15 +618,15 @@ impl<'a> Compiler<'a> {
             self.emit_atom_get_fallback(base, base + 1, atom, span)?;
         }
         let slot = self.load_method_before(base, slot, arg_ids, span)?;
-        let argc = arg_ids.len() as u16;
+        let argc = reg_index(arg_ids.len())?;
         for (offset, &arg) in arg_ids.iter().enumerate() {
             let reg = self.alloc_temp(span)?;
-            debug_assert_eq!(u16::from(reg), u16::from(base) + 2 + offset as u16);
+            debug_assert_eq!(usize::from(reg), usize::from(base) + 2 + offset);
             self.compile_expr_to(arg, reg)?;
         }
         match slot {
-            Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc as u8, slot, span),
-            None => self.emit_abc(Opcode::Call, base, argc as u8, 0, span),
+            Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc, slot, span),
+            None => self.emit_abc(Opcode::Call, base, argc, 0, span),
         }
         Ok(())
     }
@@ -636,9 +670,9 @@ impl<'a> Compiler<'a> {
             return self.emit_tail_spread_call(base, prefix, tail, false, span);
         }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
-        let argc = arg_ids.len() as u16;
-        let payload = (base + 2) as u32 | ((argc as u32) << 8);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        let argc = reg_count(arg_ids.len())?;
+        let payload = u32::from(base + 2) | (u32::from(argc) << 8);
+        self.emit_ext(ExtOp::CallSpread, u16::from(base), payload, span);
         Ok(())
     }
 
@@ -737,7 +771,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
         let has_spread = self.args_have_spread(args);
         let mark = self.temp_mark();
         if !self.window_fits(dst, argc) {
@@ -745,20 +779,21 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(callee, base)?;
             self.emit_argument_array(base + 1, arg_ids, span)?;
             let payload = u32::from(base + 1) | (1u32 << 8) | (1u32 << 16);
-            self.emit_ext(ExtOp::ConstructSpread, base as u16, payload, span);
+            self.emit_ext(ExtOp::ConstructSpread, u16::from(base), payload, span);
             self.emit_mov(dst, base, span);
             self.free_temps(mark);
             return Ok(());
         }
         let base = self.prepare_window_base(dst, argc, span)?;
-        let result = self.emit_new_window(base, argc, callee, arg_ids, has_spread, span);
+        let count = reg_index(argc)?;
+        let result = self.emit_new_window(base, count, callee, arg_ids, has_spread, span);
         self.finish_window(dst, base, mark, result, span)
     }
 
     fn emit_new_window(
         &mut self,
         base: u8,
-        argc: u16,
+        argc: u8,
         callee: ExprId,
         args: &[ExprId],
         has_spread: bool,
@@ -773,10 +808,10 @@ impl<'a> Compiler<'a> {
         }
         self.emit_call_args(base + 1, args, has_spread, span)?;
         if has_spread {
-            let payload = (base + 1) as u32 | ((argc as u32) << 8);
-            self.emit_ext(ExtOp::ConstructSpread, base as u16, payload, span);
+            let payload = u32::from(base + 1) | (u32::from(argc) << 8);
+            self.emit_ext(ExtOp::ConstructSpread, u16::from(base), payload, span);
         } else {
-            self.emit_abc(Opcode::Construct, base, argc as u8, 0, span);
+            self.emit_abc(Opcode::Construct, base, argc, 0, span);
         }
         Ok(())
     }

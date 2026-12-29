@@ -4,6 +4,8 @@
 
 //! Generic read-only AST visitor and default recursive walkers over `AstArena`.
 
+use smallvec::SmallVec;
+
 use super::{
     ArrayElem, AstArena, ClassElementAst, ClassId, ExprId, ExprKind, FnId, ForHead, ForInit,
     LazyBits, MemberProp, PatId, PatKind, PatProp, PropAst, PropKey, Range, StmtId, StmtKind,
@@ -27,6 +29,12 @@ pub trait AstVisitor {
     fn visit_expr(&mut self, arena: &AstArena, id: ExprId) {
         let mut v = self;
         walk_expr(&mut v, arena, id);
+    }
+
+    /// Called for each call node in a member or call chain after its callee has been visited.
+    fn visit_call_link(&mut self, arena: &AstArena, _callee: ExprId, args: Range) {
+        let mut v = self;
+        walk_exprs(&mut v, arena, args);
     }
 
     fn visit_pat(&mut self, arena: &AstArena, id: PatId) {
@@ -127,14 +135,27 @@ pub fn walk_stmt(v: &mut dyn AstVisitor, arena: &AstArena, id: StmtId) {
         | StmtKind::Debugger => {}
         StmtKind::Expr { expr } => v.visit_expr(arena, *expr),
         StmtKind::VarDecl { decls, .. } => walk_declarators(v, arena, *decls),
-        StmtKind::If {
-            test,
-            consequent,
-            alternate,
-        } => {
-            v.visit_expr(arena, *test);
-            v.visit_stmt(arena, *consequent);
-            v.visit_stmt(arena, *alternate);
+        StmtKind::If { .. } => {
+            let mut cursor = id;
+            while let StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            } = &arena.stmt(cursor).kind
+            {
+                let (test, consequent, alternate) = (*test, *consequent, *alternate);
+                v.visit_expr(arena, test);
+                v.visit_stmt(arena, consequent);
+                if alternate.is_none() {
+                    break;
+                }
+                if matches!(arena.stmt(alternate).kind, StmtKind::If { .. }) {
+                    cursor = alternate;
+                    continue;
+                }
+                v.visit_stmt(arena, alternate);
+                break;
+            }
         }
         StmtKind::For {
             init,
@@ -202,7 +223,15 @@ pub fn walk_stmt(v: &mut dyn AstVisitor, arena: &AstArena, id: StmtId) {
             v.visit_expr(arena, *object);
             v.visit_stmt(arena, *body);
         }
-        StmtKind::Labeled { body, .. } => v.visit_stmt(arena, *body),
+        StmtKind::Labeled { .. } => {
+            let mut cursor = id;
+            while let StmtKind::Labeled { body, .. } = &arena.stmt(cursor).kind {
+                cursor = *body;
+            }
+            if !cursor.is_none() {
+                v.visit_stmt(arena, cursor);
+            }
+        }
         StmtKind::FunctionDecl { func } => v.visit_function(arena, *func),
         StmtKind::ClassDecl { class } => v.visit_class(arena, *class),
     }
@@ -248,44 +277,99 @@ pub fn walk_expr(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
         }
         ExprKind::Function(func) | ExprKind::Arrow(func) => v.visit_function(arena, *func),
         ExprKind::Class(class) => v.visit_class(arena, *class),
-        ExprKind::Unary { arg, .. }
-        | ExprKind::Update { arg, .. }
-        | ExprKind::Spread { arg }
-        | ExprKind::Await { arg } => v.visit_expr(arena, *arg),
+        ExprKind::Unary { .. } => {
+            let mut cursor = id;
+            while let ExprKind::Unary { arg, .. } = &arena.expr(cursor).kind {
+                cursor = *arg;
+            }
+            v.visit_expr(arena, cursor);
+        }
+        ExprKind::Update { arg, .. } | ExprKind::Spread { arg } | ExprKind::Await { arg } => {
+            v.visit_expr(arena, *arg)
+        }
         ExprKind::Yield { arg, .. } => {
             if !arg.is_none() {
                 v.visit_expr(arena, *arg);
             }
         }
-        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            v.visit_expr(arena, *left);
-            v.visit_expr(arena, *right);
+        ExprKind::Binary { .. } | ExprKind::Logical { .. } => {
+            let mut pending: SmallVec<[ExprId; 8]> = SmallVec::new();
+            pending.push(id);
+            while let Some(root) = pending.pop() {
+                let mut rights: SmallVec<[ExprId; 8]> = SmallVec::new();
+                let mut cursor = root;
+                while let ExprKind::Binary { left, right, .. }
+                | ExprKind::Logical { left, right, .. } = &arena.expr(cursor).kind
+                {
+                    rights.push(*right);
+                    cursor = *left;
+                }
+                v.visit_expr(arena, cursor);
+                for &right in rights.iter() {
+                    pending.push(right);
+                }
+            }
         }
         ExprKind::Assign { target, value, .. } => {
             v.visit_expr(arena, *target);
             v.visit_expr(arena, *value);
         }
-        ExprKind::Conditional {
-            test,
-            consequent,
-            alternate,
-        } => {
-            v.visit_expr(arena, *test);
-            v.visit_expr(arena, *consequent);
-            v.visit_expr(arena, *alternate);
+        ExprKind::Conditional { .. } => {
+            let mut cursor = id;
+            while let ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } = &arena.expr(cursor).kind
+            {
+                let (test, consequent, alternate) = (*test, *consequent, *alternate);
+                v.visit_expr(arena, test);
+                v.visit_expr(arena, consequent);
+                if alternate.is_none()
+                    || !matches!(arena.expr(alternate).kind, ExprKind::Conditional { .. })
+                {
+                    v.visit_expr(arena, alternate);
+                    break;
+                }
+                cursor = alternate;
+            }
         }
         ExprKind::Sequence { items } | ExprKind::ImportCall { args: items } => {
             walk_exprs(v, arena, *items);
         }
-        ExprKind::Member {
-            object, property, ..
-        } => {
-            v.visit_expr(arena, *object);
-            if let MemberProp::Expr(expr) = property {
-                v.visit_expr(arena, *expr);
+        ExprKind::Member { .. } | ExprKind::Call { .. } => {
+            let mut spine: SmallVec<[ExprId; 8]> = SmallVec::new();
+            let mut cursor = id;
+            loop {
+                match &arena.expr(cursor).kind {
+                    ExprKind::Member { object, .. } => {
+                        spine.push(cursor);
+                        cursor = *object;
+                    }
+                    ExprKind::Call { callee, .. } => {
+                        spine.push(cursor);
+                        cursor = *callee;
+                    }
+                    _ => break,
+                }
+            }
+            v.visit_expr(arena, cursor);
+            for &link in spine.iter().rev() {
+                match &arena.expr(link).kind {
+                    ExprKind::Member {
+                        property: MemberProp::Expr(expr),
+                        ..
+                    } => {
+                        v.visit_expr(arena, *expr);
+                    }
+                    ExprKind::Call { callee, args, .. } => {
+                        v.visit_call_link(arena, *callee, *args);
+                    }
+                    _ => {}
+                }
             }
         }
-        ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
+        ExprKind::New { callee, args } => {
             v.visit_expr(arena, *callee);
             walk_exprs(v, arena, *args);
         }
@@ -421,6 +505,7 @@ impl<T: AstVisitor + ?Sized> AstVisitor for &mut T {
         leave_list();
         visit_stmt(arena: &AstArena, id: StmtId);
         visit_expr(arena: &AstArena, id: ExprId);
+        visit_call_link(arena: &AstArena, callee: ExprId, args: Range);
         visit_pat(arena: &AstArena, id: PatId);
         visit_function(arena: &AstArena, id: FnId);
         visit_class(arena: &AstArena, id: ClassId);

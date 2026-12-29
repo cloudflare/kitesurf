@@ -16,14 +16,14 @@ in the download: some of Octane's are under the GPL and must not be copied into 
 
 ```bash
 git switch --detach <base>
-node packages/wind/bench/bench.mjs --save-baseline
+node packages/wind/bench/workerd/bench.mjs --save-baseline
 git switch <branch>
-node packages/wind/bench/bench.mjs --warm
-node packages/wind/bench/bench.mjs octane-richards operations-json --warm
+node packages/wind/bench/workerd/bench.mjs --warm
+node packages/wind/bench/workerd/bench.mjs octane-richards operations-json --warm
 ```
 
 The base needs this directory too. Without a saved baseline, the command only reports the times of
-the current build. `bazel test //packages/wind/bench:octane` runs a suite once, as a check.
+the current build. `bazel test //packages/wind/bench/workerd:octane` runs a suite once, as a check.
 
 - **Cold** is the first run in a new process. **`--warm`** runs the workload in another instance
   first, so V8 has compiled the code, as for most sessions of a long-lived process.

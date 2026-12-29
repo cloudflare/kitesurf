@@ -131,8 +131,9 @@ fn text_with_an_empty_side_is_the_other_side() {
 #[test]
 fn joined_text_keeps_the_length_limit() {
     let mut arena = StringArena::new();
+    arena.set_max_string_units(32);
     let mut text = arena.intern_latin1(b"0123456789abcdef");
-    while arena.len(text) < MAX_STRING_UNITS {
+    while arena.len(text) < 32 {
         text = arena.concat(text, text).expect("within the limit");
     }
     let digit = Value::from_i32(7);

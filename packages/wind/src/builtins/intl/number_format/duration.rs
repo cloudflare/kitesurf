@@ -8,10 +8,10 @@ use super::super::formatter::{self, fields, word};
 use super::super::misc::{DURATION_UNITS, duration_fractional_text, duration_values, list_parts};
 use super::super::parts::{Parts, TaggedParts};
 use super::super::{
-    BRAND_DURATION_FORMAT, Host, ResolvedOptions, add_method, canonicalize_locale_list,
+    BRAND_DURATION_FORMAT, Host, Receiver, ResolvedOptions, add_method, canonicalize_locale_list,
     finish_instance, get_option_enum, get_option_number, install_intl_class, join_fields,
-    numbering_system_name, options_object_strict, receiver_for_call, requested_parts,
-    resolved_numbering_locale, type_value_option,
+    numbering_system_name, options_object_strict, requested_parts, resolved_numbering_locale,
+    type_value_option, with_receiver,
 };
 use super::format::{ParsedValue, UnitFormatSpec, format_parts_for};
 use crate::builtins::{R, arg, err, with_roots};
@@ -28,14 +28,23 @@ fn duration_style_values(unit: &str) -> &'static [&'static str] {
 }
 
 fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(
+    with_receiver(
         vm,
         host,
         this,
         duration_format_ctor,
         "DurationFormat",
         false,
-    )?;
+        |vm, host, receiver| duration_format_init(vm, host, receiver, args),
+    )
+}
+
+fn duration_format_init(
+    vm: &mut Vm,
+    host: Host<'_>,
+    receiver: Receiver,
+    args: &[Value],
+) -> R<Value> {
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
     formatter::locale_matcher(vm, host, options)?;

@@ -206,6 +206,10 @@ fn is_instance_of_cached(vm: &super::Vm, constructor: super::Value) -> bool {
         .is_some_and(|dict| dict.layout_epoch() == entry.dict_layout)
 }
 
+fn cache_slot(constructor: Value) -> usize {
+    super::instance_of_slot(constructor.0 ^ crate::value::TAG_OBJECT)
+}
+
 #[test]
 fn zero_rhs_and_empty_slots_never_false_hit() {
     check(
@@ -321,17 +325,26 @@ fn cached_instance_of_handles_slot_collisions_and_gc_id_reuse() {
 fn cached_instance_of_invalidates_on_clone_mutation_and_gc() {
     let mut engine = Engine::new().expect("engine");
     engine
-        .eval_script(
-            "var F = function () {}, f = new F;
-             class C {}
-             var c = new C;
-             f instanceof F; c instanceof C; f instanceof F; c instanceof C; 0",
-        )
+        .eval_script("var F = function () {}, f = new F; 0")
         .expect("setup");
-    let (f_val, c_val) = {
+    let f_val = {
         let vm = &mut engine.realm_mut().vm;
-        let f_val = vm.eval_source("F", &mut crate::DefaultHost).expect("F");
-        let c_val = vm.eval_source("C", &mut crate::DefaultHost).expect("C");
+        vm.eval_source("F", &mut crate::DefaultHost).expect("F")
+    };
+    let c_val = (0..64)
+        .find_map(|_| {
+            engine
+                .eval_script("var C = class {}; var c = new C; f instanceof F; c instanceof C; 0")
+                .expect("setup");
+            let c_val = {
+                let vm = &mut engine.realm_mut().vm;
+                vm.eval_source("C", &mut crate::DefaultHost).expect("C")
+            };
+            (cache_slot(f_val) != cache_slot(c_val)).then_some(c_val)
+        })
+        .expect("a class with a distinct instanceof cache slot");
+    {
+        let vm = &mut engine.realm_mut().vm;
         if !cfg!(feature = "gc_zeal") {
             assert!(is_instance_of_cached(vm, f_val));
             assert!(is_instance_of_cached(vm, c_val));
@@ -345,8 +358,7 @@ fn cached_instance_of_invalidates_on_clone_mutation_and_gc() {
                 .expect("cloned"),
             Value::TRUE
         );
-        (f_val, c_val)
-    };
+    }
     assert_eq!(
         engine
             .eval_script("F.prototype = {}; f instanceof F")
@@ -407,32 +419,51 @@ fn cached_instance_of_invalidates_on_clone_mutation_and_gc() {
 #[test]
 fn cached_instance_of_does_not_watch_constructor_or_bump_proto_epoch() {
     let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "function F() {} F.n = 0;
+             class O { m(x) { return x + 1; } }
+             var f = new F(), obj = new O(); 0",
+        )
+        .expect("setup");
+    let f_val = {
+        let vm = &mut engine.realm_mut().vm;
+        vm.eval_source("F", &mut crate::DefaultHost).expect("F")
+    };
+    let c_val = (0..64)
+        .find_map(|_| {
+            engine
+                .eval_script("var C = class { static n = 0; }; var c = new C; 0")
+                .expect("C");
+            let c_val = {
+                let vm = &mut engine.realm_mut().vm;
+                vm.eval_source("C", &mut crate::DefaultHost).expect("C")
+            };
+            (cache_slot(f_val) != cache_slot(c_val)).then_some(c_val)
+        })
+        .expect("a class with a distinct instanceof cache slot");
     assert_eq!(
         engine
             .eval_script(
-                "function F() {} F.n = 0;
-                 class C { static n = 0; }
-                 class O { m(x) { return x + 1; } }
-                 var f = new F(), c = new C(), obj = new O();
-                 let total = 0;
-                 for (let i = 0; i < 6; i++) {
-                     if (f instanceof F) total += obj.m(1);
-                     if (c instanceof C) total += obj.m(2);
-                 }
-                 total",
+                "(() => {
+                     let total = 0;
+                     for (let i = 0; i < 6; i++) {
+                         if (f instanceof F) total += obj.m(1);
+                         if (c instanceof C) total += obj.m(2);
+                     }
+                     return total;
+                 })()",
             )
             .expect("warm"),
         "30"
     );
-    let (f_val, c_val, epoch_before) = {
+    let epoch_before = {
         let vm = &mut engine.realm_mut().vm;
-        let f_val = vm.eval_source("F", &mut crate::DefaultHost).expect("F");
-        let c_val = vm.eval_source("C", &mut crate::DefaultHost).expect("C");
         let f_id = f_val.as_object().expect("F object");
         let c_id = c_val.as_object().expect("C object");
         assert_eq!(vm.heap.header(f_id).flags & crate::heap::FLAG_IS_PROTO, 0);
         assert_eq!(vm.heap.header(c_id).flags & crate::heap::FLAG_IS_PROTO, 0);
-        (f_val, c_val, vm.heap.shapes.global_proto_epoch())
+        vm.heap.shapes.global_proto_epoch()
     };
     assert_eq!(
         engine

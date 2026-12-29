@@ -65,6 +65,18 @@ impl Heap {
         self.strings.len(id)
     }
 
+    /// Returns the per-arena maximum UTF-16 code units of one string.
+    #[inline]
+    pub fn string_max_units(&self) -> u32 {
+        self.strings.max_string_units()
+    }
+
+    /// Sets the per-arena maximum UTF-16 code units of one string.
+    #[inline]
+    pub fn set_string_max_units(&mut self, limit: u32) {
+        self.strings.set_max_string_units(limit);
+    }
+
     /// Copies the UTF-16 code units of `id` into a vector.
     #[inline]
     pub fn string_code_units(&self, id: StringId) -> Vec<u16> {
@@ -103,10 +115,9 @@ impl Vm {
     pub fn is_empty(&self) -> bool {
         self.heap.alloc_count() == 0
             && self.heap.live_bytes() == 0
-            && self.native_depth == 0
+            && self.no_call_active()
             && self.stack_base == 0
             && self.stack_weight == 0
-            && self.frames.is_empty()
             && self.cold_frames.is_empty()
             && self.regs.is_empty()
             && self.handle_stack.is_empty()

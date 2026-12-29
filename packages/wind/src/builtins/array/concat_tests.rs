@@ -45,3 +45,13 @@ fn slice_reads_dense_arguments_and_leaves_other_array_likes_generic() {
         "1,9"
     );
 }
+
+#[test]
+fn concat_builds_results_up_to_the_array_result_cap() {
+    let two = "var a = new Array(600000).fill(1); [].concat(a, a).length";
+    assert_eq!(crate::eval_fresh(two).expect("eval"), "1200000");
+    let three = "var a = new Array(600000).fill(1); [].concat(a, a, a).length";
+    assert_eq!(crate::eval_fresh(three).expect("eval"), "1800000");
+    assert_eq!(eval("[1, 2].concat([3, 4]).join()"), "1,2,3,4");
+    assert_eq!(eval("[1].concat('a', [null, true]).join('|')"), "1|a||true");
+}

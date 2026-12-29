@@ -4,6 +4,20 @@
 
 // Tracks Blob MIME labels and serializes normalized MIME type strings.
 
+import {
+  mapForEach,
+  mapGet,
+  mapHas,
+  mapSet,
+  NativeMap,
+  stringCharAt,
+  stringCharCodeAt,
+  stringCodePointAt,
+  stringFromCodePoint,
+  stringIndexOf,
+  stringSlice,
+  stringToLowerCase,
+} from "@kitesurf/script-gate/intrinsics";
 import { splitHeaderValues } from "@kitesurf/script-gate/mime";
 
 const blobMimeTypes = new WeakMap<object, string>();
@@ -21,7 +35,7 @@ export function normalizeBlobType(input: string): string {
     const codePoint = input.charCodeAt(index);
     if (codePoint < 0x20 || codePoint > 0x7e) return "";
   }
-  return input.toLowerCase();
+  return stringToLowerCase(input);
 }
 
 function isHttpWhitespace(codePoint: number): boolean {
@@ -48,7 +62,7 @@ function codePointLength(codePoint: number): number {
 }
 
 function codePointAt(value: string, position: number): number {
-  const codePoint = value.codePointAt(position);
+  const codePoint = stringCodePointAt(value, position);
   if (codePoint === undefined) {
     throw new RangeError("Code point position is out of bounds");
   }
@@ -67,15 +81,15 @@ function hasOnlyCodePoints(value: string, predicate: (codePoint: number) => bool
 function trimHttpWhitespace(value: string): string {
   let start = 0;
   let end = value.length;
-  while (start < end && isHttpWhitespace(value.charCodeAt(start))) start++;
-  while (end > start && isHttpWhitespace(value.charCodeAt(end - 1))) end--;
-  return value.slice(start, end);
+  while (start < end && isHttpWhitespace(stringCharCodeAt(value, start))) start++;
+  while (end > start && isHttpWhitespace(stringCharCodeAt(value, end - 1))) end--;
+  return stringSlice(value, start, end);
 }
 
 function trimTrailingHttpWhitespace(value: string): string {
   let end = value.length;
-  while (end > 0 && isHttpWhitespace(value.charCodeAt(end - 1))) end--;
-  return value.slice(0, end);
+  while (end > 0 && isHttpWhitespace(stringCharCodeAt(value, end - 1))) end--;
+  return stringSlice(value, 0, end);
 }
 
 function isHttpQuotedString(value: string): boolean {
@@ -88,11 +102,21 @@ function isHttpQuotedString(value: string): boolean {
   );
 }
 
+function quoteParameterValue(value: string): string {
+  let quoted = '"';
+  for (let index = 0; index < value.length; index++) {
+    const character = stringCharAt(value, index);
+    if (character === '"' || character === "\\") quoted += "\\";
+    quoted += character;
+  }
+  return quoted + '"';
+}
+
 function serializeParameterValue(value: string): string {
   if (value !== "" && hasOnlyCodePoints(value, isHttpTokenCodePoint)) {
     return value;
   }
-  return `"${value.replace(/["\\]/g, "\\$&")}"`;
+  return quoteParameterValue(value);
 }
 
 function readQuotedParameterValue(
@@ -114,7 +138,7 @@ function readQuotedParameterValue(
       }
     }
     const codePoint = codePointAt(input, position);
-    value += String.fromCodePoint(codePoint);
+    value += stringFromCodePoint(codePoint);
     position += codePointLength(codePoint);
   }
   return { value, position };
@@ -132,21 +156,21 @@ interface ParsedMimeType {
 
 function parseMimeType(input: string): ParsedMimeType | null {
   const value = trimHttpWhitespace(input);
-  const slash = value.indexOf("/");
+  const slash = stringIndexOf(value, "/");
   if (slash <= 0) return null;
 
-  const type = value.slice(0, slash);
+  const type = stringSlice(value, 0, slash);
   if (!hasOnlyCodePoints(type, isHttpTokenCodePoint)) return null;
 
   let position = slash + 1;
-  const semicolon = value.indexOf(";", position);
+  const semicolon = stringIndexOf(value, ";", position);
   const subtypeEnd = semicolon < 0 ? value.length : semicolon;
-  const subtype = trimTrailingHttpWhitespace(value.slice(position, subtypeEnd));
+  const subtype = trimTrailingHttpWhitespace(stringSlice(value, position, subtypeEnd));
   if (subtype === "" || !hasOnlyCodePoints(subtype, isHttpTokenCodePoint)) {
     return null;
   }
 
-  const parameters = new Map<string, string>();
+  const parameters = new NativeMap<string, string>();
   position = semicolon < 0 ? value.length : semicolon;
   while (position < value.length) {
     position++;
@@ -158,7 +182,7 @@ function parseMimeType(input: string): ParsedMimeType | null {
     while (position < value.length && value[position] !== ";" && value[position] !== "=") {
       position += codePointLength(codePointAt(value, position));
     }
-    const name = value.slice(nameStart, position).toLowerCase();
+    const name = stringToLowerCase(stringSlice(value, nameStart, position));
     if (position < value.length && value[position] === ";") continue;
     if (position < value.length) position++;
     if (position >= value.length) break;
@@ -176,7 +200,7 @@ function parseMimeType(input: string): ParsedMimeType | null {
       while (position < value.length && value[position] !== ";") {
         position += codePointLength(codePointAt(value, position));
       }
-      parameterValue = trimTrailingHttpWhitespace(value.slice(valueStart, position));
+      parameterValue = trimTrailingHttpWhitespace(stringSlice(value, valueStart, position));
       if (parameterValue === "") continue;
     }
 
@@ -184,20 +208,20 @@ function parseMimeType(input: string): ParsedMimeType | null {
       name !== "" &&
       hasOnlyCodePoints(name, isHttpTokenCodePoint) &&
       isHttpQuotedString(parameterValue) &&
-      !parameters.has(name)
+      !mapHas(parameters, name)
     ) {
-      parameters.set(name, parameterValue);
+      mapSet(parameters, name, parameterValue);
     }
   }
 
-  return { essence: `${type.toLowerCase()}/${subtype.toLowerCase()}`, parameters };
+  return { essence: `${stringToLowerCase(type)}/${stringToLowerCase(subtype)}`, parameters };
 }
 
 function serializeParsedMimeType(mimeType: ParsedMimeType): string {
   let serialized = mimeType.essence;
-  for (const [name, parameterValue] of mimeType.parameters) {
+  mapForEach(mimeType.parameters, (parameterValue: string, name: string) => {
     serialized += `;${name}=${serializeParameterValue(parameterValue)}`;
-  }
+  });
   return serialized;
 }
 
@@ -210,14 +234,15 @@ export function extractMimeType(header: string | null | undefined): string {
   let mimeType: ParsedMimeType | null = null;
   let essence: string | null = null;
   let charset: string | null = null;
-  for (const value of splitHeaderValues(header)) {
-    const parsed = parseMimeType(value);
+  const values = splitHeaderValues(header);
+  for (let valueIndex = 0; valueIndex < values.length; valueIndex++) {
+    const parsed = parseMimeType(values[valueIndex] ?? "");
     if (parsed === null || parsed.essence === "*/*") continue;
     if (parsed.essence !== essence) {
-      charset = parsed.parameters.get("charset") ?? null;
+      charset = mapGet(parsed.parameters, "charset") ?? null;
       essence = parsed.essence;
-    } else if (charset !== null && !parsed.parameters.has("charset")) {
-      parsed.parameters.set("charset", charset);
+    } else if (charset !== null && !mapHas(parsed.parameters, "charset")) {
+      mapSet(parsed.parameters, "charset", charset);
     }
     mimeType = parsed;
   }

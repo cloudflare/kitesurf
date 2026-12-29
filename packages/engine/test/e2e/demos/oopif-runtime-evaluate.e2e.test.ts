@@ -47,7 +47,7 @@ test("oopif-runtime-evaluate", async ({ page, cdpSession }) => {
   expect(initialViewport.result.value).toEqual([400, 300]);
 
   const inChild = (await cdpSession.send("Runtime.evaluate", {
-    expression: "globalThis.__ks_oopif_marker = 'child-realm'; globalThis.__ks_oopif_marker",
+    expression: "globalThis.__test_oopif_marker = 'child-realm'; globalThis.__test_oopif_marker",
     contextId: oopif!.id,
     returnByValue: true,
   })) as { result: { value: unknown } };
@@ -55,19 +55,19 @@ test("oopif-runtime-evaluate", async ({ page, cdpSession }) => {
 
   const inMain = (await cdpSession.send("Runtime.evaluate", {
     expression:
-      "typeof globalThis.__ks_oopif_marker === 'undefined' ? 'unset' : globalThis.__ks_oopif_marker",
+      "typeof globalThis.__test_oopif_marker === 'undefined' ? 'unset' : globalThis.__test_oopif_marker",
     contextId: 1,
     returnByValue: true,
   })) as { result: { value: unknown } };
   expect(inMain.result.value, "main realm must not see the child's global").toBe("unset");
 
   await cdpSession.send("Runtime.evaluate", {
-    expression: "globalThis.__ks_oopif_marker = 'main-realm'",
+    expression: "globalThis.__test_oopif_marker = 'main-realm'",
     contextId: 1,
     returnByValue: true,
   });
   const inChildAgain = (await cdpSession.send("Runtime.evaluate", {
-    expression: "globalThis.__ks_oopif_marker",
+    expression: "globalThis.__test_oopif_marker",
     contextId: oopif!.id,
     returnByValue: true,
   })) as { result: { value: unknown } };

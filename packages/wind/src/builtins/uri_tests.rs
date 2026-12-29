@@ -89,17 +89,23 @@ fn decode_rejects_malformed_and_invalid_utf8() {
 }
 #[test]
 fn escape_and_unescape_follow_annex_b() {
-    let escaped = ok(&escape(&u("abc-_.!~*()+ /@é€😀")));
+    let escaped = ok(&escape(&u("abc-_.!~*()+ /@é€😀")).expect("escape"));
     assert_eq!(escaped, "abc-_.%21%7E*%28%29+%20/@%E9%u20AC%uD83D%uDE00");
-    assert_eq!(ok(&escape(&[0xD800])), "%uD800");
+    assert_eq!(ok(&escape(&[0xD800]).expect("escape")), "%uD800");
     assert_eq!(
-        ok(&unescape(&u("%u0041%41%uD83D%uDE00%u00e9%u"))),
+        ok(&unescape(&u("%u0041%41%uD83D%uDE00%u00e9%u")).expect("unescape")),
         "AA😀é%u"
     );
-    assert_eq!(ok(&unescape(&u("%U0041%u0041"))), "%U0041A");
-    assert_eq!(ok(&unescape(&u("%u12"))), "%u12");
+    assert_eq!(
+        ok(&unescape(&u("%U0041%u0041")).expect("unescape")),
+        "%U0041A"
+    );
+    assert_eq!(ok(&unescape(&u("%u12")).expect("unescape")), "%u12");
     let original = u("a b/é😀");
-    assert_eq!(unescape(&escape(&original)), original);
+    assert_eq!(
+        unescape(&escape(&original).expect("escape")).expect("unescape"),
+        original
+    );
 }
 #[test]
 fn decode_uri_short_medium_long_latin1_and_wide() {
@@ -429,4 +435,15 @@ fn split_shortcut_handles_uncached_query_limits_spill_and_replaced() {
         "11:10|3:2|café/crème|REPLACED"
     );
     assert_eq!(crate::eval_fresh(script).expect("eval"), expected);
+}
+
+#[test]
+fn escape_and_unescape_controls_for_latin1_surrogates_and_percent() {
+    let script = r#"
+        [escape("caf\u00e9%\uD800"), unescape("%E9%25%uD800").charCodeAt(2), unescape("%")].join("|")
+    "#;
+    assert_eq!(
+        crate::eval_fresh(script).expect("eval"),
+        "caf%E9%25%uD800|55296|%"
+    );
 }

@@ -21,8 +21,11 @@ use wind::value::Value;
 use wind::vm::Vm;
 
 use super::backend::{V8Host, js_error_from_v8, v8_error_to_wind};
+use super::construct_result::wind_error_to_runtime;
+use super::convert::check_crossing;
 use super::handles::{SharedRef, VmSwap};
 use super::realm::{convert_in, convert_out, drain_in};
+use super::roots::VmRootScope;
 use super::runtime::{RuntimeError, with_page_realm};
 use crate::js::wind_bridge::WindBridgeHost;
 
@@ -79,6 +82,24 @@ pub(crate) fn reset_module_state() {
     MODULE_STATE.with(|cell| *cell.borrow_mut() = None);
 }
 
+/// Reclaims atoms, dropping prepared ASTs once atom growth justifies a pass.
+pub(crate) fn reclaim_idle_atoms(vm: &mut Vm, min_growth: usize) -> usize {
+    MODULE_STATE.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        if let Some(state) = slot.as_mut() {
+            if state.runtime.has_prepared() {
+                if !vm.atoms_need_reclaim(65_536) {
+                    return 0;
+                }
+                state.runtime.release_prepared_programs();
+            }
+        }
+        vm.reclaim_atoms(min_growth)
+    })
+}
+
 fn try_with_module_state<T>(run: impl FnOnce(&mut ModuleState) -> T) -> Option<T> {
     MODULE_STATE.with(|cell| {
         let mut slot = cell.try_borrow_mut().ok()?;
@@ -117,16 +138,12 @@ pub(crate) fn resolve_module(
 }
 
 fn resolve_with_import_map(specifier: &str, base: &str) -> Result<Option<String>, String> {
-    let global = super::global_this();
-    let Ok(hook) = Reflect::get(&global, &JsValue::from_str("__ks_resolve_import_map")) else {
-        return Ok(None);
-    };
-    let Ok(hook) = hook.dyn_into::<Function>() else {
+    let Some(hook) = crate::js::internals::resolve_import_map_hook() else {
         return Ok(None);
     };
     let resolved = hook
         .call2(
-            &global,
+            &JsValue::UNDEFINED,
             &JsValue::from_str(specifier),
             &JsValue::from_str(base),
         )
@@ -144,27 +161,23 @@ pub(crate) fn call_v8_import(
     referrer: &JsValue,
     opts: &JsValue,
 ) -> Result<JsValue, JsError> {
-    let global = super::global_this();
-    let hook = {
-        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-        Reflect::get(&global, &JsValue::from_str("__ks_import"))
+    if shared.borrow().is_frame {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "dynamic import is isolated from iframe realms",
+        ));
     }
-    .ok()
-    .and_then(|value| value.dyn_into::<Function>().ok())
-    .ok_or_else(|| JsError::new(ErrorKind::TypeError, "dynamic import is unavailable"))?;
+    let hook = crate::js::internals::dynamic_import_hook()
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "dynamic import is unavailable"))?;
     let args = Array::new();
     args.push(spec);
     args.push(referrer);
     args.push(opts);
     let result = {
-        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+        let _swap = VmSwap::enter(vm, shared.clone()).ok_or_else(super::handles::crossing_error)?;
         Reflect::apply(&hook, &JsValue::UNDEFINED, &args)
     };
     result.map_err(|error| v8_error_to_wind(vm, shared, &error))
-}
-
-fn internal_hook(name: &'static str) -> Option<Function> {
-    crate::js::internals::get(name).and_then(|value| value.dyn_into::<Function>().ok())
 }
 
 /// Describes a thrown or rejected V8 value for the message of a failed import.
@@ -182,7 +195,7 @@ async fn await_promise(value: &JsValue) -> Result<JsValue, String> {
 }
 
 async fn try_native_import(url: &str, module_type: Option<&str>) -> Option<JsValue> {
-    let hook = internal_hook("nativeImport")?;
+    let hook = crate::js::internals::native_import_hook()?;
     let module_type = module_type.map_or(JsValue::UNDEFINED, JsValue::from_str);
     let result = hook
         .call2(&JsValue::UNDEFINED, &JsValue::from_str(url), &module_type)
@@ -307,14 +320,13 @@ async fn fetch_module(
     referrer: &str,
     module_type: Option<&str>,
 ) -> Result<FetchedModule, String> {
-    if let Some(hook) = internal_hook("fetchModuleSource") {
+    if let Some(hook) = crate::js::internals::fetch_module_source_hook() {
         return fetch_via_hook(&hook, url, referrer, module_type).await;
     }
     fetch_via_fetch(url, module_type).await
 }
 
-type PrefetchFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
-
+type PrefetchFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ImportError>> + 'a>>;
 type SourceMap = HashMap<ModuleKey, CachedSource>;
 
 fn cached_from_payload(url: &str, payload: FetchedModule) -> Result<CachedSource, String> {
@@ -414,7 +426,9 @@ async fn load_source_shared(
         try_with_module_state(|state| {
             state.source_inflight.remove(&task_key);
             if let Ok(source) = &outcome {
-                state.sources.insert(task_key.clone(), source.clone());
+                if state.sources.len() < crate::js::wind_bridge::security::MAX_CACHED_MODULES {
+                    state.sources.insert(task_key.clone(), source.clone());
+                }
             }
         });
         match outcome {
@@ -428,17 +442,21 @@ async fn load_source_shared(
     await_source_promise(promise).await
 }
 
-fn requests_of(source: &str) -> Result<Vec<(String, Option<String>)>, String> {
+fn requests_of(source: &str) -> Result<Vec<(String, Option<String>)>, ImportError> {
+    fn parse_error(error: JsError) -> ImportError {
+        ImportError::Value(super::error::error_to_js(&RuntimeError::from_js(
+            &error, None, None,
+        )))
+    }
     let mut atoms = AtomTable::new();
-    let program = parse_module(source, &mut atoms).map_err(|error| format!("{error}"))?;
-    let info = extract_module_info(&program, &mut atoms).map_err(|error| format!("{error}"))?;
+    let program = parse_module(source, &mut atoms).map_err(parse_error)?;
+    let info = extract_module_info(&program, &mut atoms).map_err(parse_error)?;
     Ok(info
         .requests
         .into_iter()
         .map(|request| (request.specifier, request.mod_type))
         .collect())
 }
-
 fn prefetch<'a>(
     url: String,
     referrer: String,
@@ -513,31 +531,59 @@ fn convert_namespace(
     shared: &SharedRef,
     namespace: Value,
 ) -> Result<JsValue, RuntimeError> {
-    let keys = wind::vm::own_enumerable_keys(vm, host, namespace)
+    let mut scope = VmRootScope::enter(vm);
+    scope.root(namespace);
+    let keys = wind::vm::own_enumerable_keys(scope.vm(), host, namespace)
         .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+    for &key in &keys {
+        scope.root(key);
+    }
     let object = Object::new();
     for key in keys {
-        let value = wind::vm::get_element(vm, host, namespace, key)
+        let value = wind::vm::get_element(scope.vm(), host, namespace, key)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        let key_js = convert_out(vm, shared, key);
-        let value_js = convert_out(vm, shared, value);
+        scope.root(value);
+        let key_js = convert_out(scope.vm(), shared, key);
+        let value_js = convert_out(scope.vm(), shared, value);
+        check_crossing(scope.vm())
+            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
         let _ = Reflect::set(&object, &key_js, &value_js);
     }
     define_module_tag(&object);
-    let _ = vm.reclaim_atoms(64);
+    let _ = reclaim_idle_atoms(scope.vm(), 64);
     Ok(object.into())
 }
-
 enum ImportStep {
     Done(JsValue),
     Waiting(Array),
+}
+
+#[derive(Clone)]
+enum ImportError {
+    Message(String),
+    Value(JsValue),
+}
+
+impl From<String> for ImportError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl ImportError {
+    fn into_js(self) -> JsValue {
+        match self {
+            Self::Message(message) => JsValue::from_str(&message),
+            Self::Value(value) => value,
+        }
+    }
 }
 
 async fn import_entry(
     resolved: String,
     referrer_url: String,
     module_type: Option<String>,
-) -> Result<JsValue, String> {
+) -> Result<JsValue, ImportError> {
     if let Some(namespace) = try_native_import(&resolved, module_type.as_deref()).await {
         return Ok(namespace);
     }
@@ -564,35 +610,35 @@ async fn import_entry(
             sources: &converted,
         };
         let started = try_with_module_state(|state| {
-            let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
-            state
-                .runtime
-                .start_import(
+            let result = {
+                let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
+                state.runtime.start_import(
                     vm,
                     Some(hooks),
                     &mut loader,
                     &entry_url,
                     entry_type.as_deref(),
                 )
-                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
+            };
+            result.map_err(|error| wind_error_to_runtime(vm, host, shared, &error, None))
         })
         .ok_or_else(RuntimeError::busy)?;
         started
     })
-    .map_err(|error| error.stack)?;
+    .map_err(|error| ImportError::Value(super::error::error_to_js(&error)))?;
 
     loop {
         let step = with_page_realm(|vm, host, shared| {
             drain_in(vm, host, Value::UNDEFINED)
-                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+                .map_err(|error| wind_error_to_runtime(vm, host, shared, &error, None))?;
             let empty = HashMap::new();
             let mut loader = CacheLoader { sources: &empty };
             let polled = try_with_module_state(|state| {
-                let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
-                state
-                    .runtime
-                    .poll_import(vm, Some(hooks), &mut loader, id)
-                    .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
+                let result = {
+                    let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
+                    state.runtime.poll_import(vm, Some(hooks), &mut loader, id)
+                };
+                result.map_err(|error| wind_error_to_runtime(vm, host, shared, &error, None))
             })
             .ok_or_else(RuntimeError::busy)?;
             match polled? {
@@ -620,7 +666,7 @@ async fn import_entry(
         });
         match step {
             Ok(ImportStep::Done(value)) => return Ok(value),
-            Err(error) => return Err(error.stack),
+            Err(error) => return Err(ImportError::Value(super::error::error_to_js(&error))),
             Ok(ImportStep::Waiting(list)) => {
                 let waiters = Array::new();
                 for index in 0..list.length() {
@@ -675,23 +721,24 @@ pub(crate) fn spawn_import(
                     Some(namespace) => Ok(namespace),
                     None => import_entry(resolved, referrer_url, module_type).await,
                 };
-                let final_outcome: Result<JsValue, String> = match try_with_module_state(|state| {
-                    state.inflight.remove(&task_key);
-                    match state.namespaces.get(&task_key).cloned() {
-                        Some(existing) => Ok(existing),
-                        None => match &outcome {
-                            Ok(namespace) => {
-                                state.namespaces.insert(task_key.clone(), namespace.clone());
-                                Ok(namespace.clone())
-                            }
-                            Err(message) => Err(message.clone()),
-                        },
-                    }
-                }) {
-                    Some(result) => result,
-                    None => outcome,
-                };
-                final_outcome.map_err(|message| JsValue::from_str(&message))
+                let final_outcome: Result<JsValue, ImportError> =
+                    match try_with_module_state(|state| {
+                        state.inflight.remove(&task_key);
+                        match state.namespaces.get(&task_key).cloned() {
+                            Some(existing) => Ok(existing),
+                            None => match &outcome {
+                                Ok(namespace) => {
+                                    state.namespaces.insert(task_key.clone(), namespace.clone());
+                                    Ok(namespace.clone())
+                                }
+                                Err(error) => Err(error.clone()),
+                            },
+                        }
+                    }) {
+                        Some(result) => result,
+                        None => outcome,
+                    };
+                final_outcome.map_err(|error| error.into_js())
             }));
             let _ = try_with_module_state(|state| {
                 state.inflight.insert(key.clone(), promise.clone());

@@ -59,8 +59,7 @@ fn invalid_regex_literals_still_fail_at_parse_time() {
     }
     let mut atoms = AtomTable::new();
     assert!(parse_script("let r=/a/g;", &mut atoms, false).is_ok());
-    let mut cache = RegExpCache::new();
-    assert!(cache.compile(&units("a"), flags(0)).is_ok());
+    assert!(compile(&units("a"), flags(0)).is_ok());
 }
 
 #[test]
@@ -118,8 +117,12 @@ fn match_range(result: Option<RegExpMatch>) -> Range<u32> {
     result.expect("match").range
 }
 
+fn compile(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp, JsError> {
+    let named = scan_pattern(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0).named;
+    CompiledRegExp::compile_with(pattern, flags, named)
+}
+
 fn exec_at(
-    cache: &mut RegExpCache,
     heap: &mut Heap,
     pattern: &str,
     bits: u16,
@@ -127,13 +130,13 @@ fn exec_at(
     start: u32,
 ) -> Option<RegExpMatch> {
     let pattern = heap.strings.intern_str(pattern);
-    cache
-        .exec(heap, pattern, flags(bits), input, start)
-        .expect("exec")
+    let units = heap.strings.code_units(pattern);
+    let compiled = compile(&units, flags(bits)).expect("exec");
+    compiled.exec_heap(heap, input, start)
 }
 
 fn assert_escape(heap: &mut Heap, input: StringId, expected: &str) {
-    let escaped = escape_regexp_pattern(heap, input);
+    let escaped = escape_regexp_pattern(heap, input).expect("escape");
     assert_eq!(heap_text(heap, escaped), expected);
 }
 
@@ -154,8 +157,7 @@ fn flags_parse_validate_and_sort() {
     assert!(validate_regexp_flags(flags(0x8000)).is_err());
     let both = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
     assert!(validate_regexp_flags(flags(both)).is_err());
-    let mut cache = RegExpCache::new();
-    let compiled = cache.compile(&units("a"), flags(RegExpFlags::UNICODE_SETS));
+    let compiled = compile(&units("a"), flags(RegExpFlags::UNICODE_SETS));
     assert!(compiled.is_ok());
 }
 
@@ -186,17 +188,12 @@ fn cache_reuses_hits_and_evicts_lru_at_capacity() {
 
 #[test]
 fn match_returns_captures_named_indices_and_sticky() {
-    let mut bad_cache = RegExpCache::new();
-    let err = bad_cache
-        .compile(&units("("), flags(0))
-        .expect_err("bad group");
+    let err = compile(&units("("), flags(0)).expect_err("bad group");
     assert_eq!(err.kind, ErrorKind::SyntaxError);
-    assert!(bad_cache.is_empty());
     let mut heap = Heap::new();
-    let mut cache = RegExpCache::new();
     let input = heap.strings.intern_str("2026-12");
     let pattern = r"(?<year>\d{4})-(?<month>\d{2})";
-    let matched = exec_at(&mut cache, &mut heap, pattern, 0, input, 0).expect("match");
+    let matched = exec_at(&mut heap, pattern, 0, input, 0).expect("match");
     assert_eq!(matched.range, 0..7);
     assert_eq!(matched.captures, vec![Some(0..4), Some(5..7)]);
     assert_eq!(matched.named_groups.len(), 2);
@@ -209,15 +206,7 @@ fn match_returns_captures_named_indices_and_sticky() {
     assert!(matched.indices.is_none());
 
     let input = heap.strings.intern_str("ac");
-    let indexed = exec_at(
-        &mut cache,
-        &mut heap,
-        "(a)(b)?",
-        RegExpFlags::HAS_INDICES,
-        input,
-        0,
-    )
-    .expect("match");
+    let indexed = exec_at(&mut heap, "(a)(b)?", RegExpFlags::HAS_INDICES, input, 0).expect("match");
     assert_eq!(indexed.range, 0..1);
     assert_eq!(indexed.captures, vec![Some(0..1), None]);
     let expected = [Some(0..1), Some(0..1), None];
@@ -225,41 +214,39 @@ fn match_returns_captures_named_indices_and_sticky() {
 
     let sticky = RegExpFlags::STICKY;
     let input = heap.strings.intern_str("ab");
-    assert!(exec_at(&mut cache, &mut heap, "b", sticky, input, 0).is_none());
-    let at_one = exec_at(&mut cache, &mut heap, "b", sticky, input, 1).expect("match");
+    assert!(exec_at(&mut heap, "b", sticky, input, 0).is_none());
+    let at_one = exec_at(&mut heap, "b", sticky, input, 1).expect("match");
     assert_eq!(at_one.range, 1..2);
 }
 
 #[test]
 fn latin1_fast_path_keeps_utf16_offsets() {
     let mut heap = Heap::new();
-    let mut cache = RegExpCache::new();
     let latin = heap.strings.intern_str("café");
-    let matched = exec_at(&mut cache, &mut heap, "é", 0, latin, 0).expect("match");
+    let matched = exec_at(&mut heap, "é", 0, latin, 0).expect("match");
     assert_eq!(matched.range, 3..4);
     let ascii = heap.strings.intern_str("abc");
-    let matched = exec_at(&mut cache, &mut heap, "b", 0, ascii, 0).expect("match");
+    let matched = exec_at(&mut heap, "b", 0, ascii, 0).expect("match");
     assert_eq!(matched.range, 1..2);
 }
 
 #[test]
 fn utf16_and_str_paths_handle_non_bmp_and_lone_surrogates() {
     let mut heap = Heap::new();
-    let mut cache = RegExpCache::new();
     let emoji_input = heap.strings.intern_str("a😀b");
     let unicode = RegExpFlags::UNICODE;
-    let matched = exec_at(&mut cache, &mut heap, "😀", unicode, emoji_input, 0);
+    let matched = exec_at(&mut heap, "😀", unicode, emoji_input, 0);
     assert_eq!(match_range(matched), 1..3);
-    let matched = exec_at(&mut cache, &mut heap, "b", 0, emoji_input, 0);
+    let matched = exec_at(&mut heap, "b", 0, emoji_input, 0);
     assert_eq!(match_range(matched), 3..4);
 
     let lone = heap.strings.intern_utf16(&[0x0061, 0xD800, 0x0062]);
-    let matched = exec_at(&mut cache, &mut heap, "a.b", 0, lone, 0);
+    let matched = exec_at(&mut heap, "a.b", 0, lone, 0);
     assert_eq!(match_range(matched), 0..3);
 
     let greek = heap.strings.intern_str("αβγ");
     assert!(heap.strings.is_utf16(greek));
-    let matched = exec_at(&mut cache, &mut heap, "β", 0, greek, 0);
+    let matched = exec_at(&mut heap, "β", 0, greek, 0);
     assert_eq!(match_range(matched), 1..2);
 }
 
@@ -304,9 +291,34 @@ fn regexp_source_escaping_matches_es2025() {
     ];
     for (input, expected) in cases {
         let input = heap.strings.intern_str(input);
-        let source = escape_regexp_source(&mut heap, input);
+        let source = escape_regexp_source(&mut heap, input).expect("source");
         assert_eq!(heap_text(&heap, source), expected);
     }
+}
+
+#[test]
+fn escape_regexp_limits_match_output_size() {
+    let mut heap = Heap::new();
+    heap.strings.set_max_string_units(11);
+    let lone = heap.strings.intern_utf16(&[0xD800, 0xD800]);
+    let error = escape_regexp_pattern(&mut heap, lone).expect_err("too long");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    let one = heap.strings.intern_utf16(&[0xD800]);
+    escape_regexp_pattern(&mut heap, one).expect("fits");
+    let controls = heap
+        .strings
+        .intern_utf16(&[0x0009, 0x0009, 0x0009, 0x0009, 0x0009, 0x0009]);
+    let error = escape_regexp_pattern(&mut heap, controls).expect_err("too long");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    let tab = heap.strings.intern_utf16(&[0x0009]);
+    let escaped = escape_regexp_pattern(&mut heap, tab).expect("fits");
+    assert_eq!(heap_text(&heap, escaped), "\\t");
+    let lines = heap.strings.intern_utf16(&[0x2028, 0x2028]);
+    let error = escape_regexp_source(&mut heap, lines).expect_err("too long");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    let line = heap.strings.intern_utf16(&[0x2028]);
+    let escaped = escape_regexp_source(&mut heap, line).expect("fits");
+    assert_eq!(heap_text(&heap, escaped), "\\u2028");
 }
 
 #[test]

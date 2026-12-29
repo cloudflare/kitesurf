@@ -476,6 +476,17 @@ impl Realm {
         Self::bootstrap(Vm::new(), options)
     }
 
+    /// Builds a realm for build-time pre-initialization with fixed atom seed 0.
+    /// Call `rekey()` at runtime before executing page scripts.
+    pub fn new_for_preinit() -> Result<Self, JsError> {
+        Self::bootstrap(Vm::with_atom_seed(0), RealmOptions::default())
+    }
+
+    /// Re-keys the realm's atom table with the runtime instance hash seed.
+    pub fn rekey(&mut self) {
+        self.vm.rekey();
+    }
+
     fn bootstrap(mut vm: Vm, options: RealmOptions) -> Result<Self, JsError> {
         vm.proposals = options.proposals;
         let mut host = BootstrapHost;
@@ -932,5 +943,46 @@ mod tests {
         assert!(!TEST_FLAG.load(Ordering::Relaxed));
         assert!(realm.vm.prime_interpreter_with(&TEST_FLAG));
         assert!(TEST_FLAG.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn preinit_realm_leaves_seed_unread_and_rekey_preserves_atoms() {
+        use crate::atom::Atom;
+
+        let raw_before = crate::hash::raw_seed_for_test();
+        let reads_before = crate::hash::seed_reads_for_test();
+        let mut realm = Realm::new_for_preinit().expect("preinit realm");
+        let custom_a = realm.vm.atoms.intern("preinit_custom_alpha");
+        let custom_b = realm.vm.atoms.intern("preinit_custom_beta");
+        let global_this = realm
+            .vm
+            .atoms
+            .find("globalThis")
+            .expect("bootstrap globalThis");
+
+        assert_eq!(crate::hash::seed_reads_for_test(), reads_before);
+        if raw_before == 0 {
+            assert_eq!(crate::hash::raw_seed_for_test(), 0);
+        }
+        assert_eq!(realm.vm.atoms.seed_for_test(), 0);
+
+        realm.rekey();
+        let live_seed = crate::hash::raw_seed_for_test();
+        assert_ne!(live_seed, 0);
+        assert_eq!(realm.vm.atoms.seed_for_test(), live_seed);
+
+        for (atom, name) in [
+            (Atom::PROTOTYPE, "prototype"),
+            (Atom::LENGTH, "length"),
+            (Atom::TO_STRING, "toString"),
+            (Atom::ENTRIES, "entries"),
+            (global_this, "globalThis"),
+            (custom_a, "preinit_custom_alpha"),
+            (custom_b, "preinit_custom_beta"),
+        ] {
+            assert_eq!(realm.vm.atoms.find(name), Some(atom), "{name}");
+            assert_eq!(realm.vm.atoms.intern(name), atom, "{name}");
+            assert_eq!(realm.vm.atoms.resolve(atom), Some(name), "{name}");
+        }
     }
 }

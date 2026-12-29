@@ -131,9 +131,7 @@ const MAX_CONNECTED_NODE_ANCESTOR_HOPS = 8192;
 function notifyConnectedCallbacks(child: NodeBase): void {
   const hook = ksInternals.notifyConnected;
   if (typeof hook === "function") {
-    try {
-      hook(child);
-    } catch {}
+    hook(child);
   }
 }
 

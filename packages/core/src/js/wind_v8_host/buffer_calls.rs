@@ -12,7 +12,7 @@ use wind::vm::Vm;
 
 use super::backend::{ArmV8Ran, enter_crossing, js_error_from_v8, v8_error_to_wind};
 use super::buffers::BinaryIntrinsics;
-use super::convert::{v8_to_wind, wind_to_v8};
+use super::convert::{check_crossing, v8_to_wind, wind_to_v8};
 use super::handles::SharedRef;
 
 fn type_error(message: &str) -> JsError {
@@ -47,20 +47,16 @@ fn resolve_view(
             .ok_or_else(|| type_error("invalid TypedArray kind"))?
     };
     let args = if spec.tracking {
-        intrinsics
-            .args(&[
-                buffer.clone(),
-                JsValue::from_f64(f64::from(spec.byte_offset)),
-            ])
-            .ok_or_else(|| type_error("could not build view arguments"))?
+        intrinsics.args(&[
+            buffer.clone(),
+            JsValue::from_f64(f64::from(spec.byte_offset)),
+        ])
     } else {
-        intrinsics
-            .args(&[
-                buffer.clone(),
-                JsValue::from_f64(f64::from(spec.byte_offset)),
-                JsValue::from_f64(f64::from(spec.length)),
-            ])
-            .ok_or_else(|| type_error("could not build view arguments"))?
+        intrinsics.args(&[
+            buffer.clone(),
+            JsValue::from_f64(f64::from(spec.byte_offset)),
+            JsValue::from_f64(f64::from(spec.length)),
+        ])
     };
     let value = intrinsics
         .construct(&ctor, &args)
@@ -90,14 +86,13 @@ pub(crate) fn host_buffer_op(
     for &arg in args {
         converted_args.push(wind_to_v8(vm, shared, arg));
     }
-    let Some(args_js) = intrinsics.args(&converted_args) else {
-        return Some(Err(type_error("could not build buffer call arguments")));
-    };
+    if let Err(error) = check_crossing(vm) {
+        return Some(Err(error));
+    }
+    let args_js = intrinsics.args(&converted_args);
     let (this, method_fn) = match view {
         Some(spec) => {
-            let Some(method_fn) = intrinsics.typed_methods.get(method).cloned() else {
-                return Some(Err(type_error("buffer method is not callable")));
-            };
+            let method_fn = intrinsics.typed_methods.get(method).cloned()?;
             let this = match resolve_view(vm, shared, &intrinsics, &spec, &buffer) {
                 Ok(this) => this,
                 Err(error) => return Some(Err(error)),
@@ -110,9 +105,7 @@ pub(crate) fn host_buffer_op(
             } else {
                 &intrinsics.ab_methods
             };
-            let Some(method_fn) = table.get(method).cloned() else {
-                return Some(Err(type_error("buffer method is not callable")));
-            };
+            let method_fn = table.get(method).cloned()?;
             (buffer, method_fn)
         }
     };

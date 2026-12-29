@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use crate::builtins::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch, Steps};
+use crate::builtins::regexp_cache::{CompiledRegExp, RegExpMatch, Steps};
 use crate::heap::Heap;
 use crate::parser::RegExpFlags as Flags;
 use crate::string::TextView;
@@ -114,8 +114,7 @@ fn spans(matched: RegExpMatch) -> Spans {
 
 fn compare(heap: &mut Heap, pattern: &str, bits: u16, subjects: &[Vec<u16>]) {
     let pattern_units: Vec<u16> = pattern.encode_utf16().collect();
-    let compiled = RegExpCache::new()
-        .compile(&pattern_units, Flags(bits))
+    let compiled = CompiledRegExp::compile_with(&pattern_units, Flags(bits), Vec::new())
         .unwrap_or_else(|_| panic!("/{pattern}/ {bits:#x}"));
     let plain = compiled.regex.clone().without_hints();
     for subject in subjects {
@@ -183,9 +182,8 @@ fn start_scanner_patterns_match_without_hints() {
         .collect();
     compare(&mut heap, &many, 0, std::slice::from_ref(&subject));
     let units: Vec<u16> = many.encode_utf16().collect();
-    let compiled = RegExpCache::new()
-        .compile(&units, Flags(0))
-        .expect("many alternatives");
+    let compiled =
+        CompiledRegExp::compile_with(&units, Flags(0), Vec::new()).expect("many alternatives");
     let id = heap.strings.intern_utf16(&subject);
     let found = compiled.exec_heap(&mut heap, id, 24).expect("many match");
     assert_eq!(found.range, 24..28, "many alternatives match");

@@ -433,3 +433,77 @@ fn free_refs_param_defaults_hoisted_fns_and_block_shadowing() {
         "ReferenceError,10,ReferenceError,1,ReferenceError,11,6,3,ReferenceError,10",
     );
 }
+
+#[test]
+fn annex_b_for_head_initializer_reads_later_let_as_tdz() {
+    assert!(throws_reference_error(
+        "function f(o) { for (var x = y in o) {} let y = 1; return x; } f({});"
+    ));
+    assert!(throws_reference_error(
+        "function leave(v) { let a = 1; let b = v; return 0; } \
+         function read(o) { for (var x = y in o) {} let y = 1; return x; } \
+         function invoke(f, v) { return f(v); } \
+         var fn = leave, arg = { secret: 42 }, got; \
+         for (var i = 0; i < 2; i++) { got = invoke(fn, arg); fn = read; arg = {}; } \
+         got;"
+    ));
+}
+
+#[test]
+fn annex_b_for_head_initializer_does_not_leak_empty() {
+    assert!(throws_reference_error(
+        "function poison() { let a = 1; if (1e9 === 0) { t; } return; let t = 2; } \
+         function leak(o) { for (var x = y in o) {} let y = 1; return x; } \
+         function invoke(f, v) { return f(v); } \
+         var fn = poison, got; \
+         for (var i = 0; i < 2; i++) { got = invoke(fn, {}); fn = leak; } \
+         got;"
+    ));
+}
+
+#[test]
+fn annex_b_for_head_initializer_counts_arguments_and_rest() {
+    assert_eq!(
+        crate::eval_fresh(
+            "function f() { for (var x = arguments in {}) {} return x.length; } f(1, 2)"
+        )
+        .expect("arguments"),
+        "2"
+    );
+    assert_eq!(
+        crate::eval_fresh(
+            "function g(...r) { for (var x = r in {}) {} \
+             return x[0] + ',' + x[1] + ',' + r.length; } g(1, 2)"
+        )
+        .expect("rest"),
+        "1,2,2"
+    );
+}
+
+#[test]
+fn annex_b_for_head_initializer_closure_captures_later_bindings() {
+    assert_eq!(
+        crate::eval_fresh(
+            "function f(p) { \
+             for (var x = function () { return [q, c, p].join(','); } in {}) {} \
+             let q = 1; const c = 2; return x(); } f(3)"
+        )
+        .expect("closure"),
+        "1,2,3"
+    );
+    assert!(throws_reference_error(
+        "function f() { for (var x = (() => q)() in {}) {} let q = 1; } f();"
+    ));
+}
+
+#[test]
+fn annex_b_for_head_initializer_reads_before_the_loop_object() {
+    assert_eq!(
+        crate::eval_fresh(
+            "function f(o) { for (var x = a in (a = 1, o)) {} var a; return x; } \
+             String(f({}))"
+        )
+        .expect("initializer order"),
+        "undefined"
+    );
+}

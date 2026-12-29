@@ -11,6 +11,7 @@ use crate::compiler::expr::unwrap_paren;
 use crate::compiler::ic_slots::OWNED_IC_SLOT_LIMIT;
 use crate::compiler::private_names::PRIVATE_ACCESS;
 use crate::compiler::scope::BindingKind;
+use crate::compiler::spill::{out_of_registers, reg_count, reg_index, too_many_arguments};
 use crate::error::{ErrorKind, Span, error};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -91,8 +92,14 @@ impl<'a> Compiler<'a> {
         wrap: bool,
         span: Span,
     ) -> Result<(), JsError> {
+        if arg_ids.len() > usize::from(u16::MAX) {
+            return Err(too_many_arguments());
+        }
         for (index, &arg) in arg_ids.iter().enumerate() {
-            let reg = first + index as u8;
+            let offset = usize::from(first)
+                .checked_add(index)
+                .ok_or_else(out_of_registers)?;
+            let reg = reg_index(offset)?;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
                 self.compile_expr_to(inner, reg)?;
             } else {
@@ -128,15 +135,15 @@ impl<'a> Compiler<'a> {
         &mut self,
         dst: u8,
         base: u8,
-        argc: u16,
+        argc: u8,
         arg_ids: &[ExprId],
         slot: Option<u8>,
         span: Span,
     ) -> Result<(), JsError> {
         self.emit_call_args(base + 2, arg_ids, false, span)?;
         match slot {
-            Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc as u8, slot, span),
-            None => self.emit_abc(Opcode::Call, base, argc as u8, 0, span),
+            Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc, slot, span),
+            None => self.emit_abc(Opcode::Call, base, argc, 0, span),
         }
         self.emit_mov(dst, base, span);
         Ok(())
@@ -432,6 +439,9 @@ impl<'a> Compiler<'a> {
         arg_ids: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
+        if arg_ids.len() > usize::from(u16::MAX) {
+            return Err(too_many_arguments());
+        }
         let arena = self.arena;
         let mark = self.temp_mark();
         let target = self.array_target_reg(dst, span)?;
@@ -591,7 +601,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
         if !self.temps_fit(2 + argc) {
             let call = super::LargeCall::Computed {
                 object,
@@ -600,10 +610,10 @@ impl<'a> Compiler<'a> {
             return self.emit_large_call(dst, call, arg_ids, true, span);
         }
         let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + argc, span)?;
+        let base = self.alloc_temps(reg_count(2 + argc)?, span)?;
         self.compile_expr_to(object, base + 1)?;
         self.emit_element_of(base, (base + 1, key_expr), false, span, span)?;
-        self.emit_call_tail(dst, base, argc, arg_ids, None, span)?;
+        self.emit_call_tail(dst, base, reg_index(argc)?, arg_ids, None, span)?;
         self.free_temps(mark);
         Ok(())
     }
@@ -619,20 +629,20 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
         if !self.temps_fit(2 + argc) {
             let call = super::LargeCall::Private { object, raw };
             return self.emit_large_call(dst, call, arg_ids, true, span);
         }
         let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + argc, span)?;
+        let base = self.alloc_temps(reg_count(2 + argc)?, span)?;
         self.compile_expr_to(object, base + 1)?;
         let slot = self.private_slot(raw, PRIVATE_ACCESS)?;
         if slot.is_none() {
             self.emit_private_get(base, base + 1, raw, span)?;
         }
         let slot = self.load_method_before(base, slot, arg_ids, span)?;
-        self.emit_call_tail(dst, base, argc, arg_ids, slot, span)?;
+        self.emit_call_tail(dst, base, reg_index(argc)?, arg_ids, slot, span)?;
         self.free_temps(mark);
         Ok(())
     }
@@ -645,14 +655,17 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
         let mark = self.temp_mark();
-        let base = self.alloc_temps(argc.max(1), span)?;
+        let base = self.alloc_temps(reg_count(argc.max(1))?, span)?;
         for (i, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + i as u8)?;
+            let offset = usize::from(base)
+                .checked_add(i)
+                .ok_or_else(out_of_registers)?;
+            self.compile_expr_to(arg, reg_index(offset)?)?;
         }
-        let payload = base as u32 | ((argc as u32) << 8);
-        self.emit_ext(ExtOp::DynamicImport, dst as u16, payload, span);
+        let payload = u32::from(base) | (u32::from(reg_count(argc)?) << 8);
+        self.emit_ext(ExtOp::DynamicImport, u16::from(dst), payload, span);
         self.free_temps(mark);
         Ok(())
     }

@@ -159,7 +159,7 @@ impl Compiler<'_> {
             .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }));
         let argc = u8::try_from(arg_ids.len())
             .ok()
-            .filter(|&argc| !has_spread && self.temps_fit(u16::from(argc)));
+            .filter(|&argc| !has_spread && self.temps_fit(usize::from(argc)));
         let mark = self.temp_mark();
         let first = self.alloc_temps(argc.map_or(1, u16::from), span)?;
         debug_assert_eq!(first, base + 2);

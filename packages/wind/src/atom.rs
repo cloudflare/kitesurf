@@ -7,6 +7,8 @@
 use hashbrown::HashTable;
 
 use crate::builtins::number_ops::DIGIT_PAIRS;
+use crate::error::{ErrorKind, JsError};
+use crate::hash::{hash_bytes, seed};
 use crate::value::{StringId, SymbolId};
 
 /// Compact interned identifier or property key.
@@ -107,8 +109,8 @@ impl Atom {
     pub(crate) const ARRAY_ITER_INDEX: Self = Self(23).hidden();
     pub(crate) const ARRAY_ITER_KIND: Self = Self(24).hidden();
     pub(crate) const STRING_ITER_PROTO: Self = Self(25);
-    pub(crate) const STRING_ITER_TARGET: Self = Self(26);
-    pub(crate) const STRING_ITER_INDEX: Self = Self(27);
+    pub(crate) const STRING_ITER_TARGET: Self = Self(26).hidden();
+    pub(crate) const STRING_ITER_INDEX: Self = Self(27).hidden();
     pub(crate) const APPLY: Self = Self(28);
     pub(crate) const CONSTRUCT: Self = Self(29);
     pub(crate) const HAS: Self = Self(30);
@@ -139,6 +141,18 @@ impl Atom {
     pub const INVALID: Self = Self(u32::MAX);
     /// Bit marking a symbol-keyed atom; bit 31 clear means a string atom.
     pub const SYMBOL_BIT: u32 = 1 << 31;
+    /// Highest valid string-atom index, strictly disjoint from private and public symbol bits.
+    pub const MAX_STRING_ID: u32 = PRIVATE_SYMBOL_BIT - 1;
+
+    /// Builds a validated string atom, rejecting indices in symbol or sentinel space.
+    #[inline]
+    pub const fn from_string_id(id: u32) -> Option<Self> {
+        if id < PRIVATE_SYMBOL_BIT {
+            Some(Self(id))
+        } else {
+            None
+        }
+    }
 
     /// Returns the raw numeric identifier.
     #[inline]
@@ -246,66 +260,15 @@ pub(crate) fn format_u64(n: u64, buf: &mut [u8; 20]) -> &str {
     write_digits(n, buf)
 }
 
-const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 /// Offset sentinel marking a freed atom slot.
 const FREE_OFFSET: u32 = u32::MAX;
+/// Maximum byte offset in `AtomTable::buf`, strictly below `FREE_OFFSET`.
+const MAX_BUF_OFFSET: usize = (FREE_OFFSET - 1) as usize;
 
-#[inline]
-fn mix_word(hash: u64, word: u64) -> u64 {
-    (hash.rotate_left(5) ^ word).wrapping_mul(FX_K)
-}
-
-#[inline]
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let len = bytes.len();
-    let mut hash = len as u64;
-    let mut i = 0usize;
-    while i + 8 <= len {
-        let Ok(chunk) = <[u8; 8]>::try_from(&bytes[i..i + 8]) else {
-            break;
-        };
-        hash = mix_word(hash, u64::from_le_bytes(chunk));
-        i += 8;
-    }
-    let tail = match &bytes[i..] {
-        [] => 0u64,
-        [a] => u64::from(*a),
-        [a, b] => u64::from(*a) | (u64::from(*b) << 8),
-        [a, b, c] => u64::from(*a) | (u64::from(*b) << 8) | (u64::from(*c) << 16),
-        [a, b, c, d] => {
-            u64::from(*a) | (u64::from(*b) << 8) | (u64::from(*c) << 16) | (u64::from(*d) << 24)
-        }
-        [a, b, c, d, e] => {
-            u64::from(*a)
-                | (u64::from(*b) << 8)
-                | (u64::from(*c) << 16)
-                | (u64::from(*d) << 24)
-                | (u64::from(*e) << 32)
-        }
-        [a, b, c, d, e, f] => {
-            u64::from(*a)
-                | (u64::from(*b) << 8)
-                | (u64::from(*c) << 16)
-                | (u64::from(*d) << 24)
-                | (u64::from(*e) << 32)
-                | (u64::from(*f) << 40)
-        }
-        [a, b, c, d, e, f, g] => {
-            u64::from(*a)
-                | (u64::from(*b) << 8)
-                | (u64::from(*c) << 16)
-                | (u64::from(*d) << 24)
-                | (u64::from(*e) << 32)
-                | (u64::from(*f) << 40)
-                | (u64::from(*g) << 48)
-        }
-        [a, b, c, d, e, f, g, h] => u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
-        _ => 0,
-    };
-    if !bytes[i..].is_empty() {
-        hash = mix_word(hash, tail);
-    }
-    hash ^ (hash >> 32)
+#[cold]
+#[inline(never)]
+fn atom_limit_error(message: &'static str) -> JsError {
+    JsError::new(ErrorKind::RangeError, message)
 }
 
 #[inline]
@@ -337,8 +300,8 @@ fn entry_bytes<'a>(buf: &'a str, offsets: &[(u32, u32)], id: u32) -> &'a [u8] {
 }
 
 #[inline]
-fn hash_entry(buf: &str, offsets: &[(u32, u32)], id: u32) -> u64 {
-    hash_bytes(entry_bytes(buf, offsets, id))
+fn hash_entry(seed: u64, buf: &str, offsets: &[(u32, u32)], id: u32) -> u64 {
+    hash_bytes(seed, entry_bytes(buf, offsets, id))
 }
 
 /// Erases an entry hasher to one closure type, so hashbrown compiles its rehash path once.
@@ -347,8 +310,36 @@ pub(crate) fn table_hasher<'a>(hash: &'a dyn Fn(&u32) -> u64) -> impl Fn(&u32) -
     move |id| hash(id)
 }
 
+/// Compacts live slices leftward inside `buf` without allocating a second full text buffer.
+fn compact_buf_in_place(buf: &mut String, offsets: &mut [(u32, u32)], live_count: usize) {
+    let mut order: Vec<(u32, u32)> = Vec::with_capacity(live_count);
+    for (id, &(offset, _)) in offsets.iter().enumerate() {
+        if offset != FREE_OFFSET {
+            order.push((offset, id as u32));
+        }
+    }
+    order.sort_unstable_by_key(|&(offset, _)| offset);
+    let mut raw = core::mem::take(buf).into_bytes();
+    let mut write_pos = 0usize;
+    for (offset, id) in order {
+        let start = offset as usize;
+        let len = offsets[id as usize].1 as usize;
+        if write_pos != start {
+            raw.copy_within(start..start + len, write_pos);
+        }
+        offsets[id as usize].0 = write_pos as u32;
+        write_pos += len;
+    }
+    raw.truncate(write_pos);
+    if raw.capacity() > write_pos.saturating_mul(2).max(64 * 1024) {
+        raw.shrink_to(write_pos.max(4096));
+    }
+    *buf = String::from_utf8(raw)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+}
+
 /// String interner shared by the parser, compiler, and VM.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct AtomTable {
     buf: String,
     offsets: Vec<(u32, u32)>,
@@ -356,22 +347,61 @@ pub struct AtomTable {
     free: Vec<u32>,
     live_count: usize,
     reclaims: u64,
+    text_after_reclaim: usize,
     /// For each atom, the function that used it last while parsing. It stays here between two
     /// parses, because clearing it for every short function would cost more than it saves.
     last_users: Vec<u32>,
     users: u32,
     has_known_names: bool,
+    seed: u64,
+    #[cfg(test)]
+    max_atom_id: u32,
+    #[cfg(test)]
+    max_buf_offset: usize,
+}
+
+impl Default for AtomTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AtomTable {
-    /// Creates an empty interning table.
+    /// Creates an empty interning table with the instance hash seed and no count budget.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_seed(seed())
+    }
+
+    /// Creates an empty interning table keyed by an explicit 64-bit seed.
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            buf: String::new(),
+            offsets: Vec::new(),
+            table: HashTable::new(),
+            free: Vec::new(),
+            live_count: 0,
+            reclaims: 0,
+            text_after_reclaim: 0,
+            last_users: Vec::new(),
+            users: 0,
+            has_known_names: false,
+            seed,
+            #[cfg(test)]
+            max_atom_id: Atom::MAX_STRING_ID,
+            #[cfg(test)]
+            max_buf_offset: MAX_BUF_OFFSET,
+        }
     }
 
     /// Creates the table of a VM, where the known names have their fixed atoms.
+    #[cfg(test)]
     pub(crate) fn with_known_names() -> Self {
-        let mut table = Self::new();
+        Self::with_known_names_with_seed(seed())
+    }
+
+    /// Creates a VM atom table keyed by an explicit 64-bit seed (0 during build-time preinit).
+    pub(crate) fn with_known_names_with_seed(seed: u64) -> Self {
+        let mut table = Self::with_seed(seed);
         for name in KNOWN_NAMES {
             table.intern(name);
         }
@@ -381,6 +411,52 @@ impl AtomTable {
         }
         table.has_known_names = true;
         table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self) -> u64 {
+        self.seed
+    }
+
+    /// Re-keys the table with `seed`, rehashing all live entries if the seed changed.
+    pub fn set_seed(&mut self, seed: u64) {
+        if self.seed == seed {
+            return;
+        }
+        self.seed = seed;
+        let mut rebuilt = HashTable::with_capacity(self.live_count);
+        let Self { buf, offsets, .. } = self;
+        for (idx, &(offset, _)) in offsets.iter().enumerate() {
+            if offset == FREE_OFFSET {
+                continue;
+            }
+            let id = idx as u32;
+            let hash = hash_entry(seed, buf, offsets, id);
+            rebuilt.insert_unique(
+                hash,
+                id,
+                table_hasher(&|&existing| hash_entry(seed, buf, offsets, existing)),
+            );
+        }
+        self.table = rebuilt;
+    }
+
+    #[inline]
+    fn atom_id_limit(&self) -> u32 {
+        #[cfg(test)]
+        if self.max_atom_id < Atom::MAX_STRING_ID {
+            return self.max_atom_id;
+        }
+        Atom::MAX_STRING_ID
+    }
+
+    #[inline]
+    fn buf_offset_limit(&self) -> usize {
+        #[cfg(test)]
+        if self.max_buf_offset < MAX_BUF_OFFSET {
+            return self.max_buf_offset;
+        }
+        MAX_BUF_OFFSET
     }
 
     #[inline(always)]
@@ -401,6 +477,7 @@ impl AtomTable {
         if extra == 0 {
             return;
         }
+        let seed = self.seed;
         let Self {
             buf,
             offsets,
@@ -409,7 +486,10 @@ impl AtomTable {
         } = self;
         offsets.reserve(extra);
         buf.reserve(extra.saturating_mul(8));
-        table.reserve(extra, table_hasher(&|&id| hash_entry(buf, offsets, id)));
+        table.reserve(
+            extra,
+            table_hasher(&|&id| hash_entry(seed, buf, offsets, id)),
+        );
     }
 
     /// Looks up an already-interned UTF-8 string without inserting it.
@@ -418,7 +498,22 @@ impl AtomTable {
         if let Some(atom) = self.static_atom(bytes) {
             return Some(atom);
         }
-        self.find_hashed(hash_bytes(bytes), bytes)
+        self.find_hashed(hash_bytes(self.seed, bytes), bytes)
+    }
+
+    /// Fallibly interns a UTF-8 string, returning `RangeError` on limit or 32-bit overflow.
+    pub fn try_intern(&mut self, s: &str) -> Result<Atom, JsError> {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
+        let bytes = s.as_bytes();
+        if let Some(atom) = self.static_atom(bytes) {
+            return Ok(atom);
+        }
+        let hash = hash_bytes(self.seed, bytes);
+        match self.find_hashed(hash, bytes) {
+            Some(atom) => Ok(atom),
+            None => self.insert_entry(hash, s),
+        }
     }
 
     /// Interns a UTF-8 string and returns its stable `Atom`.
@@ -434,7 +529,7 @@ impl AtomTable {
     #[inline(never)]
     fn intern_slow(&mut self, s: &str) -> Atom {
         let bytes = s.as_bytes();
-        let hash = hash_bytes(bytes);
+        let hash = hash_bytes(self.seed, bytes);
         match self.find_hashed(hash, bytes) {
             Some(atom) => atom,
             None => self.add(hash, s),
@@ -503,7 +598,7 @@ impl AtomTable {
         if let Some(atom) = self.static_atom(name) {
             return (atom, false);
         }
-        let hash = hash_bytes(name);
+        let hash = hash_bytes(self.seed, name);
         match self.find_hashed(hash, name) {
             Some(atom) => (atom, false),
             None => (self.add(hash, &String::from_utf8_lossy(name)), true),
@@ -518,33 +613,66 @@ impl AtomTable {
         Some(Atom(*found))
     }
 
-    fn add(&mut self, hash: u64, s: &str) -> Atom {
+    #[cold]
+    fn insert_entry(&mut self, hash: u64, s: &str) -> Result<Atom, JsError> {
         let bytes = s.as_bytes();
-        let Self {
-            buf,
-            offsets,
-            table,
-            free,
-            live_count,
-            ..
-        } = self;
-        let offset = buf.len() as u32;
-        let id = if let Some(id) = free.pop() {
-            offsets[id as usize] = (offset, bytes.len() as u32);
-            id
-        } else {
-            let id = offsets.len() as u32;
-            offsets.push((offset, bytes.len() as u32));
-            id
+        let new_end = self.buf.len().checked_add(bytes.len());
+        let Some(new_end) = new_end else {
+            return Err(atom_limit_error("atom buffer offset overflow"));
         };
+        if new_end > self.buf_offset_limit() {
+            return Err(atom_limit_error("atom buffer offset overflow"));
+        }
+        let offset = u32::try_from(self.buf.len())
+            .map_err(|_| atom_limit_error("atom buffer offset overflow"))?;
+        let byte_len = u32::try_from(bytes.len())
+            .map_err(|_| atom_limit_error("atom string length overflow"))?;
+        let raw_id = self.free.last().copied().map_or_else(
+            || u32::try_from(self.offsets.len()).map_err(|_| atom_limit_error("atom id overflow")),
+            Ok,
+        )?;
+        if raw_id > self.atom_id_limit() {
+            return Err(atom_limit_error("atom table id space exhausted"));
+        }
+        let atom = Atom::from_string_id(raw_id)
+            .ok_or_else(|| atom_limit_error("atom table id space exhausted"))?;
+        let (
+            seed,
+            Self {
+                buf,
+                offsets,
+                table,
+                free,
+                live_count,
+                ..
+            },
+        ) = (self.seed, self);
+        buf.reserve(bytes.len());
+        if free.is_empty() {
+            offsets.reserve(1);
+        }
+        table.reserve(1, table_hasher(&|&id| hash_entry(seed, buf, offsets, id)));
+        if let Some(id) = free.pop() {
+            offsets[id as usize] = (offset, byte_len);
+        } else {
+            offsets.push((offset, byte_len));
+        }
         buf.push_str(s);
         *live_count += 1;
         table.insert_unique(
             hash,
-            id,
-            table_hasher(&|&existing| hash_entry(buf, offsets, existing)),
+            raw_id,
+            table_hasher(&|&id| hash_entry(seed, buf, offsets, id)),
         );
-        Atom(id)
+        Ok(atom)
+    }
+
+    #[cold]
+    fn add(&mut self, hash: u64, s: &str) -> Atom {
+        match self.insert_entry(hash, s) {
+            Ok(atom) => atom,
+            Err(_) => Atom::INVALID,
+        }
     }
 
     pub(crate) const USER_DECL_BIT: u32 = 1 << 31;
@@ -582,6 +710,9 @@ impl AtomTable {
 
     #[inline]
     pub(crate) fn set_last_user(&mut self, atom: Atom, user: u32) -> u32 {
+        if atom.is_invalid() {
+            return 0;
+        }
         let index = atom.0 as usize;
         if index >= self.last_users.len() {
             self.last_users.resize(self.offsets.len().max(index + 1), 0);
@@ -599,7 +730,7 @@ impl AtomTable {
         if let Some(atom) = self.static_atom(name) {
             return Some(atom);
         }
-        self.find_hashed(hash_bytes(name), name)
+        self.find_hashed(hash_bytes(self.seed, name), name)
     }
 
     /// Resolves an `Atom` back to its UTF-8 text.
@@ -640,6 +771,12 @@ impl AtomTable {
         self.reclaims += 1;
     }
 
+    /// Returns bytes of atom text interned since the last reclaim pass.
+    #[inline]
+    pub(crate) fn text_growth(&self) -> usize {
+        self.buf.len().saturating_sub(self.text_after_reclaim)
+    }
+
     /// Returns `true` when no atoms have been interned.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -648,6 +785,7 @@ impl AtomTable {
 
     /// Frees every atom not marked in `live`, returning how many were freed.
     pub fn reclaim(&mut self, live: &[bool]) -> usize {
+        let seed = self.seed;
         let Self {
             buf,
             offsets,
@@ -656,6 +794,7 @@ impl AtomTable {
             live_count,
             reclaims,
             has_known_names,
+            text_after_reclaim,
             ..
         } = self;
         let mut freed = 0usize;
@@ -664,14 +803,11 @@ impl AtomTable {
                 continue;
             }
             let (offset, len) = offsets[id];
-            if offset == FREE_OFFSET {
-                continue;
-            }
-            if id < live.len() && live[id] {
+            if offset == FREE_OFFSET || (id < live.len() && live[id]) {
                 continue;
             }
             let start = offset as usize;
-            let hash = hash_bytes(&buf.as_bytes()[start..start + len as usize]);
+            let hash = hash_bytes(seed, &buf.as_bytes()[start..start + len as usize]);
             if let Ok(entry) = table.find_entry(hash, |&existing| existing == id as u32) {
                 let _ = entry.remove();
             }
@@ -683,28 +819,15 @@ impl AtomTable {
         if freed > 0 {
             *reclaims += 1;
         }
-        if buf.len() > 128 * 1024 {
-            let live_bytes: usize = offsets
-                .iter()
-                .filter(|(offset, _)| *offset != FREE_OFFSET)
-                .map(|(_, len)| *len as usize)
-                .sum();
-            let dead_bytes = buf.len().saturating_sub(live_bytes);
-            if dead_bytes > 64 * 1024 {
-                let mut compacted = String::with_capacity(live_bytes);
-                for entry in offsets.iter_mut() {
-                    let (offset, len) = *entry;
-                    if offset == FREE_OFFSET {
-                        continue;
-                    }
-                    let start = offset as usize;
-                    let text = &buf[start..start + len as usize];
-                    entry.0 = compacted.len() as u32;
-                    compacted.push_str(text);
-                }
-                *buf = compacted;
-            }
+        let live_bytes: usize = offsets
+            .iter()
+            .filter(|(offset, _)| *offset != FREE_OFFSET)
+            .map(|(_, len)| *len as usize)
+            .sum();
+        if buf.len() > 128 * 1024 && buf.len().saturating_sub(live_bytes) > 64 * 1024 {
+            compact_buf_in_place(buf, offsets, *live_count);
         }
+        *text_after_reclaim = buf.len();
         freed
     }
 }
@@ -988,5 +1111,89 @@ mod tests {
         assert_eq!(table.reclaims(), 1);
         assert_eq!(table.resolve(keep), Some("keep"));
         assert_eq!(table.resolve(reused), Some("fresh"));
+    }
+
+    #[test]
+    fn validated_atom_constructors_enforce_disjoint_bit_spaces() {
+        assert_eq!(Atom::from_string_id(0), Some(Atom(0)));
+        assert_eq!(
+            Atom::from_string_id(Atom::MAX_STRING_ID),
+            Some(Atom(PRIVATE_SYMBOL_BIT - 1))
+        );
+        assert_eq!(Atom::from_string_id(PRIVATE_SYMBOL_BIT), None);
+        assert_eq!(Atom::from_string_id(Atom::SYMBOL_BIT), None);
+        assert_eq!(Atom::from_string_id(u32::MAX), None);
+    }
+
+    #[test]
+    fn reclaim_compacts_buffer_in_place_and_preserves_out_of_order_reused_slots() {
+        let mut table = AtomTable::with_seed(99);
+        let pad = "p".repeat(1024);
+        let keep_early = table.intern("keep_early_utf8_λ");
+        let mut dead = Vec::new();
+        for idx in 0..160 {
+            dead.push(table.intern(&format!("dead_{idx}_{pad}")));
+        }
+        let mut live = vec![false; table.len()];
+        live[keep_early.0 as usize] = true;
+        // Free one early slot first so reusing it creates a low ID with a high offset.
+        live[dead[0].0 as usize] = false;
+        for &atom in &dead[1..] {
+            live[atom.0 as usize] = true;
+        }
+        assert_eq!(table.reclaim(&live), 1);
+        let reused = table.intern("reused_late_offset_text_Ω");
+        assert_eq!(reused, dead[0]);
+        let keep_late = table.intern("keep_late_text");
+        assert!(table.buf.len() > 128 * 1024);
+        let mut final_live = vec![false; table.len()];
+        final_live[keep_early.0 as usize] = true;
+        final_live[reused.0 as usize] = true;
+        final_live[keep_late.0 as usize] = true;
+        assert_eq!(table.reclaim(&final_live), 159);
+        assert!(table.buf.len() < 256);
+        assert_eq!(table.resolve(keep_early), Some("keep_early_utf8_λ"));
+        assert_eq!(table.resolve(reused), Some("reused_late_offset_text_Ω"));
+        assert_eq!(table.resolve(keep_late), Some("keep_late_text"));
+        assert_eq!(table.lookup("keep_early_utf8_λ"), Some(keep_early));
+        assert_eq!(table.lookup("reused_late_offset_text_Ω"), Some(reused));
+        assert_eq!(table.lookup("keep_late_text"), Some(keep_late));
+    }
+
+    #[test]
+    fn set_seed_rehashes_live_entries_and_changes_table_seed() {
+        let mut table = AtomTable::with_seed(1);
+        let a = table.intern("alpha");
+        let b = table.intern("beta");
+        let before = table.seed;
+        table.set_seed(2);
+        assert_ne!(table.seed, before);
+        assert_eq!(table.lookup("alpha"), Some(a));
+        assert_eq!(table.lookup("beta"), Some(b));
+        assert_eq!(table.intern("alpha"), a);
+    }
+
+    #[test]
+    fn width_limits_fail_cleanly() {
+        let mut table = AtomTable::with_seed(37);
+        table.max_atom_id = 0;
+        let first = table.try_intern("aa").expect("first");
+        assert_eq!(first, Atom(0));
+        let id_err = table.try_intern("bb").expect_err("id space exhausted");
+        assert_eq!(id_err.kind, ErrorKind::RangeError);
+        assert_eq!(table.intern("cc"), Atom::INVALID);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.resolve(first), Some("aa"));
+
+        let mut bytes = AtomTable::with_seed(41);
+        bytes.max_buf_offset = 4;
+        let fits = bytes.try_intern("abcd").expect("fits");
+        let byte_err = bytes.try_intern("ef").expect_err("offset overflow");
+        assert_eq!(byte_err.kind, ErrorKind::RangeError);
+        assert_eq!(bytes.len(), 1);
+        assert_eq!(bytes.resolve(fits), Some("abcd"));
+        assert_eq!(bytes.lookup("ef"), None);
+        assert!(Atom::from_string_id(Atom::MAX_STRING_ID).is_some());
+        assert!(Atom::from_string_id(Atom::MAX_STRING_ID + 1).is_none());
     }
 }

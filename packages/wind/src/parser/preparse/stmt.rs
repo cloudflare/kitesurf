@@ -728,6 +728,26 @@ impl Parser<'_> {
         res
     }
 
+    fn pp_bind_ident(
+        &mut self,
+        pp: &mut PpState,
+        lex: &mut SmallVec<[BoundName; 8]>,
+        mode: BindMode,
+    ) -> PResult<bool> {
+        let (atom, span) =
+            self.parse_binding_identifier(matches!(mode, BindMode::Let | BindMode::Const))?;
+        if mode == BindMode::Var {
+            self.declare_lazy_var(atom);
+            pp.vars.push(atom);
+        } else {
+            if mode == BindMode::Param {
+                self.declare_lazy_name(atom);
+            }
+            lex.push((atom, span));
+        }
+        Ok(true)
+    }
+
     #[inline(always)]
     fn pp_pat_body(
         &mut self,
@@ -736,20 +756,7 @@ impl Parser<'_> {
         mode: BindMode,
     ) -> PResult<bool> {
         match self.cur.kind {
-            TokenKind::Ident | TokenKind::IdentEsc => {
-                let (atom, span) =
-                    self.parse_binding_identifier(matches!(mode, BindMode::Let | BindMode::Const))?;
-                if mode == BindMode::Var {
-                    self.declare_lazy_var(atom);
-                    pp.vars.push(atom);
-                } else {
-                    if mode == BindMode::Param {
-                        self.declare_lazy_name(atom);
-                    }
-                    lex.push((atom, span));
-                }
-                Ok(true)
-            }
+            TokenKind::Ident | TokenKind::IdentEsc => self.pp_bind_ident(pp, lex, mode),
             Punct::LBracket => {
                 self.bump()?;
                 while !self.at_punct(Punct::RBracket) && !self.at_eof() {
@@ -773,7 +780,7 @@ impl Parser<'_> {
                 self.bump()?;
                 while !self.at_punct(Punct::RBrace) && !self.at_eof() {
                     if self.eat_punct(Punct::Ellipsis)? {
-                        pp!(self.pp_pat(pp, lex, mode));
+                        self.pp_bind_ident(pp, lex, mode)?;
                         break;
                     }
                     if self.at_ident() && !matches!(self.peek()?.kind, Punct::Colon) {

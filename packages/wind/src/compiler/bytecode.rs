@@ -64,6 +64,10 @@ mod operands;
 pub use operands::CompareTest;
 pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
 
+/// `CloseUpvals` register cutoff that closes wide slots only.
+pub(crate) const NO_FAST_REG: u8 = 255;
+/// Highest parameter count that still leaves room for the slot offset in `u16`.
+pub(crate) const MAX_PARAM_COUNT: usize = u16::MAX as usize - 1;
 /// Metadata for a bytecode chunk evicted to `CodeStore`.
 #[derive(Clone, Debug)]
 pub struct SwappedChunk {

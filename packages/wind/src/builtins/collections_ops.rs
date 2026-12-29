@@ -7,14 +7,16 @@
 
 use core::hash::{Hash, Hasher};
 
-use rustc_hash::FxHasher;
-
+use crate::hash::{SeededHasher, hash_u32, hash_u64, seed};
 use crate::heap::Heap;
 use crate::value::{BigIntId, CANON_NAN, Value};
 
-const DOMAIN_NUMBER: u8 = 1;
-const DOMAIN_BIGINT: u8 = 3;
-const DOMAIN_RAW: u8 = 4;
+const DOMAIN_INT: u64 = 0x1656_67b1_9e37_79f9;
+const DOMAIN_OBJ: u64 = 0x5555_5555_a5a5_a5a5;
+const DOMAIN_STR: u64 = 0xa5a5_5a5a_3c6e_f372;
+const DOMAIN_NUMBER: u64 = 0x243f_6a88_85a3_08d3;
+const DOMAIN_BIGINT: u64 = 0x1319_8a2e_0370_7344;
+const DOMAIN_RAW: u64 = 0xa409_3822_299f_31d0;
 
 #[cfg(test)]
 thread_local! {
@@ -22,24 +24,8 @@ thread_local! {
 }
 
 /// Every pair that `same_value_zero` accepts must hash alike, whatever its representation.
-/// Objects and symbols hash their id, which is stable because the collector never moves them.
 pub fn hash_value(value: Value, heap: &mut Heap) -> u32 {
     hash_parts(value, &mut heap.strings, &heap.bigints)
-}
-
-/// Fold high IEEE-754 exponent and mantissa bits into the low half before multiplying.
-/// Small integers stored as doubles have 45+ trailing zero bits and would otherwise cluster.
-#[inline(always)]
-fn mix64(domain: u8, bits: u64) -> u32 {
-    let folded = (bits ^ (bits >> 32)).wrapping_add(u64::from(domain));
-    let mixed = folded.wrapping_mul(0x517c_c1b7_2722_0a95);
-    (mixed ^ (mixed >> 32)) as u32
-}
-
-#[inline(always)]
-fn mix32(value: u32) -> u32 {
-    let mixed = value.wrapping_mul(0x9e37_79b1);
-    mixed ^ (mixed >> 16)
 }
 
 #[inline(always)]
@@ -48,49 +34,57 @@ pub(crate) fn hash_parts(
     strings: &mut crate::string::StringArena,
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> u32 {
+    hash_parts_with_seed(seed(), value, strings, bigints)
+}
+
+#[inline(always)]
+fn hash_parts_with_seed(
+    seed: u64,
+    value: Value,
+    strings: &mut crate::string::StringArena,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
+) -> u32 {
     if value.is_i32() {
-        return mix32((value.to_bits() as u32).wrapping_add(1));
+        return hash_u32(seed ^ DOMAIN_INT, (value.to_bits() as u32).wrapping_add(1));
     }
     if value.is_object() {
-        return mix32((value.to_bits() as u32) ^ 0x5555_5555);
+        return hash_u32(seed ^ DOMAIN_OBJ, value.to_bits() as u32);
     }
-    hash_parts_slow(value, strings, bigints)
+    hash_parts_slow(seed, value, strings, bigints)
 }
 
 #[inline(never)]
 fn hash_parts_slow(
+    seed: u64,
     value: Value,
     strings: &mut crate::string::StringArena,
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> u32 {
     if let Some(id) = value.as_string() {
-        let hash = match strings.known_hash_fast(id) {
-            0 => strings.hash_of(id),
-            known => known,
-        };
-        return hash ^ 0xA5A5_5A5A;
+        return strings.hash_text(id, seed ^ DOMAIN_STR);
     }
     if value.is_f64() {
         let number = value.as_f64_unchecked();
         let int = number as i32;
         if f64::from(int) == number {
-            return mix32((int as u32).wrapping_add(1));
+            return hash_u32(seed ^ DOMAIN_INT, (int as u32).wrapping_add(1));
         }
         let bits = if number.is_nan() {
             CANON_NAN
         } else {
             number.to_bits()
         };
-        return mix64(DOMAIN_NUMBER, bits);
+        let hash = hash_u64(seed ^ DOMAIN_NUMBER, bits);
+        return (hash ^ (hash >> 32)) as u32;
     }
     if let Some(id) = value.as_bigint() {
-        let mut hasher = FxHasher::default();
-        hasher.write_u8(DOMAIN_BIGINT);
+        let mut hasher = SeededHasher::new(seed ^ DOMAIN_BIGINT);
         hash_bigint_in(&mut hasher, bigints, id);
         let hash = hasher.finish();
         return (hash ^ (hash >> 32)) as u32;
     }
-    mix64(DOMAIN_RAW, value.to_bits())
+    let hash = hash_u64(seed ^ DOMAIN_RAW, value.to_bits());
+    (hash ^ (hash >> 32)) as u32
 }
 
 /// Objects, symbols, booleans, `null`, and `undefined` only match identical bit patterns.
@@ -143,7 +137,7 @@ fn same_value_zero_slow(
 }
 
 fn hash_bigint_in(
-    hasher: &mut FxHasher,
+    hasher: &mut SeededHasher,
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
     id: BigIntId,
 ) {
@@ -331,5 +325,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn seeded_collection_hashes_vary_across_seeds_and_avoid_xor_float_collisions() {
+        let mut heap = Heap::new();
+        let key_str = latin1_id(&mut heap, "attacker_key");
+        let key_int = int(123_456);
+        let key_float = Value::from_f64(1.5);
+        let key_bigint = bigint_value(&mut heap, 987_654_321);
+        let key_obj = object_value(&mut heap);
+        let hash_with =
+            |s: u64, v: Value, h: &mut Heap| hash_parts_with_seed(s, v, &mut h.strings, &h.bigints);
+
+        let seed_a = 0x1111_2222_3333_4444;
+        let seed_b = 0xaaaa_bbbb_cccc_dddd;
+        for key in [key_str, key_int, key_float, key_bigint, key_obj] {
+            let ha = hash_with(seed_a, key, &mut heap);
+            let hb = hash_with(seed_b, key, &mut heap);
+            assert_eq!(ha, hash_with(seed_a, key, &mut heap));
+            assert_ne!(ha, hb);
+        }
+
+        // Distinct doubles whose high/low halves share an XOR delta must not collide.
+        let base_bits = 1.5f64.to_bits();
+        let colliding_bits = base_bits ^ 0x0000_0001_0000_0001;
+        let left = Value::from_f64(f64::from_bits(base_bits));
+        let right = Value::from_f64(f64::from_bits(colliding_bits));
+        assert!(!same_value_zero(left, right, &heap));
+        assert_ne!(
+            hash_with(seed_a, left, &mut heap),
+            hash_with(seed_a, right, &mut heap)
+        );
+        // SameValueZero equality remains preserved for arbitrary seeds.
+        assert_eq!(
+            hash_with(seed_a, int(0), &mut heap),
+            hash_with(seed_a, Value::from_f64(-0.0), &mut heap)
+        );
+    }
+
+    #[test]
+    fn flat_slice_and_rope_text_share_one_map_key_and_long_slices_hash_in_place() {
+        let mut heap = Heap::new();
+        for text in ["short_key", "a_long_map_key_that_does_not_fit_inline"] {
+            let padded = format!("xx{text}yy");
+            let parent = heap.strings.intern_latin1(padded.as_bytes());
+            let slice = heap.strings.slice(parent, 2, text.len() as u32);
+            let mid = text.len() / 2;
+            let left = heap.strings.intern_latin1(&text.as_bytes()[..mid]);
+            let right = heap.strings.intern_latin1(&text.as_bytes()[mid..]);
+            let rope = heap.strings.rope(left, right);
+            let flat = Value::from_string(heap.strings.intern_latin1(text.as_bytes()));
+            let expected = hash_value(flat, &mut heap);
+            for value in [flat, Value::from_string(slice), Value::from_string(rope)] {
+                assert_eq!(hash_value(value, &mut heap), expected, "{text}");
+                assert!(same_value_zero(flat, value, &heap), "{text}");
+            }
+            assert!(!heap.strings.needs_flatten(rope), "{text}");
+        }
+        let long = "x".repeat(200);
+        let parent = heap.strings.intern_latin1(long.as_bytes());
+        let slice = heap.strings.slice(parent, 5, 150);
+        let before = heap.strings.live_bytes();
+        let _ = hash_value(Value::from_string(slice), &mut heap);
+        assert_eq!(heap.strings.live_bytes(), before);
     }
 }

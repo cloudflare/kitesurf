@@ -238,6 +238,7 @@ fn conversions_and_symbols() {
     ]);
 }
 
+#[cfg(feature = "local-uri")]
 #[test]
 fn errors() {
     check(&[

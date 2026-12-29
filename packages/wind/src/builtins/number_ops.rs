@@ -441,16 +441,20 @@ pub(super) fn strip_radix_prefix(s: &str) -> Option<(u8, &str)> {
     Some((radix, &s[2..]))
 }
 
+/// True when `digits` is non-empty and every byte is a digit of `radix`.
+pub(super) fn valid_bigint_digits(digits: &str, radix: u8) -> bool {
+    !digits.is_empty()
+        && digits
+            .bytes()
+            .all(|byte| digit_value(byte, radix).is_some())
+}
+
 /// Parses `digits` in `radix`, rejecting bytes that are not digits of that radix.
 pub(super) fn parse_bigint_digits(
     digits: &str,
     radix: u8,
 ) -> Result<Option<BigInt>, BigIntOverflow> {
-    if digits.is_empty()
-        || !digits
-            .bytes()
-            .all(|byte| digit_value(byte, radix).is_some())
-    {
+    if !valid_bigint_digits(digits, radix) {
         return Ok(None);
     }
     BigInt::try_parse_bytes(digits.as_bytes(), u32::from(radix))

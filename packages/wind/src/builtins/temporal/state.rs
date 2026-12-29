@@ -137,7 +137,7 @@ pub(crate) fn to_bigint(
     }
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        return crate::builtins::bigint_ops::from_str_ecma(&text)
+        return crate::builtins::bigint_ops::from_str_ecma_checked(vm, &text)?
             .ok_or_else(|| err(ErrorKind::SyntaxError, "invalid BigInt string"));
     }
     if value.is_object() {

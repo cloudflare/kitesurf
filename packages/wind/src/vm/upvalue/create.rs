@@ -929,7 +929,7 @@ fn special_proto(vm: &mut Vm, flags: ChunkFlags) -> Option<ObjectId> {
         (true, false) => vm.atoms.intern("__ks_generator_func_proto"),
         (true, true) => vm.atoms.intern("__ks_async_gen_func_proto"),
     };
-    vm.global_binding(atom)?.value.as_object()
+    vm.hidden_global(atom)?.as_object()
 }
 
 #[inline]

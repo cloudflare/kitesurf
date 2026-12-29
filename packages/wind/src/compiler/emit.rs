@@ -644,15 +644,18 @@ impl<'a> Compiler<'a> {
     #[inline(always)]
     pub(crate) fn alloc_temps(&mut self, n: u16, span: Span) -> Result<u8, JsError> {
         let f = self.ctx_mut();
-        let base = f.locals_next + f.temp_live;
-        if n > 0 && base + n > MAX_LOCAL_REG {
-            return Err(JsError::new(
-                ErrorKind::SyntaxError,
-                super::spill::OUT_OF_REGISTERS,
-            ));
+        let base = f
+            .locals_next
+            .checked_add(f.temp_live)
+            .ok_or_else(super::spill::out_of_registers)?;
+        let end = base
+            .checked_add(n)
+            .ok_or_else(super::spill::out_of_registers)?;
+        if n > 0 && end > MAX_LOCAL_REG {
+            return Err(super::spill::out_of_registers());
         }
         f.temp_live += n;
-        f.max_regs = f.max_regs.max(base + n);
+        f.max_regs = f.max_regs.max(end);
         let _ = span;
         Ok(base as u8)
     }
@@ -673,15 +676,21 @@ impl<'a> Compiler<'a> {
     pub(crate) fn alloc_hidden_locals(&mut self, count: u16, span: Span) -> Result<u8, JsError> {
         let f = self.ctx_mut();
         // Place hidden locals above live temporaries so allocating one never clobbers them.
-        let reg = f.locals_next + f.temp_live;
-        if reg + count > MAX_LOCAL_REG {
+        let reg = f
+            .locals_next
+            .checked_add(f.temp_live)
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, super::spill::OUT_OF_LOCALS))?;
+        let end = reg
+            .checked_add(count)
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, super::spill::OUT_OF_LOCALS))?;
+        if end > MAX_LOCAL_REG {
             return Err(JsError::new(
                 ErrorKind::InternalError,
                 super::spill::OUT_OF_LOCALS,
             ));
         }
-        f.locals_next = reg + count;
-        f.max_regs = f.max_regs.max(reg + count);
+        f.locals_next = end;
+        f.max_regs = f.max_regs.max(end);
         let _ = span;
         Ok(reg as u8)
     }

@@ -202,7 +202,7 @@ impl Parser<'_> {
             }
         }
         let clean_str = std::str::from_utf8(&clean).unwrap_or("0");
-        let id = self.arena.intern_str(clean_str);
+        let id = self.arena.intern_str(clean_str)?;
         Ok(self.arena.push_expr(ExprKind::BigInt(id), span))
     }
 
@@ -239,9 +239,9 @@ impl Parser<'_> {
         let pattern_text = self.slice(Span::new(start + 1, pattern_end));
         let pattern = if self.decode_surrogates {
             self.arena
-                .intern_units(&crate::parser::parser_units(pattern_text))
+                .intern_units(&crate::parser::parser_units(pattern_text))?
         } else {
-            self.arena.intern_str(pattern_text)
+            self.arena.intern_str(pattern_text)?
         };
         Ok(self
             .arena

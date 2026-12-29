@@ -502,7 +502,6 @@ enum Waiting {
     Resume(GenOp, Value),
     Wait,
     Done,
-    Failed(Value),
 }
 
 /// Takes the next waiting request after a settled yield. The promise for it stays queued
@@ -511,10 +510,8 @@ fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) 
     let Some(completion) = first_completion(vm, generator) else {
         return Waiting::Done;
     };
-    if let Err(error) = vm.charge_work(NATIVE_WORK_PER_STEP) {
-        let reason = caught_value(vm, &error);
-        vm.root_temp(reason);
-        return Waiting::Failed(reason);
+    if vm.charge_work(NATIVE_WORK_PER_STEP).is_err() {
+        return Waiting::Done;
     }
     set_state(vm, generator, AsyncState::Executing);
     match completion {
@@ -546,9 +543,13 @@ fn drive(
         if sent.is_gc_managed() {
             vm.root_temp(sent);
         }
-        let next = match try_step_plain(vm, host, generator, op, sent, guarded)
-            .unwrap_or_else(|| advance_slow(vm, host, generator, op, sent, guarded))
-        {
+        let stop = try_step_plain(vm, host, generator, op, sent, guarded)
+            .unwrap_or_else(|| advance_slow(vm, host, generator, op, sent, guarded));
+        if vm.is_terminated() {
+            vm.exit_roots(base);
+            return;
+        }
+        let next = match stop {
             Stop::Await(value) => match wait_for(vm, host, generator, AsyncStage::Body, value) {
                 Ok(()) => None,
                 Err(reason) => Some((GenOp::Throw, reason)),
@@ -604,19 +605,6 @@ pub(super) fn step_for_await(
     drive(vm, host, inner, GenOp::Next, Value::UNDEFINED, guarded);
 }
 
-#[inline(always)]
-fn try_charge_step(vm: &mut Vm) -> bool {
-    if vm.fuel == u64::MAX {
-        return true;
-    }
-    if vm.fuel <= 1 {
-        vm.fuel = 0;
-        return false;
-    }
-    vm.fuel -= 1;
-    true
-}
-
 fn follow_for_await(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -628,9 +616,11 @@ fn follow_for_await(
         generator,
         stage: AsyncStage::Body,
     };
-    let overflow = vm.frames.len() + *hops >= crate::vm::frame::MAX_CALL_DEPTH;
-    if overflow || !try_charge_step(vm) {
-        fail_for_await_step(vm, host, reaction, overflow);
+    if vm.frames.len() + *hops >= crate::vm::frame::MAX_CALL_DEPTH {
+        fail_for_await_step(vm, host, reaction);
+        return None;
+    }
+    if vm.charge_one_step().is_err() {
         return None;
     }
     *hops += 1;
@@ -901,6 +891,9 @@ fn call(
                         target: AsyncTarget::Promise(promise),
                     },
                 );
+                if let Some(error) = vm.terminated_error() {
+                    return Err(error);
+                }
             }
             None => {
                 let error = type_error("AsyncGenerator method called on incompatible receiver");

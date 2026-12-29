@@ -22,37 +22,25 @@ use super::prelude::ITERATOR_HELPERS;
 pub(super) const SHARED_VALUES: &str = "\0ks_iterator_shared";
 const HELPERS_CAPTURED: &str = "\0ks_iterator_helpers_captured";
 pub(super) const CURRENT_RECORD: &str = "\0ks_iterator_current_record";
-const BUILD_DYNAMIC: &str = "\0ks_build_dynamic_generator_function";
 
 /// The intrinsics the helper prelude reads, as paths from the global object.
-const HELPER_INTRINSICS: [&[&str]; 15] = [
+const HELPER_INTRINSICS: [&[&str]; 5] = [
     &["Function", "prototype", "apply"],
-    &["Object", "getPrototypeOf"],
-    &["Object", "getOwnPropertyDescriptor"],
-    &["Object", "defineProperty"],
-    &["Object", "setPrototypeOf"],
     &["Promise"],
     &["Promise", "resolve"],
     &["Promise", "prototype", "then"],
     &["TypeError"],
-    &["Proxy"],
-    &["Reflect", "construct"],
-    &["Reflect", "set"],
-    &["Reflect", "deleteProperty"],
-    &["String"],
-    &["eval"],
 ];
 
 #[rustfmt::skip]
-const HELPER_EXTRAS: [PreludeExtra; 4] = [
+const HELPER_EXTRAS: [PreludeExtra; 3] = [
     PreludeExtra::Global("__ks_promise_resolve"),
     PreludeExtra::Global("__ks_promise_then"),
     PreludeExtra::Global("__ks_promise_capability"),
-    PreludeExtra::Global("__ks_set_function_source"),
 ];
 
 #[rustfmt::skip]
-const HELPERS_OUTPUTS: [PreludeOutput; 8] = [
+const HELPERS_OUTPUTS: [PreludeOutput; 5] = [
     PreludeOutput::Index {
         index: 0,
         name: "__ks_iter_impl_async_from_sync_next",
@@ -69,29 +57,14 @@ const HELPERS_OUTPUTS: [PreludeOutput; 8] = [
         hidden: false,
     },
     PreludeOutput::Index {
-        index: 4,
+        index: 3,
         name: "__ks_iter_impl_symbol_dispose",
         hidden: false,
     },
     PreludeOutput::Index {
-        index: 6,
+        index: 4,
         name: "__ks_iter_impl_async_iter_dispose",
         hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 7,
-        name: "__ks_generator_function_impl",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 8,
-        name: "__ks_async_generator_function_impl",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 9,
-        name: BUILD_DYNAMIC,
-        hidden: true,
     },
 ];
 
@@ -103,7 +76,7 @@ const HELPERS_SPEC: PreludeSpec = PreludeSpec {
         extras: &HELPER_EXTRAS,
     },
     captured: HELPERS_CAPTURED,
-    prefix: &[SHARED_VALUES, CURRENT_RECORD],
+    prefix: &[SHARED_VALUES],
     outputs: &HELPERS_OUTPUTS,
     result_name: "",
     result_hidden: false,
@@ -123,7 +96,7 @@ fn call_impl(
             vm.root_temp(arg);
         }
         let atom = vm.atoms.intern(hidden_name);
-        if vm.global_binding(atom).is_none() {
+        if vm.hidden_global(atom).is_none() {
             if is_helper_impl(hidden_name) {
                 compile_helpers(vm, host)?;
             } else {
@@ -141,17 +114,14 @@ fn missing(what: &str) -> JsError {
 }
 
 fn binding_value(vm: &Vm, atom: Atom) -> Option<Value> {
-    vm.global_binding(atom).map(|binding| binding.value)
+    vm.hidden_global(atom)
 }
 
 fn is_helper_impl(name: &str) -> bool {
     name.starts_with("__ks_iter_impl_async_from_sync_")
         || name.starts_with("__ks_iter_impl_async_iter_")
         || name.starts_with("__ks_iter_impl_symbol_")
-        || name == "__ks_generator_function_impl"
-        || name == "__ks_async_generator_function_impl"
 }
-
 /// Collects the intrinsics the helper prelude reads while the realm is built.
 #[rustfmt::skip]
 pub(super) fn capture_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
@@ -350,37 +320,49 @@ fn async_function_ctor(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    with_roots(vm, |vm| {
-        for &arg in args {
-            vm.root_temp(arg);
-        }
-        let new_target = if let Some(target) = crate::vm::context_new_target(vm, this) {
-            crate::vm::mark_new_target_prototype_read(vm, host, this);
-            target
-        } else if crate::builtins::number::is_construct_call(vm, this, async_function_ctor) {
-            this
-        } else {
-            Value::UNDEFINED
-        };
-        vm.root_temp(new_target);
-        let atom = vm.atoms.intern(BUILD_DYNAMIC);
-        if vm.global_binding(atom).is_none() {
-            compile_helpers(vm, host)?;
-        }
-        let build = binding_value(vm, atom).ok_or_else(|| missing("dynamic generator builder"))?;
-        vm.root_temp(build);
-        let args_array = crate::builtins::make_array(vm, args)?;
-        vm.root_temp(args_array);
-        let kind = Value::from_i32(3);
-        vm.call_value(
-            build,
-            Value::UNDEFINED,
-            &[kind, args_array, new_target],
-            host,
-        )
-    })
+    crate::builtins::function::dynamic_function_ctor(
+        vm,
+        host,
+        this,
+        args,
+        crate::parser::DynamicFunctionKind::Async,
+        async_function_ctor,
+    )
 }
 
+#[optimize(size)]
+fn generator_function_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    crate::builtins::function::dynamic_function_ctor(
+        vm,
+        host,
+        this,
+        args,
+        crate::parser::DynamicFunctionKind::Generator,
+        generator_function_ctor,
+    )
+}
+
+#[optimize(size)]
+fn async_generator_function_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    crate::builtins::function::dynamic_function_ctor(
+        vm,
+        host,
+        this,
+        args,
+        crate::parser::DynamicFunctionKind::AsyncGenerator,
+        async_generator_function_ctor,
+    )
+}
 pub(super) mod wiring;
 use wiring::compile_methods;
 pub(super) use wiring::{build_iterator_objects, install_iterator_natives};
@@ -457,12 +439,6 @@ fn async_iter_iterator(
     Ok(this)
 }
 impl_wrapper!(async_iter_dispose, "__ks_iter_impl_async_iter_dispose");
-impl_wrapper!(generator_function_ctor, "__ks_generator_function_impl");
-impl_wrapper!(
-    async_generator_function_ctor,
-    "__ks_async_generator_function_impl"
-);
-
 #[rustfmt::skip]
 const PROTO_METHODS: [MethodSpec; 13] = [
     MethodSpec::named("map", map, 1),
@@ -658,6 +634,6 @@ mod tests {
             .vm
             .atoms
             .intern("__ks_iter_impl_symbol_dispose");
-        assert!(engine.realm().vm.global_binding(atom).is_none());
+        assert!(engine.realm().vm.hidden_global(atom).is_none());
     }
 }

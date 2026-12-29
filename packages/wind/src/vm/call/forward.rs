@@ -550,6 +550,47 @@ pub(crate) struct BoundFunction {
     pub(crate) target: Value,
     pub(crate) this: Value,
     pub(crate) args: Args,
+    parent: Option<ObjectId>,
+}
+
+fn bound_parent(vm: &Vm, id: ObjectId) -> Option<ObjectId> {
+    let header = vm.heap.header(id);
+    let data = vm.heap.closures.get_raw(header.payload as u32)?;
+    let cell = vm
+        .heap
+        .upval_lists
+        .slice(data.upvalues)
+        .get(BOUND_CELLS - 1)?;
+    vm.heap.upvalues.get_raw(cell.raw())?.value().as_object()
+}
+
+/// Resolves `new.target` through the bound functions a flattened chain was built from.
+pub(crate) fn resolve_bound_new_target(
+    vm: &mut Vm,
+    first_closure: ObjectId,
+    first: &BoundFunction,
+    new_target: Value,
+) -> Result<Value, JsError> {
+    let Some(candidate_id) = new_target.as_object() else {
+        return Ok(new_target);
+    };
+    if candidate_id == first_closure {
+        return Ok(first.target);
+    }
+    if !is_bound_value(vm, new_target) {
+        return Ok(new_target);
+    }
+    let mut result = new_target;
+    let mut link = Some(first_closure);
+    let mut parent = first.parent;
+    while let Some(current) = link {
+        if result.as_object() == Some(current) {
+            result = parent.map_or(first.target, Value::from_object);
+        }
+        link = parent;
+        parent = link.and_then(|id| bound_parent(vm, id));
+    }
+    Ok(result)
 }
 
 /// Calls a bound function from native code. Kept apart from its caller, whose stack frame is
@@ -567,23 +608,9 @@ pub(super) fn invoke_bound(
             super::ERR_NO_CHUNK,
         ));
     };
-    if !is_bound_value(vm, bound.target) {
-        let mut all = bound.args;
-        all.extend_from_slice(args);
-        return vm.call_value(bound.target, bound.this, &all, host);
-    }
-    let unwound = unwind_bound_chain(
-        vm,
-        bound,
-        callee,
-        Value::UNDEFINED,
-        args.len(),
-        |_vm, out| {
-            out.extend_from_slice(args);
-            Ok(())
-        },
-    )?;
-    vm.call_value(unwound.target, unwound.this, &unwound.args, host)
+    let mut all = bound.args;
+    all.extend_from_slice(args);
+    vm.call_value(bound.target, bound.this, &all, host)
 }
 
 pub(crate) fn is_bound_value(vm: &Vm, value: Value) -> bool {
@@ -595,7 +622,6 @@ pub(crate) fn is_bound_value(vm: &Vm, value: Value) -> bool {
 
 pub(crate) struct UnwoundBound {
     pub(crate) target: Value,
-    pub(crate) this: Value,
     pub(crate) new_target: Value,
     pub(crate) args: Args,
 }
@@ -626,15 +652,11 @@ pub(crate) fn unwind_bound_chain(
     tail_count: usize,
     mut push_tail: impl FnMut(&mut Vm, &mut Args) -> Result<(), JsError>,
 ) -> Result<UnwoundBound, JsError> {
-    let BoundFunction {
-        mut target,
-        mut this,
-        args,
-    } = first;
     vm.charge_work(1)?;
-    if new_target.as_object() == Some(first_closure) {
-        new_target = target;
-    }
+    new_target = resolve_bound_new_target(vm, first_closure, &first, new_target)?;
+    let BoundFunction {
+        mut target, args, ..
+    } = first;
     if !is_bound_value(vm, target) {
         let total = args
             .len()
@@ -646,7 +668,6 @@ pub(crate) fn unwind_bound_chain(
         push_tail(vm, &mut combined)?;
         return Ok(UnwoundBound {
             target,
-            this,
             new_target,
             args: combined,
         });
@@ -665,7 +686,6 @@ pub(crate) fn unwind_bound_chain(
         if new_target.as_object() == Some(id) {
             new_target = next.target;
         }
-        this = next.this;
         add_bound_args(next.args, &mut levels, &mut total)?;
         target = next.target;
     }
@@ -678,7 +698,6 @@ pub(crate) fn unwind_bound_chain(
     push_tail(vm, &mut args)?;
     Ok(UnwoundBound {
         target,
-        this,
         new_target,
         args,
     })
@@ -708,6 +727,8 @@ pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunct
         Some(object) => Value::from_object(object),
         None => read(upvals.get(1)?)?,
     };
+    let parent = upvals.get(BOUND_CELLS - 1).and_then(&read);
+    let parent = parent.and_then(Value::as_object);
     Some(BoundFunction {
         target,
         this,
@@ -716,6 +737,7 @@ pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunct
             .skip(BOUND_CELLS)
             .map(read)
             .collect::<Option<_>>()?,
+        parent,
     })
 }
 

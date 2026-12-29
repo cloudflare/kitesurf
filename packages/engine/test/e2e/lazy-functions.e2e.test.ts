@@ -105,7 +105,7 @@ test("deferred functions through window.eval match eager behavior", async ({ pag
     }
   }, ERROR_LINES.join("\n"));
   expect(error.ok).toBe(false);
-  expect(error.stack).toContain(`<inline>:${THROW_LINE}:`);
+  expect(error.stack).toContain(`<anonymous>:${THROW_LINE}:15`);
   expect(error.stack).not.toContain("wasm-glue.js");
 
   const callbacks = await page.evaluate(
@@ -125,5 +125,42 @@ test("deferred functions through window.eval match eager behavior", async ({ pag
   expect(callbacks).toEqual({
     event: "lazy-event",
     promise: "value:41",
+  });
+}, 60_000);
+
+const EVAL_SHIM_SOURCE = `(function () {
+  var out = {};
+  out.same = eval === window.eval;
+  function local() {
+    var secret = 1;
+    var direct = eval("secret = 2; secret");
+    var indirect = (0, eval)("var ksIndirectGlobal = 7; typeof secret");
+    return [direct, secret, indirect].join(",");
+  }
+  out.locals = local();
+  out.global = String(globalThis.ksIndirectGlobal);
+  try {
+    window.eval("throw new TypeError('ks-eval-type')");
+    out.typeError = false;
+  } catch (e) {
+    out.typeError = e instanceof TypeError;
+  }
+  out.toString = Function.prototype.toString.call(eval);
+  return JSON.stringify(out);
+})()`;
+
+test("window.eval runs the page eval shim", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><body><script>window.__out = window.eval(${JSON.stringify(EVAL_SHIM_SOURCE)});</script>`,
+  );
+  const raw = await page.evaluate("String(window.__out)");
+  // Bare eval and window.eval are the same object here, as in Chrome; the behavior matches it.
+  expect(JSON.parse(String(raw))).toEqual({
+    same: true,
+    locals: "2,2,undefined",
+    global: "7",
+    typeError: true,
+    toString: "function eval() { [native code] }",
   });
 }, 60_000);

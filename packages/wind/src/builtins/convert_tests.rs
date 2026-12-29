@@ -142,6 +142,7 @@ fn to_text_uses_the_passed_host_for_host_objects() {
     assert!(host.gets >= 1, "the passed host was consulted");
 }
 
+#[cfg(all(feature = "local-date-parse", feature = "local-uri"))]
 #[derive(Clone, Copy)]
 enum ProbeResult {
     Number(i32),
@@ -149,6 +150,7 @@ enum ProbeResult {
     Text(&'static str),
 }
 
+#[cfg(all(feature = "local-date-parse", feature = "local-uri"))]
 struct ConversionHost {
     callable: Value,
     result: Value,
@@ -157,6 +159,7 @@ struct ConversionHost {
     other_gets: usize,
 }
 
+#[cfg(all(feature = "local-date-parse", feature = "local-uri"))]
 impl HostHooks<Vm> for ConversionHost {
     fn host_get_prop(
         &mut self,
@@ -186,6 +189,7 @@ impl HostHooks<Vm> for ConversionHost {
     }
 }
 
+#[cfg(all(feature = "local-date-parse", feature = "local-uri"))]
 fn conversion_result(vm: &mut Vm, result: ProbeResult) -> Value {
     match result {
         ProbeResult::Number(value) => Value::from_i32(value),
@@ -194,6 +198,7 @@ fn conversion_result(vm: &mut Vm, result: ProbeResult) -> Value {
     }
 }
 
+#[cfg(all(feature = "local-date-parse", feature = "local-uri"))]
 fn assert_single_conversion(source: &str, result: ProbeResult, expected: &str) {
     let mut realm = Realm::with_proposals().expect("realm");
     let callable = realm.vm.alloc_host_object(HostHandle::new(51), true);
@@ -222,6 +227,7 @@ fn assert_single_conversion(source: &str, result: ProbeResult, expected: &str) {
     assert_eq!(text, expected, "{source}");
 }
 
+#[cfg(all(feature = "local-date-parse", feature = "local-uri"))]
 #[test]
 fn every_builtin_group_converts_a_host_object_once() {
     assert_single_conversion("/x/.test(hostObj)", ProbeResult::Text("x"), "true");

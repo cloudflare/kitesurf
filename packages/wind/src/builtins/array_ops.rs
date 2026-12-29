@@ -16,7 +16,7 @@ mod lex_sort;
 mod search;
 #[cfg(test)]
 mod search_tests;
-use lex_sort::{SortKey, lex_key, sort_with_keys};
+pub(crate) use lex_sort::{SortKey, lex_key, sort_with_keys};
 pub(crate) use lex_sort::sort_indices_stable;
 pub(crate) use search::{
     DenseHit, search_dense_fwd, search_dense_rev, search_shortcut_fwd, search_shortcut_rev,
@@ -43,7 +43,7 @@ pub fn sort_default_lex(elements: &mut ElementsKind, vm: &mut Vm) -> Result<bool
             let mut keys = Vec::with_capacity(data.len());
             let mut buffer = ryu_js::Buffer::new();
             for &value in data.iter() {
-                keys.push(SortKey::Owned(buffer.format(value).to_owned()));
+                keys.push(SortKey::text(buffer.format(value)));
             }
             sort_with_keys(data, &keys, vm)?;
             Ok(true)
@@ -902,6 +902,26 @@ mod tests {
         assert!(matches!(deleted, ElementsKind::InlineI32 { len: 2, .. }));
         assert_i32(&deleted, &[1, 2]);
         assert_i32(&values, &[7, 8, 9, 10, 3]);
+    }
+
+    #[test]
+    fn splice_copy_grows_capacity_amortized() {
+        let mut data: Vec<i32> = Vec::new();
+        let mut capacity_changes = 0;
+        let mut last = data.capacity();
+        for value in 0..1024 {
+            splice_copy(&mut data, 0, 0, &[value]);
+            if data.capacity() != last {
+                capacity_changes += 1;
+                last = data.capacity();
+            }
+        }
+        assert_eq!(data.len(), 1024);
+        assert_eq!(data[0], 1023);
+        assert!(
+            capacity_changes <= 16,
+            "capacity changed {capacity_changes} times"
+        );
     }
 
     #[test]

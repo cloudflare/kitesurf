@@ -16,8 +16,10 @@ use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use super::backend::V8Host;
-use super::convert::{v8_to_wind, wind_to_v8, with_bridge_host};
-use super::handles::{SharedRef, VmLease, VmSwap, return_parked_vm};
+use super::classes::LANGUAGE_CTORS;
+use super::convert::{check_crossing, v8_to_wind, wind_to_v8, with_bridge_host};
+use super::ffi_guard;
+use super::handles::{SharedRef, VmLease, VmSwap, WindRealmIntrinsics, return_parked_vm};
 use super::runtime::RuntimeError;
 use crate::js::wind_bridge::WindBridgeHost;
 use crate::js::wind_wasm_exports::by_value_envelope;
@@ -39,9 +41,21 @@ thread_local! {
     static PREPARED: RefCell<Option<Realm>> = const { RefCell::new(None) };
 }
 
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn ks_bridge_enter_reaction() {
+    super::handles::enter_reaction();
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn ks_bridge_exit_reaction() {
+    super::handles::leave_reaction();
+}
+
 /// Builds a page realm and keeps it in linear memory, without calling out of the module.
 pub(crate) fn prepare_realm() -> Result<(), JsError> {
-    PREPARED.set(Some(new_page_realm()?));
+    let mut realm = Realm::new_for_preinit()?;
+    configure_window(&mut realm.vm)?;
+    PREPARED.set(Some(realm));
     Ok(())
 }
 
@@ -73,6 +87,99 @@ fn global_of(vm: &Vm) -> ObjectId {
         .expect("the bootstrap realm installs a global")
 }
 
+fn binding_obj(vm: &mut Vm, name: &str) -> Option<ObjectId> {
+    let atom = vm.atoms.intern(name);
+    vm.global_value_of(atom)?.as_object()
+}
+
+fn prop_obj(vm: &mut Vm, obj: Option<ObjectId>, name: &str) -> Option<ObjectId> {
+    let target = Value::from_object(obj?);
+    let atom = vm.atoms.intern(name);
+    wind::vm::get_property(vm, &mut DefaultHost, target, atom)
+        .ok()?
+        .as_object()
+}
+
+fn capture_wind_realm_intrinsics(vm: &mut Vm, shared: &SharedRef) {
+    let async_fn_proto = binding_obj(vm, "__ks_async_func_proto");
+    let gen_fn_proto = binding_obj(vm, "__ks_generator_func_proto");
+    let async_gen_fn_proto = binding_obj(vm, "__ks_async_gen_func_proto");
+    let proxy_ctor = binding_obj(vm, "Proxy");
+    let language_ctors = std::array::from_fn(|index| binding_obj(vm, LANGUAGE_CTORS[index]));
+    let intrinsics = WindRealmIntrinsics {
+        language_ctors,
+        function_ctor: binding_obj(vm, "Function"),
+        eval_fn: binding_obj(vm, "eval"),
+        reflect_obj: binding_obj(vm, "Reflect"),
+        proxy_ctor,
+        proxy_revocable: prop_obj(vm, proxy_ctor, "revocable"),
+        async_fn_ctor: prop_obj(vm, async_fn_proto, "constructor"),
+        async_fn_proto,
+        gen_fn_ctor: prop_obj(vm, gen_fn_proto, "constructor"),
+        gen_fn_proto,
+        async_gen_fn_ctor: prop_obj(vm, async_gen_fn_proto, "constructor"),
+        async_gen_fn_proto,
+    };
+    let mut pinned = vec![
+        intrinsics.function_ctor,
+        intrinsics.eval_fn,
+        intrinsics.reflect_obj,
+        intrinsics.proxy_ctor,
+        intrinsics.proxy_revocable,
+        intrinsics.async_fn_ctor,
+        intrinsics.gen_fn_ctor,
+        intrinsics.async_gen_fn_ctor,
+    ];
+    pinned.extend(intrinsics.language_ctors);
+    let holder = vm.alloc_plain_object(wind::heap::SlabClass::Class0, wind::value::ShapeId::EMPTY);
+    let _ = vm.host_roots.add(holder);
+    for (index, id) in pinned.into_iter().enumerate() {
+        if let Some(id) = id {
+            let desc = wind::host::PropDesc::data(Value::from_object(id), true, true, true);
+            let _ = wind::vm::define_own_property(
+                vm,
+                &mut DefaultHost,
+                holder,
+                Value::from_u32(index as u32),
+                &desc,
+            );
+        }
+    }
+    shared.borrow_mut().wind_intrinsics = intrinsics;
+}
+
+fn install_readonly_import_globals(
+    vm: &mut Vm,
+    host: &mut WindBridgeHost<V8Host>,
+    shared: &SharedRef,
+    global: ObjectId,
+) -> Result<(), JsError> {
+    let hooks = [
+        ("__ks_import", crate::js::internals::dynamic_import_hook()),
+        (
+            "__ks_resolve_import_map",
+            crate::js::internals::resolve_import_map_hook(),
+        ),
+    ];
+    for (name, hook) in hooks {
+        let Some(func) = hook else { continue };
+        let mut scope = super::roots::VmRootScope::enter(vm);
+        let value = v8_to_wind(scope.vm(), shared, func.as_ref());
+        scope.root(value);
+        let key = v8_to_wind(scope.vm(), shared, &JsValue::from_str(name));
+        scope.root(key);
+        let desc = wind::host::PropDesc::data(value, false, false, false);
+        let _ = wind::vm::define_own_property(
+            scope.vm(),
+            host,
+            Value::from_object(global),
+            key,
+            &desc,
+        )?;
+    }
+    Ok(())
+}
+
 /// Builds a page or frame realm and parks its Vm for V8 callbacks.
 pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, RuntimeError> {
     let is_frame = frame.is_some();
@@ -87,10 +194,12 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
         PREPARED.take().map_or_else(new_page_realm, Ok)
     };
     let mut realm = realm.map_err(|error| RuntimeError::from_js(&error, None, None))?;
+    // Rebuilds PREPARED's atom table under the runtime instance seed.
+    realm.rekey();
     // Kick interpreter tier-up here because top-level pages pop PREPARED from the
     // build-time realm image without calling RealmSnapshot::build_with.
     realm.vm.prime_interpreter();
-    let backend = V8Host::new(frame.unwrap_or_else(|| js_sys::global().into()));
+    let backend = V8Host::new_for_realm(frame.unwrap_or_else(|| js_sys::global().into()), is_frame);
     let shared = backend.shared().clone();
     let mut host = WindBridgeHost::new(backend);
     let handle = shared.borrow().global_handle;
@@ -98,7 +207,7 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
     let global = global_of(vm);
     // Install Intl as an own global before allocating and attaching the window proxy prototype,
     // so define_on_window never forwards it onto V8's window proxy and platform stays rooted.
-    super::locale::install(vm, &mut host, &shared, global)
+    super::locale::install(vm, &mut host, &shared, global, is_frame)
         .map_err(|error| RuntimeError::from_js(&error, None, None))?;
     // Host APIs must be inherited, not own properties: polyfills inspect the descriptor
     // before shadowing a platform method, and must not replace the platform's copy.
@@ -117,7 +226,11 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
             wind::vm::set_property(vm, &mut host, value, atom, value, true)
                 .map_err(|error| RuntimeError::from_js(&error, None, None))?;
         }
+    } else {
+        install_readonly_import_globals(vm, &mut host, &shared, global)
+            .map_err(|error| RuntimeError::from_js(&error, None, None))?;
     }
+    capture_wind_realm_intrinsics(vm, &shared);
     vm.pin_bootstrap_atoms();
     return_parked_vm(realm.vm, &shared);
     let inner = V8Realm {
@@ -130,19 +243,42 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
     })
 }
 
+/// RAII guard pairing `WindBridgeHost::v8_entry` with `v8_exit` across unwinds (SEC-10-02).
+struct V8EntryGuard<'a> {
+    vm: &'a mut Vm,
+    host: &'a mut WindBridgeHost<V8Host>,
+}
+
+impl<'a> V8EntryGuard<'a> {
+    fn enter(vm: &'a mut Vm, host: &'a mut WindBridgeHost<V8Host>) -> Self {
+        let _ = host.v8_entry(vm);
+        Self { vm, host }
+    }
+}
+
+impl Drop for V8EntryGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.host.v8_exit(self.vm);
+    }
+}
+
 /// Runs `run` on a realm's Vm and host, using a fresh host on reentry.
 pub(crate) fn with_realm<T>(
     handle: &RealmHandle,
     run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>, &SharedRef) -> Result<T, RuntimeError>,
 ) -> Result<T, RuntimeError> {
+    ffi_guard::ensure_realm_active(&handle.shared)?;
     if let Ok(mut realm) = handle.inner.try_borrow_mut() {
         let V8Realm { host, shared } = &mut *realm;
         let mut lease = VmLease::take(shared).ok_or_else(RuntimeError::busy)?;
-        let _ = host.v8_entry(lease.vm());
-        let result = run(lease.vm(), host, shared);
-        let _ = host.v8_exit(lease.vm());
+        let result = {
+            let guard = V8EntryGuard::enter(lease.vm(), host);
+            run(guard.vm, guard.host, shared)
+        };
         if result.is_ok() {
-            shared.borrow_mut().clear_v8_errors();
+            if let Ok(mut state) = shared.try_borrow_mut() {
+                state.clear_v8_errors();
+            }
         }
         return result;
     }
@@ -153,7 +289,9 @@ pub(crate) fn with_realm<T>(
         run(vm, host, &shared)
     });
     if result.is_ok() {
-        shared.borrow_mut().clear_v8_errors();
+        if let Ok(mut state) = shared.try_borrow_mut() {
+            state.clear_v8_errors();
+        }
     }
     result
 }
@@ -195,11 +333,18 @@ pub(crate) fn marshal_in(
     by_value: bool,
 ) -> Result<JsValue, RuntimeError> {
     let v8 = convert_out(vm, shared, value);
+    check_crossing(vm).map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
     if !by_value {
         return Ok(v8);
     }
     let json = {
-        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+        let Some(_swap) = VmSwap::enter(vm, shared.clone()) else {
+            return Err(RuntimeError::from_js(
+                &super::handles::crossing_error(),
+                None,
+                Some(shared),
+            ));
+        };
         js_sys::JSON::stringify(&v8)
     };
     let Ok(json) = json else {

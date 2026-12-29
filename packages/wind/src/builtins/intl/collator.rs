@@ -11,7 +11,7 @@ use crate::builtins::intl::{
 use crate::builtins::object::add_accessor;
 use crate::builtins::string_ops;
 use crate::builtins::{R, arg, err, method, to_str, to_text, with_roots};
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
 use crate::host::HostHooks;
 use crate::value::{StringId, Value};
@@ -270,7 +270,7 @@ fn collator_compare_getter(
 }
 fn intrinsic_collator(vm: &mut Vm) -> Option<Value> {
     let atom = vm.atoms.intern(COLLATOR_SLOT);
-    vm.global_binding(atom).map(|binding| binding.value)
+    vm.hidden_global(atom)
 }
 fn s_locale_compare(
     vm: &mut Vm,
@@ -499,12 +499,11 @@ fn upper_locale(units: &[u16], language: &str) -> Option<Vec<u16>> {
     }
     Some(out)
 }
-fn units_of(heap: &mut Heap, id: StringId) -> Vec<u16> {
-    heap.strings.flatten(id);
-    if let Some(bytes) = heap.strings.as_latin1(id) {
-        bytes.iter().map(|&byte| u16::from(byte)).collect()
+fn units_of(heap: &mut Heap, id: StringId) -> Result<Vec<u16>, JsError> {
+    if let Some(bytes) = heap.strings.try_as_latin1(id)? {
+        Ok(bytes.iter().map(|&byte| u16::from(byte)).collect())
     } else {
-        heap.strings.code_units(id)
+        heap.strings.try_code_units(id)
     }
 }
 fn locale_case(
@@ -525,13 +524,16 @@ fn locale_case(
     } else {
         to_str(vm, host, this)?
     };
-    let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
+    let requested = with_roots(vm, |vm| {
+        vm.root_temp(Value::from_string(id));
+        canonicalize_locale_list(vm, host, arg(args, 0))
+    })?;
     let locale = requested
         .first()
         .cloned()
         .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
     let language = locale.split('-').next().unwrap_or("en");
-    let units = units_of(&mut vm.heap, id);
+    let units = units_of(&mut vm.heap, id)?;
     let mapped = if lower {
         lower_locale(&units, language)
     } else {
@@ -576,7 +578,7 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
         return;
     }
     let atom = vm.atoms.intern(COLLATOR_SLOT);
-    vm.declare_global(atom, collator, true);
+    vm.declare_hidden(atom, collator);
     let proto_atom = crate::atom::Atom::PROTOTYPE;
     if let Ok(collator_proto) = crate::vm::get_property(vm, host, collator, proto_atom) {
         add_accessor(
@@ -586,5 +588,24 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
             Some(collator_compare_getter),
             None,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+
+    #[test]
+    fn locale_case_keeps_its_string_across_locale_getters() {
+        let mut engine = Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.intern("gc");
+        let value = vm.register_native(atom, crate::builtins::error::gc_native);
+        vm.declare_global(atom, value, true);
+        let source = "var junk, text = { toString: function () { return String.fromCharCode(97, 98, 99); } }; \
+                      var locales = { length: 1, get 0() { gc(); for (var i = 0; i < 64; i++) junk = 'j' + i; return 'en'; } }; \
+                      String.prototype.toLocaleUpperCase.call(text, locales)";
+        let out = engine.eval_script(source).expect("locale upper");
+        assert_eq!(out, "ABC");
     }
 }

@@ -304,6 +304,10 @@ impl UpvalSlab {
             c
         } else {
             let c = self.chunks.len();
+            assert!(
+                (c << CHUNK_SHIFT) <= super::budget::MAX_UPVAL_LIST_INDEX - CHUNK_MASK,
+                "UpvalListId chunk index exhausted 29-bit handle space"
+            );
             self.chunks.push(Some(fresh));
             self.chunk_live.push(0);
             self.chunk_kind.push(0);
@@ -329,9 +333,13 @@ impl UpvalSlab {
             *entry = Some(boxed);
             return UpvalListId::pack(KIND_LARGE, slot);
         }
-        let slot = self.large.len() as u32;
+        let slot = self.large.len();
+        assert!(
+            slot <= super::budget::MAX_UPVAL_LIST_INDEX,
+            "UpvalListId large index exhausted 29-bit handle space"
+        );
         self.large.push(Some(boxed));
-        UpvalListId::pack(KIND_LARGE, slot)
+        UpvalListId::pack(KIND_LARGE, slot as u32)
     }
 
     #[cold]

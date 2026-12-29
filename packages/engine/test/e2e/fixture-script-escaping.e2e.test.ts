@@ -25,6 +25,6 @@ test("a header value cannot break out of the echo-headers script", async () => {
 
   expect(body).not.toContain("<img");
 
-  const script = body.slice(body.indexOf("__ks_doc_headers"));
+  const script = body.slice(body.indexOf("__test_doc_headers"));
   expect(script).toContain("\\u003c/script>");
 });

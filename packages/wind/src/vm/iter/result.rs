@@ -12,8 +12,8 @@ use crate::shape::PropertyFlags;
 /// of the empty object takes a hash table with every name that any object started with.
 pub(crate) fn iter_result_shape(vm: &mut Vm) -> ShapeId {
     let shapes = &mut vm.heap.shapes;
-    let shape = shapes.transition(ShapeId::EMPTY, Atom::VALUE, PropertyFlags::DEFAULT);
-    shapes.transition(shape, Atom::DONE, PropertyFlags::DEFAULT)
+    let shape = shapes.transition_engine(ShapeId::EMPTY, Atom::VALUE, PropertyFlags::DEFAULT);
+    shapes.transition_engine(shape, Atom::DONE, PropertyFlags::DEFAULT)
 }
 
 /// Creates the result object `{ value, done }` from raw values without write barriers.

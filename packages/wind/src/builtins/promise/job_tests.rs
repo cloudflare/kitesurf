@@ -848,6 +848,61 @@ fn drain_slot_gc_in_rejection_handle_and_fuel_step() {
 }
 
 #[test]
+fn the_microtask_queue_has_no_length_limit() {
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    for _ in 0..262_144 {
+        super::jobs::enqueue(
+            &mut realm.vm,
+            host,
+            Job::react(
+                crate::heap::Reaction::Handlers {
+                    on_fulfilled: None,
+                    on_rejected: None,
+                    target: crate::heap::ReactionTarget::Nothing,
+                },
+                Ok(crate::value::Value::UNDEFINED),
+            ),
+        );
+    }
+    realm
+        .vm
+        .eval_source("var ran = 0; queueMicrotask(() => { ran = 1; }); 0", host)
+        .expect("queue one more");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
+    let ran = realm.vm.eval_source("ran", host).expect("ran");
+    assert_eq!(ran.as_i32(), Some(1));
+
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var raced = ''; Promise.race([Promise.resolve('win'), 2]).then(v => { raced = v; });",
+        )
+        .expect("race");
+    assert_eq!(engine.eval_script("raced").expect("raced"), "win");
+}
+
+#[test]
+fn promise_jobs_never_vanish_when_the_queue_is_long() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var ran = 0; for (let i = 0; i < 300000; i++) Promise.resolve(i).then(() => { ran++; });",
+        )
+        .expect("long queue");
+    assert_eq!(engine.eval_script("ran").expect("ran"), "300000");
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var raced = 0; const p = new Promise(() => {}); \
+             Promise.all(new Array(100000).fill(p)); \
+             Promise.race(new Array(2000000).fill(1)).then(v => { raced = v; });",
+        )
+        .expect("pending and race");
+    assert_eq!(engine.eval_script("raced").expect("raced"), "1");
+}
+
+#[test]
 fn all_settled_plain_and_fallback_results() {
     let mut engine = Engine::new().expect("engine");
     engine

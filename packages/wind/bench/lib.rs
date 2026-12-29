@@ -17,15 +17,15 @@ use wind::vm::{NativeFnPtr, Vm};
 // The memory profile hooks the default one instead, so it builds without this cfg.
 #[cfg(shipped_allocator)]
 #[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)] // core lints it, in edition 2021
-#[path = "../core/src/small_alloc.rs"]
+#[path = "../../core/src/small_alloc.rs"]
 mod small_alloc;
 #[cfg(shipped_allocator)]
 #[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)]
-#[path = "../core/src/swap_alloc.rs"]
+#[path = "../../core/src/swap_alloc.rs"]
 mod swap_alloc;
 #[cfg(shipped_allocator)]
 #[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)]
-#[path = "../core/src/talc_heap.rs"]
+#[path = "../../core/src/talc_heap.rs"]
 mod talc_heap;
 
 #[cfg(shipped_allocator)]
@@ -93,6 +93,8 @@ impl HostHooks<Vm> for Host {
 
 type Native = Result<Value, WindError>;
 
+const BENCH_SEED: u64 = 0x57_49_4e_44_42_45_4e_43;
+
 fn text(vm: &Vm, value: Option<&Value>) -> String {
     let id = value.and_then(|value| value.as_string());
     id.map(|id| String::from_utf16_lossy(&vm.heap.string_code_units(id)))
@@ -133,6 +135,8 @@ impl Session {
     #[allow(clippy::new_without_default)]
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
+        // A fixed seed keeps runs comparable; pages draw theirs from the platform CSPRNG.
+        wind::set_seed_source(|| BENCH_SEED);
         let mut engine = wind::Engine::new().expect("engine");
         let vm = &mut engine.realm_mut().vm;
         let natives: [(&str, NativeFnPtr); 4] = [

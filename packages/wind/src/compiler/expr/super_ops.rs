@@ -8,6 +8,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{Binding, BindingKind, Resolved};
+use crate::compiler::spill::{reg_count, reg_index};
 use super::TargetUse;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
@@ -130,23 +131,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::CheckObject, u16::from(reg), what, span);
     }
 
-    fn super_this_uninitialized(&self, at: u32) -> bool {
-        if (self.ctx().flags & ChunkFlags::DERIVED_CTOR) == 0 {
-            return false;
-        }
-        let span = self.ctx().source_span;
-        self.arena.exprs.iter().all(|expr| {
-            expr.span.start < span.start
-                || expr.span.start >= at
-                || !matches!(&expr.kind, ExprKind::Call { callee, .. }
-                    if matches!(self.arena.expr(*callee).kind, ExprKind::Super))
-        })
-    }
-
     fn emit_super_receiver(&mut self, recv: u8, span: Span) -> Result<(), JsError> {
-        if self.super_this_uninitialized(span.start) {
-            self.emit_throw_known(KnownError::MissingSuper, 0, span);
-        }
         self.emit_this(recv, span)
     }
 
@@ -235,7 +220,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let arg_ids = self.arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
+        let argc = arg_ids.len();
         let has_spread = self.args_have_spread(args);
         let mark = self.temp_mark();
         if !self.temps_fit(argc.saturating_add(2)) {
@@ -244,7 +229,7 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return Ok(());
         }
-        let base = self.alloc_temps(2 + argc, span)?;
+        let base = self.alloc_temps(reg_count(2 + argc)?, span)?;
         self.emit_super_callee(base, property, span)?;
         if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
             self.emit_rest_spread_call(base, prefix, rest, false, span)?;
@@ -260,10 +245,10 @@ impl<'a> Compiler<'a> {
         }
         self.emit_call_args(base + 2, arg_ids, has_spread, span)?;
         if has_spread {
-            let payload = (base + 2) as u32 | ((argc as u32) << 8);
-            self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+            let payload = u32::from(base + 2) | (u32::from(reg_count(argc)?) << 8);
+            self.emit_ext(ExtOp::CallSpread, u16::from(base), payload, span);
         } else {
-            self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+            self.emit_abc(Opcode::Call, base, reg_index(argc)?, 0, span);
         }
         self.emit_mov(dst, base, span);
         self.free_temps(mark);

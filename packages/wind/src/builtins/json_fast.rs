@@ -119,6 +119,7 @@ impl Serializer<'_> {
         st: &mut bool,
     ) -> Result<FastStep, FastError> {
         loop {
+            self.out.check()?;
             match self.write_ascii_entries(id, h, ctx, d, f, l, from)? {
                 None => return Ok(FastStep::Done),
                 Some((idx, oid, oh)) => {
@@ -220,7 +221,7 @@ impl Serializer<'_> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn write_child_fast(
         &mut self,
         id: ObjectId,
@@ -537,6 +538,7 @@ impl Serializer<'_> {
             self.pop_stack();
         }
         self.out.push_ascii_byte(b']');
+        self.out.check()?;
         Ok(())
     }
     fn planned_inner(
@@ -715,6 +717,7 @@ impl Serializer<'_> {
                     Self::populate_missed_shapes(ls, &ms, c);
                 }
                 self.out.push_ascii_byte(b'}');
+                self.out.check()?;
                 Ok(true)
             }
             Ok(FastStep::Pause(idx, oid)) => {

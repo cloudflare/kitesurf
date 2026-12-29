@@ -502,8 +502,8 @@ fn check_div_case(
     assert!(cold_r < b);
     let x = BigInt::from_biguint(Sign::Plus, a.clone());
     let y = BigInt::from_biguint(Sign::Plus, b.clone());
-    let fast_q = bigint_div::div(scratch, &x, &y);
-    let fast_r = bigint_div::rem(scratch, &x, &y);
+    let fast_q = bigint_div::try_div(scratch, &x, &y).unwrap();
+    let fast_r = bigint_div::try_rem(scratch, &x, &y).unwrap();
     assert_eq!(fast_q.magnitude(), &expected_q);
     assert_eq!(fast_r.magnitude(), &expected_r);
     assert!(fast_r.magnitude() < &b);
@@ -569,8 +569,8 @@ fn bigint_u64_division_identity_and_cached_reciprocal() {
         assert_eq!(&cold_q * &b + &cold_r, a, "cold div {la}/{lb}");
         let x = BigInt::from_biguint(Sign::Plus, a.clone());
         let y = BigInt::from_biguint(Sign::Plus, b.clone());
-        let fast_q = bigint_div::div(&mut scratch, &x, &y);
-        let fast_r = bigint_div::rem(&mut scratch, &x, &y);
+        let fast_q = bigint_div::try_div(&mut scratch, &x, &y).unwrap();
+        let fast_r = bigint_div::try_rem(&mut scratch, &x, &y).unwrap();
         assert_eq!(fast_q.magnitude(), &cold_q, "fast q {la}/{lb}");
         assert_eq!(fast_r.magnitude(), &cold_r, "fast r {la}/{lb}");
         assert!(fast_r.magnitude() < &b);
@@ -612,8 +612,8 @@ fn bigint_u64_division_edges_match_python() {
         let (q, r) = a.div_rem(&b);
         let x = BigInt::from_biguint(Sign::Plus, a.clone());
         let y = BigInt::from_biguint(Sign::Plus, b.clone());
-        let fast_q = bigint_div::div(&mut scratch, &x, &y);
-        let fast_r = bigint_div::rem(&mut scratch, &x, &y);
+        let fast_q = bigint_div::try_div(&mut scratch, &x, &y).unwrap();
+        let fast_r = bigint_div::try_rem(&mut scratch, &x, &y).unwrap();
         assert_eq!(fast_q.magnitude(), &q);
         assert_eq!(fast_r.magnitude(), &r);
         assert_eq!(&q * &b + &r, a);
@@ -744,8 +744,8 @@ fn bigint_kept_reciprocal_matches_plain_division() {
             assert_eq!(cold_r, biguint_from_limbs(r_limbs));
             let big_x = BigInt::from_biguint(Sign::Plus, x.clone());
             let big_y = BigInt::from_biguint(Sign::Plus, y);
-            let fast_q = bigint_div::div(&mut scratch, &big_x, &big_y);
-            let fast_r = bigint_div::rem(&mut scratch, &big_x, &big_y);
+            let fast_q = bigint_div::try_div(&mut scratch, &big_x, &big_y).unwrap();
+            let fast_r = bigint_div::try_rem(&mut scratch, &big_x, &big_y).unwrap();
             assert_eq!(fast_q.magnitude(), &cold_q);
             assert_eq!(fast_r.magnitude(), &cold_r);
         }
@@ -756,11 +756,15 @@ fn bigint_kept_reciprocal_matches_plain_division() {
         let big_x = BigInt::from_biguint(Sign::Plus, x.clone());
         let big_y = BigInt::from_biguint(Sign::Plus, divisor);
         assert_eq!(
-            bigint_div::div(&mut scratch, &big_x, &big_y).magnitude(),
+            bigint_div::try_div(&mut scratch, &big_x, &big_y)
+                .unwrap()
+                .magnitude(),
             &cold_q
         );
         assert_eq!(
-            bigint_div::rem(&mut scratch, &big_x, &big_y).magnitude(),
+            bigint_div::try_rem(&mut scratch, &big_x, &big_y)
+                .unwrap()
+                .magnitude(),
             &cold_r
         );
     }
@@ -817,13 +821,16 @@ fn bigint_pseudo_mersenne_rem_matches_python() {
             crate::builtins::bigint_mod::rem(&x, &p),
             Some(expected.clone())
         );
-        assert_eq!(bigint_div::rem(&mut scratch, &x, &p), expected);
+        assert_eq!(bigint_div::try_rem(&mut scratch, &x, &p).unwrap(), expected);
         let neg_x = -&x;
         assert_eq!(
             crate::builtins::bigint_mod::rem(&neg_x, &p),
             Some(-&expected)
         );
-        assert_eq!(bigint_div::rem(&mut scratch, &neg_x, &p), -&expected);
+        assert_eq!(
+            bigint_div::try_rem(&mut scratch, &neg_x, &p).unwrap(),
+            -&expected
+        );
     }
 }
 

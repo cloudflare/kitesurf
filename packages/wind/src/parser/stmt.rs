@@ -703,6 +703,8 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_labeled_statement(&mut self, start: u32) -> Result<StmtId, JsError> {
         let mut labels: Vec<(Atom, u32)> = Vec::new();
+        let label_base = self.label_names.len();
+        let labels_base = self.labels.len();
         let mut label_start = start;
         loop {
             let (atom, token_span) = self.parse_label_token()?;
@@ -724,18 +726,12 @@ impl Parser<'_> {
             label_start = self.cur.span.start;
         }
         let is_iteration = self.lookahead_is_iteration_body()?;
-        let label_count = labels.len();
         for &(atom, _) in &labels {
             self.labels.push((atom, is_iteration));
         }
         let res = self.parse_statement_pos(StmtPos::LABEL_BODY);
-        for _ in 0..label_count {
-            if let Some((atom, _)) = self.labels.pop()
-                && let Some(pos) = self.label_names.iter().position(|&name| name == atom)
-            {
-                self.label_names.remove(pos);
-            }
-        }
+        self.labels.truncate(labels_base);
+        self.label_names.truncate(label_base);
         let body = res?;
         let mut acc = body;
         for (atom, start) in labels.into_iter().rev() {

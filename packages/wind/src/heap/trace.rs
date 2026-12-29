@@ -215,7 +215,15 @@ impl Trace for WeakRefData {
 impl Trace for FinalizationRegistryData {
     fn trace(&self, edges: &mut impl Edges) {
         edges.value(self.cleanup);
-        for registration in self.registrations.iter().chain(&self.ready) {
+        for registration in &self.registrations {
+            if registration.target.is_empty() {
+                continue;
+            }
+            edges.value(registration.held);
+            edges.weak(registration.target);
+            edges.weak(registration.unregister_token);
+        }
+        for registration in &self.ready {
             edges.value(registration.held);
             edges.weak(registration.target);
             edges.weak(registration.unregister_token);
@@ -675,6 +683,7 @@ impl Heap {
             pace: _,
             unswept: _,
             last_room_request: _,
+            cell_table_ptr: _,
         } = self;
         marks.resize(cells.len());
         revisit(&mut strings.dynamic, full, work);

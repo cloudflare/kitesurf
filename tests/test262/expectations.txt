@@ -8,6 +8,7 @@ F test/built-ins/AbstractModuleSource/prototype/Symbol.toStringTag.js
 F test/built-ins/AbstractModuleSource/prototype/constructor.js
 F test/built-ins/AbstractModuleSource/prototype/proto.js
 F test/built-ins/AbstractModuleSource/throw-from-constructor.js
+F test/built-ins/Array/prototype/concat/arg-length-near-integer-limit.js
 F test/built-ins/Function/internals/Construct/base-ctor-revoked-proxy-realm.js
 F test/built-ins/Function/internals/Construct/derived-return-val-realm.js
 F test/built-ins/Function/internals/Construct/derived-this-uninitialized-realm.js

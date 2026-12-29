@@ -15,7 +15,7 @@ use super::{OpResult, Vm, exception};
 
 impl Vm {
     /// Minimum function byte length deferred by page realms and standalone benchmarks.
-    /// Shared so wind-bench and the nesting test run the same parser path as pages.
+    /// Shared so the bench crate and the nesting test run the same parser path as pages.
     pub const DEFAULT_LAZY_MIN_BYTES: u32 = 256;
 
     /// Enables deferred function compilation for scripts compiled by this VM.
@@ -56,12 +56,18 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<ChunkId, JsError> {
-        let first = self.chunks.mark();
-        let chunk = crate::compiler::lazy_store::compile_script_source(self, source)?;
-        if let Some(url) = url {
-            self.set_source_url(first, url);
+        self.check_runnable()?;
+        let mut guard = self.begin_critical_section();
+        let vm = guard.vm();
+        let first = vm.chunks.mark();
+        let compiled = crate::compiler::lazy_store::compile_script_source(vm, source);
+        if compiled.is_ok()
+            && let Some(url) = url
+        {
+            vm.set_source_url(first, url);
         }
-        Ok(chunk)
+        guard.disarm();
+        compiled
     }
 
     /// Returns `(lazy entries created, compiled at first call, compiled source bytes)`.

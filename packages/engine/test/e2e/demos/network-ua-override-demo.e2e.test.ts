@@ -12,10 +12,10 @@ test("network-ua-override-demo", async ({ page }) => {
   await page.goto(ECHO, { timeout: 15000 });
 
   const gen1 = await page.evaluate(async () => {
-    await globalThis.__ks_fetch_ready;
+    await globalThis.__test_fetch_ready;
     return {
-      doc: globalThis.__ks_doc_headers,
-      sub: globalThis.__ks_fetch_headers,
+      doc: globalThis.__test_doc_headers,
+      sub: globalThis.__test_fetch_headers,
       nav: navigator.userAgent,
     };
   });
@@ -28,7 +28,7 @@ test("network-ua-override-demo", async ({ page }) => {
   await session.send("Emulation.setUserAgentOverride", { userAgent: ALIAS_UA });
   await page.goto(ECHO, { timeout: 15000 });
   const gen2 = await page.evaluate(() => ({
-    doc: globalThis.__ks_doc_headers,
+    doc: globalThis.__test_doc_headers,
     nav: navigator.userAgent,
   }));
   expect(gen2.doc["user-agent"], "Emulation alias doc UA").toBe(ALIAS_UA);
@@ -37,7 +37,7 @@ test("network-ua-override-demo", async ({ page }) => {
   await page.setUserAgent("");
   await page.goto(ECHO, { timeout: 15000 });
   const gen3 = await page.evaluate(() => ({
-    doc: globalThis.__ks_doc_headers,
+    doc: globalThis.__test_doc_headers,
     nav: navigator.userAgent,
   }));
   expect(

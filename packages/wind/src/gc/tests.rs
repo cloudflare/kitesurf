@@ -1042,3 +1042,92 @@ fn deep_rope_and_shared_leaves_are_marked_and_freed() {
     assert!(heap.strings.get(shared).is_none());
     assert!(heap.strings.get(root_rope).is_none());
 }
+
+#[test]
+fn finalization_registry_indexed_unregister_is_o1_for_missing_tokens_and_compacts() {
+    let mut heap = Heap::new();
+    let (token_a, token_b, missing, targets) = {
+        let mut scope = RootScope::new(&mut heap);
+        let token_a = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let token_b = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let missing = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let mut targets = Vec::new();
+        for _ in 0..200 {
+            targets.push(alloc_rooted(
+                &mut scope,
+                SlabClass::Class0,
+                plain(ObjectKind::Ordinary),
+            ));
+        }
+        (token_a, token_b, missing, targets)
+    };
+    let mut data = FinalizationRegistryData::default();
+    for (i, &t) in targets.iter().enumerate() {
+        let token = if i < 150 { token_a } else { token_b };
+        data.registrations.push(FinalizationRegistration {
+            target: Value::from_object(t),
+            held: Value::from_i32(i as i32),
+            unregister_token: Value::from_object(token),
+        });
+    }
+    assert!(!data.unregister(Value::from_object(missing)));
+    assert!(data.unregister(Value::from_object(token_a)));
+    assert!(!data.unregister(Value::from_object(token_a)));
+    // Compaction removed the 150 tombstones, leaving the 50 token_b registrations intact.
+    assert_eq!(data.registrations.len(), 50);
+    assert!(data.unregister(Value::from_object(token_b)));
+    assert!(data.registrations.iter().all(|r| r.target.is_empty()));
+}
+
+#[test]
+fn finalization_registry_unregister_preserves_cleanup_semantics() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let result = engine
+        .eval_script(
+            "const seen = [];
+             const fr = new FinalizationRegistry(v => seen.push(v));
+             const keep = {};
+             const gone = {};
+             const shared = {};
+             const absent = {};
+             for (let i = 0; i < 128; i++) fr.register({}, i, shared);
+             fr.register(keep, 'keep', keep);
+             const r1 = fr.unregister(absent);
+             const r2 = fr.unregister(shared);
+             const r3 = fr.unregister(shared);
+             const r4 = fr.unregister(keep);
+             [r1, r2, r3, r4].join(',');",
+        )
+        .expect("eval");
+    assert_eq!(result, "false,true,false,true");
+}
+
+#[test]
+fn weak_map_ephemeron_chain_marks_reachable_values_and_collects_dead_keys() {
+    let mut heap = Heap::new();
+    let (map, keys, dead_key, dead_val) = {
+        let mut scope = RootScope::new(&mut heap);
+        let mut keys = Vec::with_capacity(1001);
+        for _ in 0..1001 {
+            keys.push(alloc_plain(&mut scope));
+        }
+        let dead_key = alloc_plain(&mut scope);
+        let dead_val = alloc_plain(&mut scope);
+        let mut entries = Vec::with_capacity(1001);
+        for pair in keys.windows(2) {
+            entries.push((Value::from_object(pair[0]), Value::from_object(pair[1])));
+        }
+        entries.push((Value::from_object(dead_key), Value::from_object(dead_val)));
+        let map = alloc_map(&mut scope, &entries);
+        (map, keys, dead_key, dead_val)
+    };
+    let roots = [Value::from_object(map), Value::from_object(keys[0])];
+    let mut hooks = NoopHostHooks;
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(keys.iter().all(|&k| heap.is_live(k)));
+    assert!(!heap.is_live(dead_key) && !heap.is_live(dead_val));
+    let roots_without_head = [Value::from_object(map)];
+    collect(&mut heap, &roots_without_head, &mut hooks);
+    assert!(keys.iter().all(|&k| !heap.is_live(k)));
+    assert_eq!(map_entries(&heap, map), 0);
+}

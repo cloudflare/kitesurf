@@ -232,7 +232,7 @@ pub fn set_value(
     set_value_at(buffer, start, size, kind, little_endian, value)
 }
 
-fn check_buffer(buffer: &Buf, new_byte_length: u32, max: Option<u32>) -> Res<()> {
+pub(crate) fn check_buffer(buffer: &Buf, new_byte_length: u32, max: Option<u32>) -> Res<()> {
     if buffer.is_detached() {
         return Err(type_error(DETACHED));
     }

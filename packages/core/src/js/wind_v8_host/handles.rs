@@ -10,17 +10,18 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 
-use js_sys::{Array, Function, Reflect};
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsValue;
 use wind::error::JsError;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use super::buffers::{BinaryIntrinsics, BinaryState};
-use super::classes::V8Classes;
+use super::classes::{LANGUAGE_CTORS, V8Classes};
 use super::convert::name_to_v8;
-use super::glue::{self, ObjectIds, V8Kind, classify, object_id};
+use super::ffi_guard;
+use super::glue::{self, ObjectIds, PrimordialMap, V8Kind, classify, object_id};
+use crate::js::wind_bridge::security::{KEY_INTERN_LIMIT, RealmState, host_key_flags};
 use super::gray::GrayState;
 use crate::js::wind_bridge::BridgeCaches;
 
@@ -149,68 +150,77 @@ pub(crate) struct ReadNames {
 
 struct Finalizer {
     registry: JsValue,
-    register: Function,
 }
 
 impl Finalizer {
     fn new(shared: Weak<RefCell<Shared>>) -> Option<Self> {
         let callback = Closure::<dyn Fn(JsValue)>::own_aborting(move |held: JsValue| {
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            let Some(raw) = held.as_f64().filter(|id| id.is_finite()) else {
-                return;
-            };
-            if raw < 0.0 || raw > f64::from(u32::MAX) {
-                return;
-            }
-            release_proxy(&shared, raw as u32);
+            ffi_guard::catch_ffi_value(None, (), || {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let Some(raw) = held.as_f64().filter(|id| id.is_finite()) else {
+                    return;
+                };
+                if raw < 0.0 || raw > f64::from(u32::MAX) {
+                    return;
+                }
+                release_proxy(&shared, raw as u32);
+            });
         });
-        let callback_js = callback.into_js_value();
-        let ctor = Reflect::get(
-            &super::global_this(),
-            &JsValue::from_str("FinalizationRegistry"),
-        )
-        .ok()?;
-        let ctor: Function = ctor.dyn_into().ok()?;
-        let args = Array::of1(&callback_js);
-        let registry = Reflect::construct(&ctor, &args).ok()?;
-        let register = Reflect::get(&registry, &JsValue::from_str("register")).ok()?;
-        let register: Function = register.dyn_into().ok()?;
-        Some(Self { registry, register })
+        let registry = glue::new_finalizer(&callback.into_js_value())?;
+        Some(Self { registry })
     }
 
     fn track(&self, target: &JsValue, id: u32) {
-        let held = JsValue::from_f64(f64::from(id));
-        let _ = self.register.call2(&self.registry, target, &held);
+        glue::finalizer_register(&self.registry, target, id);
     }
+}
+
+/// Wind realm intrinsics pinned at realm boot so V8 meta/code-gen intrinsics never escape.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct WindRealmIntrinsics {
+    pub language_ctors: [Option<ObjectId>; LANGUAGE_CTORS.len()],
+    pub function_ctor: Option<ObjectId>,
+    pub eval_fn: Option<ObjectId>,
+    pub reflect_obj: Option<ObjectId>,
+    pub proxy_ctor: Option<ObjectId>,
+    pub proxy_revocable: Option<ObjectId>,
+    pub async_fn_ctor: Option<ObjectId>,
+    pub async_fn_proto: Option<ObjectId>,
+    pub gen_fn_ctor: Option<ObjectId>,
+    pub gen_fn_proto: Option<ObjectId>,
+    pub async_gen_fn_ctor: Option<ObjectId>,
+    pub async_gen_fn_proto: Option<ObjectId>,
 }
 
 /// Per-realm V8 bridge state shared by every backend clone and callback in it.
 pub(crate) struct Shared {
-    pub _hash_seed: u64,
+    /// Per-realm `Math.random()` PRNG, independently seeded from platform CSPRNG.
+    pub prng: super::prng::RealmPrng,
     pub global_handle: u32,
     pub(super) entries: Vec<Option<HandleEntry>>,
     pub free: Vec<u32>,
-    pub objects: ObjectIds,
+    pub(super) objects: ObjectIds,
     keys: Vec<Rc<str>>,
     /// V8's strings for the first keys. A page can use any number of keys, so this has a limit.
+    key_flags: Vec<u8>,
     key_strings: Vec<Option<JsValue>>,
     key_ids: HashMap<Rc<str>, u32>,
     pub wind_objs: HashMap<u32, ObjectId>,
     pub(crate) binary: BinaryState,
     pub proxy_handles: Vec<Option<ProxyEntry>>,
     proxy_free: Vec<u32>,
-    pub proxy_by_target: ObjectIds,
-    pub proxy_ids: ObjectIds,
+    pub(super) proxy_by_target: ObjectIds,
+    pub(super) proxy_ids: ObjectIds,
     pub proxy_by_value: HashMap<u64, ProxySlot>,
     pub proxy_handler: Option<JsValue>,
     pub read_names: ReadNames,
     finalizer: Option<Finalizer>,
     pub wind_sym_to_v8: HashMap<u32, JsValue>,
-    pub v8_sym_to_wind: js_sys::Map<JsValue, JsValue>,
+    pub(super) v8_sym_to_wind: PrimordialMap,
     pub(super) method_receivers: HashMap<u32, HandleEntry>,
-    methods: js_sys::WeakMap<JsValue, JsValue>,
+    methods: ObjectIds,
     pub(super) gray: GrayState,
     pub v8_pins: u64,
     pub boa_pins: u64,
@@ -228,14 +238,24 @@ pub(crate) struct Shared {
     pub v8_error_protos: [JsValue; 6],
     pub v8_queue_microtask: JsValue,
     pub v8_url_search_params: JsValue,
+    pub v8_math: JsValue,
+    pub v8_uint8_ctor: JsValue,
+    pub v8_uint8_proto: JsValue,
+    pub v8_uri_globals: [JsValue; 6],
+    pub wind_intrinsics: WindRealmIntrinsics,
     pub job_callback: JsValue,
     pub v8_classes: Rc<V8Classes>,
     pub v8_errors: Vec<(JsError, JsValue)>,
-    pub spare_caches: Vec<BridgeCaches>,
+    #[expect(
+        clippy::vec_box,
+        reason = "a crossing moves the box, not 1.5 KB of caches"
+    )]
+    pub spare_caches: Vec<Box<BridgeCaches>>,
+    pub state: RealmState,
+    pub is_frame: bool,
 }
 
 const V8_ERROR_LIMIT: usize = 16;
-const KEY_STRING_LIMIT: usize = 4096;
 
 /// V8 error subclass names in the index order of the snapshotted intrinsics.
 pub(crate) const V8_ERROR_NAMES: [&str; 6] = [
@@ -260,6 +280,10 @@ struct V8IntrinsicSnapshot {
     error_protos: [JsValue; 6],
     queue_microtask: JsValue,
     url_search_params: JsValue,
+    math: JsValue,
+    uint8_ctor: JsValue,
+    uint8_proto: JsValue,
+    uri_globals: [JsValue; 6],
     classes: Rc<V8Classes>,
     binary: Option<Rc<BinaryIntrinsics>>,
 }
@@ -305,17 +329,65 @@ impl V8IntrinsicSnapshot {
         let error_protos: [JsValue; 6] =
             std::array::from_fn(|i| prop_of(&error_ctors[i], "prototype"));
         let array_methods = V8_ARRAY_METHODS.map(|name| prop_of(&array_proto, name));
-        let (json, math) = (global_value("JSON"), global_value("Math"));
+        let prim = glue::primordial_intrinsics();
+        let reflect_obj = prim.get(0);
+        let proxy_ctor = prim.get(1);
+        let proxy_revocable = prim.get(2);
+        let async_fn_ctor = prim.get(3);
+        let async_fn_proto = prim.get(4);
+        let gen_fn_ctor = prim.get(5);
+        let gen_fn_proto = prim.get(6);
+        let async_gen_fn_ctor = prim.get(7);
+        let async_gen_fn_proto = prim.get(8);
+        let native_function = prim.get(9);
+        let native_eval = prim.get(10);
+        let math_prim = prim.get(11);
+        let uint8_ctor = prim.get(12);
+        let uint8_proto = prim.get(13);
+        let uri_globals = [
+            prim.get(14),
+            prim.get(15),
+            prim.get(16),
+            prim.get(17),
+            prim.get(18),
+            prim.get(19),
+        ];
+        let eval_shim = global_value("eval");
+        let (json, math) = (global_value("JSON"), math_prim.clone());
+        let fn_native = if native_function.is_function() {
+            native_function
+        } else {
+            function_ctor
+        };
         let mut intrinsics = vec![&object_proto, &array_proto, &function_proto, &error_proto];
         intrinsics.extend(&error_protos);
         intrinsics.extend(&error_ctors);
-        intrinsics.extend([&function_ctor, &object_ctor, &array_ctor, &error_ctor]);
+        intrinsics.extend([&fn_native, &object_ctor, &array_ctor, &error_ctor]);
         intrinsics.extend(&array_methods);
-        intrinsics.extend([&json, &math]);
+        intrinsics.extend([
+            &json,
+            &math,
+            &reflect_obj,
+            &proxy_ctor,
+            &proxy_revocable,
+            &function_shim,
+            &async_fn_ctor,
+            &async_fn_proto,
+            &gen_fn_ctor,
+            &gen_fn_proto,
+            &async_gen_fn_ctor,
+            &async_gen_fn_proto,
+            &native_eval,
+            &eval_shim,
+        ]);
         let classes = Rc::new(V8Classes::capture(&intrinsics));
         Self {
             queue_microtask,
             url_search_params: global_value("URLSearchParams"),
+            math: math_prim,
+            uint8_ctor,
+            uint8_proto,
+            uri_globals,
             object_proto,
             array_proto,
             function_call: prop_of(&function_proto, "call"),
@@ -360,14 +432,19 @@ fn current_snapshot() -> V8IntrinsicSnapshot {
 }
 
 impl Shared {
-    /// Builds the state for a realm whose global fallback is `target`.
-    pub(crate) fn new(target: JsValue) -> SharedRef {
-        let shared = Rc::new(RefCell::new(Self::empty()));
+    /// Builds the state for a page (`is_frame = false`) or iframe (`is_frame = true`) realm.
+    pub(crate) fn new_for_realm(target: JsValue, is_frame: bool) -> SharedRef {
+        let shared = Rc::new(RefCell::new(Self::empty(is_frame)));
         let finalizer = Finalizer::new(Rc::downgrade(&shared));
         shared.borrow_mut().finalizer = finalizer;
         let job_callback = Closure::<dyn Fn() -> Result<(), JsValue>>::own_aborting({
             let weak = Rc::downgrade(&shared);
-            move || run_host_microtask(&weak)
+            move || {
+                ffi_guard::catch_ffi_result(None, || {
+                    run_host_microtask(&weak).map(|()| JsValue::UNDEFINED)
+                })
+                .map(|_| ())
+            }
         });
         shared.borrow_mut().job_callback = job_callback.into_js_value();
         let handle = shared.borrow_mut().intern(&target);
@@ -375,23 +452,26 @@ impl Shared {
         shared
     }
 
-    fn empty() -> Self {
+    fn empty(is_frame: bool) -> Self {
         let snap = current_snapshot();
+        let prng =
+            super::prng::RealmPrng::from_entropy().expect("platform CSPRNG unavailable for PRNG");
         Self {
-            _hash_seed: super::prng::page_hash_seed(),
+            prng,
             global_handle: 0,
             entries: vec![None],
             free: Vec::new(),
-            objects: js_sys::WeakMap::new_typed(),
+            objects: ObjectIds::new(),
             keys: Vec::new(),
+            key_flags: Vec::new(),
             key_strings: Vec::new(),
             key_ids: HashMap::new(),
             wind_objs: HashMap::new(),
             binary: BinaryState::new(snap.binary),
             proxy_handles: vec![None],
             proxy_free: Vec::new(),
-            proxy_by_target: js_sys::WeakMap::new_typed(),
-            proxy_ids: js_sys::WeakMap::new_typed(),
+            proxy_by_target: ObjectIds::new(),
+            proxy_ids: ObjectIds::new(),
             proxy_by_value: HashMap::new(),
             proxy_handler: None,
             read_names: ReadNames::default(),
@@ -399,7 +479,7 @@ impl Shared {
             wind_sym_to_v8: HashMap::new(),
             v8_sym_to_wind: super::convert::well_known_symbol_ids(),
             method_receivers: HashMap::new(),
-            methods: js_sys::WeakMap::new_typed(),
+            methods: ObjectIds::new(),
             gray: GrayState::new(),
             v8_pins: 0,
             boa_pins: 0,
@@ -417,10 +497,17 @@ impl Shared {
             v8_error_protos: snap.error_protos,
             v8_queue_microtask: snap.queue_microtask,
             v8_url_search_params: snap.url_search_params,
+            v8_math: snap.math,
+            v8_uint8_ctor: snap.uint8_ctor,
+            v8_uint8_proto: snap.uint8_proto,
+            v8_uri_globals: snap.uri_globals,
+            wind_intrinsics: WindRealmIntrinsics::default(),
             job_callback: JsValue::UNDEFINED,
             v8_classes: snap.classes,
             v8_errors: Vec::new(),
             spare_caches: Vec::new(),
+            state: RealmState::Active,
+            is_frame,
         }
     }
 
@@ -433,20 +520,17 @@ impl Shared {
         self.v8_errors.push((error, value.clone()));
     }
 
-    /// Returns the original V8 error object behind a converted engine error.
+    /// Returns the original V8 error object behind a converted engine error. Only for callers
+    /// without the thrown value: a Wind error can have the same kind and message.
     pub(crate) fn take_v8_error(&mut self, error: &JsError) -> Option<JsValue> {
         let index = self
             .v8_errors
             .iter()
-            .rposition(|(pending, _)| {
-                pending.kind == error.kind && pending.message == error.message
-            })
-            .or_else(|| {
-                self.v8_errors
-                    .iter()
-                    .rposition(|(pending, _)| pending.message == error.message)
-            })?;
-        Some(self.v8_errors.remove(index).1)
+            .rposition(|(pending, _)| pending == error);
+        let value = index.map(|index| self.v8_errors.remove(index).1);
+        // Every other recorded error was caught or already crossed back, so it is stale.
+        self.v8_errors.clear();
+        value
     }
 
     /// Drops recorded V8 errors once the enclosing Wind call completed.
@@ -473,7 +557,7 @@ impl Shared {
         let object_like = value.is_object() || value.is_function();
         let raw = self.pin(value);
         if object_like {
-            self.objects.set(value, &JsValue::from_f64(f64::from(raw)));
+            self.objects.set_id(value, raw);
         }
         raw
     }
@@ -488,16 +572,15 @@ impl Shared {
     // A bound read owns just the receiver/function pair. Interning the function first
     // would leave a second pin with no Wind wrapper to release it during collection.
     pub(crate) fn intern_method(&mut self, receiver: &JsValue, value: &JsValue) -> u32 {
-        let cached = self.methods.get(receiver);
-        let pairs: js_sys::WeakMap<JsValue, JsValue> = if cached.is_undefined() {
-            let pairs: js_sys::WeakMap<JsValue, JsValue> = js_sys::WeakMap::new_typed();
-            self.methods.set(receiver, pairs.as_ref());
+        let cached = self.methods.get_value(receiver);
+        let pairs = if cached.is_undefined() {
+            let pairs = ObjectIds::new();
+            self.methods.set_value(receiver, pairs.as_js());
             pairs
         } else {
-            cached.unchecked_into()
+            ObjectIds::from_raw(cached)
         };
-        if let Some(raw) = pairs.get(value).as_f64() {
-            let raw = raw as u32;
+        if let Some(raw) = object_id(&pairs, value) {
             if self.touch_existing(raw) {
                 return raw;
             }
@@ -505,7 +588,7 @@ impl Shared {
         let raw = self.pin(value);
         self.method_receivers
             .insert(raw, HandleEntry::strong(receiver.clone()));
-        pairs.set(value, &JsValue::from_f64(f64::from(raw)));
+        pairs.set_id(value, raw);
         raw
     }
 
@@ -530,9 +613,10 @@ impl Shared {
             let value = entry.alive_value();
             if let Some(receiver) = self.method_receivers.remove(&raw) {
                 if let (Some(value), Some(receiver)) = (value, receiver.alive_value()) {
-                    let pairs: js_sys::WeakMap<JsValue, JsValue> =
-                        self.methods.get(&receiver).unchecked_into();
-                    pairs.delete(&value);
+                    let cached = self.methods.get_value(&receiver);
+                    if !cached.is_undefined() {
+                        ObjectIds::from_raw(cached).delete(&value);
+                    }
                 }
             } else if let Some(value) = value {
                 if value.is_object() || value.is_function() {
@@ -547,37 +631,46 @@ impl Shared {
         self.binary.release(raw);
     }
 
-    /// Interns property key text and returns its stable bridge id.
+    /// Interns property key text up to `KEY_INTERN_LIMIT`; returns `0` past the cap.
     pub(crate) fn intern_key(&mut self, key: &str) -> u32 {
         if let Some(&id) = self.key_ids.get(key) {
             return id;
         }
+        if self.keys.len() >= KEY_INTERN_LIMIT {
+            return 0;
+        }
         let id = self.keys.len() as u32 + 1;
         let text: Rc<str> = Rc::from(key);
         self.keys.push(text.clone());
+        self.key_flags.push(host_key_flags(key));
         self.key_ids.insert(text, id);
         id
     }
 
     // A getter can reenter the bridge and intern another key. Keep the text alive
     // without holding a borrow of Shared or copying its bytes on every access.
-    pub(crate) fn key_text(&self, key_id: u32) -> Option<Rc<str>> {
+    pub(super) fn key_text_and_flags(&self, key_id: u32) -> Option<(Rc<str>, u8)> {
         let index = (key_id as usize).checked_sub(1)?;
-        self.keys.get(index).cloned()
+        let text = self.keys.get(index)?.clone();
+        let flags = self.key_flags.get(index).copied().unwrap_or(0);
+        Some((text, flags))
     }
 
     /// Returns V8's string for a key. V8 finds a property faster by a string that it has seen.
     pub(super) fn key_string(&mut self, key_id: u32) -> Option<JsValue> {
+        self.key_string_and_flags(key_id).map(|(string, _)| string)
+    }
+
+    /// Returns V8's cached string and precomputed global-filter flags for an interned key.
+    pub(super) fn key_string_and_flags(&mut self, key_id: u32) -> Option<(JsValue, u8)> {
         let index = (key_id as usize).checked_sub(1)?;
         let text = self.keys.get(index)?;
-        if index >= KEY_STRING_LIMIT {
-            return Some(name_to_v8(text));
-        }
+        let flags = self.key_flags.get(index).copied().unwrap_or(0);
         if index >= self.key_strings.len() {
             self.key_strings.resize(index + 1, None);
         }
         let string = self.key_strings[index].get_or_insert_with(|| name_to_v8(text));
-        Some(string.clone())
+        Some((string.clone(), flags))
     }
 
     pub(crate) fn fast_key(&self, key_id: u32) -> Option<Rc<str>> {
@@ -604,9 +697,8 @@ impl Shared {
             }
         };
         self.proxy_handles[id as usize] = Some(ProxyEntry { value, root });
-        let id_js = JsValue::from_f64(f64::from(id));
-        self.proxy_by_target.set(target, &id_js);
-        self.proxy_ids.set(proxy, &id_js);
+        self.proxy_by_target.set_id(target, id);
+        self.proxy_ids.set_id(proxy, id);
         let weak: js_sys::WeakRef<JsValue> = glue::new_weak_ref(proxy);
         self.proxy_by_value
             .insert(value.to_bits(), ProxySlot { id, weak });
@@ -645,6 +737,11 @@ impl Shared {
         let value = self.proxy_handles.get(id as usize)?.as_ref()?.value;
         self.touch_proxy(id);
         Some(value)
+    }
+
+    /// Queues a `vm.host_roots` slot for deferred removal when the VM is not currently parked.
+    pub(crate) fn queue_pending_root_drop(&mut self, root: u32) {
+        self.pending_proxy_drops.push(root);
     }
 
     /// Returns the live and released pin counters.
@@ -731,6 +828,23 @@ pub(crate) fn drain_pending_proxy_drops(vm: &mut Vm, shared: &SharedRef) {
     }
 }
 
+thread_local! {
+    /// Depth of custom element callbacks currently invoked from V8 into the page.
+    static REACTION_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn enter_reaction() {
+    REACTION_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+}
+
+pub(crate) fn leave_reaction() {
+    REACTION_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+}
+
+pub(crate) fn in_reaction() -> bool {
+    REACTION_DEPTH.with(|depth| depth.get() > 0)
+}
+
 fn run_host_microtask(weak: &Weak<RefCell<Shared>>) -> Result<(), JsValue> {
     let Some(shared) = weak.upgrade() else {
         return Ok(());
@@ -745,7 +859,8 @@ fn run_host_microtask(weak: &Weak<RefCell<Shared>>) -> Result<(), JsValue> {
                 Ok(())
             }
             Err(error) => {
-                let rt = super::runtime::RuntimeError::from_js(&error, None, Some(&shared));
+                let rt =
+                    super::construct_result::wind_error_to_runtime(vm, host, &shared, &error, None);
                 let js = super::error::error_to_js(&rt);
                 let _ = wind::end_microtask_job(vm, host);
                 super::runtime::fire_exception(vm, &shared, js.clone());
@@ -753,12 +868,6 @@ fn run_host_microtask(weak: &Weak<RefCell<Shared>>) -> Result<(), JsValue> {
             }
         }
     })
-}
-
-impl Default for Shared {
-    fn default() -> Self {
-        Self::empty()
-    }
 }
 
 struct ParkedVm {
@@ -794,20 +903,7 @@ impl VmSlot {
 
 thread_local! {
     static PARKED_VMS: RefCell<Vec<ParkedVm>> = const { RefCell::new(Vec::new()) };
-    static CTX_REENTRY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static CTX_REENTRY_MAX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static CTX_UNCHAPERONED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
-
-pub(crate) fn reentry_stats() -> (u32, u32, u32) {
-    let depth = CTX_REENTRY_DEPTH.with(std::cell::Cell::get);
-    let max = CTX_REENTRY_MAX.with(std::cell::Cell::get);
-    let unchap = CTX_UNCHAPERONED.with(std::cell::Cell::get);
-    (depth, max, unchap)
-}
-
-/// Loop iterations allowed per outermost entry before a runaway script is stopped.
-const DEFAULT_LOOP_FUEL: u64 = 50_000_000;
 
 /// Makes `vm` available to V8 callbacks for a realm's shared state.
 pub(crate) fn return_parked_vm(vm: Vm, shared: &SharedRef) {
@@ -849,6 +945,9 @@ pub(crate) fn discard_parked_vm(shared: &SharedRef) {
     });
 }
 
+/// Loop iterations allowed per outermost entry before a runaway script is stopped.
+const DEFAULT_LOOP_FUEL: u64 = 50_000_000;
+
 /// Owns a Vm borrowed from the parked slot and returns it on drop.
 pub(crate) struct VmLease {
     shared: SharedRef,
@@ -857,25 +956,24 @@ pub(crate) struct VmLease {
 
 impl VmLease {
     pub(crate) fn take(shared: &SharedRef) -> Option<Self> {
+        if !shared
+            .try_borrow()
+            .is_ok_and(|state| state.state.is_active())
+        {
+            return None;
+        }
         let Some(mut vm) = take_parked_vm(shared) else {
-            if CTX_REENTRY_DEPTH.with(std::cell::Cell::get) > 0 {
-                CTX_UNCHAPERONED.with(|cell| cell.set(cell.get().saturating_add(1)));
-            }
+            crate::js::reentry_stats::note_missing_parked_vm();
             return None;
         };
-        let prev = CTX_REENTRY_DEPTH.with(|cell| {
-            let cur = cell.get();
-            let next = cur.saturating_add(1);
-            cell.set(next);
-            CTX_REENTRY_MAX.with(|m| {
-                if next > m.get() {
-                    m.set(next);
-                }
-            });
-            cur
-        });
+        let prev = crate::js::reentry_stats::enter();
         if prev == 0 {
+            // An endless loop would block the thread that the engine Worker needs. The refill
+            // also clears an oversized string stop, which is not permanent.
             vm.get_mut().reset_fuel(DEFAULT_LOOP_FUEL);
+            // Outermost host entry: no frame or Rust local holds an atom, and timers and
+            // events never reach the reclaim in eval.
+            let _ = super::modules::reclaim_idle_atoms(vm.get_mut(), 65_536);
         }
         Some(Self {
             shared: shared.clone(),
@@ -895,8 +993,21 @@ impl VmLease {
 impl Drop for VmLease {
     fn drop(&mut self) {
         if let Some(vm) = self.vm.take() {
-            CTX_REENTRY_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
-            park(vm, &self.shared);
+            crate::js::reentry_stats::leave();
+            if std::thread::panicking() {
+                if let Ok(mut state) = self.shared.try_borrow_mut() {
+                    state.state = RealmState::Poisoned;
+                }
+                drop(vm);
+                return;
+            }
+            let active = self
+                .shared
+                .try_borrow()
+                .is_ok_and(|state| state.state.is_active());
+            if active {
+                park(vm, &self.shared);
+            }
         }
     }
 }
@@ -925,20 +1036,24 @@ pub(crate) struct VmSwap<'a> {
 
 impl<'a> VmSwap<'a> {
     pub(crate) fn enter(vm: &'a mut Vm, shared: SharedRef) -> Option<Self> {
-        let weight = CROSSING_STACK_WEIGHT;
-        if !vm.enter_stack_guard_reserved(weight, CROSSING_RESERVE_WEIGHT) {
+        if !Self::reserve(vm, &shared) {
             return None;
         }
-        Some(Self::finish_enter(vm, shared, weight))
+        Some(Self::finish_enter(vm, shared))
     }
 
-    pub(crate) fn enter_unchecked(vm: &'a mut Vm, shared: SharedRef) -> Self {
-        let weight = CROSSING_STACK_WEIGHT;
-        vm.enter_stack_guard_unchecked(weight);
-        Self::finish_enter(vm, shared, weight)
+    /// Reserves the stack of one crossing. `finish_enter` must follow when this returns true.
+    pub(super) fn reserve(vm: &mut Vm, shared: &SharedRef) -> bool {
+        let inactive = shared
+            .try_borrow()
+            .is_ok_and(|state| !state.state.is_active());
+        if vm.is_terminated() || inactive {
+            return false;
+        }
+        vm.enter_stack_guard_reserved(CROSSING_STACK_WEIGHT, CROSSING_RESERVE_WEIGHT)
     }
 
-    fn finish_enter(vm: &'a mut Vm, shared: SharedRef, weight: u32) -> Self {
+    pub(super) fn finish_enter(vm: &'a mut Vm, shared: SharedRef) -> Self {
         super::buffers::before_v8_entry(&shared);
         let vm = NonNull::from(vm);
         park(VmSlot::Calling(vm), &shared);
@@ -946,7 +1061,7 @@ impl<'a> VmSwap<'a> {
             vm,
             borrow: PhantomData,
             shared,
-            weight,
+            weight: CROSSING_STACK_WEIGHT,
         }
     }
 }
@@ -954,8 +1069,21 @@ impl<'a> VmSwap<'a> {
 impl Drop for VmSwap<'_> {
     fn drop(&mut self) {
         drop(take_parked_vm(&self.shared));
+        let realm_poisoned = self
+            .shared
+            .try_borrow()
+            .is_ok_and(|state| state.state == RealmState::Poisoned);
+        if std::thread::panicking() || realm_poisoned {
+            if let Ok(mut state) = self.shared.try_borrow_mut() {
+                state.state = RealmState::Poisoned;
+            }
+        }
         // SAFETY: the slot with the other pointer is gone, so the borrow is exclusive again.
-        unsafe { self.vm.as_mut() }.leave_stack_guard(self.weight);
+        let vm = unsafe { self.vm.as_mut() };
+        if realm_poisoned {
+            vm.poison();
+        }
+        vm.leave_stack_guard(self.weight);
         super::buffers::after_v8_call(&self.shared);
     }
 }

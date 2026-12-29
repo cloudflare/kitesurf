@@ -12,7 +12,6 @@ pub(super) const SPARE_I32_CAP: usize = 8;
 const MAX_SPARE_PAIRS: usize = 12288;
 const MAX_SPARE_QUADS: usize = 4096;
 const MAX_SPARE_I32S: usize = 16384;
-
 /// Reusable small element buffers left behind by swept arrays, mirroring `SpareLists`.
 /// Avoids allocator churn for `Object.entries` pairs and short `slice`/`concat` arrays.
 #[derive(Debug, Default)]
@@ -310,7 +309,7 @@ impl SpareElements {
         self.i32s.truncate(i32_keep);
         self.i32s.shrink_to_fit();
     }
-    #[cfg(test)]
+    #[inline(always)]
     pub(super) fn capacity_bytes(&self) -> usize {
         self.pairs.capacity() * size_of::<Vec<Value>>()
             + self.pairs.len() * SPARE_PAIR_CAP * size_of::<Value>()

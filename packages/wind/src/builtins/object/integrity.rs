@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind};
 use crate::host::PropDesc;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, Value};
@@ -18,32 +18,55 @@ use super::imp::{
     index_atom, is_proxy_header, key_kind, own_key_list, own_lookup,
 };
 use super::proxy;
-fn materialize_elements(vm: &mut Vm, id: ObjectId) {
+
+fn materialize_elements(vm: &mut Vm, id: ObjectId) -> R<()> {
     let h = vm.heap.header(id);
     if h.kind == ObjectKind::Array || h.elements.is_none() {
-        return;
+        return Ok(());
     }
-    let _ = convert_dict(vm, id);
+    convert_dict(vm, id)?;
     let h = vm.heap.header(id);
     let Some(elements) = h.elements else {
-        return;
+        return Ok(());
     };
     let flags = crate::vm::property_cold::element_flags(h);
-    for index in 0..vm.heap.elements.len(elements) {
-        let Some(value) = vm.heap.elements.get_elem(elements, index) else {
-            continue;
-        };
-        if value.is_empty() {
-            continue;
+    let aux = h.aux;
+    match vm.heap.elements.get(elements) {
+        Some(ElementsKind::Sparse(map)) => {
+            let mut entries: Vec<(u32, Value)> = map
+                .iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(&index, &value)| (index, value))
+                .collect();
+            entries.sort_unstable_by_key(|&(index, _)| index);
+            for (index, value) in entries {
+                let atom = vm.atoms.intern_u32(index);
+                if let Some(mut dict) = vm.heap.dicts.get_raw_mut(aux) {
+                    dict.insert(atom, flags, value, Value::UNDEFINED);
+                }
+            }
         }
-        let atom = vm.atoms.intern_u32(index);
-        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) {
-            dict.insert(atom, flags, value, Value::UNDEFINED);
+        Some(kind) => {
+            let len = kind.len();
+            for index in 0..len {
+                let Some(value) = vm.heap.elements.get_elem(elements, index) else {
+                    continue;
+                };
+                if value.is_empty() {
+                    continue;
+                }
+                let atom = vm.atoms.intern_u32(index);
+                if let Some(mut dict) = vm.heap.dicts.get_raw_mut(aux) {
+                    dict.insert(atom, flags, value, Value::UNDEFINED);
+                }
+            }
         }
+        None => {}
     }
     let mut next = vm.heap.header(id);
     next.elements = None;
     vm.heap.set_header(id, &next);
+    Ok(())
 }
 fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
     let h = vm.heap.header(id);
@@ -74,8 +97,9 @@ pub(crate) fn typed_array_prevent_extensions_blocked(vm: &Vm, id: ObjectId) -> b
     typed_array_integrity(vm, id).0
 }
 /// Moves mapped attributes into the dictionary before the seal/freeze flag sweep.
-fn prepare_arguments_integrity(vm: &mut Vm, id: ObjectId, freeze: bool) {
-    for index in crate::vm::arguments::mapped_indices(vm, id) {
+fn prepare_arguments_integrity(vm: &mut Vm, id: ObjectId, freeze: bool) -> R<()> {
+    let indices = crate::vm::arguments::mapped_indices(vm, id);
+    for index in indices {
         let Some((flags, value)) = crate::vm::arguments::mapped_props(vm, id, index) else {
             continue;
         };
@@ -87,6 +111,7 @@ fn prepare_arguments_integrity(vm: &mut Vm, id: ObjectId, freeze: bool) {
             dict.insert(atom, flags, value, Value::UNDEFINED);
         }
     }
+    Ok(())
 }
 /// Restricts all properties of an object that has only named ones, and keeps its shape. Code
 /// that reads a frozen object often is common, and a dictionary would make it slower.
@@ -126,15 +151,12 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
         }
     }
     if is_proxy_header(vm.heap.header(id)) {
-        if let Some(d) = vm
-            .heap
-            .proxies
-            .get_raw(vm.heap.header(id).payload as u32)
-            .copied()
+        if let Some(raw) = proxy::proxy_data_id(vm.heap.header(id))
+            && let Some(d) = vm.heap.proxies.get_raw(raw).copied()
             && !d.revoked
             && let Some(t) = d.target.as_object()
         {
-            materialize_elements(vm, t);
+            materialize_elements(vm, t)?;
         }
         if !proxy::proxy_prevent_extensions(vm, host, id)? {
             return Err(err(ErrorKind::TypeError, "Cannot prevent extensions"));
@@ -203,7 +225,7 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
             )?;
         }
         if vm.heap.header(id).kind == ObjectKind::Arguments {
-            prepare_arguments_integrity(vm, id, freeze);
+            prepare_arguments_integrity(vm, id, freeze)?;
         }
         let restrict = |atom: Atom, old: PropertyFlags| {
             if crate::vm::is_private_atom(atom) {
@@ -217,8 +239,8 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
             PropertyFlags(old.0 & kept)
         };
         if !restrict_in_shape(vm, id, restrict) {
+            materialize_elements(vm, id)?;
             convert_dict(vm, id)?;
-            materialize_elements(vm, id);
             let raw = vm.heap.header(id).aux;
             if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
                 for entry in dict.iter_mut() {

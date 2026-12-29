@@ -182,7 +182,10 @@ pub(super) enum StepResult { Done(Value), Yield(Value), Raw(Value) }
 pub(super) enum GenRun { Return(Value), Throw(Value), Error(JsError) }
 pub(super) enum Ran { Suspended, Returned(Value), Thrown(Value) }
 
-pub(super) fn hidden_global(vm: &Vm, name: &str) -> Option<Value> { vm.hidden_global_named(name) }
+pub(super) fn hidden_global(vm: &Vm, name: &str) -> Option<Value> {
+    let atom = vm.atoms.lookup(name)?;
+    vm.hidden_global(atom)
+}
 pub(super) fn chunk_is_async(vm: &Vm, chunk: ChunkId) -> bool { vm.chunks.get(chunk).and_then(|e| e.flags()).is_some_and(|f| f.has(ChunkFlags::ASYNC)) }
 pub(super) fn chunk_max_regs(vm: &Vm, chunk: ChunkId) -> usize { vm.chunks.get(chunk).and_then(|e| e.as_resident()).map_or(1, |b| usize::from(b.max_regs).max(1)) }
 pub(super) fn bool_value(value: bool) -> Value { if value { Value::TRUE } else { Value::FALSE } }
@@ -310,8 +313,12 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
 }
 fn generate_saved_regs(vm: &Vm, frame: CallFrame) -> Vec<Value> {
     let count = chunk_max_regs(vm, frame.chunk()).max(usize::from(frame.argc()) + 1);
-    let mut saved = vec![Value::UNDEFINED; count]; let base = frame.reg_base() as usize;
-    for (offset, slot) in saved.iter_mut().enumerate() { *slot = vm.regs.get(base + offset).copied().unwrap_or(Value::UNDEFINED); }
+    let mut saved = vec![Value::UNDEFINED; count];
+    let base = frame.reg_base() as usize;
+    let end = (base + count).min(vm.regs.len());
+    if end > base {
+        saved[..end - base].copy_from_slice(&vm.regs[base..end]);
+    }
     saved
 }
 fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenMeta) -> ExtOutcome {
@@ -620,11 +627,14 @@ pub(super) fn run_generator_loop(
 #[cold]
 #[inline(never)]
 fn caught_pending_error(vm: &mut Vm) -> Value {
+    vm.pending_throw = None;
+    if vm.is_terminated() {
+        return Value::UNDEFINED;
+    }
     let error = vm
         .pending_error
         .take()
         .unwrap_or_else(|| internal_error("missing pending error"));
-    vm.pending_throw = None;
     crate::vm::caught_value(vm, &error)
 }
 
@@ -659,7 +669,7 @@ pub(super) fn run_async_gen_loop(
         match vm.run_bytecode(host) {
             RunStep::TierUpYield => continue,
             RunStep::Return(value) => {
-                if vm.pending_error.is_some() {
+                if vm.is_terminated() || vm.pending_error.is_some() {
                     return Err(caught_pending_error(vm));
                 }
                 if let Some(thrown) = vm.pending_throw.take() {
@@ -677,7 +687,10 @@ fn run_generator_loop_inner(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> GenRun
         match vm.run_bytecode(host) {
             RunStep::TierUpYield => continue,
             RunStep::Return(value) => {
-                if let Some(error) = vm.pending_error.take() { vm.pending_throw = None; return GenRun::Error(error); }
+                if let Some(error) = vm.terminated_error().or_else(|| vm.pending_error.take()) {
+                    vm.pending_throw = None;
+                    return GenRun::Error(error);
+                }
                 if let Some(thrown) = vm.pending_throw.take() { return GenRun::Throw(thrown); }
                 return GenRun::Return(value);
             }
@@ -724,8 +737,12 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
         (if d.inline_this().is_some() { 1 } else { d.saved.len() }, d.has_upvalues()));
     let base = vm.register_top();
     let regs_len = chunk_max_regs(vm, chunk).max(saved_len).max(1);
-    let cold_idx = vm.cold_frames.len() as u16;
-    let mut cold = CallFrameCold::new(); cold.dynamic_env = Some(gen_id); vm.cold_frames.push(cold);
+    let mut cold = CallFrameCold::new();
+    cold.dynamic_env = Some(gen_id);
+    let Some(cold_id) = vm.alloc_cold_frame(cold) else {
+        return Err(crate::error::range_error("Maximum call stack size exceeded"));
+    };
+    let cold_idx = cold_id.raw();
     let mut flags = FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_HAS_COLD;
     if guarded { flags |= FRAME_IS_GUARDED; }
     let place = Place { pc: meta.pc, flags, cold_idx, ..Place::new(base, usize::from(argc)) };
@@ -759,6 +776,7 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
         };
         if matches!(outcome, OpResult::Unhandled) {
             complete_generator(vm, payload);
+            if let Some(e) = vm.terminated_error() { vm.pending_throw = None; vm.pending_error = None; return Err(e); }
             if let Some(v) = vm.pending_throw.take() { vm.pending_error = None; return Ok(Ran::Thrown(v)); }
             if let Some(e) = vm.pending_error.take() { return Err(e); }
             return Ok(Ran::Thrown(Value::UNDEFINED));

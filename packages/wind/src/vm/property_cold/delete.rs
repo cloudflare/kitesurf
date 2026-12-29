@@ -18,10 +18,7 @@ use super::super::property::{
     atom_key_value, bump_proto_if_needed, canonical_numeric_index, is_integer_indexed, type_error,
     typed_numeric_index_valid, write_own_slot,
 };
-use super::{
-    atom_index, convert_to_dict, element_flags, is_proxy_object, normalize_proxy,
-    own_descriptor_atom,
-};
+use super::{atom_index, convert_to_dict, element_flags, is_proxy_object, own_descriptor_atom};
 
 fn current_frame_strict(vm: &Vm) -> bool {
     vm.frames
@@ -188,7 +185,6 @@ pub(crate) fn delete_property_raw(
         return result;
     }
     if is_proxy_object(header) {
-        normalize_proxy(vm, id, header);
         return proxy::proxy_delete_property(vm, host, id, atom);
     }
     delete_own_key(vm, host, id, atom)

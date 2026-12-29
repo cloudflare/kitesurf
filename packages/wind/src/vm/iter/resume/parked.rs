@@ -229,6 +229,7 @@ pub(super) fn resume_parked(
     let depth = vm.frames.len() as u64;
     let want = depth | (u64::from(vm.chunks.evictions()) << 32);
     if vm.parked_gen.generator != Some(id)
+        || vm.chunks.evictions() == u32::MAX
         || vm.parked_gen.depth_and_epoch != want
         || vm.frames.len() >= MAX_CALL_DEPTH
     {
@@ -330,6 +331,7 @@ pub(crate) fn resume_parked_fast(vm: &mut Vm, ipc: *const u32) -> Option<NonNull
     let depth = vm.frames.len();
     let want = (depth as u64) | (u64::from(vm.chunks.evictions()) << 32);
     if want != vm.parked_gen.depth_and_epoch
+        || vm.chunks.evictions() == u32::MAX
         || ipc.addr() != vm.parked_gen.caller_iter_ipc
         || depth == vm.frames.capacity()
     {

@@ -933,6 +933,7 @@ fn bind_external(realm: &mut Realm, host: &mut FakeHost, kind: Kind) {
     bind_global(realm, "extBuffer", Value::from_object(buffer));
 }
 
+#[cfg(feature = "local-base64-hex")]
 #[test]
 fn bytes_of_the_host_are_a_source_like_any_other() {
     let rows = [

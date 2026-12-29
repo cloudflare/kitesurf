@@ -4,7 +4,60 @@
 
 // Parses CSP policies and evaluates the directives that govern script execution.
 
+import {
+  arrayIncludes,
+  arrayJoin,
+  arrayMap,
+  arrayPush,
+  arraySome,
+  arrayTail,
+  mapGet,
+  mapHas,
+  mapSet,
+  mapSize,
+  NativeMap,
+  NativeSet,
+  NativeURL,
+  nativeDecodeURIComponent,
+  regExpExec,
+  setAdd,
+  setToArray,
+  stringCharAt,
+  stringEndsWith,
+  stringIndexOf,
+  stringLastIndexOf,
+  stringSlice,
+  stringSplit,
+  stringStartsWith,
+  stringToLowerCase,
+  stringTrim,
+  urlHostname,
+  urlPathname,
+  urlPort,
+  urlProtocol,
+} from "./intrinsics.ts";
 import type { SriAlgorithm } from "./sri.ts";
+
+const SCHEME_SOURCE_RE = /^[a-z][a-z0-9+.-]*:$/i;
+const WHITESPACE_CHAR = /\s/;
+
+function isWhitespaceAt(value: string, index: number): boolean {
+  return regExpExec(WHITESPACE_CHAR, stringCharAt(value, index)) !== null;
+}
+
+// Splits on runs of whitespace like `split(/\s+/).filter(Boolean)` without the replaceable
+// RegExp and Array hooks that call reaches.
+function splitWhitespace(value: string): string[] {
+  const tokens: string[] = [];
+  let index = 0;
+  while (index < value.length) {
+    while (index < value.length && isWhitespaceAt(value, index)) index += 1;
+    const start = index;
+    while (index < value.length && !isWhitespaceAt(value, index)) index += 1;
+    if (index > start) arrayPush(tokens, stringSlice(value, start, index));
+  }
+  return tokens;
+}
 
 export interface CspPolicy {
   directives: Map<string, string[]>;
@@ -16,20 +69,24 @@ export function parseCspPolicies(
   splitOnComma = true,
 ): CspPolicy[] {
   const policies: CspPolicy[] = [];
-  for (const value of values) {
+  for (let valueIndex = 0; valueIndex < values.length; valueIndex++) {
+    const value = values[valueIndex];
     if (!value) continue;
-    for (const raw of splitOnComma ? value.split(",") : [value]) {
-      const text = raw.trim();
+    const parts = splitOnComma ? stringSplit(value, ",") : [value];
+    for (let partIndex = 0; partIndex < parts.length; partIndex++) {
+      const text = stringTrim(parts[partIndex]!);
       if (!text) continue;
-      const directives = new Map<string, string[]>();
-      for (const chunk of text.split(";")) {
-        const tokens = chunk.trim().split(/\s+/).filter(Boolean);
-        const name = tokens[0]?.toLowerCase();
-        if (name === undefined) continue;
-        if (directives.has(name)) continue;
-        directives.set(name, tokens.slice(1));
+      const directives = new NativeMap<string, string[]>();
+      const chunks = stringSplit(text, ";");
+      for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+        const tokens = splitWhitespace(stringTrim(chunks[chunkIndex]!));
+        const first = tokens[0];
+        if (first === undefined) continue;
+        const name = stringToLowerCase(first);
+        if (mapHas(directives, name)) continue;
+        mapSet(directives, name, arrayTail(tokens));
       }
-      if (directives.size > 0) policies.push({ directives, text });
+      if (mapSize(directives) > 0) arrayPush(policies, { directives, text });
     }
   }
   return policies;
@@ -37,16 +94,16 @@ export function parseCspPolicies(
 
 export function scriptSourceList(policy: CspPolicy): string[] | null {
   return (
-    policy.directives.get("script-src-elem") ??
-    policy.directives.get("script-src") ??
-    policy.directives.get("default-src") ??
+    mapGet(policy.directives, "script-src-elem") ??
+    mapGet(policy.directives, "script-src") ??
+    mapGet(policy.directives, "default-src") ??
     null
   );
 }
 
 function effectiveDirectiveName(policy: CspPolicy): string {
-  if (policy.directives.has("script-src-elem")) return "script-src-elem";
-  if (policy.directives.has("script-src")) return "script-src";
+  if (mapHas(policy.directives, "script-src-elem")) return "script-src-elem";
+  if (mapHas(policy.directives, "script-src")) return "script-src";
   return "default-src";
 }
 
@@ -68,7 +125,7 @@ export function defaultPortForScheme(scheme: string): string {
 }
 
 function portOf(url: URL): string {
-  return url.port || defaultPortForScheme(url.protocol);
+  return urlPort(url) || defaultPortForScheme(urlProtocol(url));
 }
 
 export function schemeMatches(sourceScheme: string, urlScheme: string): boolean {
@@ -82,12 +139,12 @@ export function schemeMatches(sourceScheme: string, urlScheme: string): boolean 
 }
 
 function hostMatches(sourceHost: string, urlHost: string): boolean {
-  const normalizedSourceHost = sourceHost.toLowerCase();
-  const normalizedUrlHost = urlHost.toLowerCase();
+  const normalizedSourceHost = stringToLowerCase(sourceHost);
+  const normalizedUrlHost = stringToLowerCase(urlHost);
   if (normalizedSourceHost === "*") return true;
-  if (normalizedSourceHost.startsWith("*.")) {
-    const suffix = normalizedSourceHost.slice(1);
-    return normalizedUrlHost.endsWith(suffix) && normalizedUrlHost.length > suffix.length;
+  if (stringStartsWith(normalizedSourceHost, "*.")) {
+    const suffix = stringSlice(normalizedSourceHost, 1);
+    return stringEndsWith(normalizedUrlHost, suffix) && normalizedUrlHost.length > suffix.length;
   }
   return normalizedSourceHost === normalizedUrlHost;
 }
@@ -96,13 +153,13 @@ function pathMatches(sourcePath: string, urlPath: string): boolean {
   if (sourcePath === "" || sourcePath === "/") return true;
   const decodedSource = safeDecode(sourcePath);
   const decodedUrl = safeDecode(urlPath);
-  if (decodedSource.endsWith("/")) return decodedUrl.startsWith(decodedSource);
+  if (stringEndsWith(decodedSource, "/")) return stringStartsWith(decodedUrl, decodedSource);
   return decodedUrl === decodedSource;
 }
 
 function safeDecode(value: string): string {
   try {
-    return decodeURIComponent(value);
+    return nativeDecodeURIComponent(value);
   } catch {
     return value;
   }
@@ -111,59 +168,60 @@ function safeDecode(value: string): string {
 // After a redirect the path part of a source is not matched (CSP3 §6.7.2.5), so a
 // policy does not reveal where a cross-origin redirect led.
 function sourceExpressionMatches(source: string, url: URL, redirected = false): boolean {
-  if (/^[a-z][a-z0-9+.-]*:$/i.test(source)) {
-    return schemeMatches(source.toLowerCase(), url.protocol);
+  if (regExpExec(SCHEME_SOURCE_RE, source) !== null) {
+    return schemeMatches(stringToLowerCase(source), urlProtocol(url));
   }
+  const protocol = urlProtocol(url);
   if (source === "*") {
     return (
-      url.protocol === "http:" ||
-      url.protocol === "https:" ||
-      url.protocol === "ws:" ||
-      url.protocol === "wss:" ||
-      url.protocol === "ftp:"
+      protocol === "http:" ||
+      protocol === "https:" ||
+      protocol === "ws:" ||
+      protocol === "wss:" ||
+      protocol === "ftp:"
     );
   }
 
   let remainingSource = source;
   let sourceScheme = "";
-  const schemeSeparator = remainingSource.indexOf("://");
+  const schemeSeparator = stringIndexOf(remainingSource, "://");
   if (schemeSeparator >= 0) {
-    sourceScheme = remainingSource.slice(0, schemeSeparator + 1).toLowerCase();
-    remainingSource = remainingSource.slice(schemeSeparator + 3);
+    sourceScheme = stringToLowerCase(stringSlice(remainingSource, 0, schemeSeparator + 1));
+    remainingSource = stringSlice(remainingSource, schemeSeparator + 3);
   }
   let path = "";
-  const pathStart = remainingSource.indexOf("/");
+  const pathStart = stringIndexOf(remainingSource, "/");
   if (pathStart >= 0) {
-    path = remainingSource.slice(pathStart);
-    remainingSource = remainingSource.slice(0, pathStart);
+    path = stringSlice(remainingSource, pathStart);
+    remainingSource = stringSlice(remainingSource, 0, pathStart);
   }
-  if (remainingSource.startsWith("[")) return false;
+  if (stringStartsWith(remainingSource, "[")) return false;
   let sourcePort = "";
-  const portSeparator = remainingSource.lastIndexOf(":");
+  const portSeparator = stringLastIndexOf(remainingSource, ":");
   if (portSeparator >= 0) {
-    sourcePort = remainingSource.slice(portSeparator + 1);
-    remainingSource = remainingSource.slice(0, portSeparator);
+    sourcePort = stringSlice(remainingSource, portSeparator + 1);
+    remainingSource = stringSlice(remainingSource, 0, portSeparator);
   }
   const sourceHost = remainingSource;
   if (!sourceHost) return false;
 
   if (sourceScheme) {
-    if (!schemeMatches(sourceScheme, url.protocol)) return false;
-  } else if (url.protocol !== "http:" && url.protocol !== "https:") {
+    if (!schemeMatches(sourceScheme, protocol)) return false;
+  } else if (protocol !== "http:" && protocol !== "https:") {
     return false;
   }
-  if (!hostMatches(sourceHost, url.hostname)) return false;
-  if (sourcePort === "*") return redirected || pathMatches(path, url.pathname);
+  if (!hostMatches(sourceHost, urlHostname(url))) return false;
+  if (sourcePort === "*") return redirected || pathMatches(path, urlPathname(url));
   if (sourcePort) {
     if (sourcePort !== portOf(url)) return false;
   } else if (!sourceScheme) {
-    if (portOf(url) !== defaultPortForScheme(url.protocol)) return false;
+    if (portOf(url) !== defaultPortForScheme(protocol)) return false;
   } else if (portOf(url) !== defaultPortForScheme(sourceScheme)) {
-    if (!(sourceScheme === "http:" && url.protocol === "https:" && portOf(url) === "443")) {
+    if (!(sourceScheme === "http:" && protocol === "https:" && portOf(url) === "443")) {
       return false;
     }
   }
-  return redirected || pathMatches(path, url.pathname);
+  return redirected || pathMatches(path, urlPathname(url));
 }
 
 export interface CspScriptRequest {
@@ -191,66 +249,68 @@ function sourceListAllows(
   request: CspScriptRequest,
   inlineHashes: readonly string[],
 ): boolean {
-  const lowercaseSources = sourceList.map((source) => source.toLowerCase());
+  const lowercaseSources = arrayMap(sourceList, (source) => stringToLowerCase(source));
   if (lowercaseSources.length === 1 && lowercaseSources[0] === "'none'") return false;
 
   const nonces: string[] = [];
   const hashes: string[] = [];
-  for (const source of sourceList) {
-    const lowercaseSource = source.toLowerCase();
-    if (lowercaseSource.startsWith(NONCE_PREFIX) && source.endsWith("'")) {
-      nonces.push(source.slice(NONCE_PREFIX.length, -1));
-    } else if (HASH_RE.test(source)) {
-      hashes.push(source.slice(1, -1));
+  for (let sourceIndex = 0; sourceIndex < sourceList.length; sourceIndex++) {
+    const source = sourceList[sourceIndex]!;
+    const lowercaseSource = stringToLowerCase(source);
+    if (stringStartsWith(lowercaseSource, NONCE_PREFIX) && stringEndsWith(source, "'")) {
+      arrayPush(nonces, stringSlice(source, NONCE_PREFIX.length, -1));
+    } else if (regExpExec(HASH_RE, source) !== null) {
+      arrayPush(hashes, stringSlice(source, 1, -1));
     }
   }
 
   const nonce = request.nonce ?? "";
-  if (nonce && nonces.includes(nonce)) return true;
+  if (nonce && arrayIncludes(nonces, nonce)) return true;
   if (request.nonceAssumed === true && request.url !== null && nonces.length > 0) return true;
 
   if (request.url === null) {
     // A nonce, a hash or 'strict-dynamic' turns 'unsafe-inline' off:
     // https://w3c.github.io/webappsec-csp/#allow-all-inline
     if (nonces.length === 0 && hashes.length === 0) {
-      if (lowercaseSources.includes("'strict-dynamic'")) return false;
-      return lowercaseSources.includes("'unsafe-inline'");
+      if (arrayIncludes(lowercaseSources, "'strict-dynamic'")) return false;
+      return arrayIncludes(lowercaseSources, "'unsafe-inline'");
     }
-    for (const inlineHash of inlineHashes) {
-      if (hashes.includes(inlineHash)) return true;
+    for (let hashIndex = 0; hashIndex < inlineHashes.length; hashIndex++) {
+      if (arrayIncludes(hashes, inlineHashes[hashIndex]!)) return true;
     }
     return false;
   }
 
-  if (lowercaseSources.includes("'strict-dynamic'")) {
+  if (arrayIncludes(lowercaseSources, "'strict-dynamic'")) {
     return request.runtimeInserted === true;
   }
 
   let url: URL;
   try {
-    url = new URL(request.url);
+    url = new NativeURL(request.url);
   } catch {
     return false;
   }
-  for (const source of sourceList) {
-    const lowercaseSource = source.toLowerCase();
+  for (let sourceIndex = 0; sourceIndex < sourceList.length; sourceIndex++) {
+    const source = sourceList[sourceIndex]!;
+    const lowercaseSource = stringToLowerCase(source);
     if (lowercaseSource === "'self'") {
       let documentUrl: URL;
       try {
-        documentUrl = new URL(request.documentUrl);
+        documentUrl = new NativeURL(request.documentUrl);
       } catch {
         continue;
       }
       if (
-        url.hostname.toLowerCase() === documentUrl.hostname.toLowerCase() &&
+        stringToLowerCase(urlHostname(url)) === stringToLowerCase(urlHostname(documentUrl)) &&
         portOf(url) === portOf(documentUrl) &&
-        schemeMatches(documentUrl.protocol, url.protocol)
+        schemeMatches(urlProtocol(documentUrl), urlProtocol(url))
       ) {
         return true;
       }
       continue;
     }
-    if (lowercaseSource.startsWith("'")) continue;
+    if (stringStartsWith(lowercaseSource, "'")) continue;
     if (sourceExpressionMatches(source, url, request.redirected === true)) return true;
   }
   return false;
@@ -261,14 +321,15 @@ export function cspAllowsScript(
   request: CspScriptRequest,
   inlineHashes: readonly string[] = [],
 ): CspVerdict {
-  for (const policy of policies) {
+  for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
+    const policy = policies[policyIndex]!;
     const sourceList = scriptSourceList(policy);
     if (sourceList === null) continue;
     if (!sourceListAllows(sourceList, request, inlineHashes)) {
       return {
         allowed: false,
         policyText: policy.text,
-        directive: `${effectiveDirectiveName(policy)} ${sourceList.join(" ")}`.trim(),
+        directive: stringTrim(`${effectiveDirectiveName(policy)} ${arrayJoin(sourceList, " ")}`),
       };
     }
   }
@@ -276,8 +337,10 @@ export function cspAllowsScript(
 }
 
 function handlerSourceList(policy: CspPolicy): { name: string; list: string[] } | null {
-  for (const name of ["script-src-attr", "script-src", "default-src"]) {
-    const list = policy.directives.get(name);
+  const names = ["script-src-attr", "script-src", "default-src"];
+  for (let index = 0; index < names.length; index++) {
+    const name = names[index]!;
+    const list = mapGet(policy.directives, name);
     if (list) return { name, list };
   }
   return null;
@@ -288,21 +351,23 @@ function handlerSourceList(policy: CspPolicy): { name: string; list: string[] } 
  *  A nonce, a hash or 'strict-dynamic' turns 'unsafe-inline' off for the "script attribute"
  *  type: https://w3c.github.io/webappsec-csp/#allow-all-inline */
 export function cspAllowsInlineHandler(policies: readonly CspPolicy[]): CspVerdict {
-  for (const policy of policies) {
+  for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
+    const policy = policies[policyIndex]!;
     const found = handlerSourceList(policy);
     if (found === null) continue;
-    const sources = found.list.map((source) => source.toLowerCase());
-    const disablesUnsafeInline = sources.some(
+    const sources = arrayMap(found.list, (source) => stringToLowerCase(source));
+    const disablesUnsafeInline = arraySome(
+      sources,
       (source) =>
-        (source.startsWith(NONCE_PREFIX) && source.endsWith("'")) ||
-        HASH_RE.test(source) ||
+        (stringStartsWith(source, NONCE_PREFIX) && stringEndsWith(source, "'")) ||
+        regExpExec(HASH_RE, source) !== null ||
         source === "'strict-dynamic'",
     );
-    if (!sources.includes("'unsafe-inline'") || disablesUnsafeInline) {
+    if (!arrayIncludes(sources, "'unsafe-inline'") || disablesUnsafeInline) {
       return {
         allowed: false,
         policyText: policy.text,
-        directive: `${found.name} ${found.list.join(" ")}`.trim(),
+        directive: stringTrim(`${found.name} ${arrayJoin(found.list, " ")}`),
       };
     }
   }
@@ -310,14 +375,14 @@ export function cspAllowsInlineHandler(policies: readonly CspPolicy[]): CspVerdi
 }
 
 export function inlineHashAlgorithms(policies: readonly CspPolicy[]): SriAlgorithm[] {
-  const algorithms = new Set<SriAlgorithm>();
-  for (const policy of policies) {
-    const sourceList = scriptSourceList(policy);
+  const algorithms = new NativeSet<SriAlgorithm>();
+  for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
+    const sourceList = scriptSourceList(policies[policyIndex]!);
     if (!sourceList) continue;
-    for (const source of sourceList) {
-      const hashMatch = HASH_RE.exec(source);
-      if (hashMatch) algorithms.add(hashMatch[1] as SriAlgorithm);
+    for (let sourceIndex = 0; sourceIndex < sourceList.length; sourceIndex++) {
+      const hashMatch = regExpExec(HASH_RE, sourceList[sourceIndex]!);
+      if (hashMatch) setAdd(algorithms, hashMatch[1] as SriAlgorithm);
     }
   }
-  return [...algorithms];
+  return setToArray(algorithms);
 }

@@ -11,7 +11,7 @@ import { getInternalState } from "./internal-state.js";
 import { canvas2dCache, postMutationHooks } from "./registries.js";
 import { DOMRectReadOnly } from "./element/rect.js";
 import { markBrandWrapped } from "./webidl.js";
-import { ksInternals } from "./internals.js";
+import { ksInternals, nativeDateNow } from "./internals.js";
 import { errorMessage } from "./util/strings.js";
 
 // Origin checks must not read URL intrinsics after page code can replace them.
@@ -28,6 +28,9 @@ const canvasUrlProtocol = canvasUrlGetter("protocol");
 // The taint decision parses page-written attribute text, so it must not call a
 // String member the page can replace: a replaced `String` or `toLowerCase` can
 // otherwise turn a cross-origin candidate into a same-origin one.
+const NativeBlob = Blob;
+const nativeBlobArrayBuffer = NativeBlob.prototype.arrayBuffer;
+const nativeBlobType = Object.getOwnPropertyDescriptor(NativeBlob.prototype, "type")?.get;
 const nativeApply = Reflect.apply;
 const nativeCall = Function.prototype.call;
 const nativeBind = Function.prototype.bind;
@@ -148,7 +151,7 @@ function bumpPaintNeutral(nodeId?: number): void {
   try {
     const cs = getInternalState();
     cs.mutationSeq = (cs.mutationSeq | 0) + 1;
-    cs.lastMutationAt = Date.now();
+    cs.lastMutationAt = nativeDateNow();
     cs.paintNeutralSeq = (cs.paintNeutralSeq | 0) + 1;
     if (typeof nodeId === "number" && nodeId >= 0 && cs.damageNodes) {
       cs.damageNodes.add(nodeId | 0);
@@ -1785,7 +1788,7 @@ function buildContextImpl(canvas: CanvasHost) {
     if (!canvas.isConnected) {
       dbg.last = "detached";
       detachedDirty.add(selfRef);
-      lastPushTs = Date.now();
+      lastPushTs = nativeDateNow();
       return;
     }
     flushOps();
@@ -1799,7 +1802,7 @@ function buildContextImpl(canvas: CanvasHost) {
     } catch (e) {
       dbg.last = "flush threw: " + errorMessage(e);
     }
-    lastPushTs = Date.now();
+    lastPushTs = nativeDateNow();
   }
 
   function schedulePush(): void {
@@ -1810,7 +1813,7 @@ function buildContextImpl(canvas: CanvasHost) {
       bumpPaintNeutral();
     }
     if (trailingTimer != null) return;
-    const wait = pushMinIntervalMs() - (Date.now() - lastPushTs);
+    const wait = pushMinIntervalMs() - (nativeDateNow() - lastPushTs);
     try {
       trailingTimer = setTimeout(
         () => {
@@ -3482,12 +3485,26 @@ function base64FromBytes(bytes: Uint8Array): string {
   return ksGlobal.btoa(binary);
 }
 
+async function readBlobBytes(blob: BlobLike): Promise<ArrayBuffer> {
+  if (blob instanceof NativeBlob) {
+    return nativeApply(nativeBlobArrayBuffer, blob, []) as Promise<ArrayBuffer>;
+  }
+  return blob.arrayBuffer();
+}
+
+function readBlobType(blob: BlobLike): string {
+  if (blob instanceof NativeBlob && nativeBlobType) {
+    return nativeApply(nativeBlobType, blob, []) as string;
+  }
+  return blob.type;
+}
+
 async function pixelsFromBlob(blob: BlobLike): Promise<BitmapPixels> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const bytes = new Uint8Array(await readBlobBytes(blob));
   if (bytes.length === 0) throw domExc("blob has no image data", "InvalidStateError");
   const doc = ksGlobal.document;
   if (!doc) throw domExc("no document to decode the blob", "InvalidStateError");
-  const type = blob.type ? blob.type : "image/png";
+  const type = readBlobType(blob) || "image/png";
   const url = "data:" + type + ";base64," + base64FromBytes(bytes);
   const element: unknown = doc.createElement("img");
   if (!isImageElementLike(element)) {

@@ -17,15 +17,15 @@ test("mousedown focus runs post-dispatch and honours preventDefault", async ({ p
   const session = await page.createCDPSession();
 
   await page.evaluate(() => {
-    const w = globalThis as typeof globalThis & { __ks_log: string[] };
+    const w = globalThis as typeof globalThis & { __test_log: string[] };
     document.body.innerHTML = `
       <input id="i" value="typed">
       <div id="plain" style="width:200px;height:60px">plain</div>
       <div id="prevented" style="width:200px;height:60px">prevented</div>
       <button id="btn" style="width:200px;height:40px">button</button>`;
-    w.__ks_log = [];
+    w.__test_log = [];
     const rec = (label: string) =>
-      w.__ks_log.push(`${label}:${document.activeElement?.id || "body"}`);
+      w.__test_log.push(`${label}:${document.activeElement?.id || "body"}`);
     for (const id of ["plain", "prevented", "btn"]) {
       const el = document.getElementById(id)!;
       el.addEventListener("mousedown", (e) => {
@@ -38,8 +38,8 @@ test("mousedown focus runs post-dispatch and honours preventDefault", async ({ p
 
   const clickCentre = async (selector: string): Promise<Probe> => {
     const p = await page.evaluate((s: string) => {
-      const w = globalThis as typeof globalThis & { __ks_log: string[] };
-      w.__ks_log = [];
+      const w = globalThis as typeof globalThis & { __test_log: string[] };
+      w.__test_log = [];
       (document.querySelector("#i") as HTMLInputElement).focus();
       const r = document.querySelector(s)!.getBoundingClientRect();
       return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
@@ -54,8 +54,8 @@ test("mousedown focus runs post-dispatch and honours preventDefault", async ({ p
       });
     }
     return page.evaluate(() => {
-      const w = globalThis as typeof globalThis & { __ks_log: string[] };
-      return { log: w.__ks_log.slice(), active: document.activeElement?.id || "body" };
+      const w = globalThis as typeof globalThis & { __test_log: string[] };
+      return { log: w.__test_log.slice(), active: document.activeElement?.id || "body" };
     });
   };
 
@@ -148,31 +148,31 @@ test("mouse input dispatches the pointer stream used by select widgets", async (
     document.body.innerHTML = `<button id="trigger">Open</button>`;
     const trigger = document.querySelector("#trigger")!;
     const w = globalThis as typeof globalThis & {
-      __ks_pointerLog: string[];
-      __ks_pointerDetails: unknown;
+      __test_pointerLog: string[];
+      __test_pointerDetails: unknown;
     };
-    w.__ks_pointerLog = [];
+    w.__test_pointerLog = [];
     trigger.addEventListener("pointerdown", (event) => {
       const pointer = event as PointerEvent;
       const current = event.currentTarget as Element;
       current.hasPointerCapture(pointer.pointerId);
       current.setPointerCapture(pointer.pointerId);
       current.releasePointerCapture(pointer.pointerId);
-      w.__ks_pointerDetails = {
+      w.__test_pointerDetails = {
         pointerId: pointer.pointerId,
         pointerType: pointer.pointerType,
         isPrimary: pointer.isPrimary,
         isTrusted: pointer.isTrusted,
       };
-      w.__ks_pointerLog.push("pointerdown");
+      w.__test_pointerLog.push("pointerdown");
       event.preventDefault();
     });
-    trigger.addEventListener("pointerup", () => w.__ks_pointerLog.push("pointerup"));
-    trigger.addEventListener("pointermove", () => w.__ks_pointerLog.push("pointermove"));
-    trigger.addEventListener("mousedown", () => w.__ks_pointerLog.push("mousedown"));
-    trigger.addEventListener("mousemove", () => w.__ks_pointerLog.push("mousemove"));
-    trigger.addEventListener("mouseup", () => w.__ks_pointerLog.push("mouseup"));
-    trigger.addEventListener("click", () => w.__ks_pointerLog.push("click"));
+    trigger.addEventListener("pointerup", () => w.__test_pointerLog.push("pointerup"));
+    trigger.addEventListener("pointermove", () => w.__test_pointerLog.push("pointermove"));
+    trigger.addEventListener("mousedown", () => w.__test_pointerLog.push("mousedown"));
+    trigger.addEventListener("mousemove", () => w.__test_pointerLog.push("mousemove"));
+    trigger.addEventListener("mouseup", () => w.__test_pointerLog.push("mouseup"));
+    trigger.addEventListener("click", () => w.__test_pointerLog.push("click"));
     const rect = trigger.getBoundingClientRect();
     return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
   });
@@ -201,10 +201,10 @@ test("mouse input dispatches the pointer stream used by select widgets", async (
 
   const result = await page.evaluate(() => {
     const w = globalThis as typeof globalThis & {
-      __ks_pointerLog: string[];
-      __ks_pointerDetails: unknown;
+      __test_pointerLog: string[];
+      __test_pointerDetails: unknown;
     };
-    return { log: w.__ks_pointerLog, details: w.__ks_pointerDetails };
+    return { log: w.__test_pointerLog, details: w.__test_pointerDetails };
   });
   expect(result.log).toEqual(["pointerdown", "pointermove", "pointerup", "click"]);
   expect(result.details).toEqual({
@@ -227,9 +227,9 @@ test("mouse caret placement drives subsequent text edits", async ({ page }) => {
     editor.value = "0123456789abcdef";
     editor.setSelectionRange(editor.value.length, editor.value.length);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    (globalThis as typeof globalThis & { __ks_selectCount: number }).__ks_selectCount = 0;
+    (globalThis as typeof globalThis & { __test_selectCount: number }).__test_selectCount = 0;
     editor.addEventListener("select", () => {
-      (globalThis as typeof globalThis & { __ks_selectCount: number }).__ks_selectCount++;
+      (globalThis as typeof globalThis & { __test_selectCount: number }).__test_selectCount++;
     });
     const rect = editor.getBoundingClientRect();
     return { x: Math.round(rect.x + 1), y: Math.round(rect.y + rect.height / 2) };
@@ -270,8 +270,8 @@ test("mouse caret placement drives subsequent text edits", async ({ page }) => {
       value: editor.value,
       start: editor.selectionStart,
       end: editor.selectionEnd,
-      selectEvents: (globalThis as typeof globalThis & { __ks_selectCount: number })
-        .__ks_selectCount,
+      selectEvents: (globalThis as typeof globalThis & { __test_selectCount: number })
+        .__test_selectCount,
     };
   });
   expect(afterInsert).toEqual({

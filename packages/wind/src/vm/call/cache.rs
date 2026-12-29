@@ -167,6 +167,9 @@ fn fill(
     key: u64,
 ) -> bool {
     let evictions = chunks.evictions();
+    if evictions == u32::MAX {
+        return false;
+    }
     let Some((entry, body)) = chunks
         .get_mut(chunk)
         .and_then(|c| c.enter(Entry::CALLS | Entry::ASYNC_SYNC))

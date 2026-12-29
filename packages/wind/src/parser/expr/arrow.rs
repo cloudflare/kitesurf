@@ -9,9 +9,27 @@ use super::super::lexer::{Punct, TokenKind};
 use super::super::pattern::FormalParams;
 use super::super::stmt::FunctionSpec;
 use super::super::{Parser, SavedContext, ScopeEnter};
+use smallvec::SmallVec;
+
 use crate::atom::Atom;
-use crate::parser::PError as JsError;
 use crate::error::Span;
+use crate::parser::PError as JsError;
+use crate::small_map::SmallMap;
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn add_arrow_scan_bytes(n: usize) {
+    SCAN_WORK.with(|c| c.set((c.get().0 + n, c.get().1)));
+}
+
+#[cfg(test)]
+pub(crate) fn take_arrow_work() -> (usize, usize) {
+    SCAN_WORK.with(|c| c.replace((0, 0)))
+}
 
 #[optimize(size)]
 fn skip_simple_string(bytes: &[u8], mut pos: usize, quote: u8) -> Option<usize> {
@@ -28,10 +46,53 @@ fn skip_simple_string(bytes: &[u8], mut pos: usize, quote: u8) -> Option<usize> 
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ParenArrow {
+pub(crate) enum ParenArrow {
     No,
     Maybe,
     Definite,
+}
+
+/// Per-parser cache of paren-arrow scans, bounded by the page's own source.
+#[derive(Default)]
+pub(crate) struct ArrowCache {
+    pub(crate) no_arrow_range: (u32, u32),
+    scans: SmallMap<u32, ParenArrow>,
+}
+
+impl ArrowCache {
+    #[inline(always)]
+    pub(crate) fn lookup_scan(&self, open: u32) -> Option<ParenArrow> {
+        if self.no_arrow_range.0 <= open && open < self.no_arrow_range.1 {
+            return Some(ParenArrow::No);
+        }
+        if self.scans.is_empty() {
+            return None;
+        }
+        self.scans.get(&open).copied()
+    }
+
+    #[inline]
+    pub(crate) fn record_scan(&mut self, open: u32, res: ParenArrow) {
+        self.scans.insert(open, res);
+    }
+
+    #[inline]
+    pub(crate) fn record_inner(&mut self, bytes: &[u8], open: u32, res: ParenArrow) {
+        let tag = if res == ParenArrow::Definite && cannot_start_paren_arrow(bytes, open as usize) {
+            ParenArrow::No
+        } else {
+            res
+        };
+        self.record_scan(open, tag);
+    }
+
+    #[inline]
+    pub(crate) fn clear_scans(&mut self) {
+        self.no_arrow_range = (0, 0);
+        if !self.scans.is_empty() {
+            self.scans.clear();
+        }
+    }
 }
 
 enum CommentAfterParen {
@@ -163,41 +224,54 @@ fn cannot_start_paren_arrow(bytes: &[u8], open: usize) -> bool {
     false
 }
 
-// A clean scan to the matching `)` with no `=>` inside proves nested opens are not arrows,
-// so record the range and answer later opens inside it in O(1).
+// Caches nested open parens on close so inner opens are answered in O(1) without rescanning.
 #[optimize(size)]
-fn paren_arrow_scan(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> ParenArrow {
-    if no_arrow.0 <= open && open < no_arrow.1 {
-        return ParenArrow::No;
+fn paren_arrow_scan(bytes: &[u8], open: u32, cache: &mut ArrowCache) -> ParenArrow {
+    if let Some(cached) = cache.lookup_scan(open) {
+        return cached;
     }
     if cannot_start_paren_arrow(bytes, open as usize) {
         return ParenArrow::No;
     }
-    let mut depth = 0u32;
+    let mut opens: SmallVec<[u32; 16]> = SmallVec::new();
+    let mut inner: SmallVec<[(u32, ParenArrow); 8]> = SmallVec::new();
     let mut pos = open as usize;
     let mut saw_arrow = false;
+    let mut out = ParenArrow::No;
+    let mut range_set = false;
     while let Some(&b) = bytes.get(pos) {
         match PAREN_SCAN[b as usize] {
             0 => pos += 1,
             1 => {
-                depth += 1;
+                opens.push(pos as u32);
                 pos += 1;
             }
             2 => {
-                depth = depth.saturating_sub(1);
-                if depth != 0 {
-                    pos += 1;
-                    continue;
-                }
+                let Some(inner_open) = opens.pop() else {
+                    break;
+                };
                 let res = after_paren_arrow_possible(bytes, pos + 1);
-                if res == ParenArrow::No && !saw_arrow {
-                    *no_arrow = (open, pos as u32);
+                pos += 1;
+                if opens.is_empty() {
+                    if res == ParenArrow::No && !saw_arrow {
+                        cache.no_arrow_range = (open, (pos - 1) as u32);
+                        range_set = true;
+                    }
+                    out = res;
+                    break;
                 }
-                return res;
+                if res != ParenArrow::No {
+                    saw_arrow = true;
+                }
+                inner.push((inner_open, res));
             }
             3 | 4 => match skip_simple_string(bytes, pos + 1, b) {
                 Some(next) => pos = next,
-                None => return ParenArrow::Maybe,
+                None => {
+                    pos += 1;
+                    out = ParenArrow::Maybe;
+                    break;
+                }
             },
             6 => {
                 if bytes.get(pos + 1) == Some(&b'>') {
@@ -205,15 +279,39 @@ fn paren_arrow_scan(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> Paren
                 }
                 pos += 1;
             }
-            _ => return ParenArrow::Maybe,
+            _ => {
+                pos += 1;
+                out = ParenArrow::Maybe;
+                break;
+            }
         }
     }
-    ParenArrow::No
+    let _ = pos;
+    #[cfg(test)]
+    add_arrow_scan_bytes(pos - open as usize);
+    // The range already answers every open inside it, so inner entries are only worth
+    // recording when the scan proved no such range.
+    if !range_set {
+        for (inner_open, res) in inner {
+            cache.record_inner(bytes, inner_open, res);
+        }
+        for &inner_open in opens.iter().skip(1) {
+            let no_arrow =
+                out == ParenArrow::No || cannot_start_paren_arrow(bytes, inner_open as usize);
+            let tag = if no_arrow {
+                ParenArrow::No
+            } else {
+                ParenArrow::Maybe
+            };
+            cache.record_scan(inner_open, tag);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
-fn paren_arrow_possible(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> bool {
-    paren_arrow_scan(bytes, open, no_arrow) != ParenArrow::No
+fn paren_arrow_possible(bytes: &[u8], open: u32, cache: &mut ArrowCache) -> bool {
+    paren_arrow_scan(bytes, open, cache) != ParenArrow::No
 }
 
 #[optimize(size)]
@@ -245,7 +343,7 @@ impl Parser<'_> {
             return Ok(None);
         }
         if self.at_punct(Punct::LParen) {
-            return self.try_paren_arrow(false);
+            return self.try_paren_arrow(false, self.cur.span.start);
         }
         Ok(None)
     }
@@ -287,35 +385,20 @@ impl Parser<'_> {
             return Ok(None);
         }
         match next.kind {
-            Punct::LParen => self.try_paren_arrow(true),
+            Punct::LParen => self.try_paren_arrow(true, next.span.start),
             TokenKind::Ident | TokenKind::IdentEsc => self.try_async_ident_arrow(),
             _ => Ok(None),
         }
     }
 
-    /// Identifies one attempt to read `(` as arrow parameters. The context is part of the key,
-    /// because `yield`, `await` and strict mode change which parameters are valid.
-    fn arrow_attempt_key(&self, is_async: bool) -> u64 {
-        let mut high = 0u64;
-        for flag in [
-            is_async,
-            self.strict,
-            self.ctx.in_function,
-            self.ctx.class_init,
-            self.ctx.in_generator,
-            self.ctx.allow_await,
-            self.ctx.await_reserved,
-            self.ctx.yield_reserved,
-            self.ctx.allow_super,
-            self.ctx.allow_super_call,
-            self.ctx.allow_return,
-            self.is_module,
-            self.module_top_level,
-            self.allow_in,
-        ] {
-            high = (high << 1) | u64::from(flag);
-        }
-        (high << 32) | u64::from(self.cur.span.start)
+    /// Identifies one attempt to read `(` as arrow parameters. Only lexical state that
+    /// changes parameter validity (strict, async, generator) is included.
+    fn arrow_attempt_key(&self, is_async: bool, open_paren: u32) -> u64 {
+        let high = u64::from(is_async)
+            | (u64::from(self.strict) << 1)
+            | (u64::from(is_async || self.ctx.await_reserved) << 2)
+            | (u64::from(self.ctx.yield_reserved || self.ctx.in_generator) << 3);
+        (high << 32) | u64::from(open_paren)
     }
 
     #[optimize(size)]
@@ -339,35 +422,38 @@ impl Parser<'_> {
     /// Speculatively reads `(` as the parameter list of an arrow, skipping `async` first
     /// when the arrow is async.
     #[optimize(size)]
-    fn try_paren_arrow(&mut self, is_async: bool) -> Result<Option<ExprId>, JsError> {
-        if !is_async {
-            match paren_arrow_scan(
-                self.source.as_bytes(),
-                self.cur.span.start,
-                &mut self.no_arrow_range,
-            ) {
-                ParenArrow::No => return Ok(None),
-                ParenArrow::Definite => {
-                    let start = self.cur.span.start;
-                    let saved = self.enter_arrow_scope(false);
-                    let params = self.parse_formal_parameters()?;
-                    if !self.at_arrow_token() {
-                        return Err(JsError::syntax("Expected '=>'", self.cur.span));
-                    }
-                    return Ok(Some(self.finish_arrow(start, false, params, saved)?));
+    fn try_paren_arrow(
+        &mut self,
+        is_async: bool,
+        open_paren: u32,
+    ) -> Result<Option<ExprId>, JsError> {
+        match paren_arrow_scan(self.source.as_bytes(), open_paren, &mut self.arrow_cache) {
+            ParenArrow::No => return Ok(None),
+            ParenArrow::Definite => {
+                let start = self.cur.span.start;
+                if is_async {
+                    self.bump()?;
                 }
-                ParenArrow::Maybe => {}
+                let saved = self.enter_arrow_scope(is_async);
+                let params = self.parse_formal_parameters()?;
+                if !self.at_arrow_token() {
+                    return Err(JsError::syntax("Expected '=>'", self.cur.span));
+                }
+                return Ok(Some(self.finish_arrow(start, is_async, params, saved)?));
             }
+            ParenArrow::Maybe => {}
         }
         let key = if self.failed_arrows.is_empty() {
             None
         } else {
-            let key = self.arrow_attempt_key(is_async);
+            let key = self.arrow_attempt_key(is_async, open_paren);
             if self.failed_arrows.contains(&key) {
                 return Ok(None);
             }
             Some(key)
         };
+        #[cfg(test)]
+        SCAN_WORK.with(|c| c.set((c.get().0, c.get().1 + 1)));
         let cp = self.checkpoint();
         let start = self.cur.span.start;
         if is_async {
@@ -376,13 +462,14 @@ impl Parser<'_> {
         let saved = self.enter_arrow_scope(is_async);
         let Ok(params) = self.parse_formal_parameters() else {
             self.restore_checkpoint(cp);
-            let key = key.unwrap_or_else(|| self.arrow_attempt_key(is_async));
+            let key = key.unwrap_or_else(|| self.arrow_attempt_key(is_async, open_paren));
             self.failed_arrows.insert(key);
             return Ok(None);
         };
         if !self.at_arrow_token() {
             self.restore_checkpoint(cp);
-            let key = key.unwrap_or_else(|| self.arrow_attempt_key(is_async));
+            self.arrow_cache.record_scan(open_paren, ParenArrow::No);
+            let key = key.unwrap_or_else(|| self.arrow_attempt_key(is_async, open_paren));
             self.failed_arrows.insert(key);
             return Ok(None);
         }
@@ -469,27 +556,29 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParenArrow, paren_arrow_possible, paren_arrow_scan};
+    use super::{ArrowCache, ParenArrow, paren_arrow_possible, paren_arrow_scan, take_arrow_work};
+    use crate::atom::AtomTable;
+    use crate::parser::parse_script;
 
     fn possible_at_opens(source: &[u8]) -> Vec<bool> {
-        let mut no_arrow = (0, 0);
+        let mut cache = ArrowCache::default();
         source
             .iter()
             .enumerate()
             .filter(|&(_, b)| *b == b'(')
-            .map(|(open, _)| paren_arrow_possible(source, open as u32, &mut no_arrow))
+            .map(|(open, _)| paren_arrow_possible(source, open as u32, &mut cache))
             .collect()
     }
 
     #[test]
     fn nested_paren_arrow_guard_matches_arrows() {
         assert_eq!(possible_at_opens(b"((((x))))"), vec![false; 4]);
-        let mut no_arrow = (0, 0);
-        assert!(!paren_arrow_possible(b"(a + (b + (c)))", 0, &mut no_arrow));
-        assert_eq!(no_arrow, (0, 14));
+        let mut cache = ArrowCache::default();
+        assert!(!paren_arrow_possible(b"(a + (b + (c)))", 0, &mut cache));
+        assert_eq!(cache.no_arrow_range, (0, 14));
         assert_eq!(possible_at_opens(b"(((a) => a))"), vec![false, false, true]);
-        let mut no_arrow = (0, 0);
-        assert!(!paren_arrow_possible(b"((x)) => 1", 0, &mut no_arrow));
+        let mut cache = ArrowCache::default();
+        assert!(!paren_arrow_possible(b"((x)) => 1", 0, &mut cache));
     }
 
     #[test]
@@ -519,11 +608,8 @@ mod tests {
             b"((x)) => 1",
         ];
         for source in rejected {
-            let mut no_arrow = (0, 0);
-            assert!(
-                !paren_arrow_possible(source, 0, &mut no_arrow),
-                "{source:?}"
-            );
+            let mut cache = ArrowCache::default();
+            assert!(!paren_arrow_possible(source, 0, &mut cache), "{source:?}");
         }
         let accepted: &[&[u8]] = &[
             b"(functionName) => 1",
@@ -533,8 +619,8 @@ mod tests {
             b"(/*c*/ a) => 1",
         ];
         for source in accepted {
-            let mut no_arrow = (0, 0);
-            assert!(paren_arrow_possible(source, 0, &mut no_arrow), "{source:?}");
+            let mut cache = ArrowCache::default();
+            assert!(paren_arrow_possible(source, 0, &mut cache), "{source:?}");
         }
         let definite: &[&[u8]] = &[
             b"(x) => x",
@@ -542,43 +628,64 @@ mod tests {
             b"(a, b) => a + b",
         ];
         for source in definite {
-            let mut no_arrow = (0, 0);
+            let mut cache = ArrowCache::default();
             assert_eq!(
-                paren_arrow_scan(source, 0, &mut no_arrow),
+                paren_arrow_scan(source, 0, &mut cache),
                 ParenArrow::Definite,
                 "{source:?}"
             );
         }
-        let mut no_arrow = (0, 0);
+        let mut cache = ArrowCache::default();
         assert_eq!(
-            paren_arrow_scan(b"(/*c*/ x) => x", 0, &mut no_arrow),
+            paren_arrow_scan(b"(/*c*/ x) => x", 0, &mut cache),
             ParenArrow::Maybe
         );
         for source in [&b"(x) // c\n => 1"[..], b"(x) /*\n*/ => 1"] {
-            let mut no_arrow = (0, 0);
+            let mut cache = ArrowCache::default();
             assert_eq!(
-                paren_arrow_scan(source, 0, &mut no_arrow),
+                paren_arrow_scan(source, 0, &mut cache),
                 ParenArrow::No,
                 "{source:?}"
             );
         }
-        let mut no_arrow = (0, 0);
+        let mut cache = ArrowCache::default();
         assert_eq!(
-            paren_arrow_scan(b"(x) /* ok */ => 1", 0, &mut no_arrow),
+            paren_arrow_scan(b"(x) /* ok */ => 1", 0, &mut cache),
             ParenArrow::Definite
         );
-        let mut no_arrow = (0, 0);
+        let mut cache = ArrowCache::default();
         assert_eq!(
-            paren_arrow_scan(b"(x) /* caf\xc3\xa9 */ => 1", 0, &mut no_arrow),
+            paren_arrow_scan(b"(x) /* caf\xc3\xa9 */ => 1", 0, &mut cache),
             ParenArrow::Maybe
         );
         for source in [&b"(x + 1)"[..], b"(function () {})()"] {
-            let mut no_arrow = (0, 0);
+            let mut cache = ArrowCache::default();
             assert_eq!(
-                paren_arrow_scan(source, 0, &mut no_arrow),
+                paren_arrow_scan(source, 0, &mut cache),
                 ParenArrow::No,
                 "{source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn nested_parens_and_default_arrows_scan_linearly() {
+        let measure = |src: &str| {
+            let _ = take_arrow_work();
+            let mut atoms = AtomTable::new();
+            parse_script(src, &mut atoms, false).expect("parse");
+            take_arrow_work()
+        };
+        let builders: [fn(usize) -> String; 3] = [
+            |d| format!("{} (() => 1) {}", "(a + ".repeat(d), ")".repeat(d)),
+            |d| format!("{}1{}", "(a = ".repeat(d), ") => a".repeat(d)),
+            |d| format!("{}1/1{}", "async(a = ".repeat(d), ")".repeat(d)),
+        ];
+        for build in builders {
+            let (b1, a1) = measure(&build(24));
+            let (b2, a2) = measure(&build(48));
+            assert!(b1 > 0 && b2 * 10 <= b1 * 25 + 64, "bytes {b1} -> {b2}");
+            assert!(a2 * 10 <= a1 * 25 + 4, "attempts {a1} -> {a2}");
         }
     }
 }

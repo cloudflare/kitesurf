@@ -62,6 +62,7 @@ impl Vm {
         self.regs_limit = 0;
         let frames = core::mem::take(&mut self.frames);
         let cold_frames = core::mem::take(&mut self.cold_frames);
+        let cold_frames_free = core::mem::take(&mut self.cold_frames_free);
         let regs = core::mem::take(&mut self.regs);
         let handle_stack = core::mem::take(&mut self.handle_stack);
         let open_upvals = core::mem::take(&mut self.open_upvals);
@@ -75,6 +76,7 @@ impl Vm {
             vm: self,
             frames,
             cold_frames,
+            cold_frames_free,
             regs,
             handle_stack,
             open_upvals,
@@ -132,16 +134,29 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<PreparedScript, JsError> {
-        self.collect_if_due(host, source.len());
-        if let Some(result) = ext::data_script::try_eval_data_script(self, host, source) {
+        self.check_runnable()?;
+        let mut guard = self.begin_critical_section();
+        let vm = guard.vm();
+        vm.collect_if_due(host, source.len());
+        if let Some(result) = ext::data_script::try_eval_data_script(vm, host, source) {
+            guard.disarm();
             return result.map(PreparedScript::Value);
         }
-        let first = self.chunks.mark();
-        let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
-        if let Some(url) = url {
-            self.set_source_url(first, url);
+        let first = vm.chunks.mark();
+        let compiled = crate::vm::lazy::compile_script_chunk(vm, source);
+        if let Ok(chunk) = compiled {
+            if let Some(url) = url {
+                vm.set_source_url(first, url);
+            }
+            let limit = vm.check_limits(host);
+            guard.disarm();
+            if let Some(error) = limit {
+                return Err(error);
+            }
+            return Ok(PreparedScript::Chunk(chunk));
         }
-        Ok(PreparedScript::Chunk(chunk))
+        guard.disarm();
+        Err(compiled.unwrap_err())
     }
 
     /// Collects if due and either fast-paths a data script or compiles `source` with `url`.
@@ -152,16 +167,29 @@ impl Vm {
         source: &SourceText,
         url: Option<&str>,
     ) -> Result<PreparedScript, JsError> {
-        self.collect_if_due(host, source.len());
-        if let Some(result) = ext::data_script::try_eval_data_script(self, host, source) {
+        self.check_runnable()?;
+        let mut guard = self.begin_critical_section();
+        let vm = guard.vm();
+        vm.collect_if_due(host, source.len());
+        if let Some(result) = ext::data_script::try_eval_data_script(vm, host, source) {
+            guard.disarm();
             return result.map(PreparedScript::Value);
         }
-        let first = self.chunks.mark();
-        let chunk = crate::vm::lazy::compile_script_chunk_shared(self, source)?;
-        if let Some(url) = url {
-            self.set_source_url(first, url);
+        let first = vm.chunks.mark();
+        let compiled = crate::vm::lazy::compile_script_chunk_shared(vm, source);
+        if let Ok(chunk) = compiled {
+            if let Some(url) = url {
+                vm.set_source_url(first, url);
+            }
+            let limit = vm.check_limits(host);
+            guard.disarm();
+            if let Some(error) = limit {
+                return Err(error);
+            }
+            return Ok(PreparedScript::Chunk(chunk));
         }
-        Ok(PreparedScript::Chunk(chunk))
+        guard.disarm();
+        Err(compiled.unwrap_err())
     }
 
     /// Runs a compiled top-level script chunk with the realm's global object as `this`.
@@ -171,6 +199,7 @@ impl Vm {
         chunk: ChunkId,
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
+        self.check_runnable()?;
         let this = self
             .global_object
             .map_or(Value::UNDEFINED, Value::from_object);
@@ -215,6 +244,7 @@ impl Vm {
         args: &[Value],
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
+        self.check_runnable()?;
         self.clear_pending_thrown();
         let base = self.enter_roots();
         self.root_temp(this);
@@ -247,6 +277,7 @@ impl Vm {
         host: &mut dyn HostHooks<Vm>,
         weight: u32,
     ) -> Result<Value, JsError> {
+        self.check_runnable()?;
         self.clear_pending_thrown();
         let base = self.enter_roots();
         self.root_temp(callee);
@@ -264,6 +295,34 @@ impl Vm {
 
     /// Runs the tier-up trampoline until the current entry completes.
     pub fn run_to_completion(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        self.check_runnable()?;
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::NestedRun);
+        self.clear_pending_thrown();
+        let callers = self.frames.len().saturating_sub(1);
+        let mut guard = VmRunGuard::new(self, callers);
+        let result = if callers > 0 {
+            let Some(native_guard) = super::stack_guard::NativeCallGuard::enter(guard.vm) else {
+                call::pop_frame_for_unwind(guard.vm);
+                guard.armed = false;
+                return Err(crate::error::range_error(
+                    "Maximum call stack size exceeded",
+                ));
+            };
+            native_guard.vm.run_top_frame(host)
+        } else {
+            guard.vm.run_top_frame(host)
+        };
+        guard.armed = false;
+        result
+    }
+
+    /// Runs the current invoke frame when the caller already holds a `NativeCallGuard`.
+    pub(crate) fn run_to_completion_guarded(
+        &mut self,
+        host: &mut dyn HostHooks<Vm>,
+    ) -> Result<Value, JsError> {
+        self.check_runnable()?;
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::NestedRun);
         self.clear_pending_thrown();
@@ -279,11 +338,14 @@ impl Vm {
     #[inline]
     pub(super) fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
         self.safe_point(host);
+        if self.is_terminated() {
+            return Err(self.take_failure(host));
+        }
         loop {
             let RunStep::Return(value) = self.run_bytecode(host) else {
                 continue;
             };
-            if self.pending_error.is_some() || self.pending_throw.is_some() {
+            if self.has_failure() {
                 return Err(self.take_failure(host));
             }
             self.clear_pending_thrown();
@@ -293,6 +355,12 @@ impl Vm {
 
     #[cold]
     pub(super) fn take_failure(&mut self, host: &mut dyn HostHooks<Vm>) -> JsError {
+        if let Some(error) = self.terminated_error() {
+            self.pending_throw = None;
+            self.pending_error = None;
+            self.clear_pending_thrown();
+            return error;
+        }
         let thrown = self.pending_throw.take();
         if let Some(error) = self.pending_error.take() {
             self.clear_pending_thrown();
@@ -306,6 +374,7 @@ struct SuspendedExecGuard<'a> {
     vm: &'a mut Vm,
     frames: Vec<CallFrame>,
     cold_frames: Vec<CallFrameCold>,
+    cold_frames_free: Vec<u16>,
     regs: Vec<Value>,
     handle_stack: Vec<Value>,
     open_upvals: Vec<OpenUpvalue>,
@@ -325,6 +394,7 @@ impl Drop for SuspendedExecGuard<'_> {
     fn drop(&mut self) {
         self.vm.frames = core::mem::take(&mut self.frames);
         self.vm.cold_frames = core::mem::take(&mut self.cold_frames);
+        self.vm.cold_frames_free = core::mem::take(&mut self.cold_frames_free);
         self.vm.regs = core::mem::take(&mut self.regs);
         self.vm.regs_limit = self.vm.regs.len();
         self.vm.handle_stack = core::mem::take(&mut self.handle_stack);
@@ -402,5 +472,6 @@ impl Drop for VmRunGuard<'_> {
         self.vm.handle_stack.truncate(self.handle_len);
         self.vm.heap.roots.restore(self.root_len, self.root_frames);
         self.vm.clear_pending();
+        self.vm.poison();
     }
 }

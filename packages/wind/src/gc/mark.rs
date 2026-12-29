@@ -8,7 +8,6 @@
 use core::cell::RefCell;
 
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
 
 use crate::heap::{
     Arena, ClosureData, Edges, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
@@ -37,6 +36,16 @@ const PLAIN_PROMISE: u64 = (ObjectKind::Promise as u64) << 16;
 const PLAIN_CLOSURE: u64 = (ObjectKind::Closure as u64) << 16;
 const PLAIN_GENERATOR: u64 = (ObjectKind::Generator as u64) << 16;
 
+const NO_WAIT_ENTRY: u32 = u32::MAX;
+
+/// Flat ephemeron waiting table: maps each unmarked WeakMap key to its newest entry index in
+/// `entries`, avoiding a per-key heap `Vec`.
+#[derive(Default)]
+pub(super) struct WaitingTable {
+    heads: FxHashMap<Value, u32>,
+    entries: Vec<(Value, u32)>,
+}
+
 /// What a collection still has to look at, and the weak collections it came across. Those are
 /// dealt with at the end, when it is known what has died.
 pub(crate) struct Work {
@@ -48,7 +57,7 @@ pub(crate) struct Work {
     /// Set while a full collection also finds out which code is alive.
     /// Otherwise all of it is, and its constants are among the roots.
     pub(super) code: Option<ReachedCode>,
-    pub(super) waiting: Option<FxHashMap<Value, SmallVec<[Value; 1]>>>,
+    pub(super) waiting: Option<WaitingTable>,
     /// How many of `weak_maps` have been read. Marking comes back to them after it has read some
     /// code, and there can be more of them then.
     pub(super) maps_read: usize,
@@ -143,7 +152,8 @@ impl Work {
         self.full = false;
         self.code = None;
         if let Some(waiting) = &mut self.waiting {
-            waiting.clear();
+            waiting.heads.clear();
+            waiting.entries.clear();
         }
         self.maps_read = 0;
         self.last = [0; 4];
@@ -163,7 +173,11 @@ impl Work {
         cap_list(&mut self.weak_sets);
         cap_list(&mut self.weak_refs);
         cap_list(&mut self.registries);
-        if self.waiting.as_ref().is_some_and(|w| w.capacity() > 4096) {
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|w| w.heads.capacity() > 4096 || w.entries.capacity() > 4096)
+        {
             self.waiting = None;
         }
     }
@@ -178,13 +192,27 @@ impl Work {
         crate::heap::trim_list(&mut self.weak_refs);
         crate::heap::trim_list(&mut self.registries);
         if let Some(waiting) = &mut self.waiting {
-            crate::heap::trim_map(waiting);
+            crate::heap::trim_map(&mut waiting.heads);
+            crate::heap::trim_list(&mut waiting.entries);
         }
+    }
+
+    /// Records `(key, value)` in the flat waiting table.
+    pub(super) fn wait_for_key(&mut self, key: Value, value: Value) {
+        if !value.is_gc_managed() {
+            return;
+        }
+        let table = self.waiting.get_or_insert_with(WaitingTable::default);
+        let idx = u32::try_from(table.entries.len()).unwrap_or(NO_WAIT_ENTRY);
+        // Skipping an entry would free a value that is still in use.
+        assert!(idx != NO_WAIT_ENTRY, "too many waiting weak map entries");
+        let older = table.heads.insert(waiting_key(key), idx);
+        table.entries.push((value, older.unwrap_or(NO_WAIT_ENTRY)));
     }
 
     #[inline(always)]
     fn has_waiting(&self) -> bool {
-        self.waiting.as_ref().is_some_and(|w| !w.is_empty())
+        self.waiting.as_ref().is_some_and(|w| !w.heads.is_empty())
     }
 
     #[inline(always)]
@@ -197,10 +225,18 @@ impl Work {
     #[cold]
     #[inline(never)]
     fn wake_slow(&mut self, key: Value) {
-        if let Some(waiting) = &mut self.waiting {
-            for value in waiting.remove(&waiting_key(key)).into_iter().flatten() {
-                self.value(value);
+        let Some(waiting) = &mut self.waiting else {
+            return;
+        };
+        let Some(mut idx) = waiting.heads.remove(&waiting_key(key)) else {
+            return;
+        };
+        while idx != NO_WAIT_ENTRY {
+            let (value, prev) = waiting.entries[idx as usize];
+            if value.is_gc_managed() {
+                self.values.push(value);
             }
+            idx = prev;
         }
     }
 

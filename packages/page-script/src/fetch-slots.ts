@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import { nativeDateNow } from "./native-scheduling.ts";
 // Schedules subresource requests under per-host and global concurrency limits.
 
 // Chrome's six-per-host rule is an HTTP/1.1 socket limit. HTTP/2 origins multiplex many more
@@ -97,7 +98,7 @@ export class FetchSlots {
   constructor(
     private readonly perHostLimit = FETCH_CONCURRENCY_PER_HOST,
     private readonly globalLimit = FETCH_CONCURRENCY_GLOBAL,
-    private readonly now: () => number = Date.now,
+    private readonly now: () => number = nativeDateNow,
   ) {}
 
   acquire(url: string, resourceClass: number = CLASS_IMAGE): Promise<void> {

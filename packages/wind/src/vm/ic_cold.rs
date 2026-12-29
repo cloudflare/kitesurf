@@ -21,7 +21,7 @@ use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
 use super::prop_policy::{
     allows_accessor_receiver, allows_fast_transition, computes_properties, creates_on_first_use,
-    is_global, is_kind_computed_atom,
+    dict_cache_allows, is_global, is_kind_computed_atom,
 };
 use super::upvalue;
 use super::{OpResult, Vm};
@@ -270,6 +270,9 @@ fn describe_get(
         return Some(make_entry(header.shape, 0, aux));
     }
     if header.shape == ShapeId::DICT {
+        if !dict_cache_allows(header.kind.as_u8()) {
+            return None;
+        }
         let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
         if is_private_atom(atom) || (by_kind && is_kind_computed_atom(vm, atom)) {
             return None;
@@ -451,6 +454,7 @@ fn populate_set_ic(
         return store_next(vm, chunk, ic_index, next);
     }
     if header.shape == ShapeId::DICT
+        && dict_cache_allows(header.kind.as_u8())
         && vm.global_object != Some(id)
         && let Some(entry) = property::own_private(vm, id, atom)
         && !entry.0.is_accessor()
@@ -660,6 +664,9 @@ fn cache_method_shortcut(
             epoch,
             aux,
         ));
+    }
+    if kind == IcKind::Dictionary && !dict_cache_allows(header.kind.as_u8()) {
+        return None;
     }
     let is_own = matches!(
         kind,

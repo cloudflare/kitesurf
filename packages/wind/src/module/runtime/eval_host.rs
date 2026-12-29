@@ -54,8 +54,7 @@ pub(super) fn eval_hooks<'a, 'h>(
 
 impl EvalHooks<'_, '_> {
     fn deferred_module(&self, raw: u32) -> Option<ModuleId> {
-        let index = raw.checked_sub(self.host_base)? as usize;
-        self.deferred_helpers.get(index).copied()
+        super::deferred_helper_id(self.deferred_helpers, self.host_base, raw)
     }
     fn ensure_deferred(&mut self, vm: &mut Vm, module: ModuleId) -> Res<()> {
         let modules = self.modules;
@@ -191,7 +190,7 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         let spec = match crate::vm::ops::to_string_value_with_host(vm, self, spec) {
             Ok(value) => value,
             Err(error) => {
-                return settle_import(vm, Err(error))?
+                return settle_import(vm, self, Err(error))
                     .as_object()
                     .ok_or_else(|| internal("dynamic import did not return a promise"));
             }
@@ -249,7 +248,7 @@ impl ModuleHost for EvalHost<'_, '_> {
             Ok(value) => value,
             Err(error) => {
                 let reason = error_value(self.0, &error);
-                promise_from_value(self.0, reason, false).unwrap_or(Value::UNDEFINED)
+                promise_from_value(self.0, &mut self.1, reason, false)
             }
         };
         self.0.native_objects.push(promise);

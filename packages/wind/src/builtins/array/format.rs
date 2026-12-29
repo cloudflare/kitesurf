@@ -78,15 +78,15 @@ pub(super) fn array_to_locale_string(
         }
         let locale_atom = vm.atoms.intern("toLocaleString");
         let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
-        let step_base = vm.heap.roots.len();
         for index in 0..len {
-            vm.heap.roots.truncate(step_base);
+            let iter_roots = vm.heap.roots.len();
             if index > 0 {
                 out.push_text(COMMA);
             }
             let value = get_at(vm, host, this, index)?;
             vm.root_temp(value);
             if value.is_nullish() {
+                vm.heap.roots.truncate(iter_roots);
                 continue;
             }
             let method = get_property(vm, host, value, locale_atom)?;
@@ -100,8 +100,9 @@ pub(super) fn array_to_locale_string(
             vm.root_temp(result);
             let text = ops::to_string_id_value(vm, host, result)?;
             out.push_string(&vm.heap.strings, text);
+            vm.heap.roots.truncate(iter_roots);
         }
-        let (id, buf) = out.finish_pooled(&mut vm.heap.strings);
+        let (id, buf) = out.try_finish_pooled(&mut vm.heap.strings)?;
         vm.scratch.put_bytes(buf);
         Ok(Value::from_string(id))
     })();

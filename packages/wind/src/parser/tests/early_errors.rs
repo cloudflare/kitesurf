@@ -5,7 +5,27 @@
 //! Early errors and parser depth/stack-overflow negative controls.
 
 use super::{parse_err, parse_ok, parse_ok_strict, parse_program};
+use crate::atom::AtomTable;
+use crate::parser::parse_script;
 
+#[test]
+fn prefixed_bigint_property_keys_accept_large_sizes() {
+    assert_eq!(
+        crate::eval_fresh("({ 0x10n: 1, 0b11n: 2 })[16] + ({ 0x10n: 1, 0b11n: 2 })[3]")
+            .expect("bigint keys"),
+        "3"
+    );
+    assert_eq!(
+        crate::eval_fresh("({ 123n: 7 })[123]").expect("decimal bigint key"),
+        "7"
+    );
+    let accepted = format!("({{ 0x{}n: 1 }})", "f".repeat(1025));
+    assert!(parse_script(&accepted, &mut AtomTable::new(), false).is_ok());
+    let huge = format!("({{ 0x{}n: 1 }})", "f".repeat(400_000));
+    assert!(parse_script(&huge, &mut AtomTable::new(), false).is_ok());
+    let many = format!("({{ 0x{0}n: 1, 0x{0}n: 2 }})", "f".repeat(250_000));
+    assert!(parse_script(&many, &mut AtomTable::new(), false).is_ok());
+}
 #[test]
 fn duplicate_lexical_bindings_and_var_conflicts() {
     for source in [
@@ -42,6 +62,41 @@ fn duplicate_lexical_bindings_and_var_conflicts() {
     ] {
         parse_ok(source);
     }
+}
+
+#[test]
+fn large_name_lists_detect_duplicates_and_accept_unique_names() {
+    let names: Vec<String> = (0..40).map(|i| format!("n{i}")).collect();
+    let unique = names.join(", ");
+    parse_ok(&format!("let {unique};"));
+    parse_ok(&format!("function f({unique}) {{}}"));
+    parse_ok(&format!("try {{}} catch ([{unique}]) {{}}"));
+    let mut duplicate = names.clone();
+    duplicate.push("n0".into());
+    let duplicate = duplicate.join(", ");
+    parse_err(&format!("let {duplicate};"));
+    parse_err(&format!("function f({duplicate}) {{ 'use strict'; }}"));
+    parse_err(&format!("try {{}} catch ([{duplicate}]) {{}}"));
+    let labels: Vec<String> = (0..40).map(|i| format!("l{i}")).collect();
+    let chain = |items: &[String]| {
+        let mut source = String::new();
+        for item in items {
+            source.push_str(item);
+            source.push_str(": ");
+        }
+        source.push(';');
+        source
+    };
+    parse_ok(&chain(&labels));
+    let mut duplicate_labels = labels.clone();
+    duplicate_labels.push("l0".into());
+    parse_err(&chain(&duplicate_labels));
+    let objects = vec!["{a = 1}"; 40].join(", ");
+    parse_ok(&format!("[{objects}] = x;"));
+    parse_err("({ __proto__: 1, __proto__: 2 });");
+    let privates: String = (0..40).map(|i| format!("#p{i}; ")).collect();
+    parse_ok(&format!("class C {{ {privates} }}"));
+    parse_err(&format!("class C {{ {privates} #p0; }}"));
 }
 
 #[test]
@@ -308,8 +363,8 @@ fn deep_nesting_returns_syntax_error_without_overflow() {
     assert!(parse_program(&brackets, false).is_err());
     let unary = format!("{}1", "!".repeat(1000));
     assert!(parse_program(&unary, false).is_ok());
-    let unary_too_long = format!("{}1", "!".repeat(1025));
-    assert!(parse_program(&unary_too_long, false).is_err());
+    let long_unary = format!("{}1", "!".repeat(5000));
+    assert!(parse_program(&long_unary, false).is_ok());
     let calls = format!("{}1{}", "f(".repeat(1000), ")".repeat(1000));
     assert!(parse_program(&calls, false).is_err());
     let ok = format!("{}1{}", "(".repeat(20), ")".repeat(20));

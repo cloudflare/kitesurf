@@ -288,3 +288,66 @@ fn page_ks_bindings_do_not_hijack_engine_lookups() {
         assert_eq!(got, "1,234.5|-1");
     }
 }
+
+#[test]
+fn hidden_globals_stay_hidden_after_null_global_prototype() {
+    let control = r#"
+        Object.setPrototypeOf(globalThis, null);
+        Object.defineProperty(globalThis, "__ks_iterator_ctor", { value: 42, configurable: true });
+        String(Iterator.prototype.constructor === Iterator)
+    "#;
+    assert_eq!(crate::eval_fresh(control).expect("control"), "true");
+    let source = r#"
+        Object.setPrototypeOf(globalThis, null);
+        Object.defineProperty(globalThis, "\0ks_iterator_ctor", { value: 42, configurable: true });
+        String(Iterator.prototype.constructor === Iterator)
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("with null prototype"),
+        "true"
+    );
+}
+
+#[cfg(feature = "local-disposable")]
+#[test]
+fn page_shadowing_leaves_internal_families_and_page_globals_working() {
+    let cases: [(&str, &str, &str); 5] = [
+        (
+            r#"globalThis["\0ks_set_ops_impl"] = function () { return "hijacked"; };"#,
+            "[...new Set([1]).union(new Set([2]))].join(',')",
+            "1,2",
+        ),
+        (
+            r#"globalThis["\0ks_disposable_impl"] = function () { return "hijacked"; };"#,
+            "String(new DisposableStack().dispose())",
+            "undefined",
+        ),
+        (
+            r#"globalThis["\0ks_promise_any"] = function () { return "hijacked"; };"#,
+            "String(Promise.any([]))",
+            "[object Promise]",
+        ),
+        (
+            r#"globalThis["\0ks_iterator_methods_captured"] = [];"#,
+            "[...[1, 2].values().map(function (x) { return x * 2; })].join(',')",
+            "2,4",
+        ),
+        (
+            r#"let __ks_generator_func_proto = { hijacked: true };"#,
+            "String(Object.getPrototypeOf(function* () {}).hijacked)",
+            "undefined",
+        ),
+    ];
+    for (setup, expression, expected) in cases {
+        let source = format!("{setup} String({expression})");
+        assert_eq!(
+            crate::eval_fresh(&source).unwrap_or_else(|error| panic!("{source}: {error}")),
+            expected,
+            "{setup}"
+        );
+    }
+    let control = r#"ordinary = 1;
+        Object.defineProperty(globalThis, "defined", { value: 2, configurable: true });
+        let lexical = 3; [ordinary, defined, lexical].join(",")"#;
+    assert_eq!(crate::eval_fresh(control).expect("control"), "1,2,3");
+}

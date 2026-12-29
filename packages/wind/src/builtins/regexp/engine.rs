@@ -22,7 +22,7 @@ use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
 use crate::small_map::SmallMap;
-use crate::string::{AsciiSlice, TextView};
+use crate::string::{AsciiSlice, ChunkCursor, TextView};
 use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
@@ -35,6 +35,29 @@ const PATTERN_CACHE_MAX_UNITS: usize = 1 << 20;
 /// The matches of one operation. Most texts are short and have only a few, which then need no
 /// memory of their own.
 pub(super) type Matches = SmallVec<[RegExpMatch; 8]>;
+
+/// Lends a regex view of `id` on the fast flat path with no extra check; cold ropes
+/// flatten fallibly.
+#[inline(always)]
+fn with_view_fallible<T>(
+    heap: &mut Heap,
+    id: StringId,
+    wide: bool,
+    read: impl FnOnce(TextView<'_>) -> T,
+) -> R<T> {
+    if let Some(view) = heap.strings.fast_view(id, wide) {
+        return Ok(read(view));
+    }
+    let mut slot = None;
+    heap.ensure_string_view_room(id, wide);
+    let mut read = Some(read);
+    heap.strings.try_with_view_slow_dyn(id, wide, &mut |view| {
+        slot = Some(read.take().expect("try_with_view_slow_dyn calls once")(
+            view,
+        ));
+    })?;
+    Ok(slot.expect("try_with_view_slow_dyn calls once"))
+}
 
 /// Result of collecting all global matches: empty, capture-free ranges, or full matches.
 /// Capture-free ranges avoid allocating `RegExpMatch` values for simple patterns.
@@ -125,9 +148,9 @@ impl CompiledPattern {
         scratch: &mut regress::MatchScratch,
     ) -> R<Option<RegExpMatch>> {
         let mut steps = Steps::of(vm);
-        let matched = vm.heap.with_string_view(input, self.needs_units(), |text| {
+        let matched = with_view_fallible(&mut vm.heap, input, self.needs_units(), |text| {
             self.exec_view_with_scratch(text, start, &mut steps, scratch)
-        });
+        })?;
         steps.charge(vm)?;
         Ok(matched)
     }
@@ -167,10 +190,10 @@ impl CompiledPattern {
         }
         let mut guard = ScratchGuard::take();
         let mut steps = Steps::of(vm);
-        let range = vm.heap.with_string_view(input, false, |text| {
+        let range = with_view_fallible(&mut vm.heap, input, false, |text| {
             self.regress
                 .exec_view_into(text, start, &mut steps, guard.get_mut())
-        });
+        })?;
         steps.charge(vm)?;
         let Some(range) = range else {
             return Ok(None);
@@ -194,10 +217,10 @@ impl CompiledPattern {
             ));
         }
         let mut steps = Steps::of(vm);
-        let range = vm.heap.with_string_view(input, false, |text| {
+        let range = with_view_fallible(&mut vm.heap, input, false, |text| {
             self.regress
                 .exec_view_into(text, start, &mut steps, scratch)
-        });
+        })?;
         steps.charge(vm)?;
         Ok(match range {
             Some(range) => SimpleExec::Hit(range),
@@ -212,7 +235,7 @@ impl CompiledPattern {
         let unicode = self.regress.flags().0 & UNICODE != 0;
         let mut steps = Steps::of(vm);
         let mut guard = ScratchGuard::take();
-        let found = vm.heap.with_string_view(input, self.needs_units(), |text| {
+        let found = with_view_fallible(&mut vm.heap, input, self.needs_units(), |text| {
             let mut found = Matches::new();
             let mut from = 0u32;
             while let Some(matched) =
@@ -225,7 +248,7 @@ impl CompiledPattern {
                 found.push(matched);
             }
             found
-        });
+        })?;
         steps.charge(vm)?;
         Ok(found)
     }
@@ -268,7 +291,7 @@ impl CompiledPattern {
         let mut steps = Steps::of(vm);
         let mut guard = ScratchGuard::take();
         let scratch = guard.get_mut();
-        let result = vm.heap.with_string_view(input, false, |text| {
+        let result = with_view_fallible(&mut vm.heap, input, false, |text| {
             let Some(first) = self.regress.exec_view_into(text, 0, &mut steps, scratch) else {
                 return GlobalMatches::Empty;
             };
@@ -301,7 +324,7 @@ impl CompiledPattern {
                 found.push(matched);
             }
             GlobalMatches::Full(found)
-        });
+        })?;
         steps.charge(vm)?;
         match &result {
             GlobalMatches::Empty => {}
@@ -604,17 +627,30 @@ impl PatternCache {
 }
 
 fn same_units(heap: &mut Heap, id: StringId, pattern: &PatternText) -> bool {
+    if let Ok(Some(bytes)) = heap.strings.try_as_latin1(id) {
+        return match pattern {
+            PatternText::Latin1(stored) => bytes == &**stored,
+            PatternText::Utf16(units) => {
+                units.len() == bytes.len()
+                    && bytes
+                        .iter()
+                        .zip(units.iter())
+                        .all(|(&byte, &unit)| u16::from(byte) == unit)
+            }
+        };
+    }
+    let mut cursor = ChunkCursor::new(&heap.strings, id, 0, heap.strings.len(id));
     match pattern {
-        PatternText::Latin1(stored) => match heap.strings.as_latin1(id) {
-            Some(bytes) => bytes == &**stored,
-            None => heap
-                .strings
-                .code_units(id)
+        PatternText::Latin1(stored) => {
+            stored
                 .iter()
-                .copied()
-                .eq(stored.iter().map(|&byte| u16::from(byte))),
-        },
-        PatternText::Utf16(units) => heap.strings.code_units(id).as_slice() == &**units,
+                .all(|&byte| cursor.next_unit() == Some(u16::from(byte)))
+                && cursor.next_unit().is_none()
+        }
+        PatternText::Utf16(units) => {
+            units.iter().all(|&unit| cursor.next_unit() == Some(unit))
+                && cursor.next_unit().is_none()
+        }
     }
 }
 
@@ -631,8 +667,8 @@ fn find_or_compile(
         {
             return Ok((handle, compiled));
         }
-        let key = (vm.heap.strings.hash_of(source), flags.0);
-        let units = vm.heap.strings.code_units(source);
+        let key = (vm.heap.strings.try_hash_of(source)?, flags.0);
+        let units = vm.heap.strings.try_code_units(source)?;
         vm.charge_work(units.len() as u64)?;
         let compiled = Rc::new(compile_variants(&units, flags)?);
         let handle = cache.insert(key, &units, Rc::clone(&compiled));
@@ -659,8 +695,8 @@ pub(super) fn compile_handle(
             let _ = cache.hit(handle);
             return Ok(handle);
         }
-        let key = (vm.heap.strings.hash_of(source), flags.0);
-        let units = vm.heap.strings.code_units(source);
+        let key = (vm.heap.strings.try_hash_of(source)?, flags.0);
+        let units = vm.heap.strings.try_code_units(source)?;
         vm.charge_work(units.len() as u64)?;
         let compiled = Rc::new(compile_variants(&units, flags)?);
         let handle = cache.insert(key, &units, compiled);
@@ -699,6 +735,7 @@ pub(super) fn with_compiled<T>(
     let mut handle = data.compiled;
     let mut cached = handle.stamp != 0;
     let mut source_hash = 0u32;
+    let mut hash_error = None;
     let hit = PATTERN_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if cached
@@ -715,7 +752,10 @@ pub(super) fn with_compiled<T>(
             handle = found;
             return Ok(run(vm, &entry.compiled));
         }
-        source_hash = vm.heap.strings.hash_of(data.source);
+        match vm.heap.strings.try_hash_of(data.source) {
+            Ok(hash) => source_hash = hash,
+            Err(error) => hash_error = Some(error),
+        }
         Err(run)
     });
     let run = match hit {
@@ -727,7 +767,10 @@ pub(super) fn with_compiled<T>(
         }
         Err(run) => run,
     };
-    let units = vm.heap.strings.code_units(data.source);
+    if let Some(error) = hash_error {
+        return Err(error);
+    }
+    let units = vm.heap.strings.try_code_units(data.source)?;
     vm.charge_work(units.len() as u64)?;
     let compiled = Rc::new(compile_variants(&units, flags)?);
     let handle = PATTERN_CACHE.with(|cell| {
@@ -779,11 +822,11 @@ pub(super) fn exec_simple_cached<T>(
             return Ok(None);
         }
         let mut steps = Steps::of(vm);
-        let range = vm.heap.with_string_view(input, false, |text| {
+        let range = with_view_fallible(&mut vm.heap, input, false, |text| {
             compiled
                 .regress
                 .exec_view_into(text, start, &mut steps, scratch)
-        });
+        })?;
         steps.charge(vm)?;
         let value = on_result(vm, range, scratch.captures())?;
         if scratch.captures().len() > 128 {

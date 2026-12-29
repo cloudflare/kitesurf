@@ -10,9 +10,9 @@ use super::super::formatter::{self, choice, locale_matcher, state_fields};
 use super::super::number_format::decimal::Limits;
 use super::super::parts::constant;
 use super::super::{
-    BRAND_PLURAL_RULES, Host, LocaleId, ResolvedOptions, add_method, canonicalize_locale_list,
-    finish_instance, get_option_number, install_intl_class, join_fields, make_array_owned,
-    options_object, parsed_locale, receiver_for_call, requested_parts, split_fields,
+    BRAND_PLURAL_RULES, Host, LocaleId, Receiver, ResolvedOptions, add_method,
+    canonicalize_locale_list, finish_instance, get_option_number, install_intl_class, join_fields,
+    make_array_owned, options_object, parsed_locale, requested_parts, split_fields, with_receiver,
 };
 use super::plural_data::{Rules, range_table, select_range};
 use super::plural_operands::PluralOptions;
@@ -85,7 +85,18 @@ impl PluralRules {
 }
 
 fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, host, this, plural_rules_ctor, "PluralRules", false)?;
+    with_receiver(
+        vm,
+        host,
+        this,
+        plural_rules_ctor,
+        "PluralRules",
+        false,
+        |vm, host, receiver| plural_rules_init(vm, host, receiver, args),
+    )
+}
+
+fn plural_rules_init(vm: &mut Vm, host: Host<'_>, receiver: Receiver, args: &[Value]) -> R<Value> {
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
     locale_matcher(vm, host, options)?;

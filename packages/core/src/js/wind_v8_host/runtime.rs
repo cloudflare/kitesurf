@@ -21,11 +21,14 @@ use wind::value::{ChunkId, Value};
 use wind::vm::Vm;
 
 use super::backend::V8Host;
+use super::convert::check_crossing;
 use super::handles::{SharedRef, VmLease, VmSwap, discard_parked_vm};
+use super::modules::reclaim_idle_atoms;
 use super::realm::{
     RealmHandle, V8Realm, build_realm, convert_in, convert_out, drain_in, eval_source_in_owned,
     marshal_in, with_realm,
 };
+use super::roots::{HostRoot, VmRootScope};
 use super::store::{IsolateStore, StoreBridge, bridge, js_code_store_callbacks};
 use crate::js::wind_bridge::WindBridgeHost;
 use crate::js::wind_eval::eval_owned_script;
@@ -87,6 +90,9 @@ impl V8Runtime {
         };
         if stale {
             if let Some(old) = self.frames.remove(frame_id) {
+                if let Ok(mut state) = old.realm.shared.try_borrow_mut() {
+                    state.state = crate::js::wind_bridge::security::RealmState::Disposed;
+                }
                 let realm = super::dom::realm_id(&old.realm.shared);
                 discard_parked_vm(&old.realm.shared);
                 crate::js::wind_dom_fastpath::evict_realm(realm);
@@ -226,7 +232,9 @@ pub(crate) fn fire_rejection(
     promise: JsValue,
     reason: JsValue,
 ) {
-    let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+    let Some(_swap) = VmSwap::enter(vm, shared.clone()) else {
+        return;
+    };
     REJECTION_HOOK.with(|cell| {
         let Some(hook) = cell.borrow().clone() else {
             return;
@@ -248,32 +256,38 @@ pub(crate) fn set_promise_rejection_hook(hook: Option<JsValue>) {
 }
 
 pub(crate) fn fire_exception(vm: &mut Vm, shared: &SharedRef, error: JsValue) {
-    let Some(hook) = crate::js::internals::get("reportException") else {
+    let Some(function) = crate::js::internals::report_exception_hook() else {
         return;
     };
-    let Some(function) = hook.dyn_ref::<Function>() else {
+    let Some(_swap) = VmSwap::enter(vm, shared.clone()) else {
         return;
     };
-    let _swap = VmSwap::enter_unchecked(vm, shared.clone());
     let _ = function.call1(&JsValue::UNDEFINED, &error);
 }
 
 pub(crate) fn eval_page(src: String, url: Option<&str>) -> Result<JsValue, RuntimeError> {
     let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
     with_realm(&handle, |vm, host, shared| {
-        let value = eval_owned_script(
+        let outcome = eval_owned_script(
             vm,
             host,
             src,
             url,
             |vm, host, value| drain_in(vm, host, value).map(|_| ()),
-            |error, source| {
-                let located = source.map(|text| (text, url.unwrap_or("")));
-                RuntimeError::from_js(error, located, Some(shared))
-            },
-        )?;
+            |error, source| (error.clone(), source.map(str::to_owned)),
+        );
+        let value = match outcome {
+            Ok(value) => value,
+            Err((error, source)) => {
+                let located = source.as_deref().map(|text| (text, url.unwrap_or("")));
+                return Err(super::construct_result::wind_error_to_runtime(
+                    vm, host, shared, &error, located,
+                ));
+            }
+        };
         let out = convert_out(vm, shared, value);
-        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+        check_crossing(vm).map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+        let _ = reclaim_idle_atoms(vm, eval_reclaim_threshold());
         Ok(out)
     })
 }
@@ -303,8 +317,9 @@ pub(crate) fn run_page_jobs() -> Result<usize, RuntimeError> {
     let mut steps = 0;
     for handle in handles {
         let drained = with_realm(&handle, |vm, host, shared| {
-            drain_in(vm, host, Value::UNDEFINED)
-                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
+            drain_in(vm, host, Value::UNDEFINED).map_err(|error| {
+                super::construct_result::wind_error_to_runtime(vm, host, shared, &error, None)
+            })
         });
         steps += drained?;
     }
@@ -316,6 +331,9 @@ pub(crate) fn release_frame_realm(frame_id: &str) -> bool {
         let Some(frame) = runtime.frames.remove(frame_id) else {
             return false;
         };
+        if let Ok(mut state) = frame.realm.shared.try_borrow_mut() {
+            state.state = crate::js::wind_bridge::security::RealmState::Disposed;
+        }
         let realm = super::dom::realm_id(&frame.realm.shared);
         discard_parked_vm(&frame.realm.shared);
         crate::js::wind_dom_fastpath::evict_realm(realm);
@@ -344,7 +362,7 @@ enum Prepared {
     Ready(JsValue),
     WaitWind {
         key: RealmKey,
-        value: Value,
+        root: HostRoot,
         by_value: bool,
     },
     WaitV8 {
@@ -400,12 +418,14 @@ fn prepare_result(
     await_promise: bool,
     by_value: bool,
 ) -> Result<Prepared, RuntimeError> {
+    let mut scope = VmRootScope::enter(vm);
+    scope.root(value);
     if await_promise {
-        if let Some(kind) = wait_kind(vm, host, shared, value) {
+        if let Some(kind) = wait_kind(scope.vm(), host, shared, value) {
             return Ok(match kind {
                 WaitKind::Wind => Prepared::WaitWind {
                     key,
-                    value,
+                    root: HostRoot::new(scope.vm(), shared, value),
                     by_value,
                 },
                 WaitKind::V8(promise) => Prepared::WaitV8 {
@@ -416,7 +436,7 @@ fn prepare_result(
             });
         }
     }
-    let marshaled = marshal_in(vm, shared, value, by_value)?;
+    let marshaled = marshal_in(scope.vm(), shared, value, by_value)?;
     Ok(Prepared::Ready(marshaled))
 }
 
@@ -444,10 +464,11 @@ fn prepare_eval(request: EvalRequest) -> Result<Prepared, RuntimeError> {
     } = request;
     let (handle, key) = handle_and_key(&frame)?;
     with_realm(&handle, |vm, host, shared| {
-        let value = eval_source_in_owned(vm, host, src, None)
-            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+        let value = eval_source_in_owned(vm, host, src, None).map_err(|error| {
+            super::construct_result::wind_error_to_runtime(vm, host, shared, &error, None)
+        })?;
         let prepared = prepare_result(vm, host, shared, key, value, await_promise, by_value)?;
-        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+        let _ = reclaim_idle_atoms(vm, eval_reclaim_threshold());
         Ok(prepared)
     })
 }
@@ -463,11 +484,13 @@ fn prepare_call(request: CallRequest) -> Result<Prepared, RuntimeError> {
     } = request;
     let (handle, key) = handle_and_key(&frame)?;
     with_realm(&handle, |vm, host, shared| {
+        let mut scope = VmRootScope::enter(vm);
         let wrapped = format!("({fn_src})");
         drop(fn_src);
-        let callee = eval_source_in_owned(vm, host, wrapped, None)
+        let callee = eval_source_in_owned(scope.vm(), host, wrapped, None)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        if !wind::vm::is_callable(vm, callee) {
+        scope.root(callee);
+        if !wind::vm::is_callable(scope.vm(), callee) {
             return Err(RuntimeError {
                 kind: ErrorKind::TypeError,
                 stack: "TypeError: callFunctionOn target is not a function".to_owned(),
@@ -477,22 +500,46 @@ fn prepare_call(request: CallRequest) -> Result<Prepared, RuntimeError> {
         }
         let use_global = frame.is_some() && this_v8.is_undefined();
         let this_wind = if use_global {
-            vm.global_object
+            scope
+                .vm()
+                .global_object
                 .map_or(Value::UNDEFINED, Value::from_object)
         } else {
-            convert_in(vm, shared, &this_v8)
+            convert_in(scope.vm(), shared, &this_v8)
         };
+        scope.root(this_wind);
         let mut args = Vec::with_capacity(args_v8.length() as usize);
         for index in 0..args_v8.length() {
-            args.push(convert_in(vm, shared, &args_v8.get(index)));
+            let arg = convert_in(scope.vm(), shared, &args_v8.get(index));
+            scope.root(arg);
+            args.push(arg);
         }
-        let value = vm
+        let value = scope
+            .vm()
             .call_value(callee, this_wind, &args, host)
-            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        drain_in(vm, host, value)
-            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        let prepared = prepare_result(vm, host, shared, key, value, await_promise, by_value)?;
-        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+            .map_err(|error| {
+                super::construct_result::wind_error_to_runtime(
+                    scope.vm(),
+                    host,
+                    shared,
+                    &error,
+                    None,
+                )
+            })?;
+        scope.root(value);
+        drain_in(scope.vm(), host, value).map_err(|error| {
+            super::construct_result::wind_error_to_runtime(scope.vm(), host, shared, &error, None)
+        })?;
+        let prepared = prepare_result(
+            scope.vm(),
+            host,
+            shared,
+            key,
+            value,
+            await_promise,
+            by_value,
+        )?;
+        let _ = reclaim_idle_atoms(scope.vm(), eval_reclaim_threshold());
         Ok(prepared)
     })
 }
@@ -505,32 +552,37 @@ fn start_wind_wait(
     vm: &mut Vm,
     host: &mut WindBridgeHost<V8Host>,
     shared: &SharedRef,
-    value: Value,
+    root: HostRoot,
 ) -> Result<WindWait, RuntimeError> {
+    let mut scope = VmRootScope::enter(vm);
+    let value = root.take_and_unroot(scope.vm());
+    scope.root(value);
     let (promise, resolve_w, reject_w) = {
         let _guard = super::buffers::BinaryCrossing::enter(shared, true);
         let resolvers = Promise::with_resolvers::<JsValue, JsValue>();
         let promise: Promise = resolvers.promise();
         let resolve_js: JsValue = resolvers.resolve().into();
         let reject_js: JsValue = resolvers.reject().into();
-        let resolve_w = convert_in(vm, shared, &resolve_js);
-        let reject_w = convert_in(vm, shared, &reject_js);
+        let resolve_w = convert_in(scope.vm(), shared, &resolve_js);
+        scope.root(resolve_w);
+        let reject_w = convert_in(scope.vm(), shared, &reject_js);
+        scope.root(reject_w);
         (promise, resolve_w, reject_w)
     };
-    let base = vm.enter_roots();
-    for root in [value, resolve_w, reject_w] {
-        vm.root_temp(root);
-    }
-    let then_atom = vm.atoms.intern("then");
-    let subscribed = wind::vm::get_property(vm, host, value, then_atom).and_then(|then_w| {
-        vm.root_temp(then_w);
-        vm.call_value(then_w, value, &[resolve_w, reject_w], host)
-    });
+    let then_atom = scope.vm().atoms.intern("then");
+    let subscribed =
+        wind::vm::get_property(scope.vm(), host, value, then_atom).and_then(|then_w| {
+            scope.root(then_w);
+            scope
+                .vm()
+                .call_value(then_w, value, &[resolve_w, reject_w], host)
+        });
     if subscribed.is_ok() {
-        let _ = drain_in(vm, host, value);
+        let _ = drain_in(scope.vm(), host, value);
     }
-    vm.exit_roots(base);
-    subscribed.map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
+    subscribed.map_err(|error| {
+        super::construct_result::wind_error_to_runtime(scope.vm(), host, shared, &error, None)
+    })?;
     Ok(WindWait { promise })
 }
 
@@ -563,12 +615,12 @@ async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
         }
         Prepared::WaitWind {
             key,
-            value,
+            root,
             by_value,
         } => {
             let handle = with_runtime(|runtime| runtime.handle_for_key(&key))?;
             let wait = with_realm(&handle, |vm, host, shared| {
-                start_wind_wait(vm, host, shared, value)
+                start_wind_wait(vm, host, shared, root)
             })?;
             let outcome = {
                 let _guard = super::buffers::BinaryCrossing::enter(&handle.shared, true);
@@ -775,7 +827,7 @@ pub(crate) fn bridge_ever_minted() -> bool {
 }
 
 pub(crate) fn bridge_stats() -> BridgeStats {
-    let (depth, max, unchap) = super::handles::reentry_stats();
+    let (depth, max, unchap) = crate::js::reentry_stats::stats();
     let (
         booted,
         heap_bytes,

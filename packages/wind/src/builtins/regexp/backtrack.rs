@@ -644,8 +644,12 @@ impl Compiler {
                 clear,
             } => {
                 for _ in 0..*min {
+                    let before = self.insts.len();
                     self.emit_clear(*clear)?;
                     self.emit(body, lookup)?;
+                    if self.insts.len() == before {
+                        break;
+                    }
                 }
                 if *max == Some(*min) {
                     return Some(());
@@ -758,5 +762,13 @@ mod tests {
             .collect();
         let error = OwnRegex::compile(&units, RegExpFlags(0)).expect_err("too deep");
         assert_eq!(error.kind, ErrorKind::RangeError);
+    }
+
+    #[test]
+    fn empty_quantifier_repeats_stop_after_one_pass() {
+        let pattern = format!("{}(?:(?<x>a)|(?<x>b))\\k<x>", "(?:(?:){64}){64}".repeat(12));
+        let units: Vec<u16> = pattern.encode_utf16().collect();
+        let regex = OwnRegex::compile(&units, RegExpFlags(0)).expect("ok");
+        assert!(regex.is_some());
     }
 }

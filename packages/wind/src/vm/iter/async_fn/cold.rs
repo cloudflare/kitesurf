@@ -104,6 +104,9 @@ pub(super) fn finish_settled(
         None => new_promise(vm),
     };
     vm.root_temp(Value::from_object(promise));
+    if vm.is_terminated() {
+        return promise;
+    }
     match outcome {
         Ok(value) => resolve_promise(vm, host, promise, value),
         Err(reason) => reject_promise(vm, host, promise, reason),

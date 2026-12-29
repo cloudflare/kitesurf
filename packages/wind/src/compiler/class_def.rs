@@ -218,6 +218,9 @@ impl<'a> Compiler<'a> {
                         } else {
                             proto_unique += 1;
                         }
+                        if proto_unique > 64 || 3 + static_unique > 64 {
+                            return false;
+                        }
                     }
                 }
                 _ => {}

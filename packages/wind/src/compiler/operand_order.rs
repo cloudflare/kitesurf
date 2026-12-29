@@ -88,67 +88,52 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Resul
         return Ok(false);
     }
     let _guard = crate::nesting::guard()?;
-    let sub = |expr: ExprId| may_assign(arena, expr, name, shared);
-    let mut expr = expr;
-    loop {
+    let mut pending: Vec<ExprId> = vec![expr];
+    while let Some(expr) = pending.pop() {
         if expr.is_none() {
-            return Ok(false);
+            continue;
         }
         match &arena.expr(expr).kind {
             ExprKind::Assign { target, value, .. } => {
-                return Ok(assigns(arena, *target, name, shared)? || sub(*value)?);
-            }
-            ExprKind::Update { arg, .. } => return assigns(arena, *arg, name, shared),
-            ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } if !shared => {
-                if sub(*callee)? {
+                if assigns(arena, *target, name, shared)? {
                     return Ok(true);
                 }
-                for &arg in arena.expr_items(*args) {
-                    if sub(arg)? {
-                        return Ok(true);
-                    }
-                }
-                return Ok(false);
+                pending.push(*value);
             }
-            ExprKind::Spread { arg } if !shared => return sub(*arg),
+            ExprKind::Update { arg, .. } => {
+                if assigns(arena, *arg, name, shared)? {
+                    return Ok(true);
+                }
+            }
+            ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } if !shared => {
+                pending.push(*callee);
+                pending.extend(arena.expr_items(*args).iter().copied());
+            }
+            ExprKind::Spread { arg } if !shared => pending.push(*arg),
             ExprKind::Member {
                 object, property, ..
             } => {
-                if sub(*object)? {
-                    return Ok(true);
+                pending.push(*object);
+                if let MemberProp::Expr(key) = property {
+                    pending.push(*key);
                 }
-                if let MemberProp::Expr(key) = property
-                    && sub(*key)?
-                {
-                    return Ok(true);
-                }
-                return Ok(false);
             }
             ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                if sub(*left)? {
-                    return Ok(true);
-                }
-                return sub(*right);
+                pending.push(*left);
+                pending.push(*right);
             }
-            ExprKind::Unary { arg, .. } => return sub(*arg),
-            ExprKind::Paren { inner } => return sub(*inner),
+            ExprKind::Unary { arg, .. } | ExprKind::Paren { inner: arg } => pending.push(*arg),
             ExprKind::Conditional {
                 test,
                 consequent,
                 alternate,
             } => {
-                if sub(*test)? || sub(*consequent)? {
-                    return Ok(true);
-                }
-                expr = *alternate;
+                pending.push(*test);
+                pending.push(*consequent);
+                pending.push(*alternate);
             }
             ExprKind::Sequence { items } => {
-                for &item in arena.expr_items(*items) {
-                    if sub(item)? {
-                        return Ok(true);
-                    }
-                }
-                return Ok(false);
+                pending.extend(arena.expr_items(*items).iter().copied());
             }
             ExprKind::Identifier(_)
             | ExprKind::Number(_)
@@ -159,10 +144,11 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Resul
             | ExprKind::BigInt(_)
             | ExprKind::RegExp { .. }
             | ExprKind::Function(_)
-            | ExprKind::Arrow(_) => return Ok(false),
+            | ExprKind::Arrow(_) => {}
             _ => return Ok(true),
         }
     }
+    Ok(false)
 }
 
 fn assigns(arena: &AstArena, target: ExprId, name: Atom, shared: bool) -> Result<bool, JsError> {

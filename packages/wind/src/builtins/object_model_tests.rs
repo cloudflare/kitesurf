@@ -67,6 +67,7 @@ fn own_enumerable_keys_keeps_insertion_order_for_recreated_function_meta() {
     assert_eq!(names.join(","), "a,length,name");
 }
 
+#[cfg(feature = "local-math-cold")]
 #[test]
 fn object_model_matches_v8_for_recently_unified_paths() {
     let rows = [

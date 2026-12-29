@@ -146,17 +146,23 @@ fn pending_completion(vm: &mut Vm) -> PendingCompletion {
     PendingCompletion::Throw(Value::UNDEFINED)
 }
 
-pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
+pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> Option<u16> {
     let frame = vm.frames[frame_index];
     if frame.has_cold() {
-        return frame.cold_idx();
+        return Some(frame.cold_idx());
     }
-    let index = vm.cold_frames.len() as u16;
-    vm.cold_frames.push(CallFrameCold::new());
+    let Some(id) = vm.alloc_cold_frame(CallFrameCold::new()) else {
+        let _ = vm.terminate(
+            crate::error::TerminationReason::MemoryLimit,
+            crate::error::range_error("Maximum call stack size exceeded"),
+        );
+        return None;
+    };
+    let index = id.raw();
     let frame = &mut vm.frames[frame_index];
     frame.add_flags(FRAME_HAS_COLD);
     frame.set_cold_idx(index);
-    index
+    Some(index)
 }
 
 pub(crate) fn store_pending_completion(
@@ -164,8 +170,10 @@ pub(crate) fn store_pending_completion(
     frame_index: usize,
     completion: PendingCompletion,
 ) {
-    let cold_idx = ensure_cold_frame(vm, frame_index) as usize;
-    if let Some(cold) = vm.cold_frames.get_mut(cold_idx) {
+    let Some(cold_idx) = ensure_cold_frame(vm, frame_index) else {
+        return;
+    };
+    if let Some(cold) = vm.cold_frames.get_mut(usize::from(cold_idx)) {
         cold.pending_completion = Some(completion);
     }
 }
@@ -184,8 +192,31 @@ pub(crate) fn take_pending_completion(
         .and_then(|cold| cold.pending_completion.take())
 }
 
+/// Unwinds frames to the nearest entry or invoke boundary without running any JS handlers.
+#[cold]
+#[inline(never)]
+pub(crate) fn unwind_terminated(vm: &mut Vm) -> OpResult {
+    vm.heap.strings.seal_tail();
+    vm.pending_throw = None;
+    vm.pending_error = None;
+    vm.clear_pending_thrown();
+    loop {
+        let Some(frame) = vm.frames.last().copied() else {
+            return OpResult::Unhandled;
+        };
+        let stops = frame.is_invoke() || frame.is_entry();
+        super::call::pop_frame_for_unwind(vm);
+        if stops || vm.frames.is_empty() {
+            return OpResult::Unhandled;
+        }
+    }
+}
+
 /// Throws an engine error at `instruction_pc` and unwinds to a handler.
 pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) -> OpResult {
+    if vm.is_terminated() {
+        return unwind_terminated(vm);
+    }
     vm.pending_error = None;
     if let Some(value) = vm.take_thrown_value(&error) {
         vm.pending_thrown_error = Some(error);
@@ -233,6 +264,9 @@ pub(crate) fn thrown_error(vm: &mut Vm, value: Value) -> JsError {
 
 /// Throws an arbitrary JavaScript value at `instruction_pc`.
 pub(crate) fn raise_throw(vm: &mut Vm, instruction_pc: u32, value: Value) -> OpResult {
+    if vm.is_terminated() {
+        return unwind_terminated(vm);
+    }
     vm.clear_pending_thrown();
     vm.pending_error = None;
     vm.pending_throw = Some(value);
@@ -244,7 +278,7 @@ pub(crate) fn raise_throw(vm: &mut Vm, instruction_pc: u32, value: Value) -> OpR
 #[inline(never)]
 pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value) -> bool {
     // A `finally` block ends by throwing `undefined`, to go on with what it interrupted.
-    if value.is_undefined() {
+    if value.is_undefined() || vm.is_terminated() {
         return false;
     }
     let Some(index) = vm.frames.len().checked_sub(1) else {
@@ -267,6 +301,9 @@ pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value)
 
 /// Unwinds pending exception state to the nearest handler or invoke boundary.
 pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
+    if vm.is_terminated() {
+        return unwind_terminated(vm);
+    }
     vm.heap.strings.seal_tail();
     let mut current_pc = instruction_pc;
     loop {
@@ -288,6 +325,9 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
                     PendingCompletion::Return(value) => *value,
                 };
                 store_pending_completion(vm, frame_index, completion);
+                if vm.is_terminated() {
+                    return unwind_terminated(vm);
+                }
                 vm.clear_pending_thrown();
                 bind_catch(vm, frame_index, handler.catch_reg, value);
             } else {
@@ -369,6 +409,9 @@ fn error_text_property(
     value: Value,
     name: &str,
 ) -> Option<String> {
+    if vm.is_terminated() {
+        return None;
+    }
     let atom = vm.atoms.intern(name);
     let prop = super::property::get_property(vm, host, value, atom).ok()?;
     let id = prop.as_string()?;
@@ -552,6 +595,14 @@ fn format_uncaught_value(value: Value) -> String {
 
 /// Converts an uncaught thrown value into a reportable error.
 pub(crate) fn thrown_to_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> JsError {
+    if let Some(error) = vm.terminated_error() {
+        vm.pending_thrown_error = None;
+        return error;
+    }
+    if vm.fuel == 0 {
+        let recorded = vm.pending_thrown_error.take();
+        return recorded.unwrap_or_else(fuel_error);
+    }
     let base = vm.enter_roots();
     vm.root_temp(value);
     let recorded = vm.pending_thrown_error.take();
@@ -600,6 +651,10 @@ pub(crate) fn thrown_to_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: 
     } else {
         JsError::new(ErrorKind::Error, format_uncaught_value(value))
     };
+    if let Some(terminated) = vm.terminated_error() {
+        vm.exit_roots(base);
+        return terminated;
+    }
     vm.record_thrown_value(error.clone(), value);
     vm.exit_roots(base);
     error
@@ -650,8 +705,9 @@ pub(crate) fn fuel_error() -> JsError {
     crate::error::error(ErrorKind::InternalError, super::FUEL_EXHAUSTED_MESSAGE)
 }
 
-pub(crate) fn fuel_exhausted(vm: &mut Vm, instr_pc: u32) -> OpResult {
-    raise_error(vm, instr_pc, fuel_error())
+pub(crate) fn fuel_exhausted(vm: &mut Vm, _instr_pc: u32) -> OpResult {
+    let _ = vm.exhaust_fuel();
+    unwind_terminated(vm)
 }
 
 /// Pops the cold side-table entry belonging to a returning frame.
@@ -659,12 +715,7 @@ pub(crate) fn pop_cold_frame(vm: &mut Vm, _frame_index: usize, has_cold: bool, c
     if !has_cold {
         return;
     }
-    let index = cold_idx as usize;
-    if index + 1 == vm.cold_frames.len() {
-        vm.cold_frames.pop();
-    } else if let Some(cold) = vm.cold_frames.get_mut(index) {
-        *cold = CallFrameCold::new();
-    }
+    vm.free_cold_frame(cold_idx);
 }
 
 #[cfg(test)]

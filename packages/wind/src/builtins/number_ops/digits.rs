@@ -108,9 +108,12 @@ pub(crate) fn short_fixed(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{number_to_string, to_fixed};
+    use super::super::number_to_string;
+    #[cfg(feature = "local-number-formatters")]
+    use super::super::to_fixed;
     use super::*;
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn short_fixed_agrees_with_the_general_formatter() {
         let mut values = vec![0.0, -0.0, 0.5, 1.5, 2.5, 1.005, 1.255, 8.345, 1e-7, 5e-324];
@@ -134,6 +137,7 @@ mod tests {
         assert!(short > 15_000, "{short}");
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn int_digits_agree_with_the_general_formatter() {
         for value in [0, 7, -7, 10, 255, -4096, 1_000_000, i32::MAX, i32::MIN] {

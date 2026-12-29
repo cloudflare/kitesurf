@@ -4,13 +4,50 @@
 
 //! Prototype operations: getPrototypeOf, setPrototypeOf, and the __proto__ accessor.
 
-use crate::builtins::{FALSE, R, TRUE, arg, err, proxy, with_roots};
+use crate::builtins::{R, arg, err, proxy};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
 use super::imp::{Host, bump_proto, is_proxy_header, nn, parse_proto};
+
+/// Control flow returned by prototype-chain visitor callbacks.
+pub(crate) enum ProtoStep<T> {
+    Continue,
+    Done(T),
+}
+
+/// Walks `start` and its `[[GetPrototypeOf]]` chain with O(1) root usage.
+/// When `include_start` is true, visits `start` first; otherwise starts at its prototype.
+pub(crate) fn for_each_proto<T>(
+    vm: &mut Vm,
+    host: Host<'_>,
+    start: ObjectId,
+    include_start: bool,
+    mut visit: impl FnMut(&mut Vm, Host<'_>, ObjectId) -> R<ProtoStep<T>>,
+) -> R<Option<T>> {
+    let mark = vm.heap.roots.len();
+    let mut current = if include_start {
+        Some(start)
+    } else {
+        vm.root_temp(Value::from_object(start));
+        get_proto(vm, host, start)?
+    };
+    while let Some(obj) = current {
+        vm.heap.roots.truncate(mark);
+        vm.root_temp(Value::from_object(obj));
+        if let ProtoStep::Done(value) = visit(vm, host, obj)? {
+            vm.heap.roots.truncate(mark);
+            return Ok(Some(value));
+        }
+        vm.heap.roots.truncate(mark);
+        vm.root_temp(Value::from_object(obj));
+        current = get_proto(vm, host, obj)?;
+    }
+    vm.heap.roots.truncate(mark);
+    Ok(None)
+}
 
 pub(crate) fn get_proto(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Option<ObjectId>> {
     let header = vm.heap.header(id);
@@ -19,6 +56,15 @@ pub(crate) fn get_proto(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Option<O
     }
     if header.kind == ObjectKind::Host {
         return host.host_get_proto(vm, header.host_handle());
+    }
+    // A host-backed global keeps its host wrapper as the internal prototype for name lookup,
+    // but the page sees the host's own prototype, as Chrome does for Window.prototype.
+    if vm.global_object == Some(id)
+        && let Some(proto) = header.proto
+        && vm.heap.header(proto).kind == ObjectKind::Host
+    {
+        let proto_header = vm.heap.header(proto);
+        return host.host_get_proto(vm, proto_header.host_handle());
     }
     Ok(header.proto)
 }
@@ -36,34 +82,6 @@ pub(super) fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R
         _ => vm.intrinsics.symbol_proto,
     };
     Ok(proto.map_or(Value::NULL, Value::from_object))
-}
-
-pub(super) fn proto_is_prototype_of(
-    vm: &mut Vm,
-    host: Host<'_>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let mut current = arg(args, 0);
-    if !current.is_object() {
-        return Ok(FALSE);
-    }
-    let wanted = nn(this)?;
-    with_roots(vm, |vm| {
-        vm.root_temp(wanted);
-        let step_base = vm.heap.roots.len();
-        loop {
-            current = object_proto_value(vm, host, current)?;
-            if current.is_null() {
-                return Ok(FALSE);
-            }
-            if current.as_object() == wanted.as_object() {
-                return Ok(TRUE);
-            }
-            vm.heap.roots.truncate(step_base);
-            vm.root_temp(current);
-        }
-    })
 }
 
 pub(super) fn refused_proto(vm: &Vm, id: ObjectId) -> crate::error::JsError {
@@ -120,10 +138,11 @@ pub(crate) fn set_proto(
         if next == id {
             return Ok(false);
         }
-        if is_proxy_header(vm.heap.header(next)) {
+        let next_header = vm.heap.header(next);
+        if is_proxy_header(next_header) {
             break;
         }
-        cursor = vm.heap.header(next).proto;
+        cursor = next_header.proto;
     }
     let mut next = header;
     next.proto = proto;
@@ -282,5 +301,42 @@ mod tests {
                 0,
             );
         }
+    }
+
+    #[test]
+    fn sparse_high_index_freeze_seal_and_prevent_extensions_do_not_hang() {
+        let source = r#"
+            const make = () => {
+                const o = { a: 1 };
+                o[4294967294] = "hi";
+                o[1000000] = "mid";
+                return o;
+            };
+            const o1 = make();
+            Object.freeze(o1);
+            const o2 = make();
+            Object.seal(o2);
+            const o3 = make();
+            const p3 = new Proxy(o3, {});
+            Object.preventExtensions(p3);
+            const o4 = make();
+            const p4 = new Proxy(o4, {});
+            Object.freeze(p4);
+            [
+                Object.isFrozen(o1),
+                o1[4294967294],
+                Object.keys(o1).join(","),
+                Object.isSealed(o2),
+                Object.isExtensible(o3),
+                Object.isFrozen(p4),
+                o4[1000000],
+            ].join("|")
+        "#;
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(50_000);
+        assert_eq!(
+            engine.eval_script(source).expect("sparse integrity"),
+            "true|hi|1000000,4294967294,a|true|false|true|mid"
+        );
     }
 }

@@ -135,7 +135,9 @@ impl DomSource {
             return -1;
         };
         let outcome = {
-            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+            let Some(_swap) = VmSwap::enter(vm, shared.clone()) else {
+                return i32::MIN;
+            };
             self.brand.call1(&JsValue::NULL, &object)
         };
         outcome
@@ -289,7 +291,9 @@ impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
             return u32::MAX;
         };
         let outcome = {
-            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+            let Some(_swap) = VmSwap::enter(vm, shared.clone()) else {
+                return u32::MAX;
+            };
             self.revalidate
                 .call1(&JsValue::NULL, &JsValue::from_f64(f64::from(op)))
         };
@@ -349,7 +353,7 @@ impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
                 crate::js::wind_dom_fastpath::count_peek();
                 let epoch_js = JsValue::from_f64(epoch as f64);
                 let outcome = {
-                    let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+                    let _swap = VmSwap::enter(vm, shared.clone())?;
                     peek.call2(&JsValue::NULL, &id, &epoch_js)
                 };
                 outcome.ok().filter(JsValue::is_object)
@@ -364,7 +368,7 @@ impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
             crate::js::wind_dom_fastpath::count_wrapper();
             ran_js = true;
             let outcome = {
-                let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+                let _swap = VmSwap::enter(vm, shared.clone())?;
                 self.wrapper.call1(&JsValue::NULL, &id)
             };
             minted = outcome.ok().filter(JsValue::is_object);

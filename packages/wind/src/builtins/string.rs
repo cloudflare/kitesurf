@@ -193,23 +193,23 @@ fn s_raw(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> 
         }
         let count = length as usize;
         let substitutions = args.len().saturating_sub(1);
-        let mut out = Vec::new();
+        let mut out = crate::string::TextBuilder::default();
         for index in 0..count {
             let key = Value::from_number(index as f64);
             let segment = crate::vm::get_element(vm, &mut *host, raw, key)?;
             let id = vm.with_root(segment, |vm| to_str(vm, &mut *host, segment))?;
             vm.charge_work(crate::vm::ELEMENT_ACCESS_WORK + u64::from(vm.heap.strings.len(id)))?;
-            out.extend_from_slice(&vm.heap.strings.code_units(id));
+            out.try_push_string(&vm.heap.strings, id)?;
             if index + 1 == count {
                 break;
             }
             if index < substitutions {
                 let id = to_str(vm, &mut *host, args[index + 1])?;
                 vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
-                out.extend_from_slice(&vm.heap.strings.code_units(id));
+                out.try_push_string(&vm.heap.strings, id)?;
             }
         }
-        Ok(Value::from_string(vm.heap.strings.intern_utf16(&out)))
+        Ok(Value::from_string(out.try_finish(&mut vm.heap.strings)?))
     })
 }
 fn s_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {

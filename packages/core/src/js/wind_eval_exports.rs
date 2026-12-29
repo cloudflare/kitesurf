@@ -53,27 +53,37 @@ pub fn ks_prepare_realm() -> bool {
 
 #[wasm_bindgen]
 pub fn ks_eval_sync(src: &str) -> String {
-    wind_v8_host::eval_sync(src)
+    wind_v8_host::catch_ffi_value(None, throw_envelope("internal engine panic"), || {
+        wind_v8_host::eval_sync(src)
+    })
 }
 
 #[wasm_bindgen]
 pub fn ks_import_scripts_literals(src: &str) -> Vec<String> {
-    crate::js::import_scripts::import_scripts_literals(src)
+    wind_v8_host::catch_ffi_value(None, Vec::new(), || {
+        crate::js::import_scripts::import_scripts_literals(src)
+    })
 }
 
 #[wasm_bindgen]
 pub fn ks_eval_page(src: String) -> Result<JsValue, JsValue> {
-    wind_v8_host::eval_page(src, None).map_err(|error| error_to_js(&error))
+    wind_v8_host::catch_ffi_result(None, || {
+        wind_v8_host::eval_page(src, None).map_err(|error| error_to_js(&error))
+    })
 }
 
 #[wasm_bindgen]
 pub fn ks_eval_page_at(src: String, url: &str) -> Result<JsValue, JsValue> {
-    wind_v8_host::eval_page(src, Some(url)).map_err(|error| error_to_js(&error))
+    wind_v8_host::catch_ffi_result(None, || {
+        wind_v8_host::eval_page(src, Some(url)).map_err(|error| error_to_js(&error))
+    })
 }
 
 #[wasm_bindgen]
 pub fn ks_run_page_jobs() {
-    let _ = wind_v8_host::run_page_jobs();
+    wind_v8_host::catch_ffi_value(None, (), || {
+        let _ = wind_v8_host::run_page_jobs();
+    });
 }
 
 fn throw_envelope(message: &str) -> String {
@@ -226,22 +236,26 @@ pub fn ks_call_cdp_in_frame(
 
 #[wasm_bindgen]
 pub fn ks_release_frame_realm(frame_id: String) {
-    let _ = wind_v8_host::release_frame_realm(&frame_id);
+    wind_v8_host::catch_ffi_value(None, (), || {
+        let _ = wind_v8_host::release_frame_realm(&frame_id);
+    });
 }
 
 #[wasm_bindgen]
 pub fn ks_cycle_collect(idle_skip: bool) -> f64 {
-    wind_v8_host::cycle_collect(idle_skip)
+    wind_v8_host::catch_ffi_value(None, 0.0, || wind_v8_host::cycle_collect(idle_skip))
 }
 
 #[wasm_bindgen]
 pub fn ks_cycle_stats() -> String {
-    wind_v8_host::cycle_stats()
+    wind_v8_host::catch_ffi_value(None, "{}".to_owned(), wind_v8_host::cycle_stats)
 }
 
 #[wasm_bindgen]
 pub fn ks_boa_force_collect() -> String {
-    wind_v8_host::force_collect()
+    wind_v8_host::catch_ffi_value(None, throw_envelope("internal engine panic"), || {
+        wind_v8_host::force_collect()
+    })
 }
 
 #[wasm_bindgen]

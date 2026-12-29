@@ -13,7 +13,6 @@ use crate::value::{ObjectId, ShapeId};
 use crate::vm::Vm;
 use crate::vm::call_cold::is_private_atom;
 use crate::vm::property_cold::atom_index;
-
 /// Proxy shapes and host, proxy or free kinds compute properties outside the object's slots.
 #[inline(always)]
 pub(crate) fn is_exotic_raw(shape: ShapeId, kind: u8) -> bool {
@@ -21,6 +20,19 @@ pub(crate) fn is_exotic_raw(shape: ShapeId, kind: u8) -> bool {
         || kind == ObjectKind::Host as u8
         || kind == ObjectKind::Proxy as u8
         || kind == ObjectKind::Free as u8
+}
+
+/// Whether a header whose shape is `DICT` may be answered from its dictionary. A Proxy, Host
+/// object, TypedArray, Arguments or BoxedString answers for its own properties by kind, even
+/// after a private field or named accessor installed a dictionary in its header.
+#[inline(always)]
+pub(crate) fn dict_cache_allows(kind: u8) -> bool {
+    kind != ObjectKind::Proxy as u8
+        && kind != ObjectKind::Host as u8
+        && kind != ObjectKind::TypedArray as u8
+        && kind != ObjectKind::Arguments as u8
+        && kind != ObjectKind::BoxedString as u8
+        && kind != ObjectKind::Free as u8
 }
 
 /// Host and proxy objects compute their properties, so their shape says nothing about them.

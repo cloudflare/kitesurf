@@ -208,7 +208,7 @@ fn parse_string_id(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: StringId) -> R
         if let Some(text) = vm.heap.strings.fast_ascii_str(id) {
             return Ok(parse_with_host(host, text));
         }
-        let text = vm.heap.strings.to_rust_string_lossy(id);
+        let text = vm.heap.strings.try_to_rust_string_lossy(id)?;
         Ok(parse_with_host(host, &text))
     }
     #[cfg(not(feature = "local-date-parse"))]
@@ -793,6 +793,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "local-date-parse")]
     #[test]
     fn constructors_and_statics_match_node() {
         assert_eq!(eval("Date.UTC(2020, 0, 1)"), "1577836800000");
@@ -822,6 +823,7 @@ mod tests {
         assert_eq!(eval("var log = []; var o = {}; o[Symbol.toPrimitive] = function (h) { log.push(h); return 5; }; new Date(o).getTime() + ':' + log.join()"), "5:default");
     }
 
+    #[cfg(feature = "local-date-parse")]
     #[test]
     fn date_string_fast_paths_and_subclass_prototype() {
         let inputs = [
@@ -970,6 +972,7 @@ mod tests {
         assert_eq!(eval("var d = new Date(1000); d.valueOf = function () { return 7; }; d - 0"), "7");
     }
     /// Only a call without arguments means now.
+    #[cfg(feature = "local-date-parse")]
     #[test]
     fn a_date_from_a_missing_value_is_invalid() {
         let mut realm = Realm::new().expect("realm");

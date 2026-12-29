@@ -4,10 +4,41 @@
 
 //! Host seam traits implemented by embedders and the Kitesurf V8 bridge.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::atom::Atom;
 use crate::builtins::promise::Job;
 use crate::error::{ErrorKind, JsError};
+use crate::hash::{seed, splitmix64};
 use crate::value::{ObjectId, Value};
+
+const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
+const FALLBACK_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+static FALLBACK_PRNG_STATE: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn init_fallback_prng() {
+    let raw = splitmix64(seed() ^ FALLBACK_GAMMA);
+    let non_zero = if raw == 0 { FALLBACK_GAMMA } else { raw };
+    let _ = FALLBACK_PRNG_STATE.compare_exchange(0, non_zero, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn next_prng_word() -> u64 {
+    if FALLBACK_PRNG_STATE.load(Ordering::Relaxed) == 0 {
+        init_fallback_prng();
+    }
+    splitmix64(FALLBACK_PRNG_STATE.fetch_add(FALLBACK_GAMMA, Ordering::Relaxed))
+}
+
+fn word_to_f64(word: u64) -> f64 {
+    ((word >> 11) as f64) / TWO_POW_53
+}
+
+/// Per-instance lock-free PRNG fallback used when a host does not supply its own PRNG.
+fn next_default_random_f64() -> f64 {
+    word_to_f64(next_prng_word())
+}
 
 /// What a host method call did.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -377,9 +408,8 @@ pub trait HostHooks<V = ()> {
 
     /// Returns a random `f64` in `[0, 1)`.
     fn random_f64(&mut self) -> f64 {
-        0.0
+        next_default_random_f64()
     }
-
     /// Whether `queue_microtask` may accept jobs. Hosts that always return `None`
     /// can return `false` so microtask draining skips the virtual call per enqueue.
     fn queues_microtasks(&self) -> bool {
@@ -420,6 +450,43 @@ pub struct NoopHostHooks;
 impl HostHooks<()> for NoopHostHooks {
     fn queues_microtasks(&self) -> bool {
         false
+    }
+}
+
+/// Standalone host with an isolated SplitMix64 PRNG seeded from the instance seed.
+#[derive(Clone, Debug)]
+pub struct SeededHost {
+    state: u64,
+}
+
+impl SeededHost {
+    /// Creates a standalone host seeded from the instance seed stream.
+    pub fn new() -> Self {
+        Self::with_seed(next_prng_word())
+    }
+
+    /// Creates a deterministic standalone host from `seed` for reproducible tests.
+    pub const fn with_seed(seed: u64) -> Self {
+        Self {
+            state: splitmix64(seed),
+        }
+    }
+}
+
+impl Default for SeededHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> HostHooks<V> for SeededHost {
+    fn queues_microtasks(&self) -> bool {
+        false
+    }
+
+    fn random_f64(&mut self) -> f64 {
+        self.state = self.state.wrapping_add(FALLBACK_GAMMA);
+        word_to_f64(splitmix64(self.state))
     }
 }
 
@@ -471,7 +538,11 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::TypeError);
         assert_eq!(hooks.now_ms(), 0.0);
         assert_eq!(hooks.local_tz_offset_ms(12.0), 0);
-        assert_eq!(hooks.random_f64(), 0.0);
+        let first = hooks.random_f64();
+        let second = hooks.random_f64();
+        assert!((0.0..1.0).contains(&first));
+        assert!((0.0..1.0).contains(&second));
+        assert_ne!(first, second);
         hooks.on_host_object_swept(handle);
         hooks.on_promise_rejection(
             &mut vm,
@@ -488,5 +559,38 @@ mod tests {
         assert_ne!(RejectionOp::Reject, RejectionOp::Handle);
         let string = Value::from_string(StringId(3));
         assert_eq!(string.as_string(), Some(StringId(3)));
+    }
+
+    #[test]
+    fn seeded_host_uses_per_instance_prng_and_supports_deterministic_seeds() {
+        let mut host_a = SeededHost::new();
+        let mut host_b = SeededHost::new();
+        let seq_a: Vec<f64> = (0..8)
+            .map(|_| HostHooks::<()>::random_f64(&mut host_a))
+            .collect();
+        let seq_b: Vec<f64> = (0..8)
+            .map(|_| HostHooks::<()>::random_f64(&mut host_b))
+            .collect();
+        for &val in seq_a.iter().chain(&seq_b) {
+            assert!(val.is_finite() && (0.0..1.0).contains(&val));
+        }
+        assert_ne!(seq_a, seq_b);
+
+        let mut det_a = SeededHost::with_seed(0x1234_5678);
+        let mut det_b = SeededHost::with_seed(0x1234_5678);
+        let mut det_c = SeededHost::with_seed(0x8765_4321);
+        for _ in 0..8 {
+            let a = HostHooks::<()>::random_f64(&mut det_a);
+            let b = HostHooks::<()>::random_f64(&mut det_b);
+            let c = HostHooks::<()>::random_f64(&mut det_c);
+            assert_eq!(a, b);
+            assert_ne!(a, c);
+        }
+
+        let mut zero_host = SeededHost::with_seed(0);
+        let first = HostHooks::<()>::random_f64(&mut zero_host);
+        let second = HostHooks::<()>::random_f64(&mut zero_host);
+        assert!((0.0..1.0).contains(&first));
+        assert_ne!(first, second);
     }
 }

@@ -68,20 +68,20 @@ fn inherits_default_has_instance(vm: &Vm, constructor: Value) -> bool {
 fn ordinary_has_instance(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    constructor: Value,
+    mut constructor: Value,
     value: Value,
 ) -> R<Value> {
-    if !is_callable(vm, constructor) {
-        return Ok(Value::FALSE);
-    }
-    if let Some(target) = bound_target(vm, constructor) {
-        let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
-            return Err(err(
-                ErrorKind::RangeError,
-                "Maximum call stack size exceeded",
-            ));
+    loop {
+        if !is_callable(vm, constructor) {
+            return Ok(Value::FALSE);
+        }
+        let Some(target) = bound_target(vm, constructor) else {
+            break;
         };
-        return instance_of_operator(&mut *guard.vm, host, value, target);
+        constructor = target;
+        if !inherits_default_has_instance(vm, constructor) {
+            return instance_of_operator(vm, host, value, constructor);
+        }
     }
     let Some(mut current) = value.as_object() else {
         return Ok(Value::FALSE);
@@ -103,23 +103,26 @@ fn ordinary_has_instance(
             ),
         ));
     };
-    loop {
-        let header = vm.heap.header(current);
-        let next = if header.kind == ObjectKind::Proxy {
-            crate::builtins::proxy::proxy_get_prototype_of(vm, host, current)?
-        } else if header.kind == ObjectKind::Host {
-            host.host_get_proto(vm, header.host_handle())?
-        } else {
-            header.proto
-        };
-        let Some(next) = next else {
-            return Ok(Value::FALSE);
-        };
-        if next == proto_id {
-            return Ok(Value::TRUE);
+    with_roots(vm, |vm| {
+        vm.root_temp(proto_value);
+        loop {
+            let header = vm.heap.header(current);
+            let next = if header.kind == ObjectKind::Proxy {
+                crate::builtins::proxy::proxy_get_prototype_of(vm, host, current)?
+            } else if header.kind == ObjectKind::Host {
+                host.host_get_proto(vm, header.host_handle())?
+            } else {
+                header.proto
+            };
+            let Some(next) = next else {
+                return Ok(Value::FALSE);
+            };
+            if next == proto_id {
+                return Ok(Value::TRUE);
+            }
+            current = next;
         }
-        current = next;
-    }
+    })
 }
 
 pub(super) fn function_has_instance(

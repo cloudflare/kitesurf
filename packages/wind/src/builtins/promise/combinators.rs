@@ -9,10 +9,7 @@ use crate::atom::Atom;
 use crate::builtins::object::define_data;
 use crate::builtins::prelude::{CaptureMode, PreludeExtra, PreludeOutput, PreludeSpec};
 use crate::builtins::reflect::object_own_keys;
-use crate::builtins::{
-    Host, MAX_ARRAY_MATERIALIZE_LEN, R, arg, err, error, fresh_object, make_array_owned, sval,
-    with_roots,
-};
+use crate::builtins::{Host, R, arg, err, error, fresh_object, make_array_owned, sval, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
     ElementsKind, NativeSlots, ObjHeader, ObjectKind, PromiseState, Reaction, ReactionTarget,
@@ -99,21 +96,21 @@ const PRELUDE: &str = concat!(
     r#"=="function"){throw new TypeErrorCtor("iterator next is not callable");}return{iterator:iter"#,
     r#"ator,next:next};}function closeIterator(iterator){var method;try{method=iterator["return"];}"#,
     r#"catch(ignored){return;}if(typeof method!=="function"){return;}try{call0(method,iterator);}c"#,
-    r#"atch(ignored){}}function combine(op,C,items){var cap=capability(C);var promise=cap[0],resolv"#,
-    r#"e=cap[1],reject=cap[2];var values=[],keys=null,remaining=1,resolveMethod;var keyed=op===4||o"#,
-    r#"p===5;if(keyed){keys=[];}function settleResult(){if(op===3){call1(reject,undefined,aggregate"#,
-    r#"Error(values));return;}if(keyed){call1(resolve,undefined,keyedResult(keys,values));return;}ca"#,
-    r#"ll1(resolve,undefined,values);}function element(index,kind){return(value)=>{if(values[index]"#,
-    r#"!==EMPTY){return;}if(kind===0){values[index]=value;}else{values[index]=settledEntry(value,k"#,
-    r#"ind===1);}remaining=remaining-1;if(remaining===0){settleResult();}};}function addItem(item){i"#,
-    r#"f(op!==1&&values.length>=1048576){throw new RangeErrorCtor("Invalid array length");}var next"#,
-    r#"=call1(resolveMethod,C,item);var index;if(op!==1){index=values.length;define(values,index,E"#,
-    r#"MPTY);remaining=remaining+1;}var then=next.then;if(typeof then!=="function"){throw new TypeE"#,
-    r#"rrorCtor("then is not callable");}if(op===1){call2(then,next,resolve,reject);}else if(op===2"#,
-    r#"||op===5){call2(then,next,element(index,1),element(index,2));}else if(op===3){call2(then,ne"#,
-    r#"xt,resolve,element(index,0));}else{call2(then,next,element(index,0),reject);}}try{resolveMet"#,
-    r#"hod=C.resolve;if(typeof resolveMethod!=="function"){throw new TypeErrorCtor("Promise resolv"#,
-    r#"e is not callable");}if(keyed){if(!isObject(items)){throw new TypeErrorCtor("promises is not"#,
+    r#"atch(ignored){}}function combine(op,C,items){var cap=capability(C);var promise=cap[0],resol"#,
+    r#"ve=cap[1],reject=cap[2];var values=[],keys=null,remaining=1,resolveMethod;var keyed"#,
+    r#"=op===4||op===5;if(keyed){keys=[];}function settleResult(){if(op===3){call1(reject,undefine"#,
+    r#"d,aggregateError(values));return;}if(keyed){call1(resolve,undefined,keyedResult(keys,values"#,
+    r#"));return;}call1(resolve,undefined,values);}function element(index,kind){return(value)=>{i"#,
+    r#"f(values[index]!==EMPTY){return;}if(kind===0){values[index]=value;}else{values[index]=settl"#,
+    r#"edEntry(value,kind===1);}remaining=remaining-1;if(remaining===0){settleResult();}};}functio"#,
+    r#"n addItem(item){var next=call1(resolveMethod,C,item);var index;if(op!==1){index=values.length;defin"#,
+    r#"e(values,index,EMPTY);remaining=remaining+1;}var then=next.then;if(typeof then!=="function""#,
+    r#"){throw new TypeErrorCtor("then is not callable");}if(op===1){call2(then,next,resolve,rejec"#,
+    r#"t);}else if(op===2||op===5){call2(then,next,element(index,1),element(index,2));}else if(op="#,
+    r#"==3){call2(then,next,resolve,element(index,0));}else{call2(then,next,element(index,0),rejec"#,
+    r#"t);}}try{resolveMethod=C.resolve;if(typeof resolveMethod!=="function"){throw new TypeErrorC"#,
+    r#"tor("Promise resolve is not callable");}if(keyed){if(!isObject(items)){throw new TypeErrorC"#,
+    r#"tor("promises is not"#,
     r#" an object");}var own=ownKeys(items);for(var i=0;i<own.length;i++){var key=own[i];var desc"#,
     r#"=getOwnPropertyDescriptor(items,key);if(desc===undefined||desc.enumerable!==true){continue;"#,
     r#"}var item=items[key];define(keys,keys.length,key);addItem(item);}}else{var it=startIterat"#,
@@ -209,18 +206,16 @@ fn prelude_own_keys(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -
 #[optimize(size)]
 fn helper(vm: &mut Vm, host: Host<'_>, name: &'static str) -> R<Value> {
     let atom = vm.atoms.intern(name);
-    if let Some(binding) = vm.global_binding(atom) {
-        return Ok(binding.value);
+    if let Some(value) = vm.hidden_global(atom) {
+        return Ok(value);
     }
     SPEC.ensure(vm, host)?;
-    vm.global_binding(atom)
-        .map(|binding| binding.value)
-        .ok_or_else(|| {
-            err(
-                ErrorKind::InternalError,
-                "Promise combinator helper is missing",
-            )
-        })
+    vm.hidden_global(atom).ok_or_else(|| {
+        err(
+            ErrorKind::InternalError,
+            "Promise combinator helper is missing",
+        )
+    })
 }
 
 fn call_helper(
@@ -602,9 +597,8 @@ fn try_combine_plain_array(
     let (elements_id, len) = match header.elements {
         None => (None, 0usize),
         Some(id) => match vm.heap.elements.get(id) {
-            Some(ElementsKind::Empty) => (Some(id), 0),
-            Some(ElementsKind::PackedValues(slice)) => (Some(id), slice.len()),
-            _ => return false,
+            Some(kind) => (Some(id), kind.len() as usize),
+            None => return false,
         },
     };
     if len == 0 {
@@ -632,17 +626,8 @@ fn try_combine_plain_array(
     let Ok(len_u32) = u32::try_from(len) else {
         return false;
     };
-    if mode != Mode::Race && u64::from(len_u32) >= MAX_ARRAY_MATERIALIZE_LEN {
-        return false;
-    }
     let work = NATIVE_WORK_PER_STEP.saturating_mul(len as u64);
     if vm.fuel != u64::MAX && vm.fuel <= work {
-        return false;
-    }
-    if !matches!(
-        vm.heap.elements.get(elements_id),
-        Some(ElementsKind::PackedValues(_))
-    ) {
         return false;
     }
     let mut all_settled = true;
@@ -710,7 +695,8 @@ fn try_combine_plain_array(
                 target: ReactionTarget::Nothing,
             }
         };
-        react_each(vm, host, elements_id, len_u32, |_| reaction);
+        let count = if primitive_race { 1 } else { len_u32 };
+        react_each(vm, host, elements_id, count, |_| reaction);
         return true;
     }
     if all_settled {

@@ -170,8 +170,8 @@ that passed before the hang, instead of reporting a bare 0/0.
 const HOOK_SOURCE =
   String.raw`
 (() => {
-  globalThis.__ks_wpt_result = null;
-  globalThis.__ks_wpt_error = null;
+  globalThis.__test_wpt_result = null;
+  globalThis.__test_wpt_error = null;
 
   // Disable testharness's #results table render. For mega-test files
   // (Range-set.html has 10920 subtests), rendering 10920 rows × DOM
@@ -287,7 +287,7 @@ const HOOK_SOURCE =
 
   function onComplete(tests, harness) {
     try {
-      globalThis.__ks_wpt_result = {
+      globalThis.__test_wpt_result = {
         harness: {
           status: harness && typeof harness.status === "number" ? harness.status : -1,
           message: harness ? harness.message ?? null : null,
@@ -300,7 +300,7 @@ const HOOK_SOURCE =
         })),
       };
     } catch (e) {
-      globalThis.__ks_wpt_error = String(e && e.stack || e);
+      globalThis.__test_wpt_error = String(e && e.stack || e);
     }
   }
 
@@ -313,7 +313,7 @@ const HOOK_SOURCE =
   tick();
 
   globalThis.addEventListener?.("error", (e) => {
-    if (!globalThis.__ks_wpt_error) globalThis.__ks_wpt_error = String(e && e.message || e);
+    if (!globalThis.__test_wpt_error) globalThis.__test_wpt_error = String(e && e.message || e);
   });
 })();
 ` + TESTDRIVER_HOOK_SOURCE;
@@ -321,8 +321,8 @@ const HOOK_SOURCE =
 const SCRAPER_SOURCE = String.raw`
 (() => {
   // Fast path: if the pre-navigate hook fired, use it.
-  if (globalThis.__ks_wpt_result) {
-    return { source: "hook", value: globalThis.__ks_wpt_result };
+  if (globalThis.__test_wpt_result) {
+    return { source: "hook", value: globalThis.__test_wpt_result };
   }
 
   const doc = globalThis.document;
@@ -915,7 +915,7 @@ async function runOne(page, testPath, expected, perTestTimeoutMs, bridge, profSe
       }
       let errInfo = null;
       try {
-        errInfo = await page.evaluate(`globalThis.__ks_wpt_error`);
+        errInfo = await page.evaluate(`globalThis.__test_wpt_error`);
       } catch {}
       return { payload: null, errInfo };
     });

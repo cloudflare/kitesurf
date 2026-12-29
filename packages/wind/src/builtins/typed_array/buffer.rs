@@ -25,6 +25,9 @@ use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, construct_value_inner, get_property};
 
 type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
+fn is_ctor(vm: &mut Vm, value: Value) -> R<bool> {
+    Ok(is_constructor_value(vm, value))
+}
 const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
 const OFFSET_OOB: &str = "Offset is outside the bounds of the DataView";
 
@@ -449,7 +452,7 @@ fn buffer_slice(
     let default = ctor
         .map(Value::from_object)
         .ok_or_else(|| te("missing buffer constructor"))?;
-    let species = species_constructor(vm, host, this, default, is_constructor_value)?;
+    let species = species_constructor(vm, host, this, default, is_ctor)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(species);

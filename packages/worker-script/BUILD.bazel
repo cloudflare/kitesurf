@@ -21,6 +21,7 @@ js_binary(
     data = [
         ":node_modules/esbuild",
         "//packages/dom-shim:minify",
+        "//packages/dom-shim:srcs",
         "//scripts:captured_builtins",
         "//scripts:declaration_twin_guard",
     ],

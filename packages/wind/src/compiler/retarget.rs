@@ -93,6 +93,7 @@ impl Compiler<'_> {
         name: Option<Atom>,
         span: Span,
     ) -> Result<(), JsError> {
+        let _guard = crate::nesting::guard()?;
         let arena = self.arena;
         match arena.expr(unwrap_paren(arena, value)).kind {
             // Each arm writes `reg` last, so neither needs a Mov after the join.
@@ -112,11 +113,21 @@ impl Compiler<'_> {
             }
             // The right side cannot read `reg` or throw, so the early write is unobservable.
             ExprKind::Logical { op, left, right } if self.is_inert_leaf(right, reg)? => {
-                let end_label = self.new_label();
-                self.compile_local_store(left, reg, None, span)?;
-                self.emit_logical_jump(op, reg, end_label, span);
-                self.compile_expr_to(right, reg)?;
-                self.bind_label(end_label);
+                let mut steps = vec![(op, right, self.new_label())];
+                let mut cur = left;
+                while let ExprKind::Logical { op, left, right } =
+                    arena.expr(unwrap_paren(arena, cur)).kind
+                    && self.is_inert_leaf(right, reg)?
+                {
+                    steps.push((op, right, self.new_label()));
+                    cur = left;
+                }
+                self.compile_local_store(cur, reg, None, span)?;
+                for (op, right, label) in steps.into_iter().rev() {
+                    self.emit_logical_jump(op, reg, label, span);
+                    self.compile_expr_to(right, reg)?;
+                    self.bind_label(label);
+                }
                 return Ok(());
             }
             _ => {}

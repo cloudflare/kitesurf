@@ -195,7 +195,7 @@ pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     }
     if let Some(id) = value.as_string() {
         let strings = &vm.heap.strings;
-        return Ok(strings.with_text(id, number_ops::string_to_number));
+        return strings.try_with_text(id, number_ops::string_to_number);
     }
     if value.is_symbol() {
         return Err(type_error("Cannot convert a Symbol value to a number"));
@@ -732,9 +732,9 @@ pub(crate) fn bitwise_slow(
             return bigint_mix_error(vm, pc);
         };
         let result = match op {
-            Opcode::BitAnd => Ok(bigint_ops::and(a, b)),
-            Opcode::BitOr => Ok(bigint_ops::or(a, b)),
-            Opcode::BitXor => Ok(bigint_ops::xor(a, b)),
+            Opcode::BitAnd => bigint_ops::checked_and(a, b),
+            Opcode::BitOr => bigint_ops::checked_or(a, b),
+            Opcode::BitXor => bigint_ops::checked_xor(a, b),
             Opcode::Shl => bigint_ops::shl(a, b),
             Opcode::Shr => bigint_ops::shr(a, b),
             _ => Err(type_error("unsigned shift is not supported for BigInt")),

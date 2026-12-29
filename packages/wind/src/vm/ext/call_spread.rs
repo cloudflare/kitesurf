@@ -577,4 +577,38 @@ mod tests {
         assert_eq!(engine.eval_script("run(10)").expect("run"), "125");
         assert_eq!(total(Event::NestedRun) - before, 1);
     }
+
+    #[test]
+    fn calls_past_the_u16_argument_limit_throw_on_slow_paths() {
+        let rejected = "var big = Array(65536).fill(1), out = []; \
+            function grab(f) { try { f(); out.push('none') } catch (e) { \
+            out.push(e.name + '|' + e.message) } } \
+            grab(function () { ((...a) => a.length)(...big) }); \
+            grab(function () { (function () {}).apply(null, big) }); \
+            grab(function () { Reflect.apply(function () {}, null, big) }); \
+            grab(function () { new (function () {})(...big) }); \
+            grab(function () { class A {} class B extends A { \
+            constructor() { super(...big) } } new B() }); \
+            grab(function () { (function () {}).bind(null, ...big)() }); \
+            grab(function () { (function* () {})(...big) }); \
+            grab(function () { (async function () {})(...big) }); \
+            out.join('|')";
+        let expected = ["RangeError|Maximum call stack size exceeded"; 8].join("|");
+        assert_eq!(eval(rejected), expected);
+        let accepted = "var ok = Array(65535).fill(1), out = []; \
+            out.push(((...a) => a.length)(...ok)); \
+            out.push((function () { return arguments.length }).apply(null, ok)); \
+            out.push(Reflect.apply(function () { return arguments.length }, null, ok)); \
+            out.push(new (function () { this.n = arguments.length })(...ok).n); \
+            out.push((() => { class A { constructor() { this.n = arguments.length } } \
+            class B extends A { constructor() { super(...ok) } } return new B().n })()); \
+            out.push((function () { return arguments.length }).bind(null, ...ok)()); \
+            out.push((function* () { return arguments.length })(...ok).next().value); \
+            try { (async function () {})(...ok); out.push('ok') } catch (e) { out.push(e.name) } \
+            out.push(Math.max(...Array(65536).fill(1))); out.join('|')";
+        assert_eq!(
+            eval(accepted),
+            "65535|65535|65535|65535|65535|65535|65535|ok|1"
+        );
+    }
 }

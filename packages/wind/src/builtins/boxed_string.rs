@@ -7,7 +7,7 @@
 
 use super::number::{BOX_TAG_STRING, boxed_wrapper};
 use super::object::str_idx;
-use super::{MAX_ARRAY_MATERIALIZE_LEN, R, err};
+use super::{R, err};
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::ObjectKind;
@@ -60,14 +60,12 @@ pub(crate) fn store_characters(vm: &mut Vm, id: ObjectId) -> R<()> {
         return Ok(());
     };
     let length = vm.heap.strings.len(text);
-    if u64::from(length) > MAX_ARRAY_MATERIALIZE_LEN {
-        return Err(err(ErrorKind::RangeError, "Invalid array length"));
-    }
     vm.charge_work(u64::from(length))?;
     let mut header = vm.heap.header(id);
     header.kind = ObjectKind::Ordinary;
     vm.heap.set_header(id, &header);
-    let mut entries = DictObject::with_capacity(length as usize + 1);
+    let mut entries = DictObject::try_with_capacity(length as usize + 1)
+        .map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?;
     for index in 0..length {
         let name = vm.atoms.intern_u32(index);
         let unit = str_idx(vm, text, index);

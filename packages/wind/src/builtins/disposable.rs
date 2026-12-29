@@ -414,8 +414,8 @@ pub(crate) fn install_disposable_builtins(vm: &mut Vm) {
         let sync_key = hidden_symbol(vm, "ks.DisposableStack.state"); vm.root_temp(sync_key);
         let async_key = hidden_symbol(vm, "ks.AsyncDisposableStack.state"); vm.root_temp(async_key);
         let sync_atom = atom(vm, KEY_SYNC); let async_atom = atom(vm, KEY_ASYNC);
-        vm.declare_global(sync_atom, sync_key, true);
-        vm.declare_global(async_atom, async_key, true);
+        vm.declare_hidden(sync_atom, sync_key);
+        vm.declare_hidden(async_atom, async_key);
         install_stack(vm, &mut host, StackKind::Sync);
         install_stack(vm, &mut host, StackKind::Async);
         DISPOSABLE_SPEC.capture(vm, &mut host).expect("disposable intrinsics");

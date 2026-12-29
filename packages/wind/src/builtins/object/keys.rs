@@ -8,7 +8,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::builtins::{Host, MAX_ARRAY_MATERIALIZE_LEN, R, arg, err, make_array_owned, with_roots};
+use crate::builtins::{Host, R, arg, err, make_array_owned, with_roots};
 use crate::cold_sort::cold_sort_u32;
 use crate::error::ErrorKind;
 use crate::heap::{DenseView, ElementsKind, ObjHeader, ObjectKind};
@@ -494,9 +494,6 @@ fn string_primitive_names(vm: &mut Vm, target: Value) -> R<Value> {
         return make_array_owned(vm, Vec::new());
     };
     let len = vm.heap.strings.len(string_id);
-    if u64::from(len) > MAX_ARRAY_MATERIALIZE_LEN {
-        return Err(err(ErrorKind::RangeError, "Invalid array length"));
-    }
     vm.charge_work(u64::from(len))?;
     with_roots(vm, |vm| {
         let mut values = Vec::new();

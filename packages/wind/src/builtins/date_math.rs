@@ -416,6 +416,7 @@ mod tests {
         assert_eq!(to_utc_string(f64::NAN), "Invalid Date"); assert_eq!(to_date_string(f64::NAN), "Invalid Date"); assert_eq!(to_time_string(f64::NAN, 0), "Invalid Date");
         assert_eq!(to_utc_string(8.64e15), "Sat, 13 Sep 275760 00:00:00 GMT"); assert_eq!(to_utc_string(-8.64e15), "Tue, 20 Apr -271821 00:00:00 GMT");
     }
+    #[cfg(feature = "local-date-parse")]
     #[test]
     fn parses_iso_and_legacy_dates() {
         let iso = [
@@ -443,6 +444,7 @@ mod tests {
         }
         assert_eq!(parse_date("99/1/1"), 915_148_800_000.0); assert_eq!(parse_date("1/1/99"), 915_148_800_000.0);
     }
+    #[cfg(feature = "local-date-parse")]
     #[test]
     fn legacy_negative_zero_year_and_unknown_leading_word() {
         assert_eq!(parse_date("-000000-01-01"), 978_307_200_000.0);
@@ -466,6 +468,7 @@ mod tests {
             assert!(parse_date(input).is_nan(), "{input}");
         }
     }
+    #[cfg(feature = "local-date-parse")]
     #[test]
     fn hour_24_needs_zero_subfields() {
         assert_eq!(parse_date("2000-01-01T24:00:00Z"), 946_771_200_000.0); assert_eq!(parse_date("Jan 1 2000 24:00:00"), 946_771_200_000.0);

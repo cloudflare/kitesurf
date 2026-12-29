@@ -12,6 +12,7 @@ use super::frame::{
     PROMISE_EXEC_DST, PendingCompletion,
 };
 use crate::compiler::bytecode::{Opcode, decode_a, decode_op};
+use crate::error::JsError;
 use crate::gc::GcStats;
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -116,17 +117,31 @@ impl Vm {
         }
     }
 
+    /// Returns the termination error when the VM has already stopped fatally.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_limits(&mut self, _host: &mut dyn HostHooks<Vm>) -> Option<JsError> {
+        if self.is_terminated() {
+            return self.terminated_error();
+        }
+        None
+    }
+
     /// Makes room for new objects. Usually it is enough to look at the young ones.
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
-        if self.heap.unswept.is_some() {
-            self.heap.sweep_step();
-            self.clear_collection_caches();
-            return GcStats::default();
-        }
-        if !self.heap.wants_full_collection() {
-            return self.collect_young(host);
-        }
-        self.collect_all(host, false)
+        let mut guard = self.begin_critical_section();
+        let vm = guard.vm();
+        let stats = if vm.heap.unswept.is_some() {
+            vm.heap.sweep_step();
+            vm.clear_collection_caches();
+            GcStats::default()
+        } else if !vm.heap.wants_full_collection() {
+            vm.collect_young(host)
+        } else {
+            vm.collect_all(host, false)
+        };
+        guard.disarm();
+        stats
     }
 
     pub(super) fn clear_collection_caches(&mut self) {
@@ -256,6 +271,9 @@ impl Vm {
             visit(value);
         }
         for cold in &self.cold_frames {
+            if !cold.occupied {
+                continue;
+            }
             visit(cold.new_target);
             if let Some(id) = cold.arguments_obj {
                 visit(Value::from_object(id));

@@ -416,9 +416,21 @@ fn string_pool_uses_source_slices_for_unescaped_ascii_and_bytes_for_escaped_asci
     assert!(ascii == 0 && utf16 > 0);
     assert!(!wide.arena.strings.is_well_formed(wide_id));
 
-    let ascii_id = program.arena.strings.push_ascii(b"hello world");
-    let utf16_id = program.arena.strings.push_utf16(&[0x61, 0xE9]);
-    let same_utf16 = program.arena.strings.push_utf16(&[0x61, 0xE9]);
+    let ascii_id = program
+        .arena
+        .strings
+        .push_ascii(b"hello world")
+        .expect("ascii string");
+    let utf16_id = program
+        .arena
+        .strings
+        .push_utf16(&[0x61, 0xE9])
+        .expect("utf16 string");
+    let same_utf16 = program
+        .arena
+        .strings
+        .push_utf16(&[0x61, 0xE9])
+        .expect("utf16 string");
     let strings = &program.arena.strings;
     assert!(strings.eq_str(string_id, ascii_id));
     assert!(strings.eq_str(utf16_id, same_utf16));
@@ -427,8 +439,16 @@ fn string_pool_uses_source_slices_for_unescaped_ascii_and_bytes_for_escaped_asci
 
     let before = program.arena.strings.storage_lens();
     let mark = program.arena.mark();
-    program.arena.strings.push_ascii(b"more");
-    program.arena.strings.push_utf16(&[0x61, 0x3B1]);
+    program
+        .arena
+        .strings
+        .push_ascii(b"more")
+        .expect("ascii string");
+    program
+        .arena
+        .strings
+        .push_utf16(&[0x61, 0x3B1])
+        .expect("utf16 string");
     let after = program.arena.strings.storage_lens();
     assert!(after.0 > before.0 && after.1 > before.1 && after.2 > before.2);
     program.arena.rewind(mark);

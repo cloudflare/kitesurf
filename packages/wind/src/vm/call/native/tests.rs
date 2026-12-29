@@ -865,6 +865,7 @@ fn to_fixed_shortcut_matches_reflect_apply() {
     );
     assert_eq!(run(&mut engine, "call(2)"), "x2");
 }
+#[cfg(feature = "local-number-formatters")]
 #[test]
 fn code_point_at_slice_parse_int_and_number_to_string_match_builtins() {
     compare(

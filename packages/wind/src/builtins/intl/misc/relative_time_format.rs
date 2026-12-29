@@ -11,9 +11,10 @@ use super::super::number_format::NumberFormatter;
 use super::super::number_format::decimal::{Decimal, Limits, Rounded};
 use super::super::parts::TaggedParts;
 use super::super::{
-    BRAND_RELATIVE_TIME_FORMAT, Host, ResolvedOptions, add_method, canonicalize_locale_list,
-    finish_instance, install_intl_class, numbering_system_name, options_object, receiver_for_call,
-    requested_parts, resolved_locale_with_numbering, type_value_option,
+    BRAND_RELATIVE_TIME_FORMAT, Host, Receiver, ResolvedOptions, add_method,
+    canonicalize_locale_list, finish_instance, install_intl_class, numbering_system_name,
+    options_object, requested_parts, resolved_locale_with_numbering, type_value_option,
+    with_receiver,
 };
 use super::plural_operands::category;
 use crate::builtins::{R, arg, err, to_num, to_str, with_roots};
@@ -22,14 +23,18 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 fn relative_time_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(
+    with_receiver(
         vm,
         host,
         this,
         relative_time_ctor,
         "RelativeTimeFormat",
         false,
-    )?;
+        |vm, host, receiver| relative_time_init(vm, host, receiver, args),
+    )
+}
+
+fn relative_time_init(vm: &mut Vm, host: Host<'_>, receiver: Receiver, args: &[Value]) -> R<Value> {
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
     locale_matcher(vm, host, options)?;

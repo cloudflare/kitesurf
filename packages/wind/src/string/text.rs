@@ -54,10 +54,12 @@ impl<'a> Text<'a> {
         self.part(range.start, range.end.saturating_sub(range.start))
     }
 
+    #[inline]
     pub(crate) fn part(self, start: u32, len: u32) -> Self {
         let bounds = |size: usize| {
             let begin = (start as usize).min(size);
-            begin..begin.saturating_add(len as usize).min(size)
+            let end = begin + (len as usize).min(size - begin);
+            begin..end
         };
         match self {
             Self::Latin1(bytes) => Self::Latin1(&bytes[bounds(bytes.len())]),
@@ -291,48 +293,126 @@ impl StringArena {
             )),
             JsStringData::AsciiLong { text, .. } => Some(Text::Latin1(text.as_bytes())),
             JsStringData::Latin1 { bytes, .. } => Some(Text::Latin1(bytes)),
+            JsStringData::Utf16 { units, .. } => Some(Text::Utf16(units)),
+            JsStringData::Slice { .. } | JsStringData::Rope { .. } => self.data_text_cold(data),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn data_text_cold<'a>(&'a self, data: &'a JsStringData) -> Option<Text<'a>> {
+        match data {
             JsStringData::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
                 Some(Text::Latin1(self.shared_text(*start)?.as_bytes()))
             }
             JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                 Some(Text::Latin1(self.buffer_bytes(*start)?))
             }
-            JsStringData::Utf16 { units, .. } => Some(Text::Utf16(units)),
             JsStringData::Slice {
                 parent, start, len, ..
             } if *parent == WIDE_PARENT => Some(Text::Wide(self.wide_slice_view(*start, 0, *len)?)),
             JsStringData::Slice {
                 parent, start, len, ..
             } => Some(self.text(*parent)?.part(*start, *len)),
-            JsStringData::Rope { .. } => None,
+            _ => None,
         }
+    }
+
+    /// Whether `id` must be flattened before `text` returns its characters.
+    #[inline]
+    pub(crate) fn needs_flatten(&self, id: StringId) -> bool {
+        match self.get(id) {
+            Some(JsStringData::Rope { .. }) => true,
+            Some(JsStringData::Slice { parent, .. }) if parent.is_gc_managed() => {
+                self.text(*parent).is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// Hashes `id` with `seed`, flattening a rope of any length and a short ASCII slice of a
+    /// GC-managed parent once so later lookups do not walk it again. A long slice is hashed in
+    /// place without a copy.
+    #[inline]
+    pub(crate) fn hash_text(&mut self, id: StringId, seed: u64) -> u32 {
+        let should_flatten = match self.get(id) {
+            Some(JsStringData::Rope { .. }) => true,
+            Some(JsStringData::Slice { parent, .. }) => {
+                parent.is_gc_managed() && self.is_ascii(id) && self.len(id) as usize <= SHORT
+            }
+            _ => false,
+        };
+        if should_flatten {
+            let _ = self.flatten_rope(id);
+        }
+        // Fallback for a rope that could not be flattened: hash its pieces in place.
+        if matches!(self.get(id), Some(JsStringData::Rope { .. })) {
+            let len = self.len(id);
+            let mut cursor = ChunkCursor::new(self, id, 0, len);
+            let units = core::iter::from_fn(|| cursor.next_unit());
+            let hash = crate::hash::hash_u16_iter(seed, len as usize, units);
+            return (hash ^ (hash >> 32)) as u32;
+        }
+        let hash = match self.read(id) {
+            Text::Latin1(bytes) => crate::hash::hash_latin1_as_u16s(seed, bytes),
+            Text::Utf16(units) => crate::hash::hash_u16s(seed, units),
+            Text::Wide(wide) => crate::hash::hash_u16_iter(seed, wide.len(), wide.iter()),
+        };
+        (hash ^ (hash >> 32)) as u32
     }
 
     /// The characters of any string. Only a rope has to be put together for that, so a slice
     /// that is searched or converted does not turn into a copy of its text.
+    #[inline]
     pub(crate) fn read(&mut self, id: StringId) -> Text<'_> {
-        let _ = self.join_rope(id);
+        if self.needs_flatten(id) {
+            let _ = self.flatten_rope(id);
+        }
         self.text(id).unwrap_or(Text::EMPTY)
     }
 
-    pub(crate) fn read_pair(&mut self, left: StringId, right: StringId) -> (Text<'_>, Text<'_>) {
-        let _ = self.join_rope(left);
-        let _ = self.join_rope(right);
-        let text = |id| self.text(id).unwrap_or(Text::EMPTY);
-        (text(left), text(right))
-    }
-
     /// Reads `id` in place, returning a `RangeError` when its rope cannot be flattened.
+    #[inline]
     pub(crate) fn try_read(&mut self, id: StringId) -> Result<Text<'_>, JsError> {
-        self.join_rope(id)?;
-        Ok(self.text(id).unwrap_or(Text::EMPTY))
+        if self.needs_flatten(id) {
+            self.flatten_rope(id)?;
+        }
+        self.text(id).ok_or_else(super::invalid_string_length)
     }
 
-    fn join_rope(&mut self, id: StringId) -> Result<(), JsError> {
-        if matches!(self.pending_of(id), Pending::Rope(..)) {
-            self.try_flatten(id)?;
+    pub(crate) fn read_pair(&mut self, left: StringId, right: StringId) -> (Text<'_>, Text<'_>) {
+        if self.needs_flatten(left) {
+            let _ = self.flatten_rope(left);
         }
-        Ok(())
+        if self.needs_flatten(right) {
+            let _ = self.flatten_rope(right);
+        }
+        let a = self.text(left).unwrap_or(Text::EMPTY);
+        let b = self.text(right).unwrap_or(Text::EMPTY);
+        (a, b)
+    }
+
+    /// Reads two strings in place, returning a `RangeError` if either cannot be flattened.
+    pub(crate) fn try_read_pair(
+        &mut self,
+        left: StringId,
+        right: StringId,
+    ) -> Result<(Text<'_>, Text<'_>), JsError> {
+        if self.needs_flatten(left) {
+            self.flatten_rope(left)?;
+        }
+        if self.needs_flatten(right) {
+            self.flatten_rope(right)?;
+        }
+        let a = self.text(left).ok_or_else(super::invalid_string_length)?;
+        let b = self.text(right).ok_or_else(super::invalid_string_length)?;
+        Ok((a, b))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flatten_rope(&mut self, id: StringId) -> Result<(), JsError> {
+        self.try_flatten(id)
     }
 
     /// Streams the leaves of `id` inside `[start, end)` without flattening a rope.
@@ -480,6 +560,19 @@ impl StringArena {
         }
     }
 
+    /// Runs `read` on the string as Rust text, reporting the `RangeError` when a rope cannot
+    /// be materialized.
+    pub(crate) fn try_with_text<T>(
+        &self,
+        id: StringId,
+        read: impl FnOnce(&str) -> T,
+    ) -> Result<T, JsError> {
+        match self.ascii_text(id) {
+            Some(text) => Ok(read(text)),
+            None => Ok(read(&self.try_to_rust_string_lossy(id)?)),
+        }
+    }
+
     /// The text of the string as the name of a property, which keeps lone surrogates.
     #[optimize(size)]
     pub(crate) fn name_text(&self, id: StringId) -> String {
@@ -553,8 +646,15 @@ impl StringArena {
     /// Extracts `id` for parsing without copying ASCII strings; pair with `restore_parse_text`.
     /// Non-ASCII strings fall back to `name_text` because Latin-1 and UTF-16 are not UTF-8.
     pub(crate) fn take_parse_text(&mut self, id: StringId) -> TakenText {
+        self.try_take_parse_text(id)
+            .unwrap_or_else(|_| TakenText::Owned(self.name_text(id)))
+    }
+
+    /// Extracts `id` for parsing, reporting the `RangeError` when a rope cannot be flattened
+    /// or copied.
+    pub(crate) fn try_take_parse_text(&mut self, id: StringId) -> Result<TakenText, JsError> {
         if !id.is_gc_managed() {
-            return TakenText::Static(Self::static_str(id));
+            return Ok(TakenText::Static(Self::static_str(id)));
         }
         if let Some(len) = self.get(id).and_then(|data| match data {
             JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. } => {
@@ -568,20 +668,24 @@ impl StringArena {
             _ => None,
         }) && let Some(taken) = self.take_ascii_slice(id, 0, len)
         {
-            return taken;
+            return Ok(taken);
         }
         if !self.is_ascii(id) {
-            return TakenText::Owned(self.name_text(id));
+            return Ok(TakenText::Owned(names::from_units(
+                &self.try_code_units(id)?,
+            )));
         }
-        let (root, offset, len) = self.resolve_flat(id);
+        let (root, offset, len) = self.try_resolve_flat(id)?;
         if !root.is_gc_managed() {
             let text = Self::static_str(root);
             let begin = (offset as usize).min(text.len());
             let end = begin.saturating_add(len as usize).min(text.len());
-            return TakenText::Static(&text[begin..end]);
+            return Ok(TakenText::Static(&text[begin..end]));
         }
-        self.take_ascii_slice(root, offset as usize, len as usize)
-            .unwrap_or_else(|| TakenText::Owned(self.name_text(id)))
+        if let Some(taken) = self.take_ascii_slice(root, offset as usize, len as usize) {
+            return Ok(taken);
+        }
+        Ok(TakenText::Owned(self.try_to_rust_string_lossy(id)?))
     }
 
     /// Restores a long ASCII buffer moved out by `take_parse_text` and refreshes GC growth checks.
@@ -757,6 +861,7 @@ impl StringArena {
         self.copy_ascii(*right, end)
     }
 
+    #[inline]
     pub(crate) fn same_text(&self, left: StringId, right: StringId) -> bool {
         if left == right {
             return true;
@@ -813,8 +918,16 @@ impl StringArena {
         };
         match (a, b) {
             (Some(a), Some(b)) => a.eq_text(b),
-            _ => self.code_units(left) == self.code_units(right),
+            _ => self.same_text_rope(left, right),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn same_text_rope(&self, left: StringId, right: StringId) -> bool {
+        let mut lc = ChunkCursor::new(self, left, 0, self.len(left));
+        let mut rc = ChunkCursor::new(self, right, 0, self.len(right));
+        lc.eq_units(&mut rc)
     }
 
     /// Orders two strings by UTF-16 code units, as the relational operators do.
@@ -832,7 +945,11 @@ impl StringArena {
         }
         match (self.text(left), self.text(right)) {
             (Some(a), Some(b)) => a.compare(b),
-            _ => self.code_units(left).cmp(&self.code_units(right)),
+            _ => {
+                let mut lc = ChunkCursor::new(self, left, 0, self.len(left));
+                let mut rc = ChunkCursor::new(self, right, 0, self.len(right));
+                lc.cmp_units(&mut rc)
+            }
         }
     }
 }
@@ -1015,13 +1132,57 @@ impl<'a> ChunkCursor<'a> {
             return Some(unit);
         }
     }
+    fn peek_chunk(&mut self) -> Option<Text<'a>> {
+        while self.chunk.is_none() {
+            let next = self.iter.next()?;
+            if next.len() > 0 {
+                self.chunk = Some(next);
+                self.at = 0;
+            }
+        }
+        let text = self.chunk?;
+        Some(text.part(self.at as u32, (text.len() - self.at) as u32))
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.at += count;
+        if self.chunk.is_some_and(|text| self.at >= text.len()) {
+            self.chunk = None;
+            self.at = 0;
+        }
+    }
+
+    fn next_chunk_pair(&mut self, other: &mut Self) -> (Option<Text<'a>>, Option<Text<'a>>) {
+        while self.chunk.is_none()
+            && other.chunk.is_none()
+            && let (Some(&a), Some(&b)) = (self.iter.stack.last(), other.iter.stack.last())
+            && a == b
+        {
+            self.iter.stack.pop();
+            other.iter.stack.pop();
+        }
+        (self.peek_chunk(), other.peek_chunk())
+    }
 
     pub(crate) fn eq_units(&mut self, other: &mut Self) -> bool {
+        self.cmp_units(other) == Ordering::Equal
+    }
+
+    pub(crate) fn cmp_units(&mut self, other: &mut Self) -> Ordering {
         loop {
-            match (self.next_unit(), other.next_unit()) {
-                (Some(a), Some(b)) if a == b => continue,
-                (None, None) => return true,
-                _ => return false,
+            match self.next_chunk_pair(other) {
+                (Some(a), Some(b)) => {
+                    let take = a.len().min(b.len());
+                    let ord = a.part(0, take as u32).compare(b.part(0, take as u32));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    self.advance(take);
+                    other.advance(take);
+                }
+                (Some(_), None) => return Ordering::Greater,
+                (None, Some(_)) => return Ordering::Less,
+                (None, None) => return Ordering::Equal,
             }
         }
     }

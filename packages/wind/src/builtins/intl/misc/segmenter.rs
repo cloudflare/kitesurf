@@ -6,10 +6,10 @@
 
 use super::super::formatter::{choice, locale_matcher};
 use super::super::{
-    BRAND_SEGMENTER, Field, Host, INPUT_SLOT, ResolvedOptions, STATE_SLOT, add_method, brand_state,
-    canonicalize_locale_list, finish_instance, hidden_value, install_intl_class, join_fields,
-    make_array_owned, new_object, object_proto, options_object_strict, receiver_for_call,
-    set_data_prop, split_fields,
+    BRAND_SEGMENTER, Field, Host, INPUT_SLOT, Receiver, ResolvedOptions, STATE_SLOT, add_method,
+    brand_state, canonicalize_locale_list, finish_instance, hidden_value, install_intl_class,
+    join_fields, make_array_owned, new_object, object_proto, options_object_strict, set_data_prop,
+    split_fields, with_receiver,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
@@ -22,7 +22,18 @@ use crate::vm::Vm;
 const GRANULARITIES: &[&str] = &["grapheme", "word", "sentence"];
 
 fn segmenter_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, host, this, segmenter_ctor, "Segmenter", false)?;
+    with_receiver(
+        vm,
+        host,
+        this,
+        segmenter_ctor,
+        "Segmenter",
+        false,
+        |vm, host, receiver| segmenter_init(vm, host, receiver, args),
+    )
+}
+
+fn segmenter_init(vm: &mut Vm, host: Host<'_>, receiver: Receiver, args: &[Value]) -> R<Value> {
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
     locale_matcher(vm, host, options)?;
@@ -313,7 +324,8 @@ fn segment_containing(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     if index < 0 || index >= vm.heap.strings.len(input_id) as i64 {
         return Ok(Value::UNDEFINED);
     }
-    for (start, end, word_like) in split_segments(&text, &granularity) {
+    let segments = split_segments(&text, &granularity);
+    for (start, end, word_like) in segments {
         vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
         if index >= start as i64 && index < end as i64 {
             return with_roots(vm, |vm| {

@@ -35,7 +35,7 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     visibility = [
         "//packages/core:__pkg__",
-        "//packages/wind-bench:__pkg__",
+        "//packages/wind/bench:__pkg__",
     ],
     deps = all_crate_deps(normal = True),
 )
@@ -59,7 +59,7 @@ rust_library(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":cargo_env"],
-    visibility = ["//packages/wind-bench:__pkg__"],
+    visibility = ["//packages/wind/bench:__pkg__"],
     deps = all_crate_deps(normal = True),
 )
 
@@ -71,7 +71,6 @@ rust_library(
         "annex-b",
         "intl",
         "temporal",
-        "verify-bytecode",
         "local-unicode-normalize",
         "local-date-parse",
         "local-number-formatters",
@@ -153,6 +152,31 @@ rust_test(
         "local-base64-hex",
         "local-math-cold",
         "local-disposable",
+    ],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
+    edition = "2024",
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
+    name = "wind_test_core_features",
+    size = "medium",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = [
+        "annex-b",
+        "host-delegation",
     ],
     crate_name = "wind",
     crate_root = "src/lib.rs",
@@ -319,6 +343,7 @@ rust_lint_tests(
         "wind_gc_zeal_test",
         "wind_test",
         "wind_test_shipped",
+        "wind_test_core_features",
         "wind_test262",
     ],
 )

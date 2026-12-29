@@ -19,7 +19,6 @@ pub(crate) enum CaptureMode {
         intrinsics: &'static [&'static [&'static str]],
         extras: &'static [PreludeExtra],
     },
-    Existing(&'static str),
 }
 
 /// An argument captured after the global intrinsic paths.
@@ -62,16 +61,8 @@ impl PreludeSpec {
     #[optimize(size)]
     pub(crate) fn capture(&self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
         with_roots(vm, |vm| {
-            let value = match self.capture {
-                CaptureMode::Paths { intrinsics, extras } => {
-                    capture_paths(vm, host, intrinsics, extras)?
-                }
-                CaptureMode::Existing(name) => {
-                    let value = global_value(vm, name);
-                    vm.root_temp(value);
-                    value
-                }
-            };
+            let CaptureMode::Paths { intrinsics, extras } = self.capture;
+            let value = capture_paths(vm, host, intrinsics, extras)?;
             vm.root_temp(value);
             let atom = vm.atoms.intern(self.captured);
             vm.declare_hidden(atom, value);
@@ -132,14 +123,10 @@ impl PreludeSpec {
             vm.root_temp(value);
             args.push(value);
         }
-        let captured = vm
-            .hidden_global_named(self.captured)
-            .unwrap_or(Value::UNDEFINED);
+        let atom = vm.atoms.intern(self.captured);
+        let captured = vm.hidden_global(atom).unwrap_or(Value::UNDEFINED);
         vm.root_temp(captured);
-        match self.capture {
-            CaptureMode::Paths { .. } => push_captured(vm, captured, &mut args)?,
-            CaptureMode::Existing(_) => args.push(captured),
-        }
+        push_captured(vm, captured, &mut args)?;
         Ok(args)
     }
 
@@ -237,8 +224,9 @@ fn resolve_path(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, path: &[&str]) -> R<V
 
 fn global_value(vm: &mut Vm, name: &str) -> Value {
     let atom = vm.atoms.intern(name);
-    vm.global_binding(atom)
-        .map_or(Value::UNDEFINED, |binding| binding.value)
+    vm.hidden_global(atom)
+        .or_else(|| vm.global_binding(atom).map(|binding| binding.value))
+        .unwrap_or(Value::UNDEFINED)
 }
 
 #[optimize(size)]
@@ -246,7 +234,8 @@ fn cached(vm: &Vm, name: &str) -> Option<Value> {
     if name.is_empty() {
         return None;
     }
-    vm.hidden_global_named(name)
+    let atom = vm.atoms.lookup(name)?;
+    vm.hidden_global(atom)
 }
 
 #[optimize(size)]

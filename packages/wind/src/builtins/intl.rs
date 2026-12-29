@@ -4,6 +4,8 @@
 
 //! ECMA-402 `Intl` namespace, locale identifiers, and `Intl.Locale`.
 
+#[cfg(test)]
+mod ctor_rooting_tests;
 mod date_time_format;
 mod formatter;
 #[cfg(test)]
@@ -13,6 +15,8 @@ pub(crate) mod number_format;
 mod parts;
 #[cfg(test)]
 mod reuse_tests;
+#[cfg(test)]
+mod rope_tests;
 #[cfg(test)]
 mod slots_tests;
 mod tables;
@@ -125,6 +129,26 @@ pub(super) fn hidden_value(vm: &Vm, id: ObjectId, slot: &str) -> Option<Value> {
     if legacy { return Ok(Receiver::New(proto)) }
     Err(err(ErrorKind::TypeError, "constructor requires new"))
 }
+#[rustfmt::skip] pub(super) fn with_proto<T>(vm: &mut Vm, host: Host<'_>, this: Value, func: NativeFnPtr, ctor: &str, body: impl FnOnce(&mut Vm, Host<'_>, ObjectId) -> R<T>) -> R<T> {
+    with_roots(vm, |vm| {
+        let proto = proto_for_call(vm, &mut *host, this, func, ctor)?;
+        vm.root_temp(Value::from_object(proto));
+        body(vm, host, proto)
+    })
+}
+/// Runs a constructor body with the receiver's prototype or target rooted, so page code it
+/// runs cannot free the object the instance is built on.
+#[rustfmt::skip] pub(super) fn with_receiver<T>(vm: &mut Vm, host: Host<'_>, this: Value, func: NativeFnPtr, ctor: &str, legacy: bool, body: impl FnOnce(&mut Vm, Host<'_>, Receiver) -> R<T>) -> R<T> {
+    with_roots(vm, |vm| {
+        let receiver = receiver_for_call(vm, &mut *host, this, func, ctor, legacy)?;
+        match &receiver {
+            Receiver::New(proto) => vm.root_temp(Value::from_object(*proto)),
+            Receiver::Existing(value) => vm.root_temp(*value),
+            Receiver::Legacy { target, proto } => { vm.root_temp(*target); vm.root_temp(Value::from_object(*proto)); }
+        }
+        body(vm, host, receiver)
+    })
+}
 #[rustfmt::skip] fn init_intl_instance(vm: &mut Vm, value: Value, brand: i32, state: &str) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(value);
@@ -144,7 +168,8 @@ pub(super) fn hidden_value(vm: &Vm, id: ObjectId, slot: &str) -> Option<Value> {
     vm.declare_hidden(atom, Value::from_symbol(symbol)); Ok(symbol)
 }
 #[rustfmt::skip] fn legacy_fallback_symbol(vm: &Vm) -> Option<SymbolId> {
-    vm.hidden_global_named(FALLBACK_SYMBOL_KEY).and_then(Value::as_symbol)
+    let atom = vm.atoms.lookup(FALLBACK_SYMBOL_KEY)?;
+    vm.hidden_global(atom).and_then(Value::as_symbol)
 }
 #[rustfmt::skip] pub(super) fn finish_instance(vm: &mut Vm, receiver: Receiver, brand: i32, state: &str) -> R<Value> {
     match receiver {
@@ -856,9 +881,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
 
 #[rustfmt::skip] fn locale_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if !is_construct_call(vm, this, locale_ctor) { return Err(err(ErrorKind::TypeError, "Intl.Locale requires new")) }
-    let proto = proto_for_call(vm, host, this, locale_ctor, "Locale")?;
-    with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(proto));
+    with_proto(vm, host, this, locale_ctor, "Locale", |vm, host, proto| {
         let tag_value = arg(args, 0);
         let raw = if let Some(tag) = locale_object_tag(vm, tag_value) { tag }
             else if tag_value.is_string() || tag_value.is_object() { to_text(vm, host, tag_value)? }
@@ -1138,7 +1161,7 @@ const OPTION_KEYS: &[&str] = &[
 #[rustfmt::skip] fn date_to_locale_time_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "time") }
 #[rustfmt::skip] fn intrinsic_intl_ctor(vm: &mut Vm, hidden: &str) -> Option<Value> {
     let atom = vm.atoms.intern(hidden);
-    vm.global_binding(atom).map(|binding| binding.value)
+    vm.hidden_global(atom)
 }
 #[rustfmt::skip] fn install_locale_string_overrides(vm: &mut Vm) {
     if let Some(date) = get_global_value(vm, "Date") && let Some(proto) = get_prop(vm, &mut crate::DefaultHost, date, "prototype").ok().and_then(Value::as_object) {
@@ -1186,7 +1209,7 @@ const OPTION_KEYS: &[&str] = &[
     ] {
         if let Ok(ctor) = get_prop(vm, &mut crate::DefaultHost, intl, name) {
             let atom = vm.atoms.intern(hidden);
-            vm.declare_global(atom, ctor, true);
+            vm.declare_hidden(atom, ctor);
         }
     }
     let atom = vm.atoms.intern("Intl"); vm.declare_global(atom, intl, true);

@@ -62,6 +62,9 @@ fn size_exact(count: usize) -> Option<usize> {
 
 impl OverflowId {
     fn at(granule: u32, size: usize) -> Option<Self> {
+        if granule == 0 || granule >= (1 << 28) || size >= 16 {
+            return None;
+        }
         Self::from_raw((granule << 4) | size as u32)
     }
 
