@@ -15,6 +15,8 @@ const SECRET0: u64 = 0x2d35_8dcc_aa6c_78a5;
 const SECRET1: u64 = 0x8bb8_4b93_962e_acc9;
 const SECRET2: u64 = 0x4b33_a62e_d433_d4a3;
 const ODD_HALVES: u64 = 0x0000_0001_0000_0001;
+const MIX32_MUL: u32 = 0x85eb_ca6b;
+pub(crate) const STRING_HASH_DOMAIN: u64 = 0xa5a5_5a5a_3c6e_f372;
 
 static SEED: AtomicU64 = AtomicU64::new(0);
 static SEED_SOURCE: OnceLock<fn() -> u64> = OnceLock::new();
@@ -117,15 +119,53 @@ pub(crate) const fn hash_u64(seed: u64, value: u64) -> u64 {
     mum(mum(value ^ k0, k1) ^ SECRET2, k0 | ODD_HALVES)
 }
 
-/// Single-fold keyed 32-bit hash for integer, object-id, and pre-hashed keys.
+/// Derives the `(k0, k1)` pair consumed by `hash_u32_keyed` for a domain-separated seed.
+/// Odd-half masking keeps both 32-bit halves of `k1` coprime to power-of-two tables.
+#[inline(always)]
+pub(crate) const fn u32_keys(seed: u64) -> (u64, u64) {
+    (seed ^ SECRET0, seed.wrapping_add(SECRET1) | ODD_HALVES)
+}
+
+/// Pre-keyed multiply-shift hash with an invertible 32-bit finalizer for bulk loops.
+/// Breaks linear-stride progressions while using one 64-bit and one 32-bit multiply.
+#[inline(always)]
+pub(crate) const fn hash_u32_keyed(k0: u64, k1: u64, value: u32) -> u32 {
+    let mixed = ((value as u64) ^ k0).wrapping_mul(k1);
+    let h = (mixed >> 32) as u32;
+    let h = (h ^ (h >> 16)).wrapping_mul(MIX32_MUL);
+    h ^ (h >> 15)
+}
+
+/// Keyed 32-bit hash for integer, object-id, and pre-hashed keys without pre-seed folding.
+/// Derives domain keys from `seed` and delegates to the same mix used in bulk loops.
 #[inline(always)]
 pub(crate) const fn hash_u32(seed: u64, value: u32) -> u32 {
-    let spread = (value as u64) | ((value.rotate_right(10) as u64) << 32);
-    let mixed = mum(
-        spread ^ seed ^ SECRET0,
-        seed.wrapping_add(SECRET1) | ODD_HALVES,
-    );
-    (mixed ^ (mixed >> 32)) as u32
+    let (k0, k1) = u32_keys(seed);
+    hash_u32_keyed(k0, k1, value)
+}
+
+/// Keyed nonzero hash over up to 12 zero-padded ASCII bytes packed into `(w0, w1, len)`.
+/// Two parallel keyed multiplies and an invertible mix keep all string forms bit-identical.
+#[inline(always)]
+pub(crate) const fn hash_short_words(seed: u64, w0: u64, w1: u32, len: u32) -> u32 {
+    let hi = ((w1 as u64) << 4) | (len as u64);
+    let k0 = seed ^ SECRET0;
+    let k1 = seed.wrapping_add(SECRET1) | ODD_HALVES;
+    let k2 = (seed.rotate_left(23) ^ SECRET2) | ODD_HALVES;
+    let a = (w0 ^ k0).wrapping_mul(k1);
+    let b = (hi ^ k0).wrapping_mul(k2);
+    let f = (a ^ (a >> 32) ^ b ^ (b >> 32)) as u32;
+    let h = (f ^ (f >> 16)).wrapping_mul(MIX32_MUL);
+    let out = h ^ (h >> 15);
+    if out == 0 { 1 } else { out }
+}
+
+/// Folds a 64-bit keyed text hash into a nonzero 32-bit slot so `0` stays the unset sentinel.
+/// Shared by flat, wide, and streaming string paths so every form produces the same hash.
+#[inline(always)]
+pub(crate) const fn fold_u64_nonzero(hash: u64) -> u32 {
+    let folded = (hash ^ (hash >> 32)) as u32;
+    if folded == 0 { 1 } else { folded }
 }
 
 #[inline(always)]

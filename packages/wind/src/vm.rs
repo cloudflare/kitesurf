@@ -525,16 +525,32 @@ impl Vm {
         Self::with_atom_seed(crate::hash::seed())
     }
 
-    /// Re-keys the atom table with the runtime instance hash seed.
+    /// Re-keys the atom and string tables with the runtime instance hash seed.
+    /// Fails loudly if a preinit image populated Map or Set tables under seed 0.
     pub fn rekey(&mut self) {
-        self.atoms.set_seed(crate::hash::seed());
+        let seed = crate::hash::seed();
+        if self.heap.strings.seed() != seed {
+            assert_eq!(
+                self.heap.maps.live_len(),
+                0,
+                "preinit VM cannot rekey with live Map tables"
+            );
+            assert_eq!(
+                self.heap.sets.live_len(),
+                0,
+                "preinit VM cannot rekey with live Set tables"
+            );
+        }
+        self.atoms.set_seed(seed);
+        self.heap.strings.set_seed(seed);
     }
 
-    /// Creates an empty VM with an explicit atom seed (0 during build-time preinit).
+    /// Creates an empty VM with an explicit hash seed (0 during build-time preinit).
+    /// Defers reading runtime entropy until `rekey` runs on the instantiated realm.
     pub(crate) fn with_atom_seed(seed: u64) -> Self {
         Self {
             call_cache: call::CallCache::new(),
-            heap: Heap::new(),
+            heap: Heap::with_seed(seed),
             atoms: AtomTable::with_known_names_with_seed(seed),
             pinned_atoms_end: 0,
             atoms_watermark: 0,

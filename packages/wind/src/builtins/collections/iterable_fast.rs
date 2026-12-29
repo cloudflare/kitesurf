@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use super::weak::{Host, Sink, SYMBOL_ITERATOR, for_each_iterable, is_callable_value};
 use crate::atom::Atom;
-use crate::builtins::collections_ops::hash_parts;
+use crate::builtins::collections_ops::{hash_i32_keyed, hash_parts_with_seed, i32_hash_keys};
 use crate::builtins::{R, err, make_array_owned};
 use crate::error::ErrorKind;
 use crate::heap::{DenseView, ElementsKind, ObjectKind};
@@ -170,17 +170,61 @@ pub(super) fn fill_set(
     let Some(set_id) = set.as_object() else {
         return Ok(());
     };
-    if iterable
-        .as_object()
-        .is_some_and(|arr| insert_dense_array_into_set(vm, set_id, arr))
-    {
-        return Ok(());
+    if let Some(source) = iterable.as_object() {
+        if crate::vm::is_plain_set(vm, source) && clone_plain_table::<Value>(vm, set_id, source) {
+            return Ok(());
+        }
+        if insert_dense_array_into_set(vm, set_id, source) {
+            return Ok(());
+        }
     }
     for_each_iterable(vm, host, iterable, |vm, _host, value| {
         let payload = vm.heap.header(set_id).payload as u32;
         super::keyed::set_add_obj(vm, set_id, payload, value);
         Ok(())
     })
+}
+
+fn insert_dense_i32_into_empty_set(
+    table: &mut crate::heap::OrderedTable<Value>,
+    items: &[i32],
+    seed: u64,
+) {
+    let (k0, k1) = i32_hash_keys(seed);
+    for &item in items {
+        let key = Value::from_i32(item);
+        let hash = hash_i32_keyed(k0, k1, item);
+        let bits = key.to_bits();
+        if let Err(empty_bucket) = table.probe_or_empty(hash, |stored| stored.to_bits() == bits)
+            && table.try_push_indexed_at(key, hash, empty_bucket).is_none()
+        {
+            table.push_indexed_grow(key, hash, empty_bucket);
+        }
+    }
+}
+
+fn insert_dense_values_into_set(
+    table: &mut crate::heap::OrderedTable<Value>,
+    items: &[Value],
+    seed: u64,
+    strings: &mut crate::string::StringArena,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
+) -> bool {
+    let mut wrote_gc = false;
+    if table.is_indexed() {
+        for &item in items {
+            let entry = super::keyed::canonical_key(item);
+            let write = super::keyed::store_indexed_with_seed(table, entry, seed, strings, bigints);
+            wrote_gc |= write.is_some();
+        }
+        return wrote_gc;
+    }
+    for &item in items {
+        let entry = super::keyed::canonical_key(item);
+        let write = super::keyed::store_in_table(table, entry, strings, bigints);
+        wrote_gc |= write.is_some();
+    }
+    wrote_gc
 }
 
 fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) -> bool {
@@ -221,35 +265,39 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
     };
     let added = kind.len() as usize;
     table.reserve(added);
-    // A table scans its entries until it holds this many, so a bulk insert indexes it first.
+    let seed = strings.seed();
     if !table.is_indexed() && table.len() + added > EAGER_INDEX {
-        table.build_index(|stored| hash_parts(stored, strings, bigints));
+        if table.is_empty() {
+            table.init_empty_index(added);
+        } else {
+            table.build_index(|stored| hash_parts_with_seed(seed, stored, strings, bigints));
+        }
     }
     let mut wrote_gc = false;
-    let mut store = |value: Value, table: &mut crate::heap::OrderedTable<Value>| {
-        let write = super::keyed::store_in_table(
-            table,
-            super::keyed::canonical_key(value),
-            strings,
-            bigints,
-        );
-        wrote_gc |= write.is_some();
-    };
     match kind.as_dense() {
+        Some(DenseView::I32(items)) if table.is_empty() && table.is_indexed() => {
+            insert_dense_i32_into_empty_set(&mut table, items, seed);
+        }
         Some(DenseView::I32(items)) => {
             for &item in items {
-                store(Value::from_i32(item), &mut table);
+                let write = super::keyed::store_in_table(
+                    &mut table,
+                    Value::from_i32(item),
+                    strings,
+                    bigints,
+                );
+                wrote_gc |= write.is_some();
             }
         }
         Some(DenseView::F64(items)) => {
             for &item in items {
-                store(Value::from_f64(item), &mut table);
+                let entry = super::keyed::canonical_key(Value::from_f64(item));
+                let write = super::keyed::store_in_table(&mut table, entry, strings, bigints);
+                wrote_gc |= write.is_some();
             }
         }
         Some(DenseView::Values(items)) => {
-            for &item in items {
-                store(item, &mut table);
-            }
+            wrote_gc = insert_dense_values_into_set(&mut table, items, seed, strings, bigints);
         }
         Some(DenseView::Empty) | None => {}
     }
@@ -257,6 +305,37 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
     if wrote_gc {
         sets.note_write(payload);
     }
+    true
+}
+
+/// Clones a plain `Map` or `Set` backing table directly into an unallocated `target_id`.
+/// Reuses existing bucket hashes without re-hashing while keeping target write barriers intact.
+fn clone_plain_table<E: crate::heap::Entry>(
+    vm: &mut Vm,
+    target_id: ObjectId,
+    source: ObjectId,
+) -> bool {
+    if vm.heap.header(target_id).payload != 0 {
+        return false;
+    }
+    let source_payload = vm.heap.header(source).payload as u32;
+    if source_payload == 0 {
+        return true;
+    }
+    let Some(cloned) = E::arena(&vm.heap)
+        .get_raw(source_payload)
+        .map(crate::heap::OrderedTable::clone_fresh)
+    else {
+        return true;
+    };
+    if cloned.is_empty() {
+        return true;
+    }
+    let raw = E::arena_mut(&mut vm.heap).alloc_raw(cloned);
+    let mut header = vm.heap.header(target_id);
+    header.payload = u64::from(raw);
+    vm.heap.set_header(target_id, &header);
+    vm.heap.notice_buffers();
     true
 }
 
@@ -294,15 +373,17 @@ const EAGER_INDEX: usize = 8;
 /// iterator. Returns `false` for anything else, leaving the map as it was.
 fn copy_plain_source_into_map(vm: &mut Vm, map_id: ObjectId, source: ObjectId) -> bool {
     if crate::vm::is_plain_map(vm, source) {
+        if clone_plain_table::<(Value, Value)>(vm, map_id, source) {
+            return true;
+        }
         let payload = vm.heap.header(source).payload as u32;
         let mut pairs: SmallVec<[(Value, Value); 16]> = SmallVec::new();
         if let Some(table) = vm.heap.maps.get_raw(payload) {
             pairs.reserve(table.len());
             for &(key, value) in table.entries() {
-                if key.is_empty() {
-                    continue;
+                if !key.is_empty() {
+                    pairs.push((key, value));
                 }
-                pairs.push((key, value));
             }
         }
         insert_pairs(vm, map_id, &pairs);
@@ -348,14 +429,28 @@ fn insert_pairs(vm: &mut Vm, map_id: ObjectId, pairs: &[(Value, Value)]) {
         return;
     };
     table.reserve(pairs.len());
+    let seed = strings.seed();
     if !table.is_indexed() && table.len() + pairs.len() > EAGER_INDEX {
-        table.build_index(|stored| hash_parts(stored, strings, bigints));
+        if table.is_empty() {
+            table.init_empty_index(pairs.len());
+        } else {
+            table.build_index(|stored| hash_parts_with_seed(seed, stored, strings, bigints));
+        }
     }
     let mut wrote_gc = false;
-    for &(key, value) in pairs {
-        let entry = (super::keyed::canonical_key(key), value);
-        let write = super::keyed::store_in_table(&mut table, entry, strings, bigints);
-        wrote_gc |= write.is_some();
+    if table.is_indexed() {
+        for &(key, value) in pairs {
+            let entry = (super::keyed::canonical_key(key), value);
+            let write =
+                super::keyed::store_indexed_with_seed(&mut table, entry, seed, strings, bigints);
+            wrote_gc |= write.is_some();
+        }
+    } else {
+        for &(key, value) in pairs {
+            let entry = (super::keyed::canonical_key(key), value);
+            let write = super::keyed::store_in_table(&mut table, entry, strings, bigints);
+            wrote_gc |= write.is_some();
+        }
     }
     drop(table);
     if wrote_gc {

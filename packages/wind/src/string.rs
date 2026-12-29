@@ -91,8 +91,6 @@ pub const STATIC_STRING_COUNT: u32 = 129;
 pub(crate) const BUFFER_PARENT: StringId = StringId(1);
 const STATIC_LAST_ID: u32 = 128;
 pub(crate) const DYNAMIC_ID_OFFSET: u32 = 128;
-const FNV_OFFSET: u32 = 0x811C_9DC5;
-const FNV_PRIME: u32 = 0x0100_0193;
 
 const fn build_static_latin1() -> [u8; 128] {
     let mut table = [0u8; 128];
@@ -120,7 +118,7 @@ enum Piece {
 }
 
 /// String storage owning static ASCII ids and GC-managed dynamic strings.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
     pub(super) compound: crate::heap::bits::BitSet,
@@ -147,9 +145,16 @@ pub struct StringArena {
     pub(crate) unswept: Option<Box<crate::heap::arena::ArenaSweep>>,
     /// Optional per-arena cap on single-string UTF-16 units (`0` means `MAX_STRING_UNITS`).
     max_string_units: u32,
+    pub(super) seed: u64,
     /// Test-only cap on materialized string bytes (`0` means unbounded).
     #[cfg(test)]
     max_total_bytes: usize,
+}
+
+impl Default for StringArena {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -159,9 +164,56 @@ impl crate::heap::arena::BufferBytes for JsStringData {
     }
 }
 impl StringArena {
-    /// Creates an empty string arena.
+    /// Creates an empty string arena keyed by the instance hash seed.
+    /// Preinit snapshots use `with_seed(0)` instead so build-time init never reads the seed.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_seed(crate::hash::seed())
+    }
+
+    /// Creates an empty string arena keyed by `seed` (`0` for build-time preinit snapshots).
+    /// Avoids reading the runtime hash seed until `set_seed` runs during realm re-keying.
+    pub(crate) fn with_seed(seed: u64) -> Self {
+        Self {
+            dynamic: Arena::default(),
+            compound: crate::heap::bits::BitSet::default(),
+            shared: view::SharedSlots::default(),
+            buffers: Vec::new(),
+            buffer_free: Vec::new(),
+            wide: None,
+            view: view::ViewCache::default(),
+            literals: FxHashMap::default(),
+            short_cache: short_cache::ShortCacheSlot::default(),
+            text_places: text_places::TextPlaceSlot::default(),
+            last_indexed_rope: (StringId::EMPTY, 0),
+            tail_unique: (StringId::EMPTY, 0),
+            scratch: Vec::new(),
+            call_limit: 0,
+            unswept: None,
+            max_string_units: 0,
+            seed,
+            #[cfg(test)]
+            max_total_bytes: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Re-keys string hashes and the literal cache after snapshot load with the runtime seed.
+    /// Clears cached string hashes so no pre-rekey hash survives into runtime collections.
+    pub(crate) fn set_seed(&mut self, seed: u64) {
+        if self.seed == seed {
+            return;
+        }
+        self.seed = seed;
+        for raw in 1..self.dynamic.slots_len() {
+            if let Some(data) = self.dynamic.slot_mut(raw) {
+                data.set_hash(0);
+            }
+        }
+        self.literals.clear();
     }
 
     /// Returns total live payload bytes held by dynamic strings.
@@ -903,7 +955,7 @@ impl StringArena {
         })
     }
 
-    fn flat_hash(&self, data: &JsStringData, known: u32) -> Option<(u32, bool)> {
+    fn flat_hash(&self, seed: u64, data: &JsStringData) -> Option<(u32, bool)> {
         let store = matches!(
             data,
             JsStringData::AsciiLong { .. }
@@ -911,28 +963,34 @@ impl StringArena {
                 | JsStringData::Utf16 { .. }
         );
         let hash = match data {
-            JsStringData::AsciiLong { text, .. } => hash_latin1(text.as_bytes()),
-            JsStringData::Latin1 { bytes, .. } => hash_latin1(bytes),
-            JsStringData::Utf16 { units, .. } => hash_units(units),
+            JsStringData::AsciiShort { hi, bytes, .. } => {
+                ascii::hash_short_words(seed, bytes, u32::from(*hi >> 4))
+            }
+            JsStringData::AsciiLong { text, .. } => hash_latin1_seeded(seed, text.as_bytes()),
+            JsStringData::Latin1 { bytes, .. } => hash_latin1_seeded(seed, bytes),
+            JsStringData::Utf16 { units, .. } => hash_units_seeded(seed, units),
             JsStringData::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
-                hash_latin1(self.shared_text(*start).map_or(&[][..], str::as_bytes))
+                hash_latin1_seeded(
+                    seed,
+                    self.shared_text(*start).map_or(&[][..], str::as_bytes),
+                )
             }
             JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
-                hash_latin1(self.buffer_bytes(*start).unwrap_or(&[]))
+                hash_latin1_seeded(seed, self.buffer_bytes(*start).unwrap_or(&[]))
             }
             JsStringData::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
-                self.wide_hash(*start)
+                self.wide_hash_seeded(seed, *start)
             }
-            JsStringData::AsciiShort { .. } => known,
             JsStringData::Slice { .. } | JsStringData::Rope { .. } => return None,
         };
         Some((hash, store))
     }
 
-    /// Streams FNV-1a across leaf chunks without flattening or recursing.
+    /// Streams the keyed hash across leaf chunks without flattening or recursing.
+    /// Agrees bit-for-bit with both short-ASCII and UTF-16 flat string hashes.
     #[cold]
     #[inline(never)]
-    fn stream_hash(&self, id: StringId) -> u32 {
+    pub(super) fn stream_hash_seeded(&self, seed: u64, id: StringId) -> u32 {
         let len = self.len(id);
         if (len as usize) <= SHORT_ASCII {
             let mut buf = [0u8; SHORT_ASCII];
@@ -948,44 +1006,43 @@ impl StringArena {
                 written += 1;
             }
             if all_ascii && written == len as usize {
-                return ascii::hash_short_words(&buf, len);
+                return ascii::hash_short_words(seed, &buf, len);
             }
         }
-        let prime2 = FNV_PRIME.wrapping_mul(FNV_PRIME);
-        let mut hash = FNV_OFFSET;
-        for chunk in self.chunk_iter(id, 0, len) {
-            match chunk {
-                Text::Latin1(bytes) => {
-                    for &byte in bytes {
-                        hash = (hash ^ u32::from(byte)).wrapping_mul(prime2);
-                    }
-                }
-                Text::Utf16(units) => hash = hash_units_step(hash, units.iter().copied()),
-                Text::Wide(wide) => hash = hash_units_step(hash, wide.iter()),
-            }
-        }
-        hash.max(1)
+        let key = seed ^ crate::hash::STRING_HASH_DOMAIN;
+        let mut cursor = ChunkCursor::new(self, id, 0, len);
+        let units = core::iter::from_fn(|| cursor.next_unit());
+        crate::hash::fold_u64_nonzero(crate::hash::hash_u16_iter(key, len as usize, units))
+    }
+
+    #[cfg(test)]
+    fn stream_hash(&self, id: StringId) -> u32 {
+        self.stream_hash_seeded(self.seed, id)
     }
 
     fn hash_flat_cached(&mut self, id: StringId) -> Option<u32> {
+        let seed = self.seed;
         let data = self.get(id)?;
-        let known = data.known_hash_raw();
+        let known = data.known_hash_with_seed(seed);
         if known != 0 {
             return Some(known);
         }
-        let (hash, store) = self.flat_hash(data, known)?;
-        if store && let Some(mut data) = self.get_mut(id) {
-            data.set_hash(hash);
+        let (hash, store) = self.flat_hash(seed, data)?;
+        if store
+            && let Some(raw) = Self::raw(id)
+            && let Some(slot) = self.dynamic.slot_mut(raw)
+        {
+            slot.set_hash(hash);
         }
         Some(hash)
     }
 
     fn hash_of_inner(&mut self, id: StringId, fallible: bool) -> Result<u32, JsError> {
-        if let Some(bytes) = Self::static_latin1(id) {
-            return Ok(hash_latin1(bytes));
+        if !id.is_gc_managed() {
+            return Ok(hash_static_seeded(self.seed, id));
         }
         if self.get(id).is_none() {
-            return Ok(hash_latin1(&[]));
+            return Ok(hash_static_seeded(self.seed, StringId::EMPTY));
         }
         if let Some(hash) = self.hash_flat_cached(id) {
             return Ok(hash);
@@ -999,7 +1056,7 @@ impl StringArena {
             Err(err) if fallible => return Err(err),
             Err(_) => {}
         }
-        Ok(self.stream_hash(id))
+        Ok(self.stream_hash_seeded(self.seed, id))
     }
 
     /// Fallibly flattens and hashes `id`, returning `RangeError` if flattening fails.
@@ -1011,7 +1068,7 @@ impl StringArena {
     /// OOM failure so hashing never recurses or traps.
     pub fn hash_of(&mut self, id: StringId) -> u32 {
         self.hash_of_inner(id, false)
-            .unwrap_or_else(|_| self.stream_hash(id))
+            .unwrap_or_else(|_| self.stream_hash_seeded(self.seed, id))
     }
     #[cfg(test)]
     pub(crate) fn children(&self, id: StringId) -> [Option<StringId>; 2] {
@@ -1104,43 +1161,65 @@ fn static_units(id: StringId) -> Vec<u16> {
     vec![(id.0 - 1) as u16]
 }
 
-/// A Latin-1 unit has a zero high byte, so both multiplications of `hash_units` fold into one.
-/// The two functions must agree, because equal strings can have different representations.
-fn hash_latin1(bytes: &[u8]) -> u32 {
-    if bytes.len() <= SHORT_ASCII && bytes.is_ascii() {
-        let buf = ascii::pack_short(bytes);
-        return ascii::hash_short_words(&buf, bytes.len() as u32);
+#[inline(always)]
+pub(super) fn hash_static_seeded(seed: u64, id: StringId) -> u32 {
+    let key = seed ^ crate::hash::STRING_HASH_DOMAIN;
+    if id == StringId::EMPTY || id.0 > STATIC_LAST_ID {
+        return crate::hash::hash_short_words(key, 0, 0, 0);
     }
-    let mut hash = FNV_OFFSET;
-    for &byte in bytes {
-        hash = (hash ^ u32::from(byte)).wrapping_mul(FNV_PRIME.wrapping_mul(FNV_PRIME));
-    }
-    hash.max(1)
+    crate::hash::hash_short_words(key, u64::from(id.0 - 1), 0, 1)
 }
 
-fn hash_units(units: &[u16]) -> u32 {
+/// Keyed hash over Latin-1 bytes matching `hash_units_seeded` and `hash_short_words`.
+/// Short ASCII slices take the two-word path so every string representation hashes alike.
+pub(super) fn hash_latin1_seeded(seed: u64, bytes: &[u8]) -> u32 {
+    if bytes.len() <= SHORT_ASCII && bytes.is_ascii() {
+        let buf = ascii::pack_short(bytes);
+        return ascii::hash_short_words(seed, &buf, bytes.len() as u32);
+    }
+    let key = seed ^ crate::hash::STRING_HASH_DOMAIN;
+    crate::hash::fold_u64_nonzero(crate::hash::hash_latin1_as_u16s(key, bytes))
+}
+
+/// Keyed hash over UTF-16 code units matching `hash_latin1_seeded` bit-for-bit.
+/// Checks short ASCII first so widened slices still agree with inline `AsciiShort` strings.
+pub(super) fn hash_units_seeded(seed: u64, units: &[u16]) -> u32 {
     if units.len() <= SHORT_ASCII && units.iter().all(|&unit| unit < 0x80) {
         let mut buf = [0u8; SHORT_ASCII];
         for (done, &unit) in units.iter().enumerate() {
             buf[done] = unit as u8;
         }
-        return ascii::hash_short_words(&buf, units.len() as u32);
+        return ascii::hash_short_words(seed, &buf, units.len() as u32);
     }
-    let mut hash = FNV_OFFSET;
-    for unit in units {
-        hash ^= u32::from(*unit & 0xFF);
-        hash = hash.wrapping_mul(FNV_PRIME);
-        hash ^= u32::from(*unit >> 8);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    if hash == 0 { 1 } else { hash }
+    let key = seed ^ crate::hash::STRING_HASH_DOMAIN;
+    crate::hash::fold_u64_nonzero(crate::hash::hash_u16s(key, units))
 }
-fn hash_units_step(mut hash: u32, units: impl Iterator<Item = u16>) -> u32 {
-    for unit in units {
-        hash = (hash ^ u32::from(unit & 0xFF)).wrapping_mul(FNV_PRIME);
-        hash = (hash ^ u32::from(unit >> 8)).wrapping_mul(FNV_PRIME);
+
+/// Keyed hash over a wide slice matching `hash_latin1_seeded` and `hash_units_seeded`.
+/// Handles short all-ASCII views of wide blocks without copying them into a flat string.
+pub(super) fn hash_wide_slice_seeded(seed: u64, wide: WideSlice<'_>) -> u32 {
+    let len = wide.len();
+    if len <= SHORT_ASCII {
+        let mut buf = [0u8; SHORT_ASCII];
+        let mut all_ascii = true;
+        for (idx, unit) in wide.iter().enumerate() {
+            if unit >= 0x80 || idx >= SHORT_ASCII {
+                all_ascii = false;
+                break;
+            }
+            buf[idx] = unit as u8;
+        }
+        if all_ascii {
+            return ascii::hash_short_words(seed, &buf, len as u32);
+        }
     }
-    hash
+    let key = seed ^ crate::hash::STRING_HASH_DOMAIN;
+    crate::hash::fold_u64_nonzero(crate::hash::hash_u16_iter(key, len, wide.iter()))
+}
+
+#[cfg(test)]
+pub(super) fn hash_units(units: &[u16]) -> u32 {
+    hash_units_seeded(crate::hash::seed(), units)
 }
 
 #[cfg(test)]

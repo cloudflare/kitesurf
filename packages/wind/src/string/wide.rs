@@ -431,30 +431,10 @@ impl WideBlocks {
     #[cold]
     #[inline(never)]
     #[optimize(size)]
-    pub(crate) fn hash(&self) -> u32 {
-        let mut hash = super::FNV_OFFSET;
-        let (prime, prime2) = (
-            super::FNV_PRIME,
-            super::FNV_PRIME.wrapping_mul(super::FNV_PRIME),
-        );
-        for chunk in self.slice(0, self.len).chunks() {
-            match chunk {
-                WideChunk::Latin1(bytes) => {
-                    for &byte in bytes {
-                        hash = (hash ^ u32::from(byte)).wrapping_mul(prime2);
-                    }
-                }
-                WideChunk::Utf16(units) => {
-                    for &unit in units {
-                        hash ^= u32::from(unit & 0xFF);
-                        hash = hash.wrapping_mul(prime);
-                        hash ^= u32::from(unit >> 8);
-                        hash = hash.wrapping_mul(prime);
-                    }
-                }
-            }
-        }
-        hash.max(1)
+    pub(crate) fn hash_seeded(&self, seed: u64) -> u32 {
+        let key = seed ^ crate::hash::STRING_HASH_DOMAIN;
+        let units = self.slice(0, self.len).iter();
+        crate::hash::fold_u64_nonzero(crate::hash::hash_u16_iter(key, self.len as usize, units))
     }
 }
 fn chunk_len(chunk: WideChunk<'_>) -> usize {
@@ -891,10 +871,10 @@ impl StringArena {
             wb.slice(start, len).append_to(out);
         }
     }
-    pub(super) fn wide_hash(&self, slot: u32) -> u32 {
+    pub(super) fn wide_hash_seeded(&self, seed: u64, slot: u32) -> u32 {
         match self.wide_blocks(slot) {
-            Some(wb) => wb.hash(),
-            None => super::hash_latin1(&[]),
+            Some(wb) => wb.hash_seeded(seed),
+            None => super::hash_static_seeded(seed, StringId::EMPTY),
         }
     }
 }

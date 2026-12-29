@@ -5,7 +5,9 @@
 //! The strings of the source code. Equal literals share one string, so when a script compares a
 //! property with a constant, equal texts mostly have equal ids and nobody has to read them.
 
-use super::{JsStringData, StringArena, Text, hash_latin1, hash_units};
+use super::{StringArena, Text, hash_latin1_seeded, hash_units_seeded};
+#[cfg(test)]
+use super::hash_units;
 use crate::value::StringId;
 
 /// Longer texts are messages more often than names. Nothing compares those, so hashing them
@@ -19,7 +21,7 @@ impl StringArena {
         if units.len() < 2 || units.len() > LONGEST {
             return self.intern_utf16(units);
         }
-        let hash = hash_units(units);
+        let hash = hash_units_seeded(self.seed, units);
         if let Some(&id) = self.literals.get(&hash)
             && self.has_units(id, units)
         {
@@ -41,7 +43,7 @@ impl StringArena {
         if bytes.len() < 2 || bytes.len() > LONGEST {
             return self.intern_ascii(bytes);
         }
-        let hash = hash_latin1(bytes);
+        let hash = hash_latin1_seeded(self.seed, bytes);
         if let Some(&id) = self.literals.get(&hash)
             && let Some(Text::Latin1(stored)) = self.text(id)
             && stored == bytes
@@ -72,12 +74,13 @@ impl StringArena {
 
     pub(super) fn forget_dead_literals(&mut self) {
         let dynamic = &self.dynamic;
+        let seed = self.seed;
         self.literals.retain(|&hash, &mut id| {
             Self::raw(id).is_some_and(|r| {
                 dynamic.is_clean(r)
                     && dynamic
                         .get_raw(r)
-                        .is_some_and(|d| d.known_hash_raw() == hash)
+                        .is_some_and(|d| d.known_hash_with_seed(seed) == hash)
             })
         });
     }
@@ -85,10 +88,11 @@ impl StringArena {
     /// after a full collection, while the frequent small ones would visit every literal.
     pub(super) fn forget_freed_literals(&mut self) {
         let dynamic = &self.dynamic;
+        let seed = self.seed;
         self.literals.retain(|&hash, &mut id| {
             Self::raw(id)
                 .and_then(|raw| dynamic.get_raw(raw))
-                .is_some_and(|data| data.known_hash_raw() == hash)
+                .is_some_and(|data| data.known_hash_with_seed(seed) == hash)
         });
     }
 
@@ -96,7 +100,8 @@ impl StringArena {
     /// one, because their ids are fixed, so those stand in for it.
     #[inline(always)]
     pub(crate) fn known_hash(&self, id: StringId) -> u32 {
-        self.get(id).map_or(id.0, JsStringData::known_hash_raw)
+        self.get(id)
+            .map_or(id.0, |data| data.known_hash_with_seed(self.seed))
     }
 
     /// Whether two dynamic strings are known to differ without reading them. Names of the same

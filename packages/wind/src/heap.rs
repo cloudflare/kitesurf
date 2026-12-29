@@ -284,8 +284,13 @@ impl Default for Heap {
 }
 
 impl Heap {
-    /// Creates an empty heap with a reserved page zero.
+    /// Creates an empty heap keyed by the runtime hash seed with a reserved page zero.
+    /// Build-time preinit realms use `with_seed(0)` to avoid touching the seed early.
     pub fn new() -> Self {
+        Self::with_seed(crate::hash::seed())
+    }
+
+    pub(crate) fn with_seed(seed: u64) -> Self {
         Self {
             id: clone::next_heap_id(),
             cells: vec![[0u64; 2]; PAGE_GRANULES as usize],
@@ -298,7 +303,7 @@ impl Heap {
             bump_end: [0; SLAB_CLASSES],
             pages: pages::Pages::default(),
             allocs_since_gc: [0; SLAB_CLASSES],
-            strings: StringArena::new(),
+            strings: StringArena::with_seed(seed),
             key_strings: Vec::new(),
             shapes: ShapeTable::new(),
             symbols: Arena::new(),

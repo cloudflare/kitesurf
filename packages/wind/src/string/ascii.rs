@@ -304,10 +304,26 @@ impl JsStringData {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn known_hash_raw(&self) -> u32 {
         match self {
-            Self::AsciiShort { hi, bytes, .. } => hash_short_words(bytes, u32::from(*hi >> 4)),
+            Self::AsciiShort { hi, bytes, .. } => {
+                hash_short_words(crate::hash::seed(), bytes, u32::from(*hi >> 4))
+            }
+            Self::AsciiLong { hash, .. } | Self::Latin1 { hash, .. } | Self::Utf16 { hash, .. } => {
+                *hash
+            }
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn known_hash_with_seed(&self, seed: u64) -> u32 {
+        match self {
+            Self::AsciiShort { hi, bytes, .. } => {
+                hash_short_words(seed, bytes, u32::from(*hi >> 4))
+            }
             Self::AsciiLong { hash, .. } | Self::Latin1 { hash, .. } | Self::Utf16 { hash, .. } => {
                 *hash
             }
@@ -406,15 +422,12 @@ pub(super) fn compare_flat(a: &JsStringData, b: &JsStringData) -> Option<core::c
 }
 
 #[inline(always)]
-pub(super) fn hash_short_words(bytes: &[u8; SHORT], len: u32) -> u32 {
+pub(super) fn hash_short_words(seed: u64, bytes: &[u8; SHORT], len: u32) -> u32 {
     let w0 = u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
     let w1 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let x = (w0 ^ ((u64::from(w1) << 17).wrapping_add(u64::from(len))))
-        .wrapping_mul(0x9E37_79B1_85EB_CA87);
-    let y = (x ^ (x >> 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    ((y >> 32) as u32).max(1)
+    crate::hash::hash_short_words(seed ^ crate::hash::STRING_HASH_DOMAIN, w0, w1, len)
 }
 
 /// Copies the next `N` bytes if there are that many. A copy of unknown length is a bulk operation

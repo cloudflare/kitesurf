@@ -227,6 +227,7 @@ impl StringArena {
             text_places: super::text_places::TextPlaceSlot::empty(),
             call_limit: 0,
             max_string_units: 0,
+            seed: 0,
             #[cfg(test)]
             max_total_bytes: 0,
             buffers: Vec::new(),

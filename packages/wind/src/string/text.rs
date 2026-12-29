@@ -330,11 +330,35 @@ impl StringArena {
         }
     }
 
-    /// Hashes `id` with `seed`, flattening a rope of any length and a short ASCII slice of a
-    /// GC-managed parent once so later lookups do not walk it again. A long slice is hashed in
-    /// place without a copy.
-    #[inline]
-    pub(crate) fn hash_text(&mut self, id: StringId, seed: u64) -> u32 {
+    /// Returns the keyed hash for flat strings in one lookup, or `None` for cold paths.
+    /// Reuses cached hashes when `seed` matches the arena seed so long keys hash once.
+    #[inline(always)]
+    fn hash_text_fast(&self, id: StringId, seed: u64) -> Option<u32> {
+        match self.get(id)? {
+            JsStringData::AsciiShort { hi, bytes, .. } => Some(super::ascii::hash_short_words(
+                seed,
+                bytes,
+                u32::from(*hi >> 4),
+            )),
+            JsStringData::AsciiLong { hash, .. }
+            | JsStringData::Latin1 { hash, .. }
+            | JsStringData::Utf16 { hash, .. }
+                if *hash != 0 && seed == self.seed =>
+            {
+                Some(*hash)
+            }
+            _ => None,
+        }
+    }
+
+    /// Cold path for `hash_text`: flattens ropes and short ASCII slices, caches flat keyed hashes,
+    /// and hashes long slices or un-flattenable ropes in place without copying.
+    #[cold]
+    #[inline(never)]
+    fn hash_text_slow(&mut self, id: StringId, seed: u64) -> u32 {
+        if !id.is_gc_managed() {
+            return super::hash_static_seeded(seed, id);
+        }
         let should_flatten = match self.get(id) {
             Some(JsStringData::Rope { .. }) => true,
             Some(JsStringData::Slice { parent, .. }) => {
@@ -345,20 +369,46 @@ impl StringArena {
         if should_flatten {
             let _ = self.flatten_rope(id);
         }
-        // Fallback for a rope that could not be flattened: hash its pieces in place.
         if matches!(self.get(id), Some(JsStringData::Rope { .. })) {
-            let len = self.len(id);
-            let mut cursor = ChunkCursor::new(self, id, 0, len);
-            let units = core::iter::from_fn(|| cursor.next_unit());
-            let hash = crate::hash::hash_u16_iter(seed, len as usize, units);
-            return (hash ^ (hash >> 32)) as u32;
+            return self.stream_hash_seeded(seed, id);
         }
-        let hash = match self.read(id) {
-            Text::Latin1(bytes) => crate::hash::hash_latin1_as_u16s(seed, bytes),
-            Text::Utf16(units) => crate::hash::hash_u16s(seed, units),
-            Text::Wide(wide) => crate::hash::hash_u16_iter(seed, wide.len(), wide.iter()),
-        };
-        (hash ^ (hash >> 32)) as u32
+        if let Some(data) = self.get(id) {
+            if let JsStringData::AsciiShort { hi, bytes, .. } = data {
+                return super::ascii::hash_short_words(seed, bytes, u32::from(*hi >> 4));
+            }
+            if seed == self.seed && data.stored_hash() != 0 {
+                return data.stored_hash();
+            }
+            if let Some((hash, store)) = self.flat_hash(seed, data) {
+                if store
+                    && seed == self.seed
+                    && let Some(raw) = Self::raw(id)
+                    && let Some(slot) = self.dynamic.slot_mut(raw)
+                {
+                    slot.set_hash(hash);
+                }
+                return hash;
+            }
+        }
+        if self.needs_flatten(id) {
+            let _ = self.flatten_rope(id);
+        }
+        match self.text(id) {
+            Some(Text::Latin1(bytes)) => super::hash_latin1_seeded(seed, bytes),
+            Some(Text::Utf16(units)) => super::hash_units_seeded(seed, units),
+            Some(Text::Wide(wide)) => super::hash_wide_slice_seeded(seed, wide),
+            None => self.stream_hash_seeded(seed, id),
+        }
+    }
+
+    /// Hashes `id` with `seed`, taking the inline flat path and spilling cold forms out of line.
+    /// Keeping `ChunkCursor` in `stream_hash_seeded` keeps hot collection lookups stack-free.
+    #[inline(always)]
+    pub(crate) fn hash_text(&mut self, id: StringId, seed: u64) -> u32 {
+        match self.hash_text_fast(id, seed) {
+            Some(hash) => hash,
+            None => self.hash_text_slow(id, seed),
+        }
     }
 
     /// The characters of any string. Only a rope has to be put together for that, so a slice

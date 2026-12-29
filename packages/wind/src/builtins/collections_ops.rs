@@ -7,13 +7,12 @@
 
 use core::hash::{Hash, Hasher};
 
-use crate::hash::{SeededHasher, hash_u32, hash_u64, seed};
+use crate::hash::{SeededHasher, hash_u32, hash_u32_keyed, hash_u64, u32_keys};
 use crate::heap::Heap;
 use crate::value::{BigIntId, CANON_NAN, Value};
 
 const DOMAIN_INT: u64 = 0x1656_67b1_9e37_79f9;
 const DOMAIN_OBJ: u64 = 0x5555_5555_a5a5_a5a5;
-const DOMAIN_STR: u64 = 0xa5a5_5a5a_3c6e_f372;
 const DOMAIN_NUMBER: u64 = 0x243f_6a88_85a3_08d3;
 const DOMAIN_BIGINT: u64 = 0x1319_8a2e_0370_7344;
 const DOMAIN_RAW: u64 = 0xa409_3822_299f_31d0;
@@ -34,11 +33,11 @@ pub(crate) fn hash_parts(
     strings: &mut crate::string::StringArena,
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> u32 {
-    hash_parts_with_seed(seed(), value, strings, bigints)
+    hash_parts_with_seed(strings.seed(), value, strings, bigints)
 }
 
 #[inline(always)]
-fn hash_parts_with_seed(
+pub(crate) fn hash_parts_with_seed(
     seed: u64,
     value: Value,
     strings: &mut crate::string::StringArena,
@@ -50,19 +49,33 @@ fn hash_parts_with_seed(
     if value.is_object() {
         return hash_u32(seed ^ DOMAIN_OBJ, value.to_bits() as u32);
     }
-    hash_parts_slow(seed, value, strings, bigints)
+    if let Some(id) = value.as_string() {
+        return strings.hash_text(id, seed);
+    }
+    hash_parts_slow(seed, value, bigints)
 }
 
+/// Derives `(k0, k1)` once for bulk `i32` set fills using the integer hash domain.
+/// Guarantees bulk integer hashes stay identical to `hash_parts_with_seed`.
+#[inline(always)]
+pub(crate) const fn i32_hash_keys(seed: u64) -> (u64, u64) {
+    u32_keys(seed ^ DOMAIN_INT)
+}
+
+/// Hashes an `i32` with pre-derived domain keys from `i32_hash_keys`.
+/// Matches `hash_parts_with_seed` bit-for-bit without re-deriving keys per item.
+#[inline(always)]
+pub(crate) const fn hash_i32_keyed(k0: u64, k1: u64, item: i32) -> u32 {
+    hash_u32_keyed(k0, k1, (item as u32).wrapping_add(1))
+}
+
+#[cold]
 #[inline(never)]
 fn hash_parts_slow(
     seed: u64,
     value: Value,
-    strings: &mut crate::string::StringArena,
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> u32 {
-    if let Some(id) = value.as_string() {
-        return strings.hash_text(id, seed ^ DOMAIN_STR);
-    }
     if value.is_f64() {
         let number = value.as_f64_unchecked();
         let int = number as i32;

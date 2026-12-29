@@ -5,7 +5,7 @@
 //! Keyed access to the `Map` and `Set` tables of a heap, by the payload index of their object.
 //! `(Value, Value)` entries select a `Map` and `Value` entries a `Set`.
 
-use crate::builtins::collections_ops::{hash_parts, same_value_zero_parts};
+use crate::builtins::collections_ops::{hash_parts, hash_parts_with_seed, same_value_zero_parts};
 use crate::heap::arena::BufferBytes;
 use crate::heap::{Arena, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
 use crate::shape::DictObject;
@@ -31,6 +31,34 @@ fn locate_in<E: Entry>(
     (at, Some(hash))
 }
 
+/// Inserts `entry` into an already-indexed table using a caller-loaded hash seed.
+/// Avoids repeating `is_indexed` checks and seed loads across bulk constructor loops.
+#[inline(always)]
+pub(super) fn store_indexed_with_seed<E: Entry>(
+    table: &mut OrderedTable<E>,
+    entry: E,
+    seed: u64,
+    strings: &mut StringArena,
+    bigints: &Arena<crate::bigint::BigInt>,
+) -> Option<usize> {
+    let key = entry.key();
+    let hash = hash_parts_with_seed(seed, key, strings, bigints);
+    match table.probe_or_empty(hash, |stored| {
+        same_value_zero_parts(stored, key, strings, bigints)
+    }) {
+        Ok(at) => {
+            table.update(at, entry);
+            entry.update_writes_gc_ref().then_some(at)
+        }
+        Err(empty_bucket) => {
+            let end = table
+                .try_push_indexed_at(entry, hash, empty_bucket)
+                .unwrap_or_else(|| table.push_indexed_grow(entry, hash, empty_bucket));
+            entry.has_gc_ref().then_some(end)
+        }
+    }
+}
+
 /// Inserts or updates `entry` inside an already-borrowed table without re-indexing the arena.
 /// Returns the entry slot only when a GC-managed reference was written there.
 #[inline]
@@ -40,31 +68,19 @@ pub(super) fn store_in_table<E: Entry>(
     strings: &mut StringArena,
     bigints: &Arena<crate::bigint::BigInt>,
 ) -> Option<usize> {
-    let key = entry.key();
     if table.is_indexed() {
-        let hash = hash_parts(key, strings, bigints);
-        return match table.probe_or_empty(hash, |stored| {
-            same_value_zero_parts(stored, key, strings, bigints)
-        }) {
-            Ok(at) => {
-                table.update(at, entry);
-                entry.update_writes_gc_ref().then_some(at)
-            }
-            Err(empty_bucket) => {
-                let end = table
-                    .try_push_indexed_at(entry, hash, empty_bucket)
-                    .unwrap_or_else(|| table.push_indexed_grow(entry, hash, empty_bucket));
-                entry.has_gc_ref().then_some(end)
-            }
-        };
+        let seed = strings.seed();
+        return store_indexed_with_seed(table, entry, seed, strings, bigints);
     }
+    let key = entry.key();
     if let Some(at) = table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints)) {
         table.update(at, entry);
         return entry.update_writes_gc_ref().then_some(at);
     }
     let hash = if table.needs_index() {
-        table.build_index(|stored| hash_parts(stored, strings, bigints));
-        Some(hash_parts(key, strings, bigints))
+        let seed = strings.seed();
+        table.build_index(|stored| hash_parts_with_seed(seed, stored, strings, bigints));
+        Some(hash_parts_with_seed(seed, key, strings, bigints))
     } else {
         None
     };
@@ -202,8 +218,9 @@ fn store_small_grow<E: Entry>(
     let write_at = arena.mutate_bytes(payload, |table| {
         let before = table.buffer_bytes();
         let hash = if table.needs_index() {
-            table.build_index(|stored| hash_parts(stored, strings, bigints));
-            Some(hash_parts(entry.key(), strings, bigints))
+            let seed = strings.seed();
+            table.build_index(|stored| hash_parts_with_seed(seed, stored, strings, bigints));
+            Some(hash_parts_with_seed(seed, entry.key(), strings, bigints))
         } else {
             None
         };

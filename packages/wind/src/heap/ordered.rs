@@ -16,6 +16,12 @@ pub(crate) const SCAN_LIMIT: usize = 4;
 pub(crate) type MapData = OrderedTable<(Value, Value)>;
 pub(crate) type SetData = OrderedTable<Value>;
 
+pub(crate) type SplitMut<'a, E> = (
+    &'a mut Arena<OrderedTable<E>>,
+    &'a mut crate::string::StringArena,
+    &'a Arena<crate::bigint::BigInt>,
+);
+
 pub(crate) trait Entry: Copy + Default {
     const HOLE: Self;
     fn key(self) -> Value;
@@ -24,85 +30,53 @@ pub(crate) trait Entry: Copy + Default {
     fn update_writes_gc_ref(self) -> bool;
     fn arena(heap: &Heap) -> &Arena<OrderedTable<Self>>;
     fn arena_mut(heap: &mut Heap) -> &mut Arena<OrderedTable<Self>>;
-    fn split_mut(
-        heap: &mut Heap,
-    ) -> (
-        &mut Arena<OrderedTable<Self>>,
-        &mut crate::string::StringArena,
-        &Arena<crate::bigint::BigInt>,
-    );
+    fn split_mut(heap: &mut Heap) -> SplitMut<'_, Self>;
 }
 
 impl Entry for (Value, Value) {
     const HOLE: Self = (Value::EMPTY, Value::EMPTY);
-
     fn key(self) -> Value {
         self.0
     }
-
     fn update(&mut self, newer: Self) {
         self.1 = newer.1;
     }
-
     fn has_gc_ref(self) -> bool {
         self.0.is_gc_managed() || self.1.is_gc_managed()
     }
-
     fn update_writes_gc_ref(self) -> bool {
         self.1.is_gc_managed()
     }
-
     fn arena(heap: &Heap) -> &Arena<MapData> {
         &heap.maps
     }
-
     fn arena_mut(heap: &mut Heap) -> &mut Arena<MapData> {
         &mut heap.maps
     }
-
-    fn split_mut(
-        heap: &mut Heap,
-    ) -> (
-        &mut Arena<OrderedTable<Self>>,
-        &mut crate::string::StringArena,
-        &Arena<crate::bigint::BigInt>,
-    ) {
+    fn split_mut(heap: &mut Heap) -> SplitMut<'_, Self> {
         (&mut heap.maps, &mut heap.strings, &heap.bigints)
     }
 }
 
 impl Entry for Value {
     const HOLE: Self = Value::EMPTY;
-
     fn key(self) -> Value {
         self
     }
-
     fn update(&mut self, _newer: Self) {}
-
     fn has_gc_ref(self) -> bool {
         self.is_gc_managed()
     }
-
     fn update_writes_gc_ref(self) -> bool {
         false
     }
-
     fn arena(heap: &Heap) -> &Arena<SetData> {
         &heap.sets
     }
-
     fn arena_mut(heap: &mut Heap) -> &mut Arena<SetData> {
         &mut heap.sets
     }
-
-    fn split_mut(
-        heap: &mut Heap,
-    ) -> (
-        &mut Arena<OrderedTable<Self>>,
-        &mut crate::string::StringArena,
-        &Arena<crate::bigint::BigInt>,
-    ) {
+    fn split_mut(heap: &mut Heap) -> SplitMut<'_, Self> {
         (&mut heap.sets, &mut heap.strings, &heap.bigints)
     }
 }
@@ -298,6 +272,32 @@ impl<E: Entry> OrderedTable<E> {
             }
         }
         self.buckets = buckets;
+    }
+
+    #[inline]
+    pub(crate) fn init_empty_index(&mut self, expected: usize) {
+        let cap = (expected.min(48) * 4)
+            .div_ceil(3)
+            .next_power_of_two()
+            .max(MIN_BUCKETS);
+        self.buckets = vec![Slot::EMPTY; cap].into_boxed_slice();
+    }
+
+    pub(crate) fn clone_fresh(&self) -> Self {
+        if self.live == 0 {
+            return Self::default();
+        }
+        let mut copy = Self {
+            entries: self.entries.clone(),
+            buckets: self.buckets.clone(),
+            live: self.live,
+            first: self.first & FIRST_MASK,
+            iter: None,
+        };
+        if copy.entries.len() != copy.live as usize {
+            copy.compact();
+        }
+        copy
     }
 
     #[inline]
