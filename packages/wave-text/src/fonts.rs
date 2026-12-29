@@ -327,13 +327,6 @@ struct FamilyAlias {
     target: String,
 }
 
-/// One generation step: a named face registration, or `None` for any other change.
-#[derive(Clone, Debug)]
-struct GenerationChange {
-    generation: u32,
-    family: Option<String>,
-}
-
 /// Registry of loaded font faces with family and generic fallback resolution. A clone shares
 /// the font bytes and keeps every id, but later registrations in either stay their own.
 #[derive(Clone, Debug, Default)]
@@ -347,7 +340,6 @@ pub struct FontRegistry {
     /// Faces with `active` set, kept in step with `fonts`.
     active_count: usize,
     generation: u32,
-    generation_changes: Vec<GenerationChange>,
     memo: SharedMemo,
 }
 
@@ -444,10 +436,6 @@ impl FontRegistry {
         u32::try_from(end).map_err(|_| FontError::TooManyFonts)?;
 
         let generation = self.generation.wrapping_add(1);
-        let named_family = desc.family.as_deref().and_then(|name| {
-            let lower = name.to_ascii_lowercase();
-            (!self.family_is_implicit(&lower)).then_some(lower)
-        });
         let unicode_ranges: Arc<[(u32, u32)]> = desc
             .unicode_ranges
             .iter()
@@ -549,42 +537,12 @@ impl FontRegistry {
         self.active_count += new_fonts.len();
         self.fonts.extend(new_fonts);
         self.generation = generation;
-        self.note_generation_change(named_family);
         Ok(ids)
-    }
-
-    fn family_is_implicit(&self, family_lower: &str) -> bool {
-        let matches = |name: &String| name.eq_ignore_ascii_case(family_lower);
-        self.generic_families.iter().flatten().any(matches)
-            || self.fallback_families.iter().any(matches)
-            || self.family_aliases.iter().any(|alias| {
-                alias.alias_lower == family_lower || alias.target.eq_ignore_ascii_case(family_lower)
-            })
-            || self
-                .script_fallbacks
-                .iter()
-                .any(|(_, families)| families.iter().any(matches))
-            || self
-                .language_fallbacks
-                .iter()
-                .any(|(_, _, families)| families.iter().any(matches))
-    }
-
-    fn note_generation_change(&mut self, family: Option<String>) {
-        self.generation_changes.push(GenerationChange {
-            generation: self.generation,
-            family,
-        });
-    }
-
-    fn bump_generation_other(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.note_generation_change(None);
     }
 
     pub fn set_generic_family(&mut self, generic: GenericFamily, family_name: &str) {
         self.generic_families[generic as usize] = Some(family_name.to_ascii_lowercase());
-        self.bump_generation_other();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Map an alias family name to a registered family name.
@@ -604,7 +562,7 @@ impl FontRegistry {
                 target: target.to_owned(),
             });
         }
-        self.bump_generation_other();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Append a family consulted after explicit and generic families.
@@ -617,7 +575,7 @@ impl FontRegistry {
             return;
         }
         self.fallback_families.push(family.to_owned());
-        self.bump_generation_other();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Replace the ordered fallback chain consulted after explicit and generic families.
@@ -633,7 +591,7 @@ impl FontRegistry {
                 self.fallback_families.push((*family).to_owned());
             }
         }
-        self.bump_generation_other();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Set fallback families for one Unicode script.
@@ -649,7 +607,7 @@ impl FontRegistry {
         } else {
             self.script_fallbacks.push((script_lower, values));
         }
-        self.bump_generation_other();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Set language-specific fallback families for one Unicode script.
@@ -674,7 +632,7 @@ impl FontRegistry {
             self.language_fallbacks
                 .push((script_lower, language_lower, values));
         }
-        self.bump_generation_other();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Replace a registered face's font bytes while keeping its id and family. Faces given the
@@ -698,7 +656,6 @@ impl FontRegistry {
         face.has_variable_wght = has_variable_wght;
         face.has_trusted_box = false;
         self.generation = generation;
-        self.note_generation_change(None);
         true
     }
 
@@ -1270,40 +1227,8 @@ impl FontRegistry {
 
     /// Mark the registry as changed without altering any family, so documents restyle.
     pub fn bump_generation(&mut self) {
-        self.bump_generation_other();
+        self.generation = self.generation.wrapping_add(1);
     }
-
-    /// The lowercased families that gained faces since `from`, or `None` when any other change
-    /// happened. An empty list means no generation change.
-    pub fn named_families_since(&self, from: u32) -> Option<Vec<String>> {
-        let total = self.generation.wrapping_sub(from);
-        if total > u32::MAX / 2 {
-            return None;
-        }
-        if total == 0 {
-            return Some(Vec::new());
-        }
-        let mut families: Vec<String> = Vec::new();
-        for change in &self.generation_changes {
-            let delta = change.generation.wrapping_sub(from);
-            if delta == 0 || delta > total {
-                continue;
-            }
-            let Some(family) = &change.family else {
-                return None;
-            };
-            if !families.iter().any(|known| known == family) {
-                families.push(family.clone());
-            }
-        }
-        Some(families)
-    }
-
-    /// The lowercased family of a registered face.
-    pub fn font_family(&self, id: FontId) -> Option<&str> {
-        self.active_font(id).map(|font| font.family_lower.as_str())
-    }
-
     pub fn len(&self) -> usize {
         self.active_count
     }
