@@ -621,21 +621,15 @@ fn inline_side(trimmed: &str) -> Option<bool> {
     }
 }
 
-/// Logical start maps to left in LTR and right in RTL; end is the opposite.
-fn inline_left(start: bool, direction: Direction) -> bool {
-    start != (direction == Direction::Rtl)
-}
-
 #[inline(never)]
-pub(super) fn parse_float(v: &str, direction: Direction) -> Option<FloatSide> {
+pub(super) fn parse_float(v: &str) -> Option<FloatSide> {
     let trimmed = v.trim_ascii();
     if let Some(start) = inline_side(trimmed) {
-        let side = if inline_left(start, direction) {
-            FloatSide::Left
+        return Some(if start {
+            FloatSide::InlineStart
         } else {
-            FloatSide::Right
-        };
-        return Some(side);
+            FloatSide::InlineEnd
+        });
     }
     parse_float_physical(trimmed)
 }
