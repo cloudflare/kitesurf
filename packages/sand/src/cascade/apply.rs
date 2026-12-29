@@ -2223,6 +2223,7 @@ enum ResolvedCustom<'a> {
     Value(CustomValue<'a>),
     Unset,
     RestoreRegistered,
+    Wide(CssWideKeyword),
 }
 
 fn invalid_custom<'a>(reg: Option<&PropertyRegistration>) -> ResolvedCustom<'a> {
@@ -2260,6 +2261,9 @@ fn resolve_custom_value<'a, 'b>(
             else {
                 return (invalid_custom(reg), false);
             };
+            if let Some(wide) = parse_css_wide(closed.as_ref()) {
+                return (ResolvedCustom::Wide(wide), false);
+            }
             if reg
                 .is_some_and(|reg| !PropertyRegistry::validate_value(&reg.syntax, &closed, limits))
             {
@@ -2771,6 +2775,7 @@ fn apply_custom_pass<'a>(
         apply_custom_graph(
             &chosen,
             base_custom,
+            parent_custom,
             limits,
             pool,
             atoms,
@@ -2873,6 +2878,7 @@ fn seed_cyclic<'a>(
 fn apply_custom_graph<'a>(
     chosen: &[CustomChoice<'a, '_>],
     base_custom: CustomPropsId,
+    parent_custom: CustomPropsId,
     limits: &StyleLimits,
     pool: &mut StylePool,
     atoms: &mut CustomAtoms,
@@ -2925,6 +2931,21 @@ fn apply_custom_graph<'a>(
                         ResolvedCustom::Unset => None,
                         ResolvedCustom::RestoreRegistered => {
                             pool.get_custom_prop(base_custom, chosen.get(dep)?.atom)
+                        }
+                        ResolvedCustom::Wide(wide) => {
+                            let choice = chosen.get(dep)?;
+                            match wide {
+                                CssWideKeyword::Inherit => {
+                                    pool.get_custom_prop(parent_custom, choice.atom)
+                                }
+                                CssWideKeyword::Initial => {
+                                    choice.reg.and_then(|reg| reg.initial_value.as_deref())
+                                }
+                                _ => match choice.reg {
+                                    Some(reg) if !reg.inherits => reg.initial_value.as_deref(),
+                                    _ => pool.get_custom_prop(parent_custom, choice.atom),
+                                },
+                            }
                         }
                     };
                 }
@@ -2988,6 +3009,9 @@ fn apply_custom_graph<'a>(
         current = match outcome {
             ResolvedCustom::Unset => pool.unset_custom_prop(current, atom),
             ResolvedCustom::RestoreRegistered => current,
+            ResolvedCustom::Wide(wide) => {
+                apply_custom_wide(wide, atom, reg, current, parent_custom, pool)
+            }
             ResolvedCustom::Value(value) => {
                 if has_substitution {
                     pool.try_set_expanded_custom_prop(current, atom, value.as_str(), tainted)
@@ -7450,7 +7474,7 @@ mod tests {
                 "@layer a { div { border-image-source: url(\"x.png\") } } \
                  @layer b { div { --b: var(--missing, revert-layer); border: var(--b) } }"
             ),
-            x
+            "none"
         );
         assert_eq!(
             image("div { border-image-source: url(\"x.png\"); border-top: 1px solid red }"),
@@ -7510,8 +7534,42 @@ mod tests {
         for node in [css_child, inline_child] {
             let id = styles.style_for(node.as_usize());
             let got = styles.pool.serialize_property(id, "border-image-source");
-            assert_eq!(got.as_deref(), Some(x));
+            assert_eq!(got.as_deref(), Some("none"));
         }
+    }
+
+    #[test]
+    fn substituted_css_wide_keyword_applies_to_custom_property() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "class", "p");
+        let child = dom.create_element("div");
+        dom.set_attr(child, "class", "c");
+        dom.append_child(parent, child);
+        dom.append_child(root, parent);
+        let css = ".p { --bg: rgb(0, 128, 0); color: rgb(255, 0, 0) } \
+                   .c { --a: var(--missing, initial); --bg: var(--missing, inherit); \
+                        background-color: var(--a, rgb(0, 0, 255)); color: var(--bg) }";
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[css],
+        );
+        let id = styles.style_for(child.as_usize());
+        assert_eq!(custom_prop(&styles, id, "--a"), None);
+        let boxed = *styles.pool.get(id);
+        let paint = styles.pool.paint(boxed.paint);
+        assert_eq!(
+            styles.pool.color_rgba8(paint.background_color),
+            Rgba8::rgba(0, 0, 255, 255)
+        );
+        assert_eq!(
+            styles.pool.color_rgba8(paint.color),
+            Rgba8::rgba(0, 128, 0, 255)
+        );
     }
 
     #[test]
@@ -7545,7 +7603,7 @@ mod tests {
         for node in [inherit_child, revert_child, allowed_child] {
             let id = styles.style_for(node.as_usize());
             let got = styles.pool.serialize_property(id, "border-image-source");
-            assert_eq!(got.as_deref(), Some(x));
+            assert_eq!(got.as_deref(), Some("none"));
         }
     }
 
