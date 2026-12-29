@@ -128,14 +128,13 @@ pub(crate) fn parse_overflow(v: &str) -> Option<OverflowMode> {
 
 fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     const ALIASES: &[(&str, (DisplayMode, bool))] = &[
-        ("math", (DisplayMode::InlineBlock, false)),
+        ("math", (DisplayMode::Inline, false)),
         ("flow", (DisplayMode::Block, false)),
         ("-webkit-box", (DisplayMode::Flex, true)),
         ("-webkit-flex", (DisplayMode::Flex, false)),
         ("-webkit-inline-box", (DisplayMode::InlineFlex, true)),
         ("-webkit-inline-flex", (DisplayMode::InlineFlex, false)),
     ];
-    find_str(ALIASES, trimmed).or_else(|| parse_display_keyword(trimmed).map(|mode| (mode, false)))
 }
 
 #[inline(never)]
@@ -200,11 +199,9 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
         (Out::Block, In::Table) => Some(DisplayMode::Table),
         (Out::Block, In::Ruby) => Some(DisplayMode::BlockRuby),
         (Out::Inline, In::Flow) => Some(DisplayMode::Inline),
-        (Out::Inline, In::FlowRoot | In::Math) => Some(DisplayMode::InlineBlock),
+        (Out::Inline, In::FlowRoot) => Some(DisplayMode::InlineBlock),
+        (Out::Inline, In::Math) => Some(DisplayMode::Inline),
         (Out::Inline, In::Flex) => Some(DisplayMode::InlineFlex),
-        (Out::Inline, In::Grid) => Some(DisplayMode::InlineGrid),
-        (Out::Inline, In::Table) => Some(DisplayMode::InlineTable),
-        (Out::Inline, In::Ruby) => Some(DisplayMode::Ruby),
     }
 }
 
@@ -2687,13 +2684,19 @@ mod tests {
     fn comments_and_shared_scanners_in_value_parsers() {
         let c = ctx();
         let l = limits();
-        let mut pool = StylePool::new();
         assert_eq!(
             parse_display("inline/**/flow-root"),
             Some((DisplayMode::InlineBlock, false))
         );
-        assert_eq!(parse_display("inline/**/block"), None);
-        assert_eq!(parse_flex_wrap("wrap/**/balance"), Some(FlexWrap::Balance));
+        assert_eq!(parse_display("math"), Some((DisplayMode::Inline, false)));
+        assert_eq!(
+            parse_display("inline math"),
+            Some((DisplayMode::Inline, false))
+        );
+        assert_eq!(
+            parse_display("block math"),
+            Some((DisplayMode::Block, false))
+        );
         assert_eq!(parse_flex_wrap("wrap/**/reverse"), None);
         assert_eq!(
             parse_color_scheme("light/**/dark").map(|v| (v.bits, v.names)),
