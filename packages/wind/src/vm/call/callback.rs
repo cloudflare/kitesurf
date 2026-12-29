@@ -45,6 +45,7 @@ pub(super) struct Direct {
     chunk: ChunkId,
     pub(super) this: Value,
     pub(super) params: u16,
+    bound_this: bool,
     pub(super) bound: SmallVec<[Value; 8]>,
 }
 
@@ -75,10 +76,12 @@ impl Direct {
         let mut closure = callee.as_object()?;
         let mut this = this;
         let mut bound = SmallVec::new();
+        let mut bound_this = false;
         if let Some(function) = forward::bound_function(vm, closure) {
             closure = function.target.as_object()?;
             this = function.this;
             bound = function.args;
+            bound_this = true;
         }
         let target = find_plain(vm, closure)?;
         Some(Self {
@@ -86,6 +89,7 @@ impl Direct {
             chunk: target.chunk,
             this: constant_receiver(vm, target.entry, this)?,
             params: target.entry.parameters() as u16,
+            bound_this,
             bound,
         })
     }
@@ -94,6 +98,13 @@ impl Direct {
     /// that is gone before there is a frame to clean up.
     #[inline(always)]
     pub(super) fn push(&self, vm: &mut Vm, args: &[Value], purpose: u16) -> Result<(), JsError> {
+        let base = self.push_frame_for(vm, args.len(), purpose)?;
+        pass(vm, base, self.this, args);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_frame_for(&self, vm: &mut Vm, argc: usize, purpose: u16) -> Result<usize, JsError> {
         if vm.frames.len() >= MAX_CALL_DEPTH {
             return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
         }
@@ -103,10 +114,29 @@ impl Direct {
         let base = vm.register_top();
         let place = Place {
             flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED | purpose,
-            ..Place::new(base, args.len())
+            ..Place::new(base, argc)
         };
         push(vm, &target, place);
-        pass(vm, base, self.this, args);
+        Ok(base)
+    }
+
+    #[inline(always)]
+    fn push_two_receiver(
+        &self,
+        vm: &mut Vm,
+        this: Value,
+        arg0: Value,
+        arg1: Value,
+    ) -> Result<(), JsError> {
+        if vm.parked_gen.is_some() {
+            super::super::iter::spill_parked(vm);
+        }
+        let base = self.push_frame_for(vm, 2, 0)?;
+        if let Some(slots) = vm.regs.get_mut(base..base + 3) {
+            slots[0] = this;
+            slots[1] = arg0;
+            slots[2] = arg1;
+        }
         Ok(())
     }
 
@@ -121,6 +151,88 @@ impl Direct {
 }
 
 impl Callback {
+    /// Calls with an explicit object receiver and two register arguments so hot walks like
+    /// JSON revivers keep the outer callback guards without spilling slices to the stack.
+    #[inline(never)]
+    pub(crate) fn call_two_with_this(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        this: Value,
+        arg0: Value,
+        arg1: Value,
+    ) -> Result<Value, JsError> {
+        vm.check_runnable()?;
+        vm.charge_one_step()?;
+        let Some(direct) = &self.direct else {
+            return self.call_two_slow(vm, host, this, arg0, arg1);
+        };
+        let Some(receiver) = resolve_receiver(direct, this).filter(|_| direct.bound.is_empty())
+        else {
+            return self.call_two_slow(vm, host, this, arg0, arg1);
+        };
+        vm.clear_pending_thrown();
+        direct.push_two_receiver(vm, receiver, arg0, arg1)?;
+        run(vm, host)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_two_slow(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        this: Value,
+        arg0: Value,
+        arg1: Value,
+    ) -> Result<Value, JsError> {
+        self.call_with_this_slow(vm, host, this, &[arg0, arg1])
+    }
+
+    /// Calls with an explicit object receiver and arbitrary arguments under the active
+    /// callback guards, falling back to `call_value` for exotic or primitive-receiver calls.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn call_with_this(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        vm.check_runnable()?;
+        vm.charge_one_step()?;
+        self.call_with_this_slow(vm, host, this, args)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_with_this_slow(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        let Some(direct) = &self.direct else {
+            return vm.call_value(self.callee, this, args, host);
+        };
+        let Some(receiver) = resolve_receiver(direct, this) else {
+            return vm.call_value(self.callee, this, args, host);
+        };
+        vm.clear_pending_thrown();
+        if !direct.bound.is_empty() {
+            direct.push_list(vm, args)?;
+        } else {
+            if vm.parked_gen.is_some() {
+                super::super::iter::spill_parked(vm);
+            }
+            let base = direct.push_frame_for(vm, args.len(), 0)?;
+            pass(vm, base, receiver, args);
+        }
+        run(vm, host)
+    }
+
     /// Calls the function, for the same part of the budget as in `rounds`. Only what the caller
     /// still uses afterwards needs a root, because the function may drop the last reference.
     #[inline]
@@ -234,6 +346,15 @@ impl Callback {
     }
 }
 
+#[inline(always)]
+fn resolve_receiver(direct: &Direct, this: Value) -> Option<Value> {
+    if direct.bound_this {
+        Some(direct.this)
+    } else {
+        this.is_object().then_some(this)
+    }
+}
+
 /// Whether `value` is a negative number, without coercing anything else.
 #[inline(always)]
 fn negative_fast(value: Value) -> Option<bool> {
@@ -262,6 +383,10 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
 #[inline(always)]
 fn run_invoked_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
     vm.safe_point(host);
+    if vm.is_terminated() {
+        super::pop_frame_for_unwind(vm);
+        return Err(vm.take_failure(host));
+    }
     loop {
         let RunStep::Return(value) = vm.run_bytecode_unguarded(host) else {
             continue;

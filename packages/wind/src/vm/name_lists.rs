@@ -74,11 +74,12 @@ impl OwnKeyEntry {
 }
 
 /// One own enumerable string property of a dynamic shape, stored in insertion order.
-/// Holding `Atom` rather than `StringId` lets the cache outlive young collections safely.
+/// Holding `Atom` and `PropertyFlags` avoids shape re-lookups while outliving young GC.
 #[derive(Clone, Copy)]
 pub(crate) struct ShapeKey {
     pub(crate) atom: Atom,
     pub(crate) offset: u16,
+    pub(crate) flags: PropertyFlags,
 }
 
 #[derive(Clone)]
@@ -885,6 +886,7 @@ fn push_shape_key(
     out.push(ShapeKey {
         atom,
         offset: slot.offset,
+        flags: slot.flags,
     });
     true
 }

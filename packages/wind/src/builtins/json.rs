@@ -8,8 +8,8 @@ use super::array::is_array_value;
 use std::collections::HashSet;
 
 use super::json_codec::{
-    Indent, JsonBuf, JsonSources, json_parse_string_with_sources, push_f64_buf, push_i32_buf,
-    type_error, validate_json_primitive, write_string,
+    Indent, JsonBuf, json_parse_string_with_sources, push_f64_buf, push_i32_buf, type_error,
+    validate_json_primitive, write_string,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
@@ -22,7 +22,7 @@ use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::string::ChunkCursor;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{
     Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
 };
@@ -207,21 +207,6 @@ fn is_raw_json_native(
 }
 
 #[optimize(size)]
-fn source_for<'a>(
-    vm: &Vm,
-    holder: Value,
-    name: Value,
-    value: Value,
-    sources: &'a JsonSources,
-) -> Option<&'a str> {
-    let holder_id = holder.as_object()?;
-    let key = vm.heap.strings.name_text(name.as_string()?);
-    let atom = vm.atoms.lookup(&key)?;
-    let entry = sources.find(holder_id, atom)?;
-    crate::builtins::proxy::same_value(vm, entry.value, value).then(|| sources.source_text(entry))
-}
-
-#[optimize(size)]
 pub(crate) fn ordered_object_keys(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -277,203 +262,17 @@ fn reviver_needs_no_context(vm: &mut Vm, reviver: Value) -> bool {
     !target.entry.has(Entry::READS_EXTRA_ARGS) && target.entry.parameters() <= 2
 }
 
-/// Runs one level of a reviver. A reviver can make a cycle, so the depth has no other limit.
-#[optimize(size)]
-fn internalize(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    holder: Value,
-    name: Value,
-    reviver: Value,
-    sources: &JsonSources,
-    needs_context: bool,
-) -> R<Value> {
-    let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
-        return Err(err(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
-    };
-    let vm = &mut *guard.vm;
-    internalize_value(vm, host, holder, name, reviver, sources, needs_context)
-}
-
-/// Same as `internalize`, for a value the caller already read and rooted; primitives
-/// cannot recurse here and enter `NativeCallGuard(1)` inside `call_reviver`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn internalize_known(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    holder: Value,
-    name: Value,
-    value: Value,
-    reviver: Value,
-    sources: &JsonSources,
-    needs_context: bool,
-) -> R<Value> {
-    if !value.is_object() {
-        return call_reviver(
-            vm,
-            host,
-            holder,
-            name,
-            value,
-            reviver,
-            sources,
-            needs_context,
-        );
+#[inline(always)]
+fn empty_atom(atoms: &mut crate::atom::AtomTable) -> Atom {
+    match Atom::of_static(StringId::EMPTY) {
+        Some(known) => atoms.known_or_intern(known, ""),
+        None => atoms.intern(""),
     }
-    let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
-        return Err(err(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
-    };
-    let vm = &mut *guard.vm;
-    internalize_read(
-        vm,
-        host,
-        holder,
-        name,
-        value,
-        reviver,
-        sources,
-        needs_context,
-    )
-}
-
-fn internalize_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    holder: Value,
-    name: Value,
-    reviver: Value,
-    sources: &JsonSources,
-    needs_context: bool,
-) -> R<Value> {
-    let value = holder_get(vm, host, holder, name)?;
-    internalize_read(
-        vm,
-        host,
-        holder,
-        name,
-        value,
-        reviver,
-        sources,
-        needs_context,
-    )
-}
-
-/// Walks `value`'s children through the reviver, then calls the reviver on `value`.
-#[allow(clippy::too_many_arguments)]
-fn internalize_read(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    holder: Value,
-    name: Value,
-    value: Value,
-    reviver: Value,
-    sources: &JsonSources,
-    needs_context: bool,
-) -> R<Value> {
-    vm.root_temp(value);
-    if value.is_object()
-        && !revive::walk_children(vm, host, value, reviver, sources, needs_context)?
-    {
-        walk_children_generic(vm, host, value, reviver, sources, needs_context)?;
-    }
-    call_reviver(
-        vm,
-        host,
-        holder,
-        name,
-        value,
-        reviver,
-        sources,
-        needs_context,
-    )
-}
-
-/// Walks `value`'s children with the generic property path.
-#[optimize(size)]
-fn walk_children_generic(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    reviver: Value,
-    sources: &JsonSources,
-    needs_context: bool,
-) -> R<()> {
-    if is_array_value(vm, host, value)? {
-        let length = length_of(vm, host, value)?;
-        let mut index = 0u64;
-        while index < length {
-            let roots = vm.heap.roots.len();
-            let mut buf = [0u8; 20];
-            let key = sval(vm, format_u64(index, &mut buf));
-            vm.root_temp(key);
-            let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
-            vm.root_temp(updated);
-            if updated.is_undefined() {
-                delete_json_property(vm, host, value, key)?;
-            } else {
-                create_json_property(vm, host, value, key, updated)?;
-            }
-            vm.heap.roots.truncate(roots);
-            index += 1;
-        }
-        return Ok(());
-    }
-    let keys = ordered_object_keys(vm, host, value)?;
-    for &key in &keys {
-        vm.root_temp(key);
-    }
-    for key in keys {
-        let roots = vm.heap.roots.len();
-        let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
-        vm.root_temp(updated);
-        if updated.is_undefined() {
-            delete_json_property(vm, host, value, key)?;
-        } else {
-            create_json_property(vm, host, value, key, updated)?;
-        }
-        vm.heap.roots.truncate(roots);
-    }
-    Ok(())
-}
-
-/// Calls the reviver on `value` with the `this` and arguments JSON.parse specifies.
-#[optimize(size)]
-#[allow(clippy::too_many_arguments)]
-fn call_reviver(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    holder: Value,
-    name: Value,
-    value: Value,
-    reviver: Value,
-    sources: &JsonSources,
-    needs_context: bool,
-) -> R<Value> {
-    if !needs_context {
-        return vm.call_value(reviver, holder, &[name, value], host);
-    }
-    let context_id = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
-    let context = Value::from_object(context_id);
-    vm.root_temp(context);
-    if let Some(source) = source_for(vm, holder, name, value, sources) {
-        let source_value = Value::from_string(vm.heap.strings.intern_name(source));
-        vm.root_temp(source_value);
-        let atom = vm.atoms.intern("source");
-        let _ = define_data(vm, context_id, atom, source_value, PropertyFlags::DEFAULT)?;
-    }
-    let call_args = [name, value, context];
-    vm.call_value(reviver, holder, &call_args, host)
 }
 
 #[optimize(size)]
 pub(crate) fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Value)> {
-    let atom = vm.atoms.intern("");
+    let atom = empty_atom(&mut vm.atoms);
     let shape = vm
         .heap
         .shapes
@@ -485,7 +284,7 @@ pub(crate) fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Valu
     vm.heap.set_inline_fresh(root, 0, value);
     let holder = Value::from_object(root);
     vm.root_temp(holder);
-    let empty = Value::from_string(crate::value::StringId::EMPTY);
+    let empty = Value::from_string(StringId::EMPTY);
     Ok((root, holder, empty))
 }
 
@@ -505,33 +304,44 @@ fn parse_native(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_string(text));
         vm.root_temp(reviver);
-        let object_proto = vm.intrinsics.object_proto;
-        let array_proto = vm.intrinsics.array_proto;
-        if !is_callable(vm, reviver) {
-            return super::json_codec::json_parse_string_vm(vm, text);
-        }
         if reviver_needs_no_context(vm, reviver) {
             let parsed = super::json_codec::json_parse_string_vm(vm, text)?;
             vm.root_temp(parsed);
             let (_, holder, empty) = root_holder(vm, parsed)?;
-            let sources = JsonSources::default();
-            return internalize(vm, host, holder, empty, reviver, &sources, false);
+            return revive::revive_root(vm, host, holder, empty, parsed, reviver, None);
         }
-        let (parsed, mut sources) = json_parse_string_with_sources(
-            text,
-            &mut vm.heap,
-            &mut vm.atoms,
-            object_proto,
-            array_proto,
-        )?;
-        vm.root_temp(parsed);
-        for entry in &sources.entries {
-            vm.root_temp(entry.value);
+        if !is_callable(vm, reviver) {
+            return super::json_codec::json_parse_string_vm(vm, text);
         }
-        let (root, holder, empty) = root_holder(vm, parsed)?;
-        sources.attach_root(root, vm.atoms.intern(""));
-        internalize(vm, host, holder, empty, reviver, &sources, true)
+        parse_with_sources(vm, host, text, reviver)
     })
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn parse_with_sources(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    text: StringId,
+    reviver: Value,
+) -> R<Value> {
+    let object_proto = vm.intrinsics.object_proto;
+    let array_proto = vm.intrinsics.array_proto;
+    let (parsed, mut sources) = json_parse_string_with_sources(
+        text,
+        &mut vm.heap,
+        &mut vm.atoms,
+        object_proto,
+        array_proto,
+    )?;
+    vm.root_temp(parsed);
+    for entry in &sources.entries {
+        vm.root_temp(entry.value);
+    }
+    let (root, holder, empty) = root_holder(vm, parsed)?;
+    sources.attach_root(root, empty_atom(&mut vm.atoms));
+    revive::revive_root(vm, host, holder, empty, parsed, reviver, Some(&sources))
 }
 
 fn enter_stringify_guard(vm: &mut Vm) -> R<crate::vm::NativeCallGuard<'_>> {
