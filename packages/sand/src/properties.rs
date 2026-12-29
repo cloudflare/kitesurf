@@ -391,7 +391,7 @@ properties! {
     Hyphens "hyphens" true Ext;
     ImageOrientation "image-orientation" true Ext;
     ImageRendering "image-rendering" true Ext;
-    InitialLetter "initial-letter" false Pending;
+    InitialLetter "initial-letter" false Ext;
     InlineSize "inline-size" false LengthPctAuto;
     InsetBlockEnd "inset-block-end" false LengthPctAuto;
     InsetBlockStart "inset-block-start" false LengthPctAuto;

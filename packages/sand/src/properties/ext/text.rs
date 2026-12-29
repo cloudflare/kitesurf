@@ -5,12 +5,12 @@
 //! Text family: text decoration, emphasis, box edge, ruby and bidi longhands.
 
 use super::syntax::{
-    find_ci, next_ident, pair_dedup, rows, space_repeat, ComponentKind, ExtCtx, FlagOutput,
-    FlagSpec, Input, Syntax,
+    find_ci, next_ident, pair_dedup, rows, space_repeat, try_part, ComponentKind, ExtCtx,
+    FlagOutput, FlagSpec, Input, Syntax,
 };
 use super::{
     space_list, ExtRow, ExtValue, Sep, AUTO, COLOR, INTEGER_ANY, LENGTH_ANY, LENGTH_PCT, NONE,
-    NONE_ALL, STR,
+    NONE_ALL, NORMAL, NUMBER_NON_NEGATIVE, STR,
 };
 use crate::computed::{StylePool, WritingMode};
 
@@ -208,11 +208,63 @@ static EMPHASIS_STYLE_SYNTAX: Syntax = Syntax::OneOf(&[NONE, STR, Syntax::Custom
 /// `baseline-shift` keywords, which `vertical-align` also accepts.
 pub(crate) const BASELINE_SHIFTS: &[&str] = &["sub", "super", "top", "bottom"];
 
+static INITIAL_LETTER_SINK: Syntax = Syntax::Keywords(&["drop", "raise"]);
+static INITIAL_LETTER_INTEGER: Syntax = Syntax::Integer {
+    min: 1,
+    max: i32::MAX,
+};
+static INITIAL_LETTER: Syntax = Syntax::OneOf(&[NORMAL, Syntax::Custom(parse_initial_letter)]);
+
+fn initial_letter_size(inp: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<f32> {
+    let literal = inp.peek()?.kind() == ComponentKind::Number;
+    let ExtValue::Number(size) = try_part(&NUMBER_NON_NEGATIVE, inp, pool, ctx)? else {
+        return None;
+    };
+    if literal && size < 1.0 {
+        return None;
+    }
+    Some(size)
+}
+
+fn initial_letter_sink(
+    inp: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    match try_part(&INITIAL_LETTER_SINK, inp, pool, ctx)? {
+        ExtValue::Keyword(word) => Some(ExtValue::Keyword(word)),
+        _ => None,
+    }
+}
+
+fn parse_initial_letter(
+    inp: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let sink = initial_letter_sink(inp, pool, ctx);
+    let size = initial_letter_size(inp, pool, ctx)?;
+    let second = match sink {
+        Some(sink) => Some(sink),
+        None => initial_letter_sink(inp, pool, ctx)
+            .or_else(|| try_part(&INITIAL_LETTER_INTEGER, inp, pool, ctx)),
+    };
+    if size <= 0.0 {
+        return Some(ExtValue::Keyword("normal"));
+    }
+    let mut items = vec![ExtValue::Number(size)];
+    if let Some(second) = second {
+        items.push(second);
+    }
+    Some(space_list(items))
+}
+
 pub static ROWS: &[ExtRow] = rows! {
     BaselineShift => "0px", Syntax::OneOf(&[
         Syntax::Keywords(BASELINE_SHIFTS),
         LENGTH_PCT,
     ]);
+    InitialLetter => "normal", INITIAL_LETTER;
     TextEmphasisStyle => "none", EMPHASIS_STYLE_SYNTAX;
     TextBoxEdge => "auto", TEXT_BOX_EDGE;
     TextBoxTrim => "none", Syntax::Keywords(&["none", "trim-start", "trim-end", "trim-both"]);

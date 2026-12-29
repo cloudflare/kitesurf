@@ -486,6 +486,31 @@ fn logical_contain_intrinsic_sizes_use_physical_rows() {
 }
 
 #[test]
+fn initial_letter_matches_chrome() {
+    use super::check_cases;
+    use super::text::ROWS;
+    let cases: &[(&str, &str, Option<&str>)] = &[
+        ("initial-letter", "normal", Some("normal")),
+        ("initial-letter", "2", Some("2")),
+        ("initial-letter", "2 3", Some("2 3")),
+        ("initial-letter", "drop 2", Some("2 drop")),
+        ("initial-letter", "2 raise", Some("2 raise")),
+        ("initial-letter", "calc(2) 3", Some("2 3")),
+        ("initial-letter", "2 calc(3.5)", Some("2 4")),
+        ("initial-letter", "calc(0.5)", Some("0.5")),
+        ("initial-letter", "calc(0)", Some("normal")),
+        ("initial-letter", "calc(0) 2", Some("normal")),
+        ("initial-letter", "calc(-1) drop", Some("normal")),
+        ("initial-letter", "0.5", None),
+        ("initial-letter", "2 1.0", None),
+        ("initial-letter", "2 0", None),
+        ("initial-letter", "2 drop raise", None),
+        ("initial-letter", "drop", None),
+    ];
+    check_cases(ROWS, cases);
+}
+
+#[test]
 fn timelines_match_chrome() {
     // Expected texts from Chrome computed values for the timeline family.
     use super::check_cases;
