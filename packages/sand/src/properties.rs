@@ -1333,6 +1333,14 @@ pub fn property_meta(id: PropertyId) -> &'static PropertyMeta {
     PROPERTY_TABLE.get(id as usize).unwrap_or(&CUSTOM_META)
 }
 
+/// Every longhand property id, in table order, excluding `Custom` and unsupported rows.
+pub fn longhands() -> impl Iterator<Item = PropertyId> {
+    PROPERTY_TABLE
+        .iter()
+        .filter(|meta| meta.grammar != ValueGrammar::Pending)
+        .map(|meta| meta.id)
+}
+
 packed_values!(
     CSS_WIDE_NAMES,
     CSS_WIDE_OFFSETS,

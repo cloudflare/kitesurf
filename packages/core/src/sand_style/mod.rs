@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Sand versions of the core functions that read Stylo. The switch comes later in one commit.
+#![allow(dead_code)]
 
 pub mod animations;
+pub mod computed;
 pub mod declarations;
