@@ -56,9 +56,12 @@ pub mod compiled_val;
 
 pub use compiled_val::{compile_value, CompiledValue};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+mod compact;
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum Origin {
+    #[default]
     UserAgent = 0,
     PresentationalHint = 1,
     Author = 2,
@@ -773,7 +776,8 @@ pub struct RuleIndex {
     pub custom_names: Vec<TextSpan>,
     pub atoms: AtomTable,
     pub normal: RuleBuckets,
-    pub pseudo_buckets: [RuleBuckets; 3],
+    /// Rules per pseudo-element, indexed by `PseudoElement` up to `FirstLetter`.
+    pub pseudo_buckets: [RuleBuckets; 5],
     pub lazy_decl_arena: String,
     pub scopes: Vec<ScopeDef>,
     /// Scopes bucketed by their root selector's rightmost tag, class or id.
@@ -783,8 +787,10 @@ pub struct RuleIndex {
     sheets: Vec<SheetState>,
     sheet_order: Vec<u16>,
     sheet_ranks: Vec<u32>,
-    scope_sheet: Vec<u16>,
-    container_sheet: Vec<u16>,
+    runs: Vec<compact::Run>,
+    /// Slots of removed sheets, whose rules stay until the next `publish`.
+    removed_slots: Vec<u16>,
+    free_slots: Vec<u16>,
     layers: Vec<LayerNode>,
     layer_index: FxHashMap<(Origin, Option<u16>, AtomId), u32>,
     layer_roots: Vec<u32>,
@@ -846,6 +852,7 @@ impl RuleIndex {
         self.decl_arena.shrink_to_fit();
         self.lazy_decl_arena.shrink_to_fit();
         self.custom_names.shrink_to_fit();
+        self.runs.shrink_to_fit();
         self.scopes.shrink_to_fit();
         self.scope_buckets.shrink_to_fit();
         self.container_queries.shrink_to_fit();
@@ -898,7 +905,8 @@ impl RuleIndex {
         if !sheet.active {
             return false;
         }
-        sheet.active = false;
+        *sheet = SheetState::default();
+        self.removed_slots.push(slot);
         self.sheet_order.retain(|&entry| entry != slot);
         true
     }
@@ -926,20 +934,21 @@ impl RuleIndex {
     }
 
     fn new_sheet(&mut self, origin: Origin, owner: Option<NodeId>) -> Option<u16> {
+        let state = SheetState {
+            origin,
+            owner,
+            active: true,
+            ..SheetState::default()
+        };
+        if let Some(slot) = self.free_slots.pop() {
+            self.sheets[slot as usize] = state;
+            return Some(slot);
+        }
         let slot = u16::try_from(self.sheets.len()).ok()?;
         if slot == u16::MAX {
             return None;
         }
-        self.sheets.push(SheetState {
-            origin,
-            owner,
-            namespace_decls: Vec::new(),
-            layer_events: Vec::new(),
-            pending_properties: Vec::new(),
-            decl_attr_names: Vec::new(),
-            has_sibling_func: false,
-            active: true,
-        });
+        self.sheets.push(state);
         Some(slot)
     }
 
@@ -986,11 +995,14 @@ impl RuleIndex {
         let mut builder = Builder::new_for(self, media, limits, presence, namespaces, slot);
         builder.add_sheet(src, owner, origin);
         builder.end_parse();
+        self.end_run(slot);
     }
 
     fn publish_with(&mut self, presence: Option<&DocPresence>) {
         self.assign_sheet_ranks();
-        self.compact_removed_rules();
+        if !self.removed_slots.is_empty() {
+            self.compact_removed();
+        }
         self.rebuild_layers();
         self.rebuild_properties();
         self.reset_derived();
@@ -1014,31 +1026,6 @@ impl RuleIndex {
         self.sheet_ranks
             .get(slot as usize)
             .is_some_and(|&r| r != u32::MAX)
-    }
-
-    fn compact_removed_rules(&mut self) {
-        if self.sheets.iter().all(|sheet| sheet.active) {
-            return;
-        }
-        let mut rules = Chunked::new();
-        let mut metas = Vec::with_capacity(self.rule_meta.len());
-        let mut filters = Vec::with_capacity(self.rule_filters.len());
-        for (idx, rule) in self.rules.iter().enumerate() {
-            let Some(meta) = self.rule_meta.get(idx) else {
-                continue;
-            };
-            if !self.is_active_sheet(meta.raw_decl_sheet) {
-                continue;
-            }
-            rules.push(rule.clone());
-            metas.push(meta.clone());
-            if let Some(filter) = self.rule_filters.get(idx) {
-                filters.push(*filter);
-            }
-        }
-        self.rules = rules;
-        self.rule_meta = metas;
-        self.rule_filters = filters;
     }
 
     fn rebuild_layers(&mut self) {
@@ -2180,7 +2167,7 @@ struct LayerEvent {
     node: u16,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct SheetState {
     origin: Origin,
     owner: Option<NodeId>,
@@ -2260,7 +2247,7 @@ struct Builder<'a> {
     index: &'a mut RuleIndex,
     atoms: AtomTable,
     normal_buckets: BucketBuilder,
-    pseudo_buckets: [BucketBuilder; 3],
+    pseudo_buckets: [BucketBuilder; 5],
     layers: Vec<LayerNode>,
     layer_index: FxHashMap<(Origin, Option<u16>, AtomId), u32>,
     layer_roots: Vec<u32>,
@@ -3090,7 +3077,6 @@ impl Builder<'_> {
             return None;
         }
         self.index.container_queries.push(compiled);
-        self.index.container_sheet.push(self.sheet_slot);
         Some(RuleCtx::new(
             ctx.origin,
             ctx.layer,
@@ -3361,7 +3347,6 @@ impl Builder<'_> {
         };
         let limit_bloom_mask = limit_matcher.as_ref().map_or([0; 2], |m| m.bloom_mask);
         let id = self.index.scopes.len() as u32;
-        self.index.scope_sheet.push(self.sheet_slot);
         self.index.scopes.push(ScopeDef {
             root,
             limit,
@@ -4035,15 +4020,7 @@ impl Builder<'_> {
 
     fn rebuild_derived(&mut self) {
         let scopes = std::mem::take(&mut self.index.scopes);
-        for (sid, scope) in scopes.iter().enumerate() {
-            if !self
-                .index
-                .scope_sheet
-                .get(sid)
-                .is_some_and(|&slot| self.index.is_active_sheet(slot))
-            {
-                continue;
-            }
+        for scope in &scopes {
             let root_selectors: &[CompiledSelector] = match &scope.root {
                 ScopeRoot::Selectors(list) => &list.selectors,
                 ScopeRoot::Node(_) => &[],
@@ -4089,13 +4066,6 @@ impl Builder<'_> {
         drop(raw_decl_dedup);
         let mut scope_buckets = BucketBuilder::default();
         for (sid, scope) in index.scopes.iter().enumerate() {
-            if !index
-                .scope_sheet
-                .get(sid)
-                .is_some_and(|&slot| index.is_active_sheet(slot))
-            {
-                continue;
-            }
             // An element can start a scope or limit one, so both lists name candidates.
             let root_selectors: &[CompiledSelector] = match &scope.root {
                 ScopeRoot::Selectors(root) => &root.selectors,
@@ -4356,6 +4326,8 @@ fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
         Some(PseudoElement::Before) => Some(0),
         Some(PseudoElement::After) => Some(1),
         Some(PseudoElement::Marker) => Some(2),
+        Some(PseudoElement::FirstLine) => Some(3),
+        Some(PseudoElement::FirstLetter) => Some(4),
         _ => None,
     }
 }
@@ -4531,6 +4503,8 @@ fn keep_supported_pseudo(selector: &CompiledSelector) -> bool {
             PseudoElement::Before
                 | PseudoElement::After
                 | PseudoElement::Marker
+                | PseudoElement::FirstLine
+                | PseudoElement::FirstLetter
                 | PseudoElement::Part
         )
     )

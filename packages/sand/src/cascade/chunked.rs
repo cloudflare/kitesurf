@@ -72,6 +72,15 @@ impl<T> Chunked<T> {
         self.chunks.iter_mut().flatten()
     }
 
+    /// Moves the kept values into new chunks, so that all but the last are full again.
+    pub fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        for mut value in std::mem::take(self).chunks.into_iter().flatten() {
+            if keep(&mut value) {
+                self.push(value);
+            }
+        }
+    }
+
     /// Shrinks only the last chunk; earlier chunks are full and already exact.
     pub fn shrink_to_fit(&mut self) {
         if let Some(last) = self.chunks.last_mut() {
