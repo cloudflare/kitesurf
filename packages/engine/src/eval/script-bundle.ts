@@ -23,11 +23,22 @@ const BLOCKED_BINDING_NAMES = new Set(["module", "exports", "require"]);
 // let/const/class only through the global object. A getter/setter pair on globalThis that
 // reads and writes the run() binding keeps one binding for handlers, later scripts and globals.
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
-function lexicalGlobalAccessorSource(names: Iterable<string>): string {
+// With `seed`, each binding first takes the value of an existing own global property, so a
+// value written before the accessor goes in (or a host global) is not replaced by undefined.
+// `seed` needs `__ks_has_own` (Object.prototype.hasOwnProperty) in scope.
+function lexicalGlobalAccessorSource(
+  names: Iterable<string>,
+  options: { seed?: boolean } = {},
+): string {
   const lines: string[] = [];
   for (const name of new Set(names)) {
     if (BLOCKED_BINDING_NAMES.has(name)) continue;
     const key = JSON.stringify(name);
+    if (options.seed) {
+      lines.push(
+        `try { if (__ks_has_own.call(globalThis, ${key})) ${name} = globalThis[${key}]; } catch (e) {}`,
+      );
+    }
     lines.push(
       `try { __ks_define_property(globalThis, ${key}, { configurable: true, enumerable: true, ` +
         `get: function () { return ${name}; }, ` +
@@ -770,20 +781,21 @@ ${debugExitSnippet()}
       }
     };
     // Every batch's names are driver locals from the start, so install all their accessors
-    // before any page script runs. An earlier `window.X = v` then lands in the local the bare
-    // name reads, and a later batch never replaces a live `window.X` with a getter over an
-    // undefined local. This matches the single-bundle path, which installs them all up front.
+    // before the regular scripts and later defer batches run. A later `window.X = v` then lands
+    // in the local the bare name reads. Each local is first seeded from any existing own global
+    // (a pre-nav write, a host global), so the getter does not hide it behind undefined.
     const allAccessorNames = new Set(regularAccessor);
     for (const batch of builtDeferBatches) {
       for (const name of batch.accessorNames) allAccessorNames.add(name);
     }
-    const regularAccessorsNow = lexicalGlobalAccessorSource(allAccessorNames);
+    const regularAccessorsNow = lexicalGlobalAccessorSource(allAccessorNames, { seed: true });
     const regularRunBodyLen =
       preNavPrelude.length +
       regularAccessorsNow.length +
       regularAcc.parts.reduce((sum, part) => sum + part.length, 0);
     emit("Object.assign(module.exports, (function () {\n");
     emit("var __ks_Promise = Promise;\n");
+    emit("var __ks_has_own = Object.prototype.hasOwnProperty;\n");
     emit("var __ks_step_resolve = null;\n");
     emit("var __ks_step_reject = null;\n");
     emit("var __ks_resume = null;\n");

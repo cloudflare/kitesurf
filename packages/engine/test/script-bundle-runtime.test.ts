@@ -688,6 +688,40 @@ describe("interleaved defer and module runtime order", () => {
     });
   });
 
+  it("keeps globals set before run() for names a later defer batch declares", async () => {
+    const globals = await bootBundleAndCollectGlobals(
+      [
+        classic('globalThis.preDL = ["pre"]; globalThis.hostName = "host";', { injected: true }),
+        classic(`
+          globalThis.__classicSaw = { dl: preDL.length, host: globalThis.hostName, bare: hostName };
+        `),
+        module_("globalThis.__m = 1;"),
+        classic("", {
+          src: "/d.js",
+          defer: true,
+          prefetchedSource: `
+            let preDL = globalThis.preDL;
+            preDL.push("defer");
+            let hostName = "page";
+          `,
+        }),
+        module_(`
+          globalThis.__afterDefer = { dl: globalThis.preDL, host: globalThis.hostName };
+        `),
+      ],
+      ["__classicSaw", "__afterDefer", "__pushedExceptions"],
+    );
+    expect(globals.__pushedExceptions).toEqual({ kind: "undefined" });
+    expect(globals.__classicSaw).toEqual({
+      kind: "object",
+      value: { dl: 1, host: "host", bare: "host" },
+    });
+    expect(globals.__afterDefer).toEqual({
+      kind: "object",
+      value: { dl: ["pre", "defer"], host: "page" },
+    });
+  });
+
   it("settles run() and later steps when a classic body returns early", async () => {
     const globals = await bootBundleAndCollectGlobals(
       [
