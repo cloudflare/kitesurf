@@ -21,12 +21,13 @@ use super::lengths;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{
     clamp_used_length, content_join_text, layout_length, used_font_size, AlignValue, BoxStyle,
-    ContentPiece, FontFamilies, FontFamilyEntry, FontVariantCapsMode, IndentedLines, ListStyleType,
-    OverEdge, RareBoxStyle, RubyAlign, RubyOverhang, TextAlign, TextBox, TextOrientation,
-    TextWrapStyle, UnderEdge, VerticalAlign, FLAG_FONT_KERNING, FLAG_FONT_LIGATURES,
-    FLAG_HYPHENS_NONE, FLAG_LIST_STYLE_INSIDE, FLAG_POINTER_EVENTS_NONE, FLAG_RUBY_UNDER,
-    FLAG_TAB_SIZE_IS_LENGTH, FLAG_TEXT_SPACING_TRIM_NONE, FLAG_TEXT_TRANSFORM_CAPITALIZE,
-    FLAG_TEXT_TRANSFORM_LOWERCASE, FLAG_TEXT_TRANSFORM_UPPERCASE, FLAG_VISIBILITY_HIDDEN,
+    ContentPiece, FontFamilies, FontFamilyEntry, FontVariantCapsMode, IndentedLines, LengthPct,
+    ListStyleType, OverEdge, RareBoxStyle, RubyAlign, RubyOverhang, TextAlign, TextBox,
+    TextOrientation, TextWrapStyle, UnderEdge, VerticalAlign, FLAG_FONT_KERNING,
+    FLAG_FONT_LIGATURES, FLAG_HYPHENS_NONE, FLAG_LIST_STYLE_INSIDE, FLAG_POINTER_EVENTS_NONE,
+    FLAG_RUBY_UNDER, FLAG_TAB_SIZE_IS_LENGTH, FLAG_TEXT_SPACING_TRIM_NONE,
+    FLAG_TEXT_TRANSFORM_CAPITALIZE, FLAG_TEXT_TRANSFORM_LOWERCASE, FLAG_TEXT_TRANSFORM_UPPERCASE,
+    FLAG_VISIBILITY_HIDDEN,
 };
 
 macro_rules! map_direct {
@@ -323,35 +324,25 @@ fn text_box(pool: &StylePool, b: &sc::ComputedBox) -> TextBox {
     TextBox::new(trim_start, trim_end, over, under)
 }
 
-fn vertical_align_length(value: sc::LengthPct) -> VerticalAlign {
-    match value {
-        sc::LengthPct::Px(px) => {
-            let px = layout_length(px);
-            if px == 0.0 {
-                VerticalAlign::Baseline
-            } else {
-                VerticalAlign::Length(px)
-            }
-        }
-        sc::LengthPct::Pct(pct) => VerticalAlign::Percent(pct / 100.0),
-        sc::LengthPct::Calc { px, pct } => {
-            let pct = pct / 100.0;
-            if px == 0.0 {
-                VerticalAlign::Percent(pct)
-            } else if pct == 0.0 {
-                VerticalAlign::Length(layout_length(px))
-            } else {
-                VerticalAlign::Calc { px, pct }
-            }
-        }
-        sc::LengthPct::Expr(_) => VerticalAlign::Baseline,
+fn vertical_align_length(pool: &StylePool, value: sc::LengthPct) -> VerticalAlign {
+    let Some(mapped) = lengths::length_pct(pool, value) else {
+        return VerticalAlign::Baseline;
+    };
+    match mapped {
+        LengthPct::Px(0.0) => VerticalAlign::Baseline,
+        LengthPct::Px(px) => VerticalAlign::Length(px),
+        LengthPct::Percent(pct) => VerticalAlign::Percent(pct),
+        LengthPct::Calc { px: 0.0, pct } => VerticalAlign::Percent(pct),
+        LengthPct::Calc { px, pct: 0.0 } => VerticalAlign::Length(px),
+        LengthPct::Calc { px, pct } => VerticalAlign::Calc { px, pct },
+        value => VerticalAlign::Math(value),
     }
 }
 
 fn vertical_align(pool: &StylePool, b: &sc::ComputedBox) -> VerticalAlign {
     match pool.ext_value(b.ext, PropertyId::VerticalAlign) {
         Some(ExtValue::Keyword(word)) => map_vertical_align_word(*word),
-        Some(ExtValue::LengthPct(lp)) => vertical_align_length(*lp),
+        Some(ExtValue::LengthPct(lp)) => vertical_align_length(pool, *lp),
         _ => VerticalAlign::Baseline,
     }
 }

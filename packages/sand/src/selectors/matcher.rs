@@ -290,7 +290,8 @@ fn matches_selector_ready<D: DomView>(
     if sel.pseudo_element == Some(PseudoElement::Never) || !dom.is_element(node) {
         return MatchResult::Failed;
     }
-    if sel.pseudo_element == Some(PseudoElement::Slotted)
+    let slotted = sel.pseudo_element == Some(PseudoElement::Slotted) || sel.slotted;
+    if slotted
         && (ctx.document_sheet || !dom.has_shadow_roots() || dom.assigned_slot(node).is_none())
     {
         return MatchResult::Failed;

@@ -929,6 +929,8 @@ pub struct CompiledSelector {
     rightmost_op: u32,
     pub required_states: ElementState,
     pub pseudo_element: Option<PseudoElement>,
+    /// A `::slotted()` op is in the selector, which `pseudo_element` alone does not show.
+    pub slotted: bool,
 }
 
 impl CompiledSelector {

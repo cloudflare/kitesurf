@@ -2054,7 +2054,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> bool {
         let dom = self.dom;
         let doc_root = dom.root();
-        if rule.selector.pseudo_element == Some(PseudoElement::Slotted) {
+        let slotted =
+            rule.selector.pseudo_element == Some(PseudoElement::Slotted) || rule.selector.slotted;
+        if slotted {
             return rule_tree != doc_root
                 && dom
                     .assigned_slot(node)

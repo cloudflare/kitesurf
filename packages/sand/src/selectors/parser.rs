@@ -21,6 +21,8 @@ struct ParsedSelector {
     pseudo_element: Option<PseudoElement>,
     /// A second pseudo-element followed the first; the chain matches nothing.
     pseudo_chain: bool,
+    /// A `::slotted()` pseudo-element came before the outer one, which stays in the ops as `Is`.
+    slotted: bool,
 }
 
 impl ParsedSelector {
@@ -30,6 +32,7 @@ impl ParsedSelector {
             specificity: Specificity::ZERO,
             pseudo_element: None,
             pseudo_chain: false,
+            slotted: false,
         }
     }
 }
@@ -340,6 +343,7 @@ fn finish_selector(parsed: ParsedSelector, nesting: Option<&NestingParent>) -> C
         specificity,
         pseudo_element,
         pseudo_chain,
+        slotted,
     } = parsed;
     let pseudo_element = if pseudo_chain {
         Some(PseudoElement::Never)
@@ -364,6 +368,7 @@ fn finish_selector(parsed: ParsedSelector, nesting: Option<&NestingParent>) -> C
         required_states: summary.states,
         doc_bloom_mask: summary.bloom,
         flags: walk.flags,
+        slotted,
     }
 }
 
@@ -919,6 +924,7 @@ impl<'a> Parser<'a> {
                 return Err(UnexpectedToken);
             }
             let spec = selector.specificity;
+            out.slotted = true;
             note_pseudo_element(out, PseudoElement::Slotted)?;
             let list = Arc::new(IsList::new(list.into_boxed_slice()));
             self.push_op(out, SelectorOp::Is(list), spec)?;
@@ -1239,9 +1245,10 @@ fn note_pseudo_element(out: &mut ParsedSelector, element: PseudoElement) -> R<()
         if !pseudo_element_allowed_after(previous, element) {
             return Err(UnexpectedToken);
         }
-        // `::part()` keeps its own op; a following supported pseudo-element is the
-        // pseudo-element Sand styles, so it is not a chain that matches nothing.
-        if previous != PseudoElement::Part
+        // `::part()` and `::slotted()` keep their own op; a following supported pseudo-element is
+        // the pseudo-element Sand styles, so it is not a chain that matches nothing.
+        let keeps_own = matches!(previous, PseudoElement::Part | PseudoElement::Slotted);
+        if !keeps_own
             || !matches!(
                 element,
                 PseudoElement::Before | PseudoElement::After | PseudoElement::Marker

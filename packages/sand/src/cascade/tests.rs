@@ -4739,6 +4739,53 @@ fn slotted_rules_style_only_slotted_elements() {
 }
 
 #[test]
+fn slotted_pseudo_element_generates_content_on_the_slotted_element() {
+    let mut inner = TestDom::new();
+    let root = inner.root();
+    let host = element(&mut inner, root, "x-host", &[]);
+    let shadow_root = inner.create_element("shadow-root");
+    inner.append_child(host, shadow_root);
+    let slot = inner.create_element("slot");
+    inner.append_child(shadow_root, slot);
+    let shadow_p = inner.create_element("p");
+    inner.append_child(shadow_root, shadow_p);
+    let slotted = inner.create_element("p");
+    inner.append_child(host, slotted);
+    let other = inner.create_element("p");
+    inner.append_child(root, other);
+    let view = ShadowDom {
+        inner,
+        host,
+        shadow_root,
+        shadow_child: shadow_p,
+        light_child: other,
+    };
+    let sheets = [AuthorSheet {
+        css: "::slotted(p)::before { content: \"x\"; color: rgb(255, 0, 0) }",
+        owner: Some(shadow_root),
+        resolve_url: None,
+    }];
+    let styles = resolve_shadow_owned(&view, &sheets);
+    let slotted_before = styles
+        .pseudo_style_for(slotted.as_usize(), PseudoElement::Before)
+        .expect("the slotted element gets a ::before");
+    let pool = &styles.pool;
+    let color = pool.color_rgba8(pool.paint(pool.get(slotted_before).paint).color);
+    assert_eq!(color, Rgba8::rgba(255, 0, 0, 255));
+    assert_eq!(
+        pool.serialize_property(slotted_before, "content")
+            .as_deref(),
+        Some("\"x\"")
+    );
+    assert!(styles
+        .pseudo_style_for(shadow_p.as_usize(), PseudoElement::Before)
+        .is_none());
+    assert!(styles
+        .pseudo_style_for(other.as_usize(), PseudoElement::Before)
+        .is_none());
+}
+
+#[test]
 fn slotted_argument_filters_and_wins_by_specificity() {
     let mut inner = TestDom::new();
     let root = inner.root();
