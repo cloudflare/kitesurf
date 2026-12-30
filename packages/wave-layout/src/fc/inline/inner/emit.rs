@@ -8,7 +8,7 @@ use crate::box_tree::BoxTree;
 use crate::BoxId;
 use crate::context::OofStaticPosition;
 use crate::fc::LayoutCtx;
-use crate::fragment::LineItem;
+use crate::fragment::{FragmentTree, LineItem};
 use crate::geometry::{Direction, LogicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::BoxStyle;
 use super::{
@@ -633,6 +633,7 @@ pub(super) fn emit_text_visual(
     }
     if !(can_merge
         && coalesce_text_run(
+            ctx.fragments,
             &mut s.line_items,
             &run,
             node_id,
@@ -737,6 +738,7 @@ fn shift_glyphs(glyphs: &mut [ShapedGlyph], shift: f32, mode: WritingMode) {
     }
 }
 fn coalesce_text_run(
+    fragments: &mut FragmentTree,
     items: &mut [LineItem],
     run: &ShapedRun,
     node_id: Option<NodeId>,
@@ -777,7 +779,7 @@ fn coalesce_text_run(
     {
         return false;
     }
-    if prev_start.checked_add(*prev_len) != Some(glyph_start) || *source_end > run.source_start {
+    if *source_end > run.source_start {
         return false;
     }
     let aligned = if run.is_vertical {
@@ -788,6 +790,11 @@ fn coalesce_text_run(
     if !aligned {
         return false;
     }
+    let Some(start) = fragments.join_glyphs((*prev_start, *prev_len), (glyph_start, glyph_len))
+    else {
+        return false;
+    };
+    *prev_start = start;
     *prev_len = prev_len.saturating_add(glyph_len);
     *prev_width += width;
     *source_end = run.source_end;

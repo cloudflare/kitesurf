@@ -159,6 +159,10 @@ impl FragmentTree {
         let start = self.shaped_glyphs.push_span(glyphs);
         (start, u32_len(glyphs.len()))
     }
+    /// See [`SpanArena::join`](super::span_arena::SpanArena::join).
+    pub(crate) fn join_glyphs(&mut self, first: (u32, u32), second: (u32, u32)) -> Option<u32> {
+        self.shaped_glyphs.join(first, second)
+    }
     pub fn push_shaped_glyphs(&mut self, glyphs: &[ShapedGlyph], is_vertical: bool) -> (u32, u32) {
         let start = self
             .shaped_glyphs

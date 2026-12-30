@@ -865,6 +865,25 @@ fn span_arena_gives_a_long_span_its_own_chunk() {
 }
 
 #[test]
+fn span_arena_joins_a_run_that_a_chunk_border_splits() {
+    let mut arena: super::SpanArena<u32> = Default::default();
+    let numbers: Vec<u32> = (0..100_000).collect();
+    let mut run = (arena.push_span(&numbers[..5]), 5);
+    let mut copies = 0;
+    for part in numbers[5..].chunks(5) {
+        let next = (arena.push_span(part), 5);
+        let start = arena.join(run, next).expect("the parts are neighbors");
+        copies += usize::from(start != run.0);
+        run = (start, run.1 + 5);
+    }
+    assert_eq!(arena.get(run.0, numbers.len()), numbers.as_slice());
+    assert!(copies <= 4, "copied {copies} times");
+    let other = (arena.push_span(&[1]), 1);
+    let last = (arena.push_span(&[2]), 1);
+    assert_eq!(arena.join(run, last), None, "{other:?} is between them");
+}
+
+#[test]
 fn span_arena_truncates_across_chunks_and_pushes_after() {
     let mut arena: super::SpanArena<u32> = Default::default();
     let first: Vec<u32> = (0..16_000).collect();

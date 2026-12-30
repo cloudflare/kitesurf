@@ -129,6 +129,44 @@ impl<T> SpanArena<T> {
 }
 
 impl<T: Clone> SpanArena<T> {
+    /// The start of a span that holds `first` and then `second`, each a start and a length, or None
+    /// if they were not pushed one after the other. A chunk can end between the two. The first is
+    /// then copied in front of the second.
+    pub(crate) fn join(&mut self, first: (u32, u32), second: (u32, u32)) -> Option<u32> {
+        let end = first.0.checked_add(first.1)?;
+        let len = first.1 as usize + second.1 as usize;
+        if end == second.0 && self.get_opt(first.0, len).is_some() {
+            return Some(first.0);
+        }
+        let index = u32_len(self.chunks.len().checked_sub(1)?);
+        let (last, before) = self.chunks.split_last_mut()?;
+        let previous = before.last()?;
+        let is_whole_chunk = second == (last.base, u32_len(last.data.len()));
+        if !is_whole_chunk || end != previous.base + u32_len(previous.data.len()) {
+            return None;
+        }
+        let from = first.0.checked_sub(previous.base)?;
+        let copied = previous.data.get(from as usize..)?;
+        // A run longer than a chunk gets room to double, so its later parts are not copied again.
+        if len > Self::CHUNK_LEN {
+            let blocks = (len * 2).div_ceil(Self::CHUNK_LEN);
+            last.data
+                .reserve_exact(blocks * Self::CHUNK_LEN - last.data.len());
+            let first_block = last.base as usize / Self::CHUNK_LEN;
+            self.blocks.resize(first_block + blocks, index);
+        }
+        last.data.splice(0..0, copied.iter().cloned());
+        self.len += first.1 as usize;
+        Some(last.base)
+    }
+
+    /// Where the next item goes if it fits in the last chunk.
+    fn end(&self) -> u32 {
+        self.chunks
+            .last()
+            .map_or(0, |chunk| chunk.base + u32_len(chunk.data.len()))
+    }
+
     pub(crate) fn push_span(&mut self, items: &[T]) -> u32 {
         self.push_span_with(items.len(), |out| out.extend_from_slice(items))
             .0
@@ -140,30 +178,28 @@ impl<T: Clone> SpanArena<T> {
         fill: impl FnOnce(&mut Vec<T>),
     ) -> (u32, u32) {
         if hint == 0 {
-            return (u32_len(self.len), 0);
+            return (self.end(), 0);
         }
-        if hint <= Self::CHUNK_LEN {
-            let first = self.chunks.len() == 1;
-            if let Some(chunk) = self.chunks.last_mut() {
-                if chunk.data.len() + hint <= Self::CHUNK_LEN {
-                    let want = chunk.data.len() + hint;
-                    if chunk.data.capacity() < want {
-                        let target = if first {
-                            (chunk.data.capacity().max(FIRST_LEN) * 2)
-                                .max(want)
-                                .min(Self::CHUNK_LEN)
-                        } else {
-                            Self::CHUNK_LEN
-                        };
-                        chunk.data.reserve_exact(target - chunk.data.len());
-                    }
-                    let start = chunk.base + u32_len(chunk.data.len());
-                    let before = chunk.data.len();
-                    fill(&mut chunk.data);
-                    let added = chunk.data.len() - before;
-                    self.len += added;
-                    return (start, u32_len(added));
+        let is_first = self.chunks.len() == 1;
+        if let Some(chunk) = self.chunks.last_mut() {
+            let before = chunk.data.len();
+            let want = before + hint;
+            if want <= Self::CHUNK_LEN.max(chunk.data.capacity()) {
+                if chunk.data.capacity() < want {
+                    let target = if is_first {
+                        (chunk.data.capacity().max(FIRST_LEN) * 2)
+                            .max(want)
+                            .min(Self::CHUNK_LEN)
+                    } else {
+                        Self::CHUNK_LEN
+                    };
+                    chunk.data.reserve_exact(target - before);
                 }
+                let start = chunk.base + u32_len(before);
+                fill(&mut chunk.data);
+                let added = chunk.data.len() - before;
+                self.len += added;
+                return (start, u32_len(added));
             }
         }
         let block = self.blocks.len();
