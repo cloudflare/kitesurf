@@ -12,6 +12,7 @@
       "default": "./dist/index.js"
     },
     "./html-encoding": "./src/html-encoding.ts",
+    "./strings": "./src/util/strings.ts",
     "./contract": "./src/contract.ts"
   },
   "scripts": {

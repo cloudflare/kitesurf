@@ -31,7 +31,7 @@ import {
 import type * as Idl from "./idl/types.generated.js";
 import { ksSpan } from "./otel.js";
 import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
-import { camelToDash } from "./util/strings.js";
+import { camelToDash, stripAndCollapseAsciiWhitespace } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
 import { inlineStyleOf } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
@@ -1077,7 +1077,7 @@ class ParsedDocument {
   }
   get title(): string {
     try {
-      return requireParsedHandle(this).title();
+      return stripAndCollapseAsciiWhitespace(requireParsedHandle(this).title());
     } catch {
       return "";
     }

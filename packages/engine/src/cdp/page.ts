@@ -6,6 +6,7 @@
 
 import type Protocol from "devtools-protocol";
 import { decodeHtmlBytes } from "@kitesurf/dom-shim/html-encoding";
+import { stripAndCollapseAsciiWhitespace } from "@kitesurf/dom-shim/strings";
 import {
   SANDBOX_ALLOW_ALL,
   committedOriginOfUrl,
@@ -963,7 +964,7 @@ export const pageDomain = defineDomain("Page", {
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
       target.docScan = scanDocument(html);
-      target.title = target.docScan.title;
+      target.title = stripAndCollapseAsciiWhitespace(target.docScan.title ?? "");
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "setDocumentContent");
       const {
         console: capturedConsole,
@@ -1905,7 +1906,7 @@ async function navigatePage(
         () => scanDocument(scanInput),
         { bytes: html.length },
       );
-      target.title = target.docScan.title;
+      target.title = stripAndCollapseAsciiWhitespace(target.docScan.title ?? "");
       pageHtml = html;
       if (
         scanInput instanceof Uint8Array &&
