@@ -580,3 +580,89 @@ fn resolving_functions_work_in_every_closure_position_and_survive_gc() {
     );
     assert!(host.events.is_empty());
 }
+
+#[test]
+fn method_call_resolving_functions_settle_own_promise() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var out = [];
+        function two(a, b) {}
+        var r1, r2;
+        new Promise(r => { r1 = r; }).then(v => out.push("p1:" + v));
+        new Promise(r => { r2 = r; }).then(v => out.push("p2:" + v));
+        function callR(x, o) { two(0, x); two(0, o.r("for p2")); }
+        callR(0, { r() {} });
+        callR(0, { r: two });
+        callR(r1, { r: r2 });
+        var r3, j3, j4;
+        new Promise((r, j) => { r3 = r; j3 = j; });
+        r3("settled");
+        new Promise((r, j) => { j4 = j; }).catch(e => out.push("p4:" + e));
+        function callJ(x, o) { two(0, x); two(0, o.j("err p4")); }
+        callJ(0, { j() {} });
+        callJ(0, { j: two });
+        callJ(j3, { j: j4 });
+        callJ(r3, { j: j4 });
+        var r5, r6;
+        new Promise(r => { r5 = r; }).then(v => out.push("p5:" + v));
+        new Promise(r => { r6 = r; }).then(v => out.push("p6:" + v));
+        var protoA = { m() {} }, protoB = { m: r6 };
+        function callProto(x, o) { two(0, x); two(0, o.m("proto p6")); }
+        callProto(0, Object.create(protoA));
+        callProto(0, Object.create(protoA));
+        callProto(r5, Object.create(protoB));
+        var r7, r8;
+        new Promise(r => { r7 = r; }).then(v => out.push("p7:" + v));
+        new Promise(r => { r8 = r; }).then(v => out.push("p8:" + v));
+        function callViaCall(x, fn) { two(0, x); two(0, fn.call(null, "via call")); }
+        callViaCall(0, two);
+        callViaCall(0, two);
+        callViaCall(r7, r8);
+        var r9, r10;
+        new Promise(r => { r9 = r; }).then(v => out.push("p9:" + v));
+        new Promise(r => { r10 = r; }).then(v => out.push("p10:" + v));
+        function callThen(x, o) {
+          two(0, x);
+          two(0, o.t({ then(res) { res("then p10"); } }));
+        }
+        callThen(0, { t() {} });
+        callThen(0, { t: two });
+        callThen(r9, { t: r10 });
+        var r11, r12;
+        new Promise(r => { r11 = r; }).then(v => out.push("p11:" + v));
+        new Promise(r => { r12 = r; }).then(v => out.push("p12:" + v));
+        String.prototype.__resolveTest = r12;
+        function callStr(x, s) { two(0, x); two(0, s.__resolveTest("str p12")); }
+        try {
+          callStr(0, "a");
+          callStr(r11, "b");
+        } finally {
+          delete String.prototype.__resolveTest;
+        }
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, "out.join('|')").expect("settled"),
+        concat!(
+            "p2:for p2|p4:err p4|p6:proto p6|p8:via call|",
+            "p12:str p12|p10:then p10"
+        )
+    );
+    let late = r#"r1('late p1'); r5('late p5'); r7('late p7');
+        r9('late p9'); r11('late p11'); 'ok'"#;
+    assert_eq!(eval_drain(&mut realm, &mut host, late).expect("late"), "ok");
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, "out.join('|')").expect("late settled"),
+        concat!(
+            "p2:for p2|p4:err p4|p6:proto p6|p8:via call|",
+            "p12:str p12|p10:then p10|p1:late p1|p5:late p5|",
+            "p7:late p7|p9:late p9|p11:late p11"
+        )
+    );
+    assert!(host.events.is_empty());
+}
