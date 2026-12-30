@@ -10,12 +10,10 @@ use sand::at_rules::counter_style::{
     CounterBound as SandBound, CounterStyle as SandCounterStyle, Symbol as SandSymbol,
     System as SandSystem,
 };
-use style::counter_style::{CounterBound, CounterStyleRule, Fallback, Negative, Pad, Symbol, System};
+use sand::properties::PropertyId;
+use sand::selectors::PseudoElement as SandPseudo;
 use style::properties::LonghandId;
 use style::selector_parser::PseudoElement;
-use style::values::specified::Integer;
-use style::values::CustomIdent;
-use style::Atom;
 use wave_dom::{Document, NodeId};
 use wave_text::bidi_segment::grapheme_boundaries;
 
@@ -24,6 +22,7 @@ use super::{
     ROMAN_TABLE,
 };
 use crate::sand_style::counter_styles::{CounterStyleRef, SymbolsSystem};
+use crate::sand_style::declaring_tree::declaring_tree_of;
 
 /// Plain bound on the characters one repeated symbol, additive sum or pad may allocate, so a
 /// counter value or pad length cannot size an allocation without bound.
@@ -44,10 +43,11 @@ pub(crate) struct AuthorCounterStyles<'a> {
 
 impl<'a> AuthorCounterStyles<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
-        let has_shadow_rules = doc.has_shadow_counter_style_rules();
+        let has_rules = doc.rule_index().counter_styles().next().is_some();
+        let has_shadow_rules = has_rules && doc.has_shadow_roots();
         Self {
             doc,
-            has_rules: has_shadow_rules || doc.has_counter_style_rules(),
+            has_rules,
             has_shadow_rules,
             resolved: FxHashMap::default(),
         }
@@ -68,6 +68,20 @@ impl<'a> AuthorCounterStyles<'a> {
         }
     }
 
+    /// The Sand form of `scope`: the tree that declares `property` for `node`.
+    pub(crate) fn sand_scope(
+        &self,
+        node: NodeId,
+        pseudo: Option<SandPseudo>,
+        property: PropertyId,
+    ) -> NodeId {
+        if self.has_shadow_rules {
+            declaring_tree_of(self.doc, node, pseudo, property)
+        } else {
+            self.doc.root()
+        }
+    }
+
     /// The style behind `value` if an author made it, by a rule or by `symbols()`. Everything else
     /// is built in, and does not need the parts that rules can set.
     pub(crate) fn find(
@@ -76,11 +90,9 @@ impl<'a> AuthorCounterStyles<'a> {
         scope: NodeId,
     ) -> Option<Rc<ResolvedStyle>> {
         if let CounterStyleRef::Name(name) = value {
-            if !self.has_rules {
+            if !self.has_rules || self.lookup(name, scope).is_none() {
                 return None;
             }
-            self.doc
-                .counter_style_tree(&Atom::from(name.as_str()), scope)?;
         }
         Some(self.describe(value, scope))
     }
@@ -176,17 +188,26 @@ impl<'a> AuthorCounterStyles<'a> {
         chars.extend("-0123456789".chars());
     }
 
+    /// The author rule for `name` in the tree that declares it for `scope`, from the Sand index.
+    fn lookup(&self, name: &str, scope: NodeId) -> Option<(NodeId, SandCounterStyle)> {
+        let sheets = self.doc.sheets();
+        let tree = sheets.counter_style_tree(self.doc, name, scope)?;
+        let rule = sheets.counter_style_rule(self.doc, name, tree)?;
+        Some((tree, rule))
+    }
+
     /// The style that `name` means in `scope`: that of an author rule, or a built-in one. The names
     /// in a rule are looked up from the tree of that rule, not from `scope`.
     fn resolve(&mut self, scope: NodeId, name: &str) -> Rc<ResolvedStyle> {
-        let doc = self.doc;
-        let mut chain: Vec<(StyleKey, CounterStyleRule)> = Vec::new();
+        let mut chain: Vec<(StyleKey, SandCounterStyle)> = Vec::new();
         let mut positions = FxHashMap::default();
         let mut next = (scope, name.to_owned());
         let mut style = loop {
-            let atom = Atom::from(next.1.as_str());
-            let tree = doc.counter_style_tree(&atom, next.0);
-            let key = (tree.unwrap_or(doc.root()), next.1);
+            let found = self.lookup(&next.1, next.0);
+            let key = match &found {
+                Some((tree, _)) => (*tree, next.1.clone()),
+                None => (self.doc.root(), next.1.clone()),
+            };
             if let Some(style) = self.resolved.get(&key) {
                 break Rc::clone(style);
             }
@@ -199,15 +220,15 @@ impl<'a> AuthorCounterStyles<'a> {
                 }
                 break decimal;
             }
-            let Some(rule) = doc.counter_style_rule(&Atom::from(key.1.as_str()), key.0) else {
+            let Some((tree, rule)) = found else {
                 let kind = CounterStyleKind::from_name(&key.1);
                 let kind = kind.unwrap_or(CounterStyleKind::Decimal);
                 let style = Rc::new(ResolvedStyle::predefined(kind));
                 self.resolved.insert(key, Rc::clone(&style));
                 break style;
             };
-            let base = match rule.resolved_system() {
-                System::Extends(base) => Some((key.0, base.0.to_string())),
+            let base = match &rule.system {
+                SandSystem::Extends(base) => Some((tree, base.clone())),
                 _ => None,
             };
             positions.insert(key.clone(), chain.len());
@@ -227,10 +248,10 @@ impl<'a> AuthorCounterStyles<'a> {
         &mut self,
         key: StyleKey,
         base: &ResolvedStyle,
-        rule: &CounterStyleRule,
+        rule: &SandCounterStyle,
     ) -> Rc<ResolvedStyle> {
         let mut style = base.clone();
-        style.apply(rule, key.0);
+        style.apply_sand(rule, key.0);
         let style = Rc::new(style);
         self.resolved.insert(key, Rc::clone(&style));
         style
@@ -360,55 +381,6 @@ impl ResolvedStyle {
             additive: table.iter().map(tuple).collect(),
             ranges: Rc::new([(1, max)]),
             ..Self::initial()
-        }
-    }
-
-    fn apply(&mut self, rule: &CounterStyleRule, tree: NodeId) {
-        self.algorithm = match rule.resolved_system() {
-            System::Extends(_) => self.algorithm,
-            System::Cyclic => Algorithm::Cyclic,
-            System::Fixed { first_symbol_value } => {
-                let first = first_symbol_value.as_ref().and_then(Integer::resolve);
-                Algorithm::Fixed(first.map_or(1, i64::from))
-            }
-            System::Symbolic => Algorithm::Symbolic,
-            System::Alphabetic => Algorithm::Alphabetic,
-            System::Numeric => Algorithm::Numeric,
-            System::Additive => Algorithm::Additive,
-        };
-        let descriptors = rule.descriptors();
-        if let Some(symbols) = &descriptors.symbols {
-            self.symbols = symbols.0.iter().map(symbol_text).collect();
-        }
-        if let Some(tuples) = &descriptors.additive_symbols {
-            let weight = |integer: &Integer| integer.resolve().map_or(0, |n| i64::from(n).max(0));
-            let tuples = tuples.0.iter();
-            self.additive = tuples
-                .map(|tuple| (weight(&tuple.weight), symbol_text(&tuple.symbol)))
-                .collect();
-        }
-        if let Some(Negative(before, after)) = &descriptors.negative {
-            let after = after.as_ref().map(symbol_text);
-            self.negative = (symbol_text(before), after.unwrap_or_default());
-        }
-        if let Some(prefix) = &descriptors.prefix {
-            self.prefix = symbol_text(prefix);
-        }
-        if let Some(suffix) = &descriptors.suffix {
-            self.suffix = symbol_text(suffix);
-        }
-        if let Some(ranges) = &descriptors.range {
-            let ranges = ranges.0.iter();
-            self.ranges = ranges
-                .map(|range| (bound(&range.start, i64::MIN), bound(&range.end, i64::MAX)))
-                .collect();
-        }
-        if let Some(Pad(length, symbol)) = &descriptors.pad {
-            let length = length.resolve().and_then(|n| usize::try_from(n).ok());
-            self.pad = (length.unwrap_or(0), symbol_text(symbol));
-        }
-        if let Some(Fallback(CustomIdent(name))) = &descriptors.fallback {
-            self.fallback = Some((tree, name.to_string()));
         }
     }
 
@@ -603,20 +575,6 @@ fn concat<'a>(parts: impl Iterator<Item = (&'a str, u64)>) -> Option<String> {
 
 fn graphemes(text: &str) -> usize {
     grapheme_boundaries(text).len().saturating_sub(1)
-}
-
-fn symbol_text(symbol: &Symbol) -> String {
-    match symbol {
-        Symbol::String(text) => text.to_string(),
-        Symbol::Ident(ident) => ident.0.to_string(),
-    }
-}
-
-fn bound(bound: &CounterBound, infinite: i64) -> i64 {
-    match bound {
-        CounterBound::Integer(value) => value.resolve().map_or(infinite, i64::from),
-        CounterBound::Infinite => infinite,
-    }
 }
 
 fn sand_algorithm(system: &SandSystem) -> Option<Algorithm> {

@@ -6,9 +6,8 @@
 
 use std::sync::Arc;
 
-use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
-use style::values::computed::{Display as StyloDisplay, Quotes};
+use crate::sand_style::{box_inputs, markers as sand_markers};
 use crate::counters::{format_marker, AuthorCounterStyles, CounterOp, CounterResolver};
 use wave_dom::element::{ElementData, ReplacedData};
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child, light_children};
@@ -59,9 +58,7 @@ pub(crate) const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text,
 pub(crate) use children::{build_children, number_before_first, NewChildren};
 pub(crate) use ordinals::list_around;
 pub use style_sync::{form_control_metadata_changed, sync_dirty_styles};
-pub(crate) use style_sync::{
-    apply_native_control_style, button_align_content, element_box_style, inline_text_style_id,
-};
+pub(crate) use style_sync::{apply_native_control_style, button_align_content, inline_text_style_id};
 use style_sync::{add_element_style, inline_content_style_of};
 pub(crate) use replaced_metadata::{is_checkable, populate_replaced_metadata};
 use replaced_metadata::{listbox_row_height, natural_meta, parse_html_integer};
@@ -191,8 +188,9 @@ struct Builder<'a> {
 #[derive(Clone, Copy)]
 struct ElementStyle {
     id: StyleId,
-    display: Option<StyloDisplay>,
+    display: Option<DisplayMode>,
     has_counters: bool,
+    is_list_item: bool,
 }
 
 #[derive(Default)]
@@ -205,8 +203,8 @@ struct ElementCounterState {
 
 impl<'a> Builder<'a> {
     fn new(doc: &'a Document, fonts: Option<&'a FontRegistry>, tree: BoxTree) -> Self {
-        let may_have_pseudos = doc.may_have_pseudo_rules(&PseudoElement::Before)
-            || doc.may_have_pseudo_rules(&PseudoElement::After);
+        let may_have_pseudos = doc.has_pseudo_rules(sand::selectors::PseudoElement::Before)
+            || doc.has_pseudo_rules(sand::selectors::PseudoElement::After);
         let has_auto_skipped = !tree.auto_skipped().is_empty();
         Self {
             doc,
@@ -227,7 +225,7 @@ impl<'a> Builder<'a> {
             quote_depth: 0,
             first_letter: first_letter::FirstLetterState::new(doc),
             inline_split: inline_split::InlineSplitState::default(),
-            has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
+            has_first_line: doc.has_pseudo_rules(sand::selectors::PseudoElement::FirstLine),
             may_have_pseudos,
             has_auto_skipped,
             impure_inline: DenseBits::default(),
@@ -636,16 +634,16 @@ impl Builder<'_> {
         let Some(display) = info.display else {
             return self.element_counter_ops_slow(node, el);
         };
-        if matches!(display, StyloDisplay::None) {
+        if display == DisplayMode::None {
             return ElementCounterState::default();
         }
-        let is_special = display.is_list_item()
+        let is_special = info.is_list_item
             || matches!(
                 display,
-                StyloDisplay::Contents
-                    | StyloDisplay::RubyBase
-                    | StyloDisplay::RubyBaseContainer
-                    | StyloDisplay::RubyTextContainer
+                DisplayMode::Contents
+                    | DisplayMode::RubyBase
+                    | DisplayMode::RubyBaseContainer
+                    | DisplayMode::RubyTextContainer
             )
             || implicit_list;
         if is_special || info.has_counters {
@@ -971,23 +969,22 @@ impl Builder<'_> {
                         ok = false;
                         return;
                     }
-                    let Some(data) = doc.stylo_data(child) else {
+                    let Some(style) = doc.style_id(child) else {
                         ok = false;
                         return;
                     };
-                    let data = data.borrow();
-                    if self.may_have_pseudos && data_has_generated_pseudo(&data) {
+                    let styles = doc.styles();
+                    if self.may_have_pseudos && box_inputs::has_generated_pseudo(&styles, child) {
                         ok = false;
                         return;
                     }
-                    let check = data
-                        .styles
-                        .get_primary()
-                        .map(|computed| computed_inline_check(doc, child_el, computed));
+                    let check =
+                        sand_markers::computed_inline_check(doc, child_el, &styles.pool, style);
+                    drop(styles);
                     match check {
-                        Some(InlineCheck::Skip) => return,
-                        Some(InlineCheck::Inline) => saw_content = true,
-                        _ => {
+                        InlineCheck::Skip => return,
+                        InlineCheck::Inline => saw_content = true,
+                        InlineCheck::Other => {
                             ok = false;
                             return;
                         }
@@ -1041,47 +1038,52 @@ impl Builder<'_> {
     }
 
     fn element_style(&mut self, node: NodeId, el: &ElementData) -> ElementStyle {
-        if let Some(info) = self.doc.with_computed_style(node, |computed| {
-            let display = *computed.get_box().get_display();
-            let counters = computed.get_counters();
-            let has_counters = !counters.counter_reset.is_empty()
-                || !counters.counter_increment.is_empty()
-                || !counters.counter_set.is_empty();
-            if *computed.get_content_visibility()
-                == style::values::computed::ContentVisibility::Auto
-            {
-                self.tree.record_auto_node(node);
-                let mut style = element_box_style(self.doc, node, el, computed);
-                if self.tree.skips_auto(node) {
-                    style.skip_auto_contents();
-                    if let Some(size) = self.tree.auto_size(node) {
-                        style.apply_remembered_size(size);
-                    }
-                }
-                return ElementStyle {
-                    id: self.tree.push_style(style),
-                    display: Some(display),
-                    has_counters,
-                };
-            }
-            let key = computed as *const _ as usize;
-            let id = match self.tree.style_id_for_computed(key) {
-                Some(id) => id,
-                None => add_element_style(&mut self.tree, self.doc, node, el, computed),
+        let Some(style_id) = self.doc.style_id(node) else {
+            let display = default_display_for_element(self.doc, el);
+            return ElementStyle {
+                id: self.default_display_style(display),
+                display: None,
+                has_counters: false,
+                is_list_item: false,
             };
-            ElementStyle {
-                id,
+        };
+        let (box_style, is_list_item, has_counters, auto) = {
+            let styles = self.doc.styles();
+            let pool = &styles.pool;
+            (
+                sand_markers::element_box_style(self.doc, node, el, pool, style_id),
+                box_inputs::element_display(pool, style_id).1,
+                box_inputs::has_counters(pool, style_id),
+                box_inputs::content_visibility_auto(pool, style_id),
+            )
+        };
+        let display = box_style.display;
+        if auto {
+            self.tree.record_auto_node(node);
+            let mut style = box_style;
+            if self.tree.skips_auto(node) {
+                style.skip_auto_contents();
+                if let Some(size) = self.tree.auto_size(node) {
+                    style.apply_remembered_size(size);
+                }
+            }
+            return ElementStyle {
+                id: self.tree.push_style(style),
                 display: Some(display),
                 has_counters,
-            }
-        }) {
-            return info;
+                is_list_item,
+            };
         }
-        let display = default_display_for_element(self.doc, el);
+        let key = style_id.0 as usize;
+        let id = match self.tree.style_id_for_computed(key) {
+            Some(id) => id,
+            None => add_element_style(&mut self.tree, key, box_style),
+        };
         ElementStyle {
-            id: self.default_display_style(display),
-            display: None,
-            has_counters: false,
+            id,
+            display: Some(display),
+            has_counters,
+            is_list_item,
         }
     }
 
@@ -1389,45 +1391,6 @@ pub(crate) enum InlineCheck {
     Skip,
     Inline,
     Other,
-}
-
-/// Whether resolved style data carries a generated `::before` or `::after` pseudo-element.
-fn data_has_generated_pseudo(data: &style::data::ElementData) -> bool {
-    let pseudos = &data.styles.pseudos;
-    pseudos.get(&PseudoElement::Before).is_some() || pseudos.get(&PseudoElement::After).is_some()
-}
-
-/// Classify a computed style for the pure inline test without extracting its box style.
-pub(crate) fn computed_inline_check(
-    doc: &Document,
-    el: &ElementData,
-    computed: &ComputedValues,
-) -> InlineCheck {
-    let box_style = computed.get_box();
-    let display = *box_style.get_display();
-    if matches!(display, StyloDisplay::None) {
-        return InlineCheck::Skip;
-    }
-    let in_flow = box_style.position == style::values::computed::PositionProperty::Static
-        && box_style.float == style::values::computed::Float::None
-        && *computed.get_content_visibility() != style::values::computed::ContentVisibility::Auto;
-    let ruby = matches!(
-        display,
-        StyloDisplay::RubyBase | StyloDisplay::RubyBaseContainer | StyloDisplay::RubyTextContainer
-    );
-    let inline = display == StyloDisplay::Inline
-        || (ruby
-            && !is_replaced_tag(doc, el)
-            && default_display_for_element(doc, el) == DisplayMode::Inline);
-    let html_control = el.ns().is_html()
-        && matches!(
-            &**doc.tag_name(el),
-            "button" | "fieldset" | "meter" | "progress" | "legend"
-        );
-    if in_flow && inline && !html_control {
-        return InlineCheck::Inline;
-    }
-    InlineCheck::Other
 }
 
 pub(crate) fn default_display_for_element(doc: &Document, el: &ElementData) -> DisplayMode {
@@ -1781,52 +1744,27 @@ pub(crate) fn implicit_list_op(doc: &Document, node: NodeId, tag: &str) -> Count
 }
 
 pub(crate) fn element_display(doc: &Document, node: NodeId) -> Option<(bool, bool)> {
-    doc.with_computed_style(node, |cv| {
-        let display = cv.get_box().display;
-        (
-            matches!(display, style::values::computed::Display::None),
-            display.is_list_item(),
-        )
-    })
+    let style = doc.style_id(node)?;
+    let styles = doc.styles();
+    Some(box_inputs::element_display(&styles.pool, style))
 }
 
-pub(crate) fn counter_ops_from_computed(
-    computed: &style::properties::ComputedValues,
-) -> Vec<CounterOp> {
-    let counters = computed.get_counters();
-    let mut ops = Vec::new();
-    for pair in counters.counter_reset.iter() {
-        ops.push(CounterOp::Reset {
-            name: pair.name.0.to_string(),
-            value: pair.value,
-            reversed: pair.is_reversed,
-        });
+fn element_quotes(doc: &Document, node: NodeId) -> sand_markers::Quotes {
+    if doc.style_id(node).is_none() {
+        return sand_markers::Quotes::Auto;
     }
-    for pair in counters.counter_increment.iter() {
-        ops.push(CounterOp::Increment {
-            name: pair.name.0.to_string(),
-            delta: pair.value,
-        });
-    }
-    for pair in counters.counter_set.iter() {
-        ops.push(CounterOp::Set {
-            name: pair.name.0.to_string(),
-            value: pair.value,
-        });
-    }
-    ops
-}
-
-fn element_quotes(doc: &Document, node: NodeId) -> Quotes {
-    doc.with_computed_style(node, |cv| cv.get_quotes().clone())
-        .unwrap_or(Quotes::Auto)
+    let styles = doc.styles();
+    sand_markers::element_quotes(&styles, &styles.pool, node)
 }
 
 #[cold]
 #[inline(never)]
 fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
-    doc.with_computed_style(node, counter_ops_from_computed)
-        .unwrap_or_default()
+    let Some(style) = doc.style_id(node) else {
+        return Vec::new();
+    };
+    let styles = doc.styles();
+    sand_markers::counter_ops_from_computed(&styles.pool, style)
 }
 
 #[cold]

@@ -7,8 +7,10 @@ use crate::{
     AllowImportRules, Arc, AuthorSheetEntry, Damage, DocumentStyleSheet, KnownRules, Locked,
     MAX_SHARED_MEDIA_LISTS, MediaList, NaturalSize, NodeId, NodeKind, Origin, PreparsedStylesheet,
     QuirksMode, ServoArc, ShadowSheetEntry, SharedRwLock, SheetArrival, Stylesheet, Url,
-    UrlExtraData, cached_ua_sheets, media_list_matches,
+    UrlExtraData, cached_ua_sheets,
 };
+use crate::sand_dom::SandDom;
+use crate::sand_sheets::{SheetSpec, SheetTree};
 use cssparser::Parser as CssParser;
 use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
@@ -42,6 +44,22 @@ fn remove_shadow_sheet_text(list: Option<&mut Vec<ShadowSheetEntry>>, at: usize)
 }
 
 impl Document {
+    /// Insert a sheet into Sand at `at` in its tree, keeping the cascade order.
+    pub(super) fn sand_insert_sheet(&self, at: usize, spec: SheetSpec<'_>) {
+        let dom = SandDom::new(self);
+        let mut sheets = self.sheets_mut();
+        sheets.set_quirks(self.is_quirks_mode());
+        sheets.insert_sheet(at, spec, &dom);
+    }
+
+    /// Append a sheet to Sand in its tree.
+    pub(super) fn sand_add_sheet(&self, spec: SheetSpec<'_>) {
+        let dom = SandDom::new(self);
+        let mut sheets = self.sheets_mut();
+        sheets.set_quirks(self.is_quirks_mode());
+        sheets.add_sheet(spec, &dom);
+    }
+
     /// Parse an author stylesheet for a link before a document attaches it.
     pub fn preparse_external_stylesheet(
         css: &str,
@@ -58,7 +76,7 @@ impl Document {
         let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
         let css_text = rewritten.as_deref().unwrap_or(css);
         let css: Arc<str> = Arc::from(css_text);
-        let sheet = parse_sheet_shared(
+        let sheet = feed_stylo_sheet(
             css.clone(),
             0..css_text.len(),
             url_extra_data,
@@ -88,10 +106,52 @@ impl Document {
 
     /// Whether a `media` attribute, or a condition of a `sizes` attribute, matches the page.
     pub fn media_matches(&self, media: Option<&str>) -> bool {
-        let list = self.parse_media_list(media);
-        let guard = self.shared_lock.read();
-        let device = self.stylist.device();
-        media_list_matches(list.read_with(&guard), device, self.quirks_mode, &guard)
+        let Some(text) = crate::sand_sheets::at_rules::parse_media_list_for(media) else {
+            return true;
+        };
+        let env = crate::sand_media::make_media_data(
+            self.viewport(),
+            self.quirks_mode,
+            self.is_print_media(),
+            self.is_dark_color_scheme(),
+        );
+        sand::conditional::eval_media_query_list(&text, &env, &sand::limits::StyleLimits::default())
+    }
+
+    /// The one feed of an attached sheet's CSS to Stylo while Stylo still computes styles.
+    /// Every Stylo `Stylesheet` for a DOM sheet is built here, so the feed cuts in one place.
+    pub(super) fn feed_stylo_sheet_with_media(
+        &self,
+        contents: ServoArc<style::stylesheets::StylesheetContents>,
+        media: Option<&str>,
+        disabled: bool,
+    ) -> ServoArc<Stylesheet> {
+        ServoArc::new(Stylesheet {
+            contents: self.shared_lock.wrap(contents),
+            shared_lock: self.shared_lock.clone(),
+            media: self.parse_media_list(media),
+            disabled: AtomicBool::new(disabled),
+        })
+    }
+
+    /// Feed Stylo an empty sheet for a deferred `<style>`.
+    pub(super) fn feed_stylo_empty_sheet(
+        &self,
+        media: Option<&str>,
+        disabled: bool,
+    ) -> ServoArc<Stylesheet> {
+        let contents = style::stylesheets::StylesheetContents::from_str(
+            "",
+            self.url_extra_data.clone(),
+            Origin::Author,
+            &self.shared_lock,
+            None,
+            None,
+            self.quirks_mode,
+            AllowImportRules::No,
+            None,
+        );
+        self.feed_stylo_sheet_with_media(contents, media, disabled)
     }
 
     pub(super) fn sheet_url_data(&self, base_url: Option<&Url>) -> UrlExtraData {
@@ -121,7 +181,7 @@ impl Document {
         media: Option<&str>,
         base_url: Option<&Url>,
     ) -> ServoArc<Stylesheet> {
-        let sheet = parse_sheet_shared(
+        let sheet = feed_stylo_sheet(
             source,
             range,
             self.sheet_url_data(base_url),
@@ -246,6 +306,16 @@ impl Document {
             rule_texts: None,
             load: 0,
         });
+        let at = self.author_stylesheets.len() - 1;
+        let spec = SheetSpec {
+            css: self.author_stylesheets[at].css.clone(),
+            owner: None,
+            tree: SheetTree::Document,
+            media: None,
+            disabled: false,
+            base: None,
+        };
+        self.sand_insert_sheet(at, spec);
         self.note_sand_sheets_changed();
         self.recompute_selector_features();
         self.restyle_for_sheet(false, page_wide);
@@ -397,16 +467,22 @@ impl Document {
     /// `<style>` gets a new sheet with a state of its own, so that one is made first.
     pub fn stylesheet_disabled(&mut self, node: NodeId) -> Option<bool> {
         self.settle_style_elements();
-        let mut entries = self.author_stylesheets.iter();
-        let entry = entries.find(|entry| entry.owner == Some(node));
-        entry
-            .map(|entry| entry.disabled)
-            .or_else(|| Some(self.shadow_sheet(node)?.1 .0.disabled()))
+        self.sheets().owner_disabled(node)
     }
 
     /// Enable or disable the stylesheet owned by `node` in the cascade.
     pub fn set_stylesheet_disabled(&mut self, node: NodeId, disabled: bool) -> bool {
         self.settle_style_elements();
+        let Some(current) = self.sheets().owner_disabled(node) else {
+            return false;
+        };
+        if current == disabled {
+            return true;
+        }
+        {
+            let dom = SandDom::new(self);
+            self.sheets_mut().set_owner_disabled(node, disabled, &dom);
+        }
         let Some(index) = self
             .author_stylesheets
             .iter()
@@ -421,9 +497,6 @@ impl Document {
         let is_local = self.is_local_sheet(&self.author_stylesheets[index]);
         let page_wide = sheet_has_page_wide_rules(&self.author_stylesheets[index].sheet);
         let entry = &mut self.author_stylesheets[index];
-        if entry.disabled == disabled {
-            return true;
-        }
         entry.disabled = disabled;
         entry.sheet.set_disabled(disabled);
         self.note_sand_sheets_changed();
@@ -494,6 +567,15 @@ impl Document {
             .author_stylesheets
             .get(insert_at)
             .map(|entry| DocumentStyleSheet(entry.sheet.clone()));
+        let spec = SheetSpec {
+            css: entry.css.clone(),
+            owner: entry.owner,
+            tree: SheetTree::Document,
+            media: entry.media.as_deref(),
+            disabled: entry.disabled,
+            base: entry.base_url.as_ref(),
+        };
+        self.sand_insert_sheet(insert_at, spec);
         self.author_stylesheets.insert(insert_at, entry);
         self.note_sand_sheets_changed();
         self.recompute_selector_features();
@@ -589,6 +671,19 @@ impl Document {
                     css: Arc::from(css),
                     media: None,
                 });
+            let host = self
+                .shadows
+                .get(payload)
+                .map_or(shadow_root, |data| data.host);
+            let spec = SheetSpec {
+                css: Arc::from(css),
+                owner: Some(shadow_root),
+                tree: SheetTree::Shadow(host),
+                media: None,
+                disabled: false,
+                base: None,
+            };
+            self.sand_add_sheet(spec);
         }
         self.note_sand_sheets_changed();
         self.note_shadow_features(shadow_root, None, features);
@@ -705,12 +800,7 @@ impl Document {
         let contents = old.sheet.contents.read_with(&guard).clone();
         drop(guard);
         let entry = AuthorSheetEntry {
-            sheet: ServoArc::new(Stylesheet {
-                contents: self.shared_lock.wrap(contents),
-                shared_lock: self.shared_lock.clone(),
-                media: self.parse_media_list(media),
-                disabled: AtomicBool::new(old.disabled),
-            }),
+            sheet: self.feed_stylo_sheet_with_media(contents, media, old.disabled),
             css: old.css.clone(),
             base_url: old.base_url.clone(),
             owner: Some(node),
@@ -744,12 +834,7 @@ impl Document {
         let guard = self.shared_lock.read();
         let contents = old.0.contents.read_with(&guard).clone();
         drop(guard);
-        let sheet = ServoArc::new(Stylesheet {
-            contents: self.shared_lock.wrap(contents),
-            shared_lock: self.shared_lock.clone(),
-            media: self.parse_media_list(media),
-            disabled: AtomicBool::new(old.0.disabled()),
-        });
+        let sheet = self.feed_stylo_sheet_with_media(contents, media, old.0.disabled());
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
         let page_wide = sheet_has_page_wide_rules(&old.0) || sheet_has_page_wide_rules(&sheet);
@@ -875,6 +960,7 @@ impl Document {
                 rare.shadow_sheet_features
                     .retain(|&(_, owner, _, _)| owner != Some(node));
             }
+            self.sheets_mut().remove_by_node(node);
             self.note_sand_sheets_changed();
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);
@@ -919,6 +1005,7 @@ impl Document {
                         owner_shadow != shadow || owner != Some(node)
                     });
             }
+            self.sheets_mut().remove_by_node(node);
             self.note_sand_sheets_changed();
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);
@@ -1098,8 +1185,9 @@ fn parse_media_list_for(
     ServoArc::new(shared_lock.wrap(list))
 }
 
-/// Parse author sheet text under `shared_lock`, counting the parse in tests.
-fn parse_sheet_shared(
+/// The one feed that parses DOM sheet CSS into a Stylo `Stylesheet` while Stylo still computes.
+/// Cut this function and the two `feed_stylo_*` helpers with Stylo's sheet store.
+fn feed_stylo_sheet(
     source: Arc<str>,
     range: std::ops::Range<usize>,
     url_extra_data: UrlExtraData,

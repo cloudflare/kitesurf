@@ -1,10 +1,10 @@
 //! List markers and marker style resolution.
 
+use sand::selectors::PseudoElement as SandPseudo;
 use style::counter_style::CounterStyle;
-use style::properties::{ComputedValues, LonghandId};
+use style::properties::LonghandId;
 use style::selector_parser::PseudoElement;
-use style::values::computed::Image;
-use wave_dom::{Document, NaturalSize, NodeId};
+use wave_dom::{NaturalSize, NodeId};
 use wave_text::bidi_segment::WhiteSpaceMode;
 
 use super::replaced_metadata::natural_meta;
@@ -12,10 +12,11 @@ use super::{Builder, IMAGE_MARKER_GAP};
 use crate::box_tree::{StyleId, BOX_FLAG_MARKER_IMAGE, BOX_FLAG_OUTSIDE_MARKER};
 use crate::counters::{format_marker, AuthorCounterStyles, CounterStyleKind, MarkerStyle};
 use crate::sand_style::counter_styles::CounterStyleRef;
+use crate::sand_style::markers as sand_markers;
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
-    counter_style_ref, extract_box_style, BoxStyle, DisplayMode, LengthPct, LengthPctAuto,
-    ListStyleType, PositionKind, TextAlign,
+    counter_style_ref, BoxStyle, DisplayMode, LengthPct, LengthPctAuto, ListStyleType,
+    PositionKind, TextAlign,
 };
 use crate::BoxId;
 
@@ -26,25 +27,29 @@ impl Builder<'_> {
         let style_data = self.tree.style_by_id(style);
         let inside = style_data.list_style_inside()
             || (style_data.is_inline_list_item() && style_data.display != DisplayMode::InlineBlock);
-        let computed = self.doc.probe_pseudo_style(node, PseudoElement::Marker);
-        let marker_pseudo = computed.as_deref().map(extract_box_style);
+        let marker_pseudo = {
+            let styles = self.doc.styles();
+            sand_markers::pseudo_style(&styles, &styles.pool, node, SandPseudo::Marker)
+        };
         if marker_pseudo.as_ref().is_some_and(BoxStyle::content_none) {
             return;
         }
-        let content = computed
-            .as_deref()
-            .zip(marker_pseudo.as_ref())
-            .and_then(|(cv, marker)| {
-                let pseudo = Some(PseudoElement::Marker);
-                let scope = self.counter_styles.scope(node, pseudo, LonghandId::Content);
-                self.eval_content(marker, cv.get_quotes(), scope)
-            });
+        let content = marker_pseudo.as_ref().and_then(|marker| {
+            let pseudo = Some(PseudoElement::Marker);
+            let scope = self.counter_styles.scope(node, pseudo, LonghandId::Content);
+            let quotes = {
+                let styles = self.doc.styles();
+                sand_markers::pseudo_quotes(&styles, &styles.pool, node, SandPseudo::Marker)
+            };
+            self.eval_content(marker, &quotes, scope)
+        });
         let (image, symbol) = match content {
             Some(_) => (None, None),
             None => (
-                self.doc
-                    .with_computed_style(node, |cv| marker_image_size(self.doc, cv))
-                    .flatten(),
+                self.doc.style_id(node).and_then(|style| {
+                    let styles = self.doc.styles();
+                    sand_markers::marker_image_size(self.doc, &styles.pool, style)
+                }),
                 symbol_list_style(&marker_style),
             ),
         };
@@ -214,16 +219,6 @@ pub(crate) fn symbol_list_style(marker: &MarkerStyle) -> Option<ListStyleType> {
         CounterStyleKind::Square => Some(ListStyleType::Square),
         CounterStyleKind::DisclosureOpen => Some(ListStyleType::DisclosureOpen),
         CounterStyleKind::DisclosureClosed => Some(ListStyleType::DisclosureClosed),
-        _ => None,
-    }
-}
-
-/// Natural size of the image that replaces the marker text of a list item with this style.
-/// `None` falls back to `list-style-type`: no image, or one still loading, failed or unsupported.
-pub(crate) fn marker_image_size(doc: &Document, item: &ComputedValues) -> Option<NaturalSize> {
-    match &item.get_list().list_style_image {
-        Image::Url(url) => doc.marker_image_size(url.url()?.as_str()),
-        Image::Gradient(_) | Image::Image(_) => Some(NaturalSize::default()),
         _ => None,
     }
 }

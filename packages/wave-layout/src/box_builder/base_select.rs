@@ -7,7 +7,6 @@
 
 use markup5ever::local_name;
 use style::selector_parser::PseudoElement;
-use style::values::computed::Appearance;
 use wave_dom::element::{ElementData, FormControlState};
 use wave_dom::flat_tree::light_children;
 use wave_dom::{Document, NodeId};
@@ -17,9 +16,7 @@ use super::{listbox_rows, Builder};
 use crate::box_tree::{BoxKind, BoxNode, BoxTree, StyleId};
 use crate::fc::inline::text_field_box;
 use crate::fc::DISCLOSURE_MARKER_EM;
-use crate::style_extract::{
-    extract_box_style, layout_length, BoxStyle, DisplayMode, LengthPctAuto, ListStyleType,
-};
+use crate::style_extract::{layout_length, BoxStyle, DisplayMode, LengthPctAuto, ListStyleType};
 use crate::BoxId;
 
 const MIN_SIZE: f32 = 24.0;
@@ -29,9 +26,14 @@ pub(super) fn is_base_select(doc: &Document, node: NodeId, el: &ElementData) -> 
     if *doc.tag_name(el) != local_name!("select") || !el.ns().is_html() {
         return false;
     }
-    let appearance = doc.with_computed_style(node, |style| style.get_box().appearance);
-    matches!(appearance, Some(Appearance::Base | Appearance::BaseSelect))
-        && listbox_rows(doc, node, el).is_none()
+    let Some(style) = doc.style_id(node) else {
+        return false;
+    };
+    let is_base = {
+        let styles = doc.styles();
+        crate::sand_style::box_inputs::is_base_select_appearance(&styles.pool, style)
+    };
+    is_base && listbox_rows(doc, node, el).is_none()
 }
 
 /// The button that a page puts first in a select shows in place of the label.
@@ -141,10 +143,16 @@ impl Builder<'_> {
     }
 
     fn push_picker_icon(&mut self, node: NodeId) {
-        let Some(computed) = self.doc.probe_pseudo_style(node, PseudoElement::PickerIcon) else {
+        let Some(probed) = self
+            .doc
+            .pseudo_id(node, sand::selectors::PseudoElement::PickerIcon)
+        else {
             return;
         };
-        let mut icon = extract_box_style(&computed);
+        let mut icon = {
+            let styles = self.doc.styles();
+            crate::sand_style::box_style(&styles.pool, probed.style)
+        };
         if icon.display == DisplayMode::None || icon.content_none() {
             return;
         }

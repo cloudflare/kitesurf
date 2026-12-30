@@ -6,12 +6,11 @@ use crate::names::TAG_STYLE;
 use crate::selector_features::SelectorFeatures;
 use crate::sheets::sheet_has_page_wide_rules;
 use crate::{
-    AllowImportRules, Arc, AuthorSheetEntry, Damage, Document, DocumentStyleSheet,
-    InlineStyleCache, KnownRules, NodeId, NodeKind, Origin, PreparsedStylesheet, Rc, RefCell,
-    ServoArc, ShadowSheetEntry, Stylesheet, TextSpan, Url,
+    Arc, AuthorSheetEntry, Damage, Document, DocumentStyleSheet, InlineStyleCache, KnownRules,
+    NodeId, NodeKind, PreparsedStylesheet, Rc, RefCell, ServoArc, ShadowSheetEntry, Stylesheet,
+    TextSpan, Url,
 };
 use std::borrow::Cow;
-use std::sync::atomic::AtomicBool;
 use markup5ever::local_name;
 
 impl Document {
@@ -69,7 +68,6 @@ impl Document {
             return;
         }
         self.bump_style_text_epoch();
-        self.note_sand_sheets_changed();
         if !self.style_element_applies(node) {
             self.remove_stylesheet_for_node(node);
             return;
@@ -191,23 +189,7 @@ impl Document {
     }
 
     fn placeholder_media_sheet(&self, media: Option<&str>, disabled: bool) -> ServoArc<Stylesheet> {
-        let contents = style::stylesheets::StylesheetContents::from_str(
-            "",
-            self.url_extra_data.clone(),
-            Origin::Author,
-            &self.shared_lock,
-            None,
-            None,
-            self.quirks_mode,
-            AllowImportRules::No,
-            None,
-        );
-        ServoArc::new(Stylesheet {
-            contents: self.shared_lock.wrap(contents),
-            shared_lock: self.shared_lock.clone(),
-            media: self.parse_media_list(media),
-            disabled: AtomicBool::new(disabled),
-        })
+        self.feed_stylo_empty_sheet(media, disabled)
     }
 
     /// Parse the deferred `<style>` sheets that the new media type now lets match.
@@ -315,14 +297,11 @@ impl Document {
         if let Some(change) = self.rule_change(node, &source) {
             drop(source);
             self.apply_rule_change(change);
-            self.trim_style_text(node);
-            self.note_sand_sheets_changed();
+            self.note_sand_style_changed(node);
             return;
         }
         let linked_rules::SheetSource { css, media, base } = source;
         let original_css: Arc<str> = Arc::from(&*css);
-        // An edit leaves a linked sheet what it was: disabled or not, and in the document's list
-        // even if the link is in a shadow tree.
         let linked = self.linked_sheet(node);
         let linked = linked.map(|entry| (entry.load, entry.disabled));
         let (load, is_disabled) = linked.unwrap_or((0, starts_disabled));
@@ -529,6 +508,8 @@ impl Document {
         let Some(payload) = self.shadow_payload_idx(shadow) else {
             return false;
         };
+        let disabled = arc.disabled();
+        let host = self.shadows.get(payload).map_or(shadow, |data| data.host);
         let sheet = DocumentStyleSheet(arc);
         let len = self
             .shadows
@@ -561,6 +542,15 @@ impl Document {
         data.sheet_owners.insert(insert_at, (Some(node), sheet));
         data.author_styles_dirty = true;
         drop(guard);
+        let spec = crate::sand_sheets::SheetSpec {
+            css: css.clone(),
+            owner: Some(node),
+            tree: crate::sand_sheets::SheetTree::Shadow(host),
+            media,
+            disabled,
+            base: None,
+        };
+        self.sand_insert_sheet(insert_at, spec);
         let list = self.shadow_sheet_entries.entry(shadow).or_default();
         let at = insert_at.min(list.len());
         list.insert(
@@ -570,7 +560,6 @@ impl Document {
                 media: media.map(str::to_owned),
             },
         );
-        self.note_sand_sheets_changed();
         self.note_shadow_features(shadow, Some(node), features);
         true
     }

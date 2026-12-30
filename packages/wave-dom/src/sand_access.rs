@@ -4,15 +4,18 @@
 
 //! Document accessors over its Sand driver and the marks handed to it each pass.
 
-use std::cell::Ref;
+use std::cell::{Ref, RefMut};
 
 use rustc_hash::FxHashSet;
+use sand::animation_set::AnimationSet;
 use sand::cascade::changes::{Reach, Restyled};
+use sand::cascade::rule_index::RuleIndex;
 use sand::cascade::{DocumentStyles, ProbedPseudo};
 use sand::computed::StyleId;
 use sand::dom::{ElementState as SandState, NodeId as SandNodeId};
 use sand::selectors::PseudoElement as SandPseudo;
 
+use crate::sand_sheets::SandSheets;
 use crate::{
     Document, ElementState, NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY,
     NODE_STYLE_SUBTREE_DIRTY, NodeId, NodeKind,
@@ -22,6 +25,31 @@ impl Document {
     /// The driver's pool and stored styles.
     pub fn styles(&self) -> Ref<'_, DocumentStyles> {
         Ref::map(self.styles.borrow(), |driver| driver.document_styles())
+    }
+
+    /// Sand's parsed sheets.
+    pub fn sheets(&self) -> Ref<'_, SandSheets> {
+        Ref::map(self.styles.borrow(), |driver| driver.sheets())
+    }
+
+    /// Sand's parsed sheets for changes; the next resolve re-publishes the rule index.
+    pub fn sheets_mut(&self) -> RefMut<'_, SandSheets> {
+        RefMut::map(self.styles.borrow_mut(), |driver| driver.sheets_mut())
+    }
+
+    /// Sand's rule index for read-only lookups.
+    pub fn rule_index(&self) -> Ref<'_, RuleIndex> {
+        Ref::map(self.styles.borrow(), |driver| driver.sheets().index())
+    }
+
+    /// Sand's animation set.
+    pub fn sand_animations(&self) -> Ref<'_, AnimationSet> {
+        Ref::map(self.styles.borrow(), |driver| driver.animations())
+    }
+
+    /// Sand's animation set for changes.
+    pub fn sand_animations_mut(&self) -> RefMut<'_, AnimationSet> {
+        RefMut::map(self.styles.borrow_mut(), |driver| driver.animations_mut())
     }
 
     /// The Sand style of `node`, `None` when it has none yet.
@@ -50,6 +78,18 @@ impl Document {
             .style_with_parent(self, node, parent, None)
     }
 
+    /// Resolve `node`'s `pseudo` with `parent` as its inheritance parent.
+    pub fn pseudo_id_with_parent(
+        &self,
+        node: NodeId,
+        pseudo: SandPseudo,
+        parent: StyleId,
+    ) -> Option<StyleId> {
+        self.styles
+            .borrow_mut()
+            .cascade_pseudo_style(self, node, pseudo, parent)
+    }
+
     /// Whether any Sand sheet has a rule for `pseudo`.
     pub fn has_pseudo_rules(&self, pseudo: SandPseudo) -> bool {
         self.styles.borrow().has_pseudo_rules(pseudo)
@@ -63,6 +103,11 @@ impl Document {
     /// Notes that the list or text of author sheets changed.
     pub(crate) fn note_sand_sheets_changed(&mut self) {
         self.styles.borrow_mut().note_sheets_changed();
+    }
+
+    /// Notes a style element's new text or media for Sand's sheet.
+    pub(crate) fn note_sand_style_changed(&mut self, node: NodeId) {
+        self.styles.borrow_mut().note_style_changed(self, node);
     }
 
     /// Hand the current Wave DOM style marks to the Sand driver before Stylo clears them.

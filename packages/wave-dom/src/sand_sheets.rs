@@ -81,6 +81,60 @@ impl SandSheets {
         &self.index
     }
 
+    /// Mark the rule index stale, as a change to the sheets does.
+    pub fn note_changed(&mut self) {
+        self.note_change();
+    }
+
+    /// Re-parse every active sheet, as after a quirks mode change.
+    pub fn reparse(&mut self, env: &dyn MediaEnv) {
+        for idx in 0..self.entries.len() {
+            self.deactivate(idx);
+        }
+        for idx in 0..self.entries.len() {
+            self.activate(idx, env);
+        }
+        self.note_change();
+    }
+
+    /// The disabled state of the sheet `node` owns.
+    pub fn owner_disabled(&self, node: NodeId) -> Option<bool> {
+        self.entries
+            .iter()
+            .find(|entry| entry.owner == Some(node))
+            .map(|entry| entry.disabled)
+    }
+
+    /// The document's author sheets in cascade order as their owner and disabled state.
+    pub fn document_owners(&self) -> Vec<(Option<NodeId>, bool)> {
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.tree == SheetTree::Document)
+            .collect();
+        entries.sort_by_key(|entry| entry.order);
+        entries
+            .into_iter()
+            .map(|entry| (entry.owner, entry.disabled))
+            .collect()
+    }
+
+    /// Set the disabled state of the sheet `node` owns; false when it owns none.
+    pub fn set_owner_disabled(&mut self, node: NodeId, disabled: bool, env: &dyn MediaEnv) -> bool {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .position(|entry| entry.owner == Some(node))
+        else {
+            return false;
+        };
+        if self.entries[idx].disabled != disabled {
+            self.entries[idx].disabled = disabled;
+            self.sync_slot(idx, env);
+        }
+        true
+    }
+
     /// Insert a UA sheet in front of the author sheets; it holds no author entry.
     pub fn add_ua_sheet(&mut self, css: Arc<str>, env: &dyn MediaEnv) -> bool {
         let position = self.ua_sheets;

@@ -1,25 +1,32 @@
 //! Generated content and pseudo-element boxes.
 
 use smallvec::SmallVec;
+use sand::selectors::PseudoElement as SandPseudo;
 use style::properties::LonghandId;
 use style::selector_parser::PseudoElement;
-use style::values::computed::{Display as StyloDisplay, Quotes};
-use style::values::specified::box_::DisplayInside;
-use wave_dom::element::NamespaceId;
 use wave_dom::NodeId;
 
 use super::markers::symbol_list_style;
 use super::replaced_metadata::natural_meta;
 use super::style_sync::inline_content_style_of;
-use super::{
-    counter_ops_from_computed, data_has_generated_pseudo, element_quotes, list_item_set,
-    list_item_step, Builder,
-};
+use super::{element_quotes, list_item_set, list_item_step, Builder};
 use crate::box_tree::splice::Counters;
 use crate::box_tree::{BoxKind, BoxNode, StyleId, BOX_FLAG_INLINE_CONTENT};
 use crate::counters::{format_marker, CounterOp};
-use crate::style_extract::{extract_box_style, BoxStyle, ContentPiece, DisplayMode};
+use crate::sand_style::{box_inputs, markers as sand_markers};
+use crate::style_extract::{BoxStyle, ContentPiece, DisplayMode};
 use crate::BoxId;
+
+fn sand_pseudo(pseudo: PseudoElement) -> Option<SandPseudo> {
+    match pseudo {
+        PseudoElement::Before => Some(SandPseudo::Before),
+        PseudoElement::After => Some(SandPseudo::After),
+        PseudoElement::Marker => Some(SandPseudo::Marker),
+        PseudoElement::FirstLine => Some(SandPseudo::FirstLine),
+        PseudoElement::FirstLetter => Some(SandPseudo::FirstLetter),
+        _ => None,
+    }
+}
 
 /// One evaluated piece of generated content: text to shape or an image URL.
 enum GeneratedContent {
@@ -32,45 +39,21 @@ impl Builder<'_> {
         if !self.may_have_pseudos {
             return false;
         }
-        let Some(data) = self.doc.stylo_data(node) else {
-            return false;
-        };
-        data_has_generated_pseudo(&data.borrow())
+        let styles = self.doc.styles();
+        box_inputs::has_generated_pseudo(&styles, node)
     }
 
     fn pseudo_style(&self, node: NodeId, pseudo: PseudoElement) -> Option<BoxStyle> {
-        if !pseudo.is_eager() {
-            return None;
-        }
-        let data = self.doc.stylo_data(node)?.borrow();
-        if data.styles.pseudos.is_empty() {
-            return None;
-        }
-        let style = data.styles.pseudos.get(&pseudo)?;
-        Some(extract_box_style(style))
+        let pseudo = sand_pseudo(pseudo)?;
+        let styles = self.doc.styles();
+        sand_markers::pseudo_style(&styles, &styles.pool, node, pseudo)
     }
 
     /// A MathML element in its default display lays out only MathML children, so generated text
     /// makes no box there. Token elements such as `<mtext>` hold text and keep theirs.
     fn is_math_container(&self, node: NodeId) -> bool {
-        let Some(el) = self.doc.element(node) else {
-            return false;
-        };
-        if el.ns() != NamespaceId::MathMl
-            || matches!(
-                &**self.doc.tag_name(el),
-                "mi" | "mn" | "mo" | "ms" | "mtext"
-            )
-        {
-            return false;
-        }
-        let Some(data) = self.doc.stylo_data(node) else {
-            return false;
-        };
-        data.borrow().styles.get_primary().is_some_and(|style| {
-            let display = *style.get_box().get_display();
-            display == StyloDisplay::Inline || display.inside() == DisplayInside::Math
-        })
+        let styles = self.doc.styles();
+        sand_markers::is_math_container(self.doc, &styles, &styles.pool, node)
     }
 
     #[inline(never)]
@@ -178,25 +161,19 @@ impl Builder<'_> {
     }
 
     fn pseudo_counter_ops(&self, node: NodeId, pseudo: PseudoElement) -> Vec<CounterOp> {
-        let Some(data) = self.doc.stylo_data(node) else {
+        let Some(pseudo) = sand_pseudo(pseudo) else {
             return Vec::new();
         };
-        let data = data.borrow();
-        let Some(cv) = data.styles.pseudos.get(&pseudo) else {
-            return Vec::new();
-        };
-        counter_ops_from_computed(cv)
+        let styles = self.doc.styles();
+        sand_markers::pseudo_counter_ops(&styles, &styles.pool, node, pseudo)
     }
 
-    fn pseudo_quotes(&self, node: NodeId, pseudo: PseudoElement) -> Quotes {
-        let Some(wrapper) = self.doc.stylo_data(node) else {
-            return Quotes::Auto;
+    fn pseudo_quotes(&self, node: NodeId, pseudo: PseudoElement) -> sand_markers::Quotes {
+        let Some(pseudo) = sand_pseudo(pseudo) else {
+            return element_quotes(self.doc, node);
         };
-        let data = wrapper.borrow();
-        let eager = data.styles.pseudos.get(&pseudo);
-        let quotes = eager.map(|cv| cv.get_quotes().clone());
-        drop(data);
-        quotes.unwrap_or_else(|| element_quotes(self.doc, node))
+        let styles = self.doc.styles();
+        sand_markers::pseudo_quotes(&styles, &styles.pool, node, pseudo)
     }
 
     /// The text of a `content` value, or `None` for `normal`. The names of counter styles in it are
@@ -204,7 +181,7 @@ impl Builder<'_> {
     pub(super) fn eval_content(
         &mut self,
         style: &BoxStyle,
-        quotes: &Quotes,
+        quotes: &sand_markers::Quotes,
         scope: NodeId,
     ) -> Option<String> {
         let pieces = style.content_pieces();
@@ -227,7 +204,7 @@ impl Builder<'_> {
     fn eval_content_runs(
         &mut self,
         style: &BoxStyle,
-        quotes: &Quotes,
+        quotes: &sand_markers::Quotes,
         scope: NodeId,
     ) -> Option<SmallVec<[GeneratedContent; 1]>> {
         let pieces = style.content_pieces();
@@ -379,7 +356,7 @@ impl Builder<'_> {
         }
     }
 
-    fn push_quote(&mut self, out: &mut String, open: bool, quotes: &Quotes) {
+    fn push_quote(&mut self, out: &mut String, open: bool, quotes: &sand_markers::Quotes) {
         if !open {
             if self.quote_depth == 0 {
                 return;
@@ -390,10 +367,9 @@ impl Builder<'_> {
         if open {
             self.quote_depth = self.quote_depth.saturating_add(1);
         }
-        if let Quotes::QuoteList(list) = quotes {
-            let pairs = &list.0;
+        if let sand_markers::Quotes::QuoteList(pairs) = quotes {
             if let Some(pair) = pairs.get(depth as usize).or_else(|| pairs.last()) {
-                let quote = if open { &pair.opening } else { &pair.closing };
+                let quote = if open { &pair.0 } else { &pair.1 };
                 out.push_str(quote);
             }
             return;

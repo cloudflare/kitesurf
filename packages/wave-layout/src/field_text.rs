@@ -9,7 +9,6 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use style::values::computed::UnicodeBidi;
 use wave_dom::element::{CaretHint, FormControlState};
 use wave_dom::{Document, NodeId};
 use wave_text::bidi_segment::{
@@ -19,7 +18,7 @@ use wave_text::TextContext;
 
 use crate::box_builder::inline_text_style_id;
 use crate::box_tree::{BoxTree, StyleId};
-use crate::fc::inline::{computed_unicode_bidi, node_language};
+use crate::fc::inline::node_language;
 use crate::fragment::{Fragment, FragmentTree};
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::{fragment_to_viewport, mat_apply, mat_invert, rect, transform_local_rect};
@@ -130,7 +129,7 @@ fn read<T>(doc: &Document, node: NodeId, read: impl FnOnce(Content<'_>) -> T) ->
 struct Look {
     style: u64,
     width: u32,
-    bidi: UnicodeBidi,
+    bidi: &'static str,
     is_password: bool,
     is_multiline: bool,
     language: Option<Box<str>>,
@@ -157,6 +156,14 @@ fn text_styles(boxes: &mut BoxTree, style: &BoxStyle, is_multiline: bool) -> [St
         let style = boxes.push_style(style);
         inline_text_style_id(boxes, style)
     })
+}
+
+fn sand_unicode_bidi(doc: &Document, node: NodeId) -> &'static str {
+    let Some(style) = doc.style_id(node) else {
+        return "normal";
+    };
+    let styles = doc.styles();
+    crate::sand_style::box_inputs::unicode_bidi(&styles.pool, style)
 }
 
 /// A text field to lay out, with the size of its content box.
@@ -195,7 +202,7 @@ impl<'a> Field<'a> {
         let (doc, node) = (Some(self.doc), Some(self.node));
         let style = self.style.hash64();
         let width = self.width.to_bits();
-        let bidi = computed_unicode_bidi(doc, node);
+        let bidi = sand_unicode_bidi(self.doc, self.node);
         let language = node_language(doc, node);
         let value = content.shown(content.value);
         let placeholder = if value.is_empty() {

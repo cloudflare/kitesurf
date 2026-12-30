@@ -6,13 +6,14 @@
 //! counter properties, but a marker follows the list, its attributes and its items.
 
 use rustc_hash::FxHashMap;
-use style::selector_parser::PseudoElement;
+use sand::selectors::PseudoElement as SandPseudo;
 use wave_dom::element::ElementData;
 use wave_dom::flat_tree::{flat_children, flat_parent};
 use wave_dom::{Document, NodeId};
 
 use super::element_display;
-use crate::style_extract::{extract_box_style, DisplayMode};
+use crate::sand_style::box_style;
+use crate::style_extract::DisplayMode;
 
 /// The running number of one list, or of the items without a list in one parent.
 struct Scope {
@@ -145,15 +146,12 @@ pub(crate) fn parse_integer(raw: &str) -> Option<i32> {
     i32::try_from(signed).ok()
 }
 
-fn pseudo_is_item(doc: &Document, node: NodeId, pseudo: PseudoElement) -> bool {
-    let Some(data) = doc.stylo_data(node) else {
+fn pseudo_is_item(doc: &Document, node: NodeId, pseudo: SandPseudo) -> bool {
+    let Some(probed) = doc.pseudo_id(node, pseudo) else {
         return false;
     };
-    let data = data.borrow();
-    let Some(cv) = data.styles.pseudos.get(&pseudo) else {
-        return false;
-    };
-    let style = extract_box_style(cv);
+    let styles = doc.styles();
+    let style = box_style(&styles.pool, probed.style);
     style.display != DisplayMode::None
         && !style.content_none()
         && (style.display == DisplayMode::ListItem || style.is_inline_list_item())
@@ -161,7 +159,7 @@ fn pseudo_is_item(doc: &Document, node: NodeId, pseudo: PseudoElement) -> bool {
 
 pub(crate) fn count_items(doc: &Document, list: NodeId) -> i32 {
     let mut count = 0i32;
-    for pseudo in [PseudoElement::Before, PseudoElement::After] {
+    for pseudo in [SandPseudo::Before, SandPseudo::After] {
         if pseudo_is_item(doc, list, pseudo) {
             count = count.saturating_add(1);
         }
@@ -180,7 +178,7 @@ pub(crate) fn count_items(doc: &Document, list: NodeId) -> i32 {
         if is_list_item {
             count = count.saturating_add(1);
         }
-        for pseudo in [PseudoElement::Before, PseudoElement::After] {
+        for pseudo in [SandPseudo::Before, SandPseudo::After] {
             if pseudo_is_item(doc, node, pseudo) {
                 count = count.saturating_add(1);
             }

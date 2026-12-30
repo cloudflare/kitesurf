@@ -287,7 +287,10 @@ pub fn pseudo_quotes(
     node: NodeId,
     pseudo: PseudoElement,
 ) -> Quotes {
-    if pseudo.is_eager() {
+    if matches!(
+        pseudo,
+        PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+    ) {
         if let Some(style) = styles.pseudo_style_for(node.index() as usize, pseudo) {
             return style_quotes(pool, style);
         }
@@ -301,9 +304,6 @@ pub fn pseudo_style(
     node: NodeId,
     pseudo: PseudoElement,
 ) -> Option<BoxStyle> {
-    if !pseudo.is_eager() {
-        return None;
-    }
     let style = pseudo_style_id(styles, node, pseudo)?;
     Some(box_style(pool, style))
 }

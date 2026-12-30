@@ -1,4 +1,5 @@
 use super::*;
+use crate::counters::CounterOp;
 use sand::cascade::{build_rule_index, resolve_env};
 use sand::dom::{DefaultFontMetrics, DefaultMediaEnv};
 use wave_dom::sand_dom::{styled_by_both, SandDom};
@@ -22,6 +23,8 @@ fn display_flow_counters_match_stylo() {
         "content-visibility:auto",
         "counter-reset:a 3;counter-increment:b;counter-set:c 2",
         "counter-reset:a 1 b 2",
+        "counter-reset:none",
+        "counter-increment:none",
     ];
     for decl in declarations {
         let html = format!("<div id='x' style='{decl}'></div>");
@@ -31,7 +34,7 @@ fn display_flow_counters_match_stylo() {
         let id = styles.style_for(node.index() as usize);
         let pool = &styles.pool;
         let el = doc.element(node).expect("element");
-        let expected = crate::box_builder::element_box_style(&doc, node, el, &cv);
+        let expected = crate::style_extract::extract_box_style(&cv);
         assert_eq!(display(pool, id), expected.display, "{decl}");
         let (is_none, is_item) = element_display(pool, id);
         let box_ = cv.get_box();
@@ -55,12 +58,33 @@ fn display_flow_counters_match_stylo() {
             || !counters.counter_increment.is_empty()
             || !counters.counter_set.is_empty();
         assert_eq!(has_counters(pool, id), has, "{decl}");
-        assert_eq!(
-            counter_ops(pool, id),
-            crate::box_builder::counter_ops_from_computed(&cv),
-            "{decl}"
-        );
+        assert_eq!(counter_ops(pool, id), stylo_counter_ops(&cv), "{decl}");
     }
+}
+
+fn stylo_counter_ops(cv: &style::properties::ComputedValues) -> Vec<CounterOp> {
+    let counters = cv.get_counters();
+    let mut ops = Vec::new();
+    for pair in counters.counter_reset.iter() {
+        ops.push(CounterOp::Reset {
+            name: pair.name.0.to_string(),
+            value: pair.value,
+            reversed: pair.is_reversed,
+        });
+    }
+    for pair in counters.counter_increment.iter() {
+        ops.push(CounterOp::Increment {
+            name: pair.name.0.to_string(),
+            delta: pair.value,
+        });
+    }
+    for pair in counters.counter_set.iter() {
+        ops.push(CounterOp::Set {
+            name: pair.name.0.to_string(),
+            value: pair.value,
+        });
+    }
+    ops
 }
 
 #[test]
@@ -197,11 +221,12 @@ fn marker_inputs_match_stylo() {
         let cv = doc.computed_style(node).expect("stylo");
         let id = styles.style_for(node.index() as usize);
         let pool = &styles.pool;
-        assert_eq!(
-            marker_image_size(&doc, pool, id),
-            crate::box_builder::markers::marker_image_size(&doc, &cv),
-            "{decl}"
-        );
+        let expected = if decl.contains("linear-gradient") {
+            Some(NaturalSize::default())
+        } else {
+            None
+        };
+        assert_eq!(marker_image_size(&doc, pool, id), expected, "{decl}");
         let (kind, name) = list_style_type(pool, id);
         let expected = crate::style_extract::extract_box_style(&cv);
         assert_eq!(kind, expected.list_style_type(), "{decl}");

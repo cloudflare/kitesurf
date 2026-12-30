@@ -15,7 +15,7 @@ use wave_text::first_letter::{find_first_letter, FirstLetter};
 
 use super::Builder;
 use crate::box_tree::{is_inline_level_box, BoxKind, PseudoSource, StyleId, TextSlice};
-use crate::style_extract::{extract_box_style, FloatSide, PositionKind};
+use crate::style_extract::{FloatSide, PositionKind};
 use crate::BoxId;
 
 /// A block container that still waits for its first letter. `line_start` and `inline_start` are
@@ -39,7 +39,7 @@ pub(super) struct FirstLetterState {
 impl FirstLetterState {
     pub(super) fn new(doc: &Document) -> Self {
         Self {
-            has_rules: doc.may_have_pseudo_rules(&PseudoElement::FirstLetter),
+            has_rules: doc.has_pseudo_rules(sand::selectors::PseudoElement::FirstLetter),
             ..Self::default()
         }
     }
@@ -82,7 +82,7 @@ impl Builder<'_> {
             kind.is_direct_inline_host()
                 && self
                     .doc
-                    .probe_pseudo_style(node, PseudoElement::FirstLetter)
+                    .pseudo_id(node, sand::selectors::PseudoElement::FirstLetter)
                     .is_some()
         });
         let origin = own.or_else(|| outer.filter(|_| is_block).map(|search| search.origin));
@@ -182,7 +182,11 @@ impl Builder<'_> {
             pseudo: PseudoElement::FirstLetter,
             parent,
         };
-        let style = extract_box_style(&*source.style(self.doc)?);
+        let style = {
+            let sand_style = source.sand_style_id(self.doc)?;
+            let styles = self.doc.styles();
+            crate::sand_style::box_style(&styles.pool, sand_style)
+        };
         let kind = if style.float == FloatSide::None {
             BoxKind::Inline
         } else {
