@@ -943,9 +943,9 @@ pub struct DomHandle {
     /// True while the page has an `animation*` listener. Resolves always track animation
     /// phases, but rank and queue events only while this is set.
     animation_events_requested: Cell<bool>,
-    /// Element.animate effects. Each resolve samples them into stylo's script animations,
-    /// and a running one keeps `animating` set the way a CSS animation does.
-    waapi: RefCell<style::waapi::Waapi>,
+    /// Element.animate effects. Each resolve samples them into Sand's animation set and
+    /// feeds Stylo's script animations; a running one keeps `animating` set.
+    waapi: RefCell<crate::sand_style::waapi::Waapi>,
     /// `Off` skips style and layout entirely, for callers that only need the DOM.
     layout_mode: Cell<LayoutMode>,
     /// `position: sticky` nodes found by the last layout.
@@ -1352,7 +1352,7 @@ impl DomHandle {
             animation_states: RefCell::new(AnimationStates::default()),
             animation_events: RefCell::new(Vec::new()),
             animation_events_requested: Cell::new(false),
-            waapi: RefCell::new(style::waapi::Waapi::default()),
+            waapi: RefCell::new(crate::sand_style::waapi::Waapi::default()),
             sticky_nodes: RefCell::new(Vec::new()),
             sticky_collected: Cell::new(false),
             sticky_scroll_dirty: Cell::new(false),
@@ -1625,7 +1625,21 @@ impl DomHandle {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let waapi_running = {
                 let mut waapi = self.waapi.borrow_mut();
-                !waapi.is_empty() && waapi.sample(&mut doc.dom, now * 1000.0)
+                if waapi.is_empty() {
+                    false
+                } else {
+                    let report = {
+                        let mut set = doc.dom.sand_animations_mut();
+                        waapi.sample_live(&mut set, now * 1000.0, |node, raw| {
+                            let Some(id) = style::waapi::wave_node(&doc.dom, node) else {
+                                return false;
+                            };
+                            (raw == 0 || id.raw() == raw) && doc.dom.is_in_document(id)
+                        })
+                    };
+                    style::waapi::feed_stylo_scripts(&mut doc.dom, &waapi, &report);
+                    report.running
+                }
             };
             self.pending_redraw.store(false, Ordering::Relaxed);
             if doc.dom.has_size_container() {

@@ -99,6 +99,17 @@ fn computed_timing_matches_chrome() {
 }
 
 #[test]
+fn effect_easing_applies_to_the_directed_progress() {
+    let timing = parse_timing(T0, "ease-in").expect("ease-in");
+    let p = computed_timing(&timing, Some(300.0), 1.0)
+        .progress
+        .expect("progress");
+    assert!((p - 0.12957676074547098).abs() < 1e-6, "{p}");
+    assert!(parse_easing("bogus").is_err());
+    assert!(parse_easing("initial").is_err());
+}
+
+#[test]
 fn occurrence_ordinals_count_duplicates_from_the_end() {
     assert_eq!(occurrence_ordinals(["a"]), vec![0]);
     assert_eq!(occurrence_ordinals(["a", "b", "a"]), vec![1, 0, 0]);

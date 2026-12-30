@@ -4,7 +4,6 @@
 
 //! The driver that joins Wave DOM changes to Sand style resolution.
 
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -374,8 +373,8 @@ impl SandStyles {
         }
     }
 
-    /// Restyles the marked elements at timeline time `now`.
-    pub fn resolve(&mut self, doc: &Document, now: f64) {
+    /// Restyles the marked elements at timeline time `now_ms`, in milliseconds.
+    pub fn resolve(&mut self, doc: &Document, now_ms: f64) {
         let dom = SandDom::new(doc);
         let viewport = doc.viewport();
         let quirks = doc.is_quirks_mode();
@@ -453,7 +452,7 @@ impl SandStyles {
         self.last_report = report;
         self.full = false;
         self.styled_once = true;
-        self.update_animations(doc, now, prev_len);
+        self.update_animations(doc, now_ms, prev_len);
         for id in reused {
             self.unstyled.remove(&id);
         }

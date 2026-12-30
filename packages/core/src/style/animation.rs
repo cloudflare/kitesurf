@@ -7,7 +7,8 @@
 use wasm_bindgen::prelude::*;
 
 use crate::DomHandle;
-use crate::style::waapi::parse_timing;
+use crate::sand_style::animations::Playback;
+use crate::sand_style::waapi::parse_timing;
 
 fn take_events<T: serde::Serialize>(
     events: &std::cell::RefCell<Vec<T>>,
@@ -45,16 +46,12 @@ impl DomHandle {
             None
         } else {
             self.resolve_node_id(node_id)
+                .map(|node| (sand::dom::NodeId(node.index()), node.raw()))
         };
-        let doc = self
-            .doc
-            .try_borrow()
-            .map_err(|_| JsError::new("document is busy"))?;
         self.waapi
             .borrow_mut()
-            .set_effect(&doc, id, target, keyframes_json, timing)
+            .set_effect_raw(id, target, keyframes_json, timing)
             .map_err(|e| JsError::new(&e))?;
-        drop(doc);
         self.layout_dirty.set(true);
         Ok(())
     }
@@ -71,7 +68,7 @@ impl DomHandle {
     ) {
         self.waapi.borrow_mut().set_playback(
             id,
-            crate::style::waapi::Playback {
+            Playback {
                 start_epoch_ms,
                 hold_ms,
                 rate,
@@ -130,7 +127,7 @@ impl DomHandle {
                 self.doc.try_borrow(),
                 self.animation_states.try_borrow_mut(),
             ) {
-                crate::style::transitions::refresh_tracked_ranks(&doc, &mut states);
+                crate::sand_style::animation_events::refresh_tracked_ranks(&doc.dom, &mut states);
             }
         } else if !requested {
             self.animation_events.borrow_mut().clear();

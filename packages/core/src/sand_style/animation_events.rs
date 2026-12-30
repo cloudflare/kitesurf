@@ -34,7 +34,7 @@ fn phase_at(now: f64, start_time: f64, duration: f64) -> Phase {
 }
 
 #[derive(Clone, Debug)]
-struct Tracked {
+pub(crate) struct Tracked {
     node_id: u32,
     phase: Phase,
     start_time: f64,
@@ -42,7 +42,7 @@ struct Tracked {
 }
 
 #[derive(Clone, Debug)]
-struct TrackedAnimation {
+pub(crate) struct TrackedAnimation {
     node_id: u32,
     name: String,
     position: usize,
@@ -134,6 +134,18 @@ fn serialize_pseudo<S: serde::Serializer>(
     }
 }
 
+/// Refresh cached document-order ranks of tracked animations after a DOM reorder.
+pub(crate) fn refresh_tracked_ranks(doc: &Document, states: &mut AnimationStates) {
+    if states.is_empty() {
+        return;
+    }
+    let needed: HashSet<NodeId> = states.keys().map(|key| key.0).collect();
+    let ranks = tree_ranks(doc, &needed);
+    for (key, tracked) in states.iter_mut() {
+        tracked.rank = ranks.get(&key.0).copied().unwrap_or(tracked.rank);
+    }
+}
+
 /// Twin of `style::transitions::tree_ranks`, walking the Sand flat tree.
 pub(crate) fn tree_ranks(doc: &Document, needed: &HashSet<NodeId>) -> HashMap<NodeId, usize> {
     let mut ranks = HashMap::new();
@@ -156,6 +168,13 @@ pub(crate) fn tree_ranks(doc: &Document, needed: &HashSet<NodeId>) -> HashMap<No
         stack.extend(flat_tree::flat_children(doc, id).into_iter().rev());
     }
     ranks
+}
+
+/// Whether a Sand node id still names a node connected to the document.
+fn in_document(doc: &Document, node: NodeId) -> bool {
+    doc.node_slot_generation(node.0)
+        .and_then(|generation| wave_dom::NodeId::from_parts(node.0, generation))
+        .is_some_and(|id| doc.is_in_document(id))
 }
 
 fn live_animations(
@@ -193,6 +212,9 @@ fn live_animations(
     let mut positions: HashMap<ElementKey, usize> = HashMap::new();
     for (key, animation) in set.animations() {
         if animation.id.is_some() {
+            continue;
+        }
+        if !in_document(doc, key.0) {
             continue;
         }
         let Some(external) = external_node_id(key.0) else {
@@ -435,11 +457,15 @@ fn emit_span(
 
 fn live_transitions(
     set: &AnimationSet,
+    doc: &Document,
     now: f64,
     mut external_node_id: impl FnMut(NodeId) -> Option<u32>,
 ) -> TransitionStates {
     let mut live: TransitionStates = HashMap::new();
     for (key, transition) in set.transitions() {
+        if !in_document(doc, key.0) {
+            continue;
+        }
         let Some(external) = external_node_id(key.0) else {
             continue;
         };
@@ -466,12 +492,13 @@ fn live_transitions(
 /// Twin of `style::transitions::collect_events`.
 pub(crate) fn collect_events(
     set: &AnimationSet,
+    doc: &Document,
     now: f64,
     prev: &mut TransitionStates,
     out: &mut Vec<TransitionEvent>,
     external_node_id: impl FnMut(NodeId) -> Option<u32>,
 ) {
-    let live = live_transitions(set, now, external_node_id);
+    let live = live_transitions(set, doc, now, external_node_id);
     let mut visit = |key: &(NodeId, Option<PseudoElement>, PropertyId),
                      previous: Option<&Tracked>,
                      current: Option<&Tracked>| {
