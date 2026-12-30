@@ -882,26 +882,69 @@ impl ConstraintSpace {
     /// text is laid out, and text in many places can share the rest. The available block size
     /// stays: a box in the text that runs down the page ends its lines there.
     pub(crate) fn without_position(&self) -> Self {
-        let mut space = Self {
-            top_strut: self.normalized_top_strut(false),
-            abs_block_y: 0.0,
-            keep_inline_band: self.normalized_band(false),
-            ..self.clone()
-        };
-        space.set_fragmentainer_offset(self.normalized_offset());
-        space.set_keep_inline_extent(self.normalized_extent(false));
-        space
+        self.normalized(false)
     }
     /// These constraints as far as the size of a box can depend on them. That is what the caches of
     /// sizes and layouts have in their keys.
     pub(crate) fn without_place(&self) -> Self {
-        let mut space = Self {
-            top_strut: self.normalized_top_strut(true),
-            keep_inline_band: self.normalized_band(true),
-            ..self.without_position()
-        };
-        space.set_keep_inline_extent(self.normalized_extent(true));
+        self.normalized(true)
+    }
+    /// A copy with the position fields normalized. `place` keeps the band, extent and strut flag
+    /// that sizes still depend on, as `without_place` does.
+    fn normalized(&self, place: bool) -> Self {
+        let mut space = self.clone();
+        space.top_strut = self.normalized_top_strut(place);
+        space.abs_block_y = 0.0;
+        space.keep_inline_band = self.normalized_band(place);
+        space.set_fragmentainer_offset(self.normalized_offset());
+        space.set_keep_inline_extent(self.normalized_extent(place));
         space
+    }
+    /// Whether `known` equals this space as `without_position` (`place` false) or `without_place`
+    /// (true) would build it, without cloning this space.
+    fn equals_normalized(&self, known: &Self, place: bool) -> bool {
+        self.available == known.available
+            && self.pct_inline == known.pct_inline
+            && self.pct_block == known.pct_block
+            && self.fixed_inline == known.fixed_inline
+            && self.fixed_block == known.fixed_block
+            && self.shared_flags() == known.shared_flags()
+            && self.normalized_top_strut(place) == known.top_strut
+            && known.abs_block_y == 0.0
+            && self.bfc_inline_offset == known.bfc_inline_offset
+            && self.bfc_container_inline == known.bfc_container_inline
+            && self.used_inline == known.used_inline
+            && self.used_block == known.used_block
+            && self.normalized_band(place) == known.keep_inline_band
+            && self.normalized_extent(place) == known.keep_inline_extent
+            && self.grown_box == known.grown_box
+            && self.content_sized == known.content_sized
+            && self.normalized_offset() == known.fragmentainer_offset
+            && self.rare_eq(known)
+    }
+    /// The bools and small enums of a space in one word. The pattern names every field, so a
+    /// new field fails to compile until it is classified as shared or position-only.
+    #[rustfmt::skip]
+    fn shared_flags(&self) -> u64 {
+        let Self {
+            available: _, pct_inline: _, pct_block: _, fixed_inline: _, fixed_block: _,
+            writing_mode, cb_writing_mode, direction, is_new_bfc, quirks_mode,
+            top_strut: _, abs_block_y: _, bfc_inline_offset: _, bfc_container_inline: _,
+            used_inline: _, used_block: _, keep_inline_band: _, definite_block,
+            stretch_collapses, quirk_pct_block, pct_block_from_cell, empties_scrollers,
+            orthogonal, ignore_preferred_inline, keep_inline_extent: _, grown_box,
+            content_sized, fragmentainer_offset: _, subgrid_cols, subgrid_rows, subgrid_gaps,
+            rare: _,
+        } = self;
+        u64::from(*writing_mode as u8) | u64::from(*cb_writing_mode as u8) << 8
+            | u64::from(*direction as u8) << 16 | u64::from(*definite_block) << 24
+            | u64::from(*quirks_mode) << 25 | u64::from(*is_new_bfc) << 26
+            | u64::from(*orthogonal) << 27 | u64::from(*quirk_pct_block) << 28
+            | u64::from(*pct_block_from_cell) << 29 | u64::from(*empties_scrollers) << 30
+            | u64::from(*ignore_preferred_inline) << 31 | u64::from(stretch_collapses.0) << 32
+            | u64::from(stretch_collapses.1) << 33 | u64::from(content_sized.is_some()) << 34
+            | u64::from(grown_box.is_some()) << 35 | u64::from(subgrid_cols.is_some()) << 36
+            | u64::from(subgrid_rows.is_some()) << 37 | u64::from(subgrid_gaps.is_some()) << 38
     }
     /// The fragmentainer offset of `without_position`: only a paginating box needs it.
     fn normalized_offset(&self) -> f32 {
@@ -940,7 +983,7 @@ impl ConstraintSpace {
     }
     /// Fingerprint of a space in the form `without_position` or `without_place` gives it. Equal
     /// spaces have equal fingerprints; a collision only costs a comparison.
-    fn shared_hash(&self) -> u64 {
+    fn shared_hash(&self, place: bool) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         mix_word(
             &mut hash,
@@ -950,50 +993,29 @@ impl ConstraintSpace {
         mix_word(&mut hash, option_pair(self.pct_inline, self.pct_block));
         mix_word(&mut hash, option_pair(self.fixed_inline, self.fixed_block));
         mix_word(&mut hash, option_pair(self.used_inline, self.used_block));
+        mix_word(&mut hash, self.shared_flags());
+        let strut = self.normalized_top_strut(place);
         mix_word(
             &mut hash,
-            u64::from(self.writing_mode as u8)
-                | u64::from(self.cb_writing_mode as u8) << 8
-                | u64::from(self.direction as u8) << 16
-                | u64::from(self.definite_block) << 24
-                | u64::from(self.quirks_mode) << 25
-                | u64::from(self.is_new_bfc) << 26
-                | u64::from(self.orthogonal) << 27
-                | u64::from(self.quirk_pct_block) << 28
-                | u64::from(self.pct_block_from_cell) << 29
-                | u64::from(self.empties_scrollers) << 30
-                | u64::from(self.ignore_preferred_inline) << 31
-                | u64::from(self.stretch_collapses.0) << 32
-                | u64::from(self.stretch_collapses.1) << 33
-                | u64::from(self.content_sized.is_some()) << 34
-                | u64::from(self.grown_box.is_some()) << 35
-                | u64::from(self.subgrid_cols.is_some()) << 36
-                | u64::from(self.subgrid_rows.is_some()) << 37
-                | u64::from(self.subgrid_gaps.is_some()) << 38,
-        );
-        mix_word(
-            &mut hash,
-            canonical_f32_bits(self.top_strut.positive)
-                ^ canonical_f32_bits(self.top_strut.negative).rotate_left(21)
-                ^ canonical_f32_bits(self.top_strut.quirky).rotate_left(42)
-                ^ u64::from(self.top_strut.ignores_quirky).rotate_left(63),
+            canonical_f32_bits(strut.positive)
+                ^ canonical_f32_bits(strut.negative).rotate_left(21)
+                ^ canonical_f32_bits(strut.quirky).rotate_left(42)
+                ^ u64::from(strut.ignores_quirky).rotate_left(63),
         );
         mix_word(
             &mut hash,
             canonical_f32_bits(self.bfc_inline_offset)
                 ^ canonical_f32_bits(self.bfc_container_inline).rotate_left(32),
         );
+        let band = self.normalized_band(place);
         mix_word(
             &mut hash,
-            canonical_f32_bits(self.keep_inline_band.0)
-                ^ canonical_f32_bits(self.keep_inline_band.1).rotate_left(32),
+            canonical_f32_bits(band.0) ^ canonical_f32_bits(band.1).rotate_left(32),
         );
+        let extent = self.normalized_extent(place);
         mix_word(
             &mut hash,
-            option_pair(
-                self.keep_inline_extent.map(|extent| extent.0),
-                self.keep_inline_extent.map(|extent| extent.1),
-            ),
+            option_pair(extent.map(|extent| extent.0), extent.map(|extent| extent.1)),
         );
         mix_word(
             &mut hash,
@@ -1003,7 +1025,7 @@ impl ConstraintSpace {
             &mut hash,
             option_pair(
                 self.fragmentainer_block_size,
-                Some(self.fragmentainer_offset),
+                Some(self.normalized_offset()),
             ),
         );
         mix_word(
@@ -1281,22 +1303,20 @@ impl SharedSpaces {
         &mut self,
         space: &ConstraintSpace,
     ) -> Rc<ConstraintSpace> {
-        let normalized = space.without_position();
-        let hash = normalized.shared_hash();
-        if let Some(known) = self.find(hash, |known| *known == normalized) {
-            return known;
-        }
-        self.insert(hash, Rc::new(normalized))
+        self.share(space, false)
     }
 
     /// Share `space` as far as the size of its box can depend on it.
     pub(crate) fn share_without_place(&mut self, space: &ConstraintSpace) -> Rc<ConstraintSpace> {
-        let normalized = space.without_place();
-        let hash = normalized.shared_hash();
-        if let Some(known) = self.find(hash, |known| *known == normalized) {
+        self.share(space, true)
+    }
+
+    fn share(&mut self, space: &ConstraintSpace, place: bool) -> Rc<ConstraintSpace> {
+        let hash = space.shared_hash(place);
+        if let Some(known) = self.find(hash, |known| space.equals_normalized(known, place)) {
             return known;
         }
-        self.insert(hash, Rc::new(normalized))
+        self.insert(hash, Rc::new(space.normalized(place)))
     }
 
     fn find(

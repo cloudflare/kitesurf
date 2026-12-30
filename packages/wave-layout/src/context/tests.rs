@@ -309,16 +309,16 @@ fn shared_spaces_match_normalized_spaces_without_copying_them() {
     shifted.set_fragmentainer_offset(11.0);
     assert_eq!(shifted.without_position(), positioned);
     assert_eq!(
-        shifted.without_position().shared_hash(),
-        base.without_position().shared_hash()
+        shifted.without_position().shared_hash(false),
+        base.without_position().shared_hash(false)
     );
     let mut wider = base.clone();
     wider.available.inline = 801.0;
     assert_ne!(wider.without_position(), positioned);
     assert_ne!(wider.without_place(), placed);
     assert_ne!(
-        wider.without_position().shared_hash(),
-        base.without_position().shared_hash()
+        wider.without_position().shared_hash(false),
+        base.without_position().shared_hash(false)
     );
     let mut shared = SharedSpaces::default();
     let first = shared.share_without_position(&base);
@@ -328,6 +328,42 @@ fn shared_spaces_match_normalized_spaces_without_copying_them() {
     let placed_shared = shared.share_without_place(&base);
     assert_eq!(*placed_shared, placed);
     assert_eq!(shared.len, 2);
+}
+
+#[test]
+fn shared_spaces_match_the_copy_on_nan_zero_and_place_fields() {
+    let mut shared = SharedSpaces::default();
+    let mut base = viewport(800.0, 600.0);
+    base.set_keep_inline_extent(Some((1.0, 2.0)));
+    let mut placed = base.clone();
+    placed.set_keep_inline_extent(Some((3.0, 4.0)));
+    let first = shared.share_without_place(&base);
+    let second = shared.share_without_place(&placed);
+    assert!(!Rc::ptr_eq(&first, &second));
+    assert_eq!(*first, base.without_place());
+    assert_eq!(*second, placed.without_place());
+
+    let mut nan = viewport(800.0, 600.0);
+    nan.available.inline = f32::NAN;
+    let mut same_nan = viewport(800.0, 600.0);
+    same_nan.available.inline = f32::NAN;
+    assert_ne!(nan.without_position(), same_nan.without_position());
+    let nan_first = shared.share_without_position(&nan);
+    let nan_second = shared.share_without_position(&same_nan);
+    assert!(!Rc::ptr_eq(&nan_first, &nan_second));
+
+    let mut zero = viewport(800.0, 600.0);
+    zero.available.inline = 0.0;
+    let mut negative = viewport(800.0, 600.0);
+    negative.available.inline = -0.0;
+    assert_eq!(zero.without_position(), negative.without_position());
+    let zero_first = shared.share_without_position(&zero);
+    let zero_second = shared.share_without_position(&negative);
+    assert!(Rc::ptr_eq(&zero_first, &zero_second));
+
+    let infinite = shared.share_without_place(&viewport(800.0, 600.0));
+    let infinite_again = shared.share_without_place(&viewport(800.0, 600.0));
+    assert!(Rc::ptr_eq(&infinite, &infinite_again));
 }
 
 #[test]
