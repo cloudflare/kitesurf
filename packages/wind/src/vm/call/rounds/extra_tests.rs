@@ -309,6 +309,112 @@ fn array_from_plain_iterables_and_mapped_set_shortcut() {
 }
 
 #[test]
+fn array_from_mapped_indexed_array_likes_after_warmup() {
+    check(
+        r#"
+        (() => {
+            Array.from({ length: 1 }, (_, i) => i);
+            Array.from({ length: 1 }, (_, i) => i);
+            const d = { length: 2 };
+            Object.defineProperty(d, "0", { value: "d" });
+            const it = {
+                length: 2,
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return {
+                        next() {
+                            return i < 2 ? { value: "i" + (i++), done: false } : { done: true };
+                        },
+                    };
+                },
+            };
+            const np = Object.create(null);
+            np.length = 3;
+            const o = Object.create(null);
+            o.length = 2;
+            o[0] = "z";
+            const getter = { length: 2, get 0() { return "g"; }, 1: "b" };
+            const assigned = Object.assign(Object.create(null), { length: 2, 0: "x", 1: "y" });
+            return [
+                Array.from({ length: 2, 0: "a", 1: "b" }, (x) => x + "!").join(","),
+                Array.from({ 0: "a", length: 2 }, (x) => x + "!").join(","),
+                Array.from(getter, (x) => x + "!").join(","),
+                Array.from(d, (x) => x + "!").join(","),
+                Array.from(assigned, (x) => x + "!").join(","),
+                Array.from(o, (x) => x + "!").join(","),
+                Array.from(np, (v, i) => String(v) + i).join(","),
+                Array.from(it, (x) => x + "!").join(","),
+            ].join("|");
+        })()
+        "#,
+        concat!(
+            "a!,b!|a!,undefined!|g!,b!|d!,undefined!|x!,y!|z!,undefined!|",
+            "undefined0,undefined1,undefined2|i0!,i1!"
+        ),
+    );
+    check(
+        r#"
+        (() => {
+            Array.from({ length: 1 }, (_, i) => i);
+            Array.from({ length: 1 }, (_, i) => i);
+            const foo = { length: 2, foo: 1 };
+            const first = Array.from(foo, (v, k) => {
+                if (k === 0) foo[1] = 9;
+                return String(v) + "!";
+            }).join(",");
+            let second;
+            try {
+                const m1 = { length: 3 };
+                second = Array.from(m1, (v, k) => {
+                    if (k === 0) Object.prototype[1] = 77;
+                    return String(v) + "!";
+                }).join(",");
+            } finally {
+                delete Object.prototype[1];
+            }
+            let third;
+            try {
+                const m2 = { length: 3 };
+                third = Array.from(m2, (v, k) => {
+                    if (k === 0) Array.prototype.push.call(Object.prototype, 77);
+                    return String(v) + "!";
+                }).join(",");
+            } finally {
+                delete Object.prototype[0];
+                delete Object.prototype.length;
+            }
+            const p = { length: 2 };
+            Object.setPrototypeOf(p, { 0: "P" });
+            const fourth = Array.from(p, (x) => x + "!").join(",");
+            let fifth;
+            try {
+                Object.defineProperty(Object.prototype, "1", { value: "Q", configurable: true });
+                fifth = Array.from({ length: 2 }, (x) => String(x) + "!").join(",");
+            } finally {
+                delete Object.prototype[1];
+            }
+            return [
+                first,
+                second,
+                third,
+                fourth,
+                fifth,
+                Array.from({ get length() { return 2; } }, (x) => x + "!").join(","),
+                Array.from({ length: "2", 0: "a", 1: "b" }, (x) => x + "!").join(","),
+                Array.from({ length: 2.5, 0: "a", 1: "b" }, (x) => x + "!").join(","),
+                Array.from({ length: -1 }, (x) => x + "!").join(","),
+                Array.from({ length: 0 }, () => { throw new Error("no"); }).join(","),
+            ].join("|");
+        })()
+        "#,
+        concat!(
+            "undefined!,9!|undefined!,77!,undefined!|undefined!,undefined!,undefined!|",
+            "P!,undefined!|undefined!,Q!|undefined!,undefined!|a!,b!|a!,b!||"
+        ),
+    );
+}
+
+#[test]
 fn array_from_mutated_set_iterator_bypasses_shortcut() {
     check(
         r#"
