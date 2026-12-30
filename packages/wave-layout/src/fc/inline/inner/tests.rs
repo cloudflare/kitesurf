@@ -3864,10 +3864,15 @@ fn kerning_across_spaces_matches_expected_widths() {
             let mut tree = BoxTree::new();
             let root_id = root(&mut tree, style.clone());
             if per_word {
-                for (index, word) in value.split(' ').enumerate() {
-                    if index > 0 {
-                        text(&mut tree, root_id, " ", style.clone());
-                    }
+                let mut words = value.split(' ');
+                aligned_text(
+                    &mut tree,
+                    root_id,
+                    words.next().unwrap_or(""),
+                    style.clone(),
+                );
+                for word in words {
+                    text(&mut tree, root_id, " ", style.clone());
                     aligned_text(&mut tree, root_id, word, style.clone());
                 }
             } else {

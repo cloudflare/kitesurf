@@ -48,16 +48,17 @@ impl FragmentTree {
         let payload = text.and_then(|text| self.get(text)).map(Fragment::payload);
         if let Some(FragmentPayload::LineRange { start, len }) = payload {
             let line_items = &mut self.line_items;
-            if let Some(lines) = self.lines.get_mut(start, len as usize) {
-                for line in lines {
-                    line.rect.x += dx;
-                    line.rect.y += dy;
-                    if let Some(items) = line_items.get_mut(line.item_start, line.item_len as usize)
-                    {
-                        for item in items {
-                            shift_line_item(item, dx, dy);
-                        }
-                    }
+            for line in self
+                .lines
+                .get_mut(start, len as usize)
+                .into_iter()
+                .flatten()
+            {
+                line.rect.x += dx;
+                line.rect.y += dy;
+                let items = line_items.get_mut(line.item_start, line.item_len as usize);
+                for item in items.into_iter().flatten() {
+                    shift_line_item(item, dx, dy);
                 }
             }
         }

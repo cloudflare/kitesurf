@@ -343,7 +343,8 @@ fn map_local(transform: RectTransform, x: f32, y: f32) -> Option<(f32, f32)> {
     (lx.is_finite() && ly.is_finite()).then_some((lx, ly))
 }
 
-/// Maps a viewport point into a fragment's local space, inverting the projection bounding rects use.
+/// Maps a viewport point into the local space of a fragment, inverting the projection that
+/// bounding rects use.
 pub(crate) fn viewport_to_local(
     tree: &FragmentTree,
     frag_id: FragmentId,

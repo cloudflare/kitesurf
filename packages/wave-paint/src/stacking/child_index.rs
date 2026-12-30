@@ -48,6 +48,30 @@ impl ParentIndex {
         }
     }
 
+    /// Widens the span of the child in slot `k`. Returns whether the ancestors already cover it.
+    fn widen_child(&mut self, k: usize, span: (f32, f32)) -> bool {
+        let slot = k as u32;
+        let Err(at) = self.unbounded.binary_search(&slot) else {
+            return true;
+        };
+        if !(span.0.is_finite() && span.1.is_finite()) {
+            let mut unbounded = self.unbounded.to_vec();
+            unbounded.insert(at, slot);
+            self.unbounded = unbounded.into_boxed_slice();
+            return false;
+        }
+        if self.spans[k].1 <= span.0 && self.spans[k].2 >= span.1 {
+            return true;
+        }
+        for s in &mut self.spans[..=k] {
+            s.1 = s.1.min(span.0);
+        }
+        for s in &mut self.spans[k..] {
+            s.2 = s.2.max(span.1);
+        }
+        false
+    }
+
     /// Visit the children that can cross `[top, bottom]`, in descending slot order, with the
     /// unbounded ones always included.
     pub(super) fn visit_rev(&self, top: f32, bottom: f32, mut visit: impl FnMut(Piece)) {
@@ -259,25 +283,8 @@ impl PlanStyleCache {
                     let Some(k) = parent_index.spans.iter().position(|s| s.0 == child) else {
                         return;
                     };
-                    let slot = k as u32;
-                    let place = parent_index.unbounded.binary_search(&slot);
-                    if place.is_ok() {
+                    if parent_index.widen_child(k, span) {
                         break;
-                    }
-                    if span.0.is_finite() && span.1.is_finite() {
-                        if parent_index.spans[k].1 <= span.0 && parent_index.spans[k].2 >= span.1 {
-                            break;
-                        }
-                        for s in &mut parent_index.spans[..=k] {
-                            s.1 = s.1.min(span.0);
-                        }
-                        for s in &mut parent_index.spans[k..] {
-                            s.2 = s.2.max(span.1);
-                        }
-                    } else if let Err(at) = place {
-                        let mut unbounded = parent_index.unbounded.to_vec();
-                        unbounded.insert(at, slot);
-                        parent_index.unbounded = unbounded.into_boxed_slice();
                     }
                 }
                 child = parent;
