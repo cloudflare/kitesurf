@@ -418,6 +418,32 @@ g = {
 var defProp = g.Object.defineProperty;
 var setProto = g.Object.setPrototypeOf;
 var symTag = g.Symbol && g.Symbol.toStringTag;
+var objectCreate = g.Object.create;
+var objectFreeze = g.Object.freeze;
+var objectIs = g.Object.is;
+var weakGet = g.WeakMap.prototype.get;
+var weakSet = g.WeakMap.prototype.set;
+var arrayPush = g.Array.prototype.push;
+var hasOwn = g.Object.prototype.hasOwnProperty;
+function own(o, k) { return reflectApply(hasOwn, o, [k]); }
+function field(o, k) { return own(o, k) ? o[k] : undefined; }
+function need(res, k) {
+  if (!own(res, k)) throw new CompileError("WebAssembly host bridge reply is missing " + k);
+  return res[k];
+}
+function hid(o) {
+  if (!own(o, "_id")) throw new g.TypeError("Illegal invocation");
+  return o._id;
+}
+function obj() {
+  var o = objectCreate(null);
+  for (var i = 0; i < arguments.length; i += 2) o[arguments[i]] = arguments[i + 1];
+  return o;
+}
+function push(list, value) { reflectApply(arrayPush, list, [value]); }
+function wmGet(map, key) { return reflectApply(weakGet, map, [key]); }
+function wmSet(map, key, value) { reflectApply(weakSet, map, [key, value]); }
+function nullArray(n) { var a = new g.Array(n); setProto(a, null); return a; }
 
 function detachBuffer(buf) {
   if (!buf || typeof arrayBufferTransfer !== "function") return;
@@ -444,7 +470,7 @@ var f64Scratch = new g.Float64Array(1);
 var u32Scratch = new g.Uint32Array(f64Scratch.buffer);
 
 // Handle <-> wrapper caches and JS callback/externref identity tables.
-var handleToObj = Object.create(null);
+var handleToObj = objectCreate(null);
 var objToHandle = new g.WeakMap();
 var cbList = [null];
 var cbToId = new g.WeakMap();
@@ -453,20 +479,20 @@ var refToId = new g.WeakMap();
 var trackedMemories = [];
 
 function registerCallback(fn) {
-  var id = cbToId.get(fn);
+  var id = wmGet(cbToId, fn);
   if (id) return id;
   id = cbList.length;
-  cbList.push(fn);
-  cbToId.set(fn, id);
+  push(cbList, fn);
+  wmSet(cbToId, fn, id);
   return id;
 }
 
 function registerExternRef(obj) {
-  var id = refToId.get(obj);
+  var id = wmGet(refToId, obj);
   if (id) return id;
   id = refList.length;
-  refList.push(obj);
-  refToId.set(obj, id);
+  push(refList, obj);
+  wmSet(refToId, obj, id);
   return id;
 }
 
@@ -480,13 +506,13 @@ function toWasmBigInt(v) {
   if (isObjectOrFn(v)) {
     var fn = v.valueOf;
     if (typeof fn === "function") {
-      var r = fn.call(v);
+      var r = reflectApply(fn, v, []);
       if (!isObjectOrFn(r)) prim = r;
     }
     if (isObjectOrFn(prim)) {
       fn = v.toString;
       if (typeof fn === "function") {
-        var r2 = fn.call(v);
+        var r2 = reflectApply(fn, v, []);
         if (!isObjectOrFn(r2)) prim = r2;
       }
     }
@@ -528,7 +554,10 @@ function callHost(req, bin) {
     throw new CompileError("WebAssembly host bridge is unavailable");
   }
   var res = jsonParse(raw);
-  if (!res.ok) {
+  if (!res || typeof res !== "object" || !own(res, "ok")) {
+    throw new CompileError("WebAssembly host bridge reply is invalid");
+  }
+  if (res.ok !== true) {
     throw makeHostError(res);
   }
   return res;
@@ -540,7 +569,7 @@ function syncAllToHost() {
     if (!m || !m._buf) continue;
     var view = new g.Uint8Array(m._buf);
     if (view.byteLength > 0) {
-      hostCall(jsonStringify({ op: "mem_write", id: m._id }), view);
+      hostCall(jsonStringify(obj("op", "mem_write", "id", hid(m))), view);
     }
   }
 }
@@ -549,60 +578,63 @@ function syncAllFromHost() {
   for (var i = 0; i < trackedMemories.length; i++) {
     var m = trackedMemories[i];
     if (!m || !m._buf) continue;
-    var info = callHost({ op: "mem_len", id: m._id });
-    if (info.len !== m._buf.byteLength) {
+    var info = callHost(obj("op", "mem_len", "id", hid(m)));
+    var len = need(info, "len");
+    if (len !== m._buf.byteLength) {
       var old = m._buf;
-      m._buf = new g.ArrayBuffer(info.len);
+      m._buf = new g.ArrayBuffer(len);
       detachBuffer(old);
     }
-    if (info.len > 0) {
+    if (len > 0) {
       var view = new g.Uint8Array(m._buf);
-      hostMemRead(m._id, view, info.len);
+      hostMemRead(hid(m), view, len);
     }
   }
 }
 
 function encodeVal(v) {
-  if (v === undefined) return { t: "u" };
-  if (v === null) return { t: "nl" };
+  if (v === undefined) return obj("t", "u");
+  if (v === null) return obj("t", "nl");
   var ty = typeof v;
-  if (ty === "boolean") return { t: "b", v: v };
-  if (ty === "bigint") return { t: "bi", v: v.toString() };
-  if (ty === "string") return { t: "s", v: v };
+  if (ty === "boolean") return obj("t", "b", "v", v);
+  if (ty === "bigint") return obj("t", "bi", "v", v.toString());
+  if (ty === "string") return obj("t", "s", "v", v);
   if (ty === "number") {
-    if (g.Number.isNaN(v) || !g.Number.isFinite(v) || g.Object.is(v, -0)) {
+    if (g.Number.isNaN(v) || !g.Number.isFinite(v) || objectIs(v, -0)) {
       f64Scratch[0] = v;
-      return { t: "nb", lo: u32Scratch[0], hi: u32Scratch[1] };
+      return obj("t", "nb", "lo", u32Scratch[0], "hi", u32Scratch[1]);
     }
-    return { t: "n", v: v };
+    return obj("t", "n", "v", v);
   }
-  var h = objToHandle.get(v);
-  if (h) return { t: "h", id: h };
-  if (ty === "function") return { t: "cb", id: registerCallback(v) };
-  return { t: "ref", id: registerExternRef(v) };
+  var h = wmGet(objToHandle, v);
+  if (h) return obj("t", "h", "id", h);
+  if (ty === "function") return obj("t", "cb", "id", registerCallback(v));
+  return obj("t", "ref", "id", registerExternRef(v));
 }
 
 function decodeVal(d) {
-  if (!d || typeof d !== "object") return undefined;
+  if (!d || typeof d !== "object" || !own(d, "t")) return undefined;
   switch (d.t) {
     case "u": return undefined;
     case "nl": return null;
-    case "b": return !!d.v;
-    case "n": return d.v;
+    case "b": return !!field(d, "v");
+    case "n": return field(d, "v");
     case "nb":
-      u32Scratch[0] = d.lo >>> 0;
-      u32Scratch[1] = d.hi >>> 0;
+      u32Scratch[0] = field(d, "lo") >>> 0;
+      u32Scratch[1] = field(d, "hi") >>> 0;
       return f64Scratch[0];
-    case "bi": return g.BigInt(d.v);
-    case "s": return d.v;
-    case "cb": return cbList[d.id];
-    case "ref": return refList[d.id];
+    case "bi": return g.BigInt(field(d, "v"));
+    case "s": return field(d, "v");
+    case "cb": return cbList[field(d, "id")];
+    case "ref": return refList[field(d, "id")];
     case "arr": {
-      var out = new g.Array(d.v.length);
-      for (var i = 0; i < d.v.length; i++) out[i] = decodeVal(d.v[i]);
+      var items = field(d, "v");
+      if (!items || typeof items !== "object") return undefined;
+      var out = new g.Array(items.length);
+      for (var i = 0; i < items.length; i++) out[i] = decodeVal(items[i]);
       return out;
     }
-    case "h": return wrapHandle(d.id, d.kind, d.meta);
+    case "h": return wrapHandle(field(d, "id"), field(d, "kind"), field(d, "meta"));
     default: return undefined;
   }
 }
@@ -635,22 +667,22 @@ function wrapWasmFunction(id, meta) {
           return fast;
         }
         try {
-          var fallback = callHost({ op: "take_last_call" });
+          var fallback = callHost(obj("op", "take_last_call"));
           if (syncMem) syncAllFromHost();
-          return decodeVal(fallback.v);
+          return decodeVal(need(fallback, "v"));
         } catch (e) {
           if (syncMem) syncAllFromHost();
           throw e;
         }
       }
     }
-    var args = new g.Array(argc);
+    var args = nullArray(argc);
     for (var i = 0; i < argc; i++) args[i] = encodeVal(arguments[i]);
     syncAllToHost();
     try {
-      var res = callHost({ op: "call_fn", id: id, args: args });
+      var res = callHost(obj("op", "call_fn", "id", id, "args", args));
       syncAllFromHost();
-      return decodeVal(res.v);
+      return decodeVal(need(res, "v"));
     } catch (e) {
       syncAllFromHost();
       throw e;
@@ -663,7 +695,7 @@ function wrapWasmFunction(id, meta) {
     try { defProp(fn, "name", { value: meta.name, configurable: true }); } catch (e) {}
   }
   handleToObj[id] = fn;
-  objToHandle.set(fn, id);
+  wmSet(objToHandle, fn, id);
   return fn;
 }
 
@@ -680,14 +712,14 @@ function wrapHandle(id, kind, meta) {
     kind === "tag" ? Tag.prototype :
     kind === "exception" ? WasmException.prototype :
     g.Object.prototype;
-  var obj = g.Object.create(proto);
+  var obj = objectCreate(proto);
   defProp(obj, "_id", { value: id, writable: false, enumerable: false, configurable: false });
   if (kind === "memory") {
     defProp(obj, "_buf", { value: null, writable: true, enumerable: false, configurable: true });
-    trackedMemories.push(obj);
+    push(trackedMemories, obj);
   }
   handleToObj[id] = obj;
-  objToHandle.set(obj, id);
+  wmSet(objToHandle, obj, id);
   return obj;
 }
 
@@ -703,7 +735,7 @@ function makeSubError(name) {
     }
     return err;
   };
-  ctor.prototype = g.Object.create(g.Error.prototype);
+  ctor.prototype = objectCreate(g.Error.prototype);
   defProp(ctor.prototype, "constructor", { value: ctor, writable: true, enumerable: false, configurable: true });
   defProp(ctor.prototype, "name", { value: name, writable: true, enumerable: false, configurable: true });
   defProp(ctor.prototype, "message", { value: "", writable: true, enumerable: false, configurable: true });
@@ -718,36 +750,37 @@ var LinkError = makeSubError("LinkError");
 var RuntimeError = makeSubError("RuntimeError");
 
 function makeHostError(res) {
-  var k = res.errKind;
-  if (k === "Exception" && res.handleId) {
+  var k = field(res, "errKind");
+  if (k === "Exception" && own(res, "handleId")) {
     return wrapHandle(res.handleId, "exception", null);
   }
-  if (k === "CompileError") return new CompileError(res.message);
-  if (k === "LinkError") return new LinkError(res.message);
-  if (k === "RuntimeError") return new RuntimeError(res.message);
-  if (k === "TypeError") return new g.TypeError(res.message);
-  if (k === "RangeError") return new g.RangeError(res.message);
-  if (k === "cb_ref" && res.refId) return refList[res.refId];
-  return new g.Error(res.message || "WebAssembly error");
+  var msg = field(res, "message");
+  if (k === "CompileError") return new CompileError(msg);
+  if (k === "LinkError") return new LinkError(msg);
+  if (k === "RuntimeError") return new RuntimeError(msg);
+  if (k === "TypeError") return new g.TypeError(msg);
+  if (k === "RangeError") return new g.RangeError(msg);
+  if (k === "cb_ref" && own(res, "refId")) return refList[res.refId];
+  return new g.Error(msg || "WebAssembly error");
 }
 
 var invokeCb = function(cbId, argsJson) {
   var fn = cbList[cbId];
   if (typeof fn !== "function") {
-    return jsonStringify({ ok: false, errKind: "TypeError", message: "imported function missing" });
+    return jsonStringify(obj("ok", false, "errKind", "TypeError", "message", "imported function missing"));
   }
   try {
     syncAllFromHost();
     var rawArgs = jsonParse(argsJson);
     var jsArgs = new g.Array(rawArgs.length);
     for (var i = 0; i < rawArgs.length; i++) jsArgs[i] = decodeVal(rawArgs[i]);
-    var ret = fn.apply(undefined, jsArgs);
+    var ret = reflectApply(fn, undefined, jsArgs);
     syncAllToHost();
-    return jsonStringify({ ok: true, v: encodeVal(ret) });
+    return jsonStringify(obj("ok", true, "v", encodeVal(ret)));
   } catch (e) {
     syncAllToHost();
     if (e instanceof WasmException) {
-      return jsonStringify({ ok: false, errKind: "Exception", handleId: e._id });
+      return jsonStringify(obj("ok", false, "errKind", "Exception", "handleId", hid(e)));
     }
     var kind =
       e instanceof CompileError ? "CompileError" :
@@ -756,9 +789,9 @@ var invokeCb = function(cbId, argsJson) {
       e instanceof g.TypeError ? "TypeError" :
       e instanceof g.RangeError ? "RangeError" : "cb_ref";
     if (kind === "cb_ref" && isObjectOrFn(e)) {
-      return jsonStringify({ ok: false, errKind: "cb_ref", refId: registerExternRef(e), message: String(e) });
+      return jsonStringify(obj("ok", false, "errKind", "cb_ref", "refId", registerExternRef(e), "message", String(e)));
     }
-    return jsonStringify({ ok: false, errKind: kind, message: e && e.message !== undefined ? String(e.message) : String(e) });
+    return jsonStringify(obj("ok", false, "errKind", kind, "message", e && e.message !== undefined ? String(e.message) : String(e)));
   }
 };
 
@@ -782,7 +815,7 @@ function encodeDescriptor(desc, keys) {
   if (!desc || (typeof desc !== "object" && typeof desc !== "function")) {
     throw new g.TypeError("Descriptor must be an object");
   }
-  var out = {};
+  var out = objectCreate(null);
   for (var i = 0; i < keys.length; i++) {
     var k = keys[i];
     var v = desc[k];
@@ -793,14 +826,14 @@ function encodeDescriptor(desc, keys) {
       out[k] = encodeVal(!!v);
     } else if (k === "parameters") {
       if (v && typeof v[g.Symbol.iterator] === "function") {
-        var arr = [];
+        var arr = nullArray(0);
         var it = v[g.Symbol.iterator]();
         for (;;) {
           var step = it.next();
           if (step.done) break;
-          arr.push(encodeVal(String(step.value)));
+          push(arr, encodeVal(String(step.value)));
         }
-        out[k] = { t: "arr", v: arr };
+        out[k] = obj("t", "arr", "v", arr);
       } else {
         throw new g.TypeError("parameters must be iterable");
       }
@@ -815,12 +848,12 @@ function resolveImports(mod, importObject) {
   if (importObject !== undefined && (importObject === null || typeof importObject !== "object")) {
     throw new g.TypeError("Imports argument must be present and must be an object");
   }
-  var impInfo = mod._imports || callHost({ op: "mod_imports", id: mod._id }).imports;
-  if (!impInfo || impInfo.length === 0) return [];
+  var impInfo = mod._imports || need(callHost(obj("op", "mod_imports", "id", hid(mod))), "imports");
+  if (!impInfo || impInfo.length === 0) return nullArray(0);
   if (importObject === undefined) {
     throw new g.TypeError("Imports argument must be present and must be an object");
   }
-  var resolved = [];
+  var resolved = nullArray(0);
   for (var i = 0; i < impInfo.length; i++) {
     var imp = impInfo[i];
     var modObj = importObject[imp.module];
@@ -828,7 +861,7 @@ function resolveImports(mod, importObject) {
       throw new g.TypeError("Import module '" + imp.module + "' is not an object");
     }
     var val = modObj[imp.name];
-    resolved.push({ module: imp.module, name: imp.name, kind: imp.kind, val: encodeVal(val) });
+    push(resolved, obj("module", imp.module, "name", imp.name, "kind", imp.kind, "val", encodeVal(val)));
   }
   return resolved;
 }
@@ -836,32 +869,36 @@ function resolveImports(mod, importObject) {
 function Module(bytes) {
   if (!(this instanceof Module)) throw new g.TypeError("WebAssembly.Module must be invoked with 'new'");
   var u8 = toBytes(bytes);
-  var gate = callHost({ op: "script_gate", kind: "wasm-unsafe-eval" });
-  if (!gate.allowed) throw new CompileError(gate.message || "Refused to execute script.");
-  var res = callHost({ op: "new_module" }, u8);
-  defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
-  defProp(this, "_imports", { value: res.imports || null, writable: false, enumerable: false, configurable: false });
-  handleToObj[res.id] = this;
-  objToHandle.set(this, res.id);
+  var gate = callHost(obj("op", "script_gate", "kind", "wasm-unsafe-eval"));
+  if (!own(gate, "allowed") || gate.allowed !== true) {
+    throw new CompileError(own(gate, "message") ? gate.message : "Refused to execute script.");
+  }
+  var res = callHost(obj("op", "new_module"), u8);
+  var id = need(res, "id");
+  defProp(this, "_id", { value: id, writable: false, enumerable: false, configurable: false });
+  defProp(this, "_imports", { value: field(res, "imports") || null, writable: false, enumerable: false, configurable: false });
+  handleToObj[id] = this;
+  wmSet(objToHandle, this, id);
 }
 Module.exports = function(mod) {
   if (!(mod instanceof Module)) throw new g.TypeError("Argument 0 must be a WebAssembly.Module");
-  return callHost({ op: "mod_exports", id: mod._id }).exports;
+  return need(callHost(obj("op", "mod_exports", "id", hid(mod))), "exports");
 };
 Module.imports = function(mod) {
   if (!(mod instanceof Module)) throw new g.TypeError("Argument 0 must be a WebAssembly.Module");
-  return callHost({ op: "mod_imports", id: mod._id }).imports;
+  return need(callHost(obj("op", "mod_imports", "id", hid(mod))), "imports");
 };
 Module.customSections = function(mod, name) {
   if (!(mod instanceof Module)) throw new g.TypeError("Argument 0 must be a WebAssembly.Module");
-  var res = callHost({ op: "mod_custom_sections", id: mod._id, name: String(name) });
+  var res = callHost(obj("op", "mod_custom_sections", "id", hid(mod), "name", String(name)));
+  var sections = need(res, "sections");
   var out = [];
-  for (var i = 0; i < res.sections.length; i++) {
-    var raw = g.atob(res.sections[i]);
+  for (var i = 0; i < sections.length; i++) {
+    var raw = g.atob(sections[i]);
     var buf = new g.ArrayBuffer(raw.length);
     var u8 = new g.Uint8Array(buf);
     for (var j = 0; j < raw.length; j++) u8[j] = raw.charCodeAt(j);
-    out.push(buf);
+    push(out, buf);
   }
   return out;
 };
@@ -870,25 +907,27 @@ setFnInfo(Module.imports, "imports", 1);
 setFnInfo(Module.customSections, "customSections", 2);
 
 function buildExportsObject(instId, list) {
-  var exportsObj = g.Object.create(null);
+  var exportsObj = objectCreate(null);
   for (var i = 0; i < list.length; i++) {
     var e = list[i];
     exportsObj[e.name] = wrapHandle(e.id, e.kind, e.meta);
   }
-  return g.Object.freeze(exportsObj);
+  return objectFreeze(exportsObj);
 }
 
 function Instance(mod, importObject) {
   if (!(this instanceof Instance)) throw new g.TypeError("WebAssembly.Instance must be invoked with 'new'");
   if (!(mod instanceof Module)) throw new g.TypeError("Argument 0 must be a WebAssembly.Module");
+  var modId = hid(mod);
   var resolved = resolveImports(mod, importObject);
   syncAllToHost();
-  var res = callHost({ op: "new_instance", modId: mod._id, imports: resolved });
+  var res = callHost(obj("op", "new_instance", "modId", modId, "imports", resolved));
   syncAllFromHost();
-  defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
-  defProp(this, "_exports", { value: buildExportsObject(res.id, res.exports), writable: false, enumerable: false, configurable: false });
-  handleToObj[res.id] = this;
-  objToHandle.set(this, res.id);
+  var id = need(res, "id");
+  defProp(this, "_id", { value: id, writable: false, enumerable: false, configurable: false });
+  defProp(this, "_exports", { value: buildExportsObject(id, need(res, "exports")), writable: false, enumerable: false, configurable: false });
+  handleToObj[id] = this;
+  wmSet(objToHandle, this, id);
 }
 var instanceExportsGet = function() {
   if (!(this instanceof Instance)) throw new g.TypeError("Illegal invocation");
@@ -903,22 +942,25 @@ defProp(Instance.prototype, "exports", {
 
 function Memory(desc) {
   if (!(this instanceof Memory)) throw new g.TypeError("WebAssembly.Memory must be invoked with 'new'");
-  var res = callHost({ op: "new_memory", desc: encodeDescriptor(desc, ["address", "initial", "maximum", "shared"]) });
-  defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
+  var res = callHost(obj("op", "new_memory", "desc", encodeDescriptor(desc, ["address", "initial", "maximum", "shared"])));
+  var id = need(res, "id");
+  defProp(this, "_id", { value: id, writable: false, enumerable: false, configurable: false });
   defProp(this, "_buf", { value: null, writable: true, enumerable: false, configurable: true });
-  handleToObj[res.id] = this;
-  objToHandle.set(this, res.id);
-  trackedMemories.push(this);
+  handleToObj[id] = this;
+  wmSet(objToHandle, this, id);
+  push(trackedMemories, this);
 }
 var memoryBufferGet = function() {
   if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
-  var info = callHost({ op: "mem_len", id: this._id });
-  if (!this._buf || this._buf.byteLength !== info.len) {
+  var id = hid(this);
+  var info = callHost(obj("op", "mem_len", "id", id));
+  var len = need(info, "len");
+  if (!this._buf || this._buf.byteLength !== len) {
     var old = this._buf;
-    this._buf = new g.ArrayBuffer(info.len);
+    this._buf = new g.ArrayBuffer(len);
     detachBuffer(old);
-    if (info.len > 0) {
-      hostMemRead(this._id, new g.Uint8Array(this._buf), info.len);
+    if (len > 0) {
+      hostMemRead(id, new g.Uint8Array(this._buf), len);
     }
   }
   return this._buf;
@@ -937,39 +979,40 @@ Memory.prototype.grow = function(delta) {
   var d = toEnforceRangeUint32(delta);
   syncAllToHost();
   var oldBuf = this._buf;
-  var res = callHost({ op: "mem_grow", id: this._id, delta: encodeVal(d) });
+  var res = callHost(obj("op", "mem_grow", "id", hid(this), "delta", encodeVal(d)));
   detachBuffer(oldBuf);
   this._buf = null;
-  return decodeVal(res.v);
+  return decodeVal(need(res, "v"));
 };
 setFnInfo(Memory.prototype.grow, "grow", 1);
 Memory.prototype.toFixedLengthBuffer = function() {
   if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
   syncAllToHost();
-  callHost({ op: "mem_to_fixed", id: this._id });
+  callHost(obj("op", "mem_to_fixed", "id", hid(this)));
   this._buf = null;
   return this.buffer;
 };
 Memory.prototype.toResizableBuffer = function() {
   if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
   syncAllToHost();
-  callHost({ op: "mem_to_resizable", id: this._id });
+  callHost(obj("op", "mem_to_resizable", "id", hid(this)));
   this._buf = null;
   return this.buffer;
 };
 
 function Table(desc) {
   if (!(this instanceof Table)) throw new g.TypeError("WebAssembly.Table must be invoked with 'new'");
-  var req = { op: "new_table", desc: encodeDescriptor(desc, ["address", "element", "initial", "maximum"]), hasValue: arguments.length >= 2 };
+  var req = obj("op", "new_table", "desc", encodeDescriptor(desc, ["address", "element", "initial", "maximum"]), "hasValue", arguments.length >= 2);
   if (arguments.length >= 2) req.value = encodeVal(arguments[1]);
   var res = callHost(req);
-  defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
-  handleToObj[res.id] = this;
-  objToHandle.set(this, res.id);
+  var id = need(res, "id");
+  defProp(this, "_id", { value: id, writable: false, enumerable: false, configurable: false });
+  handleToObj[id] = this;
+  wmSet(objToHandle, this, id);
 }
 var tableLengthGet = function() {
   if (!(this instanceof Table)) throw new g.TypeError("Illegal invocation");
-  return decodeVal(callHost({ op: "table_len", id: this._id }).v);
+  return decodeVal(need(callHost(obj("op", "table_len", "id", hid(this))), "v"));
 };
 setFnInfo(tableLengthGet, "get length", 0);
 defProp(Table.prototype, "length", {
@@ -979,19 +1022,19 @@ defProp(Table.prototype, "length", {
 });
 Table.prototype.get = function(index) {
   if (!(this instanceof Table)) throw new g.TypeError("Illegal invocation");
-  return decodeVal(callHost({ op: "table_get", id: this._id, index: encodeVal(index) }).v);
+  return decodeVal(need(callHost(obj("op", "table_get", "id", hid(this), "index", encodeVal(index))), "v"));
 };
 Table.prototype.set = function(index, value) {
   if (!(this instanceof Table)) throw new g.TypeError("Illegal invocation");
-  var req = { op: "table_set", id: this._id, index: encodeVal(index), hasValue: arguments.length >= 2 };
+  var req = obj("op", "table_set", "id", hid(this), "index", encodeVal(index), "hasValue", arguments.length >= 2);
   if (arguments.length >= 2) req.value = encodeVal(value);
   callHost(req);
 };
 Table.prototype.grow = function(delta, value) {
   if (!(this instanceof Table)) throw new g.TypeError("Illegal invocation");
-  var req = { op: "table_grow", id: this._id, delta: encodeVal(delta), hasValue: arguments.length >= 2 };
+  var req = obj("op", "table_grow", "id", hid(this), "delta", encodeVal(delta), "hasValue", arguments.length >= 2);
   if (arguments.length >= 2) req.value = encodeVal(value);
-  return decodeVal(callHost(req).v);
+  return decodeVal(need(callHost(req), "v"));
 };
 setFnInfo(Table.prototype.get, "get", 1);
 setFnInfo(Table.prototype.set, "set", 1);
@@ -1007,29 +1050,27 @@ function Global(desc) {
   var hasValue = arguments.length >= 2 && arguments[1] !== undefined;
   var converted;
   if (hasValue) converted = toWasmGlobalValue(arguments[1], valueType);
-  var req = {
-    op: "new_global",
-    desc: { value: encodeVal(valueType), mutable: encodeVal(mutable) },
-    hasValue: hasValue
-  };
+  var req = obj("op", "new_global", "desc", obj("value", encodeVal(valueType), "mutable", encodeVal(mutable)), "hasValue", hasValue);
   if (hasValue) req.value = encodeVal(converted);
   var res = callHost(req);
-  defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
+  var id = need(res, "id");
+  defProp(this, "_id", { value: id, writable: false, enumerable: false, configurable: false });
   defProp(this, "_immutable", { value: !mutable, writable: false, enumerable: false, configurable: false });
   defProp(this, "_type", { value: valueType, writable: false, enumerable: false, configurable: false });
-  handleToObj[res.id] = this;
-  objToHandle.set(this, res.id);
+  handleToObj[id] = this;
+  wmSet(objToHandle, this, id);
 }
 var globalValueGet = function() {
   if (!(this instanceof Global)) throw new g.TypeError("Illegal invocation");
-  return decodeVal(callHost({ op: "global_get", id: this._id }).v);
+  return decodeVal(need(callHost(obj("op", "global_get", "id", hid(this))), "v"));
 };
 setFnInfo(globalValueGet, "get value", 0);
 var globalValueSet = function(v) {
   if (!(this instanceof Global)) throw new g.TypeError("Illegal invocation");
+  var id = hid(this);
   if (this._immutable) throw new g.TypeError("The global is immutable");
   var converted = toWasmGlobalValue(v, this._type);
-  callHost({ op: "global_set", id: this._id, value: encodeVal(converted) });
+  callHost(obj("op", "global_set", "id", id, "value", encodeVal(converted)));
 };
 setFnInfo(globalValueSet, "set value", 1);
 defProp(Global.prototype, "value", {
@@ -1046,49 +1087,51 @@ setFnInfo(Global.prototype.valueOf, "valueOf", 0);
 
 function Tag(desc) {
   if (!(this instanceof Tag)) throw new g.TypeError("WebAssembly.Tag must be invoked with 'new'");
-  var res = callHost({ op: "new_tag", desc: encodeDescriptor(desc, ["parameters"]) });
-  defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
-  handleToObj[res.id] = this;
-  objToHandle.set(this, res.id);
+  var res = callHost(obj("op", "new_tag", "desc", encodeDescriptor(desc, ["parameters"])));
+  var id = need(res, "id");
+  defProp(this, "_id", { value: id, writable: false, enumerable: false, configurable: false });
+  handleToObj[id] = this;
+  wmSet(objToHandle, this, id);
 }
 
 function Exception(tag, payload) {
   if (!(this instanceof Exception)) throw new g.TypeError("WebAssembly.Exception must be invoked with 'new'");
   if (!(tag instanceof Tag)) throw new g.TypeError("Argument 0 must be a WebAssembly.Tag");
   var options = arguments[2];
-  var arr = [];
+  var arr = nullArray(0);
   if (payload && typeof payload[g.Symbol.iterator] === "function") {
     var it = payload[g.Symbol.iterator]();
     for (;;) {
       var step = it.next();
       if (step.done) break;
-      arr.push(encodeVal(step.value));
+      push(arr, encodeVal(step.value));
     }
   } else {
     throw new g.TypeError("Argument 1 must be iterable");
   }
   var traceStack = !!(options && options.traceStack);
-  var res = callHost({ op: "new_exception", tagId: tag._id, payload: arr, traceStack: traceStack });
-  defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
-  handleToObj[res.id] = this;
-  objToHandle.set(this, res.id);
+  var res = callHost(obj("op", "new_exception", "tagId", hid(tag), "payload", arr, "traceStack", traceStack));
+  var id = need(res, "id");
+  defProp(this, "_id", { value: id, writable: false, enumerable: false, configurable: false });
+  handleToObj[id] = this;
+  wmSet(objToHandle, this, id);
 }
 var WasmException = Exception;
 WasmException.prototype.is = function(tag) {
   if (!(this instanceof WasmException)) throw new g.TypeError("Illegal invocation");
   if (!(tag instanceof Tag)) throw new g.TypeError("Argument 0 must be a WebAssembly.Tag");
-  return !!callHost({ op: "exc_is", id: this._id, tagId: tag._id }).v;
+  return !!need(callHost(obj("op", "exc_is", "id", hid(this), "tagId", hid(tag))), "v");
 };
 WasmException.prototype.getArg = function(tag, index) {
   if (!(this instanceof WasmException)) throw new g.TypeError("Illegal invocation");
   if (!(tag instanceof Tag)) throw new g.TypeError("Argument 0 must be a WebAssembly.Tag");
-  return decodeVal(callHost({ op: "exc_get_arg", id: this._id, tagId: tag._id, index: index >>> 0 }).v);
+  return decodeVal(need(callHost(obj("op", "exc_get_arg", "id", hid(this), "tagId", hid(tag), "index", index >>> 0)), "v"));
 };
 defProp(WasmException.prototype, "stack", {
   get: function() {
     if (!(this instanceof WasmException)) throw new g.TypeError("Illegal invocation");
-    var r = callHost({ op: "exc_stack", id: this._id });
-    return r.v === null ? undefined : r.v;
+    var r = callHost(obj("op", "exc_stack", "id", hid(this)));
+    return need(r, "v") === null ? undefined : r.v;
   },
   enumerable: true,
   configurable: true,
@@ -1096,7 +1139,7 @@ defProp(WasmException.prototype, "stack", {
 
 function validate(bytes) {
   var u8 = toBytes(bytes);
-  return !!callHost({ op: "validate" }, u8).v;
+  return !!need(callHost(obj("op", "validate"), u8), "v");
 }
 
 function compile(bytes) {

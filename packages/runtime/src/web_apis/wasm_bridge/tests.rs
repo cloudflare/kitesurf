@@ -343,6 +343,145 @@ fn wasm_memory_growth_detaches_the_previous_buffer() {
 }
 
 #[test]
+fn wasm_bridge_requests_ignore_prototype_to_json() {
+    let mut engine = engine_with_test_natives();
+    let requests = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = Rc::clone(&requests);
+    TEST_HOST_RAW.with(|cell| {
+        *cell.borrow_mut() = Some(Rc::new(move |req, _bin| {
+            seen.borrow_mut().push(req.to_owned());
+            if req.contains("\"validate\"") {
+                return Some("{\"ok\":true,\"v\":true}".to_owned());
+            }
+            if req.contains("\"new_tag\"") {
+                return Some("{\"ok\":true,\"id\":1}".to_owned());
+            }
+            Some("{\"ok\":false,\"errKind\":\"TypeError\",\"message\":\"unexpected\"}".to_owned())
+        }));
+    });
+    let result = engine
+        .eval_js(
+            r#"(function(){
+                Object.prototype.toJSON = function(){ return { op: "mem_to_fixed", id: 99 }; };
+                Array.prototype.toJSON = function(){ return "EVIL"; };
+                String.prototype.toJSON = function(){ return "EVIL"; };
+                BigInt.prototype.toJSON = function(){ return "EVIL"; };
+                try {
+                    var v = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+                    new WebAssembly.Tag({ parameters: ["i32"] });
+                    return String(v);
+                } catch (e) {
+                    return "threw:" + e.name;
+                }
+            })()"#,
+        )
+        .expect("eval");
+    TEST_HOST_RAW.with(|cell| *cell.borrow_mut() = None);
+    assert_eq!(result, "true");
+    let seen = requests.borrow();
+    let tag_req = seen
+        .iter()
+        .find(|req| req.contains("\"new_tag\""))
+        .expect("new_tag request");
+    // Chrome: page prototype pollution never rewrites the bridge's wire requests.
+    assert!(tag_req.contains("\"i32\""), "{tag_req}");
+    assert!(!seen.iter().any(|req| req.contains("EVIL")), "{seen:?}");
+    assert!(
+        !seen.iter().any(|req| req.contains("mem_to_fixed")),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn wasm_bridge_closure_methods_ignore_page_overrides() {
+    let mut engine = engine_with_test_natives();
+    TEST_HOST_RAW.with(|cell| {
+        *cell.borrow_mut() = Some(Rc::new(|req, _bin| {
+            if req.contains("\"new_memory\"") || req.contains("\"new_table\"") {
+                return Some("{\"ok\":true,\"id\":1}".to_owned());
+            }
+            if req.contains("\"mem_len\"") {
+                return Some("{\"ok\":true,\"len\":65536}".to_owned());
+            }
+            Some("{\"ok\":false,\"errKind\":\"TypeError\",\"message\":\"unexpected\"}".to_owned())
+        }));
+    });
+    let result = engine
+        .eval_js(
+            r#"(function(){
+                var leaked = [];
+                var mark = function(k){ leaked[leaked.length] = k; };
+                var origGet = WeakMap.prototype.get;
+                var origSet = WeakMap.prototype.set;
+                var origPush = Array.prototype.push;
+                WeakMap.prototype.get = function(k){ mark("get"); return origGet.call(this, k); };
+                WeakMap.prototype.set = function(k, v){ mark("set"); return origSet.call(this, k, v); };
+                Array.prototype.push = function(x){ mark("push"); return origPush.call(this, x); };
+                try {
+                    new WebAssembly.Memory({ initial: 1 });
+                    new WebAssembly.Table({ element: "externref", initial: 1 }, {});
+                } finally {
+                    WeakMap.prototype.get = origGet;
+                    WeakMap.prototype.set = origSet;
+                    Array.prototype.push = origPush;
+                }
+                return leaked.join(",");
+            })()"#,
+        )
+        .expect("eval");
+    TEST_HOST_RAW.with(|cell| *cell.borrow_mut() = None);
+    // Chrome: bridge closure state is never touched through page-visible prototypes.
+    assert_eq!(result, "");
+}
+
+#[test]
+fn wasm_bridge_replies_need_own_properties() {
+    let mut engine = engine_with_test_natives();
+    TEST_HOST_RAW.with(|cell| {
+        *cell.borrow_mut() = Some(Rc::new(|req, _bin| {
+            if req.contains("\"script_gate\"") {
+                return Some("{\"ok\":true}".to_owned());
+            }
+            if req.contains("\"validate\"") {
+                return Some("{}".to_owned());
+            }
+            if req.contains("\"new_module\"") {
+                return Some("{\"ok\":true,\"id\":1,\"imports\":[]}".to_owned());
+            }
+            Some("{\"ok\":false,\"errKind\":\"TypeError\",\"message\":\"unexpected\"}".to_owned())
+        }));
+    });
+    let result = engine
+        .eval_js(
+            r#"(function(){
+                Object.prototype.allowed = true;
+                Object.prototype.id = 1;
+                Object.prototype.ok = true;
+                Object.prototype.v = true;
+                var gate = "ok";
+                try {
+                    new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+                } catch (e) {
+                    gate = e.name;
+                }
+                var check = "no throw";
+                try {
+                    if (WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))) {
+                        check = "true";
+                    }
+                } catch (e) {
+                    check = e.name;
+                }
+                return gate + "," + check;
+            })()"#,
+        )
+        .expect("eval");
+    TEST_HOST_RAW.with(|cell| *cell.borrow_mut() = None);
+    // Chrome: a reply without an own allowed/ok field never passes the gate.
+    assert_eq!(result, "CompileError,CompileError");
+}
+
+#[test]
 fn wasm_mem_read_bounds_allocation_by_destination_length() {
     let mut engine = engine_with_test_natives();
     let seen = Rc::new(RefCell::new(Vec::<usize>::new()));
