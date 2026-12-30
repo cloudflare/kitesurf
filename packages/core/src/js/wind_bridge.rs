@@ -366,14 +366,6 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             return Ok(());
         }
         self.caches.dirty_leases = false;
-        let dirty = self.caches.leases.take_dirty();
-        // A write can run a setter of the page and collect the values that are still to write.
-        let objects: Vec<Value> = dirty
-            .iter()
-            .filter(|(_, _, val)| val.tag == LV_OBJ)
-            .map(|(_, _, val)| Value::from_bits(val.bits))
-            .collect();
-        vm.with_rooted(objects, |vm| self.write_dirty_props(vm, dirty))?;
         let mut dirty_slots = [0u32; 64];
         let count = self.caches.index_leases.drain_dirty(&mut dirty_slots);
         for &slot in &dirty_slots[..count] {
@@ -381,20 +373,6 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
                 self.backend
                     .index_flush(vm, slot, lease.kind, &lease.values)?;
             }
-        }
-        Ok(())
-    }
-
-    fn write_dirty_props(
-        &mut self,
-        vm: &mut Vm,
-        dirty: Vec<(u32, u32, LeaseVal)>,
-    ) -> Result<(), JsError> {
-        for (slot, key_id, val) in dirty {
-            let Some(value) = self.lease_val_to_wind(vm, val) else {
-                continue;
-            };
-            self.backend.set_prop(vm, slot, key_id, value)?;
         }
         Ok(())
     }
@@ -579,49 +557,34 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         &mut self,
         vm: &mut Vm,
         h: HostHandle,
-        _recv: Value,
+        recv: Value,
         key: Atom,
         val: Value,
     ) -> Result<bool, JsError> {
         if let Some(sym) = key.symbol_id() {
-            self.flush_dirty_leases(vm)?;
-            let result = self
-                .backend
-                .set_prop_value(vm, h.raw(), Value::from_symbol(sym), val);
-            return self.finish_v8(vm, result);
+            let sym_val = Value::from_symbol(sym);
+            return vm.with_rooted([sym_val, recv, val], |vm| {
+                self.flush_dirty_leases(vm)?;
+                let result = self.backend.set_prop_value(vm, h.raw(), recv, sym_val, val);
+                self.finish_v8(vm, result)
+            });
         }
         let Some(key_id) = self.key_id_for(vm, key) else {
             let Some(key_val) = Self::atom_key_value(vm, key) else {
                 return Ok(false);
             };
-            return vm.with_rooted([key_val, val], |vm| {
+            return vm.with_rooted([key_val, recv, val], |vm| {
                 self.flush_dirty_leases(vm)?;
-                let result = self.backend.set_prop_value(vm, h.raw(), key_val, val);
+                let result = self.backend.set_prop_value(vm, h.raw(), recv, key_val, val);
                 self.finish_v8(vm, result)
             });
         };
         let slot = h.raw();
-        if key != Atom::LENGTH && !val.is_string() {
-            if let Some(lease) = self.lease_val_from(val, HostPropInfo::default()) {
-                let epoch = self.caches.epoch;
-                match self
-                    .caches
-                    .leases
-                    .try_set_scalar(slot, key_id, lease, epoch, || false)
-                {
-                    Some(0) => return Ok(false),
-                    Some(1) => {
-                        self.caches.dirty_leases = true;
-                        self.caches.own_desc.clear();
-                        return Ok(true);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        self.flush_dirty_leases(vm)?;
-        let result = self.backend.set_prop(vm, slot, key_id, val);
-        self.finish_v8(vm, result)
+        vm.with_rooted([recv, val], |vm| {
+            self.flush_dirty_leases(vm)?;
+            let result = self.backend.set_prop(vm, slot, recv, key_id, val);
+            self.finish_v8(vm, result)
+        })
     }
 
     fn host_get_elem(&mut self, vm: &mut Vm, h: HostHandle, idx: u32) -> Result<Value, JsError> {

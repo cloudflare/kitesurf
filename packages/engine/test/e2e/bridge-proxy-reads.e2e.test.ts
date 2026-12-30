@@ -300,6 +300,141 @@ test("the Proxy wrapper is invisible to the page", async ({ page }) => {
   );
 }, 60_000);
 
+test("writes from Wind to V8 objects honor [[Set]] traps, accessors, and exotic semantics", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><script>
+      window.proxyFalse = new Proxy({ a: 1 }, { set() { return false; } });
+      window.proxyThrow = new Proxy({ a: 1 }, { set() { throw new RangeError("trap-throw"); } });
+      window.accLog = [];
+      window.accObj = {
+        get getOnly() { return 1; },
+        set setOnly(v) { accLog.push(this === accObj ? "self" : "other", v); },
+        set throwSet(v) { throw new RangeError("setter-throw"); },
+      };
+      window.accProto = {
+        get inhGet() { return 2; },
+        set inhSet(v) { accLog.push(this === accChild ? "self" : "other", v); },
+      };
+      window.accChild = Object.create(accProto);
+      window.roObj = Object.defineProperty({}, "ro", {
+        value: 1, writable: false, enumerable: true, configurable: true,
+      });
+      window.roChild = Object.create(roObj);
+      window.sealedObj = Object.preventExtensions({ a: 1 });
+      window.plainObj = { a: 1 };
+      window.dataEl = document.createElement("div");
+      dataEl.dataset.count = "1";
+      window.typedArr = new Int32Array([1, 2]);
+    </script>`,
+  );
+  const proxyFalse = await page.evaluate(`(function () {
+    var p = proxyFalse;
+    var before = p.a;
+    p.a = 2;
+    var afterSloppy = p.a;
+    var reflect = Reflect.set(p, "a", 3);
+    var strict = "ok";
+    (function () {
+      "use strict";
+      try { p.a = 4; } catch (e) { strict = e.name; }
+    })();
+    return [before, afterSloppy, reflect, p.a, strict].join(",");
+  })()`);
+  expect(proxyFalse).toBe("1,1,false,1,TypeError");
+  const proxyThrow = await page.evaluate(`(function () {
+    var p = proxyThrow;
+    var before = p.a;
+    var sloppy = "none";
+    try { p.a = 2; } catch (e) { sloppy = e.name + ":" + e.message; }
+    var strict = "none";
+    (function () {
+      "use strict";
+      try { p.a = 3; } catch (e) { strict = e.name + ":" + e.message; }
+    })();
+    return [before, p.a, sloppy, strict].join("|");
+  })()`);
+  expect(proxyThrow).toBe("1|1|RangeError:trap-throw|RangeError:trap-throw");
+  const accessors = await page.evaluate(`(function () {
+    var o = accObj;
+    var reads = [o.setOnly, o.getOnly, o.throwSet].join(",");
+    o.setOnly = 7;
+    var getOnlyReflect = Reflect.set(o, "getOnly", 8);
+    var getOnlyStrict = "ok";
+    (function () {
+      "use strict";
+      try { o.getOnly = 8; } catch (e) { getOnlyStrict = e.name; }
+    })();
+    var throwSet = "none";
+    try { o.throwSet = 9; } catch (e) { throwSet = e.name + ":" + e.message; }
+    var c = accChild;
+    var inhReads = [c.inhSet, c.inhGet].join(",");
+    c.inhSet = 11;
+    var inhGetReflect = Reflect.set(c, "inhGet", 12);
+    var inhGetStrict = "ok";
+    (function () {
+      "use strict";
+      try { c.inhGet = 12; } catch (e) { inhGetStrict = e.name; }
+    })();
+    return [
+      reads, getOnlyReflect, getOnlyStrict, throwSet,
+      inhReads, inhGetReflect, inhGetStrict, accLog.join(";"),
+    ].join("|");
+  })()`);
+  expect(accessors).toBe(
+    ",1,|false|TypeError|RangeError:setter-throw|,2|false|TypeError|self;7;self;11",
+  );
+  const nonWritable = await page.evaluate(`(function () {
+    var o = roObj, c = roChild, s = sealedObj;
+    var reads = [o.ro, c.ro, s.a].join(",");
+    o.ro = 2;
+    c.ro = 2;
+    s.b = 3;
+    var reflect = [
+      Reflect.set(o, "ro", 2),
+      Reflect.set(c, "ro", 2),
+      Reflect.set(s, "b", 3),
+    ];
+    var strict = [];
+    (function () {
+      "use strict";
+      function attempt(fn) {
+        try { fn(); return "ok"; } catch (e) { return e.name; }
+      }
+      strict.push(attempt(function () { o.ro = 2; }));
+      strict.push(attempt(function () { c.ro = 2; }));
+      strict.push(attempt(function () { s.b = 3; }));
+    })();
+    return [
+      reads, o.ro, c.ro, s.a, ("b" in s), reflect.join(","), strict.join(","),
+    ].join("|");
+  })()`);
+  expect(nonWritable).toBe("1,1,1|1|1|1|false|false,false,false|TypeError,TypeError,TypeError");
+  const dataset = await page.evaluate(`(function () {
+    var el = dataEl;
+    var before = el.dataset.count;
+    el.dataset.count = 2;
+    return [before, el.dataset.count, el.getAttribute("data-count")].join("|");
+  })()`);
+  expect(dataset).toBe("1|2|2");
+  const typed = await page.evaluate(`(function () {
+    var a = typedArr;
+    var before = a["0"];
+    a["0"] = 1.9;
+    return [before, a["0"], a[1]].join("|");
+  })()`);
+  expect(typed).toBe("1|1|2");
+  const plain = await page.evaluate(`(function () {
+    var o = plainObj;
+    var before = o.a;
+    o.a = 42;
+    return [before, o.a].join("|");
+  })()`);
+  expect(plain).toBe("1|42");
+}, 60_000);
+
 test("a page that replaces WeakSet.prototype.has and add still records its Proxies", async ({
   page,
 }) => {

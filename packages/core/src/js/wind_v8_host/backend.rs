@@ -360,16 +360,21 @@ impl V8Host {
         &mut self,
         vm: &mut Vm,
         slot: u32,
+        recv: Value,
         key_js: &JsValue,
         value: Value,
     ) -> Result<bool, JsError> {
         let Some(target) = self.value(slot) else {
             return Ok(false);
         };
+        let recv_js = self.receiver_v8(vm, slot, recv);
         let value_js = wind_to_v8(vm, &self.shared, value);
         let result = {
             let _swap = enter_crossing(vm, &self.shared)?;
-            Reflect::set(&target, key_js, &value_js)
+            match recv_js.as_ref() {
+                Some(receiver) => Reflect::set_with_receiver(&target, key_js, &value_js, receiver),
+                None => Reflect::set(&target, key_js, &value_js),
+            }
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
@@ -667,6 +672,7 @@ impl V8HostCallbacks for V8Host {
         &mut self,
         vm: &mut Vm,
         slot: u32,
+        recv: Value,
         key_id: u32,
         value: Value,
     ) -> Result<bool, JsError> {
@@ -688,13 +694,14 @@ impl V8HostCallbacks for V8Host {
         let Some(key_js) = self.shared.borrow_mut().key_string(key_id) else {
             return Ok(false);
         };
-        self.set_v8_property(vm, slot, &key_js, value)
+        self.set_v8_property(vm, slot, recv, &key_js, value)
     }
 
     fn set_prop_value(
         &mut self,
         vm: &mut Vm,
         slot: u32,
+        recv: Value,
         key: Value,
         value: Value,
     ) -> Result<bool, JsError> {
@@ -705,7 +712,7 @@ impl V8HostCallbacks for V8Host {
             return Ok(false);
         }
         let key_js = wind_key_value(vm, &self.shared, key);
-        self.set_v8_property(vm, slot, &key_js, value)
+        self.set_v8_property(vm, slot, recv, &key_js, value)
     }
 
     fn get_elem(&mut self, vm: &mut Vm, slot: u32, idx: u32) -> Result<Value, JsError> {

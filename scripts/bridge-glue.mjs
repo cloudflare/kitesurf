@@ -358,7 +358,7 @@ function __ks_bridge_runs_traps(target, inherited) {
 }
 let __ksReadFlags = 0;
 function __ks_bridge_own_flags(target, key) {
-  if (__ksIsPageProxy(target)) return 0;
+  if (__ksIsPageProxy(target) || __ksIsBridgeProxy(target)) return 0;
   try {
     const desc = __ksOwnDescriptor(target, key);
     if (desc === undefined) return 0;
@@ -370,13 +370,7 @@ function __ks_bridge_own_flags(target, key) {
       if (__ksOwnHas(desc, "writable") && desc.writable === true) flags |= 4;
       return flags;
     }
-    if (
-      (__ksOwnHas(desc, "get") && typeof desc.get === "function") ||
-      (__ksOwnHas(desc, "set") && typeof desc.set === "function")
-    ) {
-      flags |= 2;
-    }
-    return flags;
+    return flags | 2;
   } catch {
     return 0;
   }

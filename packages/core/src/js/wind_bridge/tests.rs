@@ -18,6 +18,11 @@ struct FakeBackend {
     sets: Rc<Cell<u32>>,
     value: Rc<Cell<f64>>,
     leaseable: bool,
+    read_only: bool,
+    set_returns: Option<bool>,
+    set_error: Rc<RefCell<Option<JsError>>>,
+    last_set_recv: Rc<Cell<Value>>,
+    intern_none: bool,
     ran_js: bool,
     runs_traps: bool,
     method_slot: Rc<Cell<u32>>,
@@ -76,14 +81,17 @@ fn values_stay_alive_until_every_write_reached_the_host() {
         )
         .unwrap();
     }
-    assert_eq!(host.backend().sets.get(), 0);
-    host.v8_exit(&mut vm).unwrap();
+    assert_eq!(host.backend().sets.get(), 2);
     assert_eq!(*host.backend().written_alive.borrow(), [true, true]);
 }
 
 impl V8HostCallbacks for FakeBackend {
     fn intern_key(&mut self, _key: &str) -> u32 {
-        1
+        if self.intern_none {
+            0
+        } else {
+            1
+        }
     }
     fn intern_string(&mut self, _vm: &mut Vm, _units: &[u16]) -> Value {
         Value::UNDEFINED
@@ -103,7 +111,7 @@ impl V8HostCallbacks for FakeBackend {
     ) -> Result<(Value, HostPropInfo), JsError> {
         self.gets.set(self.gets.get() + 1);
         let info = HostPropInfo {
-            writable: true,
+            writable: !self.read_only,
             enumerable: true,
             configurable: true,
             leaseable: self.leaseable,
@@ -130,27 +138,41 @@ impl V8HostCallbacks for FakeBackend {
         &mut self,
         vm: &mut Vm,
         _slot: u32,
+        recv: Value,
         _key_id: u32,
         value: Value,
     ) -> Result<bool, JsError> {
         self.sets.set(self.sets.get() + 1);
+        self.last_set_recv.set(recv);
+        if let Some(error) = self.set_error.borrow().clone() {
+            return Err(error);
+        }
         if self.collects {
             let alive = value.as_object().is_some_and(|id| vm.heap.is_live(id));
             self.written_alive.borrow_mut().push(alive);
             vm.collect_garbage(&mut wind::DefaultHost);
         }
-        self.value.set(number_of(value).unwrap_or(0.0));
-        Ok(true)
+        let accepted = self.set_returns.unwrap_or(true);
+        if accepted {
+            self.value.set(number_of(value).unwrap_or(0.0));
+        }
+        Ok(accepted)
     }
     fn set_prop_value(
         &mut self,
         _vm: &mut Vm,
         _slot: u32,
+        recv: Value,
         key: Value,
         value: Value,
     ) -> Result<bool, JsError> {
+        self.last_set_recv.set(recv);
+        if let Some(error) = self.set_error.borrow().clone() {
+            self.sets.set(self.sets.get() + 1);
+            return Err(error);
+        }
         self.symbol_sets.borrow_mut().push((key, value));
-        Ok(true)
+        Ok(self.set_returns.unwrap_or(true))
     }
     fn get_elem(&mut self, _vm: &mut Vm, _slot: u32, _idx: u32) -> Result<Value, JsError> {
         Ok(Value::from_number(self.value.get()))
@@ -312,7 +334,7 @@ fn reflection_cache_releases_its_handles_at_the_checkpoint() {
 }
 
 #[test]
-fn symbol_set_uses_dynamic_set_and_string_stays_leased() {
+fn symbol_set_uses_dynamic_set_and_string_set_writes_through() {
     let mut host = WindBridgeHost::new(FakeBackend {
         leaseable: true,
         ..FakeBackend::default()
@@ -350,15 +372,18 @@ fn symbol_set_uses_dynamic_set_and_string_stays_leased() {
             Value::from_i32(5)
         )
         .unwrap());
-    assert_eq!(host.backend().sets.get(), 0);
-    host.v8_exit(&mut vm).unwrap();
     assert_eq!(host.backend().sets.get(), 1);
     assert_eq!(host.backend().value.get(), 5.0);
+    let read = host
+        .host_get_prop(&mut vm, handle, Value::UNDEFINED, string_atom)
+        .unwrap();
+    assert_eq!(read, Value::from_i32(5));
+    assert_eq!(host.backend().gets.get(), 2);
     assert_eq!(host.backend().symbol_sets.borrow().len(), 2);
 }
 
 #[test]
-fn leased_read_and_write_flush_once_at_v8_exit() {
+fn leased_read_hits_cache_and_write_calls_host_set() {
     let mut host = WindBridgeHost::new(FakeBackend {
         leaseable: true,
         ..FakeBackend::default()
@@ -378,18 +403,12 @@ fn leased_read_and_write_flush_once_at_v8_exit() {
     assert!(host
         .host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(7))
         .unwrap());
-    assert_eq!(host.backend().sets.get(), 0);
+    assert_eq!(host.backend().sets.get(), 1);
+    assert_eq!(host.backend().value.get(), 7.0);
     let third = host
         .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
         .unwrap();
     assert_eq!(third, Value::from_i32(7));
-    host.v8_exit(&mut vm).unwrap();
-    assert_eq!(host.backend().sets.get(), 1);
-    assert_eq!(host.backend().value.get(), 7.0);
-    let fourth = host
-        .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
-        .unwrap();
-    assert_eq!(fourth, Value::from_i32(7));
     assert_eq!(host.backend().gets.get(), 2);
 }
 
@@ -572,8 +591,7 @@ fn a_write_reaches_the_host_before_its_object_is_freed() {
         .unwrap();
     host.host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(7))
         .unwrap();
-    assert_eq!(host.backend().sets.get(), 0);
-    vm.collect_garbage(&mut host);
+    assert_eq!(host.backend().sets.get(), 1);
     assert_eq!(host.backend().value.get(), 7.0);
 
     vm.alloc_host_object(handle, false);
@@ -643,7 +661,7 @@ fn leased_write_invalidates_a_cached_own_descriptor() {
     assert!(host
         .host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(2))
         .unwrap());
-    assert_eq!(host.backend().sets.get(), 0);
+    assert_eq!(host.backend().sets.get(), 1);
     let after = host
         .host_get_own_prop_desc(&mut vm, handle, key)
         .unwrap()
@@ -681,21 +699,140 @@ fn dom_fast_get_requires_the_target_receiver() {
 fn host_instanceof_flushes_dirty_leases_first() {
     let mut host = WindBridgeHost::new(FakeBackend {
         leaseable: true,
+        snapshot: Rc::new(RefCell::new(Some(IndexSnapshot {
+            kind: 2,
+            values: vec![1.0, 2.0],
+        }))),
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let handle = HostHandle::new(1);
+    host.host_get_elem(&mut vm, handle, 1).unwrap();
+    host.host_set_elem(&mut vm, handle, 1, Value::from_f64(9.0))
+        .unwrap();
+    assert!(host.backend().flushed.borrow().is_none());
+    assert!(host
+        .host_instanceof(&mut vm, Value::from_i32(1), handle)
+        .is_none());
+    let flushed = host.backend().flushed.borrow().clone();
+    assert_eq!(flushed, Some((2, vec![1.0, 9.0])));
+}
+
+#[test]
+fn leased_property_write_invokes_host_set_and_respects_rejection() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        set_returns: Some(false),
         ..FakeBackend::default()
     });
     let mut vm = Vm::new();
     let atom = vm.intern("x");
     let handle = HostHandle::new(1);
+    let target = vm.alloc_host_object(handle, false);
+    host.backend().value.set(1.0);
     host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
         .unwrap();
-    host.host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(9))
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
         .unwrap();
-    assert_eq!(host.backend().sets.get(), 0);
-    assert!(host
-        .host_instanceof(&mut vm, Value::from_i32(1), handle)
-        .is_none());
+    assert_eq!(host.backend().gets.get(), 1);
+    let sloppy = set_property(&mut vm, &mut host, target, atom, Value::from_i32(9), false);
+    assert!(!sloppy.unwrap());
     assert_eq!(host.backend().sets.get(), 1);
-    assert_eq!(host.backend().value.get(), 9.0);
+    let strict = set_property(&mut vm, &mut host, target, atom, Value::from_i32(9), true);
+    assert_eq!(strict.unwrap_err().kind, ErrorKind::TypeError);
+    assert_eq!(host.backend().sets.get(), 2);
+    let read = host
+        .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert_eq!(read, Value::from_i32(1));
+    assert_eq!(host.backend().gets.get(), 2);
+}
+
+#[test]
+fn leased_property_write_propagates_host_error_immediately() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(1);
+    let target = vm.alloc_host_object(handle, false);
+    host.backend().value.set(1.0);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert_eq!(host.backend().gets.get(), 1);
+    host.backend()
+        .set_error
+        .borrow_mut()
+        .replace(JsError::new(ErrorKind::RangeError, "setter failed"));
+    let sloppy = set_property(&mut vm, &mut host, target, atom, Value::from_i32(9), false);
+    let error = sloppy.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message.as_str(), "setter failed");
+    assert_eq!(host.backend().sets.get(), 1);
+    let strict = set_property(&mut vm, &mut host, target, atom, Value::from_i32(9), true);
+    let error = strict.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message.as_str(), "setter failed");
+    assert_eq!(host.backend().sets.get(), 2);
+    host.v8_exit(&mut vm).unwrap();
+    let read = host
+        .host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert_eq!(read, Value::from_i32(1));
+    assert_eq!(host.backend().gets.get(), 2);
+}
+
+#[test]
+fn read_only_leased_property_still_invokes_host_set() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        read_only: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(1);
+    host.backend().value.set(1.0);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert_eq!(host.backend().gets.get(), 1);
+    host.backend()
+        .set_error
+        .borrow_mut()
+        .replace(JsError::new(ErrorKind::RangeError, "trap error"));
+    let error = host
+        .host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(2))
+        .unwrap_err();
+    assert_eq!(host.backend().sets.get(), 1);
+    assert_eq!(error.kind, ErrorKind::RangeError);
+}
+
+#[test]
+fn host_set_prop_forwards_receiver_on_all_key_paths() {
+    let mut host = WindBridgeHost::new(FakeBackend::default());
+    let mut vm = Vm::new();
+    let handle = HostHandle::new(1);
+    let recv = vm.alloc_plain_object(wind::heap::SlabClass::Class0, wind::ShapeId::EMPTY);
+    let last = host.backend().last_set_recv.clone();
+    let key = vm.intern("a");
+    last.set(Value::UNDEFINED);
+    host.host_set_prop(&mut vm, handle, recv, key, Value::from_i32(1))
+        .unwrap();
+    assert_eq!(last.get(), recv);
+    let symbol = vm.heap.alloc_symbol(None, false);
+    let atom = Atom::from_symbol(symbol);
+    last.set(Value::UNDEFINED);
+    host.host_set_prop(&mut vm, handle, recv, atom, Value::from_i32(2))
+        .unwrap();
+    assert_eq!(last.get(), recv);
+    host.backend_mut().intern_none = true;
+    let uninternable = vm.intern("uninternable");
+    last.set(Value::UNDEFINED);
+    host.host_set_prop(&mut vm, handle, recv, uninternable, Value::from_i32(3))
+        .unwrap();
+    assert_eq!(last.get(), recv);
 }
 
 type TestHost = WindBridgeHost<FakeBackend>;
