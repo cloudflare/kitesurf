@@ -1513,6 +1513,7 @@ impl MatchTable {
         }
         if key.flags & MATCH_FLAG_COMPARE_NODE != 0
             && (dom.inline_style(entry.node) != dom.inline_style(key.node)
+                || dom.inline_style_base(entry.node) != dom.inline_style_base(key.node)
                 || !same_hint_attrs(dom, entry.node, key.node))
         {
             return None;
@@ -3265,7 +3266,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 continue;
             }
             if key.inline_hash != 0
-                && self.dom.inline_style(entry.node) != self.dom.inline_style(node)
+                && (self.dom.inline_style(entry.node) != self.dom.inline_style(node)
+                    || self.dom.inline_style_base(entry.node) != self.dom.inline_style_base(node))
             {
                 continue;
             }
@@ -4061,7 +4063,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         } else {
             match dom.inline_style(node) {
                 Some(style_text) => {
-                    let resolve = |url: &str| dom.resolve_url(url);
+                    let resolve = |url: &str| dom.resolve_inline_url(node, url);
                     let resolve: UrlResolver<'_> = &resolve;
                     let ctx = Context {
                         quirks: self.quirks,
@@ -4069,6 +4071,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     };
                     let (decls, overflow) = inline_decls(
                         style_text,
+                        dom.inline_style_base(node),
                         limits,
                         &mut self.cache.inline_cache,
                         &mut self.cache.expanded,
@@ -4937,21 +4940,30 @@ const INLINE_ARENA_CAP: usize = 64 * 1024;
 #[allow(clippy::too_many_arguments)]
 fn inline_decls<'c>(
     style_text: &str,
+    base: Option<&str>,
     limits: &StyleLimits,
     cache: &'c mut TextMap<String, Vec<IndexedDecl>>,
     overflow: &'c mut Vec<IndexedDecl>,
     names: &mut Vec<TextSpan>,
     arena: &mut String,
-    base: u32,
+    custom_base: u32,
     ctx: Context<'_>,
 ) -> (&'c [IndexedDecl], bool) {
-    if !cache.contains_key(style_text) {
-        let mut custom = CustomNameSink::new(names, base, arena);
+    let key_owned;
+    let key: &str = match base {
+        Some(base) => {
+            key_owned = format!("{base}\0{style_text}");
+            &key_owned
+        }
+        None => style_text,
+    };
+    if !cache.contains_key(key) {
+        let mut custom = CustomNameSink::new(names, custom_base, arena);
         let decls = parse_inline_decls(style_text, limits, &mut custom, ctx);
         let entry_bytes = decls
             .len()
             .saturating_mul(std::mem::size_of::<IndexedDecl>())
-            .saturating_add(style_text.len());
+            .saturating_add(key.len());
         let cached_bytes: usize = cache
             .iter()
             .map(|(key, decls)| {
@@ -4969,9 +4981,9 @@ fn inline_decls<'c>(
             *overflow = decls;
             return (overflow.as_slice(), true);
         }
-        cache.insert(style_text.to_owned(), decls);
+        cache.insert(key.to_owned(), decls);
     }
-    (cache.get(style_text).map_or(&[], Vec::as_slice), false)
+    (cache.get(key).map_or(&[], Vec::as_slice), false)
 }
 
 #[inline(never)]

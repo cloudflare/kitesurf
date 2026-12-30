@@ -1,6 +1,5 @@
 //! Attribute writes, attribute classification and pending inline style flushes.
 use crate::Document;
-use crate::stylo_bridge;
 use crate::element::AttrSpec;
 use crate::text_buf::InternedStr;
 use crate::{
@@ -51,7 +50,6 @@ impl Document {
         }
         outcome
     }
-
     pub fn set_attribute_by_qname_outcome(
         &mut self,
         node: NodeId,
@@ -74,12 +72,6 @@ impl Document {
     pub fn set_attribute_by_qname(&mut self, node: NodeId, name: &QualName, value: &str) -> bool {
         self.set_attribute_by_qname_outcome(node, name, value) != SetAttrOutcome::Missing
     }
-
-    /// Parse a pending inline `style` attribute on `node`, if any.
-    pub(crate) fn flush_pending_inline_style(&mut self, node: NodeId) {
-        stylo_bridge::flush_pending_inline_style(self, node);
-    }
-
     /// Record that the style pass saw these elements as size containers.
     /// Consume whether any element's fixed background attachment presence changed.
     pub fn take_background_attachment_changed(&mut self) -> bool {
@@ -282,6 +274,9 @@ impl Document {
             );
         let is_style = ns == NamespaceId::None && local == &local_name!("style");
         if is_style {
+            if let Some(rare) = self.rare_doc.as_deref_mut() {
+                rare.inline_style_bases.remove(&node);
+            }
             if added {
                 self.rare_doc_mut().unparsed_styles.insert(node);
             } else if let Some(rare) = self.rare_doc.as_deref_mut() {

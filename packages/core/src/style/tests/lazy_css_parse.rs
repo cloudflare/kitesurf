@@ -475,6 +475,128 @@ fn inline_style_url_image_set_backslash_and_base_href_parse_eagerly() {
 }
 
 #[test]
+fn inline_style_url_uses_the_base_in_effect_when_it_was_parsed() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><body>
+           <div id="a" style="background-image: url(a.png)"></div>
+           <base id="base" href="https://sub.example/dir/">
+           <div id="b" style="background-image: url(b.png)"></div>
+        </body>"#,
+        "https://example.com/page",
+    );
+    let a = query_selector_id(&dom, "#a");
+    let b = query_selector_id(&dom, "#b");
+    let base = query_selector_id(&dom, "#base");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let value = |node: u32| dom.computed_style_value(node, "background-image").unwrap();
+    assert!(
+        value(a).contains("https://example.com/a.png"),
+        "{}",
+        value(a)
+    );
+    assert!(
+        value(b).contains("https://sub.example/dir/b.png"),
+        "{}",
+        value(b)
+    );
+    assert!(dom.set_attribute(base, "href", "https://other.example/x/"));
+    dom.resolve_layout();
+    assert!(
+        value(a).contains("https://example.com/a.png"),
+        "{}",
+        value(a)
+    );
+    assert!(
+        value(b).contains("https://sub.example/dir/b.png"),
+        "{}",
+        value(b)
+    );
+}
+
+#[test]
+fn inline_style_url_writes_keep_the_base_at_the_write() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><head><base id="base" href="https://first.example/a/"></head><body>
+           <div id="attr-before"></div><div id="text-before"></div>
+           <div id="attr-after"></div><div id="text-after"></div>
+        </body>"#,
+        "https://example.com/",
+    );
+    let attr_before = query_selector_id(&dom, "#attr-before");
+    let text_before = query_selector_id(&dom, "#text-before");
+    let attr_after = query_selector_id(&dom, "#attr-after");
+    let text_after = query_selector_id(&dom, "#text-after");
+    let base = query_selector_id(&dom, "#base");
+    assert!(dom.set_attribute(attr_before, "style", "background-image: url(attr.png)"));
+    assert!(dom.set_inline_style_text(text_before, "background-image: url(text.png)"));
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let value = |node: u32| dom.computed_style_value(node, "background-image").unwrap();
+    assert!(
+        value(attr_before).contains("https://first.example/a/attr.png"),
+        "{}",
+        value(attr_before)
+    );
+    assert!(
+        value(text_before).contains("https://first.example/a/text.png"),
+        "{}",
+        value(text_before)
+    );
+    assert!(dom.set_attribute(base, "href", "https://second.example/b/"));
+    assert!(dom.set_attribute(attr_after, "style", "background-image: url(attr.png)"));
+    assert!(dom.set_inline_style_text(text_after, "background-image: url(text.png)"));
+    dom.resolve_layout();
+    assert!(
+        value(attr_before).contains("https://first.example/a/attr.png"),
+        "{}",
+        value(attr_before)
+    );
+    assert!(
+        value(text_before).contains("https://first.example/a/text.png"),
+        "{}",
+        value(text_before)
+    );
+    assert!(
+        value(attr_after).contains("https://second.example/b/attr.png"),
+        "{}",
+        value(attr_after)
+    );
+    assert!(
+        value(text_after).contains("https://second.example/b/text.png"),
+        "{}",
+        value(text_after)
+    );
+}
+
+#[test]
+fn importing_a_styled_element_resolves_urls_against_the_destination_base() {
+    let source = DomHandle::new(
+        r#"<!DOCTYPE html><head><base href="https://first.example/a/"></head>
+           <body><div id="src" style="background-image: url(p.png)"></div>"#,
+        "https://example.com/",
+    );
+    source.set_viewport(800, 600);
+    source.resolve_layout();
+    let src = query_selector_id(&source, "#src");
+    let before = source
+        .computed_style_value(src, "background-image")
+        .unwrap();
+    assert!(before.contains("https://first.example/a/p.png"), "{before}");
+    let dest = DomHandle::new("<!DOCTYPE html><body></body>", "https://second.example/b/");
+    let imported = dest.import_subtree(&source, src);
+    assert_eq!(imported.len(), 1);
+    let body = query_selector_id(&dest, "body");
+    assert!(dest.append_child_node(body, imported[0]));
+    dest.set_viewport(800, 600);
+    dest.resolve_layout();
+    let after = dest
+        .computed_style_value(imported[0], "background-image")
+        .unwrap();
+    assert!(after.contains("https://second.example/b/p.png"), "{after}");
+}
+
+#[test]
 fn removing_xml_namespaced_style_attribute_keeps_deferred_html_style() {
     let source = DomHandle::new(
         r#"<!DOCTYPE html><body><div id="src" style="opacity:.5"></div>"#,

@@ -300,6 +300,17 @@ impl DomView for SandDom<'_> {
             .then(|| self.element_attr(el, "style"))
             .flatten()
     }
+    fn inline_style_base(&self, node: NodeId) -> Option<&str> {
+        let node = self.wave(node)?;
+        self.doc.inline_style_base(node).map(|base| base.as_str())
+    }
+    fn resolve_inline_url(&self, node: NodeId, url: &str) -> Option<String> {
+        let base = self
+            .wave(node)
+            .and_then(|node| self.doc.inline_style_base(node))
+            .unwrap_or_else(|| self.doc.base_url());
+        base.join(url).ok().map(String::from)
+    }
     fn is_html_document(&self) -> bool {
         !self.doc.is_xml()
     }

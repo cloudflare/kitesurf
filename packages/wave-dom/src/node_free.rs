@@ -102,6 +102,7 @@ impl Document {
         if let Some(rare) = self.rare_doc.as_mut() {
             rare.child_list_changes.remove(&node);
             rare.last_indexes.remove(&node);
+            rare.inline_style_bases.remove(&node);
         }
         match links.kind {
             NodeKind::Element => {

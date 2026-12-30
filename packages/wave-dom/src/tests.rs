@@ -2796,13 +2796,8 @@ fn deep_clone_slow(doc: &mut Document, node: NodeId) -> NodeId {
 }
 
 fn remove_style_property(doc: &mut Document, node: NodeId, name: &str) -> bool {
-    let id = style::properties::PropertyId::parse_enabled_for_all_content(name).expect("property");
-    doc.change_inline_style(node, |block, _| {
-        let first = block.first_declaration_to_remove(&id)?;
-        let mut changed = block.clone();
-        changed.remove_property(&id, first);
-        Some(changed)
-    })
+    let limits = sand::limits::StyleLimits::default();
+    doc.change_inline_style(node, |style| style.remove(name, &limits).is_some())
 }
 
 fn assert_same_computed_style(doc: &Document, a: NodeId, b: NodeId) {
@@ -2872,7 +2867,7 @@ a:link { color: rgb(2, 3, 4); }
         "color: rgb(5, 6, 7); margin-top: 1px;",
     ));
     doc.resolve_styles();
-    assert!(doc.change_inline_style(deferred_el, |block, _| Some(block.clone())));
+    assert!(doc.change_inline_style(deferred_el, |_| true));
     let unparsed_el = doc
         .query_selector(row, "[width=\"12\"]")
         .expect("query")

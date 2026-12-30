@@ -314,6 +314,14 @@ pub trait DomView {
     }
     fn element_state(&self, node: NodeId) -> ElementState;
     fn inline_style(&self, node: NodeId) -> Option<&str>;
+    /// The base URL that fixes `url()` in the inline style of `node`, if not the document base.
+    fn inline_style_base(&self, _node: NodeId) -> Option<&str> {
+        None
+    }
+    /// Resolves `url` in the inline style of `node` against its own base when it has one.
+    fn resolve_inline_url(&self, _node: NodeId, url: &str) -> Option<String> {
+        self.resolve_url(url)
+    }
     fn is_html_document(&self) -> bool {
         true
     }

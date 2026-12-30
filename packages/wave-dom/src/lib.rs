@@ -682,6 +682,8 @@ pub(crate) struct RareDocumentData {
     /// The elements whose style attribute was set since the last style resolution, which parses it.
     /// Any other element with the attribute has its declarations.
     pub unparsed_styles: FxHashSet<NodeId>,
+    /// The base URL of each inline style that resolves a `url()`, as it was when written.
+    pub inline_style_bases: FxHashMap<NodeId, Box<Url>>,
     pub id_index: FragmentIndex,
     pub anchor_name_index: FragmentIndex,
     pub url_fragment_names: Vec<String>,

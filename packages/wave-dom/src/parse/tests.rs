@@ -7,6 +7,7 @@ use html5ever::interface::{ElementFlags, NodeOrText, TreeSink};
 use html5ever::tendril::StrTendril;
 use html5ever::{local_name, ns, LocalName, QualName};
 use style::context::QuirksMode as StyleQuirksMode;
+use style::values::computed::Image as SImage;
 use url::Url;
 
 const NS: &str = "http://www.w3.org/1999/xhtml";
@@ -68,6 +69,50 @@ fn parses_html5_document_with_style_attributes_and_doctype() {
     assert_eq!(doc.text(child), Some("hello"));
     let quirks = parse("<html><body><p>x</p></body></html>");
     assert_eq!(quirks.quirks_mode(), StyleQuirksMode::Quirks);
+}
+
+#[test]
+fn style_attributes_with_urls_and_escapes_parse_at_once_and_keep_the_base_then() {
+    let html = "<div id=u style='background-image:url(a.png)'>x</div>\
+                <div id=e style='\\62 ackground:red'>y</div>\
+                <base href='/sub/'>";
+    let mut doc = parse(html);
+    let find = |doc: &Document, sel: &str| {
+        doc.query_selector(doc.root(), sel)
+            .ok()
+            .flatten()
+            .expect("an element")
+    };
+    let u = find(&doc, "#u");
+    let e = find(&doc, "#e");
+    assert!(doc.element(u).expect("u").inline_style().is_some());
+    assert!(doc.element(e).expect("e").inline_style().is_some());
+    doc.resolve_styles();
+    let cv = doc.computed_style(u).expect("computed style");
+    let image = cv.get_background().background_image.0.first().cloned();
+    let url = match image {
+        Some(SImage::Url(url)) => url.url().map(|url| url.as_str().to_owned()),
+        _ => None,
+    };
+    assert_eq!(url.as_deref(), Some("https://example.test/a.png"));
+    let mut sand_doc = parse(html);
+    sand_doc.resolve_styles();
+    let dom = crate::sand_dom::SandDom::new(&sand_doc);
+    let config = sand::SandConfig {
+        ua_stylesheet: crate::ua_css::HTML_UA_CSS.to_owned(),
+        ..sand::SandConfig::default()
+    };
+    let owned = crate::sand_dom::collect_author_sheets(&sand_doc);
+    let sheets: Vec<_> = owned.iter().map(|s| s.as_sheet()).collect();
+    let index = sand::cascade::DocumentIndex::build_with_owners(&dom, &dom, &config, &sheets);
+    let styles = index.resolve(&sand::dom::DefaultFontMetrics);
+    let u = find(&sand_doc, "#u");
+    let style = styles.style_for(u.index() as usize);
+    let css = styles
+        .pool
+        .serialize_property(style, "background-image")
+        .unwrap_or_default();
+    assert!(css.contains("https://example.test/a.png"), "{css}");
 }
 
 #[test]
