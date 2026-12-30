@@ -114,6 +114,7 @@ impl Document {
             self.quirks_mode,
             self.is_print_media(),
             self.is_dark_color_scheme(),
+            self.media_features(),
         );
         sand::conditional::eval_media_query_list(&text, &env, &sand::limits::StyleLimits::default())
     }
