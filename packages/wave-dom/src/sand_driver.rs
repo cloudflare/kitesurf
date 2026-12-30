@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::cell::Cell;
 
 use markup5ever::local_name;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sand::animation_set::AnimationSet;
 use sand::cascade::changes::{Reach, Restyled};
 use sand::cascade::{resolve_env, DocumentStyles};
@@ -34,6 +34,8 @@ pub struct SandStyles {
     sheets: SandSheets,
     marks: Vec<(SandNodeId, Reach)>,
     released: Vec<(SandNodeId, usize)>,
+    unstyled: FxHashSet<SandNodeId>,
+    hidden: FxHashSet<SandNodeId>,
     last_report: Vec<Restyled>,
     animations: AnimationSet,
     last_viewport: Option<Viewport>,
@@ -61,10 +63,12 @@ impl SandStyles {
             sheets.add_sheet(spec, &dom);
         }
         Self {
-            styles: DocumentStyles::default(),
             sheets,
+            styles: DocumentStyles::default(),
             marks: Vec::new(),
             released: Vec::new(),
+            unstyled: FxHashSet::default(),
+            hidden: FxHashSet::default(),
             last_report: Vec::new(),
             animations: AnimationSet::default(),
             last_viewport: Some(doc.viewport()),
@@ -269,6 +273,16 @@ impl SandStyles {
         let env = resolve_env(&dom, &DefaultFontMetrics);
         let limits = StyleLimits::default();
         let mut report = Vec::new();
+        let prev_len = self.styles.node_styles.len();
+        let reused: Vec<SandNodeId> = self
+            .unstyled
+            .iter()
+            .copied()
+            .filter(|&id| {
+                doc.element(WaveNodeId::from_index(id.as_usize() as u32).unwrap_or(doc.root()))
+                    .is_some()
+            })
+            .collect();
         self.styles.restyle_marked(
             &dom,
             self.sheets.index(),
@@ -280,15 +294,23 @@ impl SandStyles {
         self.last_report = report;
         self.full = false;
         self.styled_once = true;
-        self.update_animations(doc, now);
+        self.update_animations(doc, now, prev_len);
+        for id in reused {
+            self.unstyled.remove(&id);
+        }
+        self.hidden = hidden_elements(doc, &self.styles);
     }
 
-    fn update_animations(&mut self, doc: &Document, now: f64) {
+    fn update_animations(&mut self, doc: &Document, now: f64, prev_len: usize) {
         let styles = &self.styles;
         let pool = &styles.pool;
         let sheets = &self.sheets;
         let animations = &mut self.animations;
-        let update_css = |animations: &mut AnimationSet, key, values| {
+        let unstyled = &self.unstyled;
+        let hidden = &self.hidden;
+        let update_css = |animations: &mut AnimationSet,
+                          key: (SandNodeId, Option<SandPseudo>),
+                          values: &sand::computed::ExtStyle| {
             let scope =
                 WaveNodeId::from_index(key.0.as_usize() as u32).unwrap_or_else(|| doc.root());
             animations.update_css_animations(
@@ -306,7 +328,13 @@ impl SandStyles {
             let key = (entry.node, entry.pseudo);
             let values = pool.ext_style(pool.get(entry.new).ext);
             update_css(animations, key, values);
-            if entry.old == StyleId::INITIAL {
+            let styled_before = entry.old != StyleId::INITIAL
+                || (entry.node.as_usize() < prev_len && !unstyled.contains(&entry.node));
+            if !styled_before {
+                continue;
+            }
+            if hidden.contains(&entry.node) || crate::sand_damage::display_is_none(pool, entry.old)
+            {
                 continue;
             }
             let Some(targets) = animations.transition_update(key, values, pool, now) else {
@@ -383,6 +411,7 @@ impl SandStyles {
         let id = SandNodeId(node.index());
         self.styles.release_node(node.index() as usize);
         self.animations.remove_node(id);
+        self.unstyled.insert(id);
         self.released.push((id, self.marks.len()));
     }
 
@@ -453,6 +482,30 @@ thread_local! {
 fn note(_counter: usize) {
     #[cfg(test)]
     COUNTERS.with(|counts| counts[_counter].set(counts[_counter].get() + 1));
+}
+
+fn hidden_elements(doc: &Document, styles: &DocumentStyles) -> FxHashSet<SandNodeId> {
+    let mut hidden = FxHashSet::default();
+    let mut stack = vec![(doc.root(), false)];
+    while let Some((parent, parent_hidden)) = stack.pop() {
+        for node in doc.children(parent) {
+            let mut child_hidden = parent_hidden;
+            if doc.element(node).is_some() {
+                let style = styles.style_for(node.index() as usize);
+                if crate::sand_damage::display_is_none(&styles.pool, style) {
+                    child_hidden = true;
+                }
+                if child_hidden {
+                    hidden.insert(SandNodeId(node.index()));
+                }
+            }
+            if let Some(shadow) = doc.attached_shadow_root_id(node) {
+                stack.push((shadow, child_hidden));
+            }
+            stack.push((node, child_hidden));
+        }
+    }
+    hidden
 }
 
 #[cfg(test)]

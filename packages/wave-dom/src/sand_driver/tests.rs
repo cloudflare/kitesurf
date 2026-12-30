@@ -574,3 +574,83 @@ fn shadow_tree_uses_its_own_keyframes() {
     let key = SandNodeId(t.index());
     assert_eq!(animated_opacity(&sand, key), Some("0.5".to_owned()));
 }
+
+fn transitions_for(sand: &SandStyles, node: WaveNodeId) -> Vec<PropertyId> {
+    let key = SandNodeId(node.index());
+    sand.animations
+        .transitions()
+        .filter(|((node_id, _), _)| *node_id == key)
+        .map(|(_, transition)| transition.property)
+        .collect()
+}
+
+#[test]
+fn initial_style_element_starts_transition_but_inserted_element_does_not() {
+    let html = "<style>.on{opacity:0;transition:opacity 1s linear}</style>\
+        <div id=p><span id=t></span></div>";
+    let mut doc = Document::from_html(html);
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let t = by_id(&doc, "t");
+    set_class(&mut doc, t, "on");
+    sand.note_class_change(&doc, t, None, Some("on"));
+    sand.resolve(&doc, 0.0);
+    assert_eq!(transitions_for(&sand, t), vec![PropertyId::Opacity]);
+    let p = by_id(&doc, "p");
+    let inserted = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+    set_class(&mut doc, inserted, "on");
+    doc.append_child(p, inserted);
+    sand.note_child_inserted(&doc, p, inserted);
+    sand.resolve(&doc, 0.0);
+    assert!(transitions_for(&sand, inserted).is_empty());
+}
+
+#[test]
+fn display_none_elements_and_subtrees_start_no_transition() {
+    let html = "<style>#t{display:none;transition:opacity 1s linear}\
+        #t.on{display:block;opacity:0} #p{display:none} #p.on{display:block}\
+        #c.on{transition:opacity 1s linear;opacity:0}</style>\
+        <div id=t></div><div id=p><span id=c></span></div>";
+    let mut doc = Document::from_html(html);
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let t = by_id(&doc, "t");
+    let p = by_id(&doc, "p");
+    let c = by_id(&doc, "c");
+    set_class(&mut doc, t, "on");
+    set_class(&mut doc, p, "on");
+    set_class(&mut doc, c, "on");
+    sand.note_class_change(&doc, t, None, Some("on"));
+    sand.note_class_change(&doc, p, None, Some("on"));
+    sand.note_class_change(&doc, c, None, Some("on"));
+    sand.resolve(&doc, 0.0);
+    assert!(transitions_for(&sand, t).is_empty());
+    assert!(transitions_for(&sand, c).is_empty());
+}
+
+#[test]
+fn released_and_reused_id_starts_no_transition() {
+    let html = "<style>.on{opacity:0;transition:opacity 1s linear;color:red}</style>\
+        <div id=p></div>";
+    let mut doc = Document::from_html(html);
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let p = by_id(&doc, "p");
+    let old = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+    doc.append_child(p, old);
+    sand.note_child_inserted(&doc, p, old);
+    sand.resolve(&doc, 0.0);
+    doc.remove_node(old);
+    sand.release_node(old);
+    let new = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+    assert_eq!(new.index(), old.index());
+    set_class(&mut doc, new, "on");
+    doc.append_child(p, new);
+    sand.mark(new, Reach::SelfOnly);
+    sand.resolve(&doc, 0.0);
+    assert_eq!(
+        sand_prop(&sand, new, "color"),
+        Some("rgb(255, 0, 0)".to_owned())
+    );
+    assert!(transitions_for(&sand, new).is_empty());
+}
