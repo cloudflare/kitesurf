@@ -72,6 +72,64 @@ pub(crate) fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
         .collect()
 }
 
+/// Concatenates materialized argument holder arrays in `first..first + count` without
+/// re-invoking user iterators after spread expressions have already been evaluated.
+pub(crate) fn holder_window_values(
+    vm: &mut Vm,
+    base: usize,
+    first: u8,
+    count: u8,
+) -> Result<Vec<Value>, JsError> {
+    let start = base + usize::from(first);
+    let mut total = 0usize;
+    for index in 0..usize::from(count) {
+        let Some(&holder) = vm.regs.get(start + index) else {
+            break;
+        };
+        if let Some(id) = holder.as_object() {
+            let len = crate::builtins::array_len(vm, id) as usize;
+            total = total
+                .checked_add(len)
+                .filter(|&sum| sum <= u32::MAX as usize)
+                .ok_or_else(|| JsError::new(ErrorKind::RangeError, "Invalid array length"))?;
+        }
+    }
+    iter::charge_dense_spread(vm, total)?;
+    let mut out = Vec::new();
+    out.try_reserve(total)
+        .map_err(|_| JsError::new(ErrorKind::RangeError, "Invalid array length"))?;
+    for index in 0..usize::from(count) {
+        let Some(&holder) = vm.regs.get(start + index) else {
+            break;
+        };
+        let Some(id) = holder.as_object() else {
+            continue;
+        };
+        append_holder_array(vm, id, &mut out);
+    }
+    Ok(out)
+}
+
+fn append_holder_array(vm: &Vm, id: crate::value::ObjectId, out: &mut Vec<Value>) {
+    if let Some(elements) = vm.heap.elements_of(id)
+        && let Some(kind) = vm.heap.elements.get(elements)
+        && !matches!(kind, crate::heap::ElementsKind::Sparse(_))
+    {
+        let before = out.len();
+        kind.append_to(out);
+        for slot in &mut out[before..] {
+            if slot.is_empty() {
+                *slot = Value::UNDEFINED;
+            }
+        }
+        return;
+    }
+    let len = crate::builtins::array_len(vm, id);
+    for index in 0..len {
+        out.push(crate::builtins::array_get(vm, id, index));
+    }
+}
+
 /// An `await` outside async functions has no frame to suspend, so it runs the queue until
 /// the promise settles. Without anything left to run, the value stays unknown.
 pub(crate) fn await_value(

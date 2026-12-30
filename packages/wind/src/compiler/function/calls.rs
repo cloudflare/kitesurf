@@ -358,7 +358,8 @@ impl<'a> Compiler<'a> {
         let arg0 = u16::from(base) | (u16::from(source) << 8);
         let flags = u8::from(self.ctx().class_init)
             | (u8::from(spread) << 1)
-            | (u8::from(self.ctx().super_call) << 2);
+            | (u8::from(self.ctx().super_call) << 2)
+            | (u8::from(spread) << 3);
         let payload = u32::from(argc) | (u32::from(flags) << 8) | (u32::from(scope_const) << 16);
         self.emit_ext(ExtOp::CallDirectEval, arg0, payload, span);
         Ok(())

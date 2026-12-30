@@ -38,7 +38,9 @@ pub(super) use globals::{read_global, write_global};
 use iteration::{iterator_op, unpack_array_op, yield_op};
 mod fast;
 mod helpers;
-pub(super) use helpers::{await_value, holder_array_values, set_proto, template_object};
+pub(super) use helpers::{
+    await_value, holder_array_values, holder_window_values, set_proto, template_object,
+};
 
 #[path = "direct_eval.rs"]
 mod direct_eval;
