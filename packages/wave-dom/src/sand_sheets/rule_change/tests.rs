@@ -172,3 +172,32 @@ fn is_judged_matches_stylo_on_rule_kinds() {
         assert!(sand.iter().all(|&judged| judged == expected), "{css}");
     }
 }
+
+#[test]
+fn a_sheet_whose_rules_do_not_line_up_is_not_local() {
+    let doc = Document::from_html("<!doctype html><style></style><p id=a>a</p>");
+    let dom = SandDom::new(&doc);
+    let owner = find(&doc, "#a");
+    let mut sheets = SandSheets::new();
+    let css = "@foo { p { color: red } }";
+    let (_, outcome) = sheets.add_local_sheet(spec(css, Some(owner)), &dom, |_| false);
+    assert!(!outcome.is_local && !outcome.changed && !outcome.page_wide);
+    assert!(sheets.publish());
+}
+
+#[test]
+fn a_changed_base_needs_a_new_sheet() {
+    let css = "p { color: red }";
+    let doc = Document::from_html("<!doctype html><style></style><p id=a>a</p>");
+    let dom = SandDom::new(&doc);
+    let owner = find(&doc, "#a");
+    let mut sheets = SandSheets::new();
+    sheets.add_sheet(spec(css, Some(owner)), &dom);
+    assert!(sheets.publish());
+    let moved = SheetSource {
+        css: Cow::Borrowed(css),
+        media: None,
+        base: Some(crate::Url::parse("https://example.com/").expect("url")),
+    };
+    assert!(sheets.rule_change(owner, &moved).is_none());
+}

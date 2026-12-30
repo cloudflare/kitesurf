@@ -67,7 +67,9 @@ fn keep_text(text: &mut String, moves: &[Move], list: usize) {
 }
 
 fn fix_meta(meta: &mut RuleMeta, shift: &Lengths) {
-    meta.decl_start -= shift[DECLS];
+    if meta.decl_len != 0 {
+        meta.decl_start -= shift[DECLS];
+    }
     if meta.raw_decl_len != 0 {
         meta.raw_decl_start -= shift[LAZY_TEXT];
     }
