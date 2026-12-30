@@ -662,6 +662,7 @@ pub(crate) struct RareDocumentData {
     /// `<style>` elements whose static media type does not match; they hold an empty sheet.
     pub deferred_media_style_elements: Vec<NodeId>,
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
+    pub blocking_sheets: parse::blocking::BlockingSheets,
     pub linked_loads: u32,
     pub edited_links: FxHashMap<NodeId, Vec<String>>,
     pub enabled_links: FxHashSet<NodeId>,
