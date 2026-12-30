@@ -135,6 +135,7 @@ pub struct WaveTreeSink {
     declarative_templates: RefCell<Vec<NodeId>>,
     has_templates: Cell<bool>,
     events: RefCell<Vec<ParseEvent>>,
+    mark_mutations: Cell<bool>,
 }
 
 impl WaveTreeSink {
@@ -146,6 +147,7 @@ impl WaveTreeSink {
             declarative_templates: RefCell::new(Vec::new()),
             has_templates: Cell::new(false),
             events: RefCell::new(Vec::new()),
+            mark_mutations: Cell::new(false),
         }
     }
 
@@ -165,8 +167,18 @@ impl WaveTreeSink {
             declarative_templates: RefCell::new(Vec::new()),
             has_templates: Cell::new(false),
             events: RefCell::new(Vec::new()),
+            mark_mutations: Cell::new(false),
         };
         (sink, restore)
+    }
+
+    /// Mark later parser mutations as script mutations do.
+    pub(super) fn start_marking(&self) {
+        self.mark_mutations.set(true);
+    }
+
+    fn is_marking(&self) -> bool {
+        self.mark_mutations.get()
     }
 
     fn doc(&self) -> SinkDocRef<'_> {
@@ -260,19 +272,26 @@ fn add_attr_if_missing(doc: &mut Document, node: NodeId, attr: Attribute) {
     set_attr_with_style(doc, node, parsed, &value, false);
 }
 
-fn merge_text(doc: &mut Document, node: NodeId, text: &str) -> bool {
+fn merge_text(doc: &mut Document, node: NodeId, text: &str, mark: bool) -> bool {
     let is_text = doc
         .links(node)
         .is_some_and(|links| links.kind == NodeKind::Text);
-    !text.is_empty() && is_text && doc.append_fresh_text_in_place(node, text)
+    if text.is_empty() || !is_text {
+        return false;
+    }
+    if mark {
+        doc.append_text_in_place(node, text)
+    } else {
+        doc.append_fresh_text_in_place(node, text)
+    }
 }
 
-fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
+fn append_text(doc: &mut Document, parent: NodeId, text: &str, mark: bool) {
     if text.is_empty() {
         return;
     }
     let last = doc.last_child(parent);
-    if last.is_some_and(|id| merge_text(doc, id, text)) {
+    if last.is_some_and(|id| merge_text(doc, id, text, mark)) {
         return;
     }
     let node = doc.create_text(text);
@@ -280,18 +299,26 @@ fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
         doc.remove_node(node);
         return;
     }
-    doc.append_fresh_child(parent, node);
+    if mark {
+        doc.append_child(parent, node);
+    } else {
+        doc.append_fresh_child(parent, node);
+    }
 }
-fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str) {
+fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str, mark: bool) {
     if text.is_empty() {
         return;
     }
     let prev = doc.prev_sibling(sibling);
-    if prev.is_some_and(|id| merge_text(doc, id, text)) {
+    if prev.is_some_and(|id| merge_text(doc, id, text, mark)) {
         return;
     }
     let node = doc.create_text(text);
-    doc.insert_fresh_before(sibling, node);
+    if mark {
+        doc.insert_before(sibling, node);
+    } else {
+        doc.insert_fresh_before(sibling, node);
+    }
 }
 
 fn finish_style(doc: &mut Document, node: NodeId) {
@@ -401,6 +428,10 @@ impl TreeSink for WaveTreeSink {
                 }
                 let mut guard = self.doc();
                 let doc = &mut **guard;
+                if self.is_marking() {
+                    doc.append_child(parent.id, node.id);
+                    return;
+                }
                 let fresh = doc
                     .links(node.id)
                     .is_some_and(|links| links.parent.is_none());
@@ -410,7 +441,9 @@ impl TreeSink for WaveTreeSink {
                     doc.append_child(parent.id, node.id);
                 }
             }
-            NodeOrText::AppendText(text) => append_text(&mut self.doc(), parent.id, &text),
+            NodeOrText::AppendText(text) => {
+                append_text(&mut self.doc(), parent.id, &text, self.is_marking())
+            }
         }
     }
 
@@ -554,8 +587,13 @@ impl TreeSink for WaveTreeSink {
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
         let mut guard = self.doc();
         let doc = &mut **guard;
+        let mark = self.is_marking();
         match new_node {
             NodeOrText::AppendNode(node) => {
+                if mark {
+                    doc.insert_before(sibling.id, node.id);
+                    return;
+                }
                 let fresh = doc
                     .links(node.id)
                     .is_some_and(|links| links.parent.is_none());
@@ -566,7 +604,7 @@ impl TreeSink for WaveTreeSink {
                 }
             }
             NodeOrText::AppendText(text) => {
-                insert_text_before(doc, sibling.id, &text);
+                insert_text_before(doc, sibling.id, &text, mark);
             }
         }
     }
@@ -606,7 +644,7 @@ impl FastTreeSink for WaveTreeSink {
     }
 
     fn append_text_slice(&self, parent: &Self::Handle, text: &str, _known_ascii: bool) {
-        append_text(&mut self.doc(), parent.id, text);
+        append_text(&mut self.doc(), parent.id, text, self.is_marking());
     }
 
     fn create_and_append_element_slices(
@@ -633,7 +671,11 @@ impl FastTreeSink for WaveTreeSink {
                 set_attr_with_style(doc, id, parsed, value, true);
             }
             if id != parent.id {
-                doc.append_fresh_child(parent.id, id);
+                if self.is_marking() {
+                    doc.append_child(parent.id, id);
+                } else {
+                    doc.append_fresh_child(parent.id, id);
+                }
             }
             id
         };

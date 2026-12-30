@@ -291,7 +291,6 @@ pub struct DocumentStream {
     default_style: Option<String>,
     open_styles: Vec<NodeId>,
     pending: Vec<NodeId>,
-    partial: bool,
 }
 
 impl DocumentStream {
@@ -330,7 +329,6 @@ impl DocumentStream {
             default_style: None,
             open_styles: Vec::new(),
             pending: Vec::new(),
-            partial: false,
         }
     }
 
@@ -350,17 +348,11 @@ impl DocumentStream {
         let events = self.stream.take_events();
         self.apply_events(events);
         Self::retry_pending(&mut self.doc, &mut self.pending);
-        if self.partial {
-            self.doc.dom.request_full_restyle();
-            self.doc
-                .dom
-                .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        }
     }
 
     /// Resolve styles and lay out what the parse has built so far, keeping an open style inert.
     pub fn layout_partial(&mut self, now: f64) {
-        self.partial = true;
+        self.stream.mark_mutations();
         Self::retry_pending(&mut self.doc, &mut self.pending);
         let held = self.doc.dom.hold_pending_styles(&self.open_styles);
         self.doc.resolve_layout(now);
@@ -373,15 +365,9 @@ impl DocumentStream {
         std::mem::swap(&mut self.doc.dom, &mut spare);
         self.stream.put_document(spare);
         let live = self.stream.finish();
-        let partial = self.partial;
         let mut doc = self.doc;
         let mut pending = self.pending;
         doc.dom = live;
-        if partial {
-            doc.dom.request_full_restyle();
-            doc.dom
-                .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        }
         Self::retry_pending(&mut doc, &mut pending);
         doc.dom.refresh_base_url();
         doc.dom
@@ -5499,6 +5485,131 @@ mod tests {
         assert_eq!(partial.0, one.0, "partial DOM");
         assert_eq!(partial.1, one.1, "partial resources");
         assert_eq!(partial.2, one.2, "partial rects");
+    }
+
+    fn open_stream() -> DocumentStream {
+        DocumentStream::open(
+            "https://stream.test/",
+            true,
+            false,
+            800,
+            600,
+            false,
+            FontRegistry::new(),
+            Arc::new(KitesurfNetProvider::new()),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+    }
+
+    fn element_rects(doc: &WaveDoc) -> Vec<Option<[i64; 4]>> {
+        let mut rects = Vec::new();
+        for (id, links) in doc.dom.iter_nodes() {
+            if links.kind != NodeKind::Element {
+                continue;
+            }
+            let rect = doc.layout.bounding_client_rect(id).map(|rect| {
+                let round = |value: f32| (value * 1000.0).round() as i64;
+                [
+                    round(rect.x),
+                    round(rect.y),
+                    round(rect.width),
+                    round(rect.height),
+                ]
+            });
+            rects.push(rect);
+        }
+        rects
+    }
+
+    fn boxes_laid_out(doc: &WaveDoc) -> u32 {
+        (doc.layout.boxes().len() as u32).saturating_sub(doc.layout.last_cache_hits())
+    }
+
+    fn count_pass(doc: &WaveDoc, last_pass: &mut usize) -> u32 {
+        let pass = LAYOUT_PASSES.get();
+        if pass == *last_pass {
+            return 0;
+        }
+        *last_pass = pass;
+        boxes_laid_out(doc)
+    }
+
+    fn stream_chunked(html: &str, size: usize, stride: usize) -> (Vec<Option<[i64; 4]>>, u32) {
+        LAYOUT_PASSES.set(0);
+        let mut stream = open_stream();
+        let bytes = html.as_bytes();
+        let mut at = 0;
+        let mut chunks = 0;
+        let mut laid_out = 0;
+        let mut last_pass = 0;
+        while at < bytes.len() {
+            let end = (at + size).min(bytes.len());
+            stream.feed(&bytes[at..end]);
+            at = end;
+            chunks += 1;
+            if at < bytes.len() && chunks % stride == 0 {
+                stream.layout_partial(0.0);
+                laid_out += count_pass(&stream.doc, &mut last_pass);
+            }
+        }
+        let mut doc = stream.finish();
+        doc.resolve_layout(0.0);
+        laid_out += count_pass(&doc, &mut last_pass);
+        (element_rects(&doc), laid_out)
+    }
+
+    const STREAM_DOCS: [&str; 12] = [
+        "<!doctype html><style>li:last-child{padding-right:11px} ul li:nth-last-child(2){padding-left:7px}</style><ul><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ul>",
+        "<!doctype html><style>table{border-collapse:collapse} td{padding:3px} tr:last-child td{padding-bottom:15px}</style><div>before</div><table>stray text<div>block</div><tr><td>cell</td><td>two</td></tr><tr><td>three</td><td>four</td></tr></table>",
+        "<!doctype html><style>b{font-weight:bold} i{font-style:italic} p{padding:2px}</style><p><b>bold <i>italic</b> after</i> tail</p><div><b>a<i>b</b>c</i></div>",
+        "<!doctype html><style>div>span:last-child{padding-right:20px} p:nth-last-child(2){margin-bottom:7px} h1+p{margin-top:13px} h1~p{padding-left:5px}</style><div><span>1</span><span>2</span><span>3</span></div><section><p>a</p><p>b</p><p>c</p></section><h1>t</h1><p>x</p><h1>u</h1><p>y</p>",
+        "<!doctype html><body><p class=a>one</p><style>.a{color:red;padding:5px} p:last-child{margin-top:9px}</style><p class=a>two</p></body>",
+        "<!doctype html><style>p{font-size:17px;width:120px}</style><p>hello world caf\u{e9} \u{4e2d}\u{6587} \u{1f600} end</p><p>supercalifragilistic word</p>",
+        "<!doctype html><style>details{padding:4px} summary{font-weight:bold}</style><details open><summary>open</summary><p>inside open</p></details><details><summary>closed</summary><p>hidden</p></details>",
+        "<!doctype html><style>.f{float:left;width:45px;height:20px} .c{clear:both} p{margin:0}</style><div class=f>a</div><div class=f>b</div><p>text beside floats and more text to wrap around them</p><div class=c>cleared</div>",
+        "<!doctype html><style>.row{display:flex;gap:6px} .row>div{flex:1;padding:3px}</style><div class=row><div>a</div><div>bb</div><div>ccc</div></div>",
+        "<!doctype html><html><head><style>html[lang=fr] p{padding-left:11px} body[class=late] p{margin-top:5px}</style></head><body><p>first</p><html lang=fr><body class=late><p>second</p></body></html>",
+        "<!doctype html><style>p:empty{height:23px} h1+p{margin-top:13px} h1~p{padding-left:7px}</style><h1>t</h1><p></p><p>a</p><h1>u</h1><p>b</p><div></div>",
+        "<!doctype html><style>table{width:200px} tr:last-child td{padding-bottom:15px} td:first-child{width:60px}</style><table>stray<b>bold<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>",
+    ];
+
+    #[test]
+    fn partial_layout_chunks_match_one_shot_rects() {
+        for (index, base) in STREAM_DOCS.iter().enumerate() {
+            let mut html = String::from(*base);
+            for _ in 0..24 {
+                html.push_str("<p class=pad>padding text for streaming layout checks</p>");
+            }
+            let one = stream_chunked(&html, html.len(), 1).0;
+            for size in [1usize, 7, 64, 1000] {
+                let stride = if size <= 7 { 16 } else { 1 };
+                let chunked = stream_chunked(&html, size, stride).0;
+                assert_eq!(
+                    chunked, one,
+                    "document {index} differs with {size}-byte chunks every {stride}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_layout_does_not_relay_out_the_page() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>p{margin:0;line-height:16px}</style></head><body>",
+        );
+        for index in 0..2000 {
+            html.push_str(&format!("<p>paragraph number {index} with some text</p>"));
+        }
+        html.push_str("</body></html>");
+        let one_shot = stream_chunked(&html, html.len(), 1).1;
+        let chunk = (html.len() + 19) / 20;
+        assert_eq!((html.len() + chunk - 1) / chunk, 20, "twenty chunks");
+        let chunked = stream_chunked(&html, chunk, 1).1;
+        assert!(
+            chunked < one_shot * 2,
+            "chunked laid out {chunked} boxes, one shot {one_shot}"
+        );
     }
 
     #[test]

@@ -274,6 +274,11 @@ impl ParseStream {
         self.parser.take_events()
     }
 
+    /// Mark nodes that later feeds add as script mutations do.
+    pub fn mark_mutations(&mut self) {
+        self.parser.sink().start_marking();
+    }
+
     /// Feed bytes and pause at the first `</script>` end tag the chunk completes, returning its
     /// node. Input after the script stays queued for [`ParseStream::resume`].
     pub fn feed_paused(&mut self, bytes: &[u8]) -> Option<NodeId> {
