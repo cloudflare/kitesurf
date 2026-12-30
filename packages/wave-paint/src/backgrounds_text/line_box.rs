@@ -16,7 +16,7 @@ use crate::effects_replaced::{pop_effects, push_effects, EffectLayerSpec};
 use crate::rect;
 use crate::selected_text::{source_text, SelectedTexts};
 use crate::stacking::union_rect;
-use crate::style_extract::resolve_element_node;
+use crate::element_lookup::resolve_element_node;
 use crate::{PaintGlyph, PaintResourceProvider, PaintSink, Rgba8};
 use rustc_hash::FxHashMap;
 use wave_dom::flat_tree::flat_parent;

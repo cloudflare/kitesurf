@@ -77,7 +77,7 @@ fn push_filter(
     op: &SandFilterOp,
     ops: &mut Vec<FilterOp>,
 ) {
-    use crate::style_extract as se;
+    use crate::filter_matrices as se;
     match op {
         SandFilterOp::Blur(v) => ops.push(FilterOp::GaussianBlur(*v)),
         SandFilterOp::Brightness(v) => ops.push(FilterOp::ColorMatrix(se::brightness_matrix(*v))),

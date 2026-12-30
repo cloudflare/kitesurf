@@ -18,6 +18,7 @@ use crate::selected_text;
 use crate::sink::{ClipShape, PaintGlyph, PaintResourceProvider, PaintSink, Rgba8};
 use crate::stacking;
 use crate::style_extract;
+use crate::transforms;
 use crate::{local_to_abs, style_has_effects};
 
 /// Retained glyph scratch capacity above this glyph count is released after a paint.
@@ -417,7 +418,7 @@ fn begin_effect_scope<S: PaintSink>(
         }
         let singular = spec
             .transform
-            .is_some_and(style_extract::transform_is_singular);
+            .is_some_and(transforms::transform_is_singular);
         if spec.opacity <= 0.0 || singular {
             None
         } else {

@@ -20,7 +20,7 @@ use super::inline_text::inline_element_has_effects;
 use super::interaction::clip_path;
 use super::masks::{has_border_image_source, has_mask_image};
 use crate::effects_replaced::{push_effects, ActiveEffectGuard};
-use crate::style_extract::transform_is_singular;
+use crate::transforms::transform_is_singular;
 use crate::PaintSink;
 
 pub use super::tables::{control_text_color, draws_native_box};

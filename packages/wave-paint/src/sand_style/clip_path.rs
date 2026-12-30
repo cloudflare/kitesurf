@@ -57,7 +57,7 @@ fn inset_clip(
         Some(round) => [0, 1, 2, 3]
             .map(|index| corner_radius(pool, round.widths[index], round.heights[index], rect)),
     };
-    crate::style_extract::rounded_clip_shape(inner, radii)
+    crate::radii::rounded_clip_shape(inner, radii)
 }
 
 fn shape_center(
@@ -549,18 +549,18 @@ pub fn extract_clip_path(
         ClipPathSpec::None | ClipPathSpec::Url(_) => None,
         ClipPathSpec::Box(box_kind) => {
             let shape = match box_kind {
-                GeometryBox::PaddingBox => crate::style_extract::rounded_clip_shape(
+                GeometryBox::PaddingBox => crate::radii::rounded_clip_shape(
                     padding_rect,
-                    crate::style_extract::inset_radii(radii, border, padding, false),
+                    crate::radii::inset_radii(radii, border, padding, false),
                 ),
-                GeometryBox::ContentBox => crate::style_extract::rounded_clip_shape(
+                GeometryBox::ContentBox => crate::radii::rounded_clip_shape(
                     content_rect,
-                    crate::style_extract::inset_radii(radii, border, padding, true),
+                    crate::radii::inset_radii(radii, border, padding, true),
                 ),
                 GeometryBox::MarginBox => {
-                    crate::style_extract::rounded_clip_shape(margin_rect, [CornerRadius::ZERO; 4])
+                    crate::radii::rounded_clip_shape(margin_rect, [CornerRadius::ZERO; 4])
                 }
-                _ => crate::style_extract::rounded_clip_shape(border_rect, radii),
+                _ => crate::radii::rounded_clip_shape(border_rect, radii),
             };
             Some(shape)
         }

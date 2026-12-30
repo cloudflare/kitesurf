@@ -375,23 +375,6 @@ fn object_position_and_background_attachment_are_extracted() {
 }
 
 #[test]
-fn normalize_stops_preserves_out_of_range_offsets_and_keeps_all() {
-    let red = Rgba8::new(255, 0, 0, 255);
-    let blue = Rgba8::new(0, 0, 255, 255);
-    let stops = normalize_stops(vec![(Some(0.0), red), (Some(2.0), blue)]);
-    assert_eq!(stops.len(), 2);
-    assert_close(stops[0].offset, 0.0);
-    assert_close(stops[1].offset, 2.0);
-    let negative = normalize_stops(vec![(Some(-0.5), red), (Some(0.5), blue)]);
-    assert_close(negative[0].offset, -0.5);
-    assert_close(negative[1].offset, 0.5);
-    let many: Vec<(Option<f32>, Rgba8)> = (0..300)
-        .map(|index| (Some(index as f32 / 300.0), red))
-        .collect();
-    assert_eq!(normalize_stops(many).len(), 300);
-}
-
-#[test]
 fn computed_border_widths_zero_none_and_hidden_sides() {
     let (doc, node) = style_of("border-width: 5px; border-style: solid none hidden dashed");
     let widths = doc
@@ -692,32 +675,6 @@ fn calc_background_size_clamped_to_zero_omits_layer() {
         })
         .expect("computed style");
     assert!(layers.is_empty(), "zero-height calc() omits background");
-}
-
-#[test]
-fn intrinsic_size_one_sided_and_cover_contain_match_css_backgrounds() {
-    let area = [80.0, 100.0];
-    let only_w = IntrinsicSize::from_provider(60.0, 0.0);
-    assert_eq!(only_w.auto(area), [60.0, 100.0]);
-    assert_eq!(only_w.cover_or_contain(area, false), [80.0, 100.0]);
-    assert_eq!(only_w.cover_or_contain(area, true), [80.0, 100.0]);
-    assert_close(only_w.explicit_auto_axis(50.0, false, area), 60.0);
-    assert_close(only_w.explicit_auto_axis(50.0, true, area), 100.0);
-
-    let only_h = IntrinsicSize::from_provider(0.0, 60.0);
-    assert_eq!(only_h.auto(area), [80.0, 60.0]);
-    assert_eq!(only_h.cover_or_contain(area, false), [80.0, 100.0]);
-    assert_eq!(only_h.cover_or_contain(area, true), [80.0, 100.0]);
-    assert_close(only_h.explicit_auto_axis(50.0, true, area), 60.0);
-    assert_close(only_h.explicit_auto_axis(50.0, false, area), 80.0);
-
-    let ratio = IntrinsicSize::from_provider(-(4.0 / 6.0), 0.0);
-    let contain = ratio.cover_or_contain(area, false);
-    assert_close(contain[0], 200.0 / 3.0);
-    assert_close(contain[1], 100.0);
-    let cover = ratio.cover_or_contain(area, true);
-    assert_close(cover[0], 80.0);
-    assert_close(cover[1], 120.0);
 }
 
 #[test]

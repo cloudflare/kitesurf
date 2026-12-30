@@ -25,7 +25,7 @@ use super::text_clip::{inline_chain_style, rtl_override, GeneratedText};
 use crate::backgrounds_text::line_box::{InlineEffectStep, LineCullCache, LineInlineCache};
 use crate::backgrounds_text::{self as bt, DecorationList, LinePaintContext, ResolvedTextRunStyle};
 use crate::effects_replaced::EffectLayerSpec;
-use crate::style_extract::{resolve_box_element, resolve_element_node};
+use crate::element_lookup::{resolve_box_element, resolve_element_node};
 use crate::GlyphRunStyle;
 
 /// Whether the inline chain around `start` has a filter, cached per node.

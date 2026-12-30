@@ -4,7 +4,6 @@
 
 //! Stylo computed-value extraction for paint: backgrounds, effects, borders, text.
 
-use sand::computed::{DisplayMode, StyleId, StylePool};
 use style::color::AbsoluteColor;
 use style::properties::style_structs::{Background, Border};
 use style::properties::ComputedValues;
@@ -30,7 +29,6 @@ use style::values::generics::length::GenericLengthPercentageOrAuto;
 use style::values::specified::box_::WillChangeBits;
 use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
 use style::Zero;
-use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
 use wave_layout::view::{LayoutView, Piece, Rounded};
@@ -39,12 +37,23 @@ use wave_text::fonts::FontStyle;
 use crate::backgrounds_text::{
     BackgroundLayer, TextDecorationFlags, TextDecorationSpec, TextShadowSpec,
 };
+use crate::background_layers::{
+    add_edges, layer_geometry_of, nth_layer, BoxKind, IntrinsicSize, LayerGeometry, LayerSize,
+};
+use crate::border_spec::{border_widths_visible, corner_shape_from_k, empty_border_spec, OutlineSpec};
 use crate::borders_shadows::{
     build_shaped_contour, BorderSpec, BorderStyleKind, CornerRadius, CornerShape,
 };
 use crate::effects_replaced::EffectLayerSpec;
+use crate::filter_matrices::{
+    alpha_matrix, brightness_matrix, contrast_matrix, grayscale_matrix, hue_rotate_matrix,
+    invert_matrix, saturate_matrix, sepia_matrix,
+};
+use crate::gradients::{corner_direction_degrees, extent_radii, normalize_stops, RadialExtent};
+use crate::layer_bounds::filter_layer_bounds;
+use crate::radii::{inset_radii, padding_clip_elliptical_radii_from, rounded_clip_shape};
 use crate::reference_filter::push_reference_filter;
-use crate::stacking::union_rect;
+use crate::transforms::bake_transform_origin;
 use crate::{
     BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientSpace, GradientStop,
     PaintResourceProvider, Rgba8,
@@ -144,39 +153,6 @@ pub fn extract_column_rule(cv: &ComputedValues) -> Option<(f32, Rgba8)> {
     Some((width, resolve_color(&column.column_rule_color, &current)))
 }
 
-/// The element whose computed style `node` takes: itself, or a text node's flat-tree parent.
-/// Slotted text inherits from its slot, not from the light-tree parent it is written in.
-pub fn resolve_element_node(doc: &Document, node: NodeId) -> Option<NodeId> {
-    nearest_styled_element(doc, node, |_, _| true)
-}
-
-/// The nearest element around `node` that has a box, for values that are not inherited. A slot
-/// is `display: contents`, so the text in it sits directly in the box around the slot.
-pub fn resolve_box_element(doc: &Document, node: NodeId) -> Option<NodeId> {
-    nearest_styled_element(doc, node, |pool, style| {
-        pool.get(style).display != DisplayMode::Contents
-    })
-}
-
-fn nearest_styled_element(
-    doc: &Document,
-    node: NodeId,
-    accept: impl Fn(&StylePool, StyleId) -> bool,
-) -> Option<NodeId> {
-    let styles = doc.styles();
-    let mut current = Some(node);
-    while let Some(id) = current {
-        if doc
-            .style_id(id)
-            .is_some_and(|style| accept(&styles.pool, style))
-        {
-            return Some(id);
-        }
-        current = flat_parent(doc, id);
-    }
-    None
-}
-
 /// Whether a computed style paints any background color or image.
 pub fn has_background(cv: &ComputedValues) -> bool {
     let bg = cv.get_background();
@@ -251,44 +227,6 @@ fn corner_radius_from_lp(
     )
 }
 
-pub(crate) fn inset_radii(
-    radii: [CornerRadius; 4],
-    border: PhysicalEdges,
-    padding: PhysicalEdges,
-    include_padding: bool,
-) -> [CornerRadius; 4] {
-    let tl = CornerRadius::new(
-        radii[0].rx - border.left - if include_padding { padding.left } else { 0.0 },
-        radii[0].ry - border.top - if include_padding { padding.top } else { 0.0 },
-    );
-    let tr = CornerRadius::new(
-        radii[1].rx - border.right - if include_padding { padding.right } else { 0.0 },
-        radii[1].ry - border.top - if include_padding { padding.top } else { 0.0 },
-    );
-    let br = CornerRadius::new(
-        radii[2].rx - border.right - if include_padding { padding.right } else { 0.0 },
-        radii[2].ry - border.bottom - if include_padding { padding.bottom } else { 0.0 },
-    );
-    let bl = CornerRadius::new(
-        radii[3].rx - border.left - if include_padding { padding.left } else { 0.0 },
-        radii[3].ry - border.bottom - if include_padding { padding.bottom } else { 0.0 },
-    );
-    [tl, tr, br, bl].map(|r| CornerRadius::new(r.rx.max(0.0), r.ry.max(0.0)))
-}
-
-pub(crate) fn rounded_clip_shape(rect: PhysicalRect, radii: [CornerRadius; 4]) -> ClipShape {
-    if radii.iter().all(|r| r.is_zero()) {
-        return ClipShape::Rect(rect);
-    }
-    if radii.iter().all(|r| (r.rx - r.ry).abs() <= f32::EPSILON) {
-        return ClipShape::RoundedRect {
-            rect,
-            radii: radii.map(|r| r.rx.max(0.0)),
-        };
-    }
-    ClipShape::RoundedRectElliptical { rect, radii }
-}
-
 /// Padding-box elliptical radii preserving horizontal and vertical axes.
 pub fn padding_clip_elliptical_radii(
     cv: &ComputedValues,
@@ -300,17 +238,6 @@ pub fn padding_clip_elliptical_radii(
     }
     let border = computed_border_widths(cv);
     padding_clip_elliptical_radii_from(radii, border)
-}
-
-/// Padding-box elliptical radii from already-resolved border radii and widths.
-pub fn padding_clip_elliptical_radii_from(
-    radii: [CornerRadius; 4],
-    border: PhysicalEdges,
-) -> [CornerRadius; 4] {
-    if radii.iter().all(|r| r.is_zero()) {
-        return radii;
-    }
-    inset_radii(radii, border, PhysicalEdges::default(), false)
 }
 
 /// Padding-box radii used for overflow clipping.
@@ -391,38 +318,8 @@ pub fn extract_border_spec_with_radii(
     }
 }
 
-pub(crate) fn border_widths_visible(widths: PhysicalEdges) -> bool {
-    widths.top > 0.0 || widths.right > 0.0 || widths.bottom > 0.0 || widths.left > 0.0
-}
-
-pub(crate) fn empty_border_spec(widths: PhysicalEdges) -> BorderSpec {
-    BorderSpec {
-        widths,
-        colors: [Rgba8::TRANSPARENT; 4],
-        styles: [BorderStyleKind::None; 4],
-        radii: [CornerRadius::ZERO; 4],
-        corner_shapes: [CornerShape::Round; 4],
-    }
-}
-
 fn stylo_corner_shape(shape: &style::values::computed::CornerShape) -> CornerShape {
     corner_shape_from_k(shape.k)
-}
-
-pub(crate) fn corner_shape_from_k(k: f32) -> CornerShape {
-    if k.is_nan() || k == 1.0 {
-        CornerShape::Round
-    } else if k == 0.0 {
-        CornerShape::Bevel
-    } else if k == -1.0 {
-        CornerShape::Scoop
-    } else if k == f32::INFINITY {
-        CornerShape::Square
-    } else if k == f32::NEG_INFINITY {
-        CornerShape::Notch
-    } else {
-        CornerShape::Superellipse(k)
-    }
 }
 
 /// Extract computed `corner-shape` values in top-left, top-right, bottom-right, bottom-left order.
@@ -470,15 +367,6 @@ pub fn extract_box_shadows(
             inset: shadow.inset,
         })
         .collect()
-}
-
-/// Extracted CSS outline properties.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OutlineSpec {
-    pub width: f32,
-    pub offset: f32,
-    pub style: BorderStyleKind,
-    pub color: Rgba8,
 }
 
 /// Extract computed outline properties when the outline is visible.
@@ -535,127 +423,6 @@ pub fn blend_mode(cv: &ComputedValues) -> BlendModeKind {
         Blend::Luminosity => BlendModeKind::Luminosity,
         _ => BlendModeKind::Normal,
     }
-}
-
-fn identity_matrix() -> [f32; 20] {
-    [
-        1.0, 0.0, 0.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 0.0, 1.0, 0.0, //
-    ]
-}
-
-pub(crate) fn brightness_matrix(factor: f32) -> [f32; 20] {
-    [
-        factor, 0.0, 0.0, 0.0, 0.0, //
-        0.0, factor, 0.0, 0.0, 0.0, //
-        0.0, 0.0, factor, 0.0, 0.0, //
-        0.0, 0.0, 0.0, 1.0, 0.0, //
-    ]
-}
-
-pub(crate) fn contrast_matrix(factor: f32) -> [f32; 20] {
-    let offset = 0.5 * (1.0 - factor);
-    [
-        factor, 0.0, 0.0, 0.0, offset, //
-        0.0, factor, 0.0, 0.0, offset, //
-        0.0, 0.0, factor, 0.0, offset, //
-        0.0, 0.0, 0.0, 1.0, 0.0, //
-    ]
-}
-
-pub(crate) fn invert_matrix(amount: f32) -> [f32; 20] {
-    let scale = 1.0 - 2.0 * amount;
-    [
-        scale, 0.0, 0.0, 0.0, amount, //
-        0.0, scale, 0.0, 0.0, amount, //
-        0.0, 0.0, scale, 0.0, amount, //
-        0.0, 0.0, 0.0, 1.0, 0.0, //
-    ]
-}
-
-pub(crate) fn alpha_matrix(amount: f32) -> [f32; 20] {
-    let mut m = identity_matrix();
-    m[18] = amount;
-    m
-}
-
-pub(crate) fn grayscale_matrix(amount: f32) -> [f32; 20] {
-    let m = [
-        0.2126, 0.7152, 0.0722, 0.0, 0.0, //
-        0.2126, 0.7152, 0.0722, 0.0, 0.0, //
-        0.2126, 0.7152, 0.0722, 0.0, 0.0, //
-        0.0, 0.0, 0.0, 1.0, 0.0, //
-    ];
-    lerp_matrix(amount, m)
-}
-
-pub(crate) fn sepia_matrix(amount: f32) -> [f32; 20] {
-    let m = [
-        0.393, 0.769, 0.189, 0.0, 0.0, //
-        0.349, 0.686, 0.168, 0.0, 0.0, //
-        0.272, 0.534, 0.131, 0.0, 0.0, //
-        0.0, 0.0, 0.0, 1.0, 0.0, //
-    ];
-    lerp_matrix(amount, m)
-}
-
-pub(crate) fn saturate_matrix(amount: f32) -> [f32; 20] {
-    [
-        0.213 + 0.787 * amount,
-        0.715 - 0.715 * amount,
-        0.072 - 0.072 * amount,
-        0.0,
-        0.0, //
-        0.213 - 0.213 * amount,
-        0.715 + 0.285 * amount,
-        0.072 - 0.072 * amount,
-        0.0,
-        0.0, //
-        0.213 - 0.213 * amount,
-        0.715 - 0.715 * amount,
-        0.072 + 0.928 * amount,
-        0.0,
-        0.0, //
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0.0, //
-    ]
-}
-
-pub(crate) fn hue_rotate_matrix(radians: f32) -> [f32; 20] {
-    let (sin, cos) = radians.sin_cos();
-    [
-        0.213 + cos * 0.787 - sin * 0.213,
-        0.715 - cos * 0.715 - sin * 0.715,
-        0.072 - cos * 0.072 + sin * 0.928,
-        0.0,
-        0.0,
-        0.213 - cos * 0.213 + sin * 0.143,
-        0.715 + cos * 0.285 + sin * 0.140,
-        0.072 - cos * 0.072 - sin * 0.283,
-        0.0,
-        0.0,
-        0.213 - cos * 0.213 - sin * 0.787,
-        0.715 - cos * 0.715 + sin * 0.715,
-        0.072 + cos * 0.928 + sin * 0.072,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0.0,
-    ]
-}
-
-fn lerp_matrix(amount: f32, target: [f32; 20]) -> [f32; 20] {
-    let identity = identity_matrix();
-    let amount = amount.clamp(0.0, 1.0);
-    std::array::from_fn(|i| identity[i] + (target[i] - identity[i]) * amount)
 }
 
 fn convert_filters(
@@ -1241,45 +1008,6 @@ pub(crate) fn extract_clip_path(
     }
 }
 
-pub(crate) fn bake_transform_origin(matrix: [f64; 6], origin_x: f32, origin_y: f32) -> [f64; 6] {
-    let ox = f64::from(origin_x);
-    let oy = f64::from(origin_y);
-    [
-        matrix[0],
-        matrix[1],
-        matrix[2],
-        matrix[3],
-        matrix[4] + ox * (1.0 - matrix[0]) - matrix[2] * oy,
-        matrix[5] + oy * (1.0 - matrix[3]) - matrix[1] * ox,
-    ]
-}
-
-pub(crate) fn filter_layer_bounds(
-    view: LayoutView,
-    piece: Piece,
-    abs_origin: wave_layout::geometry::PhysicalPoint,
-    border_rect: PhysicalRect,
-) -> Option<PhysicalRect> {
-    let Rounded(border_box) = view.border_box(piece)?;
-    let ink = view.ink_overflow(piece)?;
-    let border_local = PhysicalRect {
-        x: 0.0,
-        y: 0.0,
-        width: border_box.width,
-        height: border_box.height,
-    };
-    if ink == border_local {
-        return None;
-    }
-    let ink_abs = PhysicalRect {
-        x: abs_origin.x + ink.x,
-        y: abs_origin.y + ink.y,
-        width: ink.width,
-        height: ink.height,
-    };
-    Some(union_rect(border_rect, ink_abs))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_effect_spec(
     cv: &ComputedValues,
@@ -1466,61 +1194,6 @@ pub fn extract_effect_spec_with_border_rect(
     )
 }
 
-/// Whether a transform matrix is singular or non-finite.
-pub fn transform_is_singular(matrix: [f64; 6]) -> bool {
-    let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
-    !det.is_finite() || det == 0.0
-}
-
-pub(crate) fn normalize_stops(raw: Vec<(Option<f32>, Rgba8)>) -> Vec<GradientStop> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let mut raw = raw;
-    let len = raw.len();
-    if raw[0].0.is_none() {
-        raw[0].0 = Some(0.0);
-    }
-    if raw[len - 1].0.is_none() {
-        raw[len - 1].0 = Some(1.0);
-    }
-    let mut index = 0;
-    while index < len {
-        if raw[index].0.is_some() {
-            index += 1;
-            continue;
-        }
-        let start = index - 1;
-        let mut end = index;
-        while end < len && raw[end].0.is_none() {
-            end += 1;
-        }
-        let start_pos = raw[start].0.unwrap_or(0.0);
-        let end_pos = raw[end].0.unwrap_or(1.0);
-        let count = end - start;
-        for step in 1..count {
-            let fraction = step as f32 / count as f32;
-            raw[start + step].0 = Some(start_pos + (end_pos - start_pos) * fraction);
-        }
-        index = end;
-    }
-    let mut max = f32::NEG_INFINITY;
-    raw.into_iter()
-        .map(|(position, color)| {
-            let raw_offset = position.unwrap_or(0.0);
-            let fallback = if max.is_finite() { max } else { 0.0 };
-            let candidate = if raw_offset.is_finite() {
-                raw_offset
-            } else {
-                fallback
-            };
-            let offset = candidate.max(max);
-            max = offset;
-            GradientStop { offset, color }
-        })
-        .collect()
-}
-
 pub(crate) fn resolve_position_lp(lp: &LengthPercentage, basis: f32) -> f32 {
     let basis = if basis.is_finite() { basis } else { 0.0 };
     let value = lp.resolve(Length::new(basis)).px();
@@ -1541,236 +1214,6 @@ fn resolve_size_component(
             resolved.is_finite().then_some(resolved.max(0.0))
         }
         GenericLengthPercentageOrAuto::Auto => None,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum IntrinsicSize {
-    Size([f32; 2]),
-    Ratio(f32),
-    Width(f32),
-    Height(f32),
-    None,
-}
-
-impl IntrinsicSize {
-    pub(crate) fn from_provider(width: f32, height: f32) -> Self {
-        if width > 0.0 && height > 0.0 {
-            Self::Size([width, height])
-        } else if width < 0.0 {
-            Self::Ratio(-width)
-        } else if width > 0.0 {
-            Self::Width(width)
-        } else if height > 0.0 {
-            Self::Height(height)
-        } else {
-            Self::None
-        }
-    }
-
-    fn ratio(self) -> Option<f32> {
-        match self {
-            Self::Size([width, height]) if width > 0.0 && height > 0.0 => Some(width / height),
-            Self::Ratio(ratio) if ratio > 0.0 => Some(ratio),
-            _ => None,
-        }
-    }
-
-    fn auto(self, area: [f32; 2]) -> [f32; 2] {
-        match self {
-            Self::Size([width, height]) if width > 0.0 && height > 0.0 => [width, height],
-            Self::Width(width) if width > 0.0 => [width, area[1]],
-            Self::Height(height) if height > 0.0 => [area[0], height],
-            Self::Ratio(ratio) if ratio > 0.0 => {
-                if area[0] <= 0.0 || area[1] <= 0.0 {
-                    [0.0, 0.0]
-                } else if area[0] / area[1] > ratio {
-                    [area[1] * ratio, area[1]]
-                } else {
-                    [area[0], area[0] / ratio]
-                }
-            }
-            _ => area,
-        }
-    }
-
-    fn cover_or_contain(self, area: [f32; 2], cover: bool) -> [f32; 2] {
-        let Some(ratio) = self.ratio() else {
-            return area;
-        };
-        if area[0] <= 0.0 && area[1] <= 0.0 {
-            return [0.0, 0.0];
-        }
-        if !cover {
-            if area[0] <= 0.0 || area[1] <= 0.0 {
-                return [0.0, 0.0];
-            }
-            return if area[0] / area[1] > ratio {
-                [area[1] * ratio, area[1]]
-            } else {
-                [area[0], area[0] / ratio]
-            };
-        }
-        if area[1] <= 0.0 {
-            return [area[0], area[0] / ratio];
-        }
-        if area[0] <= 0.0 {
-            return [area[1] * ratio, area[1]];
-        }
-        if area[0] / area[1] > ratio {
-            [area[0], area[0] / ratio]
-        } else {
-            [area[1] * ratio, area[1]]
-        }
-    }
-
-    fn explicit_auto_axis(self, given: f32, horizontal: bool, area: [f32; 2]) -> f32 {
-        match self {
-            Self::Size([width, height]) if width > 0.0 && height > 0.0 => {
-                if horizontal {
-                    given * (height / width)
-                } else {
-                    given * (width / height)
-                }
-            }
-            Self::Ratio(ratio) if ratio > 0.0 => {
-                if horizontal {
-                    given / ratio
-                } else {
-                    given * ratio
-                }
-            }
-            Self::Height(height) if horizontal && height > 0.0 => height,
-            Self::Width(width) if !horizontal && width > 0.0 => width,
-            _ => {
-                if horizontal {
-                    area[1]
-                } else {
-                    area[0]
-                }
-            }
-        }
-    }
-}
-
-pub(crate) struct LayerGeometry {
-    pub(crate) paint_rect: PhysicalRect,
-    pub(crate) tile_size: [f32; 2],
-    pub(crate) tile_position: [f32; 2],
-    pub(crate) repeat: [bool; 2],
-    pub(crate) clip: ClipShape,
-    pub(crate) clip_rect: PhysicalRect,
-}
-
-/// Which box of the element a layer uses for its origin or clip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(clippy::enum_variant_names)]
-pub(crate) enum BoxKind {
-    BorderBox,
-    PaddingBox,
-    ContentBox,
-}
-
-/// A layer's background size before resolving against the origin box.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum LayerSize {
-    Cover,
-    Contain,
-    Explicit([Option<f32>; 2]),
-}
-
-/// Resolve one layer's geometry from plain box data and per-axis closures.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn layer_geometry_of(
-    clip_kind: BoxKind,
-    origin_kind: BoxKind,
-    size: &dyn Fn([f32; 2]) -> LayerSize,
-    repeat: [bool; 2],
-    position: &dyn Fn(usize, f32) -> f32,
-    border_rect: PhysicalRect,
-    padding_rect: PhysicalRect,
-    content_rect: PhysicalRect,
-    radii: [CornerRadius; 4],
-    shapes: [CornerShape; 4],
-    border: PhysicalEdges,
-    padding: PhysicalEdges,
-    natural: IntrinsicSize,
-    fixed_viewport: Option<PhysicalRect>,
-) -> LayerGeometry {
-    let element_origin_rect = match origin_kind {
-        BoxKind::BorderBox => border_rect,
-        BoxKind::PaddingBox => padding_rect,
-        BoxKind::ContentBox => content_rect,
-    };
-    let origin_rect = fixed_viewport.unwrap_or(element_origin_rect);
-    let clip_rect = match clip_kind {
-        BoxKind::BorderBox => border_rect,
-        BoxKind::PaddingBox => padding_rect,
-        BoxKind::ContentBox => content_rect,
-    };
-    let clip_radii = match clip_kind {
-        BoxKind::BorderBox => radii,
-        BoxKind::PaddingBox => inset_radii(radii, border, padding, false),
-        BoxKind::ContentBox => inset_radii(radii, border, padding, true),
-    };
-    let clip = if shapes
-        .iter()
-        .any(|shape| !matches!(shape, CornerShape::Round))
-        && radii.iter().any(|radius| !radius.is_zero())
-    {
-        let insets = match clip_kind {
-            BoxKind::PaddingBox => border,
-            BoxKind::ContentBox => add_edges(border, padding),
-            BoxKind::BorderBox => PhysicalEdges::default(),
-        };
-        ClipShape::Path(build_shaped_contour(border_rect, radii, shapes, insets))
-    } else {
-        rounded_clip_shape(clip_rect, clip_radii)
-    };
-    let area = [origin_rect.width.max(0.0), origin_rect.height.max(0.0)];
-    let (width, height) = match size(area) {
-        LayerSize::Explicit([Some(w), Some(h)]) => (w, h),
-        LayerSize::Explicit([Some(w), None]) => (w, natural.explicit_auto_axis(w, true, area)),
-        LayerSize::Explicit([None, Some(h)]) => (natural.explicit_auto_axis(h, false, area), h),
-        LayerSize::Explicit([None, None]) => {
-            let size = natural.auto(area);
-            (size[0], size[1])
-        }
-        LayerSize::Cover => {
-            let size = natural.cover_or_contain(area, true);
-            (size[0], size[1])
-        }
-        LayerSize::Contain => {
-            let size = natural.cover_or_contain(area, false);
-            (size[0], size[1])
-        }
-    };
-    let width = if width.is_finite() {
-        width.max(0.0)
-    } else {
-        0.0
-    };
-    let height = if height.is_finite() {
-        height.max(0.0)
-    } else {
-        0.0
-    };
-    let tile_position = [
-        origin_rect.x + position(0, origin_rect.width - width),
-        origin_rect.y + position(1, origin_rect.height - height),
-    ];
-    LayerGeometry {
-        paint_rect: PhysicalRect {
-            x: tile_position[0],
-            y: tile_position[1],
-            width,
-            height,
-        },
-        tile_size: [width, height],
-        tile_position,
-        repeat,
-        clip,
-        clip_rect,
     }
 }
 
@@ -1858,15 +1301,6 @@ pub(crate) fn layer_geometry(
     )
 }
 
-pub(crate) fn add_edges(a: PhysicalEdges, b: PhysicalEdges) -> PhysicalEdges {
-    PhysicalEdges {
-        top: a.top + b.top,
-        right: a.right + b.right,
-        bottom: a.bottom + b.bottom,
-        left: a.left + b.left,
-    }
-}
-
 /// The per-layer lists of one property group, shared by backgrounds and masks.
 pub(crate) struct LayerLists<'a> {
     pub(crate) images: &'a [Image],
@@ -1876,15 +1310,6 @@ pub(crate) struct LayerLists<'a> {
     pub(crate) size: &'a [BackgroundSize],
     pub(crate) clip: &'a [BackgroundClip],
     pub(crate) origin: &'a [BackgroundOrigin],
-}
-
-pub(crate) fn nth_layer<T>(list: &[T], index: usize) -> Option<&T> {
-    match list.len() {
-        0 => None,
-        1 => list.first(),
-        len if index < len => list.get(index),
-        len => list.get(index % len),
-    }
 }
 
 fn background_lists(bg: &Background) -> LayerLists<'_> {
@@ -1944,13 +1369,6 @@ pub(crate) fn gradient_stops_conic(
     normalize_stops(raw)
 }
 
-pub(crate) fn corner_direction_degrees(hx: f32, vy: f32, width: f32, height: f32) -> f32 {
-    (hx * height)
-        .atan2(-vy * width)
-        .to_degrees()
-        .rem_euclid(360.0)
-}
-
 pub(crate) fn line_direction_degrees(direction: LineDirection, width: f32, height: f32) -> f32 {
     match direction {
         LineDirection::Angle(angle) => angle.degrees(),
@@ -1974,74 +1392,12 @@ pub(crate) fn line_direction_degrees(direction: LineDirection, width: f32, heigh
     }
 }
 
-/// The neutral radial ending shape, shared with the Sand style reader.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum RadialExtent {
-    ClosestSide,
-    FarthestSide,
-    ClosestCorner,
-    FarthestCorner,
-}
-
 pub(crate) fn radial_extent_from_stylo(extent: ShapeExtent) -> RadialExtent {
     match extent {
         ShapeExtent::ClosestSide | ShapeExtent::Contain => RadialExtent::ClosestSide,
         ShapeExtent::FarthestSide | ShapeExtent::Cover => RadialExtent::FarthestSide,
         ShapeExtent::ClosestCorner => RadialExtent::ClosestCorner,
         ShapeExtent::FarthestCorner => RadialExtent::FarthestCorner,
-    }
-}
-
-pub(crate) fn extent_radii(
-    extent: RadialExtent,
-    center: [f32; 2],
-    rect: PhysicalRect,
-    circle: bool,
-) -> [f32; 2] {
-    let cx = center[0] - rect.x;
-    let cy = center[1] - rect.y;
-    let left = cx.max(0.0);
-    let right = (rect.width - cx).max(0.0);
-    let top = cy.max(0.0);
-    let bottom = (rect.height - cy).max(0.0);
-    let near_x = left.min(right);
-    let near_y = top.min(bottom);
-    let far_x = left.max(right);
-    let far_y = top.max(bottom);
-    let sqrt2 = std::f32::consts::SQRT_2;
-    match extent {
-        RadialExtent::ClosestSide => {
-            if circle {
-                let r = near_x.min(near_y);
-                [r, r]
-            } else {
-                [near_x, near_y]
-            }
-        }
-        RadialExtent::FarthestSide => {
-            if circle {
-                let r = far_x.max(far_y);
-                [r, r]
-            } else {
-                [far_x, far_y]
-            }
-        }
-        RadialExtent::ClosestCorner => {
-            if circle {
-                let r = near_x.hypot(near_y);
-                [r, r]
-            } else {
-                [near_x * sqrt2, near_y * sqrt2]
-            }
-        }
-        RadialExtent::FarthestCorner => {
-            if circle {
-                let r = far_x.hypot(far_y);
-                [r, r]
-            } else {
-                [far_x * sqrt2, far_y * sqrt2]
-            }
-        }
     }
 }
 

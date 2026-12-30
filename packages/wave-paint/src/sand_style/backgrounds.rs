@@ -19,11 +19,11 @@ use super::borders::border_corner_shapes;
 use super::{resolve_color, resolve_length};
 use crate::backgrounds_text::BackgroundLayer;
 use crate::borders_shadows::{build_shaped_contour, CornerRadius, CornerShape};
-use crate::style_extract::{
-    add_edges, corner_direction_degrees, extent_radii, inset_radii, layer_geometry_of,
-    normalize_stops, nth_layer, rounded_clip_shape, BoxKind, IntrinsicSize, LayerGeometry,
-    LayerSize, RadialExtent,
+use crate::background_layers::{
+    add_edges, layer_geometry_of, nth_layer, BoxKind, IntrinsicSize, LayerGeometry, LayerSize,
 };
+use crate::gradients::{corner_direction_degrees, extent_radii, normalize_stops, RadialExtent};
+use crate::radii::{inset_radii, rounded_clip_shape};
 use crate::{ClipShape, GradientSpace, GradientStop, PaintResourceProvider, Rgba8};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

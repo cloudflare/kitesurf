@@ -22,7 +22,7 @@ use crate::borders_shadows::{BorderStyleKind, CollapsedEdge};
 use crate::sand_style::backgrounds::has_background;
 use crate::sand_style::borders::{border_style_kind, computed_border_widths};
 use crate::sand_style::filters_text::text_run_font;
-use crate::style_extract::resolve_element_node;
+use crate::element_lookup::resolve_element_node;
 use crate::{GlyphRunStyle, PaintResourceProvider, Rgba8};
 
 /// Whether a Sand style is a separated-model table part that cannot paint individual borders.

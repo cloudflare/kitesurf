@@ -16,11 +16,11 @@ use super::text_clip::{TextClipBackground, TextClipBoxes};
 use super::text_run::ResolvedTextRunStyle;
 use crate::borders_shadows::CornerRadius;
 use crate::effects_replaced::EffectLayerSpec;
+use crate::element_lookup::{resolve_box_element, resolve_element_node};
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_inline_effect_spec, extract_text_decoration, extract_text_shadows,
-    has_background_clip_text, resolve_box_element, resolve_color, resolve_element_node,
-    text_run_font,
+    has_background_clip_text, resolve_color, text_run_font,
 };
 use crate::{GlyphRunStyle, PaintResourceProvider, Rgba8};
 use rustc_hash::FxHashMap;
