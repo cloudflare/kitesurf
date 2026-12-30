@@ -871,7 +871,35 @@ fn shadows_far_from_the_viewport_are_not_walked() {
         visited("margin:0;height:10px;box-shadow:inset 0 -205px red"),
         plain
     );
+    assert_eq!(
+        visited("margin:0;height:10px;outline:1px solid transparent"),
+        plain
+    );
     assert_eq!(visited("margin:0;height:10px;filter:blur(1px)"), 50);
+}
+
+#[test]
+fn dense_style_facts_size_from_count_and_repair_clears_stale() {
+    use super::child_index::{dense_facts, store_facts, ChildIndex};
+    use super::PlanStyleCache;
+    use wave_dom::NodeId;
+    use wave_layout::view::LayoutView;
+    let mut tree = FragmentTree::new();
+    let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+    tree.set_root(root);
+    for i in 0..3 {
+        child(&mut tree, root, rect(0.0, i as f32 * 10.0, 20.0, 5.0));
+    }
+    let mut cache = PlanStyleCache::default();
+    let view = LayoutView::for_paint(&tree);
+    cache.index = Some(ChildIndex::build(view, None, &mut cache));
+    assert_eq!(cache.index.as_ref().expect("index").facts.len(), tree.len());
+    let piece = view.piece(root);
+    let origin = NodeId::from_raw(7).expect("node id");
+    store_facts(&mut cache, piece, 0x20, Some(origin));
+    assert_eq!(dense_facts(&cache, piece), Some((0x20, Some(origin))));
+    cache.repair(view, None, Some(vec![root]));
+    assert_eq!(dense_facts(&cache, piece), None);
 }
 
 #[test]

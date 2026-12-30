@@ -88,6 +88,24 @@ pub(crate) fn compute_style_facts(
     facts
 }
 
+/// The reach and outline facts the child-index walk reads, without resolving colours or borders.
+/// A transparent outline reaches nothing, so its band is the same as if this had not set the bit.
+pub(super) fn compute_reach_facts(cv: &ComputedValues) -> u16 {
+    let effects = cv.get_effects();
+    let mut facts = 0;
+    if !effects.box_shadow.0.is_empty()
+        || !cv.get_inherited_text().text_shadow.0.is_empty()
+        || !effects.filter.0.is_empty()
+    {
+        facts |= FACT_REACHES_OUT;
+    }
+    let outline = cv.get_outline();
+    if outline.outline_width.0.to_f32_px() > 0.0 && !outline.outline_style.none_or_hidden() {
+        facts |= FACT_HAS_OUTLINE;
+    }
+    facts
+}
+
 /// How far above or below its ink an element draws, or `None` if a filter carries that further.
 pub(super) fn vertical_reach(cv: &ComputedValues) -> Option<f32> {
     const BLUR_REACH: f32 = 2.5;

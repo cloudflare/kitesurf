@@ -52,8 +52,17 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn lookup_style_facts(&mut self, id: Piece, state: &mut FragmentState) -> u16 {
+        if let Some(cache) = self.cache.as_deref() {
+            if let Some((facts, origin)) = child_index::dense_facts(cache, id) {
+                if let Some(origin) = origin {
+                    state.set_pseudo_origin(id, Some(origin));
+                }
+                return facts;
+            }
+        }
         let positioned = self.view.is_positioned(id);
         let clips_overflow = self.view.clips_overflow(id);
+        let mut pseudo_origin = None;
         let facts = match (self.view.node(id), self.styles) {
             (Some(node), Some(styles)) => styles.doc.with_computed_style(node, |cv| {
                 let key = StyleKey::element(cv, positioned, clips_overflow);
@@ -63,6 +72,7 @@ impl<'a> PlanBuilder<'a> {
             }),
             (None, Some(styles)) => match styles.pseudo(self.view, id) {
                 Some(pseudo) => {
+                    pseudo_origin = Some(pseudo.origin);
                     state.set_pseudo_origin(id, Some(pseudo.origin));
                     self.view.box_id(id).map(|box_id| {
                         let key =
@@ -83,7 +93,11 @@ impl<'a> PlanBuilder<'a> {
             }
             (Some(_), None) => None,
         };
-        facts.map_or(FACT_FETCHED, |facts| facts | FACT_FETCHED)
+        let facts = facts.map_or(FACT_FETCHED, |facts| facts | FACT_FETCHED);
+        if let Some(cache) = self.cache.as_deref_mut() {
+            child_index::store_facts(cache, id, facts, pseudo_origin);
+        }
+        facts
     }
 
     pub(super) fn pseudo_origin_for(
