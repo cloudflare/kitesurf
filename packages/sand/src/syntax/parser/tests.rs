@@ -180,19 +180,21 @@ fn dashed_block_starts_rule_and_escaped_custom_keeps_value() {
 }
 
 #[test]
-fn declaration_list_reuses_the_token_buffer() {
+fn declaration_list_reuses_the_caller_buffer() {
     let src = "color: red !IMPORTANT; width: calc(1px + (2px)); --x: {a: 1};";
     let fresh = parse_declaration_list(src, &limits());
-    let mut tokens = Vec::new();
-    let first = parse_declaration_list_into(src, &limits(), &mut tokens);
-    assert_eq!(first, fresh);
+    let mut decls = Vec::new();
+    parse_declaration_list_into(src, &limits(), &mut decls);
+    assert_eq!(decls, fresh);
     let longer = ".a { color: rgb(1, 2, 3); content: \"x;y\" }";
-    let _ = parse_declaration_list_into(longer, &limits(), &mut tokens);
-    let again = parse_declaration_list_into(src, &limits(), &mut tokens);
-    assert_eq!(again, fresh);
-    let short = parse_declaration_list_into("a: b(1)", &limits(), &mut tokens);
-    assert_eq!(short.len(), 1);
-    assert_eq!(short[0].value_span.slice("a: b(1)"), "b(1)");
+    parse_declaration_list_into(longer, &limits(), &mut decls);
+    parse_declaration_list_into(src, &limits(), &mut decls);
+    assert_eq!(decls, fresh);
+    let capacity = decls.capacity();
+    parse_declaration_list_into("a: b(1)", &limits(), &mut decls);
+    assert_eq!(decls.len(), 1);
+    assert_eq!(decls[0].value_span.slice("a: b(1)"), "b(1)");
+    assert!(decls.capacity() >= capacity);
 }
 
 #[test]

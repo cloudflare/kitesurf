@@ -9,7 +9,7 @@ use super::fast_scan::{
     scan_statement, skip_decl_trivia, skip_opaque, skip_top_level_trivia, skip_trivia,
     starts_custom_name, starts_ident, strip_important_span, trim_span, DeclScan,
 };
-use super::{AtRule, RawDecl, Rule, Span, StyleRule, Stylesheet, Token};
+use super::{AtRule, RawDecl, Rule, Span, StyleRule, Stylesheet};
 use crate::limits::StyleLimits;
 
 const DECL_AT_RULES: [&str; 6] = [
@@ -53,7 +53,11 @@ struct Ctx<'a> {
     bytes: &'a [u8],
     limits: &'a StyleLimits,
     keep_at: &'a mut dyn FnMut(&str, &str) -> bool,
-    decls: Vec<RawDecl>,
+    decls: &'a mut Vec<RawDecl>,
+}
+
+fn decl_capacity(src: &str) -> usize {
+    (src.len() / 12).min(1024)
 }
 
 impl<'a> Ctx<'a> {
@@ -61,13 +65,14 @@ impl<'a> Ctx<'a> {
         src: &'a str,
         limits: &'a StyleLimits,
         keep_at: &'a mut dyn FnMut(&str, &str) -> bool,
+        decls: &'a mut Vec<RawDecl>,
     ) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             limits,
             keep_at,
-            decls: Vec::with_capacity((src.len() / 12).min(1024)),
+            decls,
         }
     }
 
@@ -335,33 +340,31 @@ pub fn parse_stylesheet_filtered(
     limits: &StyleLimits,
     keep_at: &mut dyn FnMut(&str, &str) -> bool,
 ) -> Stylesheet {
-    let mut ctx = Ctx::new(src, limits, keep_at);
     let mut rules = Vec::with_capacity((src.len() / 16).min(512));
-    ctx.parse_rule_list(&mut rules, 0, src.len(), 0, false);
-    Stylesheet {
-        rules,
-        decls: ctx.decls,
+    let mut decls = Vec::with_capacity(decl_capacity(src));
+    {
+        let mut ctx = Ctx::new(src, limits, keep_at, &mut decls);
+        ctx.parse_rule_list(&mut rules, 0, src.len(), 0, false);
     }
+    Stylesheet { rules, decls }
 }
 
-fn parse_declaration_list_impl(src: &str, limits: &StyleLimits) -> Vec<RawDecl> {
+fn parse_declaration_list_impl(src: &str, limits: &StyleLimits, decls: &mut Vec<RawDecl>) {
+    decls.clear();
     let mut keep_all = |_: &str, _: &str| true;
-    let mut ctx = Ctx::new(src, limits, &mut keep_all);
+    let mut ctx = Ctx::new(src, limits, &mut keep_all, decls);
     ctx.parse_decl_block(0, src.len(), false);
-    ctx.decls
 }
 
 pub fn parse_declaration_list(src: &str, limits: &StyleLimits) -> Vec<RawDecl> {
-    parse_declaration_list_impl(src, limits)
+    let mut decls = Vec::with_capacity(decl_capacity(src));
+    parse_declaration_list_impl(src, limits, &mut decls);
+    decls
 }
 
-/// Same as parse_declaration_list; the token buffer parameter is retained for callers.
-pub fn parse_declaration_list_into(
-    src: &str,
-    limits: &StyleLimits,
-    _tokens: &mut Vec<Token>,
-) -> Vec<RawDecl> {
-    parse_declaration_list_impl(src, limits)
+/// Clear `decls` and append the declarations parsed from `src` to it.
+pub fn parse_declaration_list_into(src: &str, limits: &StyleLimits, decls: &mut Vec<RawDecl>) {
+    parse_declaration_list_impl(src, limits, decls);
 }
 
 #[cfg(test)]

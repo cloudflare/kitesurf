@@ -47,7 +47,7 @@ use crate::syntax::tokenizer::{unescape_css, with_tokens};
 use crate::syntax::{
     parse_declaration_list, parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
     scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, SheetIndex, Span,
-    StyleRule, Stylesheet, Token, TokenKind,
+    StyleRule, Stylesheet, TokenKind,
 };
 
 use super::at_rule_index::{parse_at_rule, AtRuleValue, CollectedAtRule};
@@ -858,8 +858,8 @@ pub struct RuleIndex {
     limits: StyleLimits,
     feature_set: OnceCell<RuleFeatureSet>,
     feature_set_enabled: bool,
-    /// Token scratch reused while lazily compiling declaration blocks.
-    decl_tokens: RefCell<Vec<Token>>,
+    /// Declaration scratch reused while lazily compiling declaration blocks.
+    decl_scratch: RefCell<Vec<RawDecl>>,
     pub properties: PropertyRegistry,
     pub referenced_attrs: TextSet<String>,
     /// Attribute names read by attr() in declarations, lowercased and deduplicated.
@@ -1774,7 +1774,7 @@ impl RuleIndex {
         let Some(slice) = self.lazy_decl_arena.get(start as usize..end as usize) else {
             return;
         };
-        let mut tokens = self.decl_tokens.borrow_mut();
+        let mut tokens = self.decl_scratch.borrow_mut();
         parse_decl_block(
             slice,
             limits,
@@ -1897,8 +1897,8 @@ fn collect_nested_broad_features(set: &mut RuleFeatureSet, ops: &[SelectorOp]) {
 
 const IMPORTANT: &str = "important";
 /// Token scratch kept between compiles; one giant rule must not pin a big buffer.
-const MAX_RETAINED_TOKENS: usize = 512;
-const SHRUNK_RETAINED_TOKENS: usize = 256;
+const MAX_RETAINED_DECLS: usize = 512;
+const SHRUNK_RETAINED_DECLS: usize = 256;
 // Declaration byte classes: 0 ordinary, 1 slow-parser fallback, 2 ';', 3 ':'.
 const DECL_FALLBACK_BYTES: [u8; 256] = {
     let mut table = [0u8; 256];
@@ -1922,7 +1922,7 @@ const DECL_FALLBACK_BYTES: [u8; 256] = {
 fn parse_declarations_fast(
     decl_text: &str,
     limits: &StyleLimits,
-    tokens: &mut Vec<Token>,
+    decls: &mut Vec<RawDecl>,
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
@@ -1935,8 +1935,8 @@ fn parse_declarations_fast(
         scan_declarations_fast(decl_text, limits, scratch, out, custom, ctx);
         return;
     }
-    let parsed = crate::syntax::parser::parse_declaration_list_into(decl_text, limits, tokens);
-    for decl in &parsed {
+    crate::syntax::parser::parse_declaration_list_into(decl_text, limits, decls);
+    for decl in decls.iter() {
         let name = decl.name_span.slice(decl_text);
         let value = decl.value_span.slice(decl_text);
         expand_raw_decl_into(
@@ -1956,7 +1956,7 @@ fn parse_declarations_fast(
 fn parse_decl_block(
     decl_text: &str,
     limits: &StyleLimits,
-    tokens: &mut Vec<Token>,
+    tokens: &mut Vec<RawDecl>,
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
@@ -1964,8 +1964,8 @@ fn parse_decl_block(
 ) {
     parse_declarations_fast(decl_text, limits, tokens, scratch, out, custom, ctx);
     tokens.clear();
-    if tokens.capacity() > MAX_RETAINED_TOKENS {
-        tokens.shrink_to(SHRUNK_RETAINED_TOKENS);
+    if tokens.capacity() > MAX_RETAINED_DECLS {
+        tokens.shrink_to(SHRUNK_RETAINED_DECLS);
     }
 }
 
@@ -2741,7 +2741,7 @@ struct Builder<'a, 'c> {
     sel_scratch: String,
     sel_flat: String,
     selector_scratch: Vec<CompiledSelector>,
-    decl_tokens: Vec<Token>,
+    decl_scratch: Vec<RawDecl>,
     namespaces: NamespaceMap,
     /// Direct-mapped cache of shared declaration blocks; dropped when the builder ends.
     raw_decl_dedup: Vec<(u64, u32, u32, u8)>,
@@ -2784,7 +2784,7 @@ impl<'a, 'c> Builder<'a, 'c> {
             sel_scratch: String::new(),
             sel_flat: String::new(),
             selector_scratch: Vec::new(),
-            decl_tokens: Vec::new(),
+            decl_scratch: Vec::new(),
             namespaces,
             raw_decl_dedup: Vec::new(),
             raw_flags: 0,
@@ -3081,7 +3081,7 @@ impl Builder<'_, '_> {
                 parse_decl_block(
                     text,
                     limits,
-                    &mut self.decl_tokens,
+                    &mut self.decl_scratch,
                     scratch,
                     out,
                     &mut custom,
@@ -3767,7 +3767,7 @@ impl Builder<'_, '_> {
         parse_decl_block(
             text,
             self.limits,
-            &mut self.decl_tokens,
+            &mut self.decl_scratch,
             &mut self.scratch_shorthand,
             &mut out,
             &mut custom,
