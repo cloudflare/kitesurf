@@ -712,10 +712,10 @@ export function releaseNavigateBytes(bytes: Uint8Array): void {
 
 /** Frees `source`'s bytes now rather than at the next GC. Its scans stay readable. */
 export function releaseNavigateSource(source: NavigateSource): void {
-  releaseNavigateBytes(source.utf8);
+  if (source.stream === undefined) releaseNavigateBytes(source.utf8);
 }
 
-export type NavigateSourceScan = Omit<NavigateSource, "utf8">;
+export type NavigateSourceScan = Omit<NavigateSource, "utf8" | "stream">;
 
 // Wraps `html` as UTF-8 with a precomputed Rust `DocScanner` scan (no JS HTML rescanning).
 // A `Uint8Array` is aliased directly: the caller transfers ownership and
@@ -728,6 +728,14 @@ export function navigateSourceFromScan(
     utf8: typeof html === "string" ? new TextEncoder().encode(html) : html,
     ...scan,
   };
+}
+
+// Wraps a streamed body with a precomputed Rust scan; PageScript feeds its chunks to DomParse.
+export function navigateSourceFromStream(
+  stream: ReadableStream<Uint8Array>,
+  scan: NavigateSourceScan,
+): NavigateSource {
+  return { utf8: new Uint8Array(0), stream, ...scan };
 }
 
 export const MONO_FONT_PATH = "/fonts/NotoSansMono.ttf";

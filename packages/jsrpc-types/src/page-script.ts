@@ -69,6 +69,8 @@ export interface SourceFontScan {
  * page isolate can free the source after the parse. A string would live until a major GC. */
 export interface NavigateSource {
   utf8: Uint8Array;
+  /** Body chunks in order for a streamed UTF-8 document; `utf8` is empty then. */
+  stream?: ReadableStream<Uint8Array>;
   fonts: SourceFontScan;
   /** Whether the source has an `on…=` attribute. */
   eventHandlerAttributes: boolean;

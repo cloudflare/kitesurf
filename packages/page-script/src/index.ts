@@ -248,6 +248,9 @@ import {
   blobType,
   cancelResponseBody,
   isNativeUint8Array,
+  readerCancel,
+  readerRead,
+  streamGetReader,
 } from "./native-http.ts";
 import { nativeApply, responseArrayBuffer, responseHeaderGet, responseOk } from "./native-http.ts";
 import { responseFollowedUrl, responseStatus } from "./native-http.ts";
@@ -3968,34 +3971,51 @@ const PARSE_FEED_BYTES = 64 * 1024;
  * Parses a scripted UTF-8 document by feeding it in pieces: wasm never holds the whole source
  * beside the DOM. The parser also holds a character that a piece cuts in two.
  */
-function parseScriptedUtf8(
+async function parseScriptedUtf8(
   bytes: Uint8Array,
   baseUrl: string,
   xml: boolean,
   viewportWidth: number | undefined,
   viewportHeight: number | undefined,
   defaultStyle: string | undefined,
-): DomHandle {
+  stream?: ReadableStream<Uint8Array>,
+): Promise<DomHandle> {
   const parse = new DomParse(baseUrl, true, xml, viewportWidth, viewportHeight);
+  const reader = stream ? streamGetReader(stream) : null;
   try {
     if (defaultStyle) {
       parse.setDefaultStyle(defaultStyle);
     }
-    for (let offset = 0; offset < bytes.byteLength; offset += PARSE_FEED_BYTES) {
-      parse.feed(bytes.subarray(offset, offset + PARSE_FEED_BYTES));
+    if (reader) {
+      for (;;) {
+        const step = await readerRead(reader);
+        if (step.done) break;
+        if (step.value && step.value.byteLength > 0) parse.feed(step.value);
+      }
+    } else {
+      for (let offset = 0; offset < bytes.byteLength; offset += PARSE_FEED_BYTES) {
+        parse.feed(bytes.subarray(offset, offset + PARSE_FEED_BYTES));
+      }
+      // Every piece is copied into wasm; free the source bytes before finish and layout.
+      releaseNavigateBytes(bytes);
     }
-    // Every piece is copied into wasm; free the source bytes before finish and layout.
-    releaseNavigateBytes(bytes);
     return parse.finish();
+  } catch (err) {
+    if (reader) readerCancel(reader, err);
+    throw err;
   } finally {
-    releaseNavigateBytes(bytes);
+    if (!stream) releaseNavigateBytes(bytes);
     parse.free();
   }
 }
 
 /** The navigate source: the engine's, or a JS-scanned UTF-8 source for raw strings. */
 function navigateSourceFor(html: string | NavigateSource): NavigateSource {
-  if (typeof html === "object" && html !== null && html.utf8.byteLength > 0) {
+  if (
+    typeof html === "object" &&
+    html !== null &&
+    (html.stream !== undefined || html.utf8.byteLength > 0)
+  ) {
     return html;
   }
   // An empty source is the unparsed blank document; parse the canonical empty tree so it
@@ -4067,7 +4087,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // An unparsed blank document, such as the initial about:blank or an empty response body, is
     // no-quirks even though it has no doctype.
     const blankDocument =
-      (typeof html === "string" ? html.length === 0 : !html || html.utf8.byteLength === 0) ||
+      (typeof html === "string"
+        ? html.length === 0
+        : !html || (html.stream === undefined && html.utf8.byteLength === 0)) ||
       safeUrl === "about:blank" ||
       safeUrl === "";
     let source: NavigateSource | null = navigateSourceFor(html);
@@ -4265,13 +4287,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       navigateOptions.defaultStyle.length > 0
         ? navigateOptions.defaultStyle
         : undefined;
-    const navigateDom = parseScriptedUtf8(
+    const navigateDom = await parseScriptedUtf8(
       source.utf8,
       safeUrl,
       docContentType === "application/xhtml+xml",
       initialViewportW,
       initialViewportH,
       defaultStyle,
+      source.stream,
     );
     const hasScriptObservers = startupScriptDescriptors.length > 0 || source.eventHandlerAttributes;
     // Free the source before scripts and first layout so it does not count against the isolate

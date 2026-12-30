@@ -47,6 +47,7 @@ import {
 } from "../tty/nav-params.ts";
 import {
   navigateSourceFromScan,
+  navigateSourceFromStream,
   navigateSourceOf,
   releaseNavigateBytes,
 } from "@kitesurf/page-script/source-scan";
@@ -2026,6 +2027,7 @@ async function navigatePage(
     }
   };
 
+  let pageStream: ReadableStream<Uint8Array> | undefined;
   try {
     const reqHeaders: Record<string, string> = {
       "user-agent":
@@ -2316,7 +2318,9 @@ async function navigatePage(
         earlyLinkScanner = scanner;
         return scanner;
       };
+      const bodyChunkSizes: number[] = [];
       const earlyScan = new EarlyDocumentScan(ct, (chunk) => {
+        bodyChunkSizes.push(chunk.byteLength);
         if (!earlyStylesheetPrefetch || earlyLinkScanner?.isStopped) return;
         earlyTextDecoder ??= new TextDecoder("utf-8");
         const text = earlyTextDecoder.decode(chunk, { stream: true });
@@ -2383,6 +2387,27 @@ async function navigatePage(
       } else {
         earlyScan.cancel();
       }
+      const useStream =
+        earlyDocScan !== null && earlyDocScan.source !== undefined && bodyChunkSizes.length > 0;
+      if (useStream) {
+        let chunkIndex = 0;
+        let offset = 0;
+        pageStream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const size = bodyChunkSizes[chunkIndex++];
+            if (size === undefined) {
+              controller.close();
+              releaseNavigateBytes(buf);
+              return;
+            }
+            controller.enqueue(buf.slice(offset, offset + size));
+            offset += size;
+          },
+          cancel() {
+            releaseNavigateBytes(buf);
+          },
+        });
+      }
       target.docScan =
         earlyDocScan ??
         traceSpan(
@@ -2394,13 +2419,14 @@ async function navigatePage(
       target.title = target.docScan.title;
       pageHtml = html;
       if (
+        !useStream &&
         scanInput instanceof Uint8Array &&
         scanInput === buf &&
         scanInput.byteOffset === 0 &&
         scanInput.byteLength === scanInput.buffer.byteLength
       ) {
         pageUtf8 = scanInput;
-      } else {
+      } else if (!useStream) {
         // Nothing reads the read buffer again; the page gets the source from the string.
         releaseNavigateBytes(buf);
       }
@@ -2455,6 +2481,7 @@ async function navigatePage(
     // frames found from here on would each start an isolate.
     if (!isOpen(ctx, target)) {
       abortEarlyPrefetch();
+      void pageStream?.cancel().catch(() => {});
       return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
     }
 
@@ -2507,12 +2534,13 @@ async function navigatePage(
       pageHtml,
       finalUrl,
       armedIframeGate,
-      pageUtf8,
+      { utf8: pageUtf8, stream: pageStream },
       earlyStylesheetPrefetch,
     );
     // The navigate call has its own source copy; drop this frame's references now.
     pageHtml = "";
     pageUtf8 = undefined;
+    pageStream = undefined;
     const {
       console: capturedConsole,
       cdpMutations,
@@ -2540,6 +2568,7 @@ async function navigatePage(
     return navigateReply(target.frameId, loaderId);
   } catch (err) {
     abortEarlyPrefetch();
+    void pageStream?.cancel().catch(() => {});
     const errorText = err instanceof Error ? err.message : String(err);
     return navigateReply(target.frameId, loaderId, errorText);
   }
@@ -2590,17 +2619,24 @@ function navigateOwesIframeInstalls(target: TargetState): boolean {
   return false;
 }
 
+interface NavigateHtmlSource {
+  utf8?: Uint8Array;
+  stream?: ReadableStream<Uint8Array>;
+}
+
 async function pushNavigateToPageScript(
   ctx: DispatchCtx,
   target: TargetState,
   html: string,
   url: string,
   owesIframeInstalls = false,
-  htmlUtf8?: Uint8Array,
+  source?: NavigateHtmlSource,
   earlyStylesheetPrefetch?: EarlyStylesheetPrefetch | null,
 ): Promise<NavigatePushResult> {
+  const htmlStream = source?.stream;
   if (target.type !== "page") {
     earlyStylesheetPrefetch?.cancel();
+    void htmlStream?.cancel().catch(() => {});
     return { console: [] };
   }
   let release!: () => void;
@@ -2613,12 +2649,16 @@ async function pushNavigateToPageScript(
       html,
       url,
       owesIframeInstalls,
-      htmlUtf8,
+      source,
       earlyStylesheetPrefetch,
     );
     html = "";
-    htmlUtf8 = undefined;
-    return await pending;
+    source = undefined;
+    try {
+      return await pending;
+    } finally {
+      void htmlStream?.cancel().catch(() => {});
+    }
   } finally {
     if (target.blankReady === gate) target.blankReady = null;
     release();
@@ -2658,9 +2698,11 @@ async function pushNavigateToPageScriptInner(
   html: string,
   url: string,
   owesIframeInstalls = false,
-  htmlUtf8?: Uint8Array,
+  source?: NavigateHtmlSource,
   earlyStylesheetPrefetch?: EarlyStylesheetPrefetch | null,
 ): Promise<NavigatePushResult> {
+  let htmlUtf8 = source?.utf8;
+  let htmlStream = source?.stream;
   let docScan: DocScan | null =
     target.docScan ?? scanDocument(html, isXhtmlType(target.docContentType));
   const scriptBaseUrl = documentBaseUrl(url, docScan.baseHref);
@@ -3391,7 +3433,9 @@ async function pushNavigateToPageScriptInner(
       }
       const navPromise = ps.navigate(
         docScan?.source
-          ? navigateSourceFromScan(htmlUtf8 ?? html, docScan.source)
+          ? htmlStream
+            ? navigateSourceFromStream(htmlStream, docScan.source)
+            : navigateSourceFromScan(htmlUtf8 ?? html, docScan.source)
           : navigateSourceOf(html),
         url,
         {
@@ -3453,9 +3497,11 @@ async function pushNavigateToPageScriptInner(
       // The page owns the source now; compact the fallback before layout.
       html = "";
       htmlUtf8 = undefined;
+      htmlStream = undefined;
       compactFallbackHtml(target);
       docScan = null;
       target.docScan = null;
+      source = undefined;
       const sum = await navPromise;
       const ph = sum.phases;
       if (s && ph && typeof ph === "object") {

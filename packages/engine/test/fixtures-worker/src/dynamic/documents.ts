@@ -13,7 +13,7 @@ import svgDocumentPrologue from "../../assets/svg-document-prologue.svg";
 import svgDocumentSized from "../../assets/svg-document-sized.svg";
 import svgDocumentStyled from "../../assets/svg-document-styled.svg";
 import svgDocumentViewbox from "../../assets/svg-document-viewbox.svg";
-import { escapeHtmlText, KIB } from "../util.ts";
+import { escapeHtmlText, intQuery, KIB } from "../util.ts";
 
 export const documents = new Hono();
 
@@ -87,6 +87,74 @@ documents.all("/form-echo", async (c) => {
   <div id="body">${escapeHtmlText(body)}</div>
   <div id="query">${escapeHtmlText(new URL(c.req.url).search)}</div>
 </body></html>`);
+});
+
+documents.all("/chunked-utf8.html", (c) => {
+  const encoder = new TextEncoder();
+  const head = new Uint8Array([...encoder.encode("<!doctype html><title>Chunked "), 0xe2]);
+  const tail = new Uint8Array([
+    0x82,
+    0xac,
+    ...encoder.encode('</title><p id="text">café €</p>'),
+  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(head);
+      timer = setTimeout(() => {
+        controller.enqueue(tail);
+        controller.close();
+      }, 30);
+    },
+    cancel() {
+      clearTimeout(timer);
+    },
+  });
+  return c.body(body, 200, { "content-type": "text/html; charset=utf-8" });
+});
+
+// Serves the `body` query in pieces cut at byte offsets from `cuts`, one timer apart, so each
+// arrives as its own chunk; `fail` errors the stream once that many pieces were sent.
+documents.all("/chunked-doc.html", (c) => {
+  const bytes = new TextEncoder().encode(c.req.query("body") ?? "");
+  const cuts = (c.req.query("cuts") ?? "")
+    .split(",")
+    .filter((s) => s.length > 0)
+    .map((s) => Math.min(Math.max(parseInt(s, 10), 0), bytes.byteLength))
+    .sort((a, b) => a - b);
+  const parts: Uint8Array[] = [];
+  let at = 0;
+  for (const cut of cuts) {
+    parts.push(bytes.subarray(at, cut));
+    at = cut;
+  }
+  parts.push(bytes.subarray(at));
+  const failAfter = intQuery(c, "fail", { fallback: -1, min: -1 });
+  const ms = intQuery(c, "ms", { fallback: 20, min: 0, max: 5000 });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let next = 0;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const step = () => {
+        if (failAfter >= 0 && next === failAfter) {
+          controller.error(new Error("chunked-doc: connection dropped"));
+          return;
+        }
+        const part = parts[next++];
+        if (part === undefined) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(part);
+        timer = setTimeout(step, ms);
+      };
+      step();
+    },
+    cancel() {
+      clearTimeout(timer);
+    },
+  });
+  return c.body(body, 200, { "content-type": "text/html; charset=utf-8" });
 });
 
 documents.all("/oversize-doc.html", (c) => {
