@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! CSSOM-style computed value serialization for StylePool entries.
-
+use crate::computed::content::Content;
 use crate::computed::bg_filters::{
     write_filter_list, write_gradient_position, write_radial_shape, write_stop_color, BgImage,
     FilterOp, GradientStop, InterpMethod, StopPos,
@@ -195,7 +195,10 @@ impl StylePool {
             "caption-side" => rare.caption_side.as_str().to_owned(),
             "clip-path" => write_clip_path(self, effects.clip_path.as_ref()),
             "color-scheme" => fmt_color_scheme(self, style.flags, rare.color_scheme),
-            "content" => self.content(rare.content).to_css(),
+            "content" => match self.content(rare.content) {
+                Content::None => "none".to_owned(),
+                content => content.to_css(),
+            },
             "column-count" => {
                 if rare.column_count == 0 {
                     "auto".to_owned()

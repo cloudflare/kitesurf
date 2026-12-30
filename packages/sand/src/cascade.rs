@@ -270,6 +270,14 @@ impl DocumentStyles {
         self.lazy_pseudos
             .retain(|&(owner, _), _| owner as usize != node_idx);
     }
+    /// The initial style of a pseudo-element, inheriting inherited properties from `parent`.
+    pub fn initial_pseudo_style(&mut self, parent: StyleId) -> StyleId {
+        let mut box_style = self.pool.inherit_from(parent);
+        let mut rare = *self.pool.rare_layout(box_style.rare_layout);
+        rare.content = self.pool.intern_content(Content::None);
+        box_style.rare_layout = self.pool.intern_rare_layout(rare);
+        self.pool.intern_box(box_style)
+    }
 
     /// True when a restyle was interrupted by a panic. The styles are then incomplete and must
     /// not be painted; the next restyle rebuilds the whole document.
