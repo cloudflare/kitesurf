@@ -150,6 +150,7 @@ const PASS_STRING_PREAMBLE =
   "const __ksPassUint8Array = Uint8Array;\n" +
   "const __ksPassReflectApply = Reflect.apply;\n" +
   "const __ksPassStringSlice = String.prototype.slice;\n" +
+  "const __ksPassStringCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);\n" +
   "const __ksPassUint8ArraySet = Uint8Array.prototype.set;\n" +
   "const __ksPassLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length').get;\n" +
   "const __ksPassTextEncoder = TextEncoder;\n" +
@@ -196,7 +197,7 @@ const PASS_STRING_REPLACEMENT = `function passStringToWasm0(arg, malloc, realloc
         return ptr;
     }
     // Longer strings start at one byte per unit: a spare 2 * len splits the heap around them.
-    if (len > 20 && len <= 4096 && (len > 256 || arg.charCodeAt(0) > 0x7F)) {
+    if (len > 20 && len <= 4096 && (len > 256 || __ksPassStringCharCodeAt(arg, 0) > 0x7F)) {
         const cap = len * 3;
         const ptr = malloc(cap, 1) >>> 0;
         const ret = cachedTextEncoder.encodeInto(arg, __ksGetEncodeView(ptr, cap));
@@ -210,7 +211,7 @@ const PASS_STRING_REPLACEMENT = `function passStringToWasm0(arg, malloc, realloc
     if (len <= 20) {
         const mem = getUint8ArrayMemory0();
         for (; offset < len; offset++) {
-            const code = arg.charCodeAt(offset);
+            const code = __ksPassStringCharCodeAt(arg, offset);
             if (code < 0 || code > 0x7F) break;
             mem[ptr + offset] = code;
         }
@@ -222,7 +223,7 @@ const PASS_STRING_REPLACEMENT = `function passStringToWasm0(arg, malloc, realloc
     } else {
         const mem = getUint8ArrayMemory0();
         for (; offset < 64; offset++) {
-            const code = arg.charCodeAt(offset);
+            const code = __ksPassStringCharCodeAt(arg, offset);
             if (code < 0 || code > 0x7F) break;
             mem[ptr + offset] = code;
         }

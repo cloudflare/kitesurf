@@ -9,7 +9,11 @@ import { canvas2dCache } from "../src/registries.js";
 
 const batches = vi.hoisted(() => [] as string[]);
 const page = vi.hoisted(() => ({ documentUrl: "https://page.example/" }));
-const image = vi.hoisted(() => ({ src: "https://other.example/image" }));
+const image = vi.hoisted(() => ({
+  src: "https://other.example/image",
+  kind: "img",
+  opaque: false,
+}));
 const shimDom = vi.hoisted(() => ({
   baseId: -1,
   baseHref: "",
@@ -17,12 +21,14 @@ const shimDom = vi.hoisted(() => ({
   attrs: new Map<number, string[]>(),
   parents: new Map<number, number>(),
   children: new Map<number, number[]>(),
+  clean: new Map<number, boolean>(),
 }));
 vi.mock("../src/state.js", async (original) => ({
   ...(await original<typeof import("../src/state.js")>()),
   getDocumentUrl: () => page.documentUrl,
   dom: {
-    canvasSourceInfo: () => ({ kind: "img", src: image.src }),
+    canvasSourceInfo: () => ({ kind: image.kind, src: image.src, opaque: image.opaque }),
+    canvasIsOriginClean: (id: number) => shimDom.clean.get(id) ?? true,
     canvasApplyOps: (_id: number, json: string) => (batches.push(json), 1),
     querySelector: () => shimDom.baseId,
     nodeInfo: (id: number) => ({
@@ -41,6 +47,7 @@ function resetShimNodes(): void {
   shimDom.attrs.clear();
   shimDom.parents.clear();
   shimDom.children.clear();
+  shimDom.clean.clear();
 }
 
 it.each(["arrayJSON", "objectJSON", "push", "weakmap"] as const)(
@@ -122,7 +129,7 @@ function drawAndCollectOps(): Array<Record<string, unknown>> {
   canvas2dCache.set(1, { deref: () => canvas });
   try {
     const ctx = makeCanvas2DContext(canvas);
-    ctx.drawImage({ _id: 2, complete: true, naturalWidth: 1 }, 0, 0);
+    ctx.drawImage({ _id: 2, complete: true, naturalWidth: 1, width: 8, height: 8 }, 0, 0);
     ctx.__ksFlushForRead();
   } finally {
     vi.clearAllTimers();
@@ -198,7 +205,7 @@ it("keeps an image whose candidates are all same-origin or data: clean", () => {
   shimDom.attrs.set(2, ["srcset", "/__fixtures/tiny.png 2x, data:image/png;base64,AA=="]);
   try {
     const draw = drawAndCollectOps().find((op) => op && op.o === "drawImage");
-    expect(draw?.oc).toBeUndefined();
+    expect(draw?.oc).toBe(true);
   } finally {
     image.src = "https://other.example/image";
     resetShimNodes();
@@ -244,7 +251,7 @@ it("reads the shim base with captured String intrinsics, not page replacements",
 });
 
 it.each([
-  ["data:image/png;base64,AA==", undefined],
+  ["data:image/png;base64,AA==", true],
   ["https://page.example/image", false],
 ])("an opaque document keeps %s at oc=%s", (src, expected) => {
   page.documentUrl = "about:blank";
@@ -282,5 +289,36 @@ it("writes the taint flag as an own property instead of through a page setter", 
   } finally {
     if (descriptor) Object.defineProperty(Object.prototype, "oc", descriptor);
     else Reflect.deleteProperty(Object.prototype, "oc");
+  }
+});
+
+it("sends the clean flag for clean and tainted image and canvas sources", () => {
+  image.kind = "img";
+  image.src = "https://page.example/same.png";
+  try {
+    const clean = drawAndCollectOps().find((op) => op && op.o === "drawImage");
+    expect(clean?.oc).toBe(true);
+    image.src = "https://other.example/cross.png";
+    image.opaque = false;
+    const cross = drawAndCollectOps().find((op) => op && op.o === "drawImage");
+    expect(cross?.oc).toBe(false);
+    image.opaque = true;
+    const opaque = drawAndCollectOps().find((op) => op && op.o === "drawImage");
+    expect(opaque?.oc).toBe(false);
+  } finally {
+    image.kind = "img";
+    image.src = "https://other.example/image";
+    image.opaque = false;
+    resetShimNodes();
+  }
+  image.kind = "canvas";
+  shimDom.clean.set(2, true);
+  try {
+    expect(drawAndCollectOps().find((op) => op && op.o === "drawImage")?.oc).toBe(true);
+    shimDom.clean.set(2, false);
+    expect(drawAndCollectOps().find((op) => op && op.o === "drawImage")?.oc).toBe(false);
+  } finally {
+    image.kind = "img";
+    resetShimNodes();
   }
 });

@@ -809,9 +809,9 @@ type CanvasOp = {
 };
 
 type CanvasImageSource =
-  | { id: number; kind: "canvas" }
+  | { id: number; kind: "canvas"; oc: boolean }
   | { id: number; kind: "img"; oc: boolean; src: string }
-  | { id: number; kind: "svgimage" };
+  | { id: number; kind: "svgimage"; oc: boolean };
 
 // Captured before page script runs, which can replace JSON.stringify or add toJSON, push or
 // iterator methods to a prototype. Serialization walks these private copies, so a page hook
@@ -1992,6 +1992,13 @@ function buildContextImpl(canvas: CanvasHost) {
     if (!handle || handle.nodeInfo(id)?.localName !== "canvas") return image;
     return makeTempCanvas(1, 1)?.canvas ?? image;
   }
+  function canvasOriginClean(id: number): boolean {
+    try {
+      return !!dom.canvasIsOriginClean(id);
+    } catch {
+      return false;
+    }
+  }
 
   // allowSvgImage stays off for drawImage: the renderer resolves only <img>
   // pixels, so createPattern is the caller that must accept an SVG <image>
@@ -2009,9 +2016,9 @@ function buildContextImpl(canvas: CanvasHost) {
       return null;
     }
     if (!info) {
-      return allowSvgImage && isSvgImageElement(id) ? { id, kind: "svgimage" } : null;
+      return allowSvgImage && isSvgImageElement(id) ? { id, kind: "svgimage", oc: true } : null;
     }
-    if (info.kind === "canvas") return { id, kind: "canvas" };
+    if (info.kind === "canvas") return { id, kind: "canvas", oc: canvasOriginClean(id) };
     if (info.kind === "img") {
       return {
         id,
@@ -3026,15 +3033,8 @@ function buildContextImpl(canvas: CanvasHost) {
       let patternSrc: CanvasImageSource = src;
       let snapshotCanvas: CanvasElementLike | null = null;
       let clean = true;
-      if (src.kind === "canvas") {
-        try {
-          clean = !!dom.canvasIsOriginClean(src.id);
-        } catch {
-          clean = false;
-        }
-      } else if (src.kind === "img") {
-        clean = src.oc;
-      }
+      if (src.kind === "canvas") clean = canvasOriginClean(src.id);
+      else clean = src.oc;
       if (clean && !(image instanceof ImageBitmapImpl)) {
         const snapshot = snapshotPatternSource(src, image);
         if (snapshot) {
@@ -3047,7 +3047,7 @@ function buildContextImpl(canvas: CanvasHost) {
         id: patternSrc.id,
         rep: patternSrc.kind + ":" + rep,
       };
-      if (patternSrc.kind === "img" && !patternSrc.oc) defineFlag(spec, "oc", false);
+      defineFlag(spec, "oc", clean);
       const pattern = new CanvasPatternShim(CANVAS_STYLE_TOKEN, spec);
       if (snapshotCanvas) patternSnapshots.set(pattern, snapshotCanvas);
       return pattern;
@@ -3095,7 +3095,7 @@ function buildContextImpl(canvas: CanvasHost) {
         op.sw = srcWidth;
         op.sh = srcHeight;
       }
-      if (src.kind === "img" && !src.oc) defineFlag(op, "oc", false);
+      defineFlag(op, "oc", src.oc);
       enqueue(op);
       flushOps();
     },
@@ -3477,7 +3477,7 @@ function snapshotPatternSource(
       Reflect.apply(flush, temp.ctx, []);
     } catch {}
   }
-  return { src: { id: temp.canvas._id, kind: "canvas" }, canvas: temp.canvas };
+  return { src: { id: temp.canvas._id, kind: "canvas", oc: true }, canvas: temp.canvas };
 }
 
 function pixelsFromCanvas(canvas: CanvasElementLike): BitmapPixels {
@@ -3716,7 +3716,7 @@ Object.defineProperty(createImageBitmap, "name", {
 function materializeBitmap(bitmap: ImageBitmapImpl): CanvasImageSource | null {
   const state = bitmapStates.get(bitmap);
   if (!state || !state.data) throw domExc("ImageBitmap is closed", "InvalidStateError");
-  if (state.canvas) return { id: state.canvas._id, kind: "canvas" };
+  if (state.canvas) return { id: state.canvas._id, kind: "canvas", oc: true };
   const temp = makeTempCanvas(state.width, state.height);
   if (!temp || !isRecord(temp.ctx)) return null;
   const put = Reflect.get(temp.ctx, "putImageData");
@@ -3726,7 +3726,7 @@ function materializeBitmap(bitmap: ImageBitmapImpl): CanvasImageSource | null {
   const flush = Reflect.get(temp.ctx, "__ksFlushForRead");
   if (typeof flush === "function") Reflect.apply(flush, temp.ctx, []);
   state.canvas = temp.canvas;
-  return { id: temp.canvas._id, kind: "canvas" };
+  return { id: temp.canvas._id, kind: "canvas", oc: true };
 }
 
 // The page realm gets these before installGlobals' IDL stubs run, so the stub

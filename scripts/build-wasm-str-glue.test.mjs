@@ -432,6 +432,7 @@ test("rewritten string glue ignores replaced prototypes after load", (t) => {
     subarray: Uint8Array.prototype.subarray,
     constructor: Uint8Array.prototype.constructor,
     slice: String.prototype.slice,
+    charCodeAt: String.prototype.charCodeAt,
   };
   t.after(() => {
     TextEncoder.prototype.encodeInto = saved.encodeInto;
@@ -439,6 +440,7 @@ test("rewritten string glue ignores replaced prototypes after load", (t) => {
     Uint8Array.prototype.subarray = saved.subarray;
     Uint8Array.prototype.constructor = saved.constructor;
     String.prototype.slice = saved.slice;
+    String.prototype.charCodeAt = saved.charCodeAt;
   });
   const touched = [];
   const tamper = (name) => () => {
@@ -450,7 +452,7 @@ test("rewritten string glue ignores replaced prototypes after load", (t) => {
   Uint8Array.prototype.subarray = tamper("subarray");
   Uint8Array.prototype.constructor = tamper("constructor");
   String.prototype.slice = tamper("slice");
-  const results = [];
+  String.prototype.charCodeAt = tamper("charCodeAt");
   for (const text of cases) {
     alloc.reset();
     const result = glue.__ksTestPassString(text, alloc.malloc, alloc.realloc);

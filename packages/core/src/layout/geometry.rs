@@ -971,11 +971,14 @@ fn intersect_edges(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
 fn resolve_margins(margins: &[f32], width: f32, height: f32) -> [f32; 4] {
     std::array::from_fn(|side| {
         let value = margins.get(side * 2).copied().unwrap_or(0.0);
-        if margins.get(side * 2 + 1).copied().unwrap_or(0.0) == 0.0 {
-            value
-        } else {
-            value * if side % 2 == 0 { height } else { width } / 100.0
+        let percent = margins.get(side * 2 + 1).copied().unwrap_or(0.0);
+        if !value.is_finite() || !percent.is_finite() {
+            return 0.0;
         }
+        if percent == 0.0 {
+            return value;
+        }
+        (value * if side % 2 == 0 { height } else { width } / 100.0).clamp(-f32::MAX, f32::MAX)
     })
 }
 

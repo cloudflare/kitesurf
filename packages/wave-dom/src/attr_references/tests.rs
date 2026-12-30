@@ -90,3 +90,16 @@ fn extended_names_stay_found_and_deduplicated() {
     wild.extend(AttrReferences::in_css("a::after{content:attr(var(--x))}"));
     assert!(wild.any && wild.may_name(&LocalName::from("delta")));
 }
+
+#[test]
+fn escaped_attr_name_may_name_every_attribute() {
+    let names =
+        |css: &str, attr: &str| AttrReferences::in_css(css).may_name(&LocalName::from(attr));
+    for css in [
+        "input::after{content:\\61 tt(value)}",
+        "input::after{content:att\\72 (value)}",
+    ] {
+        assert!(names(css, "value"), "{css}");
+    }
+    assert!(!names("a{width:calc(1px)}", "value"));
+}

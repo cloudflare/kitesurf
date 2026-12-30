@@ -152,6 +152,43 @@ test.for(["srcset", "picture"] as const)(
   },
 );
 
+test("clean drawImage source kinds stay readable", async ({ page }) => {
+  await page.goto(FIXTURE, { waitUntil: "load" });
+  await page.evaluate(async () => window.__test_canvas_ready);
+  const out = await page.evaluate(async () => {
+    const same = document.getElementById("same") as HTMLImageElement;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 8;
+    const ctx = canvas.getContext("2d")!;
+    const read = (source: unknown) => {
+      canvas.width = 8;
+      try {
+        Reflect.apply(ctx.drawImage, ctx, [source, 0, 0]);
+        return Array.from(ctx.getImageData(1, 1, 1, 1).data).join(",");
+      } catch (error) {
+        return (error as Error).name;
+      }
+    };
+    const green = document.createElement("canvas");
+    green.width = green.height = 4;
+    const greenCtx = green.getContext("2d")!;
+    greenCtx.fillStyle = "#00ff00";
+    greenCtx.fillRect(0, 0, 4, 4);
+    const bitmap = await createImageBitmap(green);
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "image");
+    return {
+      same: read(same),
+      canvas: read(green),
+      bitmap: read(bitmap),
+      svgImage: read(svg),
+    };
+  });
+  expect(out.same).toBe("255,0,0,255");
+  expect(out.canvas).toBe("0,255,0,255");
+  expect(out.bitmap).toBe("0,255,0,255");
+  expect(out.svgImage).toMatch(/^\d/);
+});
+
 test("cross-origin drawImage taints the canvas and paints nothing", async ({ page }) => {
   await page.goto(FIXTURE, { waitUntil: "load" });
   const out = await page.evaluate(async () => {

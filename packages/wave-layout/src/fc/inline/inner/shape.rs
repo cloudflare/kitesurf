@@ -487,8 +487,8 @@ const DISCLOSURE_ADVANCE: f32 = 1.06;
 /// Advance of an inside `disc`, `circle` or `square` marker, which no font's glyphs set: the
 /// glyph sits at the start of a box sized from the font ascent and the font size.
 pub(super) fn symbol_marker_advance(ascent: f32, font_size: f32) -> f32 {
-    let ascent = ascent.round() as i32;
-    let symbol = (ascent * 2 / 3 + 1) / 2 + 2;
+    let ascent = ascent.round() as i64;
+    let symbol = (ascent.saturating_mul(2) / 3 + 1) / 2 + 2;
     (symbol - 1) as f32 + font_size
 }
 

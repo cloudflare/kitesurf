@@ -288,3 +288,21 @@ fn the_geometry_epoch_moves_with_everything_that_moves_a_target() {
         assert_eq!(dom.geometry_epoch() != before, moves, "{name}");
     }
 }
+
+#[test]
+fn a_non_finite_margin_yields_finite_geometry() {
+    let dom = DomHandle::new(IO_LIST_PAGE, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let target = dom.query_selector("#a").expect("#a") as u32;
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let margin = [bad, 0.0, 0.0, 0.0, bad, 0.0, 0.0, 0.0];
+        let numbers = dom
+            .intersection_geometries(&[-1, 1], &[margin, margin].concat(), &[target], 0.0, 0.0)
+            .expect("geometry");
+        assert!(
+            numbers.iter().all(|value| value.is_finite()),
+            "{bad}: {numbers:?}"
+        );
+    }
+}

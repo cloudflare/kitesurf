@@ -119,6 +119,14 @@ fn symbol_markers_take_their_advance_from_the_font_size() {
         );
     }
 }
+
+#[test]
+fn symbol_marker_advance_does_not_overflow_at_a_huge_font_size() {
+    let advance = symbol_marker_advance(3.0e9, 3.0e9);
+    assert!(advance.is_finite(), "{advance}");
+    assert!(advance > 3.9e9 && advance < 4.1e9, "{advance}");
+    assert_eq!(symbol_marker_advance(1.0e38, 1.0e38), 1.0e38);
+}
 #[test]
 fn wraps_multi_word_text_narrower_than_wide_space() {
     let mut tree = BoxTree::new();
