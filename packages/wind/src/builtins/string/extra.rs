@@ -497,16 +497,17 @@ pub(crate) fn split_shortcut_window(vm: &mut Vm, window: usize, argc: u8) -> Val
     if argc == 0 {
         return Value::EMPTY;
     }
-    let (this, first, lim) = if argc == 1 {
+    let (this, first, lim, limit_undef) = if argc == 1 {
         let Some(&[this, first]) = vm.regs.get(window + 1..window + 3) else {
             return Value::EMPTY;
         };
-        (this, first, u32::MAX)
+        (this, first, u32::MAX, true)
     } else {
         let Some(&[this, first, second]) = vm.regs.get(window + 1..window + 4) else {
             return Value::EMPTY;
         };
-        let lim = if second.is_undefined() {
+        let limit_undef = second.is_undefined();
+        let lim = if limit_undef {
             u32::MAX
         } else {
             let Some(int) = second.as_i32() else {
@@ -517,9 +518,15 @@ pub(crate) fn split_shortcut_window(vm: &mut Vm, window: usize, argc: u8) -> Val
         if lim == 0 {
             return Value::EMPTY;
         }
-        (this, first, lim)
+        (this, first, lim, limit_undef)
     };
-    let (Some(input), Some(sep)) = (this.as_string(), first.as_string()) else {
+    let Some(input) = this.as_string() else {
+        return Value::EMPTY;
+    };
+    let Some(sep) = first.as_string() else {
+        if limit_undef && first.is_object() {
+            return crate::builtins::regexp::split_shortcut(vm, first, input);
+        }
         return Value::EMPTY;
     };
     let cached = split_cached(vm, input, sep, lim);
