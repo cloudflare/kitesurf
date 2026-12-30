@@ -68,11 +68,8 @@ pub enum Feature {
 
 impl Feature {
     fn matches_element<D: DomView>(&self, dom: &D, node: NodeId) -> bool {
-        if !dom.is_element(node) {
-            return false;
-        }
         match self {
-            Self::Any => true,
+            Self::Any => dom.is_element(node),
             Self::Tag(name) => dom
                 .tag_name(node)
                 .is_some_and(|tag| tag.eq_ignore_ascii_case(name)),
@@ -120,24 +117,14 @@ impl Relation {
     }
 
     fn scope(self) -> InvalidationScope {
+        let mut scope = InvalidationScope::default();
         match self {
-            Self::SelfNode => InvalidationScope {
-                self_dirty: true,
-                ..Default::default()
-            },
-            Self::Descendant => InvalidationScope {
-                descendants: true,
-                ..Default::default()
-            },
-            Self::NextSibling(n) => InvalidationScope {
-                next_siblings: n,
-                ..Default::default()
-            },
-            Self::Siblings => InvalidationScope {
-                siblings: true,
-                ..Default::default()
-            },
+            Self::SelfNode => scope.self_dirty = true,
+            Self::Descendant => scope.descendants = true,
+            Self::NextSibling(n) => scope.next_siblings = n,
+            Self::Siblings => scope.siblings = true,
         }
+        scope
     }
 }
 
@@ -146,10 +133,7 @@ struct HasRule {
     features: Box<[Feature]>,
     inner_states: ElementState,
     inner_structural: bool,
-    inner_multi: bool,
-    outer: Feature,
     anchor: Feature,
-    leading: Combinator,
     scope: InvalidationScope,
     subject: Feature,
 }
@@ -209,33 +193,30 @@ impl RuleFeatureSet {
             if self.overflowed {
                 return;
             }
-            let subject = ops_subject(&sel.ops);
+            let subject = compound_feature(&sel.ops);
             self.collect_ops(&sel.ops, Relation::SelfNode, &subject, &mut seen);
         }
     }
 
-    pub fn invalidation_for_class(&self, class: &str) -> Option<InvalidationScope> {
-        self.classes.get(class).map(|entry| entry.scope)
-    }
-
-    pub fn invalidation_for_id(&self, id: &str) -> Option<InvalidationScope> {
-        self.ids.get(id).map(|entry| entry.scope)
-    }
-
-    pub fn invalidation_for_attr(&self, attr: &str) -> Option<InvalidationScope> {
-        self.attrs.get(attr).map(|entry| entry.scope)
+    fn scope_for(&self, kind: KeyKind, name: &str) -> InvalidationScope {
+        let change = match kind {
+            KeyKind::Class => Change::Class(name),
+            KeyKind::Id => Change::Id(name),
+            KeyKind::Attr => Change::Attr(name),
+        };
+        self.scope_with_has(self.entry(kind, name), change)
     }
 
     pub fn scope_for_class(&self, name: &str) -> InvalidationScope {
-        self.scope_with_has(self.classes.get(name), Change::Class(name))
+        self.scope_for(KeyKind::Class, name)
     }
 
     pub fn scope_for_id(&self, name: &str) -> InvalidationScope {
-        self.scope_with_has(self.ids.get(name), Change::Id(name))
+        self.scope_for(KeyKind::Id, name)
     }
 
     pub fn scope_for_attr(&self, name: &str) -> InvalidationScope {
-        self.scope_with_has(self.entry(KeyKind::Attr, name), Change::Attr(name))
+        self.scope_for(KeyKind::Attr, name)
     }
 
     fn scope_with_has(&self, entry: Option<&Entry>, change: Change<'_>) -> InvalidationScope {
@@ -262,14 +243,11 @@ impl RuleFeatureSet {
             return full_scope();
         }
         let mut out = InvalidationScope::default();
-        let mut bits = states.0;
-        while bits != 0 {
-            let low = bits & bits.wrapping_neg();
-            if let Some(entry) = self.states.get(&ElementState(low)) {
+        each_state(states, |state| {
+            if let Some(entry) = self.states.get(&state) {
                 out.merge(entry.scope);
             }
-            bits &= bits - 1;
-        }
+        });
         if self
             .has_rules
             .iter()
@@ -294,86 +272,102 @@ impl RuleFeatureSet {
         }
         match change {
             Change::Class(name) | Change::Id(name) | Change::Attr(name) => {
-                let kind = match change {
-                    Change::Class(_) => KeyKind::Class,
-                    Change::Id(_) => KeyKind::Id,
-                    _ => KeyKind::Attr,
-                };
-                if matches!(change, Change::Attr(_)) && eq_ci_any(name, &["class", "id"]) {
-                    mark(dom.root(), DirtyMark::Subtree);
-                    return;
-                }
-                if let Some(entry) = self.entry(kind, name) {
-                    self.mark_entry(dom, node, entry, mark);
-                }
-                if kind == KeyKind::Class {
-                    if let Some(entry) = self.attrs.get("class") {
-                        self.mark_entry(dom, node, entry, mark);
-                    }
-                } else if kind == KeyKind::Id {
-                    if let Some(entry) = self.attrs.get("id") {
-                        self.mark_entry(dom, node, entry, mark);
-                    }
-                }
-                if matches!(change, Change::Attr(_))
-                    && (name.eq_ignore_ascii_case("style")
-                        || is_presentational_hint_attr(name)
-                        || inline_reads(dom, node, name))
-                {
-                    mark(node, DirtyMark::SelfOnly);
-                }
-                if matches!(change, Change::Attr(_))
-                    && eq_ci_any(name, &["dir", "value", "type"])
-                    && auto_direction_root(dom, node) != node
-                {
-                    mark(dom.root(), DirtyMark::Subtree);
-                }
-                self.mark_has_change(dom, node, change, mark);
+                self.mark_attribute(dom, node, name, change, mark);
             }
-            Change::State(states) => {
-                let mut bits = states.0;
-                while bits != 0 {
-                    let low = bits & bits.wrapping_neg();
-                    if let Some(entry) = self.states.get(&ElementState(low)) {
-                        self.mark_entry(dom, node, entry, mark);
-                    }
-                    bits &= bits - 1;
-                }
-                self.mark_has_change(dom, node, Change::State(states), mark);
-            }
+            Change::State(states) => self.mark_states(dom, node, states, mark),
             Change::Subtree => {
-                let root = if self.has_dir {
-                    let widest = auto_direction_root(dom, node);
-                    if widest != node {
-                        widest
-                    } else {
-                        dom.parent_in_tree(node).unwrap_or(node)
-                    }
-                } else {
-                    auto_direction_root(dom, node)
-                };
+                let root = self.direction_root(dom, node);
                 if root != node {
                     mark(root, DirtyMark::Subtree);
                 }
-                self.mark_has_subtree(dom, node, mark);
             }
             Change::Children => {
                 mark(node, DirtyMark::Subtree);
                 if self.has_dir {
                     mark(dom.root(), DirtyMark::Subtree);
                 }
-                self.mark_has_subtree(dom, node, mark);
             }
             Change::Text => {
                 if self.has_empty {
-                    mark(node, DirtyMark::SelfOnly);
+                    mark(node, DirtyMark::Subtree);
                 }
                 if self.has_dir {
                     mark(dom.root(), DirtyMark::Subtree);
                 }
-                self.mark_has_text(dom, node, mark);
             }
         }
+        self.mark_has_change(dom, node, change, mark);
+    }
+
+    fn direction_root<D: DomView>(&self, dom: &D, node: NodeId) -> NodeId {
+        if !self.has_dir {
+            return auto_direction_root(dom, node);
+        }
+        let widest = auto_direction_root(dom, node);
+        if widest != node {
+            return widest;
+        }
+        dom.parent_in_tree(node).unwrap_or(node)
+    }
+
+    fn mark_attribute<D: DomView>(
+        &self,
+        dom: &D,
+        node: NodeId,
+        name: &str,
+        change: Change<'_>,
+        mark: &mut impl FnMut(NodeId, DirtyMark),
+    ) {
+        let kind = match change {
+            Change::Class(_) => KeyKind::Class,
+            Change::Id(_) => KeyKind::Id,
+            _ => KeyKind::Attr,
+        };
+        let attr = matches!(change, Change::Attr(_));
+        if attr && eq_ci_any(name, &["class", "id"]) {
+            mark(dom.root(), DirtyMark::Subtree);
+            return;
+        }
+        if let Some(entry) = self.entry(kind, name) {
+            self.mark_entry(dom, node, entry, mark);
+        }
+        let alias = match kind {
+            KeyKind::Class => Some("class"),
+            KeyKind::Id => Some("id"),
+            KeyKind::Attr => None,
+        };
+        if let Some(alias) = alias {
+            if let Some(entry) = self.attrs.get(alias) {
+                self.mark_entry(dom, node, entry, mark);
+            }
+        }
+        if attr
+            && (name.eq_ignore_ascii_case("style")
+                || is_presentational_hint_attr(name)
+                || inline_reads(dom, node, name))
+        {
+            mark(node, DirtyMark::Subtree);
+        }
+        if attr
+            && eq_ci_any(name, &["dir", "value", "type"])
+            && auto_direction_root(dom, node) != node
+        {
+            mark(dom.root(), DirtyMark::Subtree);
+        }
+    }
+
+    fn mark_states<D: DomView>(
+        &self,
+        dom: &D,
+        node: NodeId,
+        states: ElementState,
+        mark: &mut impl FnMut(NodeId, DirtyMark),
+    ) {
+        each_state(states, |state| {
+            if let Some(entry) = self.states.get(&state) {
+                self.mark_entry(dom, node, entry, mark);
+            }
+        });
     }
 
     fn mark_entry<D: DomView>(
@@ -391,16 +385,7 @@ impl RuleFeatureSet {
         if scope.parent_children {
             mark(dom.parent(node).unwrap_or(node), DirtyMark::Subtree);
         }
-        if scope.self_dirty {
-            mark(node, DirtyMark::SelfOnly);
-        }
-        let subjects = entry.subjects.as_deref();
-        if scope.descendants {
-            mark_descendants(dom, node, subjects, mark);
-        }
-        if scope.siblings || scope.next_siblings > 0 {
-            mark_siblings(dom, node, scope, subjects, mark);
-        }
+        mark_reach(dom, node, scope, entry.subjects.as_deref(), mark);
     }
 
     fn mark_has_change<D: DomView>(
@@ -413,159 +398,27 @@ impl RuleFeatureSet {
         for rule in &self.has_rules {
             let relevant = match change {
                 Change::State(states) => rule.inner_states.0 & states.0 != 0,
-                _ => rule
+                Change::Class(_) | Change::Id(_) | Change::Attr(_) => rule
                     .features
                     .iter()
                     .any(|feature| feature.matches_change(change)),
-            };
-            if !relevant {
-                continue;
-            }
-            let mut visit = |anchor: NodeId| {
-                if rule.anchor.matches_element(dom, anchor) {
-                    self.mark_has_target(dom, anchor, rule, mark);
+                Change::Text => {
+                    rule.inner_structural
+                        && (rule.features.is_empty()
+                            || rule
+                                .features
+                                .iter()
+                                .any(|feature| feature.matches_element(dom, node)))
+                }
+                Change::Subtree | Change::Children => {
+                    rule.inner_structural
+                        || matches!(change, Change::Children)
+                        || rule.features.is_empty()
+                        || feature_in_subtree(dom, node, &rule.features)
                 }
             };
-            self.walk_anchors(dom, node, rule, &mut visit);
-        }
-    }
-
-    fn mark_has_subtree<D: DomView>(
-        &self,
-        dom: &D,
-        node: NodeId,
-        mark: &mut impl FnMut(NodeId, DirtyMark),
-    ) {
-        for rule in &self.has_rules {
-            let mut elements = Vec::new();
-            collect_subtree_elements(dom, node, &mut elements);
-            let has_inner = rule.features.is_empty()
-                || elements.iter().any(|&element| {
-                    rule.features
-                        .iter()
-                        .any(|feature| feature.matches_element(dom, element))
-                });
-            if !has_inner && !rule.inner_structural {
-                continue;
-            }
-            let mut visit = |anchor: NodeId| {
-                if rule.anchor.matches_element(dom, anchor) {
-                    self.mark_has_target(dom, anchor, rule, mark);
-                }
-            };
-            if rule.inner_structural && !matches!(rule.leading, Combinator::Descendant) {
-                wide_has_anchors(dom, node, &mut visit);
-                continue;
-            }
-            if matches!(rule.leading, Combinator::Descendant) {
-                self.walk_anchors(dom, node, rule, &mut visit);
-                continue;
-            }
-            let outer_ok =
-                matches!(rule.outer, Feature::Any) || rule.outer.matches_element(dom, node);
-            if outer_ok {
-                self.walk_anchors(dom, node, rule, &mut visit);
-            }
-        }
-    }
-
-    fn mark_has_text<D: DomView>(
-        &self,
-        dom: &D,
-        node: NodeId,
-        mark: &mut impl FnMut(NodeId, DirtyMark),
-    ) {
-        for rule in &self.has_rules {
-            if !rule.inner_structural {
-                continue;
-            }
-            let matches = rule.features.is_empty()
-                || rule
-                    .features
-                    .iter()
-                    .any(|feature| feature.matches_element(dom, node));
-            if !matches {
-                continue;
-            }
-            let mut visit = |anchor: NodeId| {
-                if rule.anchor.matches_element(dom, anchor) {
-                    self.mark_has_target(dom, anchor, rule, mark);
-                }
-            };
-            wide_has_anchors(dom, node, &mut visit);
-        }
-    }
-
-    fn mark_has_target<D: DomView>(
-        &self,
-        dom: &D,
-        anchor: NodeId,
-        rule: &HasRule,
-        mark: &mut impl FnMut(NodeId, DirtyMark),
-    ) {
-        let scope = rule.scope;
-        if scope.self_dirty {
-            mark(anchor, DirtyMark::SelfOnly);
-        }
-        let subjects = [rule.subject.clone()];
-        if scope.descendants {
-            mark_descendants(dom, anchor, Some(&subjects), mark);
-        }
-        if scope.siblings || scope.next_siblings > 0 {
-            mark_siblings(dom, anchor, scope, Some(&subjects), mark);
-        }
-    }
-
-    fn walk_anchors<D: DomView>(
-        &self,
-        dom: &D,
-        node: NodeId,
-        rule: &HasRule,
-        visit: &mut impl FnMut(NodeId),
-    ) {
-        let leading = rule.leading;
-        let multi = rule.inner_multi;
-        if multi && matches!(leading, Combinator::Descendant | Combinator::Child) {
-            let mut parent = element_parent(dom, node);
-            while let Some(ancestor) = parent {
-                visit(ancestor);
-                parent = element_parent(dom, ancestor);
-            }
-            return;
-        }
-        if multi
-            && matches!(
-                leading,
-                Combinator::NextSibling | Combinator::SubsequentSibling
-            )
-        {
-            wide_has_anchors(dom, node, visit);
-            return;
-        }
-        match leading {
-            Combinator::Descendant => {
-                let mut parent = element_parent(dom, node);
-                while let Some(ancestor) = parent {
-                    visit(ancestor);
-                    parent = element_parent(dom, ancestor);
-                }
-            }
-            Combinator::Child => {
-                if let Some(parent) = element_parent(dom, node) {
-                    visit(parent);
-                }
-            }
-            Combinator::NextSibling => {
-                if let Some(previous) = prev_element(dom, node) {
-                    visit(previous);
-                }
-            }
-            Combinator::SubsequentSibling => {
-                let mut previous = prev_element(dom, node);
-                while let Some(sibling) = previous {
-                    visit(sibling);
-                    previous = prev_element(dom, sibling);
-                }
+            if relevant {
+                walk_has(dom, node, rule, mark);
             }
         }
     }
@@ -621,46 +474,51 @@ impl RuleFeatureSet {
                 }
                 SelectorOp::Is(list) => {
                     if seen.insert((list.as_ptr() as usize, relation)) {
-                        self.collect_list(list, relation, subject, seen);
+                        for selector in list.iter() {
+                            self.collect_ops(&selector.ops, relation, subject, seen);
+                        }
                     }
                 }
-                SelectorOp::Not(list) => self.collect_list(list, relation, subject, seen),
+                SelectorOp::Not(list) => {
+                    for selector in list.iter() {
+                        self.collect_ops(&selector.ops, relation, subject, seen);
+                    }
+                }
                 SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
                 | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                    self.collect_list(list.as_slice(), relation, subject, seen);
+                    for selector in list.iter() {
+                        self.collect_ops(&selector.ops, relation, subject, seen);
+                    }
                 }
                 SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
                     if let Some(of) = &nth.of {
                         self.collect_parent_children(of.as_slice());
                     }
                 }
-                _ => visit_op_dependencies(op, &mut |dependency| match dependency {
-                    Dependency::Class(name) => self.record(KeyKind::Class, name, relation, subject),
-                    Dependency::Id(name) => self.record(KeyKind::Id, name, relation, subject),
-                    Dependency::Attr(attr) => {
-                        self.record(KeyKind::Attr, &attr.name, relation, subject)
-                    }
-                    Dependency::Lang => self.record(KeyKind::Attr, "lang", relation, subject),
-                    Dependency::Dir => ["dir", "value", "type"]
-                        .into_iter()
-                        .for_each(|name| self.record(KeyKind::Attr, name, relation, subject)),
-                    Dependency::Part => self.record(KeyKind::Attr, "part", relation, subject),
-                    Dependency::State(states) => self.record_state(states, relation, subject),
-                    _ => {}
+                _ => visit_op_dependencies(op, &mut |dependency| {
+                    self.record_dependency(dependency, relation, subject);
                 }),
             }
         }
     }
 
-    fn collect_list(
+    fn record_dependency(
         &mut self,
-        list: &[CompiledSelector],
+        dependency: Dependency<'_>,
         relation: Relation,
         subject: &Feature,
-        seen: &mut FxHashSet<(usize, Relation)>,
     ) {
-        for selector in list {
-            self.collect_ops(&selector.ops, relation, subject, seen);
+        match dependency {
+            Dependency::Class(name) => self.record(KeyKind::Class, name, relation, subject),
+            Dependency::Id(name) => self.record(KeyKind::Id, name, relation, subject),
+            Dependency::Attr(attr) => self.record(KeyKind::Attr, &attr.name, relation, subject),
+            Dependency::Lang => self.record(KeyKind::Attr, "lang", relation, subject),
+            Dependency::Dir => ["dir", "value", "type"]
+                .into_iter()
+                .for_each(|name| self.record(KeyKind::Attr, name, relation, subject)),
+            Dependency::Part => self.record(KeyKind::Attr, "part", relation, subject),
+            Dependency::State(states) => self.record_state(states, relation, subject),
+            _ => {}
         }
     }
 
@@ -673,22 +531,18 @@ impl RuleFeatureSet {
         for selector in list {
             visit_selector_ops(&selector.ops, &mut |op| {
                 visit_op_dependencies(op, &mut |dependency| {
-                    let Dependency::State(states) = dependency else {
-                        return;
-                    };
-                    let mut bits = states.0;
-                    while bits != 0 {
-                        let low = bits & bits.wrapping_neg();
-                        self.states
-                            .entry(ElementState(low))
-                            .or_default()
-                            .scope
-                            .merge(scope);
-                        bits &= bits - 1;
+                    if let Dependency::State(states) = dependency {
+                        self.add_state_scope(states, scope);
                     }
                 });
             });
         }
+    }
+
+    fn add_state_scope(&mut self, states: ElementState, scope: InvalidationScope) {
+        each_state(states, |state| {
+            self.states.entry(state).or_default().scope.merge(scope);
+        });
     }
 
     fn collect_has(
@@ -701,11 +555,12 @@ impl RuleFeatureSet {
         for rel in list {
             let ops = &rel.ops;
             let mut inner_end = ops.len();
-            let mut leading = Combinator::Descendant;
             if matches!(ops.last(), Some(SelectorOp::Anchor)) {
                 inner_end = ops.len().saturating_sub(1);
-                if let Some(SelectorOp::Combinator(comb)) = ops.get(inner_end.saturating_sub(1)) {
-                    leading = *comb;
+                if matches!(
+                    ops.get(inner_end.saturating_sub(1)),
+                    Some(SelectorOp::Combinator(_))
+                ) {
                     inner_end -= 1;
                 }
             }
@@ -713,30 +568,11 @@ impl RuleFeatureSet {
             let mut features = Vec::new();
             let mut inner_states = ElementState::EMPTY;
             let mut inner_structural = false;
-            let inner_multi = inner_ops
-                .iter()
-                .any(|op| matches!(op, SelectorOp::Combinator(_)));
             visit_selector_ops(inner_ops, &mut |op| {
                 visit_op_dependencies(op, &mut |dependency| match dependency {
-                    Dependency::Class(name) => {
-                        push_feature(&mut features, Feature::Class((&name[..]).into()))
-                    }
-                    Dependency::Id(name) => {
-                        push_feature(&mut features, Feature::Id((&name[..]).into()))
-                    }
-                    Dependency::Tag("", _) | Dependency::Nested(_) => {}
-                    Dependency::Tag(name, _) => {
-                        push_feature(&mut features, Feature::Tag(name.into()))
-                    }
-                    Dependency::Attr(attr) => push_feature(
-                        &mut features,
-                        Feature::Attr(attr.name.as_str().to_ascii_lowercase().into()),
-                    ),
-                    Dependency::Lang => push_feature(&mut features, Feature::Attr("lang".into())),
                     Dependency::Dir => ["dir", "value", "type"]
                         .into_iter()
                         .for_each(|name| push_feature(&mut features, Feature::Attr(name.into()))),
-                    Dependency::Part => push_feature(&mut features, Feature::Attr("part".into())),
                     Dependency::State(state) => inner_states = inner_states.union(state),
                     Dependency::Combinator(comb) => {
                         if matches!(
@@ -746,50 +582,33 @@ impl RuleFeatureSet {
                             inner_structural = true;
                         }
                     }
-                    Dependency::SiblingPosition
-                    | Dependency::Empty
-                    | Dependency::Root
-                    | Dependency::Scope
-                    | Dependency::ShadowHost
-                    | Dependency::Descendants => inner_structural = true,
+                    Dependency::Tag("", _) | Dependency::Nested(_) => {}
+                    _ => match dependency_feature(dependency) {
+                        Some(feature) => push_feature(&mut features, feature),
+                        None => inner_structural = true,
+                    },
                 });
             });
-            let outer = inner_ops
-                .iter()
-                .rposition(|op| !matches!(op, SelectorOp::Combinator(_)))
-                .map(|start| {
-                    let end = inner_ops[start..]
-                        .iter()
-                        .position(|op| matches!(op, SelectorOp::Combinator(_)))
-                        .map_or(inner_ops.len(), |offset| start + offset);
-                    compound_feature(&inner_ops[start..end])
-                })
-                .unwrap_or(Feature::Any);
             self.has_rules.push(HasRule {
                 features: features.into_boxed_slice(),
                 inner_states,
                 inner_structural,
-                inner_multi,
-                outer,
                 anchor: anchor.clone(),
-                leading,
                 scope: relation.scope(),
                 subject: subject.clone(),
             });
         }
     }
 
-    fn record(&mut self, kind: KeyKind, name: &str, relation: Relation, subject: &Feature) {
+    fn touch(&mut self, kind: KeyKind, name: &str, scope: InvalidationScope) -> Option<&mut Entry> {
         if self.overflowed {
-            return;
+            return None;
         }
-        let scope = relation.scope();
-        let subject = (relation != Relation::SelfNode).then(|| subject.clone());
         if !self.merge_existing(kind, name, scope) {
             if self.entry_count >= MAX_INVALIDATION_ENTRIES {
                 self.overflowed = true;
                 self.drop_maps();
-                return;
+                return None;
             }
             self.entry_count += 1;
             self.map_mut(kind).insert(
@@ -800,10 +619,17 @@ impl RuleFeatureSet {
                 },
             );
         }
+        self.map_mut(kind).get_mut(name)
+    }
+
+    fn record(&mut self, kind: KeyKind, name: &str, relation: Relation, subject: &Feature) {
+        let scope = relation.scope();
+        let subject = (relation != Relation::SelfNode).then(|| subject.clone());
+        let Some(entry) = self.touch(kind, name, scope) else {
+            return;
+        };
         if let Some(subject) = subject {
-            if let Some(entry) = self.map_mut(kind).get_mut(name) {
-                push_subject(entry, subject);
-            }
+            push_subject(entry, subject);
         }
     }
 
@@ -829,28 +655,11 @@ impl RuleFeatureSet {
     }
 
     fn add_wide(&mut self, kind: KeyKind, name: &str, scope: InvalidationScope) {
-        if self.overflowed {
+        let Some(entry) = self.touch(kind, name, scope) else {
             return;
-        }
-        if !self.merge_existing(kind, name, scope) {
-            if self.entry_count >= MAX_INVALIDATION_ENTRIES {
-                self.overflowed = true;
-                self.drop_maps();
-                return;
-            }
-            self.entry_count += 1;
-            self.map_mut(kind).insert(
-                name.to_owned(),
-                Entry {
-                    scope,
-                    subjects: None,
-                },
-            );
-        }
+        };
         if scope.descendants || scope.siblings || scope.next_siblings > 0 {
-            if let Some(entry) = self.map_mut(kind).get_mut(name) {
-                push_subject(entry, Feature::Any);
-            }
+            push_subject(entry, Feature::Any);
         }
     }
 
@@ -890,17 +699,10 @@ fn push_subject(entry: &mut Entry, feature: Feature) {
     }
 }
 
-fn ops_subject(ops: &[SelectorOp]) -> Feature {
-    let end = ops
-        .iter()
-        .position(|op| matches!(op, SelectorOp::Combinator(_) | SelectorOp::Anchor))
-        .unwrap_or(ops.len());
-    compound_feature(&ops[..end])
-}
-
 fn compound_feature(ops: &[SelectorOp]) -> Feature {
     for op in ops {
         match op {
+            SelectorOp::Combinator(_) | SelectorOp::Anchor => break,
             SelectorOp::Id(id) => return Feature::Id((&id[..]).into()),
             SelectorOp::Class(class) => return Feature::Class((&class[..]).into()),
             SelectorOp::Tag { name, .. } if !name.is_empty() => {
@@ -919,108 +721,137 @@ fn push_feature(features: &mut Vec<Feature>, feature: Feature) {
     }
 }
 
-fn mark_descendants<D: DomView>(
-    dom: &D,
-    start: NodeId,
-    subjects: Option<&[Feature]>,
-    mark: &mut impl FnMut(NodeId, DirtyMark),
-) {
-    let any = subjects.is_none_or(|list| {
-        list.is_empty() || list.iter().any(|feature| matches!(feature, Feature::Any))
-    });
-    if any {
-        let mut child = dom.first_child(start);
-        while let Some(node) = child {
-            if dom.is_element(node) {
-                mark(node, DirtyMark::Subtree);
-            }
-            child = dom.next_sibling(node);
-        }
-        return;
-    }
-    let subjects = subjects.unwrap_or(&[]);
-    let mut elements = Vec::new();
-    collect_subtree_elements(dom, start, &mut elements);
-    for element in elements.into_iter().skip(1) {
-        if subjects
-            .iter()
-            .any(|feature| feature.matches_element(dom, element))
-        {
-            mark(element, DirtyMark::SelfOnly);
-        }
+fn dependency_feature(dependency: Dependency<'_>) -> Option<Feature> {
+    match dependency {
+        Dependency::Class(name) => Some(Feature::Class((&name[..]).into())),
+        Dependency::Id(name) => Some(Feature::Id((&name[..]).into())),
+        Dependency::Tag(name, _) => Some(Feature::Tag(name.into())),
+        Dependency::Attr(attr) => Some(Feature::Attr(
+            attr.name.as_str().to_ascii_lowercase().into(),
+        )),
+        Dependency::Lang => Some(Feature::Attr("lang".into())),
+        Dependency::Part => Some(Feature::Attr("part".into())),
+        _ => None,
     }
 }
 
-fn mark_siblings<D: DomView>(
+fn each_state(states: ElementState, mut visit: impl FnMut(ElementState)) {
+    let mut bits = states.0;
+    while bits != 0 {
+        let low = bits & bits.wrapping_neg();
+        visit(ElementState(low));
+        bits &= bits - 1;
+    }
+}
+
+fn walk_has<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    rule: &HasRule,
+    mark: &mut impl FnMut(NodeId, DirtyMark),
+) {
+    let mut visit = |anchor: NodeId| {
+        if !rule.anchor.matches_element(dom, anchor) {
+            return;
+        }
+        let subjects = [rule.subject.clone()];
+        mark_reach(dom, anchor, rule.scope, Some(&subjects), mark);
+    };
+    let mut current = Some(node);
+    while let Some(at) = current {
+        visit(at);
+        let mut sibling = prev_element(dom, at);
+        while let Some(previous) = sibling {
+            visit(previous);
+            sibling = prev_element(dom, previous);
+        }
+        current = dom.parent_in_tree(at);
+    }
+}
+
+fn mark_reach<D: DomView>(
     dom: &D,
     start: NodeId,
     scope: InvalidationScope,
     subjects: Option<&[Feature]>,
     mark: &mut impl FnMut(NodeId, DirtyMark),
 ) {
+    if scope.self_dirty {
+        mark(start, DirtyMark::Subtree);
+    }
+    if !scope.descendants && !scope.siblings && scope.next_siblings == 0 {
+        return;
+    }
+    let mut roots = Vec::new();
+    if scope.descendants {
+        let mut child = dom.first_child(start);
+        while let Some(node) = child {
+            if dom.is_element(node) {
+                roots.push(node);
+            }
+            child = dom.next_sibling(node);
+        }
+    }
+    if scope.siblings || scope.next_siblings > 0 {
+        let limit = if scope.siblings {
+            u16::MAX
+        } else {
+            scope.next_siblings
+        };
+        let mut sibling = next_element(dom, start);
+        for _ in 0..limit {
+            let Some(current) = sibling else {
+                break;
+            };
+            roots.push(current);
+            sibling = next_element(dom, current);
+        }
+    }
     let any = subjects.is_none_or(|list| {
         list.is_empty() || list.iter().any(|feature| matches!(feature, Feature::Any))
     });
-    let mut left = if scope.siblings {
-        u16::MAX
-    } else {
-        scope.next_siblings
-    };
-    let mut sibling = next_element(dom, start);
-    while let Some(current) = sibling {
-        if left == 0 {
-            break;
+    if any {
+        for root in roots {
+            mark(root, DirtyMark::Subtree);
         }
-        if any {
-            mark(current, DirtyMark::Subtree);
-        } else {
-            let subjects = subjects.unwrap_or(&[]);
-            let mut elements = Vec::new();
-            collect_subtree_elements(dom, current, &mut elements);
-            for element in elements {
-                if subjects
-                    .iter()
-                    .any(|feature| feature.matches_element(dom, element))
-                {
-                    mark(element, DirtyMark::SelfOnly);
-                }
-            }
-        }
-        sibling = next_element(dom, current);
-        left = left.saturating_sub(1);
+        return;
     }
+    let subjects = subjects.unwrap_or(&[]);
+    walk_subtree(dom, &roots, &mut |node| {
+        if dom.is_element(node)
+            && subjects
+                .iter()
+                .any(|feature| feature.matches_element(dom, node))
+        {
+            mark(node, DirtyMark::Subtree);
+        }
+    });
 }
 
-fn wide_has_anchors<D: DomView>(dom: &D, start: NodeId, visit: &mut impl FnMut(NodeId)) {
-    let mut current = Some(start);
-    while let Some(node) = current {
-        visit(node);
-        let mut sibling = prev_element(dom, node);
-        while let Some(previous) = sibling {
-            visit(previous);
-            sibling = prev_element(dom, previous);
+fn feature_in_subtree<D: DomView>(dom: &D, root: NodeId, features: &[Feature]) -> bool {
+    let mut found = false;
+    walk_subtree(dom, &[root], &mut |element| {
+        if !found
+            && features
+                .iter()
+                .any(|feature| feature.matches_element(dom, element))
+        {
+            found = true;
         }
-        current = dom.parent_in_tree(node);
-    }
+    });
+    found
 }
 
-fn collect_subtree_elements<D: DomView>(dom: &D, root: NodeId, out: &mut Vec<NodeId>) {
-    let mut stack = vec![root];
+fn walk_subtree<D: DomView>(dom: &D, roots: &[NodeId], visit: &mut impl FnMut(NodeId)) {
+    let mut stack: Vec<NodeId> = roots.iter().rev().copied().collect();
     while let Some(node) = stack.pop() {
-        if dom.is_element(node) {
-            out.push(node);
-        }
+        visit(node);
         let mut child = dom.last_child(node);
         while let Some(current) = child {
             stack.push(current);
             child = dom.prev_sibling(current);
         }
     }
-}
-
-fn element_parent<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
-    dom.parent_in_tree(node)
-        .filter(|&parent| dom.is_element(parent))
 }
 
 fn prev_element<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {

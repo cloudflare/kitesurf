@@ -5048,7 +5048,7 @@ fn apply_one(
             .is_some_and(|value| set_length_auto(s, prop, value, pool));
     }
     match prop {
-        Display => match parse::parse_display(v) {
+        Display => match parse::parse_display_raw(v) {
             Some((x, webkit_box)) => {
                 s.box_style.display = x;
                 if webkit_box {

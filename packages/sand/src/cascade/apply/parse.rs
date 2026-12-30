@@ -224,8 +224,21 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
     }
 }
 
+#[cfg(test)]
 #[inline(never)]
 pub(super) fn parse_display(v: &str) -> Option<(DisplayMode, bool)> {
+    parse_display_raw(v).map(|(mode, webkit)| {
+        let mode = match mode {
+            DisplayMode::Math => DisplayMode::Inline,
+            DisplayMode::BlockMath => DisplayMode::Block,
+            other => other,
+        };
+        (mode, webkit)
+    })
+}
+
+#[inline(never)]
+pub(super) fn parse_display_raw(v: &str) -> Option<(DisplayMode, bool)> {
     let trimmed = v.trim_ascii();
     if !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         if let Some(single) = parse_display_single(trimmed) {
@@ -1468,14 +1481,16 @@ fn push_family(families: &mut Vec<String>, name: String) {
 
 /// Generic family keywords that cannot start a multi-word family name.
 fn is_generic_family_word(word: &str) -> bool {
-    generic_family(word).is_some() || crate::ascii::eq_ci(word, "math")
+    matches!(generic_family(word), Some(family) if family != GenericFamily::Emoji)
+        || crate::ascii::eq_ci(word, "math")
 }
 
 /// Canonical CSS text of one named family: bare identifiers, or else a quoted string.
 fn canonical_family_name(name: &str) -> String {
     let reserved = is_forbidden_family_keyword(name)
-        || name.split(' ').all(|word| generic_family(word).is_some())
-        || name.starts_with("--");
+        || generic_family(name).is_some()
+        || name.starts_with("--")
+        || (name.contains(' ') && name.split(' ').all(is_generic_family_word));
     if !reserved && name.split(' ').all(is_valid_family_ident) {
         return name.to_owned();
     }

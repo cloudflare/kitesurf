@@ -644,6 +644,9 @@ pub(crate) fn skip_decl_trivia(bytes: &[u8], i: usize, hi: usize) -> usize {
 /// Skips trivia at the top level of a stylesheet, where CDO and CDC are ignored.
 #[inline(never)]
 pub(crate) fn skip_top_level_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
+    if i == 0 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
     loop {
         i = skip_trivia(bytes, i, hi);
         if i + 4 <= hi && bytes.get(i..i + 4) == Some(&b"<!--"[..]) {

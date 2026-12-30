@@ -1,3 +1,4 @@
+mod random_tests;
 use super::*;
 use crate::cascade::{build_rule_index, resolve_document};
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
@@ -49,7 +50,10 @@ fn under_cap_keeps_exact_scopes() {
     );
     assert!(features.scope_for_class("anc").descendants);
     assert!(features.scope_for_class("child").self_dirty);
-    assert!(features.invalidation_for_class("missing").is_none());
+    assert_eq!(
+        features.scope_for_class("missing"),
+        InvalidationScope::default()
+    );
 }
 
 #[test]

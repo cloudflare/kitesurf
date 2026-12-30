@@ -123,6 +123,10 @@ impl SheetCutter {
     }
 
     fn step_trivia(&mut self, byte: u8) -> bool {
+        if self.pos == 0 && self.tail.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) {
+            self.pos = 3;
+            return false;
+        }
         if byte.is_ascii_whitespace() {
             self.pos += 1;
             return false;

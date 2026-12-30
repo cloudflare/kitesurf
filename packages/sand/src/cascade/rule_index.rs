@@ -513,13 +513,24 @@ struct BucketEntry {
 }
 
 /// String-keyed ranges into `RuleBuckets::bucket_rules`, one hash probe per lookup.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BucketRanges {
     seed: u64,
     entries: Vec<BucketEntry>,
     slots: Vec<u32>,
     ctrl: Vec<u8>,
     end: u32,
+}
+
+impl std::fmt::Debug for BucketRanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut entries: Vec<_> = self.entries.iter().map(|e| (e.atom, e.start)).collect();
+        entries.sort_unstable();
+        f.debug_struct("BucketRanges")
+            .field("entries", &entries)
+            .field("end", &self.end)
+            .finish()
+    }
 }
 
 impl Default for BucketRanges {
