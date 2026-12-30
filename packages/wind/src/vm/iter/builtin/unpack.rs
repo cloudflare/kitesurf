@@ -371,15 +371,10 @@ fn unpack_collection_iterator(
     } else {
         set_iter_self_intact(vm)
     };
-    let plain = header.shape == ShapeId::DICT
+    let plain = Some(header.shape) == vm.intrinsics.collection_iterator_shape
         && header.proto == proto
         && kind_range.contains(&header.aux_u32)
-        && intact
-        && vm
-            .heap
-            .dicts
-            .get_raw(header.aux)
-            .is_some_and(|d| d.is_empty());
+        && intact;
     if !plain {
         return Ok(false);
     }

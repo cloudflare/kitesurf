@@ -16,6 +16,7 @@ use crate::value::{ShapeId, StringId, Value};
 
 use super::super::super::fast_ops::{pop_array_element, push_array_element};
 use super::super::super::packed::Packed;
+use super::super::rounds::Method;
 use super::super::super::{Vm, plain_object};
 use super::{
     SHORTCUT_DIRECT, SHORTCUT_MAP, Shortcut, bool_value, number, object_payload_of, payload_of,
@@ -210,6 +211,29 @@ fn finish_str_unit_leaf(sc: u32, unit: Option<u16>) -> Value {
     }
 }
 
+#[inline(never)]
+fn math_extreme_many(vm: &Vm, window: usize, argc: u8, is_min: bool) -> Value {
+    let Some(args) = vm.regs.get(window + 2..window + 2 + usize::from(argc)) else {
+        return Value::EMPTY;
+    };
+    let mut acc = if is_min {
+        f64::INFINITY
+    } else {
+        f64::NEG_INFINITY
+    };
+    for &value in args {
+        let Some(number_value) = value.as_f64() else {
+            return Value::EMPTY;
+        };
+        acc = if is_min {
+            math_ops::extreme::<true>(acc, number_value)
+        } else {
+            math_ops::extreme::<false>(acc, number_value)
+        };
+    }
+    number(acc)
+}
+
 /// Runs pure zero-call leaf shortcuts `0x80..=0x9B` directly from the caller's register window.
 /// Shares `number()` across math arms so `call_leaf_slot` stays small with zero spills.
 #[inline(always)]
@@ -275,6 +299,9 @@ pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value
                 math_ops::extreme::<false>(a, b)
             };
             number(out)
+        }
+        Shortcut::MIN | Shortcut::MAX if argc >= 3 => {
+            math_extreme_many(vm, window, argc, sc == Shortcut::MIN.0)
         }
         Shortcut::IMUL => {
             let Some((first, second)) = read_args2(vm, window, argc) else {
@@ -747,6 +774,22 @@ pub(in crate::vm::call) fn run_hot(
             );
             done_or_fallback(Value(bits))
         }
+        Shortcut(75) | Shortcut(76) => {
+            let is_map = sc == Shortcut::round(Method::FOR_EACH_ENTRY).0;
+            if crate::builtins::collections::empty_foreach_shortcut(vm, window, argc, is_map) {
+                HotOutcome::Done(Packed::from_bits(Value::UNDEFINED.to_bits()))
+            } else {
+                HotOutcome::Rest
+            }
+        }
+        Shortcut(110) => {
+            let array = crate::vm::array_from_direct_shortcut(vm, window, argc);
+            if !array.is_empty() {
+                HotOutcome::Done(Packed::from_bits(array.to_bits()))
+            } else {
+                HotOutcome::Rest
+            }
+        }
         _ => HotOutcome::Rest,
     }
 }
@@ -900,6 +943,50 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
                 return Value::EMPTY;
             };
             crate::builtins::function::bind_plain_closure(vm, window, argc, this, first, second)
+        }
+        Shortcut::MAP_KEYS_ITER | Shortcut::MAP_VALUES_ITER | Shortcut::MAP_ENTRIES_ITER => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::map_iterator_shortcut(
+                vm,
+                this,
+                sc - Shortcut::MAP_KEYS_ITER.0,
+            )
+        }
+        Shortcut::SET_VALUES_ITER | Shortcut::SET_ENTRIES_ITER => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::set_iterator_shortcut(
+                vm,
+                this,
+                sc - Shortcut::SET_VALUES_ITER.0,
+            )
+        }
+        Shortcut::MAP_ITER_NEXT => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::iter_next_shortcut(vm, this, true)
+        }
+        Shortcut::SET_ITER_NEXT => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::iter_next_shortcut(vm, this, false)
+        }
+        Shortcut::ARRAY_ITER_NEXT => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::array::array_iter_next_shortcut(vm, this)
+        }
+        Shortcut::ARRAY_VALUES_ITER => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::array::array_values_iter_shortcut(vm, this)
         }
         _ => Value::EMPTY,
     }

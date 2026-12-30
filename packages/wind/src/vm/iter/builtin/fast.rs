@@ -15,6 +15,9 @@ use crate::vm::iter::seq::{DenseSeq, SeqCursor};
 
 #[inline]
 pub(super) fn is_sloppy_arguments_shape(vm: &Vm, shape_id: ShapeId) -> bool {
+    if Some(shape_id) == vm.intrinsics.sloppy_arguments_shape {
+        return true;
+    }
     let Some(s2) = vm.heap.shapes.shape(shape_id) else {
         return false;
     };
@@ -140,28 +143,18 @@ fn open_ordinary_fast(
             Value::from_object(vm.intrinsics.array_iterator.next?),
         ));
     }
-    if header.shape == ShapeId::DICT
+    if Some(header.shape) == vm.intrinsics.collection_iterator_shape
         && header.proto == vm.intrinsics.map_iterator.proto
         && (collections::weak::MAP_KEYS..=collections::weak::MAP_ENTRIES).contains(&header.aux_u32)
         && iteration_flags(vm) & MAP_ITER_SELF_INTACT != 0
-        && vm
-            .heap
-            .dicts
-            .get_raw(header.aux)
-            .is_some_and(|d| d.is_empty())
     {
         return Some((source, Value::from_object(vm.intrinsics.map_iterator.next?)));
     }
-    if header.shape == ShapeId::DICT
+    if Some(header.shape) == vm.intrinsics.collection_iterator_shape
         && header.proto == vm.intrinsics.set_iterator.proto
         && (collections::weak::SET_VALUES..=collections::weak::SET_ENTRIES)
             .contains(&header.aux_u32)
         && iteration_flags(vm) & SET_ITER_SELF_INTACT != 0
-        && vm
-            .heap
-            .dicts
-            .get_raw(header.aux)
-            .is_some_and(|d| d.is_empty())
     {
         return Some((source, Value::from_object(vm.intrinsics.set_iterator.next?)));
     }

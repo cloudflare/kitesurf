@@ -604,6 +604,103 @@ pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
     ElementsKind::PackedValues(copy_values(values))
 }
 
+fn finish_i32_values(
+    exact_len: usize,
+    ints: Vec<i32>,
+    first: Value,
+    iter: &mut impl Iterator<Item = Value>,
+) -> ElementsKind {
+    let mut vals = Vec::with_capacity(exact_len);
+    vals.extend(ints.into_iter().map(Value::from_i32));
+    vals.push(first);
+    vals.extend(iter);
+    ElementsKind::PackedValues(vals)
+}
+
+fn finish_f64_values(
+    exact_len: usize,
+    floats: Vec<f64>,
+    first: Value,
+    iter: &mut impl Iterator<Item = Value>,
+) -> ElementsKind {
+    let mut vals = Vec::with_capacity(exact_len);
+    vals.extend(floats.into_iter().map(Value::from_f64));
+    vals.push(first);
+    vals.extend(iter);
+    ElementsKind::PackedValues(vals)
+}
+
+fn finish_i32_f64(
+    exact_len: usize,
+    ints: Vec<i32>,
+    first: f64,
+    iter: &mut impl Iterator<Item = Value>,
+) -> ElementsKind {
+    let mut floats = Vec::with_capacity(exact_len);
+    floats.extend(ints.into_iter().map(f64::from));
+    floats.push(first);
+    while let Some(rest) = iter.next() {
+        if let Some(n) = rest.as_f64() {
+            floats.push(n);
+        } else {
+            return finish_f64_values(exact_len, floats, rest, iter);
+        }
+    }
+    ElementsKind::PackedF64(floats)
+}
+
+pub(crate) fn kind_from_exact_iter(
+    exact_len: usize,
+    mut iter: impl Iterator<Item = Value>,
+) -> ElementsKind {
+    if exact_len == 0 {
+        return ElementsKind::Empty;
+    }
+    if exact_len <= 3 {
+        let mut buf = [Value::UNDEFINED; 3];
+        let mut n = 0;
+        while n < exact_len {
+            let Some(v) = iter.next() else { break };
+            buf[n] = v;
+            n += 1;
+        }
+        return kind_from_values(&buf[..n]);
+    }
+    let Some(first) = iter.next() else {
+        return ElementsKind::Empty;
+    };
+    if first.is_i32() {
+        let mut ints = Vec::with_capacity(exact_len);
+        ints.push(first.as_i32_unchecked());
+        while let Some(v) = iter.next() {
+            if v.is_i32() {
+                ints.push(v.as_i32_unchecked());
+            } else if v.is_f64() {
+                return finish_i32_f64(exact_len, ints, v.as_f64_unchecked(), &mut iter);
+            } else {
+                return finish_i32_values(exact_len, ints, v, &mut iter);
+            }
+        }
+        return ElementsKind::PackedI32(ints);
+    }
+    if first.is_f64() {
+        let mut floats = Vec::with_capacity(exact_len);
+        floats.push(first.as_f64_unchecked());
+        while let Some(v) = iter.next() {
+            if let Some(n) = v.as_f64() {
+                floats.push(n);
+            } else {
+                return finish_f64_values(exact_len, floats, v, &mut iter);
+            }
+        }
+        return ElementsKind::PackedF64(floats);
+    }
+    let mut vals = Vec::with_capacity(exact_len);
+    vals.push(first);
+    vals.extend(iter);
+    ElementsKind::PackedValues(vals)
+}
+
 /// As `kind_from_values`, but a `Vec` that becomes `PackedValues` is kept as it is instead
 /// of being copied again. It is not shrunk, so a collected vector keeps its grown capacity.
 pub(crate) fn kind_from_values_owned(values: Vec<Value>) -> ElementsKind {
