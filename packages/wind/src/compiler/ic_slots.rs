@@ -38,6 +38,15 @@ impl FuncCtx {
         Some(slot)
     }
 
+    // Keeps write slots out of `shared_ic_slot` so later reads do not turn transition
+    // caches polymorphic, while still sharing a read slot once all 256 slots are full.
+    pub(crate) fn write_ic_slot(&mut self, atom: Atom) -> Option<u8> {
+        if let Some(slot) = self.literal_ic_slot(atom) {
+            return Some(slot);
+        }
+        self.shared_ic_slot(atom)
+    }
+
     /// Returns the cache for a private member, which all equal uses in this function share.
     /// Without one, the instruction takes the key from a register.
     pub(crate) fn private_ic_slot(&mut self, place: u32) -> Option<u8> {
@@ -111,5 +120,24 @@ mod tests {
         assert_eq!(ctx.shared_ic_slot(Atom(1)), Some(10));
         assert_eq!(ctx.private_ic_slot(3), Some(12));
         assert_eq!(ctx.private_ic_slot(3), Some(12));
+    }
+
+    #[test]
+    fn write_ic_slot_stays_out_of_shared_slots_until_full() {
+        let mut ctx = FuncCtx::new(None, false, false, Atom::INVALID);
+        assert_eq!(ctx.write_ic_slot(Atom(1)), Some(0));
+        assert_eq!(ctx.shared_ic_slot(Atom(1)), None);
+        assert_eq!(ctx.push_shared_ic(Atom(1)), 1);
+        assert_eq!(ctx.shared_ic_slot(Atom(1)), Some(1));
+        assert_eq!(ctx.write_ic_slot(Atom(1)), Some(2));
+        assert_eq!(ctx.shared_ic_slot(Atom(1)), Some(1));
+        assert_eq!(ctx.literal_ic_slot(Atom(2)), Some(3));
+        assert_eq!(ctx.write_ic_slot(Atom(3)), Some(4));
+        for i in 5..256u32 {
+            assert_eq!(ctx.literal_ic_slot(Atom(100 + i)), Some(i as u8));
+        }
+        assert_eq!(ctx.write_ic_slot(Atom(1)), Some(1));
+        assert_eq!(ctx.write_ic_slot(Atom(2)), None);
+        assert_eq!(ctx.write_ic_slot(Atom(3)), None);
     }
 }

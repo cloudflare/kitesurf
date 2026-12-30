@@ -962,3 +962,35 @@ fn set_elsewhere_overflow_pic_and_proto_assign_invalidate_caches() {
     );
     assert_eq!(out, "64:true:false:5:6:false:28:true:false:6:42");
 }
+
+#[test]
+fn write_before_read_keeps_transition_cache_monomorphic() {
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        run(
+            &mut engine,
+            "function fill(n) {
+                 let s = 0;
+                 for (let i = 0; i < n; i++) {
+                     const o = {};
+                     o.a = i;
+                     o.b = i;
+                     o.c = i;
+                     s += o.b;
+                 }
+                 return s;
+             }
+             fill(12)",
+        ),
+        "66",
+    );
+    assert_eq!(pic_tables(&engine), 0);
+    assert_eq!(
+        slow_paths(
+            &mut engine,
+            "function bump(o) { o.x = 1; o.x += 2; return o.x; }",
+            "bump({ x: 0 })",
+        ),
+        NONE,
+    );
+}

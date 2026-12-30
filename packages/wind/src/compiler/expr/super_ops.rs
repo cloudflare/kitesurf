@@ -533,7 +533,7 @@ impl<'a> Compiler<'a> {
                 let obj = self.reg_or_temp(obj, *object, span)?;
                 match property {
                     MemberProp::Ident(atom) => {
-                        if let Some(slot) = self.ic_slot(*atom) {
+                        if let Some(slot) = self.ctx_mut().write_ic_slot(*atom) {
                             Ok(super::LValue::Prop {
                                 obj,
                                 ic: Some(slot),
