@@ -45,7 +45,7 @@ fn is_non_word(b: u8) -> bool {
 }
 
 #[inline(always)]
-fn is_space(b: u8) -> bool {
+pub(super) fn is_space(b: u8) -> bool {
     b == b' ' || b.wrapping_sub(9) < 5
 }
 

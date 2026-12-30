@@ -265,3 +265,31 @@ fn split_single_byte_fast_path_and_boundary_replace_and_case() {
         ),
     ]);
 }
+
+#[test]
+fn replace_first_short_ascii_edge_cases_and_fuel() {
+    cases(&[
+        ("'a-b-c'.replace('-', '+')", "a+b-c"),
+        ("'abc'.replace('-', '+')", "abc"),
+        ("'a-b'.replace('-', '$')", "a$b"),
+        ("'a-b'.replace('-', '')", "ab"),
+        ("'a-'.replace('-', '')", "a"),
+        ("'a'.replace('a', 'b')", "b"),
+        ("'a\\0b'.replace('\\0', '!')", "a!b"),
+        ("'abc'.replace('\\0', '!')", "abc"),
+        ("'a-b'.replace('-', '\\0').charCodeAt(1)", "0"),
+        ("'0123456789-z'.replace('-', '+')", "0123456789+z"),
+        ("'0123456789a-z'.replace('-', '+')", "0123456789a+z"),
+    ]);
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = r#"
+        let total = 0;
+        for (let i = 0; i < 1000; i++) {
+            total += "a-b-c".replace("-", "+").length;
+        }
+        total;
+    "#;
+    engine.realm_mut().vm.reset_fuel(50);
+    let error = engine.eval_script(script).expect_err("fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}

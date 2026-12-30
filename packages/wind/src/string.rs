@@ -355,6 +355,46 @@ impl StringArena {
         Self::id_from_raw(raw)
     }
 
+    /// Writes a 2..=12-byte inline ASCII string into a free slot without `Drop` glue.
+    /// Empty free lists and `gc_zeal` move `data` into a cold helper instead of dropping inline.
+    #[inline(always)]
+    pub(crate) fn alloc_short_inline(&mut self, bytes: [u8; SHORT_ASCII], len: u8) -> StringId {
+        debug_assert!((2..=SHORT_ASCII).contains(&usize::from(len)));
+        let data = JsStringData::ascii_short(bytes, len);
+        #[cfg(not(feature = "gc_zeal"))]
+        match self
+            .dynamic
+            .try_alloc_free_with_bytes(data, usize::from(len))
+        {
+            Ok(raw) => {
+                self.set_compound_bit(raw, false);
+                Self::id_from_raw(raw)
+            }
+            Err(data) => self.alloc_short_data_cold(data, len),
+        }
+        #[cfg(feature = "gc_zeal")]
+        self.alloc_short_data_cold(data, len)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_short_data_cold(&mut self, data: JsStringData, len: u8) -> StringId {
+        let has_fallback = self.unswept.is_some();
+        let unswept = &mut self.unswept;
+        let raw =
+            self.dynamic
+                .alloc_with_fallback(data, usize::from(len), has_fallback, |dynamic| {
+                    if let Some(sweep) = unswept.as_deref_mut() {
+                        dynamic.make_room(sweep, drop);
+                    }
+                });
+        self.set_compound_bit(raw, false);
+        if self.dynamic.has_grown() {
+            self.call_limit = 0;
+        }
+        Self::id_from_raw(raw)
+    }
+
     fn is_ascii_root(&self, id: StringId) -> bool {
         if !id.is_gc_managed() {
             return true;
