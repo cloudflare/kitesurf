@@ -10,6 +10,61 @@ use wind::host::{BufferViewSpec, RejectionOp};
 use super::*;
 
 impl V8Host {
+    pub(super) fn hook_call_date_locale(
+        &mut self,
+        vm: &mut Vm,
+        key: &str,
+        this: Value,
+        args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        let method: Function = super::super::locale::captured_date_locale_method(key)?
+            .dyn_into()
+            .ok()?;
+        let wind_ms = this.as_object().and_then(|id| {
+            (vm.heap.is_live(id) && vm.heap.kind_of(id) == wind::heap::ObjectKind::Date)
+                .then(|| f64::from_bits(vm.heap.header(id).payload))
+        });
+        let this_js = match wind_ms {
+            Some(ms) => match self.make_v8_date(vm, ms) {
+                Ok(date) => date,
+                Err(error) => return Some(Err(error)),
+            },
+            None => wind_to_v8(vm, &self.shared, this),
+        };
+        Some(self.apply(vm, &method, &this_js, args))
+    }
+
+    // Constructs a transient V8 Date from captured intrinsics so page replacements of
+    // Date or Reflect.construct cannot interfere with locale formatting.
+    fn make_v8_date(&self, vm: &mut Vm, ms: f64) -> Result<JsValue, JsError> {
+        let (ctor, reflect_construct) = {
+            let state = self.shared.borrow();
+            let ctor = state.v8_classes.ctor("Date").cloned();
+            let reflect_construct = state
+                .binary
+                .intrinsics
+                .as_ref()
+                .map(|intrinsics| intrinsics.reflect_construct.clone());
+            (ctor, reflect_construct)
+        };
+        let _arm = ArmV8Ran;
+        let _swap = enter_crossing(vm, &self.shared)?;
+        let created = match (ctor, reflect_construct) {
+            (Some(ctor), Some(reflect_construct)) => {
+                let ctor_args = glue::args1(&JsValue::from_f64(ms));
+                reflect_construct.call2(&JsValue::UNDEFINED, &ctor, &ctor_args)
+            }
+            _ => Ok(js_sys::Date::new(&JsValue::from_f64(ms)).into()),
+        };
+        match created {
+            Ok(date) => Ok(date),
+            Err(error) => {
+                drop(_swap);
+                Err(v8_error_to_wind(vm, &self.shared, &error))
+            }
+        }
+    }
+
     pub(super) fn hook_host_buffer_len(
         &mut self,
         _vm: &mut Vm,

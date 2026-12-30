@@ -635,10 +635,6 @@ pub(super) fn wind_to_v8_in(
         return JsValue::UNDEFINED;
     }
     let kind = vm.heap.header(id).kind;
-    if kind == wind::heap::ObjectKind::Date {
-        let ms = f64::from_bits(vm.heap.header(id).payload);
-        return js_sys::Date::new(&JsValue::from_f64(ms)).into();
-    }
     let bytes = matches!(
         kind,
         wind::heap::ObjectKind::ArrayBuffer | wind::heap::ObjectKind::TypedArray

@@ -424,6 +424,33 @@ mod tests {
     }
 
     #[test]
+    fn date_host_cycle_exports_graph_and_sweeps_host_handle() {
+        let mut heap = Heap::new();
+        let mut date_header = ObjHeader::new(ObjectKind::Date);
+        date_header.payload = 1234f64.to_bits();
+        let date = heap.alloc_object(SlabClass::Class2, date_header);
+        let mut host_header = ObjHeader::new(ObjectKind::Host);
+        host_header.payload = u64::from(77u32);
+        let host = heap.alloc_object(SlabClass::Class0, host_header);
+        assert!(heap.set_inline(date, 0, Value::from_object(host)));
+        let graph = export_gray_graph(&heap, &[date]);
+        assert_eq!(graph.pins.len(), 1);
+        assert_eq!(graph.pins[0].0, u64::from(date.raw()));
+        let date_scc = graph.pins[0].1;
+        assert!(graph.handles[date_scc].is_empty());
+        assert_eq!(graph.children[date_scc].len(), 1);
+        let host_scc = graph.children[date_scc][0];
+        assert_eq!(graph.handles[host_scc], vec![77]);
+        assert_eq!(graph.group[date_scc], graph.group[host_scc]);
+        let mut hooks = CycleHost::new(RecordingHooks::default());
+        let stats = heap.collect::<Vm>(&mut hooks);
+        assert!(!heap.is_live(date));
+        assert!(!heap.is_live(host));
+        assert_eq!(stats.objects_freed, 2);
+        assert_eq!(hooks.swept(), &[77]);
+    }
+
+    #[test]
     fn rooted_wind_object_is_not_exported_and_survives() {
         let mut heap = Heap::new();
         let mut scope = RootScope::new(&mut heap);

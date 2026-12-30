@@ -136,6 +136,65 @@ test("reading a kept cycle makes its component strong again", async ({ page }) =
   expect(after.ccDeadReads).toBe(0);
 });
 
+test("the collector weakens and restores a Wind Date<->V8 cycle", async ({ page }) => {
+  await setContent(page, PAGE);
+  await collectBoa(page);
+  const before = await bridge(page);
+  await page.evaluate((n: number) => {
+    const host = document.getElementById("host");
+    if (!host) throw new Error("#host is missing");
+    for (let i = 0; i < n; i++) {
+      const el = document.createElement("div");
+      const date = new Date(1000 + i);
+      Object.assign(el, { __date: date });
+      Object.assign(date, { owner: el });
+      host.appendChild(el);
+      host.removeChild(el);
+    }
+  }, CYCLES);
+  await kitesurf(page, "Kitesurf.boaForceCollect");
+  const after = await bridge(page);
+  expect(after.ccWeakened - before.ccWeakened).toBeGreaterThanOrEqual(CYCLES);
+  expect(after.ccWeakV8).toBeGreaterThanOrEqual(CYCLES);
+  await page.evaluate((n: number) => {
+    const kept: unknown = Reflect.get(window, "v8kept");
+    const host = document.getElementById("host");
+    if (!Array.isArray(kept) || !host) throw new Error("page fixture is missing");
+    for (let i = 0; i < n; i++) {
+      const el = document.createElement("div");
+      const date = new Date(5000 + i);
+      Object.assign(el, { __date: date });
+      Object.assign(date, { owner: el });
+      host.appendChild(el);
+      host.removeChild(el);
+      kept.push(el);
+    }
+  }, 20);
+  await collectBoa(page);
+  const beforeRead = await bridge(page);
+  expect(beforeRead.ccWeakV8).toBeGreaterThan(0);
+  const ok = await page.evaluate(() => {
+    const kept: unknown = Reflect.get(window, "v8kept");
+    if (!Array.isArray(kept)) return false;
+    return kept.every((el: unknown) => {
+      if (typeof el !== "object" || el === null) return false;
+      const date: unknown = Reflect.get(el, "__date");
+      if (typeof date !== "object" || date === null) return false;
+      if (Reflect.get(date, "owner") !== el) return false;
+      const setTime: unknown = Reflect.get(date, "setTime");
+      const getTime: unknown = Reflect.get(date, "getTime");
+      if (typeof setTime !== "function" || typeof getTime !== "function") return false;
+      Reflect.apply(setTime, date, [7777]);
+      return Reflect.apply(getTime, date, []) === 7777;
+    });
+  });
+  expect(ok).toBe(true);
+  const afterRead = await bridge(page);
+  expect(afterRead.ccRevoked).toBeGreaterThan(before.ccRevoked);
+  expect(afterRead.ccRevoked).toBeGreaterThan(beforeRead.ccRevoked);
+  expect(afterRead.ccDeadReads).toBe(0);
+});
+
 test("a replaced WeakRef.prototype.deref does not break the collector", async ({ page }) => {
   await setContent(page, PAGE);
   const before = await bridge(page);
