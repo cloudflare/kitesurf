@@ -291,3 +291,26 @@ test("a write to a shim-owned window getter still lands", async ({ page }) => {
     calls: 1,
   });
 });
+
+test("worker scope constructors are not globals on a window", async ({ page }) => {
+  await setContent(page, "<p>scope</p>");
+  expect(
+    await page.evaluate(() => ({
+      bare: [
+        typeof WorkerGlobalScope,
+        typeof DedicatedWorkerGlobalScope,
+        typeof SharedWorkerGlobalScope,
+        typeof ServiceWorkerGlobalScope,
+      ],
+      onWindow: [typeof window.WorkerGlobalScope, typeof window.DedicatedWorkerGlobalScope],
+      // Negative control: the page keeps its own window-scope globals.
+      worker: typeof Worker,
+      self: typeof self,
+    })),
+  ).toEqual({
+    bare: ["undefined", "undefined", "undefined", "undefined"],
+    onWindow: ["undefined", "undefined"],
+    worker: "function",
+    self: "object",
+  });
+});
