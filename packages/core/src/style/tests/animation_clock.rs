@@ -49,13 +49,25 @@ fn kinds(events: &[TransitionEvent]) -> Vec<&'static str> {
     events.iter().map(|e| e.kind).collect()
 }
 
-fn sleep_ms(ms: u64) {
-    std::thread::sleep(std::time::Duration::from_millis(ms));
+thread_local! {
+    static TEST_NOW_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+fn start_clock() {
+    TEST_NOW_MS.set(0.0);
+    crate::set_animation_clock(Some(0.0));
+}
+
+fn advance_ms(ms: u64) {
+    let now_ms = TEST_NOW_MS.get() + ms as f64;
+    TEST_NOW_MS.set(now_ms);
+    crate::set_animation_clock(Some(now_ms / 1000.0));
 }
 
 const DURATION_S: f64 = 1.0;
 
 fn transitioning_dom() -> (DomHandle, u32) {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 #t {
@@ -91,7 +103,7 @@ fn transition_interpolates_between_endpoints() {
     );
     assert!(dom.is_animating(), "the transition registered as animating");
 
-    sleep_ms(300);
+    advance_ms(300);
     dom.resolve_layout();
     let (r, g, b) = rgb(&computed(&dom, id, LonghandId::BackgroundColor));
     assert_eq!(g, 0, "green stays 0 across a red -> blue ramp");
@@ -100,7 +112,7 @@ fn transition_interpolates_between_endpoints() {
         "mid-flight sample must be between the endpoints, got rgb({r}, {g}, {b})"
     );
 
-    sleep_ms(300);
+    advance_ms(300);
     dom.resolve_layout();
     let (r2, _, b2) = rgb(&computed(&dom, id, LonghandId::BackgroundColor));
     assert!(
@@ -111,6 +123,7 @@ fn transition_interpolates_between_endpoints() {
 
 #[test]
 fn transition_all_starts_only_the_properties_that_changed() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 #t { color: rgb(9, 9, 9); margin-left: 0; opacity: 1; transition: all 5s linear; }
@@ -150,7 +163,7 @@ fn transition_settles_to_end_value_and_stops_animating() {
     assert!(dom.set_attribute(id, "style", "background-color: rgb(0, 0, 255)"));
     dom.resolve_layout();
 
-    sleep_ms(((DURATION_S * 1000.0) as u64) + 400);
+    advance_ms(((DURATION_S * 1000.0) as u64) + 400);
     dom.resolve_layout();
 
     assert_eq!(
@@ -186,14 +199,14 @@ fn transition_emits_run_start_end_in_order() {
     assert!(started.iter().all(|e| e.node_id == id));
     assert!(started.iter().all(|e| e.elapsed_time == 0.0));
 
-    sleep_ms(300);
+    advance_ms(300);
     dom.resolve_layout();
     assert!(
         drain_events(&dom).is_empty(),
         "no events while merely interpolating"
     );
 
-    sleep_ms(((DURATION_S * 1000.0) as u64) + 400);
+    advance_ms(((DURATION_S * 1000.0) as u64) + 400);
     dom.resolve_layout();
     let ended = drain_events(&dom);
     assert_eq!(kinds(&ended), vec!["transitionend"]);
@@ -212,7 +225,7 @@ fn retargeting_mid_flight_cancels_and_restarts() {
     dom.resolve_layout();
     drain_events(&dom);
 
-    sleep_ms(300);
+    advance_ms(300);
     assert!(dom.set_attribute(id, "style", "background-color: rgb(0, 255, 0)"));
     dom.resolve_layout();
 
@@ -223,10 +236,9 @@ fn retargeting_mid_flight_cancels_and_restarts() {
         "retarget must cancel the in-flight run before starting the new one"
     );
     let cancelled = &events[0];
-    assert!(
-        cancelled.elapsed_time > 0.0 && cancelled.elapsed_time < DURATION_S,
-        "transitioncancel carries the active time so far, got {}",
-        cancelled.elapsed_time
+    assert_eq!(
+        cancelled.elapsed_time, 0.3,
+        "transitioncancel carries the active time so far"
     );
 }
 
@@ -237,7 +249,7 @@ fn retargeting_after_the_end_reports_a_finish_not_a_cancel() {
     dom.resolve_layout();
     drain_events(&dom);
 
-    sleep_ms(((DURATION_S * 1000.0) as u64) + 200);
+    advance_ms(((DURATION_S * 1000.0) as u64) + 200);
     assert!(dom.set_attribute(id, "style", "background-color: rgb(0, 255, 0)"));
     dom.resolve_layout();
 
@@ -261,7 +273,7 @@ fn removing_the_element_cancels_its_transition() {
     drain_events(&dom);
     assert!(dom.is_animating());
 
-    sleep_ms(200);
+    advance_ms(200);
     assert!(dom.remove_node(id), "node removed");
     dom.resolve_layout();
 
@@ -274,6 +286,7 @@ fn removing_the_element_cancels_its_transition() {
 
 #[test]
 fn transition_events_mint_handle_for_internal_inner_html_descendant() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 #host > span {
@@ -379,6 +392,7 @@ fn opaque_node_of_a_reused_slot_resolves_to_its_current_id() {
 
 #[test]
 fn a_static_page_never_reports_animating() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><body><div id="t" style="background-color: rgb(255, 0, 0)">x</div></body></html>"##;
     let dom = DomHandle::new(html, "https://test.example/");
@@ -394,13 +408,14 @@ fn a_static_page_never_reports_animating() {
         "rgb(0, 0, 255)",
         "without a transition-property the write applies at once"
     );
-    sleep_ms(50);
+    advance_ms(50);
     assert!(!dom.is_animating());
     assert!(drain_events(&dom).is_empty());
 }
 
 #[test]
 fn animation_emits_start_and_end_events() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -416,7 +431,7 @@ fn animation_emits_start_and_end_events() {
     assert_eq!(started[0].kind, "animationstart");
     assert_eq!(started[0].animation_name, "fade");
 
-    sleep_ms(250);
+    advance_ms(250);
     dom.resolve_layout();
     let ended = drain_animation_events(&dom);
     assert_eq!(ended.len(), 1);
@@ -427,6 +442,7 @@ fn animation_emits_start_and_end_events() {
 
 #[test]
 fn paused_animation_cancels_after_its_nominal_end() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -437,7 +453,7 @@ fn paused_animation_cancels_after_its_nominal_end() {
     let id = dom.query_selector("#t").expect("query ok") as u32;
     drain_animation_events(&dom);
 
-    sleep_ms(20);
+    advance_ms(20);
     assert!(dom.set_attribute(
         id,
         "style",
@@ -446,17 +462,22 @@ fn paused_animation_cancels_after_its_nominal_end() {
     dom.resolve_layout();
     drain_animation_events(&dom);
 
-    sleep_ms(250);
+    advance_ms(250);
     assert!(dom.set_attribute(id, "style", "animation: none"));
     dom.resolve_layout();
     let events = drain_animation_events(&dom);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, "animationcancel");
-    assert!(events[0].elapsed_time > 0.0 && events[0].elapsed_time < 0.1);
+    assert!(
+        (events[0].elapsed_time - 0.02).abs() < 1e-9,
+        "a paused animation cancels at the elapsed time it held, got {}",
+        events[0].elapsed_time
+    );
 }
 
 #[test]
 fn removing_an_earlier_animation_does_not_restart_the_next_one() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -468,7 +489,7 @@ fn removing_an_earlier_animation_does_not_restart_the_next_one() {
     dom.resolve_layout();
     drain_animation_events(&dom);
 
-    sleep_ms(50);
+    advance_ms(50);
     dom.resolve_layout();
     let events = drain_animation_events(&dom);
     assert_eq!(
@@ -482,6 +503,7 @@ fn removing_an_earlier_animation_does_not_restart_the_next_one() {
 
 #[test]
 fn updating_an_animation_does_not_restart_the_same_name() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes pulse { from { opacity: 0 } to { opacity: 1 } }
@@ -495,7 +517,7 @@ fn updating_an_animation_does_not_restart_the_same_name() {
     assert!(dom.set_attribute(id, "style", "animation: 1s linear infinite paused pulse"));
     dom.resolve_layout();
     drain_animation_events(&dom);
-    sleep_ms(30);
+    advance_ms(30);
     assert!(dom.set_attribute(id, "style", "animation: 1s linear infinite running pulse"));
     dom.resolve_layout();
     assert!(drain_animation_events(&dom).is_empty());
@@ -515,6 +537,7 @@ fn updating_an_animation_does_not_restart_the_same_name() {
 
 #[test]
 fn animation_iterations_keep_the_same_run() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -531,7 +554,7 @@ fn animation_iterations_keep_the_same_run() {
         vec!["animationstart"],
     );
 
-    sleep_ms(300);
+    advance_ms(300);
     dom.resolve_layout();
     assert_eq!(
         drain_animation_events(&dom)
@@ -541,7 +564,7 @@ fn animation_iterations_keep_the_same_run() {
         vec!["animationiteration"],
     );
 
-    sleep_ms(300);
+    advance_ms(300);
     dom.resolve_layout();
     assert_eq!(
         drain_animation_events(&dom)
@@ -554,6 +577,7 @@ fn animation_iterations_keep_the_same_run() {
 
 #[test]
 fn infinite_animation_fires_one_iteration_event_per_sample() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -565,7 +589,7 @@ fn infinite_animation_fires_one_iteration_event_per_sample() {
     drain_animation_events(&dom);
 
     for expected_iteration in 1..=3u64 {
-        sleep_ms(10);
+        advance_ms(10);
         dom.resolve_layout();
         let events = drain_animation_events(&dom);
         assert_eq!(
@@ -584,6 +608,7 @@ fn infinite_animation_fires_one_iteration_event_per_sample() {
 
 #[test]
 fn unrequested_animation_events_are_not_collected() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -593,7 +618,7 @@ fn unrequested_animation_events_are_not_collected() {
     dom.resolve_layout();
     drain_animation_events(&dom);
 
-    sleep_ms(200);
+    advance_ms(200);
     dom.resolve_layout();
     assert!(
         drain_animation_events(&dom).is_empty(),
@@ -601,7 +626,7 @@ fn unrequested_animation_events_are_not_collected() {
     );
 
     dom.set_animation_events_requested(true);
-    sleep_ms(200);
+    advance_ms(200);
     dom.resolve_layout();
     let events = drain_animation_events(&dom);
     assert!(
@@ -617,7 +642,7 @@ fn unrequested_animation_events_are_not_collected() {
     );
 
     dom.set_animation_events_requested(false);
-    sleep_ms(200);
+    advance_ms(200);
     dom.resolve_layout();
     assert!(
         drain_animation_events(&dom).is_empty(),
@@ -625,7 +650,7 @@ fn unrequested_animation_events_are_not_collected() {
     );
 
     dom.set_animation_events_requested(true);
-    sleep_ms(200);
+    advance_ms(200);
     dom.resolve_layout();
     let events = drain_animation_events(&dom);
     assert!(
@@ -643,6 +668,7 @@ fn unrequested_animation_events_are_not_collected() {
 
 #[test]
 fn removing_the_first_of_two_animations_keeps_the_survivor_running() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -670,6 +696,7 @@ fn removing_the_first_of_two_animations_keeps_the_survivor_running() {
 
 #[test]
 fn inserting_an_animation_before_a_running_one_keeps_the_survivor_running() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -704,6 +731,7 @@ fn occurrence_ordinals_count_from_the_right() {
 
 #[test]
 fn simultaneous_animation_events_follow_composite_order() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -756,6 +784,7 @@ fn simultaneous_animation_events_follow_composite_order() {
 
 #[test]
 fn canceled_animation_sorts_before_live_start_on_the_same_owner() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -788,6 +817,7 @@ fn canceled_animation_sorts_before_live_start_on_the_same_owner() {
 
 #[test]
 fn a_moved_owner_cancels_by_its_current_tree_order() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -836,6 +866,7 @@ fn a_moved_owner_cancels_by_its_current_tree_order() {
 
 #[test]
 fn shadow_animation_events_follow_flat_tree_order() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><body><div id="host"></div></body></html>"##;
     let dom = DomHandle::new(html, "https://test.example/");
@@ -880,6 +911,7 @@ fn shadow_animation_events_follow_flat_tree_order() {
 
 #[test]
 fn reused_node_slot_does_not_keep_animation_identity() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -909,6 +941,7 @@ fn reused_node_slot_does_not_keep_animation_identity() {
 
 #[test]
 fn listener_registration_refreshes_cancellation_tree_order() {
+    start_clock();
     let html = r##"<!DOCTYPE html>
 <html><head><style>
 @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
@@ -956,6 +989,7 @@ fn listener_registration_refreshes_cancellation_tree_order() {
 
 #[test]
 fn renaming_an_animation_keeps_document_order_against_other_nodes() {
+    start_clock();
     let html = r#"<!DOCTYPE html>
 <html><head><style>
 @keyframes a { from { opacity: 0 } to { opacity: 1 } }
@@ -971,7 +1005,7 @@ fn renaming_an_animation_keeps_document_order_against_other_nodes() {
     let second = dom.query_selector("#second").unwrap() as u32;
     drain_animation_events(&dom);
 
-    sleep_ms(60);
+    advance_ms(60);
     assert!(dom.set_attribute(first, "style", "animation: 5s linear infinite c"));
     dom.resolve_layout();
 
@@ -1011,6 +1045,7 @@ fn animated_color(base_css: &str, appended: Option<&str>) -> String {
 
 #[test]
 fn appending_keyframes_updates_a_running_animation() {
+    start_clock();
     let anim = "#t{animation:anim 1s paused}";
     let green = "rgb(0, 128, 0)";
     let red = "rgb(255, 0, 0)";
