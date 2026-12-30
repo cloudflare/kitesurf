@@ -73,12 +73,15 @@ impl SandStyles {
             ..Self::empty()
         }
     }
-
     /// The driver's view of the pool and stored styles.
     pub fn document_styles(&self) -> &DocumentStyles {
         &self.styles
     }
 
+    /// The driver's parsed sheets.
+    pub(crate) fn sheets(&self) -> &SandSheets {
+        &self.sheets
+    }
     fn build_sheets(doc: &Document) -> SandSheets {
         let dom = SandDom::new(doc);
         let mut sheets = SandSheets::new();

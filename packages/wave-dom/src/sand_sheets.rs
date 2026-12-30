@@ -9,9 +9,10 @@
 use std::sync::Arc;
 
 use sand::cascade::rule_index::{Origin, RuleIndex, UrlResolver};
-use sand::conditional::eval_media_query_list;
+use sand::conditional::{changed_media_selectors_in, eval_media_query_list};
 use sand::dom::MediaEnv;
 use sand::limits::StyleLimits;
+use sand::syntax::{parse_stylesheet, Rule};
 use sand::NodeId as SandNodeId;
 
 use crate::NodeId;
@@ -49,6 +50,7 @@ struct SheetEntry {
     media: Option<String>,
     disabled: bool,
     css: Arc<str>,
+    rules: Vec<Rule>,
     base: Option<Url>,
     slot: Option<u16>,
     kept_rules: usize,
@@ -111,6 +113,7 @@ impl SandSheets {
         let order = self.order_for_insert(spec.tree, at);
         let key = self.next_key;
         self.next_key += 1;
+        let rules = parse_media_rules(&spec.css, &self.limits);
         self.entries.push(SheetEntry {
             key,
             owner: spec.owner,
@@ -119,6 +122,7 @@ impl SandSheets {
             media: spec.media.map(str::to_owned),
             disabled: spec.disabled,
             css: spec.css,
+            rules,
             base: spec.base.cloned(),
             slot: None,
             kept_rules: 0,
@@ -134,7 +138,9 @@ impl SandSheets {
             return false;
         };
         let joined: Arc<str> = Arc::from(format!("{}{css}", self.entries[idx].css));
+        let rules = parse_media_rules(&joined, &self.limits);
         self.entries[idx].css = joined;
+        self.entries[idx].rules = rules;
         let Some(slot) = self.entries[idx].slot else {
             return true;
         };
@@ -150,6 +156,7 @@ impl SandSheets {
             return false;
         };
         self.deactivate(idx);
+        self.entries[idx].rules = parse_media_rules(&css, &self.limits);
         self.entries[idx].css = css;
         self.activate(idx, env);
         self.note_change();
@@ -236,6 +243,38 @@ impl SandSheets {
         entries.into_iter().map(|entry| entry.css.as_ref())
     }
 
+    /// The selectors of the rules that a media change flips, or `None` if it needs a full restyle.
+    pub fn changed_media_selectors(
+        &self,
+        old: &dyn MediaEnv,
+        new: &dyn MediaEnv,
+    ) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if entry.disabled || entry.tree != SheetTree::Document {
+                continue;
+            }
+            let (was, is) = match entry.media.as_deref() {
+                Some(text) => (
+                    eval_media_query_list(text, &old, &self.limits),
+                    eval_media_query_list(text, &new, &self.limits),
+                ),
+                None => (true, true),
+            };
+            let flipped = changed_media_selectors_in(
+                &entry.rules,
+                &entry.css,
+                old,
+                new,
+                was,
+                is,
+                &self.limits,
+            )?;
+            out.extend(flipped);
+        }
+        Some(out)
+    }
+
     /// Re-evaluate media for a new viewport; reports whether any sheet's result changed.
     pub fn viewport_changed(&mut self, env: &dyn MediaEnv) -> bool {
         let mut flipped = false;
@@ -279,7 +318,6 @@ impl SandSheets {
     fn index_of(&self, key: SheetKey) -> Option<usize> {
         self.entries.iter().position(|entry| entry.key == key.0)
     }
-
     fn media_matches(&self, idx: usize, env: &dyn MediaEnv) -> bool {
         let entry = &self.entries[idx];
         !entry.disabled
@@ -384,6 +422,28 @@ impl SandSheets {
         }
         self.next_order = (self.entries.len() as u64 + 1) * ORDER_STEP;
     }
+}
+
+/// Parses a sheet's rules once for media flips; a flip never parses it again.
+fn parse_media_rules(css: &str, limits: &StyleLimits) -> Vec<Rule> {
+    #[cfg(test)]
+    SHEET_PARSES.with(|count| count.set(count.get() + 1));
+    parse_stylesheet(css, limits).rules
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHEET_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn sheet_parse_count() -> usize {
+    SHEET_PARSES.with(|count| count.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_sheet_parse_count() {
+    SHEET_PARSES.with(|count| count.set(0));
 }
 
 pub(crate) mod rule_change;

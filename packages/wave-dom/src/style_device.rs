@@ -167,6 +167,25 @@ pub(super) fn make_media_data(
     }
 }
 
+/// The Sand media environment that a Stylo device describes, for readers moved before it.
+pub(super) fn sand_media_env(device: &Device) -> sand::dom::DefaultMediaEnv {
+    let data = device.media_data();
+    let media_type = if data.media_type == MediaType::print() {
+        sand::dom::MediaType::Print
+    } else {
+        sand::dom::MediaType::Screen
+    };
+    sand::dom::DefaultMediaEnv {
+        width: data.viewport_size.width,
+        height: data.viewport_size.height,
+        dpr: data.device_pixel_ratio.0,
+        media_type,
+        dark: data.prefers_color_scheme == style::queries::values::PrefersColorScheme::Dark,
+        reduced_motion: data.prefers_reduced_motion
+            == style::queries::values::PrefersReducedMotion::Reduce,
+    }
+}
+
 pub(super) fn media_list_matches(
     list: &MediaList,
     device: &Device,

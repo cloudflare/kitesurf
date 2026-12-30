@@ -2,12 +2,16 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use selectors::matching::ElementSelectorFlags;
 use sand::cascade::DocumentStyles;
 use sand::computed::StyleId;
 use sand::conditional::{changed_media_selectors, eval_media_query_list};
 use sand::dom::{DefaultMediaEnv, MediaEnv, MediaType};
 use sand::limits::StyleLimits;
-use sand::selectors::{matches_selector_list, parse_selector_list, MatchContext, SelectorList};
+use sand::selectors::{
+    matches_selector_list, parse_selector_list, Combinator, CompiledSelector, MatchContext,
+    PseudoClass, SelectorList, SelectorOp,
+};
 use sand::NodeId as SandNodeId;
 
 use crate::sand_dom::SandDom;
@@ -117,6 +121,50 @@ pub fn recascade_styles(doc: &Document, styles: &DocumentStyles) -> Vec<NodeId> 
         .collect()
 }
 
+const STRUCTURAL_FLAGS: ElementSelectorFlags = ElementSelectorFlags::HAS_SLOW_SELECTOR
+    .union(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS)
+    .union(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH)
+    .union(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF)
+    .union(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR);
+
+/// The Stylo selector flags that matching these selectors leaves, for later DOM changes.
+fn add_stylo_flags(
+    selector: &CompiledSelector,
+    self_flags: &mut ElementSelectorFlags,
+    parent_flags: &mut ElementSelectorFlags,
+) {
+    for op in selector.ops.iter() {
+        match op {
+            SelectorOp::Pseudo(PseudoClass::Empty) => {
+                *self_flags |= ElementSelectorFlags::HAS_EMPTY_SELECTOR;
+            }
+            SelectorOp::Pseudo(
+                PseudoClass::FirstChild
+                | PseudoClass::LastChild
+                | PseudoClass::OnlyChild
+                | PseudoClass::FirstOfType
+                | PseudoClass::LastOfType
+                | PseudoClass::OnlyOfType
+                | PseudoClass::Nth(_),
+            ) => *parent_flags |= STRUCTURAL_FLAGS,
+            SelectorOp::Combinator(Combinator::NextSibling | Combinator::SubsequentSibling) => {
+                *parent_flags |= ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS;
+            }
+            SelectorOp::Is(list) => {
+                for branch in list.iter() {
+                    add_stylo_flags(branch, self_flags, parent_flags);
+                }
+            }
+            SelectorOp::Not(branches) => {
+                for branch in branches.iter() {
+                    add_stylo_flags(branch, self_flags, parent_flags);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn elements_matching(
     doc: &Document,
     styles: &DocumentStyles,
@@ -133,6 +181,13 @@ fn elements_matching(
     if parsed.is_empty() {
         return Vec::new();
     }
+    let mut self_flags = ElementSelectorFlags::empty();
+    let mut parent_flags = ElementSelectorFlags::empty();
+    for list in &parsed {
+        for selector in &list.selectors {
+            add_stylo_flags(selector, &mut self_flags, &mut parent_flags);
+        }
+    }
     let dom = SandDom::new(doc);
     let ctx = MatchContext {
         document_sheet: true,
@@ -143,6 +198,16 @@ fn elements_matching(
     while let Some(id) = stack.pop() {
         if styles.style_for(id.index() as usize) == StyleId::INITIAL {
             continue;
+        }
+        if let Some(element) = doc.element(id) {
+            element.or_selector_flags(self_flags);
+            if !parent_flags.is_empty() {
+                if let Some(parent) = doc.links(id).and_then(|links| links.parent) {
+                    if let Some(parent) = doc.element(parent) {
+                        parent.or_selector_flags(parent_flags);
+                    }
+                }
+            }
         }
         let sand_id = SandNodeId(id.index());
         let hit = parsed
@@ -156,17 +221,18 @@ fn elements_matching(
     out
 }
 
-pub fn restyle_for_media_change(
+/// The restyle plan for a media change whose flipped selectors are already known.
+pub fn plan_media_restyle(
     doc: &Document,
     styles: &DocumentStyles,
-    sheets: &[(&str, Option<&str>)],
+    selectors: Option<Vec<String>>,
     old: Env,
     new: Env,
 ) -> MediaRestyle {
-    let limits = StyleLimits::default();
-    let Some(selectors) = flipped_rules(sheets, old, new) else {
+    let Some(selectors) = selectors else {
         return MediaRestyle::All;
     };
+    let limits = StyleLimits::default();
     let mut elements = elements_matching(doc, styles, &selectors, &limits);
     let resized = old.viewport_width() != new.viewport_width()
         || old.viewport_height() != new.viewport_height();
@@ -188,6 +254,17 @@ pub fn restyle_for_media_change(
     } else {
         MediaRestyle::ViewportUnits(units)
     }
+}
+
+pub fn restyle_for_media_change(
+    doc: &Document,
+    styles: &DocumentStyles,
+    sheets: &[(&str, Option<&str>)],
+    old: Env,
+    new: Env,
+) -> MediaRestyle {
+    let selectors = flipped_rules(sheets, old, new);
+    plan_media_restyle(doc, styles, selectors, old, new)
 }
 
 #[cfg(test)]
