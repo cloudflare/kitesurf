@@ -47,10 +47,39 @@ fn leading_keyword_keeps_the_order_of_alternatives() {
     static IDENT: Syntax = Syntax::Ident { not: &[] };
     static KEYWORD_FIRST: Syntax = Syntax::OneOf(&[TABLE, IDENT]);
     static IDENT_FIRST: Syntax = Syntax::OneOf(&[IDENT, TABLE]);
+    static NESTED: Syntax = Syntax::OneOf(&[KEYWORD_FIRST, IDENT]);
+    static NESTED_IDENT_FIRST: Syntax = Syntax::OneOf(&[IDENT_FIRST, TABLE]);
     assert_eq!(leading_keyword(&KEYWORD_FIRST, "TOP"), Some("top"));
     assert_eq!(leading_keyword(&KEYWORD_FIRST, "other"), None);
     assert_eq!(leading_keyword(&KEYWORD_FIRST, "top top"), None);
     assert_eq!(leading_keyword(&IDENT_FIRST, "top"), None);
+    assert_eq!(leading_keyword(&NESTED, "TOP"), Some("top"));
+    assert_eq!(leading_keyword(&NESTED, "other"), None);
+    assert_eq!(leading_keyword(&NESTED_IDENT_FIRST, "top"), None);
+}
+
+#[test]
+fn any_order_spills_past_inline_slots() {
+    static FIVE: [Syntax; 5] = [
+        Syntax::Keywords(&["a"]),
+        Syntax::Keywords(&["b"]),
+        Syntax::Keywords(&["c"]),
+        Syntax::Keywords(&["d"]),
+        Syntax::Keywords(&["e"]),
+    ];
+    static ANY_FIVE: Syntax = Syntax::AnyOrder(&FIVE);
+    assert_eq!(
+        parse_value(&ANY_FIVE, "e c a"),
+        Some(ExtValue::List {
+            sep: Sep::Space,
+            items: vec![
+                ExtValue::Keyword("a"),
+                ExtValue::Keyword("c"),
+                ExtValue::Keyword("e"),
+            ]
+            .into_boxed_slice(),
+        })
+    );
 }
 
 #[test]
