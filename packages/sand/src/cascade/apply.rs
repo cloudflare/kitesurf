@@ -149,6 +149,8 @@ pub struct ResolveEnv<'a> {
     pub font_relative: bool,
     /// Ratios of the root element's font, filled once when the root is resolved.
     pub root_metrics: FontRelativeMetrics,
+    /// The body's color for the quirks-mode table keyword, when one is being resolved.
+    pub body_color: Option<ColorRef>,
 }
 
 /// Resolution inputs that travel together for one value.
@@ -5355,6 +5357,14 @@ fn apply_paint(
     use PropertyId::*;
     match prop {
         Color => {
+            if crate::ascii::eq_ci(v.trim_ascii(), "-moz-inherit-from-body") {
+                let Some(color) = env.body_color else {
+                    return false;
+                };
+                s.current_color = color;
+                s.color_settled = true;
+                return set_paint!(s, pool, color, color);
+            }
             let parent_color = s.parent_paint(pool).color;
             match parse::resolve_current_color(v, env.dark_mode, parent_color, ctx, limits, pool) {
                 Some(color) => {

@@ -252,10 +252,6 @@ const SVG_GEOMETRY_ATTRS: &[(&str, &[&str])] = &[
 const TABLE_CELL_PARTS: &[&str] = &[
     "tr", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup",
 ];
-const ALIGN_TAGS: &[&str] = &[
-    "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "td", "th", "thead", "tbody",
-    "tfoot", "col", "colgroup", "caption", "hr", "img", "input", "center",
-];
 const DIMENSION_TAGS: &[&str] = &[
     "table", "td", "th", "img", "iframe", "video", "hr", "col", "colgroup", "embed", "object",
     "marquee",
@@ -813,9 +809,6 @@ fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         }
     }
     let replaced = is_image_input(dom, node, tag) || REPLACED_TAGS.contains(&tag);
-    if !replaced && !ALIGN_TAGS.contains(&tag) {
-        return;
-    }
     let Some(raw) = dom.attr_value(node, "align") else {
         return;
     };
