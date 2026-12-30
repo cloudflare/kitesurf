@@ -1051,7 +1051,7 @@ impl Builder<'_> {
             let styles = self.doc.styles();
             let pool = &styles.pool;
             (
-                sand_markers::element_box_style(self.doc, node, el, pool, style_id),
+                sand_markers::element_box_style(self.doc, node, el, pool, style_id, None),
                 box_inputs::element_display(pool, style_id).1,
                 box_inputs::has_counters(pool, style_id),
                 box_inputs::content_visibility_auto(pool, style_id),

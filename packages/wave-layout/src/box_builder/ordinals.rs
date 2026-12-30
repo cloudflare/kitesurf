@@ -151,7 +151,7 @@ fn pseudo_is_item(doc: &Document, node: NodeId, pseudo: SandPseudo) -> bool {
         return false;
     };
     let styles = doc.styles();
-    let style = box_style(&styles.pool, probed.style);
+    let style = box_style(&styles.pool, probed.style, None);
     style.display != DisplayMode::None
         && !style.content_none()
         && (style.display == DisplayMode::ListItem || style.is_inline_list_item())

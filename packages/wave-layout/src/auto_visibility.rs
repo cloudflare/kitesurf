@@ -570,7 +570,7 @@ impl LayoutEngine {
             };
             let Some(style) = doc.style_id(node).map(|style_id| {
                 let styles = doc.styles();
-                let mut style = markers::element_box_style(doc, node, el, &styles.pool, style_id);
+                let mut style = markers::element_box_style(doc, node, el, &styles.pool, style_id, None);
                 if self.auto_skipped.contains(&node) {
                     style.skip_auto_contents();
                     if let Some(size) = self.auto_sizes.get(&node).copied() {
@@ -630,7 +630,7 @@ impl LayoutEngine {
                 let Some(new) = doc.style_id(node).map(|style_id| {
                     let styles = doc.styles();
                     let mut style =
-                        markers::element_box_style(doc, node, el, &styles.pool, style_id);
+                        markers::element_box_style(doc, node, el, &styles.pool, style_id, None);
                     if self.auto_skipped.contains(&node) {
                         style.skip_auto_contents();
                         if let Some(size) = self.auto_sizes.get(&node).copied() {

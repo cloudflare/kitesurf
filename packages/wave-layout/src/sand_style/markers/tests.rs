@@ -55,7 +55,7 @@ fn inline_and_box_style_match_stylo() {
         let expected = stylo_inline_check(&doc, el, &computed);
         let actual = computed_inline_check(&doc, el, &styles.pool, style);
         assert!(actual == expected, "{css} {body}");
-        let expected = crate::box_builder::element_box_style(&doc, node, el, &computed);
+        let expected = stylo_element_box_style(&doc, node, el, &computed);
         let actual = element_box_style(&doc, node, el, &styles.pool, style, None);
         let key = |s: &crate::style_extract::BoxStyle| {
             (

@@ -88,8 +88,8 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
     let style = {
         let styles = doc.styles();
         match doc.element(node) {
-            Some(el) => markers::element_box_style(doc, node, el, &styles.pool, sand_style),
-            None => crate::sand_style::box_style(&styles.pool, sand_style),
+            Some(el) => markers::element_box_style(doc, node, el, &styles.pool, sand_style, None),
+            None => crate::sand_style::box_style(&styles.pool, sand_style, None),
         }
     };
     if let Some(existing) = tree.style_id_for_computed(key) {
