@@ -362,6 +362,8 @@ impl RuleMeta {
     const USES_SCOPE: u8 = 1 << 3;
     const MAY_CALL: u8 = 1 << 4;
     const PARENT_DEPENDENT: u8 = 1 << 5;
+    /// The rule came from an `@appearance-base` block.
+    const APPEARANCE_BASE: u8 = 1 << 6;
 
     pub fn sheet_slot(&self) -> u16 {
         self.raw_decl_sheet
@@ -394,6 +396,10 @@ impl RuleMeta {
 
     pub fn reads_attr(&self) -> bool {
         self.flags & Self::READS_ATTR != 0
+    }
+
+    pub(crate) fn is_appearance_base(&self) -> bool {
+        self.flags & Self::APPEARANCE_BASE != 0
     }
 
     pub(crate) fn uses_scope(&self) -> bool {
@@ -2682,6 +2688,8 @@ struct RuleCtx<'a> {
     scope_id: Option<u32>,
     container_query: Option<u32>,
     owner: Option<NodeId>,
+    /// Inside an `@appearance-base` block, whose rules apply only to base-appearance trees.
+    appearance_base: bool,
 }
 
 impl<'a> RuleCtx<'a> {
@@ -2700,6 +2708,19 @@ impl<'a> RuleCtx<'a> {
             scope_id,
             container_query,
             owner,
+            appearance_base: false,
+        }
+    }
+
+    fn appearance_base(&self) -> Self {
+        Self {
+            origin: self.origin,
+            layer: self.layer,
+            parent: self.parent,
+            scope_id: self.scope_id,
+            container_query: self.container_query,
+            owner: self.owner,
+            appearance_base: true,
         }
     }
 }
@@ -3007,6 +3028,7 @@ fn keep_at_rule(name: &str, prelude: &str, media: &dyn MediaEnv, limits: &StyleL
         "font-face",
         "counter-style",
         "keyframes",
+        "appearance-base",
     ]
     .iter()
     .any(|kept| name.eq_ignore_ascii_case(kept))
@@ -3297,6 +3319,10 @@ impl Builder<'_, '_> {
         let prelude = trim_css(prelude.slice(src));
         if name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("supports") {
             return self.add_fast_children(nested, src, ctx, depth);
+        }
+        if name.eq_ignore_ascii_case("appearance-base") {
+            let child = ctx.appearance_base();
+            return self.add_fast_children(nested, src, &child, depth);
         }
         let limits = self.limits_here();
         if let Some(value) = parse_at_rule(name, prelude, block, src, &limits) {
@@ -3649,6 +3675,11 @@ impl Builder<'_, '_> {
             }
             "media" if eval_media_query_list(prelude, &self.media, &self.limits_here()) => {}
             "supports" if eval_supports_condition(prelude, &self.limits_here()) => {}
+            "appearance-base" => {
+                let child = ctx.appearance_base();
+                self.add_nested_rules(&at.nested_rules, src, decls, &child);
+                return;
+            }
             "page" | "font-face" | "counter-style" | "keyframes" if ctx.parent.is_none() => {
                 let limits = self.limits_here();
                 if let Some(value) = parse_at_rule(&name, prelude, at.block_span, src, &limits) {
@@ -4112,6 +4143,9 @@ impl Builder<'_, '_> {
             }
             if parent_dependent {
                 meta.flags |= RuleMeta::PARENT_DEPENDENT;
+            }
+            if ctx.appearance_base {
+                meta.flags |= RuleMeta::APPEARANCE_BASE;
             }
             let masks = &mut self.index.ancestor_masks;
             let filter = RuleFilter::new(ancestor_mask, requires_state, &meta, masks);
@@ -4926,6 +4960,7 @@ pub(crate) fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
 fn is_unconditional_universal(rule: &IndexedRule, meta: &RuleMeta, filter: &RuleFilter) -> bool {
     meta.scope_id().is_none()
         && meta.container_query_id().is_none()
+        && !meta.is_appearance_base()
         && filter.requires_state.is_empty()
         && rule.selector.ops.len() == 1
         && matches!(rule.selector.ops.first(), Some(SelectorOp::Universal))
