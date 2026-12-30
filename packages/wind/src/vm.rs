@@ -211,6 +211,7 @@ pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
 }
 
 /// Decodes the cold sub-opcode byte from an `Opcode::Ext` header.
+#[inline(always)]
 pub(crate) fn decode_extop(byte: u8) -> Option<ExtOp> {
     ExtOp::from_byte(byte)
 }

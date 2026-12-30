@@ -37,6 +37,7 @@ mod iteration;
 pub(super) use globals::{read_global, write_global};
 use iteration::{iterator_op, unpack_array_op, yield_op};
 mod fast;
+pub(super) use fast::{new_array_direct, new_const_array_fast};
 mod helpers;
 pub(super) use helpers::{await_value, holder_array_values, set_proto, template_object};
 
