@@ -6,15 +6,17 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::DefaultHost;
 use crate::Engine;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, TerminationReason};
+use crate::heap::SlabClass;
 use crate::value::{ChunkId, ObjectId};
 use crate::vm::FUEL_EXHAUSTED_MESSAGE;
 
-use super::super::{CTOR_FLAT_BIT, clear_ctor_cache, ctor_cache_slot};
+use super::super::{CTOR_FLAT_BIT, CTOR_KIND_ERROR, clear_ctor_cache, ctor_cache_slot};
 
 fn run(engine: &mut Engine, source: &str) -> String {
     engine
@@ -89,6 +91,51 @@ fn assert_not_flat(engine: &Engine, name: &str) {
         !has_flat_plan(engine, name),
         "{name} should not have a flat plan"
     );
+}
+
+fn cached_ctor_class(engine: &Engine, global_name: &str) -> Option<u8> {
+    let vm = &engine.realm().vm;
+    let id = global_id(engine, global_name)?;
+    let table = vm.constructor_shapes.ctor_cache.as_deref()?;
+    let entry = &table[ctor_cache_slot(id)];
+    let key = u64::from(id.raw()) | (u64::from(vm.chunks.evictions()) << 32);
+    if entry.callee_code != key || entry.gc_count != vm.heap.gc_count() {
+        return None;
+    }
+    let slot_class = (entry.shape_slot_class >> 32) as u32;
+    Some(((slot_class >> 24) & 0x7F) as u8)
+}
+
+fn define_in_free_slot(
+    engine: &mut Engine,
+    name: &str,
+    expr: &str,
+    used: &mut Vec<usize>,
+) -> usize {
+    run(engine, "globalThis.__keep = []; 0");
+    for _ in 0..128 {
+        run(
+            engine,
+            &format!("globalThis.{name} = ({expr}); globalThis.__keep.push(globalThis.{name}); 0"),
+        );
+        let id = global_id(engine, name).expect(name);
+        let slot = ctor_cache_slot(id);
+        if !used.contains(&slot) {
+            run(engine, "globalThis.__keep = null; 0");
+            used.push(slot);
+            return slot;
+        }
+    }
+    panic!("failed to allocate {name} in an unused ctor_cache slot");
+}
+
+fn object_inline_cap(engine: &mut Engine, expr: &str) -> u8 {
+    let id = engine
+        .eval_value(expr)
+        .expect(expr)
+        .as_object()
+        .expect("object");
+    engine.realm().vm.heap.header(id).inline_cap
 }
 
 fn warm_both(engine: &mut Engine, ref_name: &str, flat_name: &str, args: &str) {
@@ -1175,4 +1222,574 @@ fn flat_ctor_revalidates_after_clean_add_eviction() {
             .shapes
             .is_clean_add_proto(keep_proto.raw())
     );
+}
+
+#[test]
+fn outgrown_drops_only_growing_proto_and_keeps_same_class_and_unrelated() {
+    let mut engine = Engine::new().expect("engine");
+    let mut used = Vec::new();
+    define_in_free_slot(
+        &mut engine,
+        "Grow",
+        "function(a) { this.a = a; }",
+        &mut used,
+    );
+    define_in_free_slot(
+        &mut engine,
+        "Shared",
+        "function(a) { this.a = a; }",
+        &mut used,
+    );
+    define_in_free_slot(
+        &mut engine,
+        "Keep",
+        "function(a, b) { this.a = a; this.b = b; }",
+        &mut used,
+    );
+    define_in_free_slot(
+        &mut engine,
+        "Big",
+        concat!(
+            "function(a,b,c,d,e,f,g,h) { this.a=a; this.b=b; this.c=c; this.d=d; ",
+            "this.e=e; this.f=f; this.g=g; this.h=h; }",
+        ),
+        &mut used,
+    );
+    define_in_free_slot(
+        &mut engine,
+        "CustomErr",
+        "class extends Error {}",
+        &mut used,
+    );
+    run(
+        &mut engine,
+        r#"
+        Shared.prototype = Grow.prototype;
+        for (let i = 0; i < 16; i++) {
+            new Grow(i);
+            new Keep(i, i + 1);
+            new Big(i, i, i, i, i, i, i, i);
+        }
+        for (let i = 0; i < 4; i++) {
+            new Shared(i);
+            new CustomErr();
+        }
+        globalThis.early1 = new Grow(1);
+        globalThis.early2 = new Grow(2);
+        0
+        "#,
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Grow"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Shared"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Keep"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Big"),
+            Some(SlabClass::Class4 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "CustomErr"),
+            Some(CTOR_KIND_ERROR)
+        );
+    }
+    assert_flat(&engine, "Grow");
+    assert_flat(&engine, "Keep");
+    assert_flat(&engine, "Big");
+
+    run(
+        &mut engine,
+        r#"
+        (() => {
+            const b = new Big(1, 2, 3, 4, 5, 6, 7, 8);
+            b.i = 9;
+        })();
+        0
+        "#,
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Grow"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Shared"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Keep"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Big"),
+            Some(SlabClass::Class4 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "CustomErr"),
+            Some(CTOR_KIND_ERROR)
+        );
+    }
+    assert_flat(&engine, "Big");
+    assert_flat(&engine, "Keep");
+
+    run(
+        &mut engine,
+        r#"
+        (() => {
+            const e1 = new CustomErr();
+            e1.x = 1;
+            e1.y = 2;
+            e1.z = 3;
+            const e2 = new CustomErr();
+            e2.x = 4;
+            e2.y = 5;
+            e2.z = 6;
+        })();
+        0
+        "#,
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "CustomErr"),
+            Some(CTOR_KIND_ERROR)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Grow"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Shared"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Keep"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Big"),
+            Some(SlabClass::Class4 as u8)
+        );
+    }
+
+    run(
+        &mut engine,
+        "globalThis.early1.b = 2; globalThis.early1.c = 3; 0",
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(cached_ctor_class(&engine, "Grow"), None);
+        assert_eq!(cached_ctor_class(&engine, "Shared"), None);
+        assert_eq!(
+            cached_ctor_class(&engine, "Keep"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Big"),
+            Some(SlabClass::Class4 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "CustomErr"),
+            Some(CTOR_KIND_ERROR)
+        );
+    }
+    assert_flat(&engine, "Keep");
+
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"
+            globalThis.g2 = new Grow(10);
+            globalThis.s2 = new Shared(20);
+            globalThis.g2.a + ":" + globalThis.s2.a
+            "#,
+        ),
+        "10:20"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Grow"),
+            Some(SlabClass::Class2 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Shared"),
+            Some(SlabClass::Class2 as u8)
+        );
+        assert!(object_inline_cap(&mut engine, "globalThis.g2") >= 4);
+        assert!(object_inline_cap(&mut engine, "globalThis.s2") >= 4);
+    }
+    assert_flat(&engine, "Grow");
+
+    run(
+        &mut engine,
+        "globalThis.early2.b = 2; globalThis.early2.c = 3; 0",
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Grow"),
+            Some(SlabClass::Class2 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Shared"),
+            Some(SlabClass::Class2 as u8)
+        );
+    }
+
+    run(
+        &mut engine,
+        r#"
+        globalThis.g2.b = 2;
+        globalThis.g2.c = 3;
+        globalThis.g2.d = 4;
+        globalThis.g2.e = 5;
+        0
+        "#,
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(cached_ctor_class(&engine, "Grow"), None);
+        assert_eq!(cached_ctor_class(&engine, "Shared"), None);
+        assert_eq!(
+            cached_ctor_class(&engine, "Keep"),
+            Some(SlabClass::Class1 as u8)
+        );
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "globalThis.g3 = new Grow(30); globalThis.g3.a === 30",
+        ),
+        "true"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Grow"),
+            Some(SlabClass::Class3 as u8)
+        );
+        assert!(object_inline_cap(&mut engine, "globalThis.g3") >= 6);
+    }
+    assert_flat(&engine, "Grow");
+
+    run(
+        &mut engine,
+        r#"
+        globalThis.g3.b = 2;
+        globalThis.g3.c = 3;
+        globalThis.g3.d = 4;
+        globalThis.g3.e = 5;
+        globalThis.g3.f = 6;
+        globalThis.g3.g = 7;
+        0
+        "#,
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(cached_ctor_class(&engine, "Grow"), None);
+        assert_eq!(
+            cached_ctor_class(&engine, "Keep"),
+            Some(SlabClass::Class1 as u8)
+        );
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "globalThis.g4 = new Grow(40); globalThis.g4.a === 40",
+        ),
+        "true"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Grow"),
+            Some(SlabClass::Class4 as u8)
+        );
+        assert!(object_inline_cap(&mut engine, "globalThis.g4") >= 8);
+    }
+    assert_flat(&engine, "Grow");
+
+    run(
+        &mut engine,
+        r#"
+        globalThis.g4.b = 2;
+        globalThis.g4.c = 3;
+        globalThis.g4.d = 4;
+        globalThis.g4.e = 5;
+        globalThis.g4.f = 6;
+        globalThis.g4.g = 7;
+        globalThis.g4.h = 8;
+        globalThis.g4.i = 9;
+        0
+        "#,
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Grow"),
+            Some(SlabClass::Class4 as u8)
+        );
+    }
+    assert_flat(&engine, "Grow");
+}
+
+#[test]
+fn outgrown_drops_entry_after_gc_and_chunk_eviction_and_respects_flat_proto_validity() {
+    let mut engine = Engine::new().expect("engine");
+    let mut used = Vec::new();
+    define_in_free_slot(
+        &mut engine,
+        "GrowFlat",
+        "function(a, b) { this.a = a; this.b = b; }",
+        &mut used,
+    );
+    define_in_free_slot(
+        &mut engine,
+        "Other",
+        "function(a) { this.a = a; }",
+        &mut used,
+    );
+    let grow_slot = ctor_cache_slot(global_id(&engine, "GrowFlat").expect("GrowFlat"));
+    run(
+        &mut engine,
+        r#"
+        for (let i = 0; i < 16; i++) {
+            new GrowFlat(i, i + 1);
+            new Other(i);
+        }
+        0
+        "#,
+    );
+    assert_flat(&engine, "GrowFlat");
+    assert_flat(&engine, "Other");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "GrowFlat"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Other"),
+            Some(SlabClass::Class1 as u8)
+        );
+    }
+    collect_young(&mut engine);
+    collect_full(&mut engine);
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"
+            globalThis.g1 = new GrowFlat(1, 2);
+            globalThis.o1 = new Other(1);
+            globalThis.g1.a + ":" + globalThis.g1.b
+            "#,
+        ),
+        "1:2"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "GrowFlat"),
+            Some(SlabClass::Class1 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Other"),
+            Some(SlabClass::Class1 as u8)
+        );
+    }
+    assert_flat(&engine, "GrowFlat");
+    assert_flat(&engine, "Other");
+
+    run(&mut engine, "globalThis.g1.c = 3; 0");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(cached_ctor_class(&engine, "GrowFlat"), None);
+        assert_eq!(
+            cached_ctor_class(&engine, "Other"),
+            Some(SlabClass::Class1 as u8)
+        );
+    }
+
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"
+            globalThis.g2 = new GrowFlat(3, 4);
+            globalThis.g2.a + ":" + globalThis.g2.b
+            "#,
+        ),
+        "3:4"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "GrowFlat"),
+            Some(SlabClass::Class2 as u8)
+        );
+        assert!(object_inline_cap(&mut engine, "globalThis.g2") >= 4);
+    }
+    assert_flat(&engine, "GrowFlat");
+
+    let ev = engine.realm().vm.chunks.evictions();
+    engine.realm_mut().vm.chunks.note_eviction();
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"
+            globalThis.g3 = new GrowFlat(5, 6);
+            globalThis.o2 = new Other(2);
+            globalThis.g3.a + ":" + globalThis.g3.b
+            "#,
+        ),
+        "5:6"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "GrowFlat"),
+            Some(SlabClass::Class2 as u8)
+        );
+        assert_eq!(
+            cached_ctor_class(&engine, "Other"),
+            Some(SlabClass::Class1 as u8)
+        );
+        let vm = &engine.realm().vm;
+        let plans = vm
+            .constructor_shapes
+            .flat_ctors
+            .as_deref()
+            .expect("flat plans");
+        assert_eq!(plans[grow_slot].code_epoch, ev + 1);
+    }
+    assert_flat(&engine, "GrowFlat");
+
+    run(
+        &mut engine,
+        r#"
+        globalThis.g3.c = 3;
+        globalThis.g3.d = 4;
+        globalThis.g3.e = 5;
+        0
+        "#,
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(cached_ctor_class(&engine, "GrowFlat"), None);
+        assert_eq!(
+            cached_ctor_class(&engine, "Other"),
+            Some(SlabClass::Class1 as u8)
+        );
+    }
+
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"
+            globalThis.g4 = new GrowFlat(7, 8);
+            globalThis.g4.a + ":" + globalThis.g4.b
+            "#,
+        ),
+        "7:8"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "GrowFlat"),
+            Some(SlabClass::Class3 as u8)
+        );
+        assert!(object_inline_cap(&mut engine, "globalThis.g4") >= 6);
+        let vm = &engine.realm().vm;
+        let plans = vm
+            .constructor_shapes
+            .flat_ctors
+            .as_deref()
+            .expect("flat plans");
+        assert_eq!(plans[grow_slot].code_epoch, ev + 1);
+    }
+    assert_flat(&engine, "GrowFlat");
+
+    run(
+        &mut engine,
+        r#"
+        globalThis.hits = [];
+        Object.defineProperty(GrowFlat.prototype, "a", {
+            set(v) { globalThis.hits.push(v); },
+            configurable: true,
+        });
+        globalThis.g4.c = 3;
+        globalThis.g4.d = 4;
+        globalThis.g4.e = 5;
+        globalThis.g4.f = 6;
+        globalThis.g4.g = 7;
+        0
+        "#,
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"
+            globalThis.g5 = new GrowFlat(99, 100);
+            globalThis.hits.join(",") + "|" + Object.hasOwn(g5, "a") + "|" + g5.b
+            "#,
+        ),
+        "99|false|100"
+    );
+    assert_not_flat(&engine, "GrowFlat");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "GrowFlat"),
+            Some(SlabClass::Class4 as u8)
+        );
+        assert!(object_inline_cap(&mut engine, "globalThis.g5") >= 8);
+    }
+}
+
+#[test]
+fn outgrown_slot_collision_keeps_unrelated_ctor_entry() {
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        r#"
+        globalThis.Grow = function(a) { this.a = a; };
+        for (let i = 0; i < 16; i++) new Grow(i);
+        globalThis.g1 = new Grow(1);
+        0
+        "#,
+    );
+    let grow_slot = ctor_cache_slot(global_id(&engine, "Grow").expect("Grow"));
+    run(&mut engine, "globalThis.__colliders = []; 0");
+    let mut found = false;
+    for _ in 0..1024 {
+        run(
+            &mut engine,
+            "globalThis.Collider = function(a) { this.a = a; }; globalThis.__colliders.push(globalThis.Collider); 0",
+        );
+        let id = global_id(&engine, "Collider").expect("Collider");
+        if ctor_cache_slot(id) == grow_slot {
+            found = true;
+            break;
+        }
+    }
+    run(&mut engine, "globalThis.__colliders = null; 0");
+    assert!(found, "failed to find a colliding ctor_cache slot");
+    run(
+        &mut engine,
+        "for (let i = 0; i < 16; i++) new Collider(i); 0",
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Collider"),
+            Some(SlabClass::Class1 as u8)
+        );
+    }
+    run(&mut engine, "globalThis.g1.b = 2; globalThis.g1.c = 3; 0");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            cached_ctor_class(&engine, "Collider"),
+            Some(SlabClass::Class1 as u8)
+        );
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "globalThis.g2 = new Grow(11); globalThis.g2.a === 11",
+        ),
+        "true"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(object_inline_cap(&mut engine, "globalThis.g2") >= 4);
+    }
 }
