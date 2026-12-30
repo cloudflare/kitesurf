@@ -207,11 +207,22 @@ impl DictObject {
         }
     }
 
-    /// Creates an empty dictionary with fallible room for `count` properties.
+    /// Creates an empty dictionary with fallible room for `count` properties and its index.
+    /// Returns `Err(())` on capacity overflow or allocation failure instead of aborting.
     pub(crate) fn try_with_capacity(count: usize) -> Result<Self, ()> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count).map_err(|_| ())?;
+        let index = if count > DICT_SCAN_MAX {
+            CompactIndex::try_with_capacity(count, 0)?
+        } else {
+            CompactIndex::Empty
+        };
         Ok(Self {
-            entries: Vec::with_capacity(count),
-            ..Self::default()
+            entries,
+            index,
+            used: 0,
+            live: 0,
+            layout_epoch: 0,
         })
     }
 
@@ -775,5 +786,17 @@ mod tests {
         );
         assert_eq!(wide.len(), COMPACT_POS_MAX);
         assert_eq!(get_i32(&wide, COMPACT_POS_MAX as u32), Some(-1));
+    }
+
+    #[test]
+    fn try_with_capacity_handles_overflow_and_preallocates_index() {
+        assert!(DictObject::try_with_capacity(usize::MAX).is_err());
+        assert!(DictObject::try_with_capacity(isize::MAX as usize).is_err());
+        let small = DictObject::try_with_capacity(4).expect("small");
+        assert!(matches!(small.index, CompactIndex::Empty));
+        assert!(small.entries.capacity() >= 4);
+        let indexed = DictObject::try_with_capacity(128).expect("indexed");
+        assert!(matches!(indexed.index, CompactIndex::Compact(_)));
+        assert_bytes(128, &indexed);
     }
 }

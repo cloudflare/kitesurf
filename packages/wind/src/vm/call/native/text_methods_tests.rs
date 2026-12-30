@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::format;
+
 use crate::counters::{Event, total};
 use crate::{Engine, eval_fresh};
 
@@ -366,4 +368,81 @@ fn text_methods_respect_fuel_without_double_charging() {
         };
         assert_eq!(spend(short), spend(full), "{short}");
     }
+}
+
+fn check_repeat_case(
+    engine: &mut Engine,
+    setup: &str,
+    base: &str,
+    ascii_counts: &[u32],
+    non_ascii_counts: &[u32],
+) {
+    for count in [0u32, 1, 2, 5, 20] {
+        let expected = base.repeat(count as usize);
+        for looped in [false, true] {
+            let source = if looped {
+                format!("{setup} var r = ''; for (var i = 0; i < 8; i++) r = s.repeat({count}); r")
+            } else {
+                format!("{setup} s.repeat({count})")
+            };
+            let value = engine.eval_value(&source).expect("repeat");
+            let id = value.as_string().expect("string");
+            let text = engine.realm().vm.heap.strings.to_rust_string_lossy(id);
+            assert_eq!(text, expected, "{source}");
+            if ascii_counts.contains(&count) {
+                assert!(engine.realm().vm.heap.strings.is_ascii(id), "{source}");
+            }
+            if non_ascii_counts.contains(&count) {
+                assert!(!engine.realm().vm.heap.strings.is_ascii(id), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn repeat_preserves_ascii_invariant_on_sliced_strings() {
+    let mut engine = Engine::new().expect("engine");
+    let ascii = [0u32, 2, 5, 20];
+    check_repeat_case(
+        &mut engine,
+        r#"var s = "\u00e9abc".slice(1);"#,
+        "abc",
+        &ascii,
+        &[],
+    );
+    check_repeat_case(
+        &mut engine,
+        r#"var s = ("\u00e9" + "a".repeat(100)).slice(1, 20);"#,
+        &"a".repeat(19),
+        &[0, 1, 2, 5],
+        &[],
+    );
+    check_repeat_case(
+        &mut engine,
+        r#"var s = "\u0100abc".slice(1);"#,
+        "abc",
+        &ascii,
+        &[],
+    );
+    check_repeat_case(
+        &mut engine,
+        r#"var s = "\u0100abc".slice(1); s.indexOf("b");"#,
+        "abc",
+        &ascii,
+        &[],
+    );
+    check_repeat_case(
+        &mut engine,
+        r#"var s = "\u00e9a\u00e9".slice(1);"#,
+        "a\u{e9}",
+        &[],
+        &[1, 2, 5, 20],
+    );
+    check_repeat_case(
+        &mut engine,
+        r#"var s = "\u0100a\u0100".slice(1);"#,
+        "a\u{0100}",
+        &[],
+        &[1, 2, 5, 20],
+    );
 }

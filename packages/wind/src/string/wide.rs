@@ -50,7 +50,10 @@ fn chunk_is_latin1(chunk: &[u16]) -> bool {
     chunk.iter().fold(0u16, |acc, &unit| acc | unit) <= 0xFF
 }
 fn compact(len: usize, narrow_len: usize, wide_len: usize, num_blocks: usize) -> bool {
-    (narrow_len + wide_len * 2 + num_blocks * 4) * 4 <= len * 6
+    let bytes = (narrow_len as u64)
+        .saturating_add((wide_len as u64).saturating_mul(2))
+        .saturating_add((num_blocks as u64).saturating_mul(4));
+    bytes.saturating_mul(4) <= (len as u64).saturating_mul(6)
 }
 fn ascii_prefix_len(bytes: &[u8]) -> usize {
     let mut offset = 0usize;
@@ -601,7 +604,9 @@ impl<'a> WideSlice<'a> {
                 return Some(Some(candidate));
             }
             checks += 1;
-            if checks > 64 && checks * pat.len() > self.len() * 4 {
+            if checks > 64
+                && (checks as u64).saturating_mul(pat.len() as u64) > (self.len() as u64) * 4
+            {
                 return None;
             }
             if self.eq_latin1(candidate, pat) {
@@ -631,7 +636,9 @@ impl<'a> WideSlice<'a> {
                 return Some(Some(candidate));
             }
             checks += 1;
-            if checks > 64 && checks * pat.len() > self.len() * 4 {
+            if checks > 64
+                && (checks as u64).saturating_mul(pat.len() as u64) > (self.len() as u64) * 4
+            {
                 return None;
             }
             if self.eq_latin1(candidate, pat) {

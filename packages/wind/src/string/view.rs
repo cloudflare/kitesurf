@@ -424,8 +424,7 @@ impl StringArena {
         }
         let clamped = len.min(parent_len - start);
         let small = !matches!(data, JsStringData::Utf16 { .. })
-            && parent_len > 64
-            && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
+            && super::should_copy_small_slice(parent_len, clamped);
         if !small && !(start == 0 && clamped == parent_len) {
             let ascii = data.is_ascii();
             let wide = data.is_wide_flag();

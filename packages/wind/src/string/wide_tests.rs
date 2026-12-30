@@ -322,3 +322,11 @@ fn from_string_stream_matches_from_str_stream_at_block_boundaries() {
     over.push_str(&"a".repeat(12287));
     check(over);
 }
+
+#[test]
+fn wide_compact_predicate_avoids_32bit_overflow() {
+    let max = MAX_STRING_UNITS as usize;
+    let blocks = max.div_ceil(BLOCK_SIZE);
+    assert!(!compact(max, 0, max, blocks));
+    assert!(compact(max, max, 0, blocks));
+}

@@ -151,6 +151,7 @@ fn repeat(vm: &mut Vm, argc: u8, this: Value, first: Value) -> Value {
         let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
             return Value::EMPTY;
         };
+        let is_ascii = is_ascii || bytes.is_ascii();
         let mut buf = [0u8; SHORT_ASCII];
         fill_repeated(&mut buf[..total], bytes);
         let result = if is_ascii {
@@ -163,6 +164,7 @@ fn repeat(vm: &mut Vm, argc: u8, this: Value, first: Value) -> Value {
     let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
         return Value::EMPTY;
     };
+    let is_ascii = is_ascii || bytes.is_ascii();
     let mut out = Vec::new();
     if out.try_reserve_exact(total).is_err() {
         return Value::EMPTY;

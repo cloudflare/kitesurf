@@ -341,3 +341,75 @@ fn writes_refuse_characters_and_keep_other_indices() {
         ),
     ]);
 }
+
+#[test]
+fn store_characters_keeps_boxed_string_intact_when_allocation_fails() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script("var s = new String('ab'); s.extra = 7;")
+        .expect("setup");
+    let id = engine
+        .eval_value("s")
+        .expect("s")
+        .as_object()
+        .expect("object");
+    assert_eq!(
+        engine.realm().vm.heap.kind_of(id),
+        crate::heap::ObjectKind::BoxedString
+    );
+    let err =
+        super::store_characters_with(&mut engine.realm_mut().vm, id, |_| Err(())).expect_err("oom");
+    assert_eq!(err.kind, crate::error::ErrorKind::RangeError);
+    assert_eq!(
+        engine.realm().vm.heap.kind_of(id),
+        crate::heap::ObjectKind::BoxedString
+    );
+    assert_eq!(
+        engine
+            .eval_script("[s[0], s[1], s.length, s.extra].join('|')")
+            .expect("reads"),
+        "a|b|2|7"
+    );
+    assert_eq!(
+        engine
+            .eval_script("Object.keys(s).join(',')")
+            .expect("keys"),
+        "0,1,extra"
+    );
+    assert_eq!(
+        engine.realm().vm.heap.kind_of(id),
+        crate::heap::ObjectKind::Ordinary
+    );
+    assert_eq!(
+        engine
+            .eval_script("[s[0], s[1], s.length, s.extra].join('|')")
+            .expect("after"),
+        "a|b|2|7"
+    );
+}
+
+#[test]
+fn store_characters_keeps_boxed_string_intact_when_fuel_runs_out() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script("var s = new String('a'.repeat(5000));")
+        .expect("setup");
+    engine.realm_mut().vm.reset_fuel(10);
+    assert!(engine.eval_script("Object.keys(s)").is_err());
+    engine.realm_mut().vm.reset_fuel(u64::MAX);
+    let id = engine
+        .eval_value("s")
+        .expect("s")
+        .as_object()
+        .expect("object");
+    assert_eq!(
+        engine.realm().vm.heap.kind_of(id),
+        crate::heap::ObjectKind::BoxedString
+    );
+    assert_eq!(
+        engine
+            .eval_script("s[0] + '|' + Object.keys(s).length")
+            .expect("retry"),
+        "a|5000"
+    );
+}
