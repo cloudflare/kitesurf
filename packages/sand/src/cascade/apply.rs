@@ -45,8 +45,8 @@ use crate::computed::{
     FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK, FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC,
     FLAG_IN_RUBY, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_PAGE_LOOK, FLAG_RESOLVED, FLAG_WEBKIT_BOX,
     FLAG_PARENT_DEPENDENT_NON_INHERITED, FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT,
-    FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword,
-    set_font_size_keyword, FLAG_USES_VIEWPORT_UNITS,
+    FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword, set_font_size_keyword,
+    FLAG_USES_VIEWPORT_UNITS,
 };
 use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, Multiplier, SyntaxType};
 use crate::cssom::{PropertyRegistration, PropertyRegistry, PropertySyntax};

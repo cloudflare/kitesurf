@@ -726,7 +726,10 @@ fn marked_visit(
     let mut out = Vec::new();
     let visited = styles.restyle_marked(dom, &index, &marks, resolve, &env.config.limits, &mut out);
     let fresh = resolve_document(dom, &env.media, &env.fonts, &env.config, &sheets);
-    assert!(same_styles(dom, styles, &fresh), "incremental differs from fresh");
+    assert!(
+        same_styles(dom, styles, &fresh),
+        "incremental differs from fresh"
+    );
     visited
 }
 

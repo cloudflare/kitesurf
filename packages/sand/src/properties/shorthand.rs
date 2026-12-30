@@ -3663,12 +3663,7 @@ fn expand_text_decoration(
 fn is_collapse_keyword(tok: &str) -> bool {
     keyword_in(
         tok,
-        &[
-            "collapse",
-            "preserve",
-            "preserve-breaks",
-            "break-spaces",
-        ],
+        &["collapse", "preserve", "preserve-breaks", "break-spaces"],
     )
 }
 const WHITE_SPACE_LEGACY: [(&str, &str, &str); 6] = [

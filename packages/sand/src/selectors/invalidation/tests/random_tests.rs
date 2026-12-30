@@ -149,7 +149,11 @@ fn selector(rng: &mut Rng) -> String {
         0 => format!("{a}:has({})", relative(rng)),
         1 => format!("{a}:is({b}:has({}))", relative(rng)),
         2 => format!("{a}:not({b}:has({}))", relative(rng)),
-        3 => format!("{a}:has({}){}{b}", relative(rng), rng.pick(&[" ", " > ", " + ", " ~ "])),
+        3 => format!(
+            "{a}:has({}){}{b}",
+            relative(rng),
+            rng.pick(&[" ", " > ", " + ", " ~ "])
+        ),
         4 => format!("{a}:has({}):has({})", relative(rng), relative(rng)),
         5 => format!("{a}{}{b}", rng.pick(&[" ", " > ", " + ", " ~ "])),
         _ => format!("{a}:is({b})"),
@@ -195,7 +199,11 @@ fn compare(dom: &TestDom, left: &DocumentStyles, right: &DocumentStyles) -> Opti
                 .collect();
             return Some(format!("node {node:?} style differs {detail:?}"));
         }
-        for pseudo in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
+        for pseudo in [
+            PseudoElement::Before,
+            PseudoElement::After,
+            PseudoElement::Marker,
+        ] {
             let a = left.pseudo_style_for(index, pseudo);
             let b = right.pseudo_style_for(index, pseudo);
             let same = match (a, b) {
@@ -291,9 +299,8 @@ fn random_has_invalidation_marks_match_full_resolve() {
                 (vec![Change::Attr("data-x")], node)
             }
             3 => {
-                let parents: Vec<usize> = (1..=specs.len())
-                    .filter(|&p| specs[p - 1].alive)
-                    .collect();
+                let parents: Vec<usize> =
+                    (1..=specs.len()).filter(|&p| specs[p - 1].alive).collect();
                 let parent = *rng.pick(&parents);
                 specs.push(Spec {
                     tag: rng.pick(&["div", "span", "p"]),
@@ -318,7 +325,11 @@ fn random_has_invalidation_marks_match_full_resolve() {
                                 .any(|(j, s)| s.alive && s.parent == i + 1 && j != i)
                     })
                     .collect();
-                let leaf = if leaves.is_empty() { target } else { *rng.pick(&leaves) };
+                let leaf = if leaves.is_empty() {
+                    target
+                } else {
+                    *rng.pick(&leaves)
+                };
                 let parent = specs[leaf].parent;
                 specs[leaf].alive = false;
                 let (after, new_ids) = build_dom(&specs);
@@ -340,14 +351,7 @@ fn random_has_invalidation_marks_match_full_resolve() {
         }
         let mut restyled = Vec::new();
         let env = resolve_env(&media, &fonts);
-        styles.restyle_marked(
-            &dom,
-            &index,
-            &marks,
-            env,
-            &cfg.limits,
-            &mut restyled,
-        );
+        styles.restyle_marked(&dom, &index, &marks, env, &cfg.limits, &mut restyled);
         let fresh = resolve_document(&dom, &media, &fonts, &cfg, &sheets);
         if let Some(diff) = compare(&dom, &styles, &fresh) {
             panic!("seed {seed} changes {changes:?} node {change_node:?} css {css:?}: {diff}");

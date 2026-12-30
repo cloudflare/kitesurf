@@ -726,8 +726,8 @@ fn push_feature(features: &mut Vec<Feature>, feature: Feature) {
 
 fn dependency_feature(dependency: Dependency<'_>) -> Option<Feature> {
     match dependency {
-        Dependency::Class(name) => Some(Feature::Class((&name[..]).into())),
-        Dependency::Id(name) => Some(Feature::Id((&name[..]).into())),
+        Dependency::Class(name) => Some(Feature::Class(name.into())),
+        Dependency::Id(name) => Some(Feature::Id(name.into())),
         Dependency::Tag(name, _) => Some(Feature::Tag(name.into())),
         Dependency::Attr(attr) => Some(Feature::Attr(
             attr.name.as_str().to_ascii_lowercase().into(),

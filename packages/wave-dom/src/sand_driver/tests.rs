@@ -6,6 +6,7 @@ use super::*;
 use crate::{ElementState, NamespaceId, ShadowRootMode};
 use markup5ever::LocalName;
 use sand::dom::ElementState as SandState;
+use sand::properties::PropertyId;
 
 fn set_class(doc: &mut Document, node: WaveNodeId, name: &str) {
     doc.set_attr(
