@@ -113,6 +113,12 @@ pub(super) fn resolve_local_name(vm: &mut Vm, node: NodeId, value: Value) -> Loc
     LocalName::from(raw.as_str())
 }
 
+fn hidden_nonce(vm: &Vm, node: NodeId, name: &str) -> bool {
+    name.eq_ignore_ascii_case("nonce")
+        && super::helpers::is_connected(vm, node)
+        && crate::script_gate::nonce_attribute_hidden()
+}
+
 pub(super) fn element_get_attribute(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -138,7 +144,13 @@ pub(super) fn element_get_attribute(
         let text = s.page.doc.strings().get(val_id);
         Some(s.strings.js_for_wave_interned(vm, val_id.index(), text))
     });
-    Ok(found.unwrap_or(Value::NULL))
+    let Some(value) = found else {
+        return Ok(Value::NULL);
+    };
+    if hidden_nonce(vm, node, &raw) {
+        return Ok(str_value(vm, ""));
+    }
+    Ok(value)
 }
 
 pub(super) fn element_set_attribute(
@@ -223,6 +235,7 @@ pub(super) fn element_set_attribute(
         return Ok(Value::UNDEFINED);
     };
     bump_dom_epoch();
+    crate::script_gate::note_meta_attribute_change(node, &attr_name);
     if let Some(record_name) = record_name {
         ext_notify_attribute(node, &record_name, old.clone());
     }
@@ -365,6 +378,7 @@ pub(super) fn element_toggle_attribute(
                 s.page.set_attribute(node, local, &value);
             });
             ext_notify_attribute(node, &attr_name, None);
+            crate::script_gate::note_meta_attribute_change(node, &attr_name);
         } else {
             let old = with_state_mut(|s| {
                 let old = s
@@ -428,7 +442,11 @@ pub(super) fn element_get_attribute_node(
     match found {
         Some(attr) => {
             let name = attr.name;
-            let text = attr.value;
+            let text = if hidden_nonce(vm, node, &raw) {
+                String::new()
+            } else {
+                attr.value
+            };
             let name_v = str_value(vm, &name);
             let value_v = str_value(vm, &text);
             let local_v = str_value(vm, &name);
@@ -512,6 +530,11 @@ pub(super) fn element_get_attribute_node_ns(
     });
     let Some((name, local_name, ns_uri, prefix, value)) = found else {
         return Ok(Value::NULL);
+    };
+    let value = if ns_uri.is_none() && hidden_nonce(vm, node, &local_name) {
+        String::new()
+    } else {
+        value
     };
     let name_v = str_value(vm, &name);
     let local_v = str_value(vm, &local_name);
@@ -624,6 +647,7 @@ pub(super) fn element_set_attribute_ns(
         s.page.mark_mutated();
     });
     bump_dom_epoch();
+    crate::script_gate::note_meta_attribute_change(node, &local_part);
     let record_name = encode_mutation_attr_name(&local_part, ns_uri.as_deref());
     ext_notify_attribute(node, &record_name, old);
     if local_part.eq_ignore_ascii_case("id") || local_part.eq_ignore_ascii_case("name") {
@@ -645,7 +669,12 @@ pub(super) fn element_get_attribute_ns(
     let ns_id = ns_id_from_uri(ns_uri.as_deref());
     let found = with_state(|s| find_attr_ns_value(&s.page, node, ns_id, ns_uri.as_deref(), &local));
     match found {
-        Some(text) => Ok(str_value(vm, &text)),
+        Some(text) => {
+            if ns_uri.is_none() && hidden_nonce(vm, node, local.as_ref()) {
+                return Ok(str_value(vm, ""));
+            }
+            Ok(str_value(vm, &text))
+        }
         None => Ok(Value::NULL),
     }
 }

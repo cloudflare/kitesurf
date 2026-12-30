@@ -114,6 +114,19 @@ describe("buildDocumentGate", () => {
     expect(documentGate.evalAllowed).toBe(false);
   });
 
+  it("hides nonce attributes only for a header policy, not a meta policy", () => {
+    const header = buildDocumentGate({
+      documentUrl: PAGE,
+      sources: { csp: "script-src 'nonce-abc'", scan: scan() },
+    });
+    const meta = buildDocumentGate({
+      documentUrl: PAGE,
+      sources: { scan: scan({ metaCsp: ["script-src 'nonce-abc'"] }) },
+    });
+    expect(header.hideNonceAttribute).toBe(true);
+    expect(meta.hideNonceAttribute).toBe(false);
+  });
+
   it("records eval permission from script-src and marks disabled scripts", () => {
     const allowed = buildDocumentGate({
       documentUrl: PAGE,

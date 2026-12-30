@@ -4,11 +4,10 @@
 
 // Synchronous document-policy gate for page code without a URL.
 
-// `createHash` needs nodejs_compat: the engine does not load this runtime yet, so the
-// worker that loads it must be created with nodejs_compat.
-import { createHash } from "node:crypto";
 import type { DocumentGate } from "@kitesurf/jsrpc-types/page-script";
 import { textEncoder } from "./constants.ts";
+import { arrayPush, stringTrim } from "../../script-gate/src/intrinsics.ts";
+import { sha2Base64 } from "../../script-gate/src/sha2.ts";
 import {
   cspAllowsEval,
   cspAllowsInlineHandler,
@@ -26,7 +25,7 @@ export interface GateReply {
 
 export type DocumentGatePolicy = Pick<
   DocumentGate,
-  "documentUrl" | "policies" | "sandboxScripts" | "scriptExecutionDisabled"
+  "documentUrl" | "policies" | "sandboxScripts" | "scriptExecutionDisabled" | "hideNonceAttribute"
 >;
 
 function refusal(message: string): GateReply {
@@ -38,7 +37,7 @@ function inlineHashes(body: string, algorithms: readonly SriAlgorithm[]): string
     const bytes = textEncoder.encode(body);
     const out: string[] = [];
     for (const algorithm of algorithms) {
-      out.push(`${algorithm}-${createHash(algorithm).update(bytes).digest("base64")}`);
+      arrayPush(out, `${algorithm}-${sha2Base64(algorithm, bytes)}`);
     }
     return out;
   } catch {
@@ -54,6 +53,14 @@ function evalReply(policies: readonly CspPolicy[]): GateReply {
       `directive because 'unsafe-eval' is not an allowed source of script: ` +
       `${verdict.directive ?? ""}.`,
   );
+}
+
+export function appendPolicy(gate: DocumentGatePolicy | null, content: string): boolean {
+  if (gate === null) return false;
+  const text = stringTrim(content);
+  if (text.length === 0) return false;
+  arrayPush(gate.policies.enforced, text);
+  return true;
 }
 
 export function decideDocumentGate(

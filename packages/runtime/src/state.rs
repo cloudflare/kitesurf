@@ -950,6 +950,10 @@ pub struct WaveWindState {
     pub pending_style_hrefs: Vec<String>,
     /// Stylesheet link nodes already queued for load or already loaded.
     pub handled_style_nodes: FxHashSet<u32>,
+    /// Meta CSP nodes and the last content whose policy was appended to the gate.
+    pub applied_meta_policies: FxHashMap<u32, String>,
+    /// Nonces set through the `nonce` IDL property, which has no content attribute.
+    pub node_nonces: FxHashMap<u32, String>,
     /// Set when `document.open`/`document.close` replaces the document, so the host replays load.
     pub document_reopened: bool,
     /// Set when initial `load_page` deferred `DOMContentLoaded`/`load` for async `document.write`
@@ -1102,6 +1106,8 @@ impl WaveWindState {
             next_resource_load_id: 0,
             pending_style_hrefs: Vec::new(),
             handled_style_nodes: FxHashSet::default(),
+            applied_meta_policies: FxHashMap::default(),
+            node_nonces: FxHashMap::default(),
             document_reopened: false,
             deferred_dom_ready: false,
         }

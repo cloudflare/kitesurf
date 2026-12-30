@@ -677,6 +677,8 @@ fn purge_document_state(s: &mut WaveWindState) {
     s.text_drag_selection = None;
     s.scroll_x = 0.0;
     s.scroll_y = 0.0;
+    s.applied_meta_policies.clear();
+    s.node_nonces.clear();
 }
 
 pub(super) fn doc_element_from_point(
@@ -870,6 +872,7 @@ pub(super) fn doc_write_impl(
             s.pending_style_loads.clear();
             s.handled_style_nodes.clear();
         });
+        crate::script_gate::apply_initial_meta_policies();
         settle_document_stylesheets();
         bump_dom_epoch();
         let new_doc_val = current_doc_value(vm);
@@ -1144,6 +1147,7 @@ pub(super) fn doc_close(
                 s.pending_style_loads.clear();
                 s.handled_style_nodes.clear();
             });
+            crate::script_gate::apply_initial_meta_policies();
             settle_document_stylesheets();
             bump_dom_epoch();
         }

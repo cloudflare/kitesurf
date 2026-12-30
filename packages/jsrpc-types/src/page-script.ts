@@ -164,6 +164,7 @@ export interface DocumentGate {
   policies: { enforced: string[]; reportOnly: string[] };
   upgradeInsecureRequests: boolean; sandboxScripts: boolean;
   scriptExecutionDisabled: boolean; evalAllowed: boolean;
+  hideNonceAttribute: boolean;
   parserScripts: ParserScriptDecision[]; parserStyles: ParserStyleDecision[];
   importMaps: ImportMapDecision[]; resources: Map<string, ResourceDecision>;
 }
@@ -177,7 +178,8 @@ export type GateRequest =
   | { requestId: string; kind: "style-element" | "style-attribute"; body: string; nonce?: string | null; }
   | { requestId: string; kind: "handler"; body: string; name?: string; }
   | { requestId: string; kind: "javascript-url"; body: string; }
-  | { requestId: string; kind: "worker"; url: string; module: boolean };
+  | { requestId: string; kind: "worker"; url: string; module: boolean }
+  | { requestId: string; kind: "policy"; content: string };
 export type GateReply =
   | { requestId: string; allowed: true; body?: string; readable?: boolean;
       moduleType?: GateModuleType; reportOnly?: string; }

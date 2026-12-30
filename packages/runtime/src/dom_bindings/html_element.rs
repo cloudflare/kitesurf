@@ -182,6 +182,9 @@ pub(super) fn html_nonce_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if let Some(text) = with_state(|s| s.node_nonces.get(&node.raw()).cloned()) {
+        return Ok(str_value(vm, &text));
+    }
     if let Some(slot) = get_internal(vm, host, this, "__ks_nonce") {
         return Ok(slot);
     }
@@ -193,10 +196,13 @@ pub(super) fn html_nonce_set(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let _node = this_node(vm, this)?;
+    let node = this_node(vm, this)?;
     let text = str_of(vm, host, arg(args, 0));
     let val = str_value(vm, &text);
     set_internal(vm, host, this, "__ks_nonce", val);
+    with_state_mut(|s| {
+        s.node_nonces.insert(node.raw(), text);
+    });
     Ok(Value::UNDEFINED)
 }
 attr_string_getter!(html_access_key_get, "accesskey");

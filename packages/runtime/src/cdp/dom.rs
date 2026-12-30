@@ -1256,6 +1256,8 @@ pub(super) fn cdp_dom_set_attribute_value(
     if !page.set_attribute(node, LocalName::from(name), value) {
         return Err(CdpError::new(-32000, "Failed to set attribute"));
     }
+    drop(state);
+    crate::script_gate::note_meta_attribute_change(node, name);
     Ok(json_obj(Vec::new()))
 }
 

@@ -28,6 +28,28 @@ fn clear_gate_hook() {
     TEST_HOST_RAW.with(|cell| *cell.borrow_mut() = None);
 }
 
+fn set_policy_hook() -> Rc<std::cell::RefCell<Vec<String>>> {
+    let policies = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = Rc::clone(&policies);
+    set_gate_hook(move |req| {
+        if req.contains("\"op\":\"policy\"") {
+            seen.borrow_mut().push(req.to_owned());
+            return true;
+        }
+        if req.contains("\"kind\":\"eval\"")
+            || req.contains("\"kind\":\"function\"")
+            || req.contains("\"kind\":\"timer\"")
+        {
+            return seen
+                .borrow()
+                .iter()
+                .all(|policy| policy.contains("unsafe-eval"));
+        }
+        true
+    });
+    policies
+}
+
 fn engine_with(html: &str) -> WaveWindEngine {
     let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
     let metrics = engine.load_page("https://example.test/", html, &[], true, false);
@@ -167,6 +189,117 @@ fn eval_and_function_constructors_are_refused_and_allowed() {
         .expect("allowed");
     clear_gate_hook();
     assert_eq!(allowed, "2:3:4");
+}
+
+#[test]
+fn head_meta_attribute_changes_apply_their_policy() {
+    let policies = set_policy_hook();
+    let mut engine = engine_with(
+        "<!doctype html><html><head><meta id='m' http-equiv='Content-Security-Policy' content=\"script-src 'unsafe-eval'\"></head><body></body></html>",
+    );
+    assert_eq!(engine.eval_js("eval('1+1')").expect("allowed"), "2");
+    engine
+        .eval_js(
+            "(function(){document.getElementById('m').setAttribute('content',\"script-src 'none'\");return 'ok';})()",
+        )
+        .expect("change content");
+    let refused = engine.eval_js("eval('1+1')").expect_err("refused");
+    assert!(refused.contains("EvalError"), "{refused}");
+    policies.borrow_mut().clear();
+    let mut engine = engine_with(
+        "<!doctype html><html><head><meta id='m' content=\"script-src 'none'\"></head><body></body></html>",
+    );
+    assert_eq!(engine.eval_js("eval('1+1')").expect("no equiv yet"), "2");
+    engine
+        .eval_js(
+            "document.getElementById('m').setAttribute('http-equiv','Content-Security-Policy')",
+        )
+        .expect("set equiv");
+    let refused = engine
+        .eval_js("eval('1+1')")
+        .expect_err("refused after equiv");
+    clear_gate_hook();
+    assert!(refused.contains("EvalError"), "{refused}");
+}
+
+#[test]
+fn later_policy_without_unsafe_eval_refuses_eval_function_and_string_timers() {
+    let _policies = set_policy_hook();
+    let mut engine = engine_with("<!doctype html><html><head></head><body></body></html>");
+    assert_eq!(engine.eval_js("eval('1+1')").expect("eval before"), "2");
+    engine
+        .eval_js(
+            "(function(){var m=document.createElement('meta');m.setAttribute('http-equiv','Content-Security-Policy');m.setAttribute('content',\"script-src 'none'\");document.head.appendChild(m);return 'ok';})()",
+        )
+        .expect("meta insert");
+    let eval = engine.eval_js("eval('1+1')").expect_err("eval refused");
+    assert!(eval.contains("EvalError"), "{eval}");
+    let function = engine
+        .eval_js("(function(){return 1}).constructor('return 2')()")
+        .expect_err("function refused");
+    assert!(function.contains("EvalError"), "{function}");
+    let timer = engine
+        .eval_js("setTimeout('window.__later=1', 0)")
+        .expect("timer");
+    assert_eq!(timer, "0");
+    assert_eq!(
+        engine.eval_js("String(window.__later)").expect("read"),
+        "undefined"
+    );
+    clear_gate_hook();
+    let _policies = set_policy_hook();
+    let mut engine = engine_with("<!doctype html><html><head></head><body></body></html>");
+    engine
+        .eval_js(
+            "(function(){var m=document.createElement('meta');m.setAttribute('http-equiv','Content-Security-Policy');m.setAttribute('content',\"script-src 'unsafe-eval'\");document.head.appendChild(m);return 'ok';})()",
+        )
+        .expect("meta insert");
+    assert_eq!(engine.eval_js("eval('1+1')").expect("eval allowed"), "2");
+    assert_eq!(
+        engine
+            .eval_js("(function(){return 1}).constructor('return 2')()")
+            .expect("function allowed"),
+        "2"
+    );
+    let timer = engine
+        .eval_js("setTimeout('window.__later=1', 0)")
+        .expect("timer allowed");
+    assert_ne!(timer, "0");
+    assert_eq!(engine.eval_js("String(window.__later)").expect("read"), "1");
+    clear_gate_hook();
+}
+
+#[test]
+fn header_policy_hides_nonce_content_attribute() {
+    TEST_HOST_RAW.with(|cell| {
+        *cell.borrow_mut() = Some(Rc::new(|req: &str, _bin: &mut [u8]| {
+            if req.contains("\"op\":\"nonce_hidden\"") {
+                return Some("{\"ok\":true,\"hidden\":true}".to_owned());
+            }
+            Some("{\"ok\":true,\"allowed\":true}".to_owned())
+        }));
+    });
+    let mut engine = engine_with(
+        "<!doctype html><html><body><script id='s' nonce='abc'></script></body></html>",
+    );
+    let hidden = engine
+        .eval_js(
+            "(function(){var s=document.getElementById('s');return JSON.stringify([s.getAttribute('nonce'),s.nonce]);})()",
+        )
+        .expect("hidden");
+    clear_gate_hook();
+    assert_eq!(hidden, "[\"\",\"abc\"]");
+    set_gate_hook(|_| true);
+    let mut engine = engine_with(
+        "<!doctype html><html><body><script id='s' nonce='abc'></script></body></html>",
+    );
+    let shown = engine
+        .eval_js(
+            "(function(){var s=document.getElementById('s');return JSON.stringify([s.getAttribute('nonce'),s.nonce]);})()",
+        )
+        .expect("shown");
+    clear_gate_hook();
+    assert_eq!(shown, "[\"abc\",\"abc\"]");
 }
 
 #[test]
