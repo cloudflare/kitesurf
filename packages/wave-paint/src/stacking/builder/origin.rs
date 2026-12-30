@@ -128,7 +128,7 @@ pub(in crate::stacking) fn sticky_offset_for(
     id: Piece,
     scroll: &ScrollState,
 ) -> PhysicalPoint {
-    if view.facts(id).is_some_and(|f| f.is_sticky || f.is_anchored) {
+    if view.is_sticky(id) || view.is_anchored(id) {
         view.sticky_offset(id, scroll)
     } else {
         PhysicalPoint::default()

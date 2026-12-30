@@ -6,7 +6,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use wave_dom::NodeId;
 use wave_layout::child_index::branchless_partition_point;
-use wave_layout::view::{LayoutView, Piece, Rounded};
+use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded};
 use wave_layout::FragmentId;
 use crate::box_styles::BoxStyles;
 use super::stylo::{compute_reach_facts, vertical_reach, FACT_HAS_OUTLINE};
@@ -144,8 +144,11 @@ impl ChildIndex {
             cache,
             spans: Vec::new(),
         };
-        let root_y = view.border_box(root).map_or(0.0, |Rounded(b)| b.y);
-        let Some(first) = Frame::new(&mut walk, root, root_y, false) else {
+        let Some(facts) = view.facts(root) else {
+            return index;
+        };
+        let root_y = facts.border.y;
+        let Some(first) = Frame::new(&mut walk, root, facts, root_y, false) else {
             return index;
         };
         index.add_subtree(&mut walk, first);
@@ -161,12 +164,12 @@ impl ChildIndex {
         loop {
             let next = stack.last_mut().and_then(|top| {
                 let child = top.next?;
-                top.next = walk.view.next_sibling(child);
-                let y = top.y + walk.view.border_box(child).map_or(0.0, |Rounded(b)| b.y);
-                Some((child, y, top.transformed))
+                let facts = walk.view.facts(child)?;
+                top.next = facts.next_sibling;
+                Some((child, facts, top.y + facts.border.y, top.transformed))
             });
-            if let Some((child, y, transformed)) = next {
-                if let Some(frame) = Frame::new(walk, child, y, transformed) {
+            if let Some((child, facts, y, transformed)) = next {
+                if let Some(frame) = Frame::new(walk, child, facts, y, transformed) {
                     stack.push(frame);
                 }
                 continue;
@@ -235,11 +238,11 @@ impl PlanStyleCache {
                 continue;
             }
             let is_transformed = std::iter::successors(view.parent(piece), |&id| view.parent(id))
-                .any(|id| {
-                    view.facts(id)
-                        .is_some_and(|facts| facts.transform.is_some())
-                });
-            let Some(root) = Frame::new(&mut walk, piece, 0.0, is_transformed) else {
+                .any(|id| view.has_transform(id));
+            let Some(facts) = view.facts(piece) else {
+                continue;
+            };
+            let Some(root) = Frame::new(&mut walk, piece, facts, 0.0, is_transformed) else {
                 continue;
             };
             let band = index.add_subtree(&mut walk, root);
@@ -296,9 +299,8 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(walk: &mut Walk, id: Piece, y: f32, ancestor_transformed: bool) -> Option<Self> {
-        let facts = walk.view.facts(id)?;
-        let transformed = ancestor_transformed || facts.transform.is_some();
+    fn new(walk: &mut Walk, id: Piece, facts: PieceFacts, y: f32, ancestor: bool) -> Option<Self> {
+        let transformed = ancestor || facts.transform.is_some();
         let moving = transformed || facts.is_fixed_position || facts.is_sticky || facts.is_anchored;
         let style = reach_facts(walk, id);
         let reaches = style.is_some_and(|f| f & (FACT_REACHES_OUT | FACT_HAS_OUTLINE) != 0);
@@ -307,7 +309,7 @@ impl Frame {
         } else {
             Some(0.0)
         };
-        let Rounded(border) = walk.view.border_box(id)?;
+        let border = facts.border;
         let ink = walk.view.ink_overflow(id)?;
         let (dy, height) = if ink.width <= 0.0 || ink.height <= 0.0 {
             (0.0, border.height)

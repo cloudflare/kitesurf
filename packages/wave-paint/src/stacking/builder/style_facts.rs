@@ -136,10 +136,7 @@ impl<'a> PlanBuilder<'a> {
             return false;
         };
         if self.view.is_table_part(id)
-            || self
-                .view
-                .facts(id)
-                .is_some_and(|facts| facts.is_stacking_context)
+            || self.view.is_stacking_context(id)
             || el.replaced().is_some()
         {
             return false;

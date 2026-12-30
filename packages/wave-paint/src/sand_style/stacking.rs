@@ -185,7 +185,7 @@ pub fn push_effect_scope<S: PaintSink>(
     let node = view.node(piece);
     let foreign_anchor = node_override.is_some() && node != node_override;
     let has_transform =
-        border_rect_override.is_none() && !foreign_anchor && view.transform(piece).is_some();
+        border_rect_override.is_none() && !foreign_anchor && view.has_transform(piece);
     if !style_has_effects(pool, style, has_transform) {
         return Some(ActiveEffectGuard::default());
     }

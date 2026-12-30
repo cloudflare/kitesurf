@@ -395,7 +395,7 @@ fn begin_effect_scope<S: PaintSink>(
     let doc = styles.doc;
     let foreign_anchor = node_override.is_some() && node != node_override;
     let has_transform =
-        border_rect_override.is_none() && !foreign_anchor && view.transform(piece).is_some();
+        border_rect_override.is_none() && !foreign_anchor && view.has_transform(piece);
     let push = |cv: &style::properties::ComputedValues| {
         if !style_has_effects(cv, has_transform) {
             return Some(effects_replaced::ActiveEffectGuard::default());

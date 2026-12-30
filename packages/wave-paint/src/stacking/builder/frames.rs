@@ -41,9 +41,9 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn build_base_frames(&mut self, child_id: Piece, scratch: &mut PlanScratch) -> FrameHead {
-        if self.view.border_box(child_id).is_none() {
+        let Some(facts) = self.view.facts(child_id) else {
             return None;
-        }
+        };
         let mut head = None;
         if let Some(parent_id) = self.view.parent(child_id) {
             head = scratch.state.base_head(parent_id).flatten();
@@ -60,7 +60,7 @@ impl<'a> PlanBuilder<'a> {
                     .push_frame(FrameSpec::LegacyClip(child_id), head),
             );
         }
-        if self.view.is_stacking_context(child_id) {
+        if facts.is_stacking_context {
             head = Some(scratch.state.push_frame(FrameSpec::Effect(child_id), head));
         }
         scratch.state.set_base_head(child_id, head);
@@ -73,17 +73,17 @@ impl<'a> PlanBuilder<'a> {
         mut head: Option<u32>,
         scratch: &mut PlanScratch,
     ) -> Option<u32> {
-        if self.styles.is_none() || self.view.border_box(child_id).is_none() {
+        let Some(facts) = self.styles.and_then(|_| self.view.facts(child_id)) else {
             return head;
-        }
-        if let Some(node) = self.view.node(child_id) {
+        };
+        if let Some(node) = facts.node {
             if self.parent_head_carries_dom_effects(node, child_id, scratch) {
                 return head;
             }
         }
         // A pseudo-element's box is a child of its element, whose own effects reach it even
         // when its containing block, and so its parent fragment, is further out.
-        let nearest = match self.view.node(child_id) {
+        let nearest = match facts.node {
             Some(node) => self.nearest_dom_scope_ancestor(node, scratch),
             None => self
                 .pseudo_origin_for(child_id, &mut scratch.state)
