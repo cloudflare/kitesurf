@@ -3691,3 +3691,126 @@ fn short_paths_are_used_for_short_paragraphs() {
     let _ = doc_snapshot(&format!("<!doctype html><body>{body}</body>"));
     assert!(FAST_PLAN_HITS.with(|c| c.get()) >= 8 && BIDI_SKIP_HITS.with(|c| c.get()) >= 8);
 }
+#[test]
+fn kerning_across_spaces_matches_expected_widths() {
+    let bytes = real_font_bytes("Arimo.ttf");
+    let mut fonts = wave_text::fonts::FontRegistry::new();
+    fonts
+        .register_font_bytes(bytes, Some("Arimo"), Vec::new())
+        .expect("font");
+    let cases = [
+        ("A V", 24.90625),
+        ("T A", 23.71875),
+        ("L T", 22.234375),
+        ("Y a", 23.734375),
+        ("To A Very Tall AVATAR", 157.703125),
+        ("ALPHA BETA GAMMA DELTA", 213.40625),
+        ("A ", 14.234375),
+        (" A", 14.234375),
+    ];
+    for (value, expected) in cases {
+        for per_word in [false, true] {
+            let style = BoxStyle {
+                font_size: 16.0,
+                line_height: Some(20.0),
+                font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Arimo"))].into(),
+                white_space: WhiteSpaceMode::Pre,
+                ..BoxStyle::default()
+            };
+            let mut tree = BoxTree::new();
+            let root_id = root(&mut tree, style.clone());
+            if per_word {
+                for (index, word) in value.split(' ').enumerate() {
+                    if index > 0 {
+                        text(&mut tree, root_id, " ", style.clone());
+                    }
+                    aligned_text(&mut tree, root_id, word, style.clone());
+                }
+            } else {
+                text(&mut tree, root_id, value, style);
+            }
+            let mut tx = TextContext::new();
+            tx.fonts = fonts.clone();
+            let (frags, id) =
+                run_with_text(&tree, root_id, 1.0e7, &mut ExclusionSpace::new(), &mut tx);
+            let width: f32 = lines(&frags, id).first().map_or(0.0, |line| {
+                frags
+                    .line_items(line)
+                    .iter()
+                    .filter_map(|item| match item {
+                        LineItem::TextRun { width, .. } => Some(*width),
+                        _ => None,
+                    })
+                    .sum()
+            });
+            assert!(
+                (width - expected).abs() < 0.02,
+                "{value} per_word={per_word}: {width} != {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn kerning_across_spaces_is_gated_by_face_and_kerning() {
+    for (name, kerns) in [("Arimo.ttf", true), ("NotoSans.ttf", false)] {
+        let mut fonts = wave_text::fonts::FontRegistry::new();
+        fonts
+            .register_font_bytes(real_font_bytes(name), Some("Test"), Vec::new())
+            .expect("font");
+        for kerning in [true, false] {
+            let mut style = BoxStyle {
+                font_size: 16.0,
+                font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Test"))].into(),
+                white_space: WhiteSpaceMode::Pre,
+                ..BoxStyle::default()
+            };
+            style.set_font_kerning(kerning);
+            let width = |value: &str, per_word: bool| {
+                let mut tree = BoxTree::new();
+                let root_id = root(&mut tree, style.clone());
+                if per_word {
+                    for (index, word) in value.split(' ').enumerate() {
+                        if index > 0 {
+                            text(&mut tree, root_id, " ", style.clone());
+                        }
+                        aligned_text(&mut tree, root_id, word, style.clone());
+                    }
+                } else {
+                    text(&mut tree, root_id, value, style.clone());
+                }
+                let mut tx = TextContext::new();
+                tx.fonts = fonts.clone();
+                let (frags, id) =
+                    run_with_text(&tree, root_id, 1.0e7, &mut ExclusionSpace::new(), &mut tx);
+                lines(&frags, id).first().map_or(0.0, |line| {
+                    frags
+                        .line_items(line)
+                        .iter()
+                        .filter_map(|item| match item {
+                            LineItem::TextRun { width, .. } => Some(*width),
+                            _ => None,
+                        })
+                        .sum()
+                })
+            };
+            let (whole, split) = (width("A V", false), width("A V", true));
+            assert!(
+                (whole - split).abs() < 0.02,
+                "{name} kerning={kerning}: {whole} != {split}"
+            );
+            let parts = width("A", false) + width(" ", false) + width("V", false);
+            if kerns && kerning {
+                assert!(
+                    whole < parts - 0.01,
+                    "{name}: expected kerning across space"
+                );
+            } else {
+                assert!(
+                    (whole - parts).abs() < 0.02,
+                    "{name} kerning={kerning}: {whole} != {parts}"
+                );
+            }
+        }
+    }
+}

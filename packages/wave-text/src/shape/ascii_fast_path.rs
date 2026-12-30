@@ -1,6 +1,6 @@
 //! Pure ASCII horizontal run fast path and pair kerning probe.
 
-use crate::ascii_shape::{AsciiKey, AsciiTable, PAIR_NEW, PAIR_SLOW};
+use crate::ascii_shape::{ASCII_MAX, ASCII_MIN, AsciiKey, AsciiTable, PAIR_NEW, PAIR_SLOW};
 use harfrust::{Buffer, Font, ShapePlan};
 use rustc_hash::FxHashMap;
 
@@ -16,16 +16,12 @@ use super::{
 
 impl Shaper {
     #[inline]
-    fn ascii_eligible(params: &ShapeRunParams<'_>, features: &ShapeFeatures) -> bool {
-        if params.is_rtl
-            || params.is_vertical
-            || !params.options.kerning
-            || !features_are_default(features)
-            || !has_font_data(params)
-        {
-            return false;
-        }
-        ascii_printable(params.text.as_bytes())
+    fn ascii_face_eligible(params: &ShapeRunParams<'_>, features: &ShapeFeatures) -> bool {
+        !params.is_rtl
+            && !params.is_vertical
+            && params.options.kerning
+            && features_are_default(features)
+            && has_font_data(params)
     }
 
     #[inline]
@@ -83,11 +79,23 @@ impl Shaper {
         params: &ShapeRunParams<'_>,
         features: &ShapeFeatures,
     ) -> Option<(usize, u16)> {
+        if !ascii_printable(params.text.as_bytes()) {
+            return None;
+        }
+        self.ascii_face_prepare(params, features)
+    }
+
+    #[inline]
+    fn ascii_face_prepare(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+    ) -> Option<(usize, u16)> {
         #[cfg(test)]
         if self.ascii_disabled {
             return None;
         }
-        if !Self::ascii_eligible(params, features) {
+        if !Self::ascii_face_eligible(params, features) {
             return None;
         }
         if let Some(hot) = self.ascii_last {
@@ -263,6 +271,49 @@ impl Shaper {
         )?;
         *ascii_hits = ascii_hits.saturating_add(1);
         Some(measured)
+    }
+
+    /// Whether the face's ASCII table kerns any letter against a space, one load per piece.
+    #[inline]
+    pub fn kerns_across_space(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+    ) -> bool {
+        let Some((slot, _)) = self.ascii_face_prepare(&params, features) else {
+            return false;
+        };
+        self.ascii_tables.get(slot).is_some_and(|slot| {
+            slot.table
+                .as_ref()
+                .is_some_and(AsciiTable::kerns_across_space)
+        })
+    }
+
+    /// Kerning delta in px for one ASCII pair, read from the face's pair table.
+    pub fn space_pair_advance(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        first: u8,
+        second: u8,
+    ) -> Option<f32> {
+        if !(ASCII_MIN..=ASCII_MAX).contains(&first) || !(ASCII_MIN..=ASCII_MAX).contains(&second) {
+            return None;
+        }
+        let (slot, units_per_em) = self.ascii_face_prepare(&params, features)?;
+        let delta = {
+            let table = self.ascii_tables.get(slot)?.table.as_ref()?;
+            table.pair(first, second)
+        };
+        if delta == 0 || delta == PAIR_NEW || delta == PAIR_SLOW {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.space_pair_lookups = self.space_pair_lookups.saturating_add(1);
+        }
+        Some(f32::from(delta) * params.font_size_px / f32::from(units_per_em))
     }
 }
 

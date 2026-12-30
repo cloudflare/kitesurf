@@ -128,6 +128,8 @@ pub struct Shaper {
     ascii_disabled: bool,
     #[cfg(test)]
     ascii_slow_lookups: u64,
+    #[cfg(test)]
+    space_pair_lookups: u64,
     ascii_hits: u64,
     context_text: String,
     context_runs: u64,
@@ -173,6 +175,8 @@ impl Shaper {
             ascii_disabled: false,
             #[cfg(test)]
             ascii_slow_lookups: 0,
+            #[cfg(test)]
+            space_pair_lookups: 0,
             ascii_hits: 0,
             context_text: String::new(),
             context_runs: 0,

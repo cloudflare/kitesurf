@@ -40,6 +40,8 @@ pub(crate) struct AsciiTable {
     slow: [u64; 2],
     kern: Option<Box<[i16]>>,
     kern_ready: bool,
+    /// Whether any ASCII letter kerns against a space, learned when the table is studied.
+    kerns_across_space: bool,
 }
 
 impl AsciiTable {
@@ -64,6 +66,7 @@ impl AsciiTable {
             slow: [0u64; 2],
             kern: None,
             kern_ready: false,
+            kerns_across_space: false,
         };
         let mut ops = MAX_STUDY_OPS;
         study_ascii(bytes, face_index, varied, &mut table, &mut ops)?;
@@ -255,6 +258,17 @@ impl AsciiTable {
             }
         }
         self.kern_ready = true;
+        self.kerns_across_space = self.kern.as_deref().is_some_and(|kern| {
+            let delta = |value: i16| value != 0 && value != PAIR_SLOW;
+            (b'A'..=b'Z').chain(b'a'..=b'z').any(|letter| {
+                delta(kern[pair_index(letter, b' ')]) || delta(kern[pair_index(b' ', letter)])
+            })
+        });
+    }
+
+    #[inline]
+    pub(crate) fn kerns_across_space(&self) -> bool {
+        self.kerns_across_space
     }
 
     #[cfg(test)]

@@ -39,7 +39,8 @@ use wave_text::bidi_segment::{
 use wave_text::font_choice::FontChoices;
 use wave_text::fonts::FontId;
 use wave_text::shape::{
-    ShapeContext, ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions, ShapeRunParams,
+    ShapeContext, ShapeFeatures, ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions,
+    ShapeRunParams,
 };
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -117,7 +118,9 @@ pub(super) fn shape_items(
                 let next = if boundary_break {
                     None
                 } else {
-                    joinable_text(boxes, s, ri)
+                    joinable_text(boxes, s, ri, || {
+                        item_kerns_across_space(shaper, fonts, choices, style, s, text, language)
+                    })
                 };
                 let next = next.map(|next| {
                     let language = find_language(doc, next.node_id, &lang, &mut s.language_cache);
@@ -303,15 +306,22 @@ pub(super) fn breaking_text(item: Option<&Raw>) -> Option<RawText> {
 }
 /// The next text item if this one may shape across to it: CSS Text allows that over box edges
 /// with no margin, border or padding. White space on either side rules it out before any scan.
-fn joinable_text(boxes: &BoxTree, s: &InlineScratch, ri: usize) -> Option<RawText> {
+fn joinable_text(
+    boxes: &BoxTree,
+    s: &InlineScratch,
+    ri: usize,
+    space_kerning: impl FnOnce() -> bool,
+) -> Option<RawText> {
     let Raw::Text(own) = s.raw[ri] else {
         return None;
     };
     let end = own.start as usize + own.len as usize;
     let (left, right) = (s.collapsed_buf.get(..end)?, s.collapsed_buf.get(end..)?);
-    if !left.chars().next_back().is_some_and(joins_across)
-        || !right.chars().next().is_some_and(joins_across)
-    {
+    let (Some(l), Some(r)) = (left.chars().next_back(), right.chars().next()) else {
+        return None;
+    };
+    let beside_space = (l == ' ' && joins_across(r)) || (r == ' ' && joins_across(l));
+    if !beside_space && !(joins_across(l) && joins_across(r)) {
         return None;
     }
     let opaque = |item: &&Raw| match item {
@@ -323,7 +333,56 @@ fn joinable_text(boxes: &BoxTree, s: &InlineScratch, ri: usize) -> Option<RawTex
         return None;
     };
     let style = |text: RawText| style_by_id(boxes, &s.dom_styles, text.style_id);
-    (next.start as usize == end && shapes_alike(style(own), style(next))).then_some(next)
+    let alike = next.start as usize == end && shapes_alike(style(own), style(next));
+    (alike && (!beside_space || space_kerning())).then_some(next)
+}
+/// Whether the font of a text item kerns across a space, asked only where a space meets a join.
+fn item_kerns_across_space(
+    shaper: &mut wave_text::shape::Shaper,
+    fonts: &wave_text::fonts::FontRegistry,
+    choices: &mut FontChoices,
+    style: &BoxStyle,
+    s: &InlineScratch,
+    text: RawText,
+    language: Option<&str>,
+) -> bool {
+    let start = text.start as usize;
+    let source = s
+        .collapsed_buf
+        .get(start..start + text.len as usize)
+        .unwrap_or("");
+    let Some(ch) = source.chars().next() else {
+        return false;
+    };
+    let mut buf = [0u8; 4];
+    let base: &str = ch.encode_utf8(&mut buf);
+    let Some((font, weight)) = choose_font(
+        choices,
+        fonts,
+        style.font_choice_key(),
+        style,
+        base,
+        language,
+    ) else {
+        return false;
+    };
+    let (bytes, face) = fonts.font_data(font).unwrap_or((&[], 0));
+    let params = ShapeRunParams {
+        font_id: FontId::index(font),
+        font_generation: fonts.generation(),
+        font_bytes: bytes,
+        font_blob: fonts.font_blob(font).map(|(blob, _)| blob),
+        face_index: face,
+        font_size_px: style.font_size,
+        text: source,
+        source_offset: 0,
+        is_rtl: false,
+        is_vertical: style.writing_mode.is_vertical(),
+        letter_spacing: style.letter_spacing(),
+        word_spacing: style.word_spacing(),
+        options: shape_options(style, weight),
+    };
+    shaper.kerns_across_space(params, &shape_features_for(style))
 }
 fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
     !has_case_transform(a)
@@ -378,6 +437,11 @@ fn next_context<'a>(
         joins.flow.get(next_start..next_start + next.len as usize)?,
         true,
     );
+    if !own.chars().next_back().is_some_and(joins_across)
+        || !other.chars().next().is_some_and(joins_across)
+    {
+        return None;
+    }
     if !input.shaper.graphemes_interact(params, own, other) {
         return None;
     }
@@ -1452,6 +1516,11 @@ fn shape_piece_with_font(
     let (ascent, descent, line_height) =
         part_metrics_memo(input.fonts, font, style, &mut *input.metrics_memo);
     let features = input.features;
+    let pair = if input.shaper.kerns_across_space(params, features) {
+        space_pair(input, params, features, shaped_text.as_ref(), end, style)
+    } else {
+        None
+    };
     if input.advance_only {
         let trim_local = if tab.is_none() && input.trim < end {
             map_original_to_transformed(
@@ -1464,14 +1533,21 @@ fn shape_piece_with_font(
         };
         let known_single_word =
             shaped_text.is_ascii() && tab.is_none() && style.white_space.collapses_spaces();
-        let (advance, trailing_width) = input.shaper.measure_run_advance_in_context_with_features(
-            params,
-            context,
-            trim_local,
-            known_single_word,
-            features,
-            input.out,
-        );
+        let (mut advance, mut trailing_width) =
+            input.shaper.measure_run_advance_in_context_with_features(
+                params,
+                context,
+                trim_local,
+                known_single_word,
+                features,
+                input.out,
+            );
+        if let Some((delta, is_trailing)) = pair {
+            advance += delta;
+            if is_trailing {
+                trailing_width += delta;
+            }
+        }
         *input.trailing += trailing_width;
         let run = ShapedRun {
             font_id,
@@ -1578,6 +1654,57 @@ fn shape_piece_with_font(
             trim_trailing: 0.0,
         });
     }
+    if let Some((delta, is_trailing)) = pair {
+        if let Some(part) = input.parts_pool.last_mut() {
+            part.run.advance += delta;
+            if is_trailing {
+                part.trailing_width += delta;
+                *input.trailing += delta;
+            }
+            if part.run.glyph_len > 0 {
+                let last = (part.run.glyph_start + part.run.glyph_len) as usize - 1;
+                if let Some(glyph) = input.out.glyphs.get_mut(last) {
+                    glyph.x_advance += delta;
+                }
+            }
+        }
+    }
+}
+/// Kerning delta in px for an ASCII pair beside a space at a piece boundary.
+fn space_pair(
+    input: &mut ShapeInput<'_, '_>,
+    params: ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    text: &str,
+    end: usize,
+    style: &BoxStyle,
+) -> Option<(f32, bool)> {
+    let prev = text.chars().next_back()?;
+    let (next, next_style) = match input.source.get(end..).and_then(|rest| rest.chars().next()) {
+        Some(ch) => (ch, style),
+        None => {
+            let (item, next_style, _) = input.joins?.next?;
+            let start = item.start as usize;
+            let flow = input.joins?.flow.get(start..start + item.len as usize)?;
+            (flow.chars().next()?, next_style)
+        }
+    };
+    if prev != ' ' && next != ' ' {
+        return None;
+    }
+    let next = if next_style.text_transform_uppercase() || next_style.text_transform_capitalize() {
+        next.to_ascii_uppercase()
+    } else if next_style.text_transform_lowercase() {
+        next.to_ascii_lowercase()
+    } else {
+        next
+    };
+    let (a, b) = (u8::try_from(prev).ok()?, u8::try_from(next).ok()?);
+    if !(0x20..=0x7e).contains(&a) || !(0x20..=0x7e).contains(&b) {
+        return None;
+    }
+    let delta = input.shaper.space_pair_advance(params, features, a, b)?;
+    Some((delta, prev == ' ' && input.trim < end))
 }
 /// The size of an atomic inline in its container, whose own size may still be unknown.
 pub(super) fn atomic_dimensions(

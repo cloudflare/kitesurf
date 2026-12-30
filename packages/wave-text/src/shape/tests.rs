@@ -1525,3 +1525,36 @@ fn over_long_language_tag_is_ignored_by_the_features_key() {
     };
     assert_eq!(features_key(&long), features_key(&ShapeFeatures::default()));
 }
+
+#[test]
+fn space_pair_gate_reads_the_face_flag_and_counts_lookups() {
+    let noto = real_font_bytes("NotoSans.ttf");
+    let arimo = real_font_bytes("Arimo.ttf");
+    let features = ShapeFeatures::default();
+    let mut shaper = Shaper::new();
+    let mut p = params("A V");
+    p.font_id = 7;
+    p.font_bytes = &noto;
+    p.font_size_px = 16.0;
+    assert!(!shaper.kerns_across_space(p, &features));
+    assert!(shaper
+        .space_pair_advance(p, &features, b'A', b' ')
+        .is_none());
+    assert_eq!(shaper.space_pair_lookups, 0);
+    let mut a = p;
+    a.font_id = 8;
+    a.font_bytes = &arimo;
+    assert!(shaper.kerns_across_space(a, &features));
+    let delta = shaper
+        .space_pair_advance(a, &features, b'A', b' ')
+        .expect("Arimo kerns A against a space");
+    assert_ne!(delta, 0.0);
+    assert_eq!(shaper.space_pair_lookups, 1);
+    let mut no_kern = a;
+    no_kern.options.kerning = false;
+    assert!(!shaper.kerns_across_space(no_kern, &features));
+    assert!(shaper
+        .space_pair_advance(no_kern, &features, b'A', b' ')
+        .is_none());
+    assert_eq!(shaper.space_pair_lookups, 1);
+}
