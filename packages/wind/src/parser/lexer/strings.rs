@@ -8,7 +8,7 @@ use memchr::{memchr, memchr2, memchr3};
 use smallvec::SmallVec;
 
 use super::ident::{hex_val, parse_unicode_escape_cp};
-use super::swar::{swar_string_stop_len, swar_template_stop_len};
+use super::scan_exports::{swar_string_stop_len, swar_template_stop_len};
 use super::syntax_at;
 use super::{is_line_terminator_char, Lexer, Token, TokenKind};
 use crate::error::Span;

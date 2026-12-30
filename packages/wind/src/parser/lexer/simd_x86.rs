@@ -74,13 +74,105 @@ pub(super) fn ascii_ident_continue_len(bytes: &[u8]) -> usize {
     offset + super::swar::ascii_ident_continue_len(&bytes[offset..])
 }
 
+// Scans 16 prescan bytes per SSE2 step instead of 30 scalar SWAR ops per 8
+// bytes, delegating the <16-byte tail to swar.rs to keep its contract exact.
+#[inline]
+pub(crate) fn swar_prescan_skip(bytes: &[u8], mut pos: usize, limit: usize) -> usize {
+    let lbrace = u8x16::splat(b'{');
+    let rbrace = u8x16::splat(b'}');
+    let squote = u8x16::splat(b'\'');
+    let dquote = u8x16::splat(b'"');
+    let tick = u8x16::splat(b'`');
+    let slash = u8x16::splat(b'/');
+    while pos + 16 <= limit {
+        let v = u8x16::from_slice(&bytes[pos..pos + 16]);
+        let stop = v.simd_eq(lbrace)
+            | v.simd_eq(rbrace)
+            | v.simd_eq(squote)
+            | v.simd_eq(dquote)
+            | v.simd_eq(tick)
+            | v.simd_eq(slash);
+        let mask = stop.to_bitmask() as u32;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 16;
+    }
+    super::swar::swar_prescan_skip(bytes, pos, limit)
+}
+
+// Uses signed i8x16 so bytes >= 0x80 are detected via simd_lt(0) alongside
+// quote, backslash, and line terminators across 16 lanes per step.
+#[inline]
+pub(crate) fn swar_string_stop_len(bytes: &[u8], quote: u8) -> usize {
+    let quote_v = i8x16::splat(quote as i8);
+    let backslash = i8x16::splat(b'\\' as i8);
+    let lf = i8x16::splat(b'\n' as i8);
+    let cr = i8x16::splat(b'\r' as i8);
+    let zero = i8x16::splat(0);
+    let mut offset = 0;
+    while offset + 16 <= bytes.len() {
+        let v = i8x16::from_array(
+            u8x16::from_slice(&bytes[offset..offset + 16])
+                .to_array()
+                .map(|b| b as i8),
+        );
+        let stop = v.simd_eq(quote_v)
+            | v.simd_eq(backslash)
+            | v.simd_eq(lf)
+            | v.simd_eq(cr)
+            | v.simd_lt(zero);
+        let mask = stop.to_bitmask() as u32;
+        if mask != 0 {
+            return offset + mask.trailing_zeros() as usize;
+        }
+        offset += 16;
+    }
+    offset + super::swar::swar_string_stop_len(&bytes[offset..], quote)
+}
+
+#[inline]
+pub(crate) fn swar_template_stop_len(bytes: &[u8]) -> usize {
+    let tick = i8x16::splat(b'`' as i8);
+    let dollar = i8x16::splat(b'$' as i8);
+    let backslash = i8x16::splat(b'\\' as i8);
+    let zero = i8x16::splat(0);
+    let mut offset = 0;
+    while offset + 16 <= bytes.len() {
+        let v = i8x16::from_array(
+            u8x16::from_slice(&bytes[offset..offset + 16])
+                .to_array()
+                .map(|b| b as i8),
+        );
+        let stop = v.simd_eq(tick) | v.simd_eq(dollar) | v.simd_eq(backslash) | v.simd_lt(zero);
+        let mask = stop.to_bitmask() as u32;
+        if mask != 0 {
+            return offset + mask.trailing_zeros() as usize;
+        }
+        offset += 16;
+    }
+    offset + super::swar::swar_template_stop_len(&bytes[offset..])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ascii_ident_continue_len, scan_ascii_ident_end};
+    use super::{
+        ascii_ident_continue_len, scan_ascii_ident_end, swar_prescan_skip, swar_string_stop_len,
+        swar_template_stop_len,
+    };
 
     const STOP_BYTES: [u8; 23] = [
         0x00, b' ', b'.', b'(', b';', b'/', b':', b'@', b'[', b'`', b'{', b'%', b'^', b'#', b'\\',
         0x7F, 0x80, 0xA0, 0xC2, 0xC3, 0xE2, 0xF0, 0xFF,
+    ];
+
+    const STR_STOPS: [u8; 15] = [
+        0x00, b'"', b'\'', b'`', b'$', b'\\', b'\n', b'\r', b'/', b'{', 0x7F, 0x80, 0xA0, 0xE2,
+        0xFF,
+    ];
+
+    const PRESCAN_STOPS: [u8; 12] = [
+        0x00, b'{', b'}', b'\'', b'"', b'`', b'/', b'\\', 0x7F, 0x80, 0xC3, 0xFF,
     ];
 
     fn is_ascii_ident_continue(b: u8) -> bool {
@@ -169,6 +261,113 @@ mod tests {
                 let mut buf = [b'a'; 20];
                 buf[lane + 2] = byte;
                 assert_ident_matches(&buf);
+            }
+        }
+    }
+
+    fn scalar_string_stop_len(bytes: &[u8], quote: u8) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == quote || b == b'\\' || b == b'\n' || b == b'\r' || b >= 0x80 {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn scalar_template_stop_len(bytes: &[u8]) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'`' || b == b'$' || b == b'\\' || b >= 0x80 {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn assert_string_template_matches(buf: &[u8]) {
+        let dq = swar_string_stop_len(buf, b'"');
+        assert_eq!(dq, scalar_string_stop_len(buf, b'"'));
+        assert_eq!(dq, super::super::swar::swar_string_stop_len(buf, b'"'));
+        let sq = swar_string_stop_len(buf, b'\'');
+        assert_eq!(sq, scalar_string_stop_len(buf, b'\''));
+        assert_eq!(sq, super::super::swar::swar_string_stop_len(buf, b'\''));
+        let tmpl = swar_template_stop_len(buf);
+        assert_eq!(tmpl, scalar_template_stop_len(buf));
+        assert_eq!(tmpl, super::super::swar::swar_template_stop_len(buf));
+    }
+
+    fn check_string_template_stops(len: usize, stop_pos: usize) {
+        for &stop in &STR_STOPS {
+            let mut buf = [b'a'; 40];
+            buf[stop_pos] = stop;
+            assert_string_template_matches(&buf[..len]);
+        }
+    }
+
+    #[test]
+    fn string_and_template_simd_match_scalar_all_lengths_and_stops() {
+        let base = [b'a'; 40];
+        for len in 0..=40 {
+            assert_string_template_matches(&base[..len]);
+            for stop_pos in 0..len {
+                check_string_template_stops(len, stop_pos);
+            }
+        }
+    }
+
+    fn check_prescan_stops(len: usize, stop_pos: usize) {
+        for &stop in &PRESCAN_STOPS {
+            let mut buf = [b'a'; 40];
+            buf[stop_pos] = stop;
+            for (start, limit) in [
+                (0, len),
+                (1.min(len), len),
+                (3.min(len), len),
+                (0, len.saturating_sub(3)),
+            ] {
+                assert_eq!(
+                    swar_prescan_skip(&buf[..len], start, limit),
+                    super::super::swar::swar_prescan_skip(&buf[..len], start, limit)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prescan_simd_matches_swar_all_lengths_and_stops() {
+        let base = [b'a'; 40];
+        for len in 0..=40 {
+            assert_eq!(
+                swar_prescan_skip(&base[..len], 0, len),
+                super::super::swar::swar_prescan_skip(&base[..len], 0, len)
+            );
+            let start = 3.min(len);
+            assert_eq!(
+                swar_prescan_skip(&base[..len], start, len),
+                super::super::swar::swar_prescan_skip(&base[..len], start, len)
+            );
+            for stop_pos in 0..len {
+                check_prescan_stops(len, stop_pos);
+            }
+        }
+    }
+
+    #[test]
+    fn string_template_prescan_all_256_bytes_in_every_lane() {
+        for lane in 0..16 {
+            for byte in 0u8..=255 {
+                let mut buf = [b'a'; 20];
+                buf[lane] = byte;
+                assert_string_template_matches(&buf);
+                assert_eq!(
+                    swar_prescan_skip(&buf, 0, 20),
+                    super::super::swar::swar_prescan_skip(&buf, 0, 20)
+                );
             }
         }
     }

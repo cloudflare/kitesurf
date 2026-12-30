@@ -43,7 +43,7 @@ static TRIVIA_START: [u8; 256] = trivia_lut();
 pub(crate) use ident::decode_identifier;
 pub(crate) use ident::is_ascii_ident_start;
 pub(crate) use strings::{decode_string, decode_template_quasi};
-pub(crate) use swar::{swar_prescan_skip, swar_string_stop_len};
+pub(crate) use scan_exports::{swar_prescan_skip, swar_string_stop_len};
 
 /// Flat one-byte token kind shared by keywords, punctuators, and literals.
 #[repr(u8)]
@@ -717,6 +717,11 @@ use simd_x86::scan_ascii_ident_end;
 use swar::ascii_ident_continue_len;
 #[cfg(target_arch = "x86_64")]
 use simd_x86::ascii_ident_continue_len;
+
+#[cfg(not(target_arch = "x86_64"))]
+use swar as scan_exports;
+#[cfg(target_arch = "x86_64")]
+use simd_x86 as scan_exports;
 
 #[cfg(test)]
 mod tests {
