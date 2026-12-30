@@ -886,6 +886,14 @@ pub(in crate::vm::call) fn run_rest(
         }
     }
     if shortcut.0 >= 2 {
+        // Warm `CallMethodIc` leaves the callee slot stale, while resolving shortcuts read it.
+        // Keep `arg_window == window` so `.call` unwrapping preserves the target at `window + 1`.
+        if (shortcut == Shortcut::PROMISE_RESOLVING_RESOLVE
+            || shortcut == Shortcut::PROMISE_RESOLVING_REJECT)
+            && arg_window == window
+        {
+            super::super::set_reg(vm, window, callee);
+        }
         let packed = super::run_shortcut(vm, host, shortcut, window, arg_window, eff_site);
         if packed != Value::EMPTY.to_bits() {
             return Packed::from_bits(packed);
