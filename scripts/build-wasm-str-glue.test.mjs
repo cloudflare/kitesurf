@@ -443,6 +443,7 @@ test("rewritten string glue ignores replaced prototypes after load", (t) => {
     String.prototype.charCodeAt = saved.charCodeAt;
   });
   const touched = [];
+  const results = [];
   const tamper = (name) => () => {
     touched.push(name);
     throw new Error(`tampered ${name}`);
