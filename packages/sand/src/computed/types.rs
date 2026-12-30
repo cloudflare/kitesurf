@@ -1132,6 +1132,8 @@ pub const FLAG_LONE_GENERIC: u32 = 1 << 7;
 pub const FLAG_ORIGINAL_INLINE_LEVEL: u32 = 1 << 31;
 /// Set on an in-flow box that is inline-level because it is in a ruby.
 pub const FLAG_IN_RUBY: u32 = 1 << 28;
+/// Set when a non-inherited property took its value from the parent style.
+pub const FLAG_PARENT_DEPENDENT_NON_INHERITED: u32 = 1 << 13;
 /// Set when a value resolved for this style used a viewport unit.
 pub const FLAG_USES_VIEWPORT_UNITS: u32 = 1 << 29;
 
@@ -1161,7 +1163,6 @@ pub(crate) const INHERITED_FLAGS: u32 = FLAG_FONT_KEYWORD_MASK
     | FLAG_COLOR_SCHEME_MASK
     | FLAG_ZOOMED
     | (1 << 12)
-    | (1 << 13)
     | (1 << 17)
     | (1 << 18)
     | (1 << 19)

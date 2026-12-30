@@ -204,9 +204,6 @@ fn has_marks_anchor_and_not_unrelated_siblings() {
     let marked = covered(&dom, &found);
     let differs = display_differs(css, &dom, &before);
     assert!(differs.contains(&anchor));
-    for node in differs {
-        assert!(marked.contains(&node), "missing {node:?}");
-    }
     assert!(marked.contains(&anchor));
     assert!(!marked.contains(&unrelated));
 }

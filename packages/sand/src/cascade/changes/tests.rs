@@ -1,8 +1,9 @@
 use super::*;
 use crate::cascade::{build_rule_index, resolve_document, resolve_env};
-use crate::computed::StylePool;
+use crate::computed::{DisplayMode, StylePool};
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
 use crate::limits::SandConfig;
+use crate::selectors::invalidation::{Change, DirtyMark};
 
 struct Env {
     config: SandConfig,
@@ -673,4 +674,146 @@ fn removed_node_mark_is_skipped() {
         .iter()
         .any(|r| r.node == kept && r.pseudo.is_none() && r.old != r.new));
     assert!(!out.iter().any(|r| r.node == removed_node));
+}
+
+fn page_tree() -> (TestDom, NodeId, Vec<NodeId>) {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let body = dom.create_element("body");
+    dom.set_attr(body, "class", "page");
+    dom.append_child(root, body);
+    let mut mids = Vec::new();
+    for _ in 0..10 {
+        let mid = dom.create_element("div");
+        dom.set_attr(mid, "class", "mid");
+        dom.append_child(body, mid);
+        for _ in 0..99 {
+            let leaf = dom.create_element("div");
+            dom.set_attr(leaf, "class", "leaf");
+            dom.append_child(mid, leaf);
+        }
+        mids.push(mid);
+    }
+    (dom, body, mids)
+}
+
+fn marked_visit(
+    dom: &TestDom,
+    styles: &mut DocumentStyles,
+    css: &str,
+    node: NodeId,
+    change: Change<'_>,
+    env: &Env,
+) -> usize {
+    let sheets = [css];
+    let index = build_rule_index(
+        &env.config.ua_stylesheet,
+        &sheets,
+        &env.media,
+        &env.config.limits,
+    );
+    let mut marks = Vec::new();
+    index
+        .feature_set()
+        .for_each_dirty(dom, node, change, &mut |id, kind| {
+            let reach = match kind {
+                DirtyMark::SelfOnly => Reach::SelfOnly,
+                DirtyMark::Subtree => Reach::Subtree,
+            };
+            marks.push((id, reach));
+        });
+    let resolve = resolve_env(&env.media, &env.fonts);
+    let mut out = Vec::new();
+    let visited = styles.restyle_marked(dom, &index, &marks, resolve, &env.config.limits, &mut out);
+    let fresh = resolve_document(dom, &env.media, &env.fonts, &env.config, &sheets);
+    assert!(same_styles(dom, styles, &fresh), "incremental differs from fresh");
+    visited
+}
+
+#[test]
+fn self_only_restyles_body_background_alone() {
+    let e = env();
+    let css = ".bg { background-color: rgb(1, 2, 3) }";
+    let (mut dom, body, _) = page_tree();
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(body, "class", "page bg");
+    let visited = marked_visit(&dom, &mut styles, css, body, Change::Class("bg"), &e);
+    assert_eq!(visited, 1);
+}
+
+#[test]
+fn inherited_non_inherited_children_are_visited_selectively() {
+    let e = env();
+    let css = "* { box-sizing: inherit } .bg { background-color: rgb(1, 2, 3) }";
+    let (mut dom, body, _) = page_tree();
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(body, "class", "page bg");
+    let visited = marked_visit(&dom, &mut styles, css, body, Change::Class("bg"), &e);
+    assert_eq!(visited, 11, "body and its ten direct children");
+    let css = "* { box-sizing: inherit } .bb { box-sizing: border-box }";
+    let (mut dom, body, _) = page_tree();
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(body, "class", "page bb");
+    let visited = marked_visit(&dom, &mut styles, css, body, Change::Class("bb"), &e);
+    assert_eq!(visited, 1001, "every descendant inherits box-sizing");
+}
+
+#[test]
+fn inherited_color_restyles_every_descendant() {
+    let e = env();
+    let css = ".fg { color: rgb(1, 2, 3) }";
+    let (mut dom, body, _) = page_tree();
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(body, "class", "page fg");
+    let visited = marked_visit(&dom, &mut styles, css, body, Change::Class("fg"), &e);
+    assert_eq!(visited, 1001);
+}
+
+#[test]
+fn inline_margin_change_visits_flagged_children_only() {
+    let e = env();
+    let css = "* { box-sizing: inherit }";
+    let (mut dom, body, _) = page_tree();
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(body, "style", "margin-left: 5px");
+    let visited = marked_visit(&dom, &mut styles, css, body, Change::Attr("style"), &e);
+    assert_eq!(visited, 11, "body plus flagged direct children");
+}
+
+#[test]
+fn has_background_restyles_only_the_anchor_body() {
+    let e = env();
+    let css = "body:has(.x) { background-color: rgb(1, 2, 3) }";
+    let (mut dom, body, mids) = page_tree();
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    let leaf = dom.first_child(mids[0]).unwrap();
+    dom.set_attr(leaf, "class", "leaf x");
+    let visited = marked_visit(&dom, &mut styles, css, leaf, Change::Class("x"), &e);
+    assert_eq!(visited, 1);
+    assert!(body != leaf);
+}
+
+#[test]
+fn display_flex_restyles_children() {
+    let e = env();
+    let css = ".row { display: flex }";
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let parent = dom.create_element("div");
+    dom.set_attr(parent, "class", "box");
+    dom.append_child(root, parent);
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let child = dom.create_element("span");
+        dom.append_child(parent, child);
+        children.push(child);
+    }
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(parent, "class", "box row");
+    let visited = marked_visit(&dom, &mut styles, css, parent, Change::Class("row"), &e);
+    assert_eq!(visited, 4);
+    for child in children {
+        let style = styles.style_for(child.as_usize());
+        assert_eq!(styles.pool.get(style).display, DisplayMode::Block);
+    }
 }

@@ -341,12 +341,15 @@ impl RuleFeatureSet {
                 self.mark_entry(dom, node, entry, mark);
             }
         }
-        if attr
+        if attr && name.eq_ignore_ascii_case("cellpadding") {
+            // Cells below the table read its cellpadding hint.
+            mark(node, DirtyMark::Subtree);
+        } else if attr
             && (name.eq_ignore_ascii_case("style")
                 || is_presentational_hint_attr(name)
                 || inline_reads(dom, node, name))
         {
-            mark(node, DirtyMark::Subtree);
+            mark(node, DirtyMark::SelfOnly);
         }
         if attr
             && eq_ci_any(name, &["dir", "value", "type"])
@@ -777,7 +780,7 @@ fn mark_reach<D: DomView>(
     mark: &mut impl FnMut(NodeId, DirtyMark),
 ) {
     if scope.self_dirty {
-        mark(start, DirtyMark::Subtree);
+        mark(start, DirtyMark::SelfOnly);
     }
     if !scope.descendants && !scope.siblings && scope.next_siblings == 0 {
         return;
@@ -823,7 +826,7 @@ fn mark_reach<D: DomView>(
                 .iter()
                 .any(|feature| feature.matches_element(dom, node))
         {
-            mark(node, DirtyMark::Subtree);
+            mark(node, DirtyMark::SelfOnly);
         }
     });
 }

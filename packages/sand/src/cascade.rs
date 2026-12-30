@@ -35,13 +35,16 @@ pub use crate::cascade::rule_index::{
     build_rule_index, build_rule_index_with_owners, AuthorSheet, UrlResolver,
 };
 use crate::cascade::rule_index::{
-    build_rule_index_with_presence, decl_is_parent_dependent, expand_raw_decl_into,
+    build_rule_index_with_presence, expand_raw_decl_into,
     pseudo_slot_for, with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink,
     CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta,
     ScopeDef, ScopeRoot, TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG,
     ATOM_FLAG_REFERENCED_ID, ATOM_FLAG_STRUCTURAL_ATTR,
 };
-use crate::computed::{ComputedBox, Content, DisplayMode, ExtId, FontFamilyId, StyleId, StylePool};
+use crate::computed::{
+    ComputedBox, Content, DisplayMode, ExtId, FontFamilyId, StyleId, StylePool, FLAG_IN_RUBY,
+    FLAG_PARENT_DEPENDENT_NON_INHERITED,
+};
 use crate::cssom::container::{
     eval_compiled_container_condition, CompiledContainerQuery, ContainerMetrics,
     ContainerRequirement,
@@ -240,7 +243,6 @@ pub struct DocumentStyles {
     /// Whether any resolution asked the font metrics provider for a metric.
     pub font_metrics_used: bool,
     pseudo_sweep_at: usize,
-    parent_dependent_non_inherited: bool,
     restyle_cache: RestyleSlot,
     poisoned: bool,
     generation: u64,
@@ -911,12 +913,15 @@ pub(crate) fn unzoom_root(value: f32, zoom: f32) -> f32 {
 
 /// True when every inherited CSS property is identical between two styles.
 pub fn inherited_eq(pool: &StylePool, a: StyleId, b: StyleId) -> bool {
+    let left = pool.get(a);
+    let right = pool.get(b);
+    if left.display == DisplayMode::Contents || right.display == DisplayMode::Contents {
+        return false;
+    }
     if a == b {
         return true;
     }
-    let left = pool.get(a);
-    let right = pool.get(b);
-    let flags = crate::computed::types::INHERITED_FLAGS;
+    let flags = crate::computed::types::INHERITED_FLAGS | FLAG_IN_RUBY;
     left.display == right.display
         && left.writing_mode == right.writing_mode
         && left.text_orientation == right.text_orientation
@@ -1430,6 +1435,10 @@ struct Frame {
     elem_count: u32,
     /// The frame's node lives inside a shadow tree.
     in_shadow_tree: bool,
+    /// The frame is inside a SelfOnly prune branch.
+    pruned: bool,
+    /// Visit only element children whose old style depends on a parent value.
+    flagged_only: bool,
 }
 
 impl Frame {
@@ -1485,6 +1494,8 @@ impl Frame {
             elem_index: 0,
             elem_count,
             in_shadow_tree,
+            pruned: false,
+            flagged_only: false,
         }
     }
 }
@@ -1718,7 +1729,10 @@ struct Resolver<'a, D: DomView> {
     share_mask: usize,
     match_cache: MatchCache,
     is_restyle: bool,
-    parent_dependent_non_inherited: bool,
+    /// Root font size when the current restyle pass started.
+    root_font_size_start: f32,
+    /// A container box in this pass changed, so all descendants restyle.
+    container_changed: bool,
     next_equiv: u32,
     doc_state_mask: ElementState,
     doc_bloom: Option<AncestorFilter>,
@@ -1834,7 +1848,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             share_mask: caps.share - 1,
             match_cache: MatchCache::default(),
             is_restyle: false,
-            parent_dependent_non_inherited: false,
+            root_font_size_start: 0.0,
+            container_changed: false,
             next_equiv: 2,
             doc_state_mask,
             doc_bloom,
@@ -2137,7 +2152,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
             ..DocumentStyles::default()
         };
         self.walk_subtree(Frame::new(root), &mut styles);
-        styles.parent_dependent_non_inherited = self.parent_dependent_non_inherited;
         styles.font_metrics_used |= self.metrics_used.get();
         styles.pool.remember_retained_base();
         styles.pseudo_sweep_at = styles.pseudo_styles.len();
@@ -2156,6 +2170,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
                 continue;
             };
+            let dom = self.dom;
+            if frame.flagged_only && dom.is_element(node) {
+                let old = styles.node_styles.get(node.as_usize()).copied();
+                let flagged = old.is_some_and(|id| {
+                    styles.pool.get(id).flags & FLAG_PARENT_DEPENDENT_NON_INHERITED != 0
+                });
+                if !flagged {
+                    frame.elem_index = frame.elem_index.saturating_add(1);
+                    frame.next = dom.next_sibling(node);
+                    continue;
+                }
+            }
             if has_scopes {
                 self.pop_scopes_to(frame.scope_undo_len);
                 frame.scope_undo_len = self.cache.scope_undo.len();
@@ -2414,11 +2440,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> (usize, AncestorFilter) {
         self.is_restyle = true;
         let dom = self.dom;
-        let old_root = styles.node_styles.get(root.as_usize()).copied();
         let all_old = styles.node_styles.len() >= dom.node_count();
         styles
             .node_styles
             .resize(dom.node_count(), StyleId::INITIAL);
+        self.root_font_size_start = self.env.root_font_size;
+        self.container_changed = false;
         let scope_base = self.cache.scope_undo.len();
         let container_base = self.cache.container_stack.len();
         let root_pushed = self.has_scopes
@@ -2428,7 +2455,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 prepared.filter,
                 prepared.in_shadow_tree,
             );
-        let mut stack = vec![Frame::child_of(
+        let mut root_frame = Frame::child_of(
             prepared.parent_style,
             1,
             prepared.parent_facts,
@@ -2442,7 +2469,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             prepared.table_has_cellpadding,
             0,
             prepared.in_shadow_tree,
-        )];
+        );
+        root_frame.pruned = prune_descendants && all_old;
+        let mut stack = vec![root_frame];
         let bloom = self.visit_node(
             root,
             &mut stack,
@@ -2451,22 +2480,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             sib_bloom,
             known_siblings,
         );
-        let prune = prune_descendants
-            && all_old
-            && !self.index.has_non_inherited_inherit_keyword
-            && !styles.parent_dependent_non_inherited
-            && !self.parent_dependent_non_inherited
-            && old_root.is_some_and(|old| {
-                let new = styles.style_for(root.as_usize());
-                let container_safe = container_info(&styles.pool, old).is_none()
-                    && container_info(&styles.pool, new).is_none();
-                inherited_eq(&styles.pool, old, new) && container_safe
-            });
-        if prune {
-            stack.truncate(1);
-        }
         let visited = 1 + self.walk_stack(&mut stack, styles);
-        styles.parent_dependent_non_inherited |= self.parent_dependent_non_inherited;
         styles.font_metrics_used |= self.metrics_used.get();
         (visited, bloom)
     }
@@ -2485,6 +2499,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return AncestorFilter::new();
         };
         let parent_structural = frame.parent_structural;
+        let frame_pruned = frame.pruned;
         let (
             parent_style,
             parent_equiv,
@@ -2513,6 +2528,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 self.set_path_node(node, depth);
             }
         }
+        let old_style = styles
+            .node_styles
+            .get(node.as_usize())
+            .copied()
+            .unwrap_or(StyleId::INITIAL);
         let node_state = shareable_node_state(self.dom, node);
         let first_child = self.dom.first_child(node);
         let build_bloom =
@@ -2620,7 +2640,29 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles.write_style(node.as_usize() as u32, None, Some(style));
         styles.note_visited(node);
         self.push_container(node, &styles.pool, style);
-        if let Some(child) = first_child {
+        let container_safe = container_info(&styles.pool, old_style).is_none()
+            && container_info(&styles.pool, style).is_none();
+        if !container_safe {
+            self.container_changed = true;
+        }
+        let descent = if frame_pruned {
+            let root_font_changed =
+                self.env.root_font_size.to_bits() != self.root_font_size_start.to_bits();
+            let contents = styles.pool.get(style).display == DisplayMode::Contents;
+            let force_all = root_font_changed || self.container_changed;
+            if force_all || (old_style != style && contents) {
+                Some((true, false))
+            } else if old_style == style {
+                contents.then_some((true, false))
+            } else if inherited_eq(&styles.pool, old_style, style) && container_safe {
+                Some((true, true))
+            } else {
+                Some((true, false))
+            }
+        } else {
+            Some((false, false))
+        };
+        if let (Some(child), Some((child_pruned, child_flagged))) = (first_child, descent) {
             self.push_child_frame(
                 stack,
                 styles,
@@ -2631,6 +2673,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 &class_scan,
                 &attr_scan,
             );
+            if let Some(child_frame) = stack.last_mut() {
+                child_frame.pruned = child_pruned;
+                child_frame.flagged_only = child_flagged;
+            }
         }
         class_scan.bloom
     }
@@ -2658,6 +2704,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             frame.table_has_cellpadding,
             frame.in_shadow_tree,
         );
+        let (frame_pruned, frame_flagged) = (frame.pruned, frame.flagged_only);
         styles.write_style(node.as_usize() as u32, None, Some(StyleId::INITIAL));
         drop_all_pseudo_styles(styles, node, self.is_restyle);
         if let Some(child) = self.dom.first_child(node) {
@@ -2691,6 +2738,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 count_element_siblings(self.dom, child),
                 in_shadow_tree,
             );
+            if let Some(child_frame) = stack.last_mut() {
+                child_frame.pruned = frame_pruned;
+                child_frame.flagged_only = frame_flagged;
+            }
         }
         AncestorFilter::new()
     }
@@ -2775,12 +2826,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
         known_siblings: Option<(u32, u32)>,
     ) -> u64 {
         self.saw_attr = false;
-        if key.inline_hash != 0
-            && !self.parent_dependent_non_inherited
-            && self.dom.inline_style(node).is_some_and(contains_cq_unit)
-        {
-            self.parent_dependent_non_inherited = true;
-        }
         self.cache.hints.clear();
         if flags.has(MissFlags::HAS_HINTS) {
             self.collect_hints(node);
@@ -3897,16 +3942,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
             attrs: &attr_lookup,
             has_attr,
         };
-        if !PSEUDO
-            && !self.parent_dependent_non_inherited
-            && !index.has_non_inherited_inherit_keyword
-        {
-            let dependent = self.cache.winners.iter().any(|&entry| {
-                let value = sources.decl(entry).map_or("", |decl| decl.value);
-                decl_is_parent_dependent(entry.property, entry.compiled, value)
-            });
-            self.parent_dependent_non_inherited = dependent;
-        }
         if PSEUDO {
             let winners = &self.cache.winners;
             let color = winners

@@ -242,12 +242,13 @@ fn restyle_roots<D: DomView>(
     index: &RuleIndex,
     roots: &[(NodeId, Reach)],
     styles: &mut DocumentStyles,
-) {
+) -> usize {
     let sibling_bloom = if index.has_sibling_cond {
         AncestorFilter::saturated()
     } else {
         AncestorFilter::new()
     };
+    let mut visited = 0usize;
     let mut cursor = 0;
     while cursor < roots.len() {
         let parent = dom.parent(roots[cursor].0);
@@ -270,13 +271,16 @@ fn restyle_roots<D: DomView>(
                     .saw_sibling_value
                     .then(|| sibling_index_and_count(dom, node));
                 let prune = reach == Reach::SelfOnly;
-                resolver.restyle_prepared(&prepared, node, styles, known, prune, sibling_bloom);
+                visited += resolver
+                    .restyle_prepared(&prepared, node, styles, known, prune, sibling_bloom)
+                    .0;
             }
             resolver.pop_scopes_to(scope_base);
             resolver.pop_containers_to(container_base);
         }
         cursor = end;
     }
+    visited
 }
 
 impl DocumentStyles {
@@ -351,7 +355,7 @@ impl DocumentStyles {
         env: ResolveEnv,
         limits: &StyleLimits,
         restyled: &mut Vec<Restyled>,
-    ) {
+    ) -> usize {
         restyled.clear();
         let full = self.poisoned;
         let mut marks: FxHashMap<NodeId, Reach> = FxHashMap::default();
@@ -365,7 +369,7 @@ impl DocumentStyles {
                 }
             }
             if marks.is_empty() {
-                return;
+                return 0;
             }
         }
         self.clear_probed_pseudos();
@@ -373,16 +377,17 @@ impl DocumentStyles {
         self.poisoned = true;
         let cache = take_restyle_cache(self);
         let mut resolver = resolver_for(dom, index, limits, env, full, cache);
-        if full {
-            resolver.restyle_from(dom.root(), self);
+        let visited = if full {
+            resolver.restyle_from(dom.root(), self)
         } else {
             let roots = order_marks(dom, marks);
-            restyle_roots(&mut resolver, dom, index, &roots, self);
-        }
+            restyle_roots(&mut resolver, dom, index, &roots, self)
+        };
         restore_restyle_cache(self, resolver.into_restyle_cache());
         self.poisoned = false;
         sweep_pseudo_styles_if_needed(dom, self);
         self.finish_report(restyled);
+        visited
     }
 
     /// Drops the old pool generation after callers have read `Restyled::old` ids.

@@ -6,17 +6,47 @@ use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
 use crate::limits::SandConfig;
 use crate::selectors::PseudoElement;
 
-const PROPS: [&str; 10] = [
+const PROPS: [&str; 15] = [
     "color",
     "display",
     "padding-top",
     "margin-left",
     "width",
+    "height",
     "font-size",
     "background-color",
     "content",
     "flex-direction",
     "line-height",
+    "box-sizing",
+    "justify-items",
+    "margin-top",
+    "--v",
+];
+
+const DECLS: [&str; 22] = [
+    "display: flex",
+    "display: contents",
+    "color: rgb(1, 2, 3)",
+    "color: var(--v, rgb(1, 1, 1))",
+    "font-size: 20px",
+    "font-size: 1.5em",
+    "font-size: 2rem",
+    "width: 2rem",
+    "width: 1.5em",
+    "padding-top: 5px",
+    "padding-top: 1em",
+    "margin-left: 2rem",
+    "background-color: rgb(4, 5, 6)",
+    "background-color: inherit",
+    "box-sizing: inherit",
+    "box-sizing: border-box",
+    "justify-items: legacy",
+    "--v: rgb(7, 8, 9)",
+    "line-height: 1.5",
+    "flex-direction: column",
+    "content: \"x\"",
+    "margin-top: 3px",
 ];
 
 struct Rng(u64);
@@ -127,9 +157,10 @@ fn selector(rng: &mut Rng) -> String {
 }
 
 fn same_one(lp: &StylePool, ls: StyleId, rp: &StylePool, rs: StyleId) -> bool {
-    PROPS
-        .iter()
-        .all(|prop| lp.serialize_property(ls, prop) == rp.serialize_property(rs, prop))
+    lp.get(ls).flags == rp.get(rs).flags
+        && PROPS
+            .iter()
+            .all(|prop| lp.serialize_property(ls, prop) == rp.serialize_property(rs, prop))
 }
 
 fn reachable(dom: &TestDom) -> Vec<NodeId> {
@@ -186,7 +217,7 @@ fn random_has_invalidation_marks_match_full_resolve() {
     let media = DefaultMediaEnv::default();
     let fonts = DefaultFontMetrics;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for seed in 0..300u32 {
+    for seed in 0..500u32 {
         let count = 4 + rng.below(5);
         let mut specs: Vec<Spec> = Vec::new();
         for index in 0..count {
@@ -203,17 +234,18 @@ fn random_has_invalidation_marks_match_full_resolve() {
                 alive: true,
             });
         }
-        let rule_count = 2 + rng.below(3);
+        let rule_count = 3 + rng.below(4);
         let mut css = String::new();
-        for index in 0..rule_count {
+        if rng.below(3) == 0 {
+            css.push_str("* { box-sizing: inherit } ");
+        }
+        if rng.below(3) == 0 {
+            css.push_str("* { --v: rgb(9, 8, 7) } ");
+        }
+        css.push_str("div::before { content: \"p\"; color: var(--v, rgb(2, 2, 2)); background-color: inherit } ");
+        for _ in 0..rule_count {
             let sel = selector(&mut rng);
-            let decl = [
-                "display: flex",
-                "color: rgb(1, 2, 3)",
-                "font-size: 20px",
-                "padding-top: 5px",
-                "background-color: rgb(4, 5, 6)",
-            ][index % 5];
+            let decl = *rng.pick(&DECLS);
             css.push_str(&format!("{sel} {{ {decl} }} "));
         }
         let (mut dom, ids) = build_dom(&specs);
@@ -224,7 +256,7 @@ fn random_has_invalidation_marks_match_full_resolve() {
         let target = *rng.pick(&elements);
         let node = ids[target + 1];
         let change_kind = rng.below(6);
-        let (change, change_node) = match change_kind {
+        let (changes, change_node): (Vec<Change<'_>>, NodeId) = match change_kind {
             0 => {
                 let class = *rng.pick(&["a", "b", "c"]);
                 if let Some(pos) = specs[target].classes.iter().position(|&c| c == class) {
@@ -233,14 +265,20 @@ fn random_has_invalidation_marks_match_full_resolve() {
                     specs[target].classes.push(class);
                 }
                 dom.set_attr(node, "class", &specs[target].classes.join(" "));
-                (Change::Class(class), node)
+                (vec![Change::Class(class)], node)
             }
             1 => {
-                let old = specs[target].id.unwrap_or("x");
+                let previous = specs[target].id;
+                let old = previous.unwrap_or("x");
                 let new = if old == "x" { "y" } else { "x" };
                 specs[target].id = Some(new);
                 dom.set_attr(node, "id", new);
-                (Change::Id(new), node)
+                let mut changes = Vec::new();
+                if let Some(old) = previous {
+                    changes.push(Change::Id(old));
+                }
+                changes.push(Change::Id(new));
+                (changes, node)
             }
             2 => {
                 let new = if specs[target].attr == Some("y") {
@@ -250,7 +288,7 @@ fn random_has_invalidation_marks_match_full_resolve() {
                 };
                 specs[target].attr = Some(new);
                 dom.set_attr(node, "data-x", new);
-                (Change::Attr("data-x"), node)
+                (vec![Change::Attr("data-x")], node)
             }
             3 => {
                 let parents: Vec<usize> = (1..=specs.len())
@@ -267,7 +305,7 @@ fn random_has_invalidation_marks_match_full_resolve() {
                 });
                 let (after, new_ids) = build_dom(&specs);
                 dom = after;
-                (Change::Children, new_ids[parent])
+                (vec![Change::Children], new_ids[parent])
             }
             _ => {
                 let leaves: Vec<usize> = (0..specs.len())
@@ -285,19 +323,21 @@ fn random_has_invalidation_marks_match_full_resolve() {
                 specs[leaf].alive = false;
                 let (after, new_ids) = build_dom(&specs);
                 dom = after;
-                (Change::Children, new_ids[parent])
+                (vec![Change::Children], new_ids[parent])
             }
         };
         let mut marks = Vec::new();
-        index
-            .feature_set()
-            .for_each_dirty(&dom, change_node, change, &mut |id, kind| {
-                let reach = match kind {
-                    DirtyMark::SelfOnly => Reach::SelfOnly,
-                    DirtyMark::Subtree => Reach::Subtree,
-                };
-                marks.push((id, reach));
-            });
+        for change in &changes {
+            index
+                .feature_set()
+                .for_each_dirty(&dom, change_node, *change, &mut |id, kind| {
+                    let reach = match kind {
+                        DirtyMark::SelfOnly => Reach::SelfOnly,
+                        DirtyMark::Subtree => Reach::Subtree,
+                    };
+                    marks.push((id, reach));
+                });
+        }
         let mut restyled = Vec::new();
         let env = resolve_env(&media, &fonts);
         styles.restyle_marked(
@@ -310,7 +350,7 @@ fn random_has_invalidation_marks_match_full_resolve() {
         );
         let fresh = resolve_document(&dom, &media, &fonts, &cfg, &sheets);
         if let Some(diff) = compare(&dom, &styles, &fresh) {
-            panic!("seed {seed} change {change:?} node {change_node:?} css {css:?}: {diff}");
+            panic!("seed {seed} changes {changes:?} node {change_node:?} css {css:?}: {diff}");
         }
     }
 }
