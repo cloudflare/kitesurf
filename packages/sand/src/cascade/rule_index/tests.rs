@@ -1272,3 +1272,88 @@ fn layer_statements_are_atomic_and_match_escaped_names() {
     let commented = index_for("@layer /*c*/ a { p { color: red } }");
     assert_eq!(commented.rules.len(), 1);
 }
+
+fn fingerprints(sheets: &[&str]) -> Vec<u64> {
+    let (mut index, media, limits) = (
+        RuleIndex::default(),
+        DefaultMediaEnv::default(),
+        StyleLimits::default(),
+    );
+    let mut out = Vec::new();
+    for css in sheets {
+        let before = index.rules.len();
+        index
+            .append_sheet(css, Origin::Author, None, &media, &limits)
+            .expect("sheet slot");
+        out = index.rule_fingerprints(before, index.rules.len());
+    }
+    out
+}
+
+const DIFFER: &[(&str, &str)] = &[
+    (
+        "@layer a,b;@layer a{.x{color:red}}@layer b{.y{color:red}}",
+        "@layer b,a;@layer a{.x{color:red}}@layer b{.y{color:red}}",
+    ),
+    ("@layer a{.x{color:red}}", "@layer b{.x{color:red}}"),
+    ("@scope (.a){.x{color:red}}", "@scope (.b){.x{color:red}}"),
+    (
+        "@scope (.a) to (.b){.x{color:red}}",
+        "@scope (.a) to (.c){.x{color:red}}",
+    ),
+    (
+        "@container (min-width:1px){.x{color:red}}",
+        "@container (min-width:2px){.x{color:red}}",
+    ),
+    (
+        "@container (min-width:1px){@container (max-height:2px){.x{color:red}}}",
+        "@container (min-width:3px){@container (max-height:2px){.x{color:red}}}",
+    ),
+    (".a>.x{color:red}", ".a .x{color:red}"),
+    ("[id=part]{color:red}", "[id^=pa]{color:red}"),
+    ("[id=part i]{color:red}", "[id=part]{color:red}"),
+    (":is(.a,.b){color:red}", ":is(.a,.c){color:red}"),
+    (":is(.a,.b){color:red}", ":is(.b,.a){color:red}"),
+    (
+        ":is(:is(.a,.b)){color:red}",
+        ":is(:is(.a),:is(.b)){color:red}",
+    ),
+    (":is(:hover){color:red}", ":is(:active){color:red}"),
+    (":has(.a){color:red}", ":has(.b){color:red}"),
+    (":host{color:red}", ":host(.a){color:red}"),
+    (
+        "li:nth-child(2){color:red}",
+        "li:nth-child(2 of .a){color:red}",
+    ),
+    (
+        "li:nth-child(2 of .a){color:red}",
+        "li:nth-child(2 of .b){color:red}",
+    ),
+    ("#x::before{color:red}", "#x::after{color:red}"),
+    (".x{--p:1;color:var(--p)}", ".x{--p:2;color:var(--p)}"),
+];
+
+const PREFIX: &str = ".unrelated{color:blue;--u:1}\
+    @scope (.u){.v{color:blue}}@container (min-width:9px){.w{color:blue}}";
+
+#[test]
+fn rule_fingerprints_tell_rules_of_every_kind_apart() {
+    for &(first, second) in DIFFER {
+        assert_ne!(
+            fingerprints(&[first]),
+            fingerprints(&[second]),
+            "{first} vs {second}"
+        );
+    }
+}
+
+#[test]
+fn rule_fingerprints_ignore_edits_before_a_rule() {
+    for &(target, _) in DIFFER {
+        assert_eq!(
+            fingerprints(&[PREFIX, target]),
+            fingerprints(&[target]),
+            "{target}"
+        );
+    }
+}
