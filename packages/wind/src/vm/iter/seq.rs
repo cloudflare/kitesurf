@@ -305,6 +305,34 @@ fn dense_typed_elements(bytes: &[u8], kind: u8, len: usize) -> ElementsKind {
     }
 }
 
+/// Copies a dense plain typed array up to `max_len` into a new array without charging fuel.
+/// Callers cap `max_len` below `DENSE_SPREAD_CHUNK` so small direct copies stay zero-charge.
+#[inline(never)]
+pub(in crate::vm::iter) fn copy_plain_typed(
+    vm: &mut Vm,
+    header: ObjHeader,
+    max_len: usize,
+) -> Option<Value> {
+    let plain = header.shape == ShapeId::EMPTY
+        && vm.intrinsics.typed_array_protos.contains(&header.proto)
+        && super::builtin::typed_array_is_intact(vm);
+    let fast = (header.payload >> 32) as u32;
+    if !plain || fast == 0 {
+        return None;
+    }
+    let kind = (fast & 0xF) as u8;
+    if kind > crate::realm::TYPED_FLOAT64 {
+        return None;
+    }
+    let bytes = vm.heap.array_buffers.full_bytes_raw(fast >> 4)?;
+    let len = bytes.len() / typed_elem_size(kind);
+    if len > max_len {
+        return None;
+    }
+    let elem_kind = dense_typed_elements(bytes, kind, len);
+    Some(super::new_array(vm, elem_kind))
+}
+
 /// Copies a dense plain typed array into a new array without per-element property reads.
 /// Returns `None` for detached, subarray, resizable, external, or BigInt views.
 pub(in crate::vm::iter) fn clone_plain_typed(
@@ -636,6 +664,78 @@ mod tests {
                 "-0,-1.25,NaN,-Infinity | -2,3 | 20,30 | 9 | 4,5,6,7 | ",
                 "77/77 | TypeError | 1,2 | 88"
             )
+        );
+    }
+
+    #[test]
+    fn copy_plain_typed_respects_max_len_and_direct_boundaries() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var a1023 = new Uint8Array(1023); a1023[0] = 7; a1023[1022] = 99; \
+                 var a1024 = new Uint8Array(1024); \
+                 var sub = a1023.subarray(1, 5); \
+                 var bi = new BigInt64Array([1n, 2n]); \
+                 var extra = new Uint8Array([1, 2]); extra.x = 3;",
+            )
+            .expect("setup");
+        {
+            let vm = &mut engine.realm_mut().vm;
+            let header_of = |vm: &mut crate::vm::Vm, name: &str| {
+                let atom = vm.atoms.intern(name);
+                let id = vm
+                    .global_binding(atom)
+                    .expect(name)
+                    .value
+                    .as_object()
+                    .expect("object");
+                vm.heap.header(id)
+            };
+            let h1023 = header_of(vm, "a1023");
+            let h1024 = header_of(vm, "a1024");
+            let hsub = header_of(vm, "sub");
+            let hbi = header_of(vm, "bi");
+            let hextra = header_of(vm, "extra");
+
+            let copied = super::copy_plain_typed(vm, h1023, 1023);
+            let copied_id = copied.and_then(|v| v.as_object()).expect("direct 1023");
+            let eid = vm.heap.elements_of(copied_id).expect("elements");
+            assert_eq!(vm.heap.elements.len(eid), 1023);
+            assert!(super::copy_plain_typed(vm, h1024, 1023).is_none());
+            assert!(super::copy_plain_typed(vm, hsub, 1023).is_none());
+            assert!(super::copy_plain_typed(vm, hbi, 1023).is_none());
+            assert!(super::copy_plain_typed(vm, hextra, 1023).is_none());
+        }
+
+        let script = r#"(() => {
+  const out = [];
+  for (const n of [0, 1, 3, 4, 1023, 1024, 16384]) {
+    const ta = new Uint16Array(n);
+    for (let i = 0; i < n; i++) ta[i] = (i * 3 + 1) & 0xffff;
+    const s = [...ta];
+    const f = Array.from(ta);
+    if (!Array.isArray(s) || !Array.isArray(f)) throw new Error("not array " + n);
+    if (s.length !== n || f.length !== n) throw new Error("len " + n);
+    if (n > 0 && (s[0] !== ta[0] || f[0] !== ta[0] || s[n - 1] !== ta[n - 1] || f[n - 1] !== ta[n - 1])) {
+      throw new Error("edge " + n);
+    }
+    out.push(n + ":" + (n ? s[0] + "," + s[n - 1] : "empty"));
+  }
+  const small = new Uint8Array([2, 4, 6]);
+  out.push(Array.from(small, (x) => x + 1).join(","));
+  function Sub(len) { this.len = len; }
+  const subInst = Array.from.call(Sub, small);
+  out.push((subInst instanceof Sub) + ":" + subInst[0] + "," + subInst[2]);
+  const detached = new Uint8Array(new ArrayBuffer(4));
+  detached.buffer.transfer();
+  let detErr = "none";
+  try { Array.from(detached); } catch (e) { detErr = e.name; }
+  out.push(detErr);
+  return out.join(" | ");
+})()"#;
+        assert_eq!(
+            eval_fresh(script).expect("typed array direct boundaries"),
+            "0:empty | 1:1,1 | 3:1,7 | 4:1,10 | 1023:1,3067 | 1024:1,3070 | 16384:1,49150 | 3,5,7 | true:2,6 | TypeError"
         );
     }
 }

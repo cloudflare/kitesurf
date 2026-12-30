@@ -749,3 +749,142 @@ fn proto_method_lazy_replaces_method_right_after_first_call() {
         }
     }
 }
+
+#[test]
+fn proto_const_method_call_fast_path_and_invalidation() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        function add(a, b) { return a + b; }
+        var pair = [3, 4];
+        function callApply(f, a) { return f.apply(null, a); }
+        var dv = new DataView(new ArrayBuffer(16));
+        function callDataView(v, x) { v.setUint32(0, x); return v.getUint16(2); }
+        var list = [10, 20, 30, 40];
+        function callSplice(a, x) { return a.splice(1, 1, x)[0]; }
+        class A {}
+        class B extends A {}
+        var b = new B();
+        var aProto = A.prototype;
+        function callIsProto(p, x) { return p.isPrototypeOf(x); }
+    "#;
+    assert_eq!(
+        slow_paths(
+            &mut engine,
+            setup,
+            "callApply(add, pair); callDataView(dv, 0x0001002a); callSplice(list, 20); callIsProto(aProto, b);"
+        ),
+        NONE
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let add = global_value(vm, "add");
+        let pair = global_value(vm, "pair");
+        let dv = global_value(vm, "dv");
+        let list = global_value(vm, "list");
+        let b = global_value(vm, "b");
+        let proto_val = global_value(vm, "aProto");
+        assert_eq!(
+            call_global(vm, "callApply", &[add, pair]),
+            Value::from_i32(7)
+        );
+        assert_eq!(
+            call_global(vm, "callDataView", &[dv, Value::from_i32(0x0001_002a)]),
+            Value::from_i32(0x002a)
+        );
+        assert_eq!(
+            call_global(vm, "callSplice", &[list, Value::from_i32(99)]),
+            Value::from_i32(20)
+        );
+        assert_eq!(
+            call_global(vm, "callSplice", &[list, Value::from_i32(20)]),
+            Value::from_i32(99)
+        );
+        assert_eq!(call_global(vm, "callIsProto", &[proto_val, b]), Value::TRUE);
+        if !cfg!(feature = "gc_zeal") {
+            assert!(chunk_has_kind(vm, "callApply", IcKind::ProtoConst));
+            assert!(chunk_has_kind(vm, "callDataView", IcKind::ProtoConst));
+            assert!(chunk_has_kind(vm, "callSplice", IcKind::ProtoConst));
+            assert!(chunk_has_kind(vm, "callIsProto", IcKind::ProtoConst));
+        }
+    }
+    run(&mut engine, "add.apply = function() { return 999; };");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let add = global_value(vm, "add");
+        let pair = global_value(vm, "pair");
+        assert_eq!(
+            call_global(vm, "callApply", &[add, pair]),
+            Value::from_i32(999)
+        );
+    }
+    run(
+        &mut engine,
+        "Object.prototype.isPrototypeOf = function() { return false; };",
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let b = global_value(vm, "b");
+        let proto_val = global_value(vm, "aProto");
+        assert_eq!(
+            call_global(vm, "callIsProto", &[proto_val, b]),
+            Value::FALSE
+        );
+    }
+}
+
+#[test]
+fn polymorphic_method_call_8_classes_and_mixed_kinds() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        var classes = Array.from({ length: 8 }, function(_, k) {
+            return new Function(
+                "return class C" + k + " { constructor() { this.a" + k + " = 1; } size() { return " + k + "; } }"
+            )();
+        });
+        var things = classes.map(function(C) { return new C(); });
+        function callPoly(arr) {
+            var s = 0;
+            for (var i = 0; i < 8; i++) s += arr[i].size();
+            return s;
+        }
+    "#;
+    assert_eq!(slow_paths(&mut engine, setup, "callPoly(things)"), NONE);
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let things = global_value(vm, "things");
+        assert_eq!(call_global(vm, "callPoly", &[things]), Value::from_i32(28));
+        if !cfg!(feature = "gc_zeal") {
+            assert!(chunk_has_kind(vm, "callPoly", IcKind::Polymorphic));
+        }
+    }
+    run(
+        &mut engine,
+        "classes[5].prototype.size = function() { return 50; };",
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let things = global_value(vm, "things");
+        assert_eq!(call_global(vm, "callPoly", &[things]), Value::from_i32(73));
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"
+                class P { m() { return this.tag + 1; } }
+                var p = new P(); p.tag = 10;
+                var own = { tag: 20, m() { return this.tag + 2; } };
+                var acc = { tag: 30 };
+                Object.defineProperty(acc, "m", {
+                    get() { return function() { return this.tag + 3; }; }
+                });
+                function callMixed(o) { return o.m(); }
+                var total = 0;
+                for (var i = 0; i < 4; i++) {
+                    total += callMixed(p) + callMixed(own) + callMixed(acc);
+                }
+                String(total)
+            "#
+        ),
+        "264"
+    );
+}

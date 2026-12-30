@@ -866,6 +866,7 @@ fn try_collect_direct(vm: &mut Vm, source: Value, max_len: usize) -> Option<Valu
             }
             None
         }
+        ObjectKind::TypedArray => crate::vm::iter::seq::copy_plain_typed(vm, header, max_len),
         ObjectKind::Ordinary => {
             if Some(header.shape) == vm.intrinsics.collection_iterator_shape {
                 if let Some((target, kind, position)) = plain_map_iterator(vm, id) {

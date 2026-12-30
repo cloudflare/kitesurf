@@ -747,20 +747,18 @@ fn view_pic_get(
     view_pic_rest(vm, view.cells, table_index, atom, recv, start_idx)
 }
 
-/// Scans PIC slots starting at `start_idx` for non-own cache kinds or slots beyond the first two.
-/// Keeping the loop out of line avoids V8 loop stack checks and spills in `run_u32`.
-#[inline(never)]
-fn view_pic_rest(
+/// Scans PIC slots from `start_idx` for a shape hit across own and inherited cache kinds.
+/// Shared by `view_pic_rest` and `fast_method_object_rest` to avoid nested cold calls.
+#[inline(always)]
+fn view_pic_scan(
     vm: &mut Vm,
     cells: *mut u64,
     table_index: u32,
     atom: Atom,
     recv: Value,
+    id: ObjectId,
     start_idx: usize,
 ) -> Value {
-    let Some(id) = recv.as_object() else {
-        return Value::EMPTY;
-    };
     let Some(table) = super::dispatch_cold::active_chunk_body(vm)
         .pics
         .get(table_index as usize)
@@ -857,6 +855,23 @@ fn view_pic_rest(
         }
     }
     Value::EMPTY
+}
+
+/// Scans PIC slots starting at `start_idx` for non-own cache kinds or slots beyond the first two.
+/// Keeping the loop out of line avoids V8 loop stack checks and spills in `run_u32`.
+#[inline(never)]
+fn view_pic_rest(
+    vm: &mut Vm,
+    cells: *mut u64,
+    table_index: u32,
+    atom: Atom,
+    recv: Value,
+    start_idx: usize,
+) -> Value {
+    let Some(id) = recv.as_object() else {
+        return Value::EMPTY;
+    };
+    view_pic_scan(vm, cells, table_index, atom, recv, id, start_idx)
 }
 
 #[inline(always)]
@@ -988,25 +1003,41 @@ impl MethodHit {
     }
 }
 
-/// Handles rarer object IC kinds in `CallMethodIc` out of line so the hot shortcut,
-/// prototype-method, and own-property checks stay direct branches without a jump table.
+/// Handles rarer object IC kinds in `CallMethodIc` out of line so hot monomorphic checks stay
+/// direct branches without eager `pics` loads or a jump table in `run_u32`.
 #[inline(never)]
 fn fast_method_object_rest(
     vm: &mut Vm,
     ic_index: u8,
     slot_aux: u64,
-    kind: u32,
     recv: Value,
     id: ObjectId,
 ) -> Value {
-    let view = RawView {
-        cells: vm.heap.cells.as_mut_ptr() as *mut u64,
-        pics: super::dispatch_cold::active_chunk_body(vm).pics.as_ptr(),
-    };
-    if kind == IcKind::ProtoConst as u32 {
-        return view_proto_get(view.cells, vm, ic_index, slot_aux, id);
+    let kind = (slot_aux as u32) & 0xFF;
+    let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    if kind == IcKind::Polymorphic as u32 {
+        let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+        return view_pic_scan(vm, cells, (slot_aux >> 32) as u32, atom, recv, id, 0);
     }
-    fast_get_object_rest(vm, view, ic_index, slot_aux, kind, recv, id)
+    match kind {
+        k if k == IcKind::Dictionary as u32 => {
+            let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+            view_dictionary(vm, cells, atom, id)
+        }
+        k if k == IcKind::OwnAccessor as u32
+            || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
+        {
+            eval_accessor_fast(vm, cells, ic_index, slot_aux, recv)
+        }
+        k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
+            view_elsewhere(vm, cells, ic_index, slot_aux as u32, id)
+        }
+        k if k == IcKind::ArrayLength as u32 => {
+            let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+            view_array_length(cells, vm, shape, id)
+        }
+        _ => Value::EMPTY,
+    }
 }
 
 #[inline(always)]
@@ -1026,6 +1057,10 @@ pub(crate) fn fast_method_get(vm: &mut Vm, ic_index: u8, slot_aux: u64, obj: Val
         if kind == IcKind::ProtoMethod as u32 {
             return MethodHit::ProtoMethod(id);
         }
+        if kind == IcKind::ProtoConst as u32 {
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            return MethodHit::from_value(view_proto_get(cells, vm, ic_index, slot_aux, id));
+        }
         if kind == IcKind::OwnShortcut as u32 {
             let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
             if id.raw() == shape.0 && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32
@@ -1039,9 +1074,7 @@ pub(crate) fn fast_method_get(vm: &mut Vm, ic_index: u8, slot_aux: u64, obj: Val
             let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
             return MethodHit::from_value(view_own_id(vm, cells, shape, slot_aux, id));
         }
-        return MethodHit::from_value(fast_method_object_rest(
-            vm, ic_index, slot_aux, kind, obj, id,
-        ));
+        return MethodHit::from_value(fast_method_object_rest(vm, ic_index, slot_aux, obj, id));
     }
     let member_kind = if let Some(id) = obj.as_string() {
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
