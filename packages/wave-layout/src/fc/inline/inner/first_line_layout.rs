@@ -10,7 +10,7 @@ use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, LogicalEdges, LogicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, extract_box_style, FloatSide, PositionKind};
-use super::{Atomic, Item, PlanInput};
+use super::{style_by_id, Atomic, Item, PlanInput};
 use super::bidi::bidi_level_at;
 use super::line_break::make_plans;
 use super::collect::collect;
@@ -75,6 +75,9 @@ pub(super) fn prepare_first_line(
     root_plaintext: bool,
     relative_block: Option<f32>,
     strut_quirks: bool,
+    exclusions: &ExclusionSpace,
+    block_origin: f32,
+    exclusion_inline_origin: f32,
 ) {
     let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
     let base_line = FirstLineRun::new(
@@ -137,7 +140,8 @@ pub(super) fn prepare_first_line(
     }
     let indent = first_line_indent(ctx.boxes, box_id, style, Some(inline));
     let strut_height = strut_line_height(style, &ctx.text.fonts);
-    let mut measuring_exclusions = ExclusionSpace::new();
+    let line_style = style_by_id(ctx.boxes, &s.dom_styles, pseudo_style).clone();
+    let mut measuring_exclusions = exclusions.clone();
     make_plans(
         PlanInput {
             items: &s.items,
@@ -151,11 +155,11 @@ pub(super) fn prepare_first_line(
             fonts: &ctx.text.fonts,
             style,
             inline,
-            block_origin: 0.0,
-            exclusion_inline_origin: 0.0,
+            block_origin,
+            exclusion_inline_origin,
             indent,
             strut_height,
-            first_line_style: None,
+            first_line_style: Some(&line_style),
             wrap: style.white_space.allows_wrap(),
             quirks: strut_quirks,
             para_base: &s.para_base,

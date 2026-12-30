@@ -419,6 +419,16 @@ pub fn layout_inline(
     } else {
         definite_block
     };
+    let exclusion_block_origin = if establishes_bfc {
+        0.0
+    } else {
+        space.fragmentainer_offset + edges.logical.block_start
+    };
+    let exclusion_inline_origin = if establishes_bfc {
+        0.0
+    } else {
+        space.bfc_inline_offset + edges.logical.inline_start
+    };
     if let Some(source) = ctx.first_line_sources.get(&box_id).cloned() {
         prepare_first_line(
             ctx,
@@ -434,6 +444,9 @@ pub fn layout_inline(
             root_plaintext,
             relative_block,
             strut_quirks,
+            exclusions,
+            exclusion_block_origin,
+            exclusion_inline_origin,
         );
     } else {
         let key = ContentKey {
@@ -727,16 +740,6 @@ pub fn layout_inline(
         .first_line
         .as_ref()
         .map(|line| style_by_id(ctx.boxes, &s.dom_styles, line.pseudo_style).clone());
-    let exclusion_block_origin = if establishes_bfc {
-        0.0
-    } else {
-        space.fragmentainer_offset + edges.logical.block_start
-    };
-    let exclusion_inline_origin = if establishes_bfc {
-        0.0
-    } else {
-        space.bfc_inline_offset + edges.logical.inline_start
-    };
     let (mut trim_start, mut trim_end) = crate::fc::text_box::asks(style, space);
     if crate::fc::text_box::ignores(ctx, box_id)
         || crate::fc::text_box::placeholder_line(ctx.boxes, box_id)

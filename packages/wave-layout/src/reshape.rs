@@ -252,8 +252,10 @@ impl LayoutEngine {
             path.push((step, fragment));
             current = fragment.parent;
         }
-        let is_evicted = |(_, fragment): &(FragmentId, Fragment)| {
+        let is_evicted = |(id, fragment): &(FragmentId, Fragment)| {
             matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+                || (matches!(fragment.payload(), FragmentPayload::LineRange { .. })
+                    && self.fragments.partial_lines(*id).is_some())
         };
         let Some(outermost) = path.iter().rposition(is_evicted) else {
             return false;

@@ -1197,12 +1197,16 @@ fn vertical_align_super_shifts_text_run() {
     assert!(glyph.y_offset < 0.0, "y_offset={}", glyph.y_offset);
 }
 fn layout_document(html: &str) -> (wave_dom::Document, crate::LayoutEngine) {
+    let (doc, engine, _) = layout_document_with_text(html);
+    (doc, engine)
+}
+fn layout_document_with_text(html: &str) -> (wave_dom::Document, crate::LayoutEngine, TextContext) {
     let mut doc = wave_dom::Document::from_html(html);
     doc.resolve_styles();
     let mut engine = crate::LayoutEngine::new();
     let mut tx = TextContext::new();
     engine.layout_document(&doc, &mut tx);
-    (doc, engine)
+    (doc, engine, tx)
 }
 fn query(doc: &wave_dom::Document, selector: &str) -> NodeId {
     doc.query_selector(doc.root(), selector)
@@ -3963,5 +3967,147 @@ fn nested_inline_containing_blocks_carry_to_absolute_descendants() {
     assert!(
         (fabs.x - filtered.x).abs() < 0.5,
         "filtered={filtered:?} fabs={fabs:?}"
+    );
+}
+
+#[test]
+fn padded_unbreakable_span_beside_float_moves_below_it() {
+    let css = "<!doctype html><style>body{margin:0;font:16px monospace}#c{width:100px}#f{float:left;width:60px;height:24px}</style>";
+    let text_rects = |body: &str| {
+        let (doc, engine) = layout_document(&format!("{css}{body}"));
+        let span = query(&doc, "#s");
+        let text = doc.links(span).and_then(|l| l.first_child()).expect("text");
+        engine.client_rects(text)
+    };
+    let padded = text_rects(
+        "<div id=c><div id=f></div><span id=s style='padding-left:5px'>WIDE</span></div>",
+    );
+    assert!(!padded.is_empty(), "padded rect");
+    assert!(
+        padded[0].y >= 24.0 - 1e-3,
+        "span stays beside float: {:?}",
+        padded[0]
+    );
+    assert!(
+        padded[0].x < 10.0,
+        "span starts at the box edge: {:?}",
+        padded[0]
+    );
+    let fits = text_rects("<div id=c><div id=f></div><span id=s>WIDE</span></div>");
+    assert!(!fits.is_empty(), "control rect");
+    assert!(
+        fits[0].y.abs() < 1e-3 && fits[0].x >= 60.0 - 1e-3,
+        "control beside float: {:?}",
+        fits[0]
+    );
+    let narrow =
+        text_rects("<div id=c><div id=f></div><span id=s style='padding-left:5px'>WI</span></div>");
+    assert!(!narrow.is_empty(), "narrow rect");
+    assert!(
+        narrow[0].y.abs() < 1e-3 && narrow[0].x >= 60.0 - 1e-3,
+        "narrow beside float: {:?}",
+        narrow[0]
+    );
+}
+
+#[test]
+fn first_line_style_beside_an_outer_float_uses_the_float_band() {
+    let css = "<!doctype html><style>body{margin:0}#c{width:200px;font:16px monospace}p{margin:0}p::first-line{font-size:32px}#f{float:left;width:80px;height:100px}</style>";
+    let lines = |body: &str| {
+        let (doc, engine) = layout_document(&format!("{css}{body}"));
+        let p = query(&doc, "#p");
+        let id = *engine
+            .fragments()
+            .fragments_for_node(p)
+            .first()
+            .expect("p fragment");
+        let frag = engine.fragments().get(id).expect("fragment");
+        engine
+            .fragments()
+            .lines_for(frag)
+            .iter()
+            .map(|line| {
+                let runs: Vec<(f32, f32, f32)> = engine
+                    .fragments()
+                    .line_items(line)
+                    .iter()
+                    .filter_map(|item| match item {
+                        LineItem::TextRun {
+                            x,
+                            width,
+                            font_size_px,
+                            ..
+                        } => Some((*x, *width, *font_size_px)),
+                        _ => None,
+                    })
+                    .collect();
+                (line.rect, runs)
+            })
+            .collect::<Vec<_>>()
+    };
+    let with_float =
+        lines("<div id=c><div id=f></div><p id=p>aaaa bbbb cccc dddd eeee ffff gggg</p></div>");
+    assert!(with_float.len() >= 2, "lines={with_float:?}");
+    let width = |line: &(crate::geometry::PhysicalRect, Vec<(f32, f32, f32)>)| {
+        line.1.iter().map(|(_, width, _)| *width).sum::<f32>()
+    };
+    assert!(
+        width(&with_float[0]) <= 120.0 + 1.0,
+        "first line stays in the float band: {:?}",
+        with_float[0]
+    );
+    assert!(
+        with_float[0].1.iter().all(|(x, _, _)| *x >= 80.0 - 1e-3),
+        "first line starts beside float: {:?}",
+        with_float[0].1
+    );
+    assert!(
+        with_float[0].1.iter().any(|(_, _, size)| *size > 20.0),
+        "first line uses the larger font: {:?}",
+        with_float[0].1
+    );
+    assert!(
+        with_float[1].1.iter().all(|(_, _, size)| *size < 20.0),
+        "second line is not first-line styled: {:?}",
+        with_float[1].1
+    );
+    let alone = lines("<div id=c><p id=p>aaaa bbbb cccc dddd eeee ffff gggg</p></div>");
+    assert!(
+        width(&alone[0]) > 120.0,
+        "no float fits more on the first line: {:?}",
+        alone[0]
+    );
+    assert!(
+        alone[0].1.iter().all(|(x, _, _)| *x < 1.0),
+        "no float starts at the box: {:?}",
+        alone[0].1
+    );
+    assert!(alone[0].1.iter().any(|(_, _, size)| *size > 20.0));
+}
+
+#[test]
+fn plaintext_trailing_spaces_take_the_paragraph_base_direction() {
+    let css = "<!doctype html><style>body{margin:0;font:16px monospace}#c{width:200px;unicode-bidi:plaintext;text-align:left;white-space:pre}</style>";
+    let trailing_x = |dir: &str, content: &str| {
+        let (doc, engine, tx) =
+            layout_document_with_text(&format!("{css}<div id=c style='{dir}'>{content}</div>"));
+        let c = query(&doc, "#c");
+        let text = doc.links(c).and_then(|l| l.first_child()).expect("text");
+        let len = doc.text(text).expect("text").chars().count();
+        let rects = engine.text_rects(&doc, &tx, text, len - 3..len);
+        assert!(!rects.is_empty(), "trailing space rect {dir} {content}");
+        rects[0].x
+    };
+    let hebrew = "\u{05D0}\u{05D1}\u{05D2}   ";
+    let plaintext_rtl = trailing_x("", hebrew);
+    let explicit_rtl = trailing_x("direction:rtl", hebrew);
+    let plaintext_ltr = trailing_x("", "abc   ");
+    assert!(
+        (plaintext_rtl - explicit_rtl).abs() < 0.5,
+        "plaintext {plaintext_rtl} explicit {explicit_rtl}"
+    );
+    assert!(
+        plaintext_ltr > plaintext_rtl + 10.0,
+        "ltr {plaintext_ltr} rtl {plaintext_rtl}"
     );
 }

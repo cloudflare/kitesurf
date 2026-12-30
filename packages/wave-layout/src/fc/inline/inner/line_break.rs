@@ -737,6 +737,20 @@ pub(super) fn make_plans(
                     wrapped = true;
                     break;
                 }
+                if !prev_break_after && last_break.is_none() {
+                    if let Some(delta) = first_item_retry(
+                        exclusions,
+                        at,
+                        used + width,
+                        band_width,
+                        first_indent,
+                        step,
+                        within,
+                    ) {
+                        retry_advance = Some(delta);
+                        break;
+                    }
+                }
             }
             has_opened |= matches!(item, Item::Edge(index) if edges.get(*index as usize).is_some_and(|edge| edge.start));
             match item {
