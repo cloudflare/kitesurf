@@ -8,7 +8,7 @@ use std::hash::Hasher;
 
 use rustc_hash::FxHasher;
 
-use super::{FragmentRare, FragmentTree, FLAG_OWNS_RARE, NO_RARE};
+use super::{FragmentRare, FragmentTree, RareEdges, FLAG_OWNS_RARE, NO_EDGES, NO_RARE};
 use crate::FragmentId;
 
 /// The latest record of cold data for one hash of it. Its owner may still change it, until another
@@ -19,28 +19,38 @@ pub(super) struct RareEntry {
     owner: Option<FragmentId>,
 }
 
-/// Hash of a record's content, with `-0.0` hashing as `0.0` like `PartialEq` treats it.
-pub(super) fn rare_hash(rare: &FragmentRare) -> u64 {
-    let pair = |a: f32, b: f32| {
-        let a = if a == 0.0 { 0 } else { a.to_bits() };
-        let b = if b == 0.0 { 0 } else { b.to_bits() };
-        (u64::from(a) << 32) | u64::from(b)
-    };
+fn pair(a: f32, b: f32) -> u64 {
+    let a = if a == 0.0 { 0 } else { a.to_bits() };
+    let b = if b == 0.0 { 0 } else { b.to_bits() };
+    (u64::from(a) << 32) | u64::from(b)
+}
+
+fn edges_hash(edges: &RareEdges) -> u64 {
     let words = [
-        pair(rare.padding.top, rare.padding.right),
-        pair(rare.padding.bottom, rare.padding.left),
-        pair(rare.border.top, rare.border.right),
-        pair(rare.border.bottom, rare.border.left),
-        pair(rare.margin.top, rare.margin.right),
-        pair(rare.margin.bottom, rare.margin.left),
-        pair(rare.ink_overflow.x, rare.ink_overflow.y),
-        pair(rare.ink_overflow.width, rare.ink_overflow.height),
-        pair(rare.scroll_overflow.width, rare.scroll_overflow.height),
+        pair(edges.padding.top, edges.padding.right),
+        pair(edges.padding.bottom, edges.padding.left),
+        pair(edges.border.top, edges.border.right),
+        pair(edges.border.bottom, edges.border.left),
+        pair(edges.margin.top, edges.margin.right),
+        pair(edges.margin.bottom, edges.margin.left),
     ];
     let mut hash = FxHasher::default();
     for word in words {
         hash.write_u64(word);
     }
+    hash.finish()
+}
+
+/// Hash of a record's content, with `-0.0` hashing as `0.0` like `PartialEq` treats it.
+pub(super) fn rare_hash(rare: &FragmentRare) -> u64 {
+    let mut hash = FxHasher::default();
+    hash.write_u32(rare.edges);
+    hash.write_u64(pair(rare.ink_overflow.x, rare.ink_overflow.y));
+    hash.write_u64(pair(rare.ink_overflow.width, rare.ink_overflow.height));
+    hash.write_u64(pair(
+        rare.scroll_overflow.width,
+        rare.scroll_overflow.height,
+    ));
     let z_index = match rare.z_index {
         Some(z_index) => (u64::from(z_index as u32) << 1) | 1,
         None => 0,
@@ -50,6 +60,128 @@ pub(super) fn rare_hash(rare: &FragmentRare) -> u64 {
 }
 
 impl FragmentTree {
+    /// The edge set named by `id`, or the default when it names none.
+    pub(super) fn edge_set(&self, id: u32) -> RareEdges {
+        if id == NO_EDGES {
+            return RareEdges::default();
+        }
+        self.edges.get(id as usize).copied().unwrap_or_default()
+    }
+
+    /// Share an edge set with every fragment of the tree that has the same one.
+    pub(super) fn intern_edges(&mut self, edges: RareEdges) -> u32 {
+        if edges == RareEdges::default() {
+            return NO_EDGES;
+        }
+        let hash = edges_hash(&edges);
+        if let Some(&id) = self.edge_index.get(&hash) {
+            if self.edges.get(id as usize) == Some(&edges) {
+                return id;
+            }
+        }
+        let Ok(id) = u32::try_from(self.edges.len()) else {
+            return NO_EDGES;
+        };
+        if id == NO_EDGES {
+            return NO_EDGES;
+        }
+        self.edges.push(edges);
+        self.edge_index.insert(hash, id);
+        id
+    }
+
+    /// Drop edge records added since `len`, with the index entries that name them.
+    pub(super) fn rollback_edges(&mut self, len: usize) {
+        let len = len.min(self.edges.len());
+        // A surviving record may name an edge set that the trial made, so keep that set.
+        let mut kept = Vec::new();
+        for (index, record) in self.rare.iter().enumerate() {
+            let id = record.edges;
+            if id != NO_EDGES && id as usize >= len {
+                kept.push((
+                    index,
+                    self.edges.get(id as usize).copied().unwrap_or_default(),
+                ));
+            }
+        }
+        for edge in self.edges.drain(len..) {
+            let hash = edges_hash(&edge);
+            if self
+                .edge_index
+                .get(&hash)
+                .is_some_and(|&id| id as usize >= len)
+            {
+                self.edge_index.remove(&hash);
+            }
+        }
+        for (index, set) in kept {
+            let id = self.intern_edges(set);
+            if let Some(record) = self.rare.get_mut(index) {
+                record.edges = id;
+            }
+        }
+        if self.edge_copy.is_some_and(|(_, to)| to as usize >= len) {
+            self.edge_copy = None;
+        }
+    }
+
+    /// Drop the edge records that no surviving rare record names.
+    pub(super) fn compact_edges(&mut self) {
+        let old_len = self.edges.len();
+        let mut remap = vec![u32::MAX; old_len];
+        for record in &self.rare {
+            let slot = record.edges as usize;
+            if record.edges != NO_EDGES && slot < old_len {
+                remap[slot] = 0;
+            }
+        }
+        let mut write = 0u32;
+        for old in 0..old_len {
+            if remap[old] == u32::MAX {
+                continue;
+            }
+            let record = self.edges[old];
+            self.edges[write as usize] = record;
+            remap[old] = write;
+            write += 1;
+        }
+        self.edges.truncate(write as usize);
+        for record in &mut self.rare {
+            if record.edges == NO_EDGES {
+                continue;
+            }
+            let slot = remap
+                .get(record.edges as usize)
+                .copied()
+                .unwrap_or(u32::MAX);
+            record.edges = if slot == u32::MAX { NO_EDGES } else { slot };
+        }
+        self.edge_index.clear();
+        for (id, edges) in self.edges.iter().enumerate() {
+            self.edge_index.insert(edges_hash(edges), id as u32);
+        }
+        self.edge_copy = None;
+    }
+
+    /// Copy a rare record from `src`, sharing the edge set that the source names.
+    pub(super) fn put_copied_rare(
+        &mut self,
+        src: &FragmentTree,
+        id: FragmentId,
+        mut rare: FragmentRare,
+    ) {
+        let old = rare.edges;
+        if old != NO_EDGES {
+            let set = src.edge_set(old);
+            let new = match self.edge_copy {
+                Some((from, to)) if from == old && self.edges.get(to as usize) == Some(&set) => to,
+                _ => self.intern_edges(set),
+            };
+            self.edge_copy = Some((old, new));
+            rare.edges = new;
+        }
+        self.put_rare(id, rare);
+    }
     /// Give a new fragment its cold data. Boxes of one style mostly have the same, and then they
     /// share the record, which nothing may change from there on.
     pub(super) fn put_rare(&mut self, id: FragmentId, rare: FragmentRare) {

@@ -277,7 +277,7 @@ fn line_boxes_glyphs_and_side_tables_store_ranges() {
 }
 #[test]
 fn fragment_rare_and_flags_fit_budgets() {
-    assert!(size_of::<super::FragmentRare>() <= 80);
+    assert!(size_of::<super::FragmentRare>() <= 40);
     let init = FragmentInit::new(box_id(0), None, rect(0.0, 0.0, 10.0, 10.0))
         .fixed_position(true)
         .inline_level(true);
@@ -754,17 +754,29 @@ fn rare_records_share_for_one_two_and_nine_fragments() {
             assert_eq!(tree.get(id).expect("fragment").padding(&tree), padding);
         }
     }
-    let positive = super::FragmentRare {
+    let positive_edges = super::RareEdges {
         padding: edges(0.0, -0.0, 1.0, 2.0),
         ..Default::default()
     };
-    let negative = super::FragmentRare {
+    let negative_edges = super::RareEdges {
         padding: edges(-0.0, 0.0, 1.0, 2.0),
+        ..Default::default()
+    };
+    let mut edge_tree = FragmentTree::new();
+    let positive = super::FragmentRare {
+        edges: edge_tree.intern_edges(positive_edges),
+        ..Default::default()
+    };
+    let negative = super::FragmentRare {
+        edges: edge_tree.intern_edges(negative_edges),
         ..Default::default()
     };
     assert_eq!(super::rare_hash(&positive), super::rare_hash(&negative));
     let changed = super::FragmentRare {
-        padding: edges(0.0, 0.0, 1.0, 2.5),
+        edges: edge_tree.intern_edges(super::RareEdges {
+            padding: edges(0.0, 0.0, 1.0, 2.5),
+            ..Default::default()
+        }),
         ..positive
     };
     assert_ne!(super::rare_hash(&positive), super::rare_hash(&changed));

@@ -448,39 +448,42 @@ impl FragmentTree {
     /// second list would add its size at the time when the least memory is left.
     fn move_rare_together(&mut self) {
         let old_len = self.rare.len();
-        if old_len == 0 {
-            return;
-        }
-        let mut remap = vec![u32::MAX; old_len];
-        let mut order: Vec<u32> = Vec::new();
-        for index in 0..self.alloc_order.len() {
-            let id = self.alloc_order[index];
-            let Some(old) = self.get(id).map(|fragment| fragment.rare_idx) else {
-                continue;
-            };
-            if old == NO_RARE {
-                continue;
+        if old_len > 0 {
+            // Mark the records that live fragments still name, then compact them in place in slot
+            // order, so no second list is alive at the time when the least memory is left.
+            let mut remap = vec![u32::MAX; old_len];
+            for &id in &self.alloc_order {
+                let Some(old) = self.get(id).map(|fragment| fragment.rare_idx) else {
+                    continue;
+                };
+                if old != NO_RARE {
+                    remap[old as usize] = 0;
+                }
             }
-            let slot = remap[old as usize];
-            let new = if slot == u32::MAX {
-                let new = u32_len(order.len());
-                remap[old as usize] = new;
-                order.push(old);
-                new
-            } else {
-                slot
-            };
-            if let Some(fragment) = self.get_mut(id) {
-                fragment.rare_idx = new;
+            let mut write = 0u32;
+            for old in 0..old_len {
+                if remap[old] == u32::MAX {
+                    continue;
+                }
+                let record = self.rare[old];
+                self.rare[write as usize] = record;
+                remap[old] = write;
+                write += 1;
+            }
+            self.rare.truncate(write as usize);
+            for index in 0..self.alloc_order.len() {
+                let id = self.alloc_order[index];
+                let Some(old) = self.get(id).map(|fragment| fragment.rare_idx) else {
+                    continue;
+                };
+                if old != NO_RARE {
+                    if let Some(fragment) = self.get_mut(id) {
+                        fragment.rare_idx = remap[old as usize];
+                    }
+                }
             }
         }
-        // Fragments with the same data share a record, and have to share it afterwards too. Whoever
-        // owned a recent record can be gone, so new fragments start with records of their own.
-        let mut rare = Vec::with_capacity(order.len());
-        for old in order {
-            rare.push(self.rare[old as usize]);
-        }
-        self.rare = rare;
+        self.compact_edges();
         self.rare_index.clear();
         self.rare_index.shrink_to_fit();
         self.rare_changed = None;
