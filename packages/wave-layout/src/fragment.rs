@@ -988,7 +988,7 @@ pub struct FragmentTree {
     node_extra_nodes: DenseBits,
     inline_node_extra: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_extra_seen: FxHashSet<(NodeId, FragmentId)>,
-    inline_log: Vec<InlineChange>,
+    inline_log: SpanArena<InlineChange>,
     /// How many marks are still open. Only a rollback to one of them can undo a registration,
     /// so none is logged while this is zero.
     open_marks: u32,
@@ -1064,7 +1064,7 @@ impl FragmentTree {
         self.line_items.shrink_to_fit();
         self.shaped_glyphs.shrink_to_fit();
         trim(&mut self.alloc_order);
-        trim(&mut self.inline_log);
+        self.inline_log.shrink_to_fit();
         self.extras.shrink_to_fit();
         self.partial_lines.shrink_to_fit();
         self.evicted_shifts.shrink_to_fit();

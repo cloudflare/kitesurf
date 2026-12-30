@@ -803,7 +803,10 @@ impl Walker<'_, '_> {
             style.width
         };
         let settles_top = self.collapse_top_open && kind == BoxKind::AnonymousBlock;
-        let beside = plan.avoid_floats && plan.child_bfc && inline_style.is_auto_sizing();
+        let beside = plan.avoid_floats
+            && plan.child_bfc
+            && inline_style.is_auto_sizing()
+            && !self.exclusions.is_empty();
         let ruby = self.ctx.boxes.has_ruby() && self.ctx.has_only_inline_children(child);
         let mark = (settles_top || beside || ruby).then(|| self.ctx.mark());
         if plan.mirrored {
@@ -827,9 +830,6 @@ impl Walker<'_, '_> {
             self.exclusions.toggle_mirror(self.bfc_container_inline);
         }
         self.place_in_flow(child, style, kind, &plan, mark, fragment);
-        if mark.is_some() {
-            self.ctx.fragments.release();
-        }
     }
 
     /// Margins adjoining this block's top edge, without the ones of the child being placed.
@@ -1199,6 +1199,9 @@ impl Walker<'_, '_> {
         let base_pending = self.pending;
         let (clear_start, clear_end) = clear_flags(style.clear, self.dir);
         let Some(fragment_ref) = self.ctx.fragments.get(fragment) else {
+            if mark.is_some() {
+                self.ctx.fragments.release();
+            }
             return;
         };
         let mut margin = fragment_ref.margin(self.ctx.fragments);
@@ -1346,14 +1349,13 @@ impl Walker<'_, '_> {
                 self.exclusions.move_open_floats(closed_strut.sum());
                 band = self.local_float_band(top_shift, child_inline, child_block, inline_margins);
             }
-            if child_bfc
-                && inline_style.is_auto_sizing()
-                && band.0 > self.bfc_block_offset + search_top + FIT_SLACK
-            {
+            let is_moved = band.0 > self.bfc_block_offset + search_top + FIT_SLACK;
+            let is_sized_by_band = child_bfc && inline_style.is_auto_sizing() && is_moved;
+            // Without floats the band is all of the block, as in the first layout.
+            if let Some(mark) = mark.filter(|_| is_sized_by_band) {
                 let beside = if collapses || orthogonal || kind == BoxKind::Table {
                     None
                 } else {
-                    let mark = mark.expect("a box beside floats needs its mark");
                     self.layout_beside_floats(child, style, plan, mark, search_top, child_block)
                 };
                 let band_available = band.2 - band.1 + inline_margins.0 + inline_margins.1;
@@ -1361,7 +1363,6 @@ impl Walker<'_, '_> {
                     band = beside_band;
                     Some(fragment)
                 } else if (band_available - child_inline).abs() > FIT_SLACK {
-                    let mark = mark.expect("a box laid out again in its band needs its mark");
                     self.ctx.take_back(mark);
                     Some(self.layout_in_band(child, &plan.space, band_available))
                 } else {
@@ -1476,6 +1477,9 @@ impl Walker<'_, '_> {
                     };
                 }
             }
+        }
+        if mark.is_some() {
+            self.ctx.fragments.release();
         }
         let (rel_x, rel_y) = relative_offset(
             style,

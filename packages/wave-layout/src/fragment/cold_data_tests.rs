@@ -272,10 +272,10 @@ fn a_layout_leaves_no_undo_log_behind() {
         .iter(SlotKind::Inline)
         .count();
     assert!(texts >= 40, "{texts} links and texts");
-    assert_eq!(page.engine.fragments().inline_log.capacity(), 0);
+    assert_eq!(page.engine.fragments().inline_log.bytes_held(), 0);
     let changed = page.select(".row")[9];
     page.set_style(changed, "width: 300px");
-    assert_eq!(page.engine.fragments().inline_log.capacity(), 0);
+    assert_eq!(page.engine.fragments().inline_log.bytes_held(), 0);
 }
 
 #[test]

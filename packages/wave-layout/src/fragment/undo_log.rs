@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::rare::rare_hash;
-use super::{Fragment, FragmentMark, FragmentPayload, FragmentTree, SlotKind};
+use super::{Fragment, FragmentMark, FragmentPayload, FragmentTree, SlotKind, SpanArena};
 use crate::FragmentId;
 
 /// One registration of a node with the fragment that holds its text, and the fragment it took
@@ -56,8 +56,8 @@ where
     removed
 }
 
-/// Entries of the undo log kept for the next mark once the last one closes.
-const INLINE_LOG_KEEP: usize = 64;
+/// Bytes of the undo log kept for the next mark once the last one closes.
+const INLINE_LOG_KEEP: usize = 1024;
 
 impl FragmentTree {
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
@@ -103,7 +103,7 @@ impl FragmentTree {
         is_outdated: impl Fn(&Self, FragmentId) -> bool,
     ) {
         for index in before.inline_log..self.inline_log.len() {
-            let InlineChange::Line(node, _) = self.inline_log[index] else {
+            let InlineChange::Line(node, _) = self.inline_log.view()[index] else {
                 continue;
             };
             let tree: &Self = self;
@@ -156,7 +156,7 @@ impl FragmentTree {
         if self.open_marks == 0 {
             return;
         }
-        self.inline_log.push(change);
+        self.inline_log.push_span(std::slice::from_ref(&change));
         #[cfg(test)]
         {
             self.inline_log_peak = self.inline_log_peak.max(self.inline_log.len());
@@ -185,7 +185,7 @@ impl FragmentTree {
     /// Release what only a rollback needs. No mark outlives its layout, and the log has an entry
     /// for every inline element and every text of the page.
     pub(crate) fn drop_undo_log(&mut self) {
-        self.inline_log = Vec::new();
+        self.inline_log = SpanArena::default();
         self.open_marks = 0;
     }
 
@@ -195,9 +195,9 @@ impl FragmentTree {
         if self.open_marks > 0 {
             return;
         }
-        self.inline_log.clear();
-        if self.inline_log.capacity() > INLINE_LOG_KEEP {
-            self.inline_log.shrink_to(INLINE_LOG_KEEP);
+        self.inline_log.truncate(0);
+        if self.inline_log.bytes_held() > INLINE_LOG_KEEP {
+            self.inline_log.shrink_to_fit();
         }
     }
 
@@ -210,9 +210,10 @@ impl FragmentTree {
         // Undoing each registration, and not only dropping those of freed fragments, keeps a node
         // that was laid out before the probe findable without a search through the whole tree.
         while self.inline_log.len() > mark.inline_log {
-            if let Some(change) = self.inline_log.pop() {
-                self.undo_inline_change(change);
-            }
+            let last = self.inline_log.len() - 1;
+            let change = self.inline_log.view()[last];
+            self.inline_log.truncate(last);
+            self.undo_inline_change(change);
         }
         while self.alloc_order.len() > mark.alloc_order {
             if let Some(id) = self.alloc_order.pop() {

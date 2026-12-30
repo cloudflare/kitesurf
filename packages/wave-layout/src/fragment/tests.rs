@@ -1006,3 +1006,71 @@ fn twenty_thousand_glyphs_keep_lines_and_items() {
         .iter()
         .all(|&bytes| bytes <= 64 * 1024));
 }
+
+#[test]
+fn inline_log_chunks_stay_within_64k_and_are_freed() {
+    let mut tree = FragmentTree::new();
+    let frag = tree.alloc_fragment(empty_fragment(0, None));
+    let mark = tree.mark();
+    for index in 0..5000 {
+        let node = NodeId::from_index(100 + index).expect("node");
+        tree.register_inline_node(node, frag);
+    }
+    let bytes = tree.inline_log.chunk_bytes();
+    assert!(bytes.len() >= 2, "{bytes:?}");
+    assert!(bytes.iter().all(|&size| size <= 64 * 1024), "{bytes:?}");
+    assert_eq!(tree.inline_log.len(), 5000);
+    tree.rollback(mark);
+    assert_eq!(tree.inline_log.len(), 0);
+    assert_eq!(tree.inline_log.chunk_bytes().len(), 1);
+    tree.release();
+    assert_eq!(tree.inline_log.bytes_held(), 0);
+}
+
+#[test]
+fn rollback_after_many_paragraphs_restores_earlier_lookups() {
+    let mut tree = FragmentTree::new();
+    let old = tree.alloc_fragment(empty_fragment(0, None));
+    let new = tree.alloc_fragment(empty_fragment(1, None));
+    let earlier: Vec<NodeId> = (0..3000)
+        .map(|index| NodeId::from_index(index + 1).expect("node"))
+        .collect();
+    for &node in &earlier {
+        tree.register_inline_node(node, old);
+    }
+    let mark = tree.mark();
+    for index in 0..3000 {
+        let node = NodeId::from_index(3001 + index).expect("node");
+        tree.register_inline_node(node, new);
+    }
+    for &node in &earlier[..100] {
+        tree.register_inline_node(node, new);
+    }
+    tree.rollback(mark);
+    for &node in &earlier {
+        assert_eq!(tree.inline_fragment_for_node(node), Some(old));
+    }
+    for index in 0..3000 {
+        let node = NodeId::from_index(3001 + index).expect("node");
+        assert_eq!(tree.inline_fragment_for_node(node), None);
+    }
+    tree.release();
+}
+
+#[test]
+fn nested_marks_restore_each_level() {
+    let mut tree = FragmentTree::new();
+    let node = NodeId::from_index(7).expect("node");
+    let [a, b, c] = [0, 1, 2].map(|index| tree.alloc_fragment(empty_fragment(index, None)));
+    tree.register_inline_node(node, a);
+    let outer = tree.mark();
+    tree.register_inline_node(node, b);
+    let inner = tree.mark();
+    tree.register_inline_node(node, c);
+    tree.rollback(inner);
+    assert_eq!(tree.inline_fragment_for_node(node), Some(b));
+    tree.release();
+    tree.rollback(outer);
+    assert_eq!(tree.inline_fragment_for_node(node), Some(a));
+    tree.release();
+}

@@ -66,13 +66,15 @@ impl<T> SpanArena<T> {
         chunk.data.get_mut(offset..offset.checked_add(len)?)
     }
 
+    /// Drop the items from `mark` on. The first chunk stays, for lists that empty and fill often.
     pub(crate) fn truncate(&mut self, mark: usize) {
         while self.len > mark {
+            let is_first = self.chunks.len() == 1;
             let Some(chunk) = self.chunks.last_mut() else {
                 break;
             };
             let excess = self.len - mark;
-            if excess < chunk.data.len() {
+            if excess < chunk.data.len() || is_first {
                 chunk.data.truncate(chunk.data.len() - excess);
                 self.len = mark;
                 break;
@@ -108,6 +110,10 @@ impl<T> SpanArena<T> {
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
+        if self.len == 0 {
+            *self = Self::default();
+            return;
+        }
         self.chunks.shrink_to_fit();
         self.blocks.shrink_to_fit();
         if let Some(chunk) = self.chunks.last_mut() {
