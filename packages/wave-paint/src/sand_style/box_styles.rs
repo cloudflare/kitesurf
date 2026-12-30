@@ -7,7 +7,7 @@
 use sand::cascade::DocumentStyles;
 use sand::computed::{StyleId, StylePool};
 use sand::selectors::PseudoElement;
-use wave_dom::NodeId;
+use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
 use wave_layout::view::{LayoutView, Piece, StyleOwner};
 use wave_layout::BoxId;
@@ -86,6 +86,46 @@ pub fn pseudo_style(
 /// ::first-line and ::first-letter entries a document stores.
 pub fn pseudo_source_style(styles: &DocumentStyles, source: PseudoSource) -> Option<StyleId> {
     pseudo_style(styles, source.origin, source.sand_pseudo()?)
+}
+
+/// The Sand style of `source`, honoring the inheritance parent it carries.
+pub fn pseudo_style_of_source(doc: &Document, source: PseudoSource) -> Option<StyleId> {
+    let pseudo = source.sand_pseudo()?;
+    let parent = match source.parent {
+        Some((node, Some(pseudo))) => {
+            let nested = PseudoSource {
+                origin: node,
+                pseudo,
+                parent: None,
+            };
+            nested
+                .sand_pseudo()
+                .and_then(|p| doc.pseudo_id(node, p))
+                .map(|probed| probed.style)
+        }
+        Some((node, None)) => doc.style_id(node),
+        None => None,
+    };
+    match parent {
+        Some(parent) => doc.pseudo_id_with_parent(source.origin, pseudo, parent),
+        None => doc
+            .pseudo_id(source.origin, pseudo)
+            .map(|probed| probed.style),
+    }
+}
+
+/// The pseudo box of `box_id`, resolving its Sand style from `doc`.
+pub fn pseudo_box_in(
+    doc: &Document,
+    provider: Option<&dyn PaintResourceProvider>,
+    box_id: BoxId,
+) -> Option<PseudoBox> {
+    let source = provider?.pseudo_box(box_id)?;
+    let style = pseudo_style_of_source(doc, source)?;
+    Some(PseudoBox {
+        origin: source.origin,
+        style,
+    })
 }
 
 #[cfg(test)]

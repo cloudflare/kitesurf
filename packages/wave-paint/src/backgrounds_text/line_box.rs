@@ -7,13 +7,11 @@
 use super::decorations::TextDecorationSpec;
 use super::form_control::positive_or;
 use super::inline_box::{InlinePiece, InlinePieceTotals};
-use super::stylo::{
-    compute_run_cull_reach, decoration_cull_reach, generated_text_for, inline_ancestor_opacity,
-    inline_effect_step, paint_inline_decoration, paint_pseudo_inline_box, pseudo_effect_specs,
-    resolve_text_run_style, GeneratedText,
-};
 use super::text_run::{paint_text_run, ResolvedTextRunStyle};
-use crate::box_styles::{BoxStyles, PseudoBox};
+use crate::sand_style;
+use crate::sand_style::box_styles::{BoxStyles, PseudoBox};
+use crate::sand_style::text_clip::GeneratedText;
+use sand::cascade::DocumentStyles;
 use crate::effects_replaced::{pop_effects, push_effects, EffectLayerSpec};
 use crate::rect;
 use crate::selected_text::{source_text, SelectedTexts};
@@ -50,7 +48,7 @@ pub struct LinePaintContext<'a> {
 
 impl LinePaintContext<'_> {
     pub(super) fn pseudo_box(&self, box_id: Option<BoxId>) -> Option<PseudoBox> {
-        BoxStyles::new(self.doc?, self.provider).pseudo_box(box_id?)
+        sand_style::box_styles::pseudo_box_in(self.doc?, self.provider, box_id?)
     }
 }
 
@@ -185,7 +183,16 @@ fn run_cull_reach(
     if let Some(&reach) = cache.runs.get(&key) {
         return reach;
     }
-    let reach = compute_run_cull_reach(ctx, doc, *node_id, *generated_by, *font_size_px, cache);
+    let styles = doc.styles();
+    let reach = sand_style::inline_text::text_run_cull_reach(
+        ctx,
+        &styles,
+        doc,
+        *node_id,
+        *generated_by,
+        *font_size_px,
+        cache,
+    );
     cache.runs.insert(key, reach);
     reach
 }
@@ -353,7 +360,10 @@ fn line_is_outside<S: PaintSink>(
         let item_reach = match item {
             LineItem::TextRun { .. } if !item.is_newline() => run_cull_reach(ctx, doc, item, cache),
             LineItem::TextRun { .. } => Some(0.0),
-            LineItem::InlineBoxDecoration { .. } => decoration_cull_reach(ctx, doc, item, cache),
+            LineItem::InlineBoxDecoration { .. } => {
+                let styles = doc.styles();
+                sand_style::inline_text::decoration_cull_reach(ctx, &styles, doc, item, cache)
+            }
             LineItem::AtomicBox { .. } => Some(0.0),
         };
         let Some(item_reach) = item_reach else {
@@ -472,10 +482,26 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
                     cut_end: *cut_end,
                     before: *before,
                 };
-                if let Some(pseudo) = ctx.pseudo_box(*generated_by) {
-                    paint_pseudo_inline_box(
+                let Some(doc) = ctx.doc else {
+                    let alpha = (*item_opacity * opacity).clamp(0.0, 1.0);
+                    let pushed = alpha < 1.0;
+                    if pushed {
+                        sink.push_opacity(alpha);
+                    }
+                    let color = ctx.decoration.map_or(ctx.text_color, |spec| spec.color);
+                    sink.fill_rect(target, color);
+                    if pushed {
+                        sink.pop_opacity();
+                    }
+                    continue;
+                };
+                let pseudo = ctx.pseudo_box(*generated_by);
+                let styles = doc.styles();
+                if let Some(pseudo) = pseudo {
+                    sand_style::inline_boxes::paint_pseudo_inline_box(
                         sink,
                         ctx,
+                        &styles,
                         view,
                         fragment,
                         &mut line_cache,
@@ -487,22 +513,43 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
                     continue;
                 }
                 let effects = (*node_id).map_or_else(Vec::new, |id| {
-                    inline_effect_specs(ctx, id, Some(id), Some(target), None, &mut line_cache)
+                    inline_effect_specs(
+                        ctx,
+                        &styles,
+                        id,
+                        Some(id),
+                        Some(target),
+                        None,
+                        &mut line_cache,
+                    )
                 });
-                let parent = node_id.and_then(|id| flat_parent(ctx.doc?, id));
-                let ancestor_opacity =
-                    inline_ancestor_opacity(ctx, parent, &mut line_cache.opacity);
+                let parent = node_id.and_then(|id| flat_parent(doc, id));
+                let ancestor_opacity = sand_style::text_runs::inline_ancestor_opacity(
+                    ctx,
+                    &styles,
+                    parent,
+                    &mut line_cache.opacity,
+                );
                 let alpha = (*item_opacity * ancestor_opacity * opacity).clamp(0.0, 1.0);
                 paint_with_inline_effects(sink, &effects, &mut |sink| {
-                    paint_inline_decoration(
-                        sink, ctx, view, fragment, *node_id, target, alpha, piece,
+                    sand_style::inline_boxes::paint_inline_decoration(
+                        sink, ctx, &styles, view, fragment, *node_id, target, alpha, piece,
                     );
                 });
             }
         }
         for item in items {
             if matches!(item, LineItem::TextRun { .. }) && !item.is_newline() {
-                let generated = generated_text_for(ctx, frag_box_id, item, &mut last_generated);
+                let generated = match ctx.doc {
+                    Some(doc) => sand_style::text_runs::generated_text_for(
+                        ctx,
+                        doc,
+                        frag_box_id,
+                        item,
+                        &mut last_generated,
+                    ),
+                    None => None,
+                };
                 let LineItem::TextRun {
                     node_id,
                     generated_by,
@@ -513,11 +560,17 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
                     continue;
                 };
                 let key = (*node_id, *generated_by, font_size_px.to_bits());
-                let resolved = style_cache
-                    .entry(key)
-                    .or_insert_with(|| resolve_text_run_style(ctx, generated, item));
+                let resolved = style_cache.entry(key).or_insert_with(|| {
+                    sand_style::text_runs::resolve_text_run_style(ctx, ctx.doc, generated, item)
+                });
                 if let Some(style) = resolved.as_ref() {
-                    let effects = text_run_effects(ctx, line, item, generated, &mut line_cache);
+                    let styles = ctx.doc.map(|doc| doc.styles());
+                    let effects = match &styles {
+                        Some(styles) => {
+                            text_run_effects(ctx, styles, line, item, generated, &mut line_cache)
+                        }
+                        None => Vec::new(),
+                    };
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
                     let (doc, selection) = (ctx.doc, ctx.selection);
                     let source = source_text(doc, selection, item, wants_text, &mut last_source);
@@ -529,6 +582,7 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
                         }
                         paint_text_run(
                             sink,
+                            styles.as_deref(),
                             view,
                             fragment,
                             frag_node,
@@ -567,6 +621,7 @@ pub(crate) fn decoration_target(
 
 fn text_run_effects(
     ctx: &LinePaintContext<'_>,
+    styles: &DocumentStyles,
     line: &LineBox,
     item: &LineItem,
     generated: Option<&GeneratedText>,
@@ -578,7 +633,7 @@ fn text_run_effects(
     let run_rect = text_run_rect(ctx, line, item);
     let Some(text) = generated else {
         return node_id.map_or_else(Vec::new, |node| {
-            inline_effect_specs(ctx, node, None, None, Some(run_rect), cache)
+            inline_effect_specs(ctx, styles, node, None, None, Some(run_rect), cache)
         });
     };
     // The box of a pseudo-element with its own fragment already sits in its effect scope.
@@ -586,9 +641,8 @@ fn text_run_effects(
     if text.owns_fragment {
         return Vec::new();
     }
-    let cv = text.style.as_deref();
     let start = node_id.unwrap_or(text.origin);
-    pseudo_effect_specs(ctx, start, cv, run_rect, cache)
+    sand_style::text_runs::pseudo_effect_specs(ctx, styles, start, text.style, run_rect, cache)
 }
 
 pub(super) fn vertical_baseline_x(
@@ -688,6 +742,7 @@ pub(crate) enum InlineEffectStep {
 
 fn cached_inline_effect_step(
     cache: &mut LineInlineCache,
+    styles: &DocumentStyles,
     doc: &Document,
     id: NodeId,
     candidate_rect: PhysicalRect,
@@ -699,7 +754,7 @@ fn cached_inline_effect_step(
     {
         return Some(found.clone());
     }
-    let step = inline_effect_step(doc, id, candidate_rect);
+    let step = sand_style::text_runs::inline_effect_step(styles, doc, id, candidate_rect);
     if let Some(found) = step.as_ref() {
         match found {
             InlineEffectStep::Apply(_) => {
@@ -715,6 +770,7 @@ fn cached_inline_effect_step(
 
 pub(crate) fn inline_effect_specs(
     ctx: &LinePaintContext<'_>,
+    styles: &DocumentStyles,
     start_node: NodeId,
     own_node: Option<NodeId>,
     own_rect: Option<PhysicalRect>,
@@ -758,9 +814,9 @@ pub(crate) fn inline_effect_specs(
         let fixed =
             own.is_none() && (cache.decorations.contains_key(&id) || cache.line_rect.is_some());
         let step = if fixed {
-            cached_inline_effect_step(cache, doc, id, candidate_rect)
+            cached_inline_effect_step(cache, styles, doc, id, candidate_rect)
         } else {
-            inline_effect_step(doc, id, candidate_rect)
+            sand_style::text_runs::inline_effect_step(styles, doc, id, candidate_rect)
         };
         match step {
             Some(InlineEffectStep::Apply(spec)) => {

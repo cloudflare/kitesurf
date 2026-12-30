@@ -3,10 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Fragment paint entry: backgrounds, borders, outlines and column rules.
-use style::values::computed::BackgroundClip;
+use sand::computed::bg_filters::BgImage;
+use sand::computed::{BorderCollapse, DisplayMode, StyleId, StylePool};
 use wave_dom::{Document, NodeId};
-use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
-use wave_layout::view::{LayoutView, Piece, Rounded};
+use wave_layout::geometry::{Direction, PhysicalPoint, PhysicalRect, WritingMode};
+use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 
 use crate::backgrounds_text;
 use crate::border_image;
@@ -15,10 +16,10 @@ use crate::display_list::clip_shape_for_radii;
 use crate::fieldset;
 use crate::markers::{content_image_layer, marker_image_layer};
 use crate::replaced::paint_replaced_content;
+use crate::sand_style;
 use crate::selected_text;
 use crate::sink::{ClipShape, PaintGlyph, PaintPartKind, PaintResourceProvider, PaintSink, Rgba8};
 use crate::stacking;
-use crate::style_extract;
 use crate::tables::{
     has_collapsed_table_ancestor, paint_backgrounds_clipped_to_cells,
     paint_table_column_backgrounds,
@@ -92,18 +93,27 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
     line_scratch: &mut backgrounds_text::LineScratch,
 ) {
     let node = view.node(fragment);
-    let hidden = view.visibility_hidden(fragment)
-        || style.is_some_and(|cv| {
-            !matches!(
-                cv.get_inherited_box().visibility,
-                style::values::computed::Visibility::Visible
-            )
-        });
+    let style_id = view.style_owner(fragment).and_then(|owner| match owner {
+        StyleOwner::Node(node) => doc.style_id(node),
+        StyleOwner::Pseudo(box_id) => {
+            sand_style::box_styles::pseudo_box_in(doc, resources, box_id).map(|pseudo| pseudo.style)
+        }
+    });
+    let hidden = {
+        let styles = doc.styles();
+        let pool = &styles.pool;
+        view.visibility_hidden(fragment)
+            || style_id.is_some_and(|sid| sand_style::replaced::visibility_hidden(pool, sid))
+    };
     if entry.phase == stacking::PaintPhase::ForegroundAndLines {
         if view.has_lines(fragment) || view.lines(fragment).next().is_some() {
-            let text_color = style.map_or(Rgba8::BLACK, |cv| {
-                style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
-            });
+            let text_color = {
+                let styles = doc.styles();
+                let pool = &styles.pool;
+                style_id.map_or(Rgba8::BLACK, |sid| {
+                    sand_style::resolve_color(pool, sid, sand_style::current_color(pool, sid))
+                })
+            };
             let scrolled = content_scroll(view, fragment, scroll);
             let ctx = backgrounds_text::LinePaintContext {
                 doc: Some(doc),
@@ -136,6 +146,8 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
+    let styles = doc.styles();
+    let pool = &styles.pool;
     let box_id = view.box_id(fragment);
     let Some(Rounded(border_rect)) = view.border_box(fragment) else {
         return;
@@ -145,11 +157,10 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
     };
     let needs_same_box_child = view.is_sticky(fragment)
         || (view.is_table_part(fragment)
-            && style.is_none_or(|cv| {
+            && style_id.is_none_or(|sid| {
                 matches!(
-                    *cv.get_box().get_display(),
-                    style::values::computed::Display::Table
-                        | style::values::computed::Display::InlineTable
+                    pool.get(sid).display,
+                    DisplayMode::Table | DisplayMode::InlineTable
                 )
             }));
     let grid_child_id = if needs_same_box_child
@@ -190,7 +201,7 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
     let padding_widths = grid_child.map_or(edges.padding, |(_, _, edges)| edges.padding);
     let full_bounds = bounds;
     if entry.phase == stacking::PaintPhase::Outline {
-        paint_outline_entry(sink, style, node, full_bounds);
+        paint_outline_entry(sink, pool, style_id, node, full_bounds);
         return;
     }
     let piece = fragment;
@@ -200,21 +211,21 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
         .as_ref()
         .map_or(full_bounds, |paint| paint.bounds);
     let fieldset_gap = fieldset_paint.as_ref().map(|paint| paint.gap);
-    let radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
-        style_extract::border_radii(cv, bounds)
+    let radii = style_id.map_or([borders_shadows::CornerRadius::ZERO; 4], |sid| {
+        sand_style::borders::border_radii(pool, sid, bounds)
     });
-    let suppress_empty_table = style.is_some_and(|cv| {
-        let collapsed = matches!(
-            *cv.get_box().get_display(),
-            style::values::computed::Display::TableCell
-        ) && has_collapsed_table_ancestor(view, doc, fragment);
-        borders_shadows::should_suppress_empty_table_part(doc, view, piece, cv, collapsed)
+    let suppress_empty_table = style_id.is_some_and(|sid| {
+        let collapsed = matches!(pool.get(sid).display, DisplayMode::TableCell)
+            && has_collapsed_table_ancestor(view, doc, fragment);
+        sand_style::tables::should_suppress_empty_table_part(
+            doc, view, piece, &styles, sid, collapsed,
+        )
     });
-    let has_shadows =
-        !suppress_empty_table && style.is_some_and(|cv| !cv.get_effects().box_shadow.0.is_empty());
+    let has_shadows = !suppress_empty_table
+        && style_id.is_some_and(|sid| sand_style::replaced::has_box_shadow(pool, sid));
     let shadows = if has_shadows {
-        style.map_or_else(Vec::new, |cv| {
-            style_extract::extract_box_shadows(cv, bounds, radii)
+        style_id.map_or_else(Vec::new, |sid| {
+            sand_style::borders::extract_box_shadows(pool, sid, bounds, radii)
         })
     } else {
         Vec::new()
@@ -222,8 +233,8 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
     let (circular_radii, corner_shapes) = if has_shadows {
         (
             borders_shadows::shadow_radii(radii),
-            style.map_or([borders_shadows::CornerShape::Round; 4], |cv| {
-                style_extract::border_corner_shapes(cv)
+            style_id.map_or([borders_shadows::CornerShape::Round; 4], |sid| {
+                sand_style::borders::border_corner_shapes(pool, sid)
             }),
         )
     } else {
@@ -231,10 +242,10 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
     };
     let is_canvas_source = node.is_some() && node == propagated_node;
     if shadows.iter().any(|shadow| !shadow.inset) {
-        let outset_shadow_clip = if style.is_some_and(|cv| {
+        let outset_shadow_clip = if style_id.is_some_and(|sid| {
             !is_canvas_source
-                && cv.get_effects().opacity >= 1.0
-                && style_extract::background_covers_border_box(cv)
+                && pool.paint(pool.get(sid).paint).opacity >= 1.0
+                && sand_style::backgrounds::background_covers_border_box(pool, sid)
         }) && corner_shapes
             .iter()
             .all(|shape| *shape == borders_shadows::CornerShape::Round)
@@ -254,7 +265,8 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
             outset_shadow_clip,
         );
     }
-    if let Some(cv) = style.filter(|cv| !suppress_empty_table && style_extract::has_background(cv))
+    if let Some(sid) = style_id
+        .filter(|&sid| !suppress_empty_table && sand_style::backgrounds::has_background(pool, sid))
     {
         if !is_canvas_source {
             let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
@@ -265,31 +277,27 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
             };
             let padding_abs = local_to_abs(padding_local, paint_border_rect, paint_origin);
             let content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
-            let bg = cv.get_background();
-            let plain_images = match &bg.background_image.0[..] {
-                [] => true,
-                [image] => matches!(image, style::values::computed::Image::None),
-                _ => false,
-            };
-            let solid_clip = bg
-                .background_clip
-                .0
-                .last()
-                .copied()
-                .unwrap_or(BackgroundClip::BorderBox);
+            let paint = pool.paint(pool.get(sid).paint);
+            let images = &pool.effects(paint.effects).background_images;
+            let plain_images =
+                images.is_empty() || (images.len() == 1 && matches!(images[0], BgImage::None));
             let is_table_part = matches!(
-                *cv.get_box().get_display(),
-                style::values::computed::Display::TableRow
-                    | style::values::computed::Display::TableRowGroup
-                    | style::values::computed::Display::TableHeaderGroup
-                    | style::values::computed::Display::TableFooterGroup
+                pool.get(sid).display,
+                DisplayMode::TableRow
+                    | DisplayMode::TableRowGroup
+                    | DisplayMode::TableHeaderGroup
+                    | DisplayMode::TableFooterGroup
             ) && matches!(
-                cv.get_inherited_table().border_collapse,
-                style::values::computed::BorderCollapse::Separate
+                pool.rare_layout(pool.get(sid).rare_layout).border_collapse,
+                BorderCollapse::Separate
             );
-            if plain_images && !is_table_part && !matches!(solid_clip, BackgroundClip::Text) {
-                if let Some(layer) = style_extract::solid_background_layer(
-                    cv,
+            if plain_images
+                && !is_table_part
+                && !sand_style::backgrounds::has_background_clip_text(pool, sid)
+            {
+                if let Some(layer) = sand_style::backgrounds::solid_background_layer(
+                    pool,
+                    sid,
                     bounds,
                     padding_abs,
                     content_abs,
@@ -307,8 +315,9 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
                     );
                 }
             } else {
-                let layers = style_extract::extract_background_layers_with_viewport(
-                    cv,
+                let layers = sand_style::backgrounds::extract_background_layers_with_viewport(
+                    pool,
+                    sid,
                     node.or(pseudo_origin),
                     bounds,
                     padding_abs,
@@ -337,13 +346,13 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
             }
         }
     }
-    if let Some(cv) = style {
+    if let Some(sid) = style_id {
         if matches!(
             entry.phase,
             stacking::PaintPhase::BackgroundAndBorders
                 | stacking::PaintPhase::Floats
                 | stacking::PaintPhase::Positioned
-        ) && borders_shadows::is_table_style(cv)
+        ) && sand_style::tables::is_table_style(pool, sid)
         {
             if let Some(node) = node.filter(|node| Some(*node) != propagated_node) {
                 let grid_piece = grid_child_id.unwrap_or(fragment);
@@ -365,8 +374,8 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
             return;
         };
         let padding_abs = local_to_abs(padding_local, paint_border_rect, paint_origin);
-        let padding_radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
-            style_extract::padding_clip_elliptical_radii(cv, bounds)
+        let padding_radii = style_id.map_or([borders_shadows::CornerRadius::ZERO; 4], |sid| {
+            sand_style::borders::padding_clip_elliptical_radii(pool, sid, bounds)
         });
         let padding_circular = borders_shadows::shadow_radii(padding_radii);
         let radii_xy = Some(elliptical_radii_xy(padding_radii));
@@ -382,8 +391,8 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
         );
     }
     let grid_piece = grid_child_id.unwrap_or(fragment);
-    if let Some(cv) = style {
-        if borders_shadows::is_collapsed_table_style(cv) {
+    if let Some(sid) = style_id {
+        if sand_style::tables::is_collapsed_table_style(pool, sid) {
             if let Some(node) = node {
                 borders_shadows::paint_collapsed_table_borders(
                     sink,
@@ -400,10 +409,10 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
                 || border_widths.right > 0.0
                 || border_widths.bottom > 0.0
                 || border_widths.left > 0.0;
-            let collapsed_cell = borders_shadows::is_collapsed_border_cell_style(cv)
+            let collapsed_cell = sand_style::tables::is_collapsed_border_cell_style(pool, sid)
                 && has_collapsed_table_ancestor(view, doc, fragment);
-            let borderless_part = borders_shadows::is_separated_borderless_table_part(cv);
-            let border_image_painted = if border_image::has_border_image_source(cv)
+            let borderless_part = sand_style::tables::is_separated_borderless_table_part(pool, sid);
+            let border_image_painted = if sand_style::masks::has_border_image_source(pool, sid)
                 && !collapsed_cell
                 && !suppress_empty_table
                 && !borderless_part
@@ -411,14 +420,18 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
                 if let Some(node) = node {
                     sink.begin_part(node, PaintPartKind::Border);
                 }
-                let painted = border_image::paint_border_image(
-                    sink,
-                    cv,
+                let painted = sand_style::masks::extract_border_image(
+                    pool,
+                    sid,
                     node.or(pseudo_origin),
                     bounds,
                     border_widths,
                     resources,
-                );
+                )
+                .is_some_and(|spec| {
+                    border_image::paint_border_image_spec(sink, &spec);
+                    true
+                });
                 if node.is_some() {
                     sink.end_part();
                 }
@@ -432,7 +445,8 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
                 && !suppress_empty_table
                 && !borderless_part
             {
-                let spec = style_extract::extract_border_spec(cv, border_widths, bounds);
+                let spec =
+                    sand_style::borders::extract_border_spec(pool, sid, border_widths, bounds);
                 if let Some(node) = node {
                     sink.begin_part(node, PaintPartKind::Border);
                 }
@@ -484,7 +498,8 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
     if !paint_column_rules(
         sink,
         view,
-        style,
+        pool,
+        style_id,
         fragment,
         geometry_piece,
         paint_border_rect,
@@ -534,16 +549,17 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
 #[inline(never)]
 fn paint_outline_entry<S: PaintSink>(
     sink: &mut S,
-    style: Option<&style::properties::ComputedValues>,
+    pool: &StylePool,
+    style_id: Option<StyleId>,
     node: Option<NodeId>,
     bounds: PhysicalRect,
 ) {
-    let Some((cv, outline)) =
-        style.and_then(|cv| style_extract::extract_outline(cv).map(|outline| (cv, outline)))
-    else {
+    let Some((sid, outline)) = style_id.and_then(|sid| {
+        sand_style::borders::extract_outline(pool, sid).map(|outline| (sid, outline))
+    }) else {
         return;
     };
-    let radii = style_extract::border_radii(cv, bounds);
+    let radii = sand_style::borders::border_radii(pool, sid, bounds);
     if let Some(node) = node {
         sink.begin_part(node, PaintPartKind::Outline);
     }
@@ -567,7 +583,8 @@ fn paint_outline_entry<S: PaintSink>(
 fn paint_column_rules<S: PaintSink>(
     sink: &mut S,
     view: LayoutView,
-    style: Option<&style::properties::ComputedValues>,
+    pool: &StylePool,
+    style_id: Option<StyleId>,
     fragment: Piece,
     geometry_piece: Piece,
     paint_border_rect: PhysicalRect,
@@ -578,10 +595,10 @@ fn paint_column_rules<S: PaintSink>(
     let Some(info) = view.column_info(fragment) else {
         return true;
     };
-    let Some(cv) = style else {
+    let Some(sid) = style_id else {
         return true;
     };
-    let Some((rule_width, color)) = style_extract::extract_column_rule(cv) else {
+    let Some((rule_width, color)) = sand_style::borders::extract_column_rule(pool, sid) else {
         return true;
     };
     let Some(Rounded(content_local)) = view.content_box(geometry_piece) else {
@@ -591,19 +608,17 @@ fn paint_column_rules<S: PaintSink>(
     let scroll_offset = content_scroll(view, fragment, scroll);
     content_abs.x -= scroll_offset.x;
     content_abs.y -= scroll_offset.y;
-    use style::values::computed::{DirectionProperty, WritingModeProperty};
     let used = info.used_columns.max(1);
-    let box_style = cv.get_inherited_box();
-    let (mode, direction) = (*box_style.get_writing_mode(), *box_style.get_direction());
-    let vertical = !matches!(mode, WritingModeProperty::HorizontalTb);
+    let (mode, direction) = sand_style::inline_text::inline_axis(pool, sid);
+    let vertical = !matches!(mode, WritingMode::HorizontalTb);
     let reversed = matches!(
         (mode, direction),
-        (WritingModeProperty::SidewaysLr, DirectionProperty::Ltr) | (_, DirectionProperty::Rtl)
+        (WritingMode::SidewaysLr, Direction::Ltr) | (_, Direction::Rtl)
     );
     // Column rules are content: they follow the box's scroll offset and clip to its
     // own overflow like its children.
     let rule_clip = if view.clips_overflow(fragment) {
-        let axes = style_extract::overflow_clips_axes(cv);
+        let axes = sand_style::filters_text::overflow_clips_axes(pool, sid);
         let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
             return false;
         };
@@ -614,7 +629,7 @@ fn paint_column_rules<S: PaintSink>(
         rect.width += reach_x * 2.0;
         rect.y -= reach_y;
         rect.height += reach_y * 2.0;
-        let radii = style_extract::padding_clip_elliptical_radii(cv, border_rect);
+        let radii = sand_style::borders::padding_clip_elliptical_radii(pool, sid, border_rect);
         Some(clip_shape_for_radii(rect, radii))
     } else {
         None

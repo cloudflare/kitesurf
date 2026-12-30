@@ -254,7 +254,7 @@ fn paint_inline_box<S: PaintSink>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_inline_decoration<S: PaintSink>(
+pub(crate) fn paint_inline_decoration<S: PaintSink>(
     sink: &mut S,
     ctx: &LinePaintContext<'_>,
     styles: &DocumentStyles,
@@ -302,7 +302,7 @@ pub(super) fn paint_inline_decoration<S: PaintSink>(
 /// Paint the box of an inline `::before` or `::after`. It has no fragment, so unlike a block
 /// one its effects, opacity and mask are applied here instead of by an effect scope.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_pseudo_inline_box<S: PaintSink>(
+pub(crate) fn paint_pseudo_inline_box<S: PaintSink>(
     sink: &mut S,
     ctx: &LinePaintContext<'_>,
     styles: &DocumentStyles,
