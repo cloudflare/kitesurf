@@ -172,6 +172,11 @@ pub(crate) fn delete_property_raw(
     let Some(id) = value.as_object() else {
         return Ok(true);
     };
+    if vm.global_object == Some(id)
+        && let Some(deleted) = super::super::delete_on_window(vm, host, id, atom)?
+    {
+        return Ok(deleted);
+    }
     if let Some(deleted) = super::super::plain_object::delete(vm, id, atom, false) {
         return Ok(deleted);
     }
@@ -189,6 +194,11 @@ pub(crate) fn delete_property_raw(
     }
     delete_own_key(vm, host, id, atom)
 }
+fn is_global_or_window(vm: &Vm, target: Value) -> Option<ObjectId> {
+    let global = vm.global_object?;
+    let id = target.as_object()?;
+    (id == global || vm.heap.header(global).proto == Some(id)).then_some(global)
+}
 /// Implements `[[Delete]]` for a string key, throwing in strict mode on failure.
 pub fn delete_property(
     vm: &mut Vm,
@@ -200,11 +210,8 @@ pub fn delete_property(
     if !result && current_frame_strict(vm) {
         return Err(property_errors::not_deletable(vm, value, atom));
     }
-    if let Some(id) = vm
-        .global_object
-        .filter(|&id| result && value.as_object() == Some(id))
-    {
-        super::super::sync_global_definition(vm, id, atom);
+    if result && let Some(global) = is_global_or_window(vm, value) {
+        super::super::sync_global_definition(vm, global, atom);
     }
     Ok(result)
 }
@@ -229,6 +236,10 @@ pub(crate) fn delete_index(
     if !result && current_frame_strict(vm) {
         let atom = super::super::ops::value_to_atom(vm, host, key)?;
         return Err(property_errors::not_deletable(vm, target, atom));
+    }
+    if result && let Some(global) = is_global_or_window(vm, target) {
+        let atom = super::super::ops::value_to_atom(vm, host, key)?;
+        super::super::sync_global_definition(vm, global, atom);
     }
     Ok(result)
 }

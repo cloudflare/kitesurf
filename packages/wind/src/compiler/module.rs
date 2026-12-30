@@ -379,9 +379,9 @@ impl<'a> Compiler<'a> {
                 self.emit_define_function_name(tmp, name, span)?;
             }
         }
-        let target = self.global_atom(target);
-        let idx = self.chunk_atom_idx(target)?;
-        self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
+        let idx = self.chunk_atom_idx(self.global_atom(target))?;
+        let arg0 = u16::from(tmp) | SET_GLOBAL_INIT;
+        self.emit_ext(ExtOp::SetGlobalIc, arg0, idx as u32, span);
         self.free_temps(mark);
         Ok(())
     }
@@ -415,13 +415,13 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         self.emit_undefined(tmp, span);
+        let arg0 = u16::from(tmp) | SET_GLOBAL_INIT;
         for decl in self.arena.declarators(decls) {
             let mut names = NameList::new();
             pattern_names(self.arena, decl.pat, &mut names);
             for &(atom, _) in &names {
-                let target = self.global_atom(atom);
-                let idx = self.chunk_atom_idx(target)?;
-                self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
+                let idx = self.chunk_atom_idx(self.global_atom(atom))?;
+                self.emit_ext(ExtOp::SetGlobalIc, arg0, idx as u32, span);
             }
         }
         self.free_temps(mark);
@@ -495,9 +495,9 @@ impl<'a> Compiler<'a> {
         let tmp = self.alloc_temp(span)?;
         let name = self.atoms.intern("default");
         self.compile_named_class_into(class, tmp, ClassFnName::Atom(name), span)?;
-        let target = self.global_atom(target);
-        let idx = self.chunk_atom_idx(target)?;
-        self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
+        let idx = self.chunk_atom_idx(self.global_atom(target))?;
+        let arg0 = u16::from(tmp) | SET_GLOBAL_INIT;
+        self.emit_ext(ExtOp::SetGlobalIc, arg0, idx as u32, span);
         self.free_temps(mark);
         Ok(())
     }

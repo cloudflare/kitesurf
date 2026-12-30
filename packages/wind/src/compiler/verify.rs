@@ -188,6 +188,9 @@ fn verify_ext(
             ) {
                 check_reg(arg0 as u8, max)?;
             }
+            if op == ExtOp::SetGlobalIc && (arg0 >> 8) > 1 {
+                return Err(invalid("SetGlobalIc flags out of range"));
+            }
             check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
         }
         ExtOp::Pow

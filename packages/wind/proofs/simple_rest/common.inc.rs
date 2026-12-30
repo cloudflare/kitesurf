@@ -698,6 +698,18 @@ fn prove_ext_global_atom(op: ExtOp, has_reg: bool) {
     if has_reg {
         assert!(r0 < limit, "Ext destination register out of bounds");
     }
+    if op == ExtOp::SetGlobalIc {
+        assert!(
+            (decode_bx(word) >> 8) <= 1,
+            "SetGlobalIc high-byte flags out of range"
+        );
+        kani::cover!(
+            decode_bx(word) & crate::compiler::bytecode::SET_GLOBAL_INIT != 0
+                && r0 + 1 == limit
+                && atom_idx + 1 == body.atoms().len(),
+            "SetGlobalIc accepts SET_GLOBAL_INIT with highest register and last atom"
+        );
+    }
     assert!(
         atom_idx < body.atoms().len(),
         "Ext atom index out of bounds"

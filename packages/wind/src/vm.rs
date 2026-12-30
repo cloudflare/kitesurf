@@ -26,7 +26,7 @@ pub(crate) use call_cold::mark_new_target_prototype_read;
 pub(crate) use instance_of::constructor_prototype;
 pub(crate) use call_cold::{is_private_atom, value_is_constructor};
 pub(crate) mod ext;
-pub(crate) use ext::define_on_window;
+pub(crate) use ext::{define_on_window, delete_on_window};
 pub use ext::is_language_global;
 pub(crate) use ext::sync_global_definition;
 mod code;

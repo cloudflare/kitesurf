@@ -520,6 +520,9 @@ pub(crate) const SPREAD_REST_MODE: u8 = 2;
 /// `b2` mode of `CallSpread`/`ConstructSpread` for one trailing spread expression.
 /// `b0..b0+b1` hold unboxed prefix args and `b0+b1` holds the spread iterable.
 pub(crate) const SPREAD_TAIL_MODE: u8 = 3;
+/// High-byte flag on `ExtOp::SetGlobalIc` when initializing a global lexical declaration.
+/// Separates declaration initializers from ordinary assignments that must enforce TDZ.
+pub(crate) const SET_GLOBAL_INIT: u16 = 1 << 8;
 
 /// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.
 pub(crate) const PRIM_NULLISH: u16 = 6;

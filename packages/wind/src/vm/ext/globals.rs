@@ -113,6 +113,29 @@ pub(in crate::vm) fn write_global(
     }
 }
 
+/// Dispatches `ExtOp::SetGlobalIc` to lexical initialization or normal global assignment.
+/// Keeps initialization out of quickening while reusing `write_global` for assignments.
+#[optimize(size)]
+pub(super) fn set_global(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    arg0: u16,
+    index: u16,
+    instr_pc: u32,
+    base: usize,
+) -> Result<super::ExtOutcome, JsError> {
+    let reg = arg0 as u8;
+    if arg0 & crate::compiler::bytecode::SET_GLOBAL_INIT != 0 {
+        let atom = atom_at(vm, index)?;
+        let value = read_reg(vm, base, reg);
+        direct_eval::init_global_lexical(vm, atom, value)?;
+        return Ok(super::ExtOutcome::Continue);
+    }
+    Ok(super::from_op_result(write_global(
+        vm, host, reg, index, instr_pc,
+    )))
+}
+
 #[optimize(size)]
 fn store(vm: &mut Vm, atom: Atom, slot: u16, value: Value) -> bool {
     if direct_eval::is_constant_global(vm, atom) {
