@@ -935,3 +935,130 @@ fn compile_keeps_source_across_flags_conversion_gc() {
     );
     assert_eq!(engine.eval_script(source).expect("compile"), "ab");
 }
+
+#[test]
+fn split_shortcut_window_anchor_and_regress_scratch() {
+    check(
+        r#"(() => {
+            const out = [];
+            const r = /\s?;\s?/;
+            const a = "a ; b".split(r);
+            out.push(a.join("|") + ":" + RegExp.lastMatch);
+            const b = "abc".split(r);
+            out.push(b.join("|") + ":" + RegExp.lastMatch);
+            const c = "a;b;c".split(r);
+            out.push(c.join("|") + ":" + RegExp.lastMatch);
+            const d = "a b".split(r);
+            out.push(d.join("|") + ":" + RegExp.lastMatch);
+            const e = ";a;".split(r);
+            out.push(e.join("|") + ":" + RegExp.lastMatch);
+            const long = ("a".repeat(100) + ";" + "b".repeat(100)).split(r);
+            out.push(long.length + ":" + long[0].length + ":" + long[1].length
+                + ":" + RegExp.lastMatch);
+            return out.join("~");
+        })()"#,
+        "a|b: ; ~abc: ; ~a|b|c:;~a b:;~|a|:;~2:100:100:;",
+    );
+    check(
+        r#"[
+            "a,b c+d".split(/[+, ]/).join("|"),
+            "abc".split(/[+, ]/).join("|"),
+            "a  b\tc".split(/\s+/).join("|"),
+            "abc".split(/\s+/).join("|")
+        ].join("~")"#,
+        "a|b|c|d~abc~a|b|c~abc",
+    );
+    check(
+        r#"(() => {
+            const out = [];
+            out.push("a ; b;c".split(/(\s?;\s?)/).join("|"));
+            out.push("ab".split(/(?:)/).join("|"));
+            /(x)/.exec("x");
+            out.push("abc".split(/$/).join("|") + ":" + RegExp.lastMatch);
+            out.push("".split(/a/).join("|"));
+            return out.join("~");
+        })()"#,
+        "a| ; |b|;|c~a|b~abc:x~",
+    );
+    check(
+        r#"[
+            "a,b,c".split(/,/, -1).join("|"),
+            "a,b,c".split(/,/, 0).length,
+            "a,b,c".split(/,/, 2).join("|"),
+            "a,b,c".split(/,/, undefined).join("|")
+        ].join("~")"#,
+        "a|b|c~0~a|b~a|b|c",
+    );
+    check(
+        r#"(() => {
+            const log = [];
+            const orig = Object.getOwnPropertyDescriptor(RegExp, Symbol.species);
+            Object.defineProperty(RegExp, Symbol.species, {
+                configurable: true,
+                get: function() { log.push("species"); return RegExp; }
+            });
+            const a = "a,b".split(/,/).join("|");
+            Object.defineProperty(RegExp, Symbol.species, orig);
+            const origSplit = RegExp.prototype[Symbol.split];
+            RegExp.prototype[Symbol.split] = function() {
+                log.push("split");
+                return ["custom"];
+            };
+            const b = "a,b".split(/,/).join("|");
+            RegExp.prototype[Symbol.split] = origSplit;
+            const c = "a,b".split(/,/y).join("|");
+            return [a, b, c, log.join(",")].join("~");
+        })()"#,
+        "a|b~custom~a|b~species,split",
+    );
+    let template = r#"(() => {
+        const w = "\u2030".repeat(LEN);
+        const a = w + "a;b";
+        const b = w + 'x"\\/Qngr(-42)\\/"z';
+        const m = b.match(/(^|[^\\])"\\\/Qngr\((-?[0-9]+)\)\\\/"/g);
+        const c = w + "ab-cd";
+        const mc = c.match(/ab|cd/g);
+        return [a.split(/\s?;\s?/).join("|"), m.length, m[0], mc.join(",")].join("~");
+    })()"#;
+    for len in 0..=25usize {
+        let source = template.replace("LEN", &format!("{len}"));
+        let wide = "\u{2030}".repeat(len);
+        let expected = format!("{}a|b~1~x\"\\/Qngr(-42)\\/\"~ab,cd", wide);
+        assert_eq!(crate::eval_fresh(&source).expect(&source), expected);
+    }
+    check(
+        r#"[String("aaab".match(/(a+?)+?b/)), String("ababa".match(/(?:a|ab)+?a/)),
+            "aaaa".match(/(a+)\1/).join(","),
+            [ "aba".match(/(?:(a)|b)+\1/)[0],
+              String("aba".match(/(?:(a)|b)+\1/)[1]) ].join(",")].join("~")"#,
+        "aaab,a~aba~aaaa,aa~ab,undefined",
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"var cat = /(?:a|a)*$/y; cat.exec("a");
+               var cap = /(a)(b)/; var plain = /\w+/;
+               var long = "a".repeat(80) + "!";"#,
+        )
+        .expect("warmup");
+    engine.realm_mut().vm.reset_fuel(2_000);
+    let error = engine
+        .eval_script("cat.lastIndex = 1; cat.exec(long)")
+        .expect_err("exhaust");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    engine.realm_mut().vm.reset_fuel(u64::MAX);
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"var m = cap.exec("xaby"); [m[1], m[2], RegExp.$1, RegExp.$2].join(",")"#
+            )
+            .expect("capture recovery"),
+        "a,b,a,b"
+    );
+    assert_eq!(
+        engine
+            .eval_script(r#"plain.exec("!!hi!!")[0]"#)
+            .expect("plain recovery"),
+        "hi"
+    );
+}
