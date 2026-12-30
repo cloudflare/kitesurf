@@ -11,6 +11,7 @@ use crate::platform::math;
 use crate::value::{ElementsId, ObjectId, OverflowId, ShapeId, Value};
 
 use super::Vm;
+use super::call::METHOD_MASK;
 use super::prop_policy::{
     allows_fast_transition_raw, creates_on_first_use, is_global, is_kind_computed_atom,
 };
@@ -82,7 +83,7 @@ pub(super) fn answer(value: Value) -> Option<Value> {
     unsafe_code,
     reason = "reads live object header word through raw cells pointer"
 )]
-pub(super) fn header_word(cells: *mut u64, id: ObjectId, word: u32) -> u64 {
+pub(in crate::vm) fn header_word(cells: *mut u64, id: ObjectId, word: u32) -> u64 {
     debug_assert!(word < 4);
     // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
     // only trailing free pages), `word < 4`, and no `cells` reallocation ran since capture.
@@ -96,7 +97,13 @@ pub(super) fn header_word(cells: *mut u64, id: ObjectId, word: u32) -> u64 {
     unsafe_code,
     reason = "reads bounds-checked own property slot through raw cells pointer"
 )]
-pub(super) fn own_value(vm: &Vm, cells: *mut u64, id: ObjectId, word3: u64, slot: u32) -> Value {
+pub(in crate::vm) fn own_value(
+    vm: &Vm,
+    cells: *mut u64,
+    id: ObjectId,
+    word3: u64,
+    slot: u32,
+) -> Value {
     let inline_cap = ((word3 >> 24) & 0xFF) as u32;
     if slot >= inline_cap {
         let Some(buffer) = OverflowId::from_raw((header_word(cells, id, 1) >> 32) as u32) else {
@@ -757,6 +764,21 @@ fn view_pic_rest(
     let Some(id) = recv.as_object() else {
         return Value::EMPTY;
     };
+    view_pic_scan(vm, cells, table_index, atom, recv, id, start_idx)
+}
+
+/// Scans a polymorphic method PIC table for one shape and dispatches cached entries.
+/// Outlined method-entry callers use this for mixed own, inherited, and native sites.
+#[inline(always)]
+fn view_pic_scan(
+    vm: &mut Vm,
+    cells: *mut u64,
+    table_index: u32,
+    atom: Atom,
+    recv: Value,
+    id: ObjectId,
+    start_idx: usize,
+) -> Value {
     let Some(table) = super::dispatch_cold::active_chunk_body(vm)
         .pics
         .get(table_index as usize)
@@ -798,6 +820,24 @@ fn view_pic_rest(
                     }
                 }
                 return proto_cache::probe_or_search(vm, proto, atom);
+            }
+            kind if kind == IcKind::ProtoMethod as u32 => {
+                let slot = (table.slot_or_target[index] as usize) & METHOD_MASK;
+                let atom_epoch =
+                    (u64::from(vm.heap.shapes.global_proto_epoch_u32()) << 32) | u64::from(atom.0);
+                let evictions = vm.chunks.evictions();
+                let value = vm.call_cache.methods_ref().map_or(Value::EMPTY, |entries| {
+                    let cached = &entries[slot];
+                    if cached.expected_word0 == shape_word
+                        && cached.atom_epoch == atom_epoch
+                        && cached.code_epoch == evictions
+                    {
+                        cached.closure.map_or(Value::EMPTY, Value::from_object)
+                    } else {
+                        Value::EMPTY
+                    }
+                });
+                return value;
             }
             kind if kind == IcKind::Dictionary as u32 => {
                 return view_dictionary(vm, cells, atom, id);
@@ -965,9 +1005,13 @@ pub(crate) fn fast_get_other(
     fast_get_primitive_rest(vm, ic_index, slot_aux, kind, obj)
 }
 
+/// Outcome of the fast method lookup before entering a cached or discovered callee.
+/// Separates monomorphic and polymorphic method caches so each gets a tight fast path.
 #[derive(Clone, Copy)]
 pub(crate) enum MethodHit {
     Direct(Value, u32),
+    ProtoMethod(ObjectId),
+    PolyMethod(ObjectId),
     Callee(Value),
     Miss,
 }
@@ -983,27 +1027,80 @@ impl MethodHit {
     }
 }
 
-#[inline(always)]
-pub(crate) fn fast_method_get(
+/// Handles method-call cache kinds that need out-of-line accessor or dictionary logic.
+/// Polymorphic method sites are split into their own fast path before this fallback.
+#[inline(never)]
+pub(crate) fn fast_method_object_rest(
     vm: &mut Vm,
-    view: RawView,
     ic_index: u8,
     slot_aux: u64,
-    obj: Value,
-) -> MethodHit {
+    recv: Value,
+    id: ObjectId,
+) -> Value {
+    let kind = (slot_aux as u32) & 0xFF;
+    if kind == IcKind::ArrayLength as u32 {
+        let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+        let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+        return view_array_length(cells, vm, shape, id);
+    }
+    match kind {
+        k if k == IcKind::Dictionary as u32 => {
+            let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            view_dictionary(vm, cells, atom, id)
+        }
+        k if k == IcKind::OwnAccessor as u32
+            || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
+        {
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            eval_accessor_fast(vm, cells, ic_index, slot_aux, recv)
+        }
+        k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            view_elsewhere(vm, cells, ic_index, slot_aux as u32, id)
+        }
+        _ => Value::EMPTY,
+    }
+}
+
+/// Resolves a polymorphic method PIC entry after its fast inherited-method scan missed.
+/// Cold because mixed own, accessor, and native method sites rely on the generic path.
+#[cold]
+#[inline(never)]
+pub(crate) fn view_pic_method_rest(
+    vm: &mut Vm,
+    ic_index: u8,
+    pic_index: u32,
+    recv: Value,
+    id: ObjectId,
+) -> Value {
+    let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+    let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    view_pic_scan(vm, cells, pic_index, atom, recv, id, 0)
+}
+
+/// Dispatches a method call from its warmed IC slot without copying the entry.
+/// Checks common cache kinds in frequency order before falling back out of line.
+#[inline(always)]
+pub(crate) fn fast_method_get(vm: &mut Vm, ic_index: u8, slot_aux: u64, obj: Value) -> MethodHit {
     let kind = (slot_aux as u32) & 0xFF;
     if let Some(id) = obj.as_object() {
-        if kind == IcKind::ProtoConst as u32 {
-            return MethodHit::from_value(view_proto_get(view.cells, vm, ic_index, slot_aux, id));
-        }
         if kind == IcKind::ProtoShortcut as u32 {
             let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
-            let word0 = header_word(view.cells, id, 0);
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            let word0 = header_word(cells, id, 0);
             let expected = u64::from(shape.0) | (((slot_aux >> 16) & 0xFFFF) << 32);
             if word0 == expected && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32 {
                 return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
             }
             return MethodHit::Miss;
+        }
+        if kind == IcKind::ProtoMethod as u32 {
+            return MethodHit::ProtoMethod(id);
+        }
+        if kind == IcKind::ProtoConst as u32 {
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            return MethodHit::from_value(view_proto_get(cells, vm, ic_index, slot_aux, id));
         }
         if kind == IcKind::OwnShortcut as u32 {
             let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
@@ -1013,9 +1110,15 @@ pub(crate) fn fast_method_get(
             }
             return MethodHit::Miss;
         }
-        return MethodHit::from_value(fast_get_object_rest(
-            vm, view, ic_index, slot_aux, kind, obj, id,
-        ));
+        if is_own(kind) {
+            let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            return MethodHit::from_value(view_own_id(vm, cells, shape, slot_aux, id));
+        }
+        if kind == IcKind::Polymorphic as u32 {
+            return MethodHit::PolyMethod(id);
+        }
+        return MethodHit::from_value(fast_method_object_rest(vm, ic_index, slot_aux, obj, id));
     }
     let member_kind = if let Some(id) = obj.as_string() {
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
@@ -1038,7 +1141,7 @@ pub(crate) fn fast_method_get(
         };
         let callee = Value::from_object(id);
         let sc = ((slot_aux >> 16) & 0xFF) as u32;
-        return if sc >= 2 {
+        return if sc >= 2 && sc != super::call::SHORTCUT_FN_CALL {
             MethodHit::Direct(callee, sc)
         } else {
             MethodHit::Callee(callee)

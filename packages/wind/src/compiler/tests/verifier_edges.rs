@@ -779,7 +779,7 @@ fn verify_rejects_malformed_pic_entries() {
     let reject = |table: PicTable| check(table, false);
     let accept = |table: PicTable| check(table, true);
 
-    for raw in [19u32, 255] {
+    for raw in [20u32, 255] {
         reject(table_with(raw, 0, 0));
     }
     for kind in [
@@ -819,6 +819,12 @@ fn verify_rejects_malformed_pic_entries() {
     reject(table_with(IcKind::TypedLength as u32, 0, 1));
     reject(table_with(IcKind::OwnAccessor as u32, 2, 0));
     reject(table_with(IcKind::OwnAccessor as u32, 0, 0x1_0000));
+    reject(table_with(IcKind::ProtoMethod as u32, 1, 0));
+    reject(table_with(
+        IcKind::ProtoMethod as u32,
+        0,
+        crate::vm::METHOD_LEN as u32,
+    ));
     let mut bad_empty = PicTable::default();
     bad_empty.set_entry(
         0,
@@ -841,6 +847,8 @@ fn verify_rejects_malformed_pic_entries() {
         (IcKind::Accessor, 1, 0),
         (IcKind::TypedLength, 2, 0),
         (IcKind::OwnAccessor, 1, 5),
+        (IcKind::ProtoMethod, 0, 0),
+        (IcKind::ProtoMethod, 0, (crate::vm::METHOD_LEN - 1) as u32),
     ] {
         accept(table_with(kind as u32, meta, slot));
     }

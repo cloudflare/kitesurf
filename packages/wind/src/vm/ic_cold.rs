@@ -5,17 +5,21 @@
 //! Inline-cache population, slow property reads/writes, and metadata helpers.
 
 use crate::atom::Atom;
+use crate::builtins::function::FLAG_BOUND;
 use crate::compiler::bytecode::{
-    IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a, decode_c, decode_op,
+    ChunkStorage, IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a, decode_c, decode_op,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ObjectKind, ObjHeader};
+use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{Entered, Found, NO_HOLDER, describe, find, may_add, may_have_accessor, watch};
-use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
+use super::call::{
+    MethodSlotState, call_getter, closure_parts, enter_get, enter_get_direct, enter_getter,
+    enter_set, enter_setter, find_plain,
+};
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
@@ -30,6 +34,9 @@ use super::{exception, property};
 const OVERFLOW_BIT: u32 = 1 << 31;
 const SLOT_MASK: u32 = !OVERFLOW_BIT;
 const PIC_CAPACITY: usize = 8;
+// Fresh class prototypes can rebind a monomorphic method target a couple of times before
+// alternating multi-prototype loops should demote to a prototype-constant read.
+const PROTO_METHOD_MAX_REBINDS: u32 = 2;
 mod elements;
 pub(super) use elements::{get_elem_by_name, set_elem_by_name};
 pub(crate) use elements::{get_elem_slow, set_elem_slow};
@@ -84,6 +91,14 @@ impl IcWrite {
             self.store(vm, next);
         }
     }
+
+    /// Stores an updated inline cache only when its shape or packed slot metadata changed.
+    /// Avoids repeated writes when a live inherited method entry already satisfies the site.
+    fn store_if_changed(self, vm: &mut Vm, prev: InlineCache, next: InlineCache) {
+        if prev.slot_aux != next.slot_aux || prev.shape != next.shape {
+            self.store(vm, next);
+        }
+    }
 }
 
 fn load_pic(vm: &Vm, chunk: ChunkId, index: u32) -> Option<PicTable> {
@@ -120,10 +135,19 @@ fn make_entry(shape: ShapeId, slot_or_target: u32, aux: u32) -> PicEntry {
     PicEntry::new(shape, slot_or_target, aux)
 }
 
+/// Treats ProtoConst and ProtoMethod as one PIC shape case for in-place replacement.
+/// Prevents duplicate entries when a shape demotes from cached target to prototype lookup.
+fn is_proto_read_kind(kind: IcKind) -> bool {
+    matches!(kind, IcKind::ProtoConst | IcKind::ProtoMethod)
+}
+
 /// One shape can need two entries: its objects differ in inline capacity, and a site that
 /// reads an inherited value before shadowing it needs both the read and the addition.
 fn same_case(existing: &PicEntry, entry: &PicEntry) -> bool {
-    existing.shape() == entry.shape() && entry_kind(existing) == entry_kind(entry)
+    let a = entry_kind(existing);
+    let b = entry_kind(entry);
+    existing.shape() == entry.shape()
+        && (a == b || (is_proto_read_kind(a) && is_proto_read_kind(b)))
 }
 
 pub(super) fn add_pic_entry(
@@ -134,6 +158,12 @@ pub(super) fn add_pic_entry(
 ) -> InlineCache {
     let current = if cache.kind() == IcKind::ProtoShortcut {
         make_entry(cache.shape, NO_HOLDER.0, pack_kind(IcKind::ProtoConst))
+    } else if cache.kind() == IcKind::ProtoMethod {
+        make_entry(
+            cache.shape,
+            cache.slot_or_pic(),
+            pack_kind(IcKind::ProtoMethod),
+        )
     } else {
         make_entry(cache.shape, cache.slot_or_pic(), cache.aux())
     };
@@ -147,7 +177,7 @@ pub(super) fn add_pic_entry(
         | IcKind::StringMember
         | IcKind::NumberMember
         | IcKind::OwnShortcut => true,
-        IcKind::ProtoShortcut => cache.shape == entry.shape(),
+        IcKind::ProtoShortcut | IcKind::ProtoMethod => cache.shape == entry.shape(),
         IcKind::Polymorphic => false,
         _ => same_case(&current, &entry),
     };
@@ -627,6 +657,119 @@ fn demote_method_entry(fresh: InlineCache, header: ObjHeader, entry: PicEntry) -
     }
 }
 
+/// Populates a ProtoMethod target for a method site and handles multi-prototype demotion.
+/// Returns the unchanged cache while the callee chunk is still lazy or already recorded.
+#[cold]
+#[inline(never)]
+fn cache_proto_method(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    fresh: InlineCache,
+    header: ObjHeader,
+    entry: PicEntry,
+    value: Value,
+) -> Option<InlineCache> {
+    if entry_kind(&entry) != IcKind::ProtoConst
+        || computes_properties(header)
+        || fresh.kind() == IcKind::Megamorphic
+    {
+        return None;
+    }
+    let proto = header.proto?;
+    let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return None;
+    }
+    let mut mono_rebinds: Option<u32> = None;
+    if fresh.kind() == IcKind::ProtoMethod && fresh.shape == header.shape {
+        match vm.call_cache.method_slot_state(
+            fresh.slot_or_pic() as usize,
+            fresh.atom,
+            header.shape,
+            proto,
+            vm.heap.shapes.global_proto_epoch_u32(),
+            code_epoch,
+        ) {
+            MethodSlotState::SameLive => return Some(fresh),
+            MethodSlotState::OtherLiveProto => {
+                let rebinds = fresh.aux_meta();
+                if rebinds >= PROTO_METHOD_MAX_REBINDS {
+                    return None;
+                }
+                mono_rebinds = Some(rebinds + 1);
+            }
+            MethodSlotState::StaleOrEvicted => {
+                mono_rebinds = Some(fresh.aux_meta());
+            }
+        }
+    } else if fresh.kind() == IcKind::ProtoConst && fresh.shape == header.shape {
+        return None;
+    } else if fresh.kind() == IcKind::Polymorphic {
+        let table = load_pic(vm, chunk, fresh.slot_or_pic())?;
+        for index in 0..table.len() {
+            let e = table.entry(index);
+            if e.shape() != header.shape {
+                continue;
+            }
+            match entry_kind(&e) {
+                IcKind::ProtoConst => return None,
+                IcKind::ProtoMethod => {
+                    match vm.call_cache.method_slot_state(
+                        e.slot_or_target as usize,
+                        fresh.atom,
+                        header.shape,
+                        proto,
+                        vm.heap.shapes.global_proto_epoch_u32(),
+                        code_epoch,
+                    ) {
+                        MethodSlotState::SameLive => return Some(fresh),
+                        MethodSlotState::OtherLiveProto => return None,
+                        MethodSlotState::StaleOrEvicted => {}
+                    }
+                    break;
+                }
+                _ => continue,
+            }
+        }
+    }
+    let callee_id = value.as_object()?;
+    let (_, callee_chunk, marks) = closure_parts(vm, callee_id)?;
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return None;
+    }
+    match vm.chunks.get(callee_chunk).map(|c| &c.storage) {
+        Some(ChunkStorage::Lazy(_)) => return Some(fresh),
+        Some(ChunkStorage::Resident(body)) if body.lazy_id().is_none() => {}
+        _ => return None,
+    }
+    let target = find_plain(vm, callee_id)?;
+    watch(vm, proto, None);
+    let proto_epoch = vm.fresh_global_proto_epoch_u32();
+    let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return None;
+    }
+    let slot = vm.call_cache.record_method(
+        header.shape,
+        proto,
+        fresh.atom,
+        proto_epoch,
+        code_epoch,
+        target,
+    );
+    if let Some(rebinds) = mono_rebinds {
+        let aux = pack_kind(IcKind::ProtoMethod) | (rebinds << 8);
+        return Some(InlineCache::with_fields(
+            fresh.atom,
+            header.shape,
+            slot,
+            aux,
+        ));
+    }
+    let pm_entry = make_entry(header.shape, slot, pack_kind(IcKind::ProtoMethod));
+    Some(add_pic_entry(vm, chunk, fresh, pm_entry))
+}
+
 fn cache_method_shortcut(
     vm: &mut Vm,
     fresh: InlineCache,
@@ -687,6 +830,34 @@ fn cache_method_shortcut(
         epoch,
         aux,
     ))
+}
+
+/// Stores the warmed method cache after shortcut or inherited-method population.
+/// Falls back to a demoted prototype read when another live prototype owns the shape.
+#[allow(clippy::too_many_arguments)]
+fn store_method_read(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    ic: IcWrite,
+    fresh: InlineCache,
+    id: ObjectId,
+    header: ObjHeader,
+    entry: PicEntry,
+    value: Value,
+    for_method: bool,
+) {
+    let fallback = demote_method_entry(fresh, header, entry);
+    let next = if for_method {
+        cache_method_shortcut(vm, fresh, id, header, entry, value)
+            .or_else(|| cache_proto_method(vm, chunk, fresh, header, entry, value))
+    } else {
+        None
+    };
+    let next = match next {
+        Some(next) => next,
+        None => add_pic_entry(vm, chunk, fresh, fallback),
+    };
+    ic.store_if_changed(vm, fresh, next);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -753,16 +924,7 @@ fn get_prop_ic_with(
                 let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
                 let header = vm.heap.header(id);
                 if let Some(entry) = describe_get(vm, id, header, fresh.atom) {
-                    let fallback = demote_method_entry(fresh, header, entry);
-                    if for_method
-                        && let Some(next) =
-                            cache_method_shortcut(vm, fresh, id, header, entry, value)
-                    {
-                        ic.store(vm, next);
-                    } else {
-                        let next = add_pic_entry(vm, chunk, fresh, fallback);
-                        ic.store(vm, next);
-                    }
+                    store_method_read(vm, chunk, ic, fresh, id, header, entry, value, for_method);
                 }
             } else if let Some(kind) = primitive_member_kind(vm, obj, cache.atom)
                 && (cache.kind() == IcKind::Uninitialized || cache.kind() == kind)
