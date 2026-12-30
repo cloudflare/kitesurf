@@ -146,7 +146,13 @@ fn write_planned_slots(vm: &mut Vm, id: ObjectId, inline_cap: u16, slots: &[(u16
 /// Allocates an ordinary object for `Object.create` and defines plain shaped descriptors in
 /// one pass; non-object prototypes and non-plain descriptor bags fall back to `object_create`.
 #[inline(never)]
-pub(crate) fn create_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> Value {
+pub(crate) fn create_shortcut(
+    vm: &mut Vm,
+    argc: u8,
+    first: Value,
+    second: Value,
+    site_bits: u64,
+) -> Value {
     if argc == 0 {
         return Value::EMPTY;
     }
@@ -158,6 +164,9 @@ pub(crate) fn create_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value
         return Value::EMPTY;
     };
     if argc < 2 || second.is_undefined() {
+        if proto.is_none() {
+            return crate::vm::create_null_learn(vm, site_bits);
+        }
         let class = crate::vm::class_for_create(vm, proto, None);
         let id = fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto);
         return Value::from_object(id);
@@ -485,5 +494,212 @@ mod tests {
                 0,
             );
         }
+    }
+
+    #[test]
+    fn create_null_learns_inline_room_and_keeps_empty_and_dict_sites_compact() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"
+                function makeEmpty() { return Object.create(null); }
+                function makeDict(n) {
+                    const m = Object.create(null);
+                    for (let i = 0; i < 20; i++) m["k_" + n + "_" + i] = i;
+                    return m;
+                }
+                function makePair(v) {
+                    const o = Object.create(null);
+                    o.a = v;
+                    o.b = 2;
+                    return o;
+                }
+                function makeQuad(v) {
+                    const o = Object.create(null);
+                    o.a = v; o.b = 2; o.c = 3; o.d = 4;
+                    return o;
+                }
+                function makeC1() {
+                    const o = Object.create(null);
+                    o.p = 1;
+                    return o;
+                }
+                function makeEmptyWithP() {
+                    const o = makeEmpty();
+                    o.p = 1;
+                    return o;
+                }
+                function setAInlineFirst(o, v) { o.a = v; return o; }
+                function setAOverflowFirst(o, v) { o.a = v; return o; }
+                function setAPairThenEmpty(o, v) { o.a = v; return o; }
+                for (let i = 0; i < 16; i++) {
+                    makeEmpty();
+                    makeDict(i);
+                    makePair(i);
+                    makeQuad(i);
+                    makeC1();
+                }
+                globalThis.resEmpty = makeEmpty();
+                globalThis.resDict = makeDict(99);
+                globalThis.resPair = makePair({ v: 77 });
+                globalThis.resQuad = makeQuad(11);
+                globalThis.resC1 = makeC1();
+                globalThis.resEmptyP = makeEmptyWithP();
+                const inlineFirst = [];
+                setAInlineFirst(makeC1(), 100);
+                setAInlineFirst(makeEmptyWithP(), 101);
+                for (let i = 0; i < 8; i++) {
+                    const target = i & 1 ? makeEmptyWithP() : makeC1();
+                    const res = setAInlineFirst(target, i);
+                    inlineFirst.push(res.p === 1 ? res.a : -1);
+                }
+                const overflowFirst = [];
+                setAOverflowFirst(makeEmptyWithP(), 200);
+                setAOverflowFirst(makeC1(), 201);
+                setAOverflowFirst(makeEmptyWithP(), 202);
+                for (let i = 0; i < 8; i++) {
+                    const target = i & 1 ? makeC1() : makeEmptyWithP();
+                    const res = setAOverflowFirst(target, i);
+                    overflowFirst.push(res.p === 1 ? res.a : -1);
+                }
+                const pairThenEmpty = [];
+                setAPairThenEmpty(makePair(1), 300);
+                setAPairThenEmpty(makeEmpty(), 301);
+                for (let i = 0; i < 6; i++) {
+                    const target = i & 1 ? makeEmpty() : makePair(i);
+                    pairThenEmpty.push(setAPairThenEmpty(target, i).a);
+                }
+                globalThis.mixedOut = [
+                    inlineFirst.join(","),
+                    overflowFirst.join(","),
+                    pairThenEmpty.join(","),
+                ].join(";");
+                0
+                "#,
+            )
+            .expect("setup");
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "[Object.getPrototypeOf(resEmpty) === null, \
+                      Object.getPrototypeOf(resDict) === null, resDict.k_99_19, \
+                      Object.getPrototypeOf(resPair) === null, resPair.a.v, resPair.b, \
+                      resQuad.a, resQuad.d, mixedOut].join('|')"
+                )
+                .expect("verify"),
+            "true|true|19|true|77|2|11|4|0,1,2,3,4,5,6,7;0,1,2,3,4,5,6,7;0,1,2,3,4,5"
+        );
+        let vm = &mut engine.realm_mut().vm;
+        let global_obj = |vm: &mut crate::vm::Vm, name: &str| {
+            let atom = vm.atoms.intern(name);
+            vm.global_binding(atom)
+                .expect(name)
+                .value
+                .as_object()
+                .expect("object")
+        };
+        let empty_id = global_obj(vm, "resEmpty");
+        let dict_id = global_obj(vm, "resDict");
+        let pair_id = global_obj(vm, "resPair");
+        let quad_id = global_obj(vm, "resQuad");
+        let c1_id = global_obj(vm, "resC1");
+        let empty_p_id = global_obj(vm, "resEmptyP");
+        assert_eq!(vm.heap.shape_of(dict_id), crate::value::ShapeId::DICT);
+        assert_eq!(vm.heap.header(empty_id).inline_cap, 0);
+        assert_eq!(vm.heap.header(dict_id).inline_cap, 0);
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(vm.heap.header(pair_id).inline_cap, 2);
+            assert_eq!(vm.heap.outside_room(pair_id), 0);
+            assert_eq!(vm.heap.header(quad_id).inline_cap, 4);
+            assert_eq!(vm.heap.outside_room(quad_id), 0);
+            assert_eq!(vm.heap.header(c1_id).inline_cap, 2);
+            assert_eq!(vm.heap.header(empty_p_id).inline_cap, 0);
+            assert_eq!(vm.heap.shape_of(c1_id), vm.heap.shape_of(empty_p_id));
+            let count_ic = |vm: &mut crate::vm::Vm,
+                            name: &str,
+                            kind: crate::compiler::bytecode::IcKind| {
+                let fn_id = global_obj(vm, name);
+                let chunk = crate::vm::upvalue::closure_chunk(vm.heap.header(fn_id)).expect(name);
+                let body = vm
+                    .chunks
+                    .get(chunk)
+                    .and_then(|entry| entry.as_resident())
+                    .expect("resident body");
+                body.ics.iter().filter(|ic| ic.kind() == kind).count()
+            };
+            assert_eq!(
+                count_ic(
+                    vm,
+                    "makePair",
+                    crate::compiler::bytecode::IcKind::TransitionInline
+                ),
+                2
+            );
+            assert_eq!(
+                count_ic(
+                    vm,
+                    "makePair",
+                    crate::compiler::bytecode::IcKind::TransitionOverflow
+                ),
+                0
+            );
+            vm.eval_source("eval('(() => ({}))()')", &mut crate::DefaultHost)
+                .expect("eval literal");
+            vm.collect_garbage(&mut crate::DefaultHost);
+            vm.eval_source(
+                "globalThis.resPairAfterSweep = makePair(55); 0",
+                &mut crate::DefaultHost,
+            )
+            .expect("after sweep");
+            let pair_after_sweep = global_obj(vm, "resPairAfterSweep");
+            assert_eq!(vm.heap.header(pair_after_sweep).inline_cap, 2);
+            assert_eq!(vm.heap.outside_room(pair_after_sweep), 0);
+            assert_eq!(
+                vm.eval_source("resPairAfterSweep.a", &mut crate::DefaultHost)
+                    .expect("read a")
+                    .as_i32(),
+                Some(55)
+            );
+            assert_eq!(
+                count_ic(
+                    vm,
+                    "makePair",
+                    crate::compiler::bytecode::IcKind::TransitionInline
+                ),
+                2
+            );
+            assert_eq!(
+                count_ic(
+                    vm,
+                    "makePair",
+                    crate::compiler::bytecode::IcKind::TransitionOverflow
+                ),
+                0
+            );
+            assert_eq!(
+                count_ic(
+                    vm,
+                    "makePair",
+                    crate::compiler::bytecode::IcKind::Polymorphic
+                ),
+                0
+            );
+            for name in ["setAInlineFirst", "setAOverflowFirst"] {
+                assert_eq!(
+                    count_ic(vm, name, crate::compiler::bytecode::IcKind::Polymorphic),
+                    1,
+                    "{name}"
+                );
+                assert_eq!(
+                    count_ic(vm, name, crate::compiler::bytecode::IcKind::Megamorphic),
+                    0,
+                    "{name}"
+                );
+            }
+        }
+        vm.collect_garbage(&mut crate::DefaultHost);
+        vm.heap.complete_sweep();
+        assert!(vm.heap.miscounted().is_empty());
     }
 }

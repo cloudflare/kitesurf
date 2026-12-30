@@ -18,7 +18,7 @@ pub(crate) use call::{
 pub(crate) use call::{
     call_plain_trap, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
 };
-pub(crate) use call::instance::class_for_create;
+pub(crate) use call::instance::{class_for_create, create_null_learn};
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;

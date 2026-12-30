@@ -217,16 +217,27 @@ pub(crate) fn fast_pic_set(
                     return true;
                 }
             }
-            kind if kind == IcKind::TransitionInline as u32 => {
+            kind if kind == IcKind::TransitionInline as u32
+                || kind == IcKind::TransitionOverflow as u32 =>
+            {
                 let offset = aux >> 8;
                 if offset <= 0xFF && offset < inline_cap {
                     transition = Some((offset, slot_or_target));
                     break;
                 }
+                if kind == IcKind::TransitionOverflow as u32 {
+                    return set_elsewhere_pic(
+                        vm,
+                        atom,
+                        shape_aux,
+                        slot_or_target,
+                        id,
+                        value,
+                        defines,
+                    );
+                }
             }
-            kind if kind == IcKind::TransitionOverflow as u32
-                || kind == IcKind::Dictionary as u32 =>
-            {
+            kind if kind == IcKind::Dictionary as u32 => {
                 // `set_elsewhere_pic` can move `vm.heap.cells`, so exit instead of looping.
                 // Any later entry for this shape falls back to the slow path on `false`.
                 return set_elsewhere_pic(vm, atom, shape_aux, slot_or_target, id, value, defines);
@@ -386,6 +397,11 @@ pub(super) fn fast_set_prop(
 #[inline(never)]
 fn set_elsewhere_ic(vm: &mut Vm, ic_index: u8, id: ObjectId, value: Value, defines: bool) -> bool {
     let cache = *super::dispatch_cold::active_ic(vm, ic_index);
+    if (cache.aux() & 0xFF) == IcKind::TransitionOverflow as u32
+        && cache.aux_meta() < u32::from(vm.heap.inline_cap(id))
+    {
+        return false;
+    }
     set_elsewhere(vm, cache, id, value, defines)
 }
 

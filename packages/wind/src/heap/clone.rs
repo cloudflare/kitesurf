@@ -76,6 +76,7 @@ impl Heap {
             literal_sites: None,
             literal_settled: None,
             literal_settled_epoch: 0,
+            null_settled: None,
             unswept: None,
         }
     }
@@ -140,6 +141,7 @@ impl Clone for Heap {
             literal_sites: None,
             literal_settled: None,
             literal_settled_epoch: 0,
+            null_settled: None,
             unswept: self.unswept.as_deref().map(unswept::Unswept::clone_box),
         }
     }

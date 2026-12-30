@@ -974,3 +974,222 @@ fn symbol_in_operator_covers_own_proto_undefined_getters_and_exotics() {
          true|true|false|0|true|true|t:Symbol(s1),p:Symbol(dyn)|TypeError,TypeError,TypeError"
     );
 }
+
+#[test]
+fn recorded_transition_and_small_index_keyed_writes_preserve_semantics() {
+    let source = r#"(() => {
+        const strictErr = (fn) => { try { fn(); return "ok"; } catch (e) { return e.name; } };
+        const out = [];
+        const makeEnum = () => {
+            var E;
+            (function (E) { E[(E["A"] = 0)] = "A"; E[(E["B"] = 1)] = "B"; })(E || (E = {}));
+            return E;
+        };
+        let reuse;
+        for (let i = 0; i < 6; i++) {
+            const e = makeEnum();
+            if (i === 0) reuse = e;
+            reuse[(reuse["A"] = i)] = "A" + i;
+            reuse[(reuse["B"] = i + 1)] = "B" + i;
+        }
+        out.push([reuse.A, reuse.B, reuse[5], reuse[6], Object.keys(reuse).join(",")].join(":"));
+        const src = {
+            k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5,
+            k6: 6, k7: 7, k8: 8, k9: 9, k10: 10, k11: 11,
+        };
+        let copied;
+        for (let r = 0; r < 4; r++) {
+            copied = {};
+            for (const k in src) copied[k] = src[k] + r;
+        }
+        out.push([copied.k0, copied.k7, copied.k11, Object.keys(copied).length].join(":"));
+        const p = { tag: 77 };
+        const oProto = {};
+        const kProto = "__proto__";
+        oProto[kProto] = p;
+        const nProto = Object.create(null);
+        nProto[kProto] = 42;
+        out.push([
+            Object.getPrototypeOf(oProto) === p,
+            oProto.tag,
+            Object.hasOwn(oProto, kProto),
+            Object.getPrototypeOf(nProto) === null,
+            nProto[kProto],
+            Object.hasOwn(nProto, kProto),
+        ].join(":"));
+        const fillAB = (o) => { o["a"] = 1; o["b"] = 2; return o; };
+        const fillABStrict = (o) => { "use strict"; o["a"] = 1; o["b"] = 2; return o; };
+        for (let i = 0; i < 4; i++) { fillAB({}); const e = {}; e[0] = "x"; e[1] = "y"; }
+        const setLog = [];
+        Object.defineProperty(Object.prototype, "a", {
+            configurable: true,
+            set(v) { setLog.push("a=" + v); },
+        });
+        const afterSet = fillAB({});
+        delete Object.prototype.a;
+        Object.defineProperty(Object.prototype, "b", {
+            configurable: true,
+            value: 99,
+            writable: false,
+        });
+        const afterRo = fillAB({});
+        const afterRoVal = afterRo.b;
+        const roStrict = strictErr(() => fillABStrict({}));
+        delete Object.prototype.b;
+        Object.defineProperty(Object.prototype, "0", {
+            configurable: true,
+            set(v) { setLog.push("0=" + v); },
+        });
+        const eSet = {};
+        eSet[0] = "hi";
+        delete Object.prototype[0];
+        Object.defineProperty(Object.prototype, "1", {
+            configurable: true,
+            value: "fixed",
+            writable: false,
+        });
+        const eRoErr = strictErr(() => { "use strict"; const e = {}; e[1] = "no"; });
+        delete Object.prototype[1];
+        out.push([
+            setLog.join(","),
+            Object.hasOwn(afterSet, "a"),
+            afterSet.b,
+            Object.hasOwn(afterRo, "b"),
+            afterRoVal,
+            roStrict,
+            Object.hasOwn(eSet, "0"),
+            eRoErr,
+        ].join(":"));
+        const ne = Object.preventExtensions({});
+        const fr = Object.freeze({ a: 1 });
+        const se = Object.seal({ a: 1 });
+        se["a"] = 9;
+        out.push([
+            strictErr(() => { "use strict"; ne["a"] = 1; }),
+            strictErr(() => { "use strict"; ne[0] = 1; }),
+            strictErr(() => { "use strict"; fr["a"] = 2; }),
+            strictErr(() => { "use strict"; fr["b"] = 2; }),
+            strictErr(() => { "use strict"; fr[0] = 2; }),
+            se.a,
+            strictErr(() => { "use strict"; se["b"] = 2; }),
+            strictErr(() => { "use strict"; se[0] = 2; }),
+        ].join(":"));
+        const mix = {};
+        mix["b"] = 1;
+        mix[1] = "one";
+        mix["01"] = 2;
+        mix[0] = "zero";
+        mix["a"] = 3;
+        mix["-1"] = 4;
+        mix["1.5"] = 5;
+        mix["0"] = "ZERO";
+        const ro0 = {};
+        Object.defineProperty(ro0, "0", { value: 7, writable: false });
+        const ro0Err = strictErr(() => { "use strict"; ro0[0] = 8; });
+        Object.defineProperty({}, "0", {
+            value: 1, writable: true, enumerable: true, configurable: true,
+        });
+        const b = {};
+        b["0"] = 2;
+        b[0] = 3;
+        const b2 = {};
+        b2[1] = 10;
+        b2["0"] = 2;
+        b2[0] = 3;
+        const b3 = {};
+        b3["0"] = 4;
+        b3[0] = 5;
+        out.push([
+            Object.keys(mix).join(","),
+            mix[0],
+            mix["0"],
+            ro0[0],
+            ro0Err,
+            b[0],
+            b["0"],
+            Object.keys(b).join(","),
+            b2[0],
+            b2[1],
+            Object.keys(b2).join(","),
+            b3[0],
+            Object.keys(b3).join(","),
+        ].join(":"));
+        const sym = Symbol("s");
+        const symObj = {};
+        symObj[sym] = 5;
+        symObj[sym] = 6;
+        const dict = {};
+        for (let i = 0; i < 24; i++) dict["d" + i] = i;
+        dict["d0"] = 99;
+        const proto = {};
+        const child = Object.create(proto);
+        const readB = (x) => x.b;
+        const beforeP = [readB(child), readB(child)];
+        proto["b"] = 123;
+        const afterP = readB(child);
+        out.push([symObj[sym], dict.d0, dict.d23, beforeP[0] === undefined, afterP].join(":"));
+        return out.join("|");
+    })()"#;
+    let expected = concat!(
+        "5:6:A5:B5:0,1,2,3,4,5,6,A,B|",
+        "3:10:14:12|",
+        "true:77:false:true:42:true|",
+        "a=1,0=hi:false:2:false:99:TypeError:false:TypeError|",
+        "TypeError:TypeError:TypeError:TypeError:TypeError:9:TypeError:TypeError|",
+        "0,1,b,01,a,-1,1.5:ZERO:ZERO:7:TypeError:3:3:0:3:10:0,1:5:0|",
+        "6:99:23:true:123",
+    );
+    assert_eq!(eval(source), expected);
+}
+
+#[test]
+fn recorded_transition_and_overflow_keyed_writes_preserve_gc_barriers() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            const warm = (o) => { o["a"] = 1; o["b"] = 2; return o; };
+            for (let i = 0; i < 12; i++) warm({});
+            globalThis.oldInline = {};
+            globalThis.oldOverflow = Object.create(null);
+            oldOverflow["a"] = 1;
+            globalThis.oldElem = {};
+            oldElem[0] = "init";
+            0
+            "#,
+        )
+        .expect("setup");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    engine
+        .eval_script(
+            r#"
+            (() => {
+                const kA = "a", kB = "b";
+                oldInline[kA] = { tag: "y1" };
+                oldOverflow[kA] = { tag: "y2" };
+                oldOverflow[kB] = { tag: "y3" };
+                oldElem[0] = "y" + 4;
+                oldElem[1] = { tag: "y5" };
+            })();
+            0
+            "#,
+        )
+        .expect("young writes");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(
+                "[oldInline.a.tag, oldOverflow.a.tag, oldOverflow.b.tag, \
+                 oldElem[0], oldElem[1].tag].join(':')"
+            )
+            .expect("after young gc"),
+        "y1:y2:y3:y4:y5"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut crate::DefaultHost);
+    vm.heap.complete_sweep();
+    assert!(vm.heap.miscounted().is_empty());
+}

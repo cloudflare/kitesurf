@@ -158,6 +158,10 @@ pub(super) fn add_pic_entry(
         | IcKind::NumberMember
         | IcKind::OwnShortcut => true,
         IcKind::ProtoShortcut | IcKind::ProtoMethod => cache.shape == entry.shape(),
+        IcKind::TransitionOverflow => {
+            same_case(&current, &entry)
+                || (cache.shape == entry.shape() && entry_kind(&entry) == IcKind::TransitionInline)
+        }
         IcKind::Polymorphic => false,
         _ => same_case(&current, &entry),
     };

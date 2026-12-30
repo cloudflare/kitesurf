@@ -81,6 +81,34 @@ impl StringArena {
         }
     }
 
+    /// Returns the cached key atom and whether the string could be `"__proto__"` when `id` is
+    /// known not to be a canonical array index, avoiding `index_of_slow` and `StringArena::len`.
+    #[inline(always)]
+    pub(crate) fn non_index_key_atom(&self, id: StringId) -> Option<(Atom, bool)> {
+        if let Some(atom) = Atom::of_static(id) {
+            let diff = id.0.wrapping_sub(1 + u32::from(b'0'));
+            return (diff >= 10).then_some((atom, false));
+        }
+        let data = self.get(id)?;
+        let atom = data.atom()?;
+        match data {
+            JsStringData::AsciiShort { hi, bytes, .. } if !bytes[0].is_ascii_digit() => {
+                Some((atom, (hi >> 4) == 9 && bytes[0] == b'_'))
+            }
+            JsStringData::AsciiLong { text, .. }
+                if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
+            {
+                Some((atom, text.len() == 9 && text.as_bytes()[0] == b'_'))
+            }
+            JsStringData::Latin1 { bytes, .. }
+                if !bytes.first().is_some_and(u8::is_ascii_digit) =>
+            {
+                Some((atom, bytes.len() == 9 && bytes[0] == b'_'))
+            }
+            _ => None,
+        }
+    }
+
     /// Compares two strings in one arena lookup, returning `(Some(eq), min_len)` when no
     /// long-string work check is due (`min_len <= 256` or static), or `(None, min_len)`.
     #[inline(always)]

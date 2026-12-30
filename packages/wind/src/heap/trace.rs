@@ -684,6 +684,7 @@ impl Heap {
             literal_sites: _,
             literal_settled: _,
             literal_settled_epoch: _,
+            null_settled: _,
             live_bytes,
             alloc_count: _,
             freed_count: _,

@@ -77,7 +77,9 @@ use crate::shape::{DictObject, ShapeTable};
 use crate::string::StringArena;
 #[cfg(test)]
 use room::growth;
-use crate::value::{BigIntId, DictId, ElementsId, ObjectId, ShapeId, StringId, SymbolId, Value};
+use crate::value::{
+    BigIntId, ChunkId, DictId, ElementsId, ObjectId, ShapeId, StringId, SymbolId, Value,
+};
 
 /// Bytes in one 16-byte memory granule.
 pub const GRANULE_BYTES: usize = 16;
@@ -256,6 +258,8 @@ pub struct Heap {
     pub(crate) literal_sites: Option<Box<literal_sites::LiteralSites>>,
     pub(crate) literal_settled: Option<Box<literal_sites::SettledTable>>,
     pub(crate) literal_settled_epoch: u32,
+    #[allow(clippy::box_collection)]
+    pub(crate) null_settled: Option<Box<Vec<(ChunkId, u32, SlabClass)>>>,
     pub(crate) unswept: Option<Box<unswept::Unswept>>,
 }
 
@@ -351,6 +355,7 @@ impl Heap {
             literal_sites: None,
             literal_settled: None,
             literal_settled_epoch: 0,
+            null_settled: None,
             unswept: None,
         }
     }

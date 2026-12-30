@@ -122,8 +122,11 @@ fn quoted_value(vm: &Vm, value: Value) -> String {
     format!("'{}'", value_text(vm, value))
 }
 pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
+    if left == right {
+        return true;
+    }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return vm.heap.strings.code_units(a) == vm.heap.strings.code_units(b);
+        return vm.heap.strings.same_text(a, b);
     }
     if let (Some(a), Some(b)) = (left.as_bigint(), right.as_bigint()) {
         return vm.heap.bigint(a) == vm.heap.bigint(b);

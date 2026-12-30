@@ -261,6 +261,62 @@ fn new_object_learn_slow(vm: &mut Vm, bx: u16, pc_addr: usize) -> Value {
     Value::from_object(id)
 }
 
+fn alloc_null_id(vm: &mut Vm, class: SlabClass) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = ShapeId::EMPTY;
+    vm.rooted_alloc_object(class, header)
+}
+
+/// Allocates `Object.create(null)` in its per-site learned slab class once settled.
+/// Starts at `Class0` so empty and dictionary-bound sites stay compact without extra slots.
+#[inline(always)]
+pub(crate) fn create_null_learn(vm: &mut Vm, site_bits: u64) -> Value {
+    let code_base = crate::vm::slot::active_code();
+    if code_base == 0 || !core::ptr::eq(&*vm, crate::vm::slot::addr()) {
+        return Value::from_object(alloc_null_id(vm, SlabClass::Class0));
+    }
+    let resume_pc = (site_bits >> 32) as u32;
+    let ipc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+    let pc_addr = code_base.wrapping_add((ipc as usize) * core::mem::size_of::<u32>());
+    if let Some(class) = literal_sites::settled_class(&vm.heap, pc_addr, vm.chunks.evictions()) {
+        #[cfg(not(feature = "gc_zeal"))]
+        let id = vm.heap.alloc_ordinary_empty_fast(class, None);
+        #[cfg(feature = "gc_zeal")]
+        let id = vm.alloc_ordinary_empty(class, None);
+        return Value::from_object(id);
+    }
+    create_null_learn_slow(vm, ipc, pc_addr)
+}
+
+#[cold]
+#[inline(never)]
+fn create_null_learn_slow(vm: &mut Vm, ipc: u32, pc_addr: usize) -> Value {
+    let Some(frame) = vm.frames.last().copied() else {
+        return Value::from_object(alloc_null_id(vm, SlabClass::Class0));
+    };
+    let chunk = frame.chunk();
+    if let Some(class) = literal_sites::find_null_settled(&vm.heap, chunk, ipc) {
+        literal_sites::record_settled(&mut vm.heap, pc_addr, vm.chunks.evictions(), class);
+        return Value::from_object(alloc_null_id(vm, class));
+    }
+    let depth = vm.frames.len().min(usize::from(u16::MAX)) as u16;
+    let key = (chunk, ipc);
+    let outcome =
+        literal_sites::observe_site(&mut vm.heap, &vm.frames, key, SlabClass::Class0, depth);
+    if let literal_sites::SiteOutcome::Nested = outcome {
+        return Value::from_object(alloc_null_id(vm, SlabClass::Class0));
+    }
+    if let literal_sites::SiteOutcome::Settled(best) = outcome {
+        literal_sites::remove_site(&mut vm.heap, key);
+        literal_sites::record_settled(&mut vm.heap, pc_addr, vm.chunks.evictions(), best);
+        literal_sites::record_null_settled(&mut vm.heap, chunk, ipc, best);
+        return Value::from_object(alloc_null_id(vm, best));
+    }
+    let id = alloc_null_id(vm, SlabClass::Class0);
+    literal_sites::record_site_last(&mut vm.heap, key, id, depth, frame.reg_base());
+    Value::from_object(id)
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::format;

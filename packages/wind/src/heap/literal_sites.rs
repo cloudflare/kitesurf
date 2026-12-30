@@ -5,8 +5,9 @@
 //! Per-site slab-class learning for `Opcode::NewObject` literals with constant bytecode.
 //! Settled classes live in a bounded 2-way table on `Heap` instead of patching code.
 
-use alloc::vec;
 use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::collections::FxHashMap;
 
@@ -17,6 +18,7 @@ use crate::vm::CallFrame;
 const SAMPLES: u8 = 8;
 const MAX_SITES: usize = 512;
 const SETTLED_SLOTS: usize = 1024;
+const MAX_NULL_SETTLED: usize = 32;
 
 /// One entry in the 2-way settled literal cache: instruction address plus learned class.
 /// Zero `pc` marks an empty slot because live bytecode addresses are always non-null.
@@ -297,6 +299,39 @@ pub(crate) fn harvest_dead_literal_sites(heap: &mut Heap) {
     heap.literal_sites = Some(table);
 }
 
+/// Looks up a chunk-keyed settled `Object.create(null)` class after `literal_settled` clears.
+/// Keeps live sites from re-sampling at `Class0` and demoting `TransitionInline` ICs.
+#[cold]
+#[inline(never)]
+pub(crate) fn find_null_settled(heap: &Heap, chunk: ChunkId, ipc: u32) -> Option<SlabClass> {
+    let entries = heap.null_settled.as_deref()?;
+    entries
+        .iter()
+        .find(|&&(c, pc, _)| c == chunk && pc == ipc)
+        .map(|&(_, _, class)| class)
+}
+
+/// Remembers a settled `Object.create(null)` class by `(chunk, ipc)` across chunk sweeps.
+/// Bounded to `MAX_NULL_SETTLED` entries and pruned by `drop_dead_literal_chunks`.
+#[cold]
+#[inline(never)]
+pub(crate) fn record_null_settled(heap: &mut Heap, chunk: ChunkId, ipc: u32, class: SlabClass) {
+    let entries = heap
+        .null_settled
+        .get_or_insert_with(|| Box::new(Vec::new()));
+    if let Some(slot) = entries
+        .iter_mut()
+        .find(|entry| entry.0 == chunk && entry.1 == ipc)
+    {
+        slot.2 = class;
+        return;
+    }
+    if entries.len() >= MAX_NULL_SETTLED {
+        entries.remove(0);
+    }
+    entries.push((chunk, ipc, class));
+}
+
 /// Purges dead chunks from active sampling and drops the settled address cache on sweep.
 /// `chunks.sweep` also bumps `evictions()`, so surviving sites re-populate cleanly.
 pub(crate) fn drop_dead_literal_chunks(heap: &mut Heap, is_live: impl Fn(ChunkId) -> bool) {
@@ -307,6 +342,12 @@ pub(crate) fn drop_dead_literal_chunks(heap: &mut Heap, is_live: impl Fn(ChunkId
         }
     }
     heap.literal_settled = None;
+    if let Some(entries) = heap.null_settled.as_mut() {
+        entries.retain(|&(chunk, _, _)| is_live(chunk));
+        if entries.is_empty() {
+            heap.null_settled = None;
+        }
+    }
 }
 
 #[cfg(test)]

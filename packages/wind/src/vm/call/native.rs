@@ -382,6 +382,10 @@ pub(super) fn run_shortcut(
         }
     }
     if shortcut.0 >= Shortcut::DV_BYTE_LENGTH.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
+        if shortcut == Shortcut::OBJECT_CREATE {
+            return crate::builtins::object::create_shortcut(vm, argc, first, second, site_bits)
+                .to_bits();
+        }
         if shortcut == Shortcut::OBJECT_GET_PROTOTYPE_OF {
             return get_prototype_of_shortcut(vm, first).to_bits();
         }
@@ -439,9 +443,6 @@ pub(super) fn run_shortcut(
         if shortcut == Shortcut::GET_OWN_PROPERTY_SYMBOLS {
             return crate::builtins::object::get_own_property_symbols_shortcut(vm, argc, first)
                 .to_bits();
-        }
-        if shortcut == Shortcut::OBJECT_CREATE {
-            return crate::builtins::object::create_shortcut(vm, argc, first, second).to_bits();
         }
         if shortcut == Shortcut::OBJECT_DEFINE_PROPERTIES {
             return crate::builtins::object::define_properties_shortcut(vm, argc, first, second)
