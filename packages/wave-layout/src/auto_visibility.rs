@@ -5,10 +5,10 @@
 //! Skipping the contents of offscreen content-visibility auto elements.
 
 use rustc_hash::FxHashSet;
-
+use wave_text::TextContext;
+use wave_text::fonts::FontRegistry;
 use wave_dom::flat_tree::for_each_flat_child;
 use wave_dom::{Document, NodeId};
-use wave_text::TextContext;
 
 use crate::box_builder::build_children;
 use crate::sand_style::{box_inputs, markers};
@@ -541,7 +541,7 @@ impl LayoutEngine {
 
     /// Give the `auto` boxes whose visibility flipped their new styles in place. Their cached
     /// layouts and those of their ancestors are dropped; everything else keeps its layout.
-    pub(super) fn restyle_auto_boxes(&mut self, doc: &Document) {
+    pub(super) fn restyle_auto_boxes(&mut self, doc: &Document, fonts: Option<&FontRegistry>) {
         if !self.auto_pending {
             return;
         }
@@ -570,7 +570,8 @@ impl LayoutEngine {
             };
             let Some(style) = doc.style_id(node).map(|style_id| {
                 let styles = doc.styles();
-                let mut style = markers::element_box_style(doc, node, el, &styles.pool, style_id, None);
+                let mut style =
+                    markers::element_box_style(doc, node, el, &styles.pool, style_id, fonts);
                 if self.auto_skipped.contains(&node) {
                     style.skip_auto_contents();
                     if let Some(size) = self.auto_sizes.get(&node).copied() {
@@ -603,7 +604,11 @@ impl LayoutEngine {
 
     /// Give the `auto` islands whose visibility flipped their new styles in place when only
     /// their paint skipping changed. Returns false when any flip moves layout.
-    pub(super) fn restyle_auto_islands(&mut self, doc: &Document) -> bool {
+    pub(super) fn restyle_auto_islands(
+        &mut self,
+        doc: &Document,
+        fonts: Option<&FontRegistry>,
+    ) -> bool {
         let flipped: Vec<NodeId> = self
             .auto_skipped
             .symmetric_difference(&self.auto_skipped_applied)
@@ -630,7 +635,7 @@ impl LayoutEngine {
                 let Some(new) = doc.style_id(node).map(|style_id| {
                     let styles = doc.styles();
                     let mut style =
-                        markers::element_box_style(doc, node, el, &styles.pool, style_id, None);
+                        markers::element_box_style(doc, node, el, &styles.pool, style_id, fonts);
                     if self.auto_skipped.contains(&node) {
                         style.skip_auto_contents();
                         if let Some(size) = self.auto_sizes.get(&node).copied() {

@@ -54,7 +54,7 @@ struct SheetEntry {
     media_rules: OnceCell<Vec<Rule>>,
     base: Option<Url>,
     slot: Option<u16>,
-    kept_rules: usize,
+    kept_rules: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -66,6 +66,7 @@ pub struct SandSheets {
     limits: StyleLimits,
     quirks: bool,
     ua_sheets: usize,
+    ua_slots: Vec<u16>,
     dirty: bool,
     full_restyle: bool,
 }
@@ -151,12 +152,22 @@ impl SandSheets {
             false,
             None,
         );
-        if slot.is_none() {
+        let Some(slot) = slot else {
             return false;
-        }
+        };
+        self.ua_slots.push(slot);
         self.ua_sheets += 1;
         self.note_change();
         true
+    }
+
+    /// Remove every UA sheet, as when the document mode or scripting changes.
+    pub fn clear_ua_sheets(&mut self) {
+        for slot in self.ua_slots.drain(..) {
+            self.index.remove_sheet(slot);
+        }
+        self.ua_sheets = 0;
+        self.note_change();
     }
 
     pub fn add_sheet(&mut self, spec: SheetSpec<'_>, env: &dyn MediaEnv) -> SheetKey {
@@ -179,7 +190,7 @@ impl SandSheets {
             media_rules: OnceCell::new(),
             base: spec.base.cloned(),
             slot: None,
-            kept_rules: 0,
+            kept_rules: Vec::new(),
         });
         self.activate(self.entries.len() - 1, env);
         self.note_change();
@@ -199,7 +210,9 @@ impl SandSheets {
         };
         let before = self.index.rules.len();
         let ok = self.index.append_rules(slot, css, env, &self.limits);
-        self.entries[idx].kept_rules += self.index.rules.len() - before;
+        self.entries[idx]
+            .kept_rules
+            .extend(self.index.rule_fingerprints(before, self.index.rules.len()));
         self.note_change();
         ok
     }
@@ -324,9 +337,8 @@ impl SandSheets {
         }
         Some(out)
     }
-
-    /// Re-evaluate media for a new viewport; reports whether any sheet's result changed.
-    pub fn viewport_changed(&mut self, env: &dyn MediaEnv) -> bool {
+    /// Re-evaluate media for a new environment; reports whether any sheet's rules changed.
+    pub fn media_changed(&mut self, env: &dyn MediaEnv) -> bool {
         let mut flipped = false;
         for idx in 0..self.entries.len() {
             let had = self.entries[idx].slot.is_some();
@@ -338,7 +350,7 @@ impl SandSheets {
             if !had {
                 continue;
             }
-            let old = self.entries[idx].kept_rules;
+            let old = std::mem::take(&mut self.entries[idx].kept_rules);
             self.deactivate(idx);
             self.activate(idx, env);
             if self.entries[idx].kept_rules != old {
@@ -349,6 +361,11 @@ impl SandSheets {
             self.note_change();
         }
         flipped
+    }
+
+    /// Re-evaluate media for a new viewport; reports whether any sheet's result changed.
+    pub fn viewport_changed(&mut self, env: &dyn MediaEnv) -> bool {
+        self.media_changed(env)
     }
 
     /// Publish the pending changes once per style pass. Returns whether a full restyle is needed.
@@ -419,10 +436,14 @@ impl SandSheets {
             self.quirks,
             resolve_url,
         );
-        let added = self.index.rules.len() - before;
+        let fingerprints = self.index.rule_fingerprints(before, self.index.rules.len());
         let entry = &mut self.entries[idx];
         entry.slot = slot;
-        entry.kept_rules = if slot.is_some() { added } else { 0 };
+        entry.kept_rules = if slot.is_some() {
+            fingerprints
+        } else {
+            Vec::new()
+        };
         slot.is_some()
     }
 
@@ -430,7 +451,7 @@ impl SandSheets {
         let Some(slot) = self.entries[idx].slot.take() else {
             return false;
         };
-        self.entries[idx].kept_rules = 0;
+        self.entries[idx].kept_rules.clear();
         let removed = self.index.remove_sheet(slot);
         self.dirty |= removed;
         removed

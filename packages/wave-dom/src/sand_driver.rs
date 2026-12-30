@@ -61,10 +61,35 @@ pub struct SandStyles {
     last_report: Vec<Restyled>,
     animations: AnimationSet,
     last_viewport: Option<Viewport>,
+    last_media: Option<MediaState>,
     full: bool,
     styled_once: bool,
     built: bool,
     last_quirks: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MediaState {
+    viewport: Viewport,
+    print_media: bool,
+    dark: bool,
+    features: crate::MediaFeatures,
+    scripting: bool,
+    ua_sheets: usize,
+}
+
+fn media_state(doc: &Document) -> MediaState {
+    MediaState {
+        viewport: doc.viewport(),
+        print_media: doc.is_print_media(),
+        dark: doc.is_dark_color_scheme(),
+        features: doc.media_features(),
+        scripting: doc.scripting(),
+        ua_sheets: doc
+            .rare_doc
+            .as_deref()
+            .map_or(0, |rare| rare.ua_stylesheets.len()),
+    }
 }
 
 impl SandStyles {
@@ -79,6 +104,7 @@ impl SandStyles {
             last_report: Vec::new(),
             animations: AnimationSet::default(),
             last_viewport: None,
+            last_media: None,
             full: false,
             styled_once: false,
             built: false,
@@ -91,11 +117,13 @@ impl SandStyles {
         Self {
             sheets: Self::build_sheets(doc),
             last_viewport: Some(doc.viewport()),
+            last_media: Some(media_state(doc)),
             built: true,
             last_quirks: doc.is_quirks_mode(),
             ..Self::empty()
         }
     }
+
     /// The driver's view of the pool and stored styles.
     pub fn document_styles(&self) -> &DocumentStyles {
         &self.styles
@@ -105,7 +133,6 @@ impl SandStyles {
     pub fn sheets(&self) -> &SandSheets {
         &self.sheets
     }
-
     /// The driver's sheets for changes; marks the rule index stale.
     pub fn sheets_mut(&mut self) -> &mut SandSheets {
         self.sheets.note_changed();
@@ -127,9 +154,8 @@ impl SandStyles {
         &mut self.styles
     }
 
-    fn build_ua_sheets(doc: &Document) -> SandSheets {
+    fn add_ua_sheets(sheets: &mut SandSheets, doc: &Document) {
         let dom = SandDom::new(doc);
-        let mut sheets = SandSheets::new();
         sheets.set_quirks(doc.is_quirks_mode());
         sheets.add_ua_sheet(Arc::from(crate::ua_css::HTML_UA_CSS), &dom);
         if doc.scripting() {
@@ -147,6 +173,11 @@ impl SandStyles {
                 sheets.add_ua_sheet(css.clone(), &dom);
             }
         }
+    }
+
+    fn build_ua_sheets(doc: &Document) -> SandSheets {
+        let mut sheets = SandSheets::new();
+        Self::add_ua_sheets(&mut sheets, doc);
         sheets
     }
 
@@ -383,40 +414,41 @@ impl SandStyles {
         let dom = SandDom::new(doc);
         let viewport = doc.viewport();
         let quirks = doc.is_quirks_mode();
+        let state = media_state(doc);
         let mut rebuilt = false;
         if !self.built {
-            let dom = SandDom::new(doc);
             self.sheets.set_quirks(quirks);
-            self.sheets
-                .add_ua_sheet(Arc::from(crate::ua_css::HTML_UA_CSS), &dom);
-            if doc.scripting() {
-                let css = format!(
-                    "@namespace url(http://www.w3.org/1999/xhtml);\n{}",
-                    crate::ua_css::SCRIPTING_UA_CSS
-                );
-                self.sheets.add_ua_sheet(Arc::from(css), &dom);
-            }
-            if quirks {
-                self.sheets
-                    .add_ua_sheet(Arc::from(crate::ua_css::QUIRKS_UA_CSS), &dom);
-            }
+            Self::add_ua_sheets(&mut self.sheets, doc);
+            self.sheets.reparse(&dom);
             self.built = true;
             self.last_quirks = quirks;
             self.last_viewport = Some(viewport);
+            self.last_media = Some(state);
             rebuilt = true;
         }
-        if quirks != self.last_quirks {
+        let ua_changed = quirks != self.last_quirks
+            || self.last_media.is_some_and(|last| {
+                last.scripting != state.scripting || last.ua_sheets != state.ua_sheets
+            });
+        if ua_changed {
+            self.sheets.clear_ua_sheets();
             self.sheets.set_quirks(quirks);
+            Self::add_ua_sheets(&mut self.sheets, doc);
             self.sheets.reparse(&dom);
             self.last_quirks = quirks;
+            self.last_media = Some(state);
             self.full = true;
         }
         if rebuilt {
             self.full = true;
         }
         let resized = !rebuilt && self.last_viewport != Some(viewport);
+        let media_changed = !rebuilt && self.last_media != Some(state);
+        if media_changed {
+            self.sheets.media_changed(&dom);
+            self.last_media = Some(state);
+        }
         if resized {
-            self.sheets.viewport_changed(&dom);
             self.last_viewport = Some(viewport);
         }
         let sheet_full = self.sheets.publish();

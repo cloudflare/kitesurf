@@ -57,7 +57,9 @@ pub(crate) const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text,
 
 pub(crate) use children::{build_children, number_before_first, NewChildren};
 pub(crate) use ordinals::list_around;
-pub use style_sync::{form_control_metadata_changed, sync_dirty_styles};
+pub use style_sync::{
+    form_control_metadata_changed, sync_dirty_styles, sync_dirty_styles_with_fonts,
+};
 pub(crate) use style_sync::{apply_native_control_style, button_align_content, inline_text_style_id};
 use style_sync::{add_element_style, inline_content_style_of};
 pub(crate) use replaced_metadata::{is_checkable, populate_replaced_metadata};
@@ -1051,7 +1053,7 @@ impl Builder<'_> {
             let styles = self.doc.styles();
             let pool = &styles.pool;
             (
-                sand_markers::element_box_style(self.doc, node, el, pool, style_id, None),
+                sand_markers::element_box_style(self.doc, node, el, pool, style_id, self.fonts),
                 box_inputs::element_display(pool, style_id).1,
                 box_inputs::has_counters(pool, style_id),
                 box_inputs::content_visibility_auto(pool, style_id),

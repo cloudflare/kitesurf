@@ -276,7 +276,8 @@ fn lengths_are_in_user_units() {
     assert_eq!(length("r", "width", "25%"), Some(20.0));
     assert_eq!(length("r", "y", "50%"), Some(30.0));
     assert_eq!(length("r", "x", " 1in "), Some(96.0));
-    assert_eq!(length("r", "x", "2em"), Some(32.0));
+    // Chrome 159.0.8154.113 gives 20 for 2em here: the svg font-size is 10.
+    assert_eq!(length("r", "x", "2em"), Some(20.0));
     assert_eq!(length("r", "x", "10vw"), Some(80.0));
     assert_eq!(length("r", "x", "wide"), None);
 }

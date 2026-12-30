@@ -11,7 +11,9 @@ use rustc_hash::FxHashSet;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
-use crate::box_builder::{build_box_tree_with_skips, form_control_metadata_changed, sync_dirty_styles};
+use crate::box_builder::{
+    build_box_tree_with_skips, form_control_metadata_changed, sync_dirty_styles_with_fonts,
+};
 use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
@@ -237,7 +239,7 @@ impl LayoutEngine {
         if auto_clean
             && !auto_unskips
             && self.boxes.root().is_none()
-            && self.restyle_auto_islands(doc)
+            && self.restyle_auto_islands(doc, Some(&text.fonts))
         {
             self.last_style_epoch = style_epoch;
             self.last_font_generation = font_generation;
@@ -287,7 +289,7 @@ impl LayoutEngine {
         self.cache.begin_pass();
         // The in-place `auto` restyle finds its boxes through the old fragment tree.
         if !needs_boxes && reuse_allowed {
-            needs_boxes = !self.restyle_boxes(doc, &dirty, auto_changed);
+            needs_boxes = !self.restyle_boxes(doc, &dirty, auto_changed, Some(&text.fonts));
         }
         let mut prev_fragments = Box::<FragmentTree>::default();
         std::mem::swap(&mut *prev_fragments, &mut self.fragments);
@@ -514,9 +516,10 @@ impl LayoutEngine {
         doc: &Document,
         dirty: &DirtyNodes<'_>,
         auto_changed: bool,
+        fonts: Option<&wave_text::fonts::FontRegistry>,
     ) -> bool {
         if auto_changed {
-            self.restyle_auto_boxes(doc);
+            self.restyle_auto_boxes(doc, fonts);
         }
         if dirty.are_only_texts() {
             // An element around the text can have an equal style at another address by now, and
@@ -524,7 +527,7 @@ impl LayoutEngine {
             self.boxes.clear_computed_style_cache();
             return true;
         }
-        let Some(restyled) = sync_dirty_styles(&mut self.boxes, doc) else {
+        let Some(restyled) = sync_dirty_styles_with_fonts(&mut self.boxes, doc, fonts) else {
             return false;
         };
         // The hash of a style leaves some values out, so the key of an old layout can still fit a

@@ -82,14 +82,21 @@ pub(crate) fn button_align_content(style: &mut BoxStyle) {
     }
 }
 
-fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option<StyleId> {
+fn computed_style_id(
+    tree: &mut BoxTree,
+    doc: &Document,
+    node: NodeId,
+    fonts: Option<&FontRegistry>,
+) -> Option<StyleId> {
     let sand_style = doc.style_id(node)?;
     let key = sand_style.0 as usize;
     let style = {
         let styles = doc.styles();
         match doc.element(node) {
-            Some(el) => markers::element_box_style(doc, node, el, &styles.pool, sand_style, None),
-            None => crate::sand_style::box_style(&styles.pool, sand_style, None),
+            Some(el) => {
+                markers::element_box_style(doc, node, el, &styles.pool, sand_style, fonts)
+            }
+            None => crate::sand_style::box_style(&styles.pool, sand_style, fonts),
         }
     };
     if let Some(existing) = tree.style_id_for_computed(key) {
@@ -204,16 +211,25 @@ fn element_is_list_item(doc: &Document, node: NodeId) -> bool {
 /// if the change needs other boxes. The styles are unchanged then, and the caller builds a tree.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId>> {
-    let result = sync_dirty_styles_inner(tree, doc);
+    sync_dirty_styles_with_fonts(tree, doc, None)
+}
+
+/// Like `sync_dirty_styles`, with `fonts` for font-size-adjust and font-relative values.
+pub fn sync_dirty_styles_with_fonts(
+    tree: &mut BoxTree,
+    doc: &Document,
+    fonts: Option<&FontRegistry>,
+) -> Option<Vec<BoxId>> {
+    let result = sync_dirty_styles_inner(tree, doc, fonts);
     tree.clear_computed_style_cache();
     result
 }
 
-fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId>> {
-    tree.clear_computed_style_cache();
-    if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
-        return None;
-    }
+fn sync_dirty_styles_inner(
+    tree: &mut BoxTree,
+    doc: &Document,
+    fonts: Option<&FontRegistry>,
+) -> Option<Vec<BoxId>> {
     let Some(root) = tree.root() else {
         return Some(Vec::new());
     };
@@ -250,7 +266,7 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
             if restyled && kind == BoxKind::Text {
                 child_restyled |= dirty;
                 let base_id = flat_parent(doc, nid)
-                    .and_then(|parent| computed_style_id(tree, doc, parent))
+                    .and_then(|parent| computed_style_id(tree, doc, parent, fonts))
                     .or(parent_style);
                 if let Some(base_id) = base_id {
                     let sid = inline_text_style_id(tree, base_id);
@@ -260,7 +276,7 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
             {
                 return None;
             } else if dirty {
-                let sid = computed_style_id(tree, doc, nid);
+                let sid = computed_style_id(tree, doc, nid, fonts);
                 // Each piece of a split element has its own edges, and edges decide which pieces
                 // and lines exist at all. A piece with the element's own style is unchanged.
                 if tree.is_split_inline(nid) && sid != Some(style_id) {
@@ -280,7 +296,6 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                 if sid.is_some_and(|sid| was_multicol != tree.style_by_id(sid).is_multicol()) {
                     return None;
                 }
-                updates.extend(sid.map(|sid| (id, sid)));
             }
         } else if (ancestor_dirty
             && (ancestor_restyled || !anonymous_takes_parent_style(tree, id, kind)))
@@ -296,7 +311,7 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
         {
             // Pieces of a split element that show nothing have no box, so the element can be
             // known by the box of its blocks alone.
-            let unchanged = computed_style_id(tree, doc, node).is_some_and(|sid| {
+            let unchanged = computed_style_id(tree, doc, node, fonts).is_some_and(|sid| {
                 split_block_style_of(tree.style_by_id(sid)) == *tree.style_by_id(style_id)
             });
             if !unchanged {

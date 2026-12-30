@@ -509,6 +509,7 @@ pub(super) fn paint_fragment_entry<S: PaintSink>(
     ) {
         return;
     }
+    drop(styles);
     let extra_layer = box_id.and_then(|box_id| {
         marker_image_layer(doc, node, box_id, bounds, resources)
             .or_else(|| content_image_layer(box_id, bounds, resources))

@@ -1030,6 +1030,38 @@ impl RuleIndex {
         self.sheet_order.retain(|&entry| entry != slot);
         true
     }
+    /// A fingerprint per rule in `from..to`, to compare which rules a sheet keeps.
+    pub fn rule_fingerprints(&self, from: usize, to: usize) -> Vec<u64> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut out = Vec::new();
+        for index in from..to {
+            let Some(rule) = self.rules.get(index) else {
+                continue;
+            };
+            let Some(meta) = self.rule_meta.get(index) else {
+                continue;
+            };
+            let mut hasher = DefaultHasher::new();
+            format!("{:?}", rule.selector).hash(&mut hasher);
+            format!(
+                "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                meta.specificity,
+                meta.layer,
+                meta.decl_start,
+                meta.decl_len,
+                meta.raw_decl_start,
+                meta.raw_decl_len,
+                meta.scope_id,
+                meta.container_query_id,
+                meta.flags,
+                meta.origin as u8
+            )
+            .hash(&mut hasher);
+            out.push(hasher.finish());
+        }
+        out
+    }
 
     pub fn append_rules(
         &mut self,
