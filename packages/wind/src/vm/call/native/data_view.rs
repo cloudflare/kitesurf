@@ -50,6 +50,26 @@ fn fast_dv_offset(value: Value) -> Option<u32> {
     Some(trunc as u32)
 }
 
+#[inline(always)]
+fn read_window_args2(vm: &Vm, window: usize, argc: u8) -> Option<(Value, Value, Value)> {
+    let base = window + 1;
+    match argc {
+        0 => Some((*vm.regs.get(base)?, Value::UNDEFINED, Value::UNDEFINED)),
+        1 => {
+            let &[this, first] = vm.regs.get(base..base + 2)? else {
+                return None;
+            };
+            Some((this, first, Value::UNDEFINED))
+        }
+        _ => {
+            let &[this, first, second] = vm.regs.get(base..base + 3)? else {
+                return None;
+            };
+            Some((this, first, second))
+        }
+    }
+}
+
 /// Extracts `(buffer_slot, byte_length)` from a packed plain DataView header in one cell read.
 /// Returns `None` for non-DataViews, non-zero offsets, detached, immutable, or external views.
 #[inline(always)]
@@ -150,25 +170,23 @@ fn dv_f64_slow(
 /// Reads a float64 from a packed in-bounds DataView with no shadow-stack spills.
 /// Non-i32 offsets, non-boolean endianness, and unpacked views go to `dv_f64_slow`.
 #[inline(never)]
-pub(super) fn dv_get_f64(
-    vm: &mut Vm,
-    this: Value,
-    first: Value,
-    second: Value,
-    count: usize,
-) -> Value {
+pub(super) fn dv_get_f64(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    let Some((this, first, second)) = read_window_args2(vm, window, argc) else {
+        return Value::EMPTY;
+    };
+    let count = usize::from(argc);
     let Some(offset) = first.as_i32().and_then(|n| u32::try_from(n).ok()) else {
-        return dv_f64_slow(vm, 0, this, first, second, count, false);
+        return dv_f64_slow(vm, window, this, first, second, count, false);
     };
     let little = if count <= 1 {
         false
     } else if second.is_bool() {
         second.to_bits() == Value::TRUE.to_bits()
     } else {
-        return dv_f64_slow(vm, 0, this, first, second, count, false);
+        return dv_f64_slow(vm, window, this, first, second, count, false);
     };
     let Some((data_slot, length)) = packed_data_view(vm, this) else {
-        return dv_f64_slow(vm, 0, this, first, second, count, false);
+        return dv_f64_slow(vm, window, this, first, second, count, false);
     };
     let offset = offset as usize;
     let Some(end) = offset.checked_add(8) else {
@@ -200,14 +218,11 @@ pub(super) fn dv_get_f64(
 /// Writes a float64 to a packed in-bounds DataView with no shadow-stack spills.
 /// Non-i32 offsets, non-boolean endianness, and unpacked views go to `dv_f64_slow`.
 #[inline(never)]
-pub(super) fn dv_set_f64(
-    vm: &mut Vm,
-    window: usize,
-    this: Value,
-    first: Value,
-    second: Value,
-    count: usize,
-) -> Value {
+pub(super) fn dv_set_f64(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    let Some((this, first, second)) = read_window_args2(vm, window, argc) else {
+        return Value::EMPTY;
+    };
+    let count = usize::from(argc);
     let Some(offset) = first.as_i32().and_then(|n| u32::try_from(n).ok()) else {
         return dv_f64_slow(vm, window, this, first, second, count, true);
     };
@@ -259,18 +274,18 @@ pub(super) fn dv_set_f64(
     Value::UNDEFINED
 }
 
-pub(super) const DV_I8: u8 = 0;
-pub(super) const DV_U8: u8 = 1;
-pub(super) const DV_I16: u8 = 2;
-pub(super) const DV_U16: u8 = 3;
-pub(super) const DV_I32: u8 = 4;
-pub(super) const DV_U32: u8 = 5;
-pub(super) const DV_F32: u8 = 6;
+const DV_I8: u8 = 0;
+const DV_U8: u8 = 1;
+const DV_I16: u8 = 2;
+const DV_U16: u8 = 3;
+const DV_I32: u8 = 4;
+const DV_U32: u8 = 5;
+const DV_F32: u8 = 6;
 
-pub(super) const DV_W8: u8 = 0;
-pub(super) const DV_W16: u8 = 1;
-pub(super) const DV_W32: u8 = 2;
-pub(super) const DV_WF32: u8 = 3;
+const DV_W8: u8 = 0;
+const DV_W16: u8 = 1;
+const DV_W32: u8 = 2;
+const DV_WF32: u8 = 3;
 
 #[inline(always)]
 fn fast_bool_endian(value: Value) -> Option<bool> {
@@ -286,14 +301,21 @@ fn fast_bool_endian(value: Value) -> Option<bool> {
 /// Reads an integer or float32 from a packed in-bounds DataView without calling `dv_access`.
 /// Unpacked views, non-i32 offsets, and non-boolean endianness fall back to `Value::EMPTY`.
 #[inline(never)]
-pub(super) fn dv_get_small(
-    vm: &Vm,
-    kind: u8,
-    this: Value,
-    first: Value,
-    second: Value,
-    argc: u8,
-) -> Value {
+pub(super) fn dv_get_small(vm: &Vm, kind: u8, window: usize, argc: u8) -> Value {
+    if argc == 0 {
+        return Value::EMPTY;
+    }
+    let Some(&[this, first]) = vm.regs.get(window + 1..window + 3) else {
+        return Value::EMPTY;
+    };
+    let second = if kind > DV_U8 && argc > 1 {
+        let Some(&second) = vm.regs.get(window + 3) else {
+            return Value::EMPTY;
+        };
+        second
+    } else {
+        Value::UNDEFINED
+    };
     let Some(offset) = first.as_i32().and_then(|n| u32::try_from(n).ok()) else {
         return Value::EMPTY;
     };
@@ -311,7 +333,8 @@ pub(super) fn dv_get_small(
     let size = match kind {
         DV_I8 | DV_U8 => 1usize,
         DV_I16 | DV_U16 => 2usize,
-        _ => 4usize,
+        DV_I32 | DV_U32 | DV_F32 => 4usize,
+        _ => return Value::EMPTY,
     };
     let offset = offset as usize;
     let Some(end) = offset.checked_add(size) else {
@@ -368,7 +391,7 @@ pub(super) fn dv_get_small(
             };
             Value::from_u32(v)
         }
-        _ => {
+        DV_F32 => {
             let b = [slice[0], slice[1], slice[2], slice[3]];
             let bits = if little {
                 u32::from_le_bytes(b)
@@ -377,22 +400,20 @@ pub(super) fn dv_get_small(
             };
             Value::from_number(f64::from(f32::from_bits(bits)))
         }
+        _ => Value::EMPTY,
     }
 }
 
 /// Writes an integer or float32 to a packed in-bounds DataView without calling `dv_access`.
 /// Signed and unsigned integer writers share width tags because ECMAScript writes identical bits.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn dv_set_small(
-    vm: &mut Vm,
-    kind: u8,
-    window: usize,
-    this: Value,
-    first: Value,
-    second: Value,
-    argc: u8,
-) -> Value {
+pub(super) fn dv_set_small(vm: &mut Vm, kind: u8, window: usize, argc: u8) -> Value {
+    if argc < 2 {
+        return Value::EMPTY;
+    }
+    let Some(&[this, first, second]) = vm.regs.get(window + 1..window + 4) else {
+        return Value::EMPTY;
+    };
     let Some(offset) = first.as_i32().and_then(|n| u32::try_from(n).ok()) else {
         return Value::EMPTY;
     };
@@ -426,7 +447,8 @@ pub(super) fn dv_set_small(
     let size = match kind {
         DV_W8 => 1usize,
         DV_W16 => 2usize,
-        _ => 4usize,
+        DV_W32 | DV_WF32 => 4usize,
+        _ => return Value::EMPTY,
     };
     let offset = offset as usize;
     let Some(end) = offset.checked_add(size) else {
@@ -438,7 +460,8 @@ pub(super) fn dv_set_small(
     let zero = match kind {
         DV_W8 => bits as u8 == 0,
         DV_W16 => bits as u16 == 0,
-        _ => bits == 0,
+        DV_W32 | DV_WF32 => bits == 0,
+        _ => return Value::EMPTY,
     };
     let committed = vm
         .heap
@@ -467,7 +490,7 @@ pub(super) fn dv_set_small(
             };
             slot.copy_from_slice(&out);
         }
-        _ => {
+        DV_W32 | DV_WF32 => {
             let out = if little {
                 bits.to_le_bytes()
             } else {
@@ -475,6 +498,7 @@ pub(super) fn dv_set_small(
             };
             slot.copy_from_slice(&out);
         }
+        _ => return Value::EMPTY,
     }
     Value::UNDEFINED
 }

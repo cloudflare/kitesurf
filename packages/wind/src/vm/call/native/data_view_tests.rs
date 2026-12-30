@@ -356,3 +356,327 @@ fn data_view_f64_shortcut_avoids_builtin_calls() {
         .expect("forwarded");
     assert_eq!(forwarded, "3.25");
 }
+
+#[test]
+fn data_view_direct_table_byte_order_bounds_and_fallbacks() {
+    assert_eq!(
+        eval_fresh(
+            r#"(() => {
+                const dv = new DataView(new ArrayBuffer(16));
+                dv.setUint32(0, 0x01020304);
+                dv.setUint32(4, 0x01020304, true);
+                return [
+                    dv.getUint16(0), dv.getUint16(2), dv.getUint16(0, false),
+                    dv.getUint16(0, undefined), dv.getUint16(0, true),
+                    dv.getUint16(4, 1), dv.getUint16(4, 0),
+                    dv.getUint16(0, ""), dv.getUint16(0, "yes"),
+                    dv.getInt16(0, false), dv.getInt32(0, false),
+                    dv.getUint32(4, true), dv.getInt8(0), dv.getUint8(3),
+                ].join('|');
+            })()"#
+        )
+        .expect("byte order"),
+        "258|772|258|258|513|772|1027|258|513|258|16909060|16909060|1|4"
+    );
+    assert_eq!(
+        eval_fresh(
+            r#"(() => {
+                const dv = new DataView(new ArrayBuffer(32));
+                dv.setInt16(0, -1, false);
+                dv.setUint16(2, 0x12345, false);
+                dv.setInt8(4, -128);
+                dv.setUint8(5, 255);
+                dv.setUint8(6, 256.9);
+                const i16 = dv.getInt16(0, false);
+                const u16zero = dv.getUint16(0, false);
+                const u16 = dv.getUint16(2, false);
+                const i16two = dv.getInt16(2, false);
+                const i8 = dv.getInt8(4);
+                const u8a = dv.getUint8(4);
+                const u8b = dv.getUint8(5);
+                const u8c = dv.getUint8(6);
+                dv.setFloat32(8, 1.5, false);
+                const f32be = dv.getFloat32(8, false);
+                dv.setFloat32(12, 1.5, true);
+                const f32le = dv.getFloat32(12, true);
+                dv.setFloat32(16, -0, false);
+                const f32neg0be = Object.is(dv.getFloat32(16, false), -0);
+                dv.setFloat32(20, -0, true);
+                const f32neg0le = Object.is(dv.getFloat32(20, true), -0);
+                dv.setFloat32(24, NaN, false);
+                const f32nanbe = Number.isNaN(dv.getFloat32(24, false));
+                dv.setFloat32(28, NaN, true);
+                const f32nanle = Number.isNaN(dv.getFloat32(28, true));
+                dv.setFloat64(0, -3.25, false);
+                const f64be = dv.getFloat64(0, false);
+                dv.setFloat64(8, -3.25, true);
+                const f64le = dv.getFloat64(8, true);
+                return [
+                    i16, u16zero, u16, i16two,
+                    i8, u8a, u8b, u8c, f32be, f32le, f32neg0be, f32neg0le,
+                    f32nanbe, f32nanle, f64be, f64le,
+                ].join('|');
+            })()"#
+        )
+        .expect("writes"),
+        "-1|65535|9029|9029|-128|128|255|0|1.5|1.5|true|true|true|true|-3.25|-3.25"
+    );
+    assert_eq!(
+        eval_fresh(
+            r#"(() => {
+                const err = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };
+                const dv = new DataView(new ArrayBuffer(16));
+                dv.setUint32(12, 0xA1B2C3D4, false);
+                const sentinel = dv.getUint32(12, false);
+                const oob = [
+                    err(() => dv.getUint16(15)),
+                    err(() => dv.getUint32(13)),
+                    err(() => dv.setUint32(13, 1)),
+                    err(() => dv.getFloat32(13)),
+                    err(() => dv.getFloat64(9)),
+                    err(() => dv.getUint8(16)),
+                    err(() => dv.getUint16(-1)),
+                    err(() => dv.getUint16(0x7fffffff)),
+                ].join(',');
+                return oob + '|' + (dv.getUint32(12, false) === sentinel);
+            })()"#
+        )
+        .expect("oob"),
+        "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError|true"
+    );
+    assert_eq!(
+        eval_fresh(
+            r#"(() => {
+                const dv = new DataView(new ArrayBuffer(16));
+                dv.setUint16(0, 0x1234, false);
+                const omittedGet = dv.getUint16().toString(16);
+                dv.setUint16(2, 0xABCD, false);
+                const strRead = dv.getUint8('2').toString(16);
+                const fracRead = dv.getUint8(1.9).toString(16);
+                dv.setUint16(0);
+                const omittedSet = dv.getUint16(0).toString(16);
+                dv.setUint32(0, 0x11223344, false);
+                const nanRead = dv.getUint16(NaN).toString(16);
+                dv.setUint32(NaN, 0x55667788, false);
+                const nanWrite = dv.getUint32(0, false).toString(16);
+                const log = [];
+                const off = { valueOf() { log.push('off'); return 2; } };
+                const val = { valueOf() { log.push('val'); return 0x3344; } };
+                dv.setUint16(off, val, false);
+                const order = log.join(':') + '|' + dv.getUint16(2, false).toString(16);
+                return [
+                    omittedGet, omittedSet, strRead, fracRead, nanRead, nanWrite, order,
+                ].join('|');
+            })()"#
+        )
+        .expect("coercion"),
+        "1234|0|ab|34|1122|55667788|off:val|3344"
+    );
+    assert_eq!(
+        eval_fresh(
+            r#"(() => {
+                const errs = [];
+                const ab1 = new ArrayBuffer(8);
+                const dv1 = new DataView(ab1);
+                try {
+                    dv1.setUint16({ valueOf() { ab1.transfer(); return 0; } }, 7);
+                    errs.push('ok');
+                } catch (e) { errs.push(e.name); }
+                const ab2 = new ArrayBuffer(8);
+                const dv2 = new DataView(ab2);
+                try {
+                    dv2.setUint16(0, { valueOf() { ab2.transfer(); return 7; } });
+                    errs.push('ok');
+                } catch (e) { errs.push(e.name); }
+                return errs.join('|');
+            })()"#
+        )
+        .expect("detach valueOf"),
+        "TypeError|TypeError"
+    );
+    assert_eq!(
+        eval_fresh(
+            r#"(() => {
+                const err = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };
+                const rab = new ArrayBuffer(8, { maxByteLength: 16 });
+                const rv = new DataView(rab);
+                rv.setUint32(0, 0x11223344, false);
+                const before = rv.getUint32(0, false).toString(16);
+                rab.resize(2);
+                const shrunk = rv.getUint16(0, false).toString(16);
+                const shrinkErr = err(() => rv.getUint32(0, false));
+                rab.resize(12);
+                rv.setUint32(8, 0x55667788, false);
+                const grown = rv.getUint32(8, false).toString(16);
+                const ab = new ArrayBuffer(16);
+                const full = new DataView(ab);
+                const shifted = new DataView(ab, 4, 8);
+                shifted.setUint32(2, 0x01020304, false);
+                const shiftedRead = shifted.getUint32(2, false).toString(16);
+                const fullRead = full.getUint32(6, false).toString(16);
+                const pastGet = err(() => shifted.getUint32(6, false));
+                const pastSet = err(() => shifted.setUint32(6, 1));
+                const nonDvGet = err(() => DataView.prototype.getUint16.call({}, 0));
+                const nonDvSet = err(
+                    () => DataView.prototype.setUint32.call(new Uint8Array(8), 0, 1),
+                );
+                return [
+                    before, shrunk, shrinkErr, grown, shiftedRead, fullRead,
+                    pastGet, pastSet, nonDvGet, nonDvSet,
+                ].join('|');
+            })()"#
+        )
+        .expect("views"),
+        "11223344|1122|RangeError|55667788|1020304|1020304|RangeError|RangeError|TypeError|TypeError"
+    );
+
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+                var dvab = new ArrayBuffer(16);
+                var dv = new DataView(dvab);
+                function runAll(o, collect) {
+                    const out = [];
+                    const call = (f) => {
+                        if (!collect) { f(); }
+                        else {
+                            try { f(); out.push('ok'); }
+                            catch (e) { out.push(e.name); }
+                        }
+                    };
+                    call(() => o.setInt8(0, 1));
+                    call(() => o.getInt8(0));
+                    call(() => o.setUint8(0, 1));
+                    call(() => o.getUint8(0));
+                    call(() => o.setInt16(0, 1));
+                    call(() => o.getInt16(0));
+                    call(() => o.setUint16(0, 1));
+                    call(() => o.getUint16(0));
+                    call(() => o.setInt32(0, 1));
+                    call(() => o.getInt32(0));
+                    call(() => o.setUint32(0, 1));
+                    call(() => o.getUint32(0));
+                    call(() => o.setFloat32(0, 1));
+                    call(() => o.getFloat32(0));
+                    call(() => o.setFloat64(0, 1));
+                    call(() => o.getFloat64(0));
+                    return out.join(',');
+                }
+                for (let i = 0; i < 8; i++) runAll(dv, false);
+            "#,
+        )
+        .expect("warm all");
+    engine.eval_script("dvab.transfer()").expect("detach");
+    let expected = ["TypeError"; 16].join(",");
+    assert_eq!(
+        engine
+            .eval_script("runAll(dv, true)")
+            .expect("detached all"),
+        expected
+    );
+}
+
+#[test]
+fn data_view_direct_table_monkey_patch_shadowing_and_zero_calls() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+                var dv = new DataView(new ArrayBuffer(32));
+                function run(n) {
+                    let sum = 0;
+                    for (let i = 0; i < n; i++) {
+                        dv.setInt8(0, i);
+                        sum += dv.getInt8(0);
+                        dv.setUint8(1, i);
+                        sum += dv.getUint8(1);
+                        dv.setInt16(2, i);
+                        sum += dv.getInt16(2);
+                        dv.setUint16(4, i);
+                        sum += dv.getUint16(4);
+                        dv.setInt32(6, i);
+                        sum += dv.getInt32(6);
+                        dv.setUint32(10, i);
+                        sum += dv.getUint32(10);
+                        dv.setFloat32(14, i + 0.5);
+                        sum += dv.getFloat32(14);
+                        dv.setFloat64(18, i + 0.25);
+                        sum += dv.getFloat64(18);
+                        dv.setUint32.call(dv, 26, i);
+                        sum += dv.getUint16.call(dv, 2);
+                    }
+                    return sum;
+                }
+                run(2);
+            "#,
+        )
+        .expect("setup");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("run(8)").expect("run"), "258");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    } else {
+        assert_eq!(engine.eval_script("run(4)").expect("run"), "57");
+    }
+
+    engine
+        .eval_script(
+            r#"
+                var mdv = new DataView(new ArrayBuffer(16));
+                var mdv2 = new DataView(new ArrayBuffer(16));
+                mdv2.setUint16(0, 0x1234, false);
+                function read16(o) { return o.getUint16(0); }
+                function write32(o, v) { return o.setUint32(0, v); }
+                function warmPatch(o) {
+                    for (let i = 0; i < 8; i++) {
+                        write32(o, i);
+                        read16(o);
+                    }
+                }
+                warmPatch(mdv);
+            "#,
+        )
+        .expect("warm patch");
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"
+                    mdv.getUint16 = () => 999;
+                    read16(mdv) + '|' + read16(mdv2);
+                "#,
+            )
+            .expect("shadow"),
+        "999|4660"
+    );
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"
+                    (() => {
+                        const origGet = DataView.prototype.getUint16;
+                        const origSet = DataView.prototype.setUint32;
+                        const log = [];
+                        try {
+                            DataView.prototype.getUint16 = function() {
+                                log.push('get');
+                                return 777;
+                            };
+                            DataView.prototype.setUint32 = function() {
+                                log.push('set');
+                                return 123;
+                            };
+                            const a = read16(mdv2);
+                            const b = write32(mdv2, 5);
+                            return [a, b, log.join(':')].join('|');
+                        } finally {
+                            DataView.prototype.getUint16 = origGet;
+                            DataView.prototype.setUint32 = origSet;
+                        }
+                    })()
+                "#,
+            )
+            .expect("patch"),
+        "777|123|get:set"
+    );
+}

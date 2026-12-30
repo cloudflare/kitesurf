@@ -447,68 +447,11 @@ pub(super) fn run_shortcut(
             return crate::builtins::object::define_properties_shortcut(vm, argc, first, second)
                 .to_bits();
         }
-        if shortcut.0 >= Shortcut::TA_SUBARRAY.0 && shortcut.0 <= Shortcut::DV_SET_F32.0 {
+        if shortcut.0 >= Shortcut::TA_SUBARRAY.0 && shortcut.0 <= Shortcut::TA_FILL.0 {
             return match shortcut {
                 Shortcut::TA_SUBARRAY => typed_array::subarray(vm, argc, this, first, second),
                 Shortcut::TA_SET => typed_array::set(vm, argc, this, first, second),
                 Shortcut::TA_FILL => typed_array::fill(vm, arg_window, argc, this, first, second),
-                Shortcut::DV_GET_INT8 => {
-                    data_view::dv_get_small(vm, data_view::DV_I8, this, first, second, argc)
-                }
-                Shortcut::DV_GET_UINT8 => {
-                    data_view::dv_get_small(vm, data_view::DV_U8, this, first, second, argc)
-                }
-                Shortcut::DV_SET_8 => data_view::dv_set_small(
-                    vm,
-                    data_view::DV_W8,
-                    arg_window,
-                    this,
-                    first,
-                    second,
-                    argc,
-                ),
-                Shortcut::DV_GET_INT16 => {
-                    data_view::dv_get_small(vm, data_view::DV_I16, this, first, second, argc)
-                }
-                Shortcut::DV_GET_UINT16 => {
-                    data_view::dv_get_small(vm, data_view::DV_U16, this, first, second, argc)
-                }
-                Shortcut::DV_SET_16 => data_view::dv_set_small(
-                    vm,
-                    data_view::DV_W16,
-                    arg_window,
-                    this,
-                    first,
-                    second,
-                    argc,
-                ),
-                Shortcut::DV_GET_INT32 => {
-                    data_view::dv_get_small(vm, data_view::DV_I32, this, first, second, argc)
-                }
-                Shortcut::DV_GET_UINT32 => {
-                    data_view::dv_get_small(vm, data_view::DV_U32, this, first, second, argc)
-                }
-                Shortcut::DV_SET_32 => data_view::dv_set_small(
-                    vm,
-                    data_view::DV_W32,
-                    arg_window,
-                    this,
-                    first,
-                    second,
-                    argc,
-                ),
-                Shortcut::DV_GET_F32 => {
-                    data_view::dv_get_small(vm, data_view::DV_F32, this, first, second, argc)
-                }
-                Shortcut::DV_SET_F32 => data_view::dv_set_small(
-                    vm,
-                    data_view::DV_WF32,
-                    arg_window,
-                    this,
-                    first,
-                    second,
-                    argc,
-                ),
                 _ => Value::EMPTY,
             }
             .to_bits();
@@ -670,8 +613,6 @@ fn answer(
         }
         Shortcut::STRING_CALL => string_call_shortcut(vm, count, first),
         Shortcut::TO_FIXED => date_string::to_fixed_short(vm, this, first),
-        Shortcut::DV_GET_F64 => data_view::dv_get_f64(vm, this, first, second, count),
-        Shortcut::DV_SET_F64 => data_view::dv_set_f64(vm, window, this, first, second, count),
         Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
         Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
