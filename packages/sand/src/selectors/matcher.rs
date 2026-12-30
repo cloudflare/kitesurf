@@ -683,9 +683,13 @@ fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) 
         if name.is_empty() {
             return true;
         }
-        return dom
-            .tag_name(node)
-            .is_some_and(|tag| eq_ascii_icase(tag, name));
+        let Some(tag) = dom.tag_name(node) else {
+            return false;
+        };
+        if dom.namespace(node) == NamespaceId::Html {
+            return tag_eq_html(tag, name);
+        }
+        return eq_ascii_icase(tag, name);
     }
     match_tag_slow(dom, node, name, ns)
 }
@@ -708,12 +712,26 @@ fn match_tag_slow<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMa
     let Some(tag) = dom.tag_name(node) else {
         return false;
     };
-    // Like Chrome and Stylo: SVG names such as foreignObject also ignore case in HTML documents.
-    if dom.is_html_document() {
-        eq_ascii_icase(tag, name)
-    } else {
-        str_eq(tag, name)
+    if !dom.is_html_document() {
+        return str_eq(tag, name);
     }
+    // HTML elements match the lowercased selector name; SVG names such as foreignObject
+    // ignore case in HTML documents.
+    if dom.namespace(node) == NamespaceId::Html {
+        tag_eq_html(tag, name)
+    } else {
+        eq_ascii_icase(tag, name)
+    }
+}
+
+/// An HTML element matches `name` folded to lower case, with its stored name exact.
+#[inline]
+fn tag_eq_html(tag: &str, name: &str) -> bool {
+    tag.len() == name.len()
+        && tag
+            .bytes()
+            .zip(name.bytes())
+            .all(|(tag_byte, name_byte)| tag_byte == name_byte.to_ascii_lowercase())
 }
 
 /// Compares equal-length strings, expecting the common already-lowercase HTML case to match.
@@ -1601,7 +1619,7 @@ fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
         let name = attr.value.as_deref().unwrap_or("");
         return is_class_name(name) && dom.has_class(node, name, false);
     }
-    let Some(actual) = dom.attr_value(node, &attr.name[..]) else {
+    let Some(actual) = dom.selector_attr_value(node, &attr.name[..]) else {
         return false;
     };
     let expected = attr.value.as_deref().unwrap_or("");

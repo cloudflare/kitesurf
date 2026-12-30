@@ -477,3 +477,22 @@ fn deeply_nested_stylesheets_order_correctly_under_budget_fallback() {
         "rgb(0, 10, 20)"
     );
 }
+
+#[test]
+fn canonicalized_namespaced_selectors_match_chrome() {
+    let dom = page("<a></a>");
+    let prefixes = [("ns".to_string(), "urn:x".to_string())];
+    let ns = |selector: &str| dom.canonicalize_selector_ns_text(selector, None, &prefixes);
+    assert_eq!(ns("ns|a").as_deref(), Some("ns|a"));
+    assert_eq!(ns("*|a").as_deref(), Some("a"));
+    assert_eq!(ns("|a").as_deref(), Some("|a"));
+    assert_eq!(ns("[ns|attr]").as_deref(), Some("[ns|attr]"));
+    assert_eq!(ns("[|attr]").as_deref(), Some("[attr]"));
+    assert_eq!(ns("missing|a"), None);
+    let with_default =
+        |selector: &str| dom.canonicalize_selector_ns_text(selector, Some("urn:x"), &prefixes);
+    assert_eq!(with_default("ns|a").as_deref(), Some("a"));
+    assert_eq!(with_default("*|a").as_deref(), Some("*|a"));
+    assert_eq!(with_default("[ns|attr]").as_deref(), Some("[ns|attr]"));
+    assert_eq!(dom.canonicalize_selector("*|a").as_deref(), Some("a"));
+}

@@ -3,11 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use markup5ever::{local_name, LocalName};
-use style::values::AtomIdent;
 
 use crate::element::ElementData;
 use crate::flat_tree::skip_light_subtree;
-use crate::stylo_bridge::local_name_matches;
 use crate::{Document, NodeId, NodeKind, TreeLinks, NO_PAYLOAD};
 
 /// Whether a selector may use `ident` without parsing it. Only ASCII identifiers qualify: escapes,
@@ -28,7 +26,7 @@ pub(crate) enum SimpleQuery {
         foreign: LocalName,
     },
     Class {
-        class: AtomIdent,
+        class: String,
         fold_case: bool,
         tag: Option<(LocalName, LocalName)>,
     },
@@ -48,7 +46,7 @@ impl SimpleQuery {
             return None;
         }
         Some(Self::Class {
-            class: AtomIdent::from(class),
+            class: class.to_owned(),
             fold_case: doc.is_quirks_mode(),
             tag: (!tag.is_empty()).then(|| tag_names(doc, tag)),
         })
@@ -71,13 +69,16 @@ impl SimpleQuery {
                 fold_case,
                 tag,
             } => {
-                let is_class = |own: &AtomIdent| {
-                    own == class || (*fold_case && own.0.eq_ignore_ascii_case(&class.0))
+                let is_class = |name: &str| {
+                    name == class.as_str() || (*fold_case && name.eq_ignore_ascii_case(class))
                 };
                 find_element(doc, scope, |id, el| {
                     tag.as_ref()
                         .is_none_or(|(html, foreign)| tag_matches(doc, el, html, foreign))
-                        && el.classes(doc.attr_pool()).iter().any(is_class)
+                        && el
+                            .classes(doc.attr_pool())
+                            .iter()
+                            .any(|own| is_class(&own.0))
                         && found(id)
                 })
             }
@@ -104,8 +105,22 @@ fn tag_matches(doc: &Document, el: &ElementData, html: &LocalName, foreign: &Loc
     if el.ns().is_html() {
         *doc.tag_name(el) == *html
     } else {
-        local_name_matches(doc, el, foreign)
+        foreign_name_matches(doc, el, foreign)
     }
+}
+
+/// Foreign names fold case in an HTML document; HTML elements and XML documents compare exactly.
+fn foreign_name_matches(doc: &Document, el: &ElementData, expected: &LocalName) -> bool {
+    let stored = doc.tag_name(el);
+    if stored == expected {
+        return true;
+    }
+    if doc.is_xml() || el.ns().is_html() {
+        return false;
+    }
+    let stored: &str = stored;
+    let expected: &str = expected;
+    stored.eq_ignore_ascii_case(expected)
 }
 
 /// The name an HTML element in an HTML document matches is lower case; every other element

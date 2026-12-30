@@ -1054,10 +1054,9 @@ impl DomHandle {
     pub fn canonicalize_selector(&self, selector: &str) -> Option<String> {
         let doc = self.borrow_doc()?;
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            doc.try_parse_selector_list(selector).ok().map(|list| {
-                use cssparser::ToCss as _;
-                list.to_css_string()
-            })
+            doc.try_parse_selector_list(selector)
+                .ok()
+                .map(|_| sand::selectors::serialize::serialize_selector_list(selector))
         }))
         .ok()
         .flatten()
@@ -1074,18 +1073,28 @@ impl DomHandle {
         let default_ns = map.get("").cloned();
         let prefix_list: Vec<(String, String)> =
             map.into_iter().filter(|(k, _)| !k.is_empty()).collect();
+        self.canonicalize_selector_ns_text(selector, default_ns.as_deref(), &prefix_list)
+    }
+
+    /// Validates `selector` against `prefix_list` and serializes it as CSSOM does.
+    pub(crate) fn canonicalize_selector_ns_text(
+        &self,
+        selector: &str,
+        default_ns: Option<&str>,
+        prefix_list: &[(String, String)],
+    ) -> Option<String> {
         let doc = self.borrow_doc()?;
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            doc.try_parse_selector_list_with_namespaces(
-                selector,
-                default_ns.as_deref(),
-                &prefix_list,
-            )
-            .ok()
-            .map(|list| {
-                use cssparser::ToCss as _;
-                list.to_css_string()
-            })
+            doc.try_parse_selector_list_with_namespaces(selector, default_ns, prefix_list)
+                .ok()
+                .map(|_| {
+                    let namespaces =
+                        sand::selectors::NamespaceMap::from_declarations(default_ns, prefix_list);
+                    sand::selectors::serialize::serialize_selector_list_with_namespaces(
+                        selector,
+                        &namespaces,
+                    )
+                })
         }))
         .ok()
         .flatten()
