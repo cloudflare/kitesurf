@@ -1053,10 +1053,6 @@ pub(super) fn input_type_kind(_vm: &Vm, node: NodeId) -> &'static str {
     with_state(|s| page_input_type_kind(&s.page, node))
 }
 
-pub(super) fn input_type_of(vm: &Vm, node: NodeId) -> String {
-    input_type_kind(vm, node).to_owned()
-}
-
 pub(super) fn uncheck_other_radios(vm: &mut Vm, node: NodeId) {
     let name = attr_string(vm, node, "name").unwrap_or_default();
     if name.is_empty() {

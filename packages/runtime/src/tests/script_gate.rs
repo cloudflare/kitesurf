@@ -155,14 +155,16 @@ fn eval_and_function_constructors_are_refused_and_allowed() {
     assert!(refused.contains("Refused by test gate."), "{refused}");
     let non_string = engine.eval_js("String(eval(42))").expect("eval non-string");
     assert_eq!(non_string, "42");
-    let function = engine
-        .eval_js("(async()=>{}).constructor('return 3')()")
-        .expect_err("function refused");
-    assert!(function.contains("EvalError"), "{function}");
+    for constructor in ["(async()=>{})", "(()=>{})"] {
+        let function = engine
+            .eval_js(&format!("{constructor}.constructor('return 3')()"))
+            .expect_err("function refused");
+        assert!(function.contains("EvalError"), "{function}");
+    }
     set_gate_hook(|_| true);
     let allowed = engine
         .eval_js(
-            "eval('1+1') + ':' + (async()=>{}).constructor('return 3')() + ':' + (function(){return 4})()",
+            "eval('1+1') + ':' + (()=>{}).constructor('return 3')() + ':' + (function(){return 4})()",
         )
         .expect("allowed");
     clear_gate_hook();

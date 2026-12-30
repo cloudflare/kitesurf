@@ -127,12 +127,14 @@ pub(crate) fn invoke_host_raw(req: &str, bin: &mut [u8]) -> Option<String> {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), test))]
+type TestHostRaw = Rc<dyn Fn(&str, &mut [u8]) -> Option<String>>;
+#[cfg(all(not(target_arch = "wasm32"), test))]
+type TestHostNum = Rc<dyn Fn(u32, u32, [f64; 4]) -> (u32, f64)>;
+
+#[cfg(all(not(target_arch = "wasm32"), test))]
 thread_local! {
-    pub(crate) static TEST_HOST_RAW:
-        RefCell<Option<Rc<dyn Fn(&str, &mut [u8]) -> Option<String>>>> =
-        const { RefCell::new(None) };
-    static TEST_HOST_NUM: RefCell<Option<Rc<dyn Fn(u32, u32, [f64; 4]) -> (u32, f64)>>> =
-        const { RefCell::new(None) };
+    pub(crate) static TEST_HOST_RAW: RefCell<Option<TestHostRaw>> = const { RefCell::new(None) };
+    static TEST_HOST_NUM: RefCell<Option<TestHostNum>> = const { RefCell::new(None) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
