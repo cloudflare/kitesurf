@@ -104,7 +104,7 @@ pub(crate) fn marker_demand_for_item(
         return None;
     }
     let marker = styles.pseudo_style_for(id.index() as usize, PseudoElement::Marker)?;
-    let style = box_style(pool, marker);
+    let style = box_style(pool, marker, None);
     let demand = font_demand_of(pool, marker)?;
     Some((marker, style, demand))
 }

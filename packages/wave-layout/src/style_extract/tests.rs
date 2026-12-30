@@ -243,6 +243,24 @@ fn font_family_order_preserves_generic_before_named() {
 }
 
 #[test]
+fn equal_font_families_compare_by_value() {
+    let families = || {
+        FontFamilies::new(
+            vec![FontFamilyEntry::Named(Arc::from("Body"))],
+            FontVariantCapsMode::Normal,
+            Vec::new(),
+        )
+    };
+    assert_eq!(families(), families());
+    let other = FontFamilies::new(
+        vec![FontFamilyEntry::Named(Arc::from("Other"))],
+        FontVariantCapsMode::Normal,
+        Vec::new(),
+    );
+    assert_ne!(families(), other);
+}
+
+#[test]
 fn contain_paint_sets_clip_and_containing_block_flags() {
     let paint = style_for("display: block; contain: paint;");
     assert!(paint.clips_paint_contain());

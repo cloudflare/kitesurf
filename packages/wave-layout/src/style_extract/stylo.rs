@@ -705,12 +705,7 @@ fn extract_box_style_uncached(cv: &ComputedValues) -> BoxStyle {
         flags,
         font_size: used_font_size(adjusted_font_size),
         line_height: line_height(font.line_height, font_size),
-        font_families: FontFamilies::with_stylo(
-            font_families,
-            font_caps,
-            font_settings,
-            Some(font.font_family.families.clone()),
-        ),
+        font_families: FontFamilies::new(font_families, font_caps, font_settings),
         generic_family,
         font_weight: font.font_weight.value(),
         font_style: font_style(font.font_style),

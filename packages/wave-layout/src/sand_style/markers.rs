@@ -57,13 +57,13 @@ pub fn is_filtered_inline(pool: &StylePool, style: StyleId) -> bool {
     let effects = pool.effects(pool.paint(b.paint).effects);
     let filtered = !effects.filters.is_empty()
         || !super::is_none(pool.ext_value(b.ext, PropertyId::BackdropFilter));
-    filtered && box_style(pool, style).display.is_inline_element()
+    filtered && box_style(pool, style, None).display.is_inline_element()
 }
 
 /// Whether an inline box is positioned relatively.
 pub fn is_relative_inline(pool: &StylePool, style: StyleId) -> bool {
     pool.get(style).position == sc::PositionKind::Relative
-        && box_style(pool, style).display.is_inline_element()
+        && box_style(pool, style, None).display.is_inline_element()
 }
 
 pub fn element_box_style(
@@ -72,9 +72,10 @@ pub fn element_box_style(
     el: &ElementData,
     pool: &StylePool,
     style: StyleId,
+    fonts: Option<&wave_text::fonts::FontRegistry>,
 ) -> BoxStyle {
     let b = pool.get(style);
-    let mut out = box_style(pool, style);
+    let mut out = box_style(pool, style, fonts);
     let appearance = pool.ext_value(b.ext, PropertyId::Appearance);
     let has_appearance = !matches!(appearance, None | Some(ExtValue::Keyword("none")));
     if has_appearance && crate::box_builder::is_checkable(doc, node, el) {
@@ -305,7 +306,7 @@ pub fn pseudo_style(
         return None;
     }
     let style = pseudo_style_id(styles, node, pseudo)?;
-    Some(box_style(pool, style))
+    Some(box_style(pool, style, None))
 }
 
 pub fn pseudo_counter_ops(

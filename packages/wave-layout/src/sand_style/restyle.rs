@@ -32,7 +32,7 @@ pub fn between(pool: &StylePool, old: StyleId, new: StyleId) -> RestyleEffect {
     if appearance_changed || visibility_changed {
         return RestyleEffect::Layout;
     }
-    let (old_style, new_style) = (box_style(pool, old), box_style(pool, new));
+    let (old_style, new_style) = (box_style(pool, old, None), box_style(pool, new, None));
     if crate::restyle::is_same_style(&old_style, &new_style) {
         return RestyleEffect::None;
     }
@@ -93,7 +93,7 @@ pub fn is_resized_by_paint(
     }
     engine.fragments.is_wide_span(node)
         && paints_own_box(pool, old) != paints_own_box(pool, new)
-        && box_style(pool, new).joins_children()
+        && box_style(pool, new, None).joins_children()
 }
 
 /// Whether `style` paints a box of its own: a background, an outline or a box shadow.
