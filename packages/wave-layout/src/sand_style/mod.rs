@@ -8,7 +8,9 @@ mod box_core;
 pub mod box_inputs;
 pub mod computed;
 pub mod counter_styles;
+pub mod declaring_tree;
 mod effects_anchor;
+pub mod flags;
 mod flex_align;
 pub mod font_demand;
 pub mod font_metrics;
@@ -21,9 +23,11 @@ pub mod restyle;
 mod text_font;
 pub mod urls;
 
-pub use box_core::will_change_any;
+pub use box_core::{map_display, will_change_any};
 pub use effects_anchor::{is_none, sand_transform_op};
 pub use lengths::contains_anchor;
+pub use restyle::paints_own_box;
+pub use text_font::text_white_space;
 
 use sand::{StyleId, StylePool};
 

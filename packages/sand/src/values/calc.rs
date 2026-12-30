@@ -1135,6 +1135,10 @@ fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
 
 #[inline(never)]
 fn unit_px_relative(unit: LengthUnit, ctx: &EvalContext) -> f64 {
+    let viewport = unit as u8 >= Vw as u8 && unit as u8 <= Dvmax as u8;
+    if viewport {
+        crate::cascade::apply::note_viewport_unit_used();
+    }
     let vw = zoom_value(f64::from(ctx.viewport_width) / 100.0, ctx);
     let vh = zoom_value(f64::from(ctx.viewport_height) / 100.0, ctx);
     let cqw = zoom_value(f64::from(ctx.container_width) / 100.0, ctx);
@@ -2084,13 +2088,13 @@ fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
     }
 }
 
-fn minmax(args: &[Quantity], want_min: bool) -> Option<Quantity> {
+fn minmax(args: InlineVec<Quantity, 4>, want_min: bool) -> Option<Quantity> {
     #[cfg(test)]
     crate::test_support::bump_work(args.len());
-    let mut best = Some(args.first()?.clone());
+    let mut args = args.into_iter();
+    let mut best = Some(args.next()?);
     let mut flat: Option<Vec<CalcNode>> = None;
-    for arg in args.get(1..)? {
-        let arg = arg.clone();
+    for arg in args {
         if let Some(items) = flat.as_mut() {
             if arg.is_nan() {
                 return finite_len(f64::NAN, 0.0);
@@ -2308,7 +2312,7 @@ fn hypot_quantity(args: Vec<Quantity>) -> Option<Quantity> {
     })))
 }
 
-fn eval_abs(args: Vec<Quantity>) -> Option<Quantity> {
+fn eval_abs(args: impl IntoIterator<Item = Quantity>) -> Option<Quantity> {
     let mut args = args.into_iter();
     let q = args.next()?;
     if args.next().is_some() {
@@ -2334,7 +2338,7 @@ fn eval_abs(args: Vec<Quantity>) -> Option<Quantity> {
     }
 }
 
-fn eval_sign(args: Vec<Quantity>) -> Option<Quantity> {
+fn eval_sign(args: impl IntoIterator<Item = Quantity>) -> Option<Quantity> {
     let mut args = args.into_iter();
     let q = args.next()?;
     if args.next().is_some() {
@@ -2436,7 +2440,7 @@ fn random_kind(q: &Quantity) -> Option<RandomKind> {
     }
 }
 
-fn eval_random(ctx: &EvalContext, key: RandomKey, args: Vec<Quantity>) -> Option<Quantity> {
+fn eval_random(ctx: &EvalContext, key: RandomKey, args: &[Quantity]) -> Option<Quantity> {
     if args.len() < 2 || args.len() > 3 {
         return None;
     }
@@ -2473,7 +2477,7 @@ fn eval_random(ctx: &EvalContext, key: RandomKey, args: Vec<Quantity>) -> Option
         let mut operands = Vec::with_capacity(args.len() + 1);
         operands.push(linear_node(base, 0.0)?);
         for q in args {
-            operands.push(to_node(q)?);
+            operands.push(to_node(q.clone())?);
         }
         return Some(Quantity::Expr(Box::new(CalcNode::Call {
             kind: CalcCall::Random,
@@ -2523,15 +2527,15 @@ fn progress_quantity(args: &[Quantity]) -> Option<Quantity> {
 }
 
 #[inline(never)]
-fn eval_call(kind: FuncKind, args: Vec<Quantity>) -> Option<Quantity> {
+fn eval_call(kind: FuncKind, args: InlineVec<Quantity, 4>) -> Option<Quantity> {
     match kind {
-        FuncKind::Min => minmax(&args, true),
-        FuncKind::Max => minmax(&args, false),
+        FuncKind::Min => minmax(args, true),
+        FuncKind::Max => minmax(args, false),
         FuncKind::Abs => eval_abs(args),
         FuncKind::Sign => eval_sign(args),
         FuncKind::Progress => progress_quantity(&args),
         FuncKind::Atan2 => atan2_quantity(&args),
-        _ => eval_rare_call(kind, args),
+        _ => eval_rare_call(kind, args.into_vec()),
     }
 }
 
@@ -2920,7 +2924,7 @@ impl Parser<'_> {
     }
 
     #[inline(never)]
-    fn parse_args(&mut self, depth: usize, args: &mut Vec<Quantity>) -> Option<()> {
+    fn parse_args(&mut self, depth: usize, args: &mut InlineVec<Quantity, 4>) -> Option<()> {
         loop {
             args.push(self.parse_bp(0, depth + 1)?);
             if matches!(self.peek(), Some(Tok::Sym(b','))) {
@@ -3057,9 +3061,9 @@ impl Parser<'_> {
             }
             _ => RandomKey::Default,
         };
-        let mut args = Vec::new();
+        let mut args = InlineVec::new();
         self.parse_args(depth, &mut args)?;
-        eval_random(self.ctx, key, args)
+        eval_random(self.ctx, key, &args)
     }
 
     fn parse_random_key(&mut self) -> Option<RandomKey> {
@@ -3122,14 +3126,14 @@ impl Parser<'_> {
             FuncKind::Atan2 => {
                 let pct_allowed = self.pct_allowed;
                 self.pct_allowed = true;
-                let mut args: Vec<Quantity> = Vec::new();
+                let mut args: InlineVec<Quantity, 4> = InlineVec::new();
                 let parsed = self.parse_args(depth, &mut args);
                 self.pct_allowed = pct_allowed;
                 parsed?;
                 eval_call(kind, args)
             }
             _ => {
-                let mut args: Vec<Quantity> = Vec::new();
+                let mut args: InlineVec<Quantity, 4> = InlineVec::new();
                 self.parse_args(depth, &mut args)?;
                 eval_call(kind, args)
             }

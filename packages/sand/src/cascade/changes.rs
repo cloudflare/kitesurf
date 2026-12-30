@@ -12,7 +12,7 @@ use crate::cascade::apply::ResolveEnv;
 use crate::computed::StyleId;
 use crate::dom::{DomView, ElementState, NodeId};
 use crate::limits::StyleLimits;
-use crate::selectors::{InvalidationScope, PseudoElement};
+use crate::selectors::{AncestorFilter, InvalidationScope, PseudoElement};
 
 use super::{
     auto_direction_root, scan_doc_presence, sibling_index_and_count, sweep_pseudo_styles_if_needed,
@@ -38,6 +38,13 @@ pub struct Restyled {
     pub pseudo: Option<PseudoElement>,
     pub old: StyleId,
     pub new: StyleId,
+}
+
+/// Whether a marked element restyles only itself or its whole subtree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reach {
+    SelfOnly,
+    Subtree,
 }
 
 fn change_scope<D: DomView>(
@@ -111,72 +118,169 @@ fn prune_covered<D: DomView>(
     dom: &D,
     roots: Vec<(NodeId, InvalidationScope)>,
 ) -> Vec<(NodeId, InvalidationScope)> {
-    let mut kept: Vec<(NodeId, InvalidationScope)> = Vec::new();
+    let scopes: FxHashMap<NodeId, InvalidationScope> = roots.iter().copied().collect();
+    let mut covered: FxHashMap<NodeId, bool> = FxHashMap::default();
+    let mut kept = Vec::with_capacity(roots.len());
     for (node, scope) in roots {
-        let mut ancestor = dom.parent(node);
-        let mut covered = false;
-        while let Some(parent) = ancestor {
-            if let Some((_, parent_scope)) = kept.iter().find(|(kept_node, _)| *kept_node == parent)
-            {
-                if parent_scope.descendants || parent_scope.parent_children {
-                    covered = true;
-                    break;
-                }
+        let mut path = Vec::new();
+        let mut current = dom.parent(node);
+        let mut is_covered = false;
+        while let Some(ancestor) = current {
+            if let Some(&known) = covered.get(&ancestor) {
+                is_covered = known;
+                break;
             }
-            ancestor = dom.parent(parent);
+            let covers = scopes.get(&ancestor).is_some_and(|parent_scope| {
+                parent_scope.descendants || parent_scope.parent_children
+            });
+            if covers {
+                is_covered = true;
+                break;
+            }
+            path.push(ancestor);
+            current = dom.parent(ancestor);
         }
-        if !covered {
+        for ancestor in path {
+            covered.insert(ancestor, is_covered);
+        }
+        if !is_covered {
             kept.push((node, scope));
         }
     }
     kept
 }
 
-fn diff_styles<D: DomView>(
+fn take_restyle_cache(styles: &mut DocumentStyles) -> RestyleCache {
+    let slot = &mut styles.restyle_cache.0;
+    let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
+    let index_id = boxed.index_id;
+    let mut cache = std::mem::take(&mut **boxed);
+    cache.index_id = index_id;
+    cache
+}
+
+fn restore_restyle_cache(styles: &mut DocumentStyles, cache: RestyleCache) {
+    let slot = &mut styles.restyle_cache.0;
+    let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
+    **boxed = cache;
+}
+
+fn resolver_for<'a, 'e: 'a, D: DomView>(
+    dom: &'a D,
+    index: &'a RuleIndex,
+    limits: &'a StyleLimits,
+    env: ResolveEnv<'e>,
+    document: bool,
+    cache: RestyleCache,
+) -> Resolver<'a, D> {
+    if document {
+        Resolver::new_with_presence_cached(
+            dom,
+            index,
+            limits,
+            env,
+            dom.is_quirks_mode(),
+            scan_doc_presence(dom),
+            cache,
+        )
+    } else {
+        Resolver::new_incremental_cached(dom, index, limits, env, dom.is_quirks_mode(), Some(cache))
+    }
+}
+
+fn node_depth<D: DomView>(
     dom: &D,
-    old_nodes: &[StyleId],
-    old_pseudos: &FxHashMap<(u32, PseudoElement), StyleId>,
-    styles: &DocumentStyles,
-    out: &mut Vec<Restyled>,
-) {
-    for index in 0..dom.node_count() {
-        let old = old_nodes.get(index).copied().unwrap_or(StyleId::INITIAL);
-        let new = styles.style_for(index);
-        if old != new {
-            out.push(Restyled {
-                node: NodeId(index as u32),
-                pseudo: None,
-                old,
-                new,
-            });
+    root: NodeId,
+    node: NodeId,
+    memo: &mut FxHashMap<NodeId, u32>,
+) -> Option<u32> {
+    let mut path = Vec::new();
+    let mut current = Some(node);
+    let mut base = None;
+    while let Some(at) = current {
+        if let Some(&known) = memo.get(&at) {
+            base = Some(known);
+            break;
         }
-    }
-    let mut keys: Vec<(u32, PseudoElement)> = old_pseudos
-        .keys()
-        .chain(styles.pseudo_styles.keys())
-        .copied()
-        .collect();
-    keys.sort_unstable_by_key(|&(node, pseudo)| (node, pseudo as u8));
-    keys.dedup();
-    for (node, pseudo) in keys {
-        let old = old_pseudos
-            .get(&(node, pseudo))
-            .copied()
-            .unwrap_or(StyleId::INITIAL);
-        let new = styles
-            .pseudo_styles
-            .get(&(node, pseudo))
-            .copied()
-            .unwrap_or(StyleId::INITIAL);
-        if old != new {
-            out.push(Restyled {
-                node: NodeId(node),
-                pseudo: Some(pseudo),
-                old,
-                new,
-            });
+        if at == root {
+            memo.insert(at, 0);
+            base = Some(0);
+            break;
         }
+        path.push(at);
+        current = dom.parent(at);
     }
+    let mut depth = base?;
+    for at in path.into_iter().rev() {
+        depth += 1;
+        memo.insert(at, depth);
+    }
+    Some(depth)
+}
+
+fn order_marks<D: DomView>(dom: &D, marks: FxHashMap<NodeId, Reach>) -> Vec<(NodeId, Reach)> {
+    let root = dom.root();
+    let mut depths = FxHashMap::default();
+    let mut ordered: Vec<(u32, NodeId, NodeId, Reach)> = Vec::with_capacity(marks.len());
+    for (node, reach) in marks {
+        let Some(depth) = node_depth(dom, root, node, &mut depths) else {
+            continue;
+        };
+        let parent = dom.parent(node).unwrap_or(node);
+        ordered.push((depth, parent, node, reach));
+    }
+    ordered.sort_unstable_by_key(|&(depth, parent, node, _)| (depth, parent, node));
+    ordered
+        .into_iter()
+        .map(|(_, _, node, reach)| (node, reach))
+        .collect()
+}
+
+fn restyle_roots<D: DomView>(
+    resolver: &mut Resolver<'_, D>,
+    dom: &D,
+    index: &RuleIndex,
+    roots: &[(NodeId, Reach)],
+    styles: &mut DocumentStyles,
+) -> usize {
+    let sibling_bloom = if index.has_sibling_cond {
+        AncestorFilter::saturated()
+    } else {
+        AncestorFilter::new()
+    };
+    let mut visited = 0usize;
+    let mut cursor = 0;
+    while cursor < roots.len() {
+        let parent = dom.parent(roots[cursor].0);
+        let mut end = cursor + 1;
+        while end < roots.len() && dom.parent(roots[end].0) == parent {
+            end += 1;
+        }
+        let pending = roots[cursor..end]
+            .iter()
+            .any(|&(node, _)| !styles.was_visited(node));
+        if pending {
+            let scope_base = resolver.cache.scope_undo.len();
+            let container_base = resolver.cache.container_stack.len();
+            let prepared = resolver.prepare_restyle_root(roots[cursor].0, styles);
+            for &(node, reach) in &roots[cursor..end] {
+                if styles.was_visited(node) {
+                    continue;
+                }
+                let known = resolver
+                    .saw_sibling_value
+                    .then(|| sibling_index_and_count(dom, node));
+                let prune = reach == Reach::SelfOnly;
+                visited += resolver
+                    .restyle_prepared(&prepared, node, styles, known, prune, sibling_bloom)
+                    .0;
+            }
+            resolver.pop_scopes_to(scope_base);
+            resolver.pop_containers_to(container_base);
+        }
+        cursor = end;
+    }
+    visited
 }
 
 impl DocumentStyles {
@@ -202,8 +306,6 @@ impl DocumentStyles {
         if scopes.is_empty() && !self.poisoned {
             return;
         }
-        let old_nodes = self.node_styles.clone();
-        let old_pseudos = self.pseudo_styles.clone();
         let document = self.poisoned || scopes.values().any(|scope| scope.document);
         let roots = if document {
             Vec::new()
@@ -212,35 +314,10 @@ impl DocumentStyles {
             roots.sort_unstable_by_key(|&(node, _)| node.as_usize());
             prune_covered(dom, roots)
         };
+        self.begin_report();
         self.poisoned = true;
-        let cache = {
-            let slot = &mut self.restyle_cache.0;
-            let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
-            let index_id = boxed.index_id;
-            let mut cache = std::mem::take(&mut **boxed);
-            cache.index_id = index_id;
-            cache
-        };
-        let mut resolver = if document {
-            Resolver::new_with_presence_cached(
-                dom,
-                index,
-                limits,
-                env,
-                dom.is_quirks_mode(),
-                scan_doc_presence(dom),
-                cache,
-            )
-        } else {
-            Resolver::new_incremental_cached(
-                dom,
-                index,
-                limits,
-                env,
-                dom.is_quirks_mode(),
-                Some(cache),
-            )
-        };
+        let cache = take_restyle_cache(self);
+        let mut resolver = resolver_for(dom, index, limits, env, document, cache);
         if document {
             resolver.restyle_from(dom.root(), self);
         } else {
@@ -262,12 +339,55 @@ impl DocumentStyles {
                 );
             }
         }
-        let slot = &mut self.restyle_cache.0;
-        let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
-        **boxed = resolver.into_restyle_cache();
+        restore_restyle_cache(self, resolver.into_restyle_cache());
         self.poisoned = false;
         sweep_pseudo_styles_if_needed(dom, self);
-        diff_styles(dom, &old_nodes, &old_pseudos, self, restyled);
+        self.finish_report(restyled);
+    }
+
+    /// Restyles marked elements, descending on inherited changes or a subtree mark.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restyle_marked<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        marked: &[(NodeId, Reach)],
+        env: ResolveEnv,
+        limits: &StyleLimits,
+        restyled: &mut Vec<Restyled>,
+    ) -> usize {
+        restyled.clear();
+        let full = self.poisoned;
+        let mut marks: FxHashMap<NodeId, Reach> = FxHashMap::default();
+        if !full {
+            for &(node, reach) in marked {
+                if dom.is_element(node) {
+                    let entry = marks.entry(node).or_insert(reach);
+                    if reach == Reach::Subtree {
+                        *entry = Reach::Subtree;
+                    }
+                }
+            }
+            if marks.is_empty() {
+                return 0;
+            }
+        }
+        self.clear_probed_pseudos();
+        self.begin_report();
+        self.poisoned = true;
+        let cache = take_restyle_cache(self);
+        let mut resolver = resolver_for(dom, index, limits, env, full, cache);
+        let visited = if full {
+            resolver.restyle_from(dom.root(), self)
+        } else {
+            let roots = order_marks(dom, marks);
+            restyle_roots(&mut resolver, dom, index, &roots, self)
+        };
+        restore_restyle_cache(self, resolver.into_restyle_cache());
+        self.poisoned = false;
+        sweep_pseudo_styles_if_needed(dom, self);
+        self.finish_report(restyled);
+        visited
     }
 
     /// Drops the old pool generation after callers have read `Restyled::old` ids.

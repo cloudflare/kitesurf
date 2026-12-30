@@ -151,7 +151,7 @@ pub(super) fn interpolate_background(from: &str, to: &str, progress: f64, limits
         return None;
     }
     let mut count = left.len().max(right.len());
-    while count % left.len() != 0 || count % right.len() != 0 {
+    while !count.is_multiple_of(left.len()) || !count.is_multiple_of(right.len()) {
         count += 1;
     }
     let mut layers = Vec::with_capacity(count);
@@ -234,7 +234,7 @@ fn expand_four<'a>(tokens: &[&'a str]) -> Option<[&'a str; 4]> {
     let d = *tokens.get(3).unwrap_or(&b);
     (tokens.len() <= 4).then_some([a, b, c, d])
 }
-fn inset_tokens<'a>(text: &'a str) -> Option<([&'a str; 4], [&'a str; 4], [&'a str; 4])> {
+fn inset_tokens(text: &str) -> Option<([&str; 4], [&str; 4], [&str; 4])> {
     let tokens = split_top_level(text, true);
     let at = tokens.iter().position(|t| eq_ci(t, "round"));
     let (edges, rest) = match at {
@@ -267,7 +267,7 @@ fn radial_tokens<'a>(name: &str, text: &'a str) -> Option<(Vec<&'a str>, Vec<&'a
         Some(i) => (&tokens[..i], tokens[i + 1..].to_vec()),
         None => (&tokens[..], Vec::new()),
     };
-    if radii.len() != 0 && radii.len() != count || (at.is_some() && position.is_empty()) {
+    if !radii.is_empty() && radii.len() != count || (at.is_some() && position.is_empty()) {
         return None;
     }
     if radii.is_empty() {
@@ -280,8 +280,16 @@ fn interpolate_radial(name: &str, from: &str, to: &str, progress: f64, limits: &
     let (rb, pb) = radial_tokens(name, to)?;
     let radii = interpolate_shape_args(&ra.join(" "), &rb.join(" "), progress, limits)?;
     let both_none = pa.is_empty() && pb.is_empty();
-    let pa = pa.is_empty().then(|| vec!["50%", "50%"]).unwrap_or(pa);
-    let pb = pb.is_empty().then(|| vec!["50%", "50%"]).unwrap_or(pb);
+    let pa = if pa.is_empty() {
+        vec!["50%", "50%"]
+    } else {
+        pa
+    };
+    let pb = if pb.is_empty() {
+        vec!["50%", "50%"]
+    } else {
+        pb
+    };
     let p = interpolate_shape_args(&pa.join(" "), &pb.join(" "), progress, limits)?;
     if both_none {
         return Some(radii);

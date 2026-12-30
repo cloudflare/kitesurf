@@ -490,6 +490,8 @@ fn collapsed_edge(width: f32, color: Rgba8, side: u8) -> CollapsedCandidate {
         order: 0,
     }
 }
+
+#[allow(clippy::type_complexity)]
 fn assert_painted_paths(sink: &RecordingSink, expected: &[(Rgba8, (f32, f32, f32, f32))]) {
     assert_eq!(sink.paths.len(), expected.len());
     for (index, (color, bounds)) in expected.iter().enumerate() {

@@ -3,15 +3,20 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Reads what paint needs from a style that Sand computed.
+#![allow(dead_code)]
 
 pub mod backgrounds;
 pub mod borders;
 pub mod box_styles;
+pub mod canvas;
 pub mod clip_path;
 pub mod effects;
 pub mod filters_text;
+pub mod form_controls;
+pub mod highlight;
 pub mod host_geometry;
 pub mod host_paint;
+pub mod inline_boxes;
 pub mod inline_text;
 pub mod interaction;
 pub mod masks;
@@ -20,6 +25,7 @@ pub mod stacking;
 pub mod svg;
 pub mod tables;
 pub mod text_clip;
+pub mod text_runs;
 
 use sand::computed::{ColorRef, LengthPct, StyleId, StylePool};
 

@@ -4,6 +4,7 @@
 
 //! Inline text and decoration reads from a Sand computed style.
 
+use sand::cascade::DocumentStyles;
 use sand::computed::{
     bg_filters::BgImage, shapes::ClipPathSpec, BlendMode, ColorRef, Direction as SandDirection,
     DisplayMode, FloatSide, PositionKind, StyleId, StylePool, Visibility,
@@ -15,8 +16,12 @@ use wave_layout::geometry::{
     Direction, LogicalEdges, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode,
 };
 use wave_layout::style_extract::FontFamilyEntry;
+use wave_layout::BoxId;
 
+use super::box_styles::pseudo_source_style;
+use super::text_runs::inline_chain_has_filter;
 use super::{borders, filters_text};
+use crate::backgrounds_text::line_box::LineCullCache;
 use crate::backgrounds_text::{
     self as bt, DecorationRun, DecorationStyle, InlinePiece, InlinePieceEdges, TextShadowSpec,
     LINE_CULL_SHADOW_REACH,
@@ -35,7 +40,7 @@ pub fn has_effects_filter(pool: &StylePool, style: StyleId) -> bool {
         || !ext_is_none(pool.ext_value(box_.ext, PropertyId::BackdropFilter))
 }
 
-pub fn text_run_cull_reach(pool: &StylePool, style: StyleId, font_size_px: f32) -> f32 {
+fn run_cull_reach(pool: &StylePool, style: StyleId, font_size_px: f32) -> f32 {
     let mut reach = 0.0_f32;
     for shadow in filters_text::extract_text_shadows(pool, style) {
         reach =
@@ -47,7 +52,36 @@ pub fn text_run_cull_reach(pool: &StylePool, style: StyleId, font_size_px: f32) 
     reach
 }
 
-pub fn decoration_cull_reach(pool: &StylePool, style: StyleId, target: PhysicalRect) -> f32 {
+pub(crate) fn text_run_cull_reach(
+    ctx: &bt::LinePaintContext<'_>,
+    styles: &DocumentStyles,
+    doc: &Document,
+    node_id: Option<NodeId>,
+    generated_by: Option<BoxId>,
+    font_size_px: f32,
+    cache: &mut LineCullCache,
+) -> Option<f32> {
+    let pool = &styles.pool;
+    let pseudo = generated_by.and_then(|box_id| {
+        let source = ctx.provider?.generating_pseudo(box_id)?;
+        Some((source.origin, pseudo_source_style(styles, source)))
+    });
+    let start = node_id
+        .or_else(|| pseudo.as_ref().map(|(origin, _)| *origin))
+        .or(ctx.frag_node)?;
+    let pseudo_style = pseudo.as_ref().and_then(|(_, style)| *style);
+    if pseudo_style.is_some_and(|style| has_effects_filter(pool, style)) {
+        return None;
+    }
+    let element = crate::style_extract::resolve_element_node(doc, start)?;
+    if inline_chain_has_filter(ctx, doc, styles, element, cache)? {
+        return None;
+    }
+    let style = pseudo_style.unwrap_or_else(|| styles.style_for(element.index() as usize));
+    Some(run_cull_reach(pool, style, font_size_px))
+}
+
+fn decoration_reach(pool: &StylePool, style: StyleId, target: PhysicalRect) -> f32 {
     let mut reach = 0.0_f32;
     for shadow in borders::extract_box_shadows(pool, style, target, [CornerRadius::ZERO; 4]) {
         if !shadow.inset {
@@ -61,6 +95,45 @@ pub fn decoration_cull_reach(pool: &StylePool, style: StyleId, target: PhysicalR
     }
     let b = borders::computed_border_widths(pool, style);
     reach.max(b.top.max(b.right).max(b.bottom).max(b.left))
+}
+
+pub(crate) fn decoration_cull_reach(
+    ctx: &bt::LinePaintContext<'_>,
+    styles: &DocumentStyles,
+    doc: &Document,
+    item: &wave_layout::fragment::LineItem,
+    cache: &mut LineCullCache,
+) -> Option<f32> {
+    let wave_layout::fragment::LineItem::InlineBoxDecoration {
+        rect: local,
+        margin_offset_x,
+        node_id,
+        generated_by,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let pool = &styles.pool;
+    let target =
+        crate::backgrounds_text::line_box::decoration_target(ctx, *local, *margin_offset_x);
+    let pseudo = generated_by
+        .and_then(|id| super::box_styles::BoxStyles::new(styles, ctx.provider).pseudo_box(id));
+    let (origin, pseudo_style) = match pseudo {
+        Some(pseudo) => (pseudo.origin, Some(pseudo.style)),
+        None => (
+            crate::style_extract::resolve_element_node(doc, (*node_id)?)?,
+            None,
+        ),
+    };
+    if pseudo_style.is_some_and(|style| has_effects_filter(pool, style)) {
+        return None;
+    }
+    if inline_chain_has_filter(ctx, doc, styles, origin, cache)? {
+        return None;
+    }
+    let style = pseudo_style.unwrap_or_else(|| styles.style_for(origin.index() as usize));
+    Some(decoration_reach(pool, style, target))
 }
 
 pub fn box_opacity(pool: &StylePool, style: StyleId) -> f32 {
@@ -87,11 +160,17 @@ pub fn inline_element_has_effects(pool: &StylePool, style: StyleId) -> bool {
 
 pub fn is_inline_level_style(pool: &StylePool, style: StyleId) -> bool {
     use DisplayMode as D;
-    match pool.get(style).display {
-        D::Inline | D::InlineBlock | D::InlineFlex | D::InlineGrid => true,
-        D::InlineTable | D::InlineListItem | D::InlineFlowRootListItem | D::Ruby => true,
-        _ => false,
-    }
+    matches!(
+        pool.get(style).display,
+        D::Inline
+            | D::InlineBlock
+            | D::InlineFlex
+            | D::InlineGrid
+            | D::InlineTable
+            | D::InlineListItem
+            | D::InlineFlowRootListItem
+            | D::Ruby
+    )
 }
 
 pub fn inline_axis(pool: &StylePool, style: StyleId) -> (WritingMode, Direction) {
@@ -241,12 +320,17 @@ pub fn is_decoration_boundary(
 
 pub fn is_item_container(pool: &StylePool, style: StyleId) -> bool {
     use DisplayMode as D;
-    match pool.get(style).display {
-        D::Flex | D::InlineFlex | D::Grid | D::InlineGrid => true,
-        D::FlowRoot | D::FlowRootListItem => true,
-        D::InlineFlowRootListItem | D::InlineBlock => true,
-        _ => false,
-    }
+    matches!(
+        pool.get(style).display,
+        D::Flex
+            | D::InlineFlex
+            | D::Grid
+            | D::InlineGrid
+            | D::FlowRoot
+            | D::FlowRootListItem
+            | D::InlineFlowRootListItem
+            | D::InlineBlock
+    )
 }
 
 pub fn generated_text_fill(pool: &StylePool, style: StyleId) -> Rgba8 {

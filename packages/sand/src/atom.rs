@@ -103,7 +103,7 @@ pub struct AtomTable {
 
 impl Default for AtomTable {
     fn default() -> Self {
-        Self::new()
+        Self::new_without_ci_hashes()
     }
 }
 

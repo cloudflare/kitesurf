@@ -896,7 +896,7 @@ macro_rules! keyword_enum {
 pub(crate) use keyword_enum;
 
 keyword_enum! {
-    DisplayMode default Inline { None => "none", Contents => "contents", Block => "block", Inline => "inline", InlineBlock => "inline-block", Flex => "flex", InlineFlex => "inline-flex", Grid => "grid", InlineGrid => "inline-grid", Table => "table", InlineTable => "inline-table", TableRowGroup => "table-row-group", TableHeaderGroup => "table-header-group", TableFooterGroup => "table-footer-group", TableRow => "table-row", TableCell => "table-cell", TableColumn => "table-column", TableColumnGroup => "table-column-group", TableCaption => "table-caption", ListItem => "list-item", FlowRoot => "flow-root", FlowRootListItem => "flow-root list-item", InlineListItem => "inline list-item", InlineFlowRootListItem => "inline flow-root list-item", Ruby => "ruby", BlockRuby => "block ruby", RubyBase => "ruby-base", RubyBaseContainer => "ruby-base-container", RubyText => "ruby-text", RubyTextContainer => "ruby-text-container" };
+    DisplayMode default Inline { None => "none", Contents => "contents", Block => "block", Inline => "inline", InlineBlock => "inline-block", Flex => "flex", InlineFlex => "inline-flex", Grid => "grid", InlineGrid => "inline-grid", Table => "table", InlineTable => "inline-table", TableRowGroup => "table-row-group", TableHeaderGroup => "table-header-group", TableFooterGroup => "table-footer-group", TableRow => "table-row", TableCell => "table-cell", TableColumn => "table-column", TableColumnGroup => "table-column-group", TableCaption => "table-caption", ListItem => "list-item", FlowRoot => "flow-root", FlowRootListItem => "flow-root list-item", InlineListItem => "inline list-item", InlineFlowRootListItem => "inline flow-root list-item", Ruby => "ruby", BlockRuby => "block ruby", BlockMath => "block math", Math => "math", RubyBase => "ruby-base", RubyBaseContainer => "ruby-base-container", RubyText => "ruby-text", RubyTextContainer => "ruby-text-container" };
     PositionKind default Static { Static => "static", Relative => "relative", Absolute => "absolute", Fixed => "fixed", Sticky => "sticky" };
     FloatSide default None { None => "none", Left => "left", Right => "right", InlineStart => "inline-start", InlineEnd => "inline-end" };
     ClearSide default None { None => "none", Left => "left", Right => "right", Both => "both", InlineStart => "inline-start", InlineEnd => "inline-end" };
@@ -907,13 +907,13 @@ keyword_enum! {
     OverflowMode default Visible { Visible => "visible", Hidden => "hidden", Clip => "clip", Scroll => "scroll", Auto => "auto" };
     TextAlign default Start { Start => "start", End => "end", Left => "left", Right => "right", Center => "center", Justify => "justify", WebkitCenter => "-webkit-center", WebkitLeft => "-webkit-left", WebkitRight => "-webkit-right" };
     WhiteSpaceMode default Normal { Normal => "normal", Nowrap => "nowrap", Pre => "pre", PreWrap => "pre-wrap", PreLine => "pre-line", BreakSpaces => "break-spaces" };
-    WhiteSpaceCollapse default Collapse { Collapse => "collapse", Preserve => "preserve", PreserveBreaks => "preserve-breaks", BreakSpaces => "break-spaces", PreserveSpaces => "preserve-spaces" };
+    WhiteSpaceCollapse default Collapse { Collapse => "collapse", Preserve => "preserve", PreserveBreaks => "preserve-breaks", BreakSpaces => "break-spaces" };
     TextWrapMode default Wrap { Wrap => "wrap", Nowrap => "nowrap" };
     TextWrapStyle default Auto { Auto => "auto", Stable => "stable", Balance => "balance", Pretty => "pretty" };
     WordBreak default Normal { Normal => "normal", BreakAll => "break-all", KeepAll => "keep-all", BreakWord => "break-word", AutoPhrase => "auto-phrase", Manual => "manual" };
     OverflowWrap default Normal { Normal => "normal", BreakWord => "break-word", Anywhere => "anywhere" };
     LineBreakMode default Auto { Auto => "auto", Loose => "loose", Normal => "normal", Strict => "strict", Anywhere => "anywhere", AfterWhiteSpace => "after-white-space" };
-    GenericFamily default Serif { Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace", Cursive => "cursive", Fantasy => "fantasy", SystemUi => "system-ui" };
+    GenericFamily default Serif { Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace", Cursive => "cursive", Fantasy => "fantasy", SystemUi => "system-ui", Emoji => "emoji" };
     BorderStyle default None { None => "none", Hidden => "hidden", Dotted => "dotted", Dashed => "dashed", Solid => "solid", Double => "double", Groove => "groove", Ridge => "ridge", Inset => "inset", Outset => "outset" };
     Visibility default Visible { Visible => "visible", Hidden => "hidden", Collapse => "collapse" };
     FlexDirection default Row { Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse" };
@@ -985,7 +985,6 @@ impl WhiteSpaceCollapse {
             1 => Self::Preserve,
             2 => Self::PreserveBreaks,
             3 => Self::BreakSpaces,
-            4 => Self::PreserveSpaces,
             _ => Self::Collapse,
         }
     }
@@ -1119,6 +1118,8 @@ pub const COLOR_SCHEME_NONE: u8 = 1 << 4;
 pub const COLOR_SCHEME_ONLY: u8 = 1 << 5;
 /// Set while the element or an ancestor has a zoom other than 1.
 pub const FLAG_ZOOMED: u32 = 1 << 27;
+/// Set when an author rule matched the element and sets a border or background.
+pub const FLAG_PAGE_LOOK: u32 = 1 << 29;
 /// Set on every resolved box so no element interns to `StyleId::INITIAL`.
 pub const FLAG_RESOLVED: u32 = 1 << 30;
 /// Set while display is an authored -webkit-box or -webkit-inline-box.
@@ -1130,6 +1131,10 @@ pub const FLAG_LONE_GENERIC: u32 = 1 << 7;
 pub const FLAG_ORIGINAL_INLINE_LEVEL: u32 = 1 << 31;
 /// Set on an in-flow box that is inline-level because it is in a ruby.
 pub const FLAG_IN_RUBY: u32 = 1 << 28;
+/// Set when a non-inherited property took its value from the parent style.
+pub const FLAG_PARENT_DEPENDENT_NON_INHERITED: u32 = 1 << 13;
+/// Set when a value resolved for this style used a viewport unit.
+pub const FLAG_USES_VIEWPORT_UNITS: u32 = 1 << 29;
 
 /// Remembered font-size keyword index, or None for an explicit size.
 pub fn font_size_keyword(flags: u32) -> Option<u8> {
@@ -1157,7 +1162,6 @@ pub(crate) const INHERITED_FLAGS: u32 = FLAG_FONT_KEYWORD_MASK
     | FLAG_COLOR_SCHEME_MASK
     | FLAG_ZOOMED
     | (1 << 12)
-    | (1 << 13)
     | (1 << 17)
     | (1 << 18)
     | (1 << 19)
@@ -1341,6 +1345,11 @@ style_struct! {
 }
 
 impl ComputedBox {
+    /// Whether a value resolved for this style used a viewport unit.
+    pub fn uses_viewport_units(&self) -> bool {
+        self.flags & FLAG_USES_VIEWPORT_UNITS != 0
+    }
+
     /// Used font size, capped after zoom. Keyword-relative sizes are at least 9px times zoom,
     /// unless zero.
     pub fn used_font_size(&self, zoom: f32) -> f32 {

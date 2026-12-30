@@ -38,15 +38,16 @@ use crate::selectors::{
     AttrOp, AttrSelector, Combinator, CommaSplitter, CompiledSelector, DocPresence,
     FilteredSelector, InvalidationScope, MatchCache, MatchContext, NamespaceMap, NamespaceMatch,
     NestingParent, NthKind, PseudoClass, PseudoElement, RightmostKeyRef, RuleFeatureSet,
-    SelectorList, SelectorOp, Specificity,
+    SelectorFeatureFlags as Flags, SelectorList, SelectorOp, Specificity,
 };
 use crate::selectors::dependencies::{visit_op_dependencies, Dependency};
+use crate::syntax::fast_scan::stream::StagedChunk;
 use crate::syntax::fast_scan::{is_valid_decl_name, skip_opaque};
 use crate::syntax::tokenizer::{unescape_css, with_tokens};
 use crate::syntax::{
     parse_declaration_list, parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
-    scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
-    Stylesheet, Token, TokenKind,
+    scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, SheetIndex, Span,
+    StyleRule, Stylesheet, TokenKind,
 };
 
 use super::at_rule_index::{parse_at_rule, AtRuleValue, CollectedAtRule};
@@ -198,6 +199,23 @@ pub struct IndexedDecl {
     pub compiled: CompiledValue,
 }
 
+impl IndexedDecl {
+    /// Whether this declaration sets a border or background property, other than `revert`.
+    pub fn sets_page_look(&self, arena: &str) -> bool {
+        if self.property == PropertyId::Custom {
+            return false;
+        }
+        let name = crate::properties::property_meta(self.property).name();
+        if !(name.starts_with("border-") || name.starts_with("background-")) {
+            return false;
+        }
+        let Some(value) = self.value.get(arena) else {
+            return false;
+        };
+        !crate::ascii::eq_ci(value.trim(), "revert")
+    }
+}
+
 /// Shared text arena and custom property names for expanded declarations.
 pub struct CustomNameSink<'a> {
     names: &'a mut Vec<TextSpan>,
@@ -309,10 +327,10 @@ pub struct IndexedRule {
     pub selector: CompiledSelector,
 }
 
-// On wasm32 the selector is 56 bytes: ops 8, bloom 16, flags 12, specificity and
+// On wasm32 the selector is 40 bytes: ops 8, bloom 16, flags 1, specificity and
 // rightmost 8, states 4 and pseudo-element 1, padded to the 8-byte mask alignment.
 #[cfg(target_arch = "wasm32")]
-const _: () = assert!(std::mem::size_of::<IndexedRule>() == 56);
+const _: () = assert!(std::mem::size_of::<IndexedRule>() == 40);
 
 /// Cold per-rule metadata kept parallel to `RuleIndex::rules`.
 #[derive(Clone, Debug)]
@@ -343,6 +361,7 @@ impl RuleMeta {
     const READS_ATTR: u8 = 1 << 2;
     const USES_SCOPE: u8 = 1 << 3;
     const MAY_CALL: u8 = 1 << 4;
+    const PARENT_DEPENDENT: u8 = 1 << 5;
 
     pub fn sheet_slot(&self) -> u16 {
         self.raw_decl_sheet
@@ -394,11 +413,12 @@ impl RuleMeta {
     }
 }
 
+type MaskVec = Vec<[u64; 2]>;
 /// Compact per-rule presence data tested before touching the larger rule record.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuleFilter {
-    pub ancestor_mask: [u64; 2],
     pub requires_state: ElementState,
+    mask_index: u32,
     pub flags: u8,
 }
 
@@ -454,7 +474,7 @@ impl RuleFilter {
     pub const ANCESTOR: u8 = 1 << 2;
     pub const SCOPED: u8 = 1 << 3;
 
-    fn new(ancestor_mask: [u64; 2], requires_state: ElementState, meta: &RuleMeta) -> Self {
+    fn new(mask: [u64; 2], state: ElementState, meta: &RuleMeta, masks: &mut MaskVec) -> Self {
         let mut flags = 0u8;
         if meta.is_trivial_single() {
             flags |= Self::TRIVIAL;
@@ -462,17 +482,27 @@ impl RuleFilter {
         if meta.container_query_id().is_some() {
             flags |= Self::CONTAINER;
         }
-        if ancestor_mask != [0, 0] {
+        let mut mask_index = u32::MAX;
+        if mask != [0, 0] {
             flags |= Self::ANCESTOR;
+            mask_index = masks.len() as u32;
+            masks.push(mask);
         }
         if meta.scope_id().is_some() {
             flags |= Self::SCOPED;
         }
         Self {
-            ancestor_mask,
-            requires_state,
+            requires_state: state,
+            mask_index,
             flags,
         }
+    }
+    pub(crate) fn ancestor_mask(&self, masks: &[[u64; 2]]) -> [u64; 2] {
+        if self.flags & Self::ANCESTOR == 0 {
+            return [0, 0];
+        }
+        let index = self.mask_index as usize;
+        masks.get(index).copied().unwrap_or([0, 0])
     }
 }
 
@@ -484,13 +514,24 @@ struct BucketEntry {
 }
 
 /// String-keyed ranges into `RuleBuckets::bucket_rules`, one hash probe per lookup.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BucketRanges {
     seed: u64,
     entries: Vec<BucketEntry>,
     slots: Vec<u32>,
     ctrl: Vec<u8>,
     end: u32,
+}
+
+impl std::fmt::Debug for BucketRanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut entries: Vec<_> = self.entries.iter().map(|e| (e.atom, e.start)).collect();
+        entries.sort_unstable();
+        f.debug_struct("BucketRanges")
+            .field("entries", &entries)
+            .field("end", &self.end)
+            .finish()
+    }
 }
 
 impl Default for BucketRanges {
@@ -785,6 +826,7 @@ pub struct RuleIndex {
     pub rules: Chunked<IndexedRule>,
     pub(crate) rule_meta: Vec<RuleMeta>,
     pub(crate) rule_filters: Vec<RuleFilter>,
+    pub(crate) ancestor_masks: Vec<[u64; 2]>,
     pub(crate) doc_presence_filtered: bool,
     pub decls: Vec<IndexedDecl>,
     /// Shared text arena for eager declaration values and custom names.
@@ -816,9 +858,8 @@ pub struct RuleIndex {
     limits: StyleLimits,
     feature_set: OnceCell<RuleFeatureSet>,
     feature_set_enabled: bool,
-    state_scopes: OnceCell<FxHashMap<ElementState, InvalidationScope>>,
-    /// Token scratch reused while lazily compiling declaration blocks.
-    decl_tokens: RefCell<Vec<Token>>,
+    /// Declaration scratch reused while lazily compiling declaration blocks.
+    decl_scratch: RefCell<Vec<RawDecl>>,
     pub properties: PropertyRegistry,
     pub referenced_attrs: TextSet<String>,
     /// Attribute names read by attr() in declarations, lowercased and deduplicated.
@@ -868,6 +909,7 @@ impl RuleIndex {
         self.rules.shrink_to_fit();
         self.rule_meta.shrink_to_fit();
         self.rule_filters.shrink_to_fit();
+        self.ancestor_masks.shrink_to_fit();
         self.decls.shrink_to_fit();
         self.decl_arena.shrink_to_fit();
         self.lazy_decl_arena.shrink_to_fit();
@@ -891,6 +933,18 @@ impl RuleIndex {
         }
     }
 
+    /// Whether any rule in the index targets `pseudo`.
+    pub fn may_have_pseudo_rules(&self, pseudo: PseudoElement) -> bool {
+        let Some(slot) = pseudo_slot_for(Some(pseudo)) else {
+            return false;
+        };
+        self.has_pseudo_rules
+            && self
+                .pseudo_buckets
+                .get(slot)
+                .is_some_and(|bucket| !bucket.is_empty())
+    }
+
     pub fn append_sheet(
         &mut self,
         css: &str,
@@ -902,10 +956,24 @@ impl RuleIndex {
         self.append_sheet_with(css, origin, owner, media, limits, None, Context::default())
     }
 
-    pub fn insert_sheet(
+    /// Appends a sheet whose rules were scanned from chunks by a `SheetBuilder`.
+    pub fn append_sheet_index(
+        &mut self,
+        sheet: SheetIndex,
+        origin: Origin,
+        owner: Option<NodeId>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> Option<u16> {
+        let position = self.sheet_order.len();
+        self.insert_sheet_index(position, sheet, origin, owner, media, limits)
+    }
+
+    /// Inserts a chunk-scanned sheet at `position` among the active sheets.
+    pub fn insert_sheet_index(
         &mut self,
         position: usize,
-        css: &str,
+        sheet: SheetIndex,
         origin: Origin,
         owner: Option<NodeId>,
         media: &dyn MediaEnv,
@@ -914,7 +982,33 @@ impl RuleIndex {
         let slot = self.new_sheet(origin, owner)?;
         let pos = position.min(self.sheet_order.len());
         self.sheet_order.insert(pos, slot);
-        self.parse_into(slot, css, media, limits, None, Context::default());
+        self.parse_index_into(slot, sheet, media, limits, None, Context::default());
+        Some(slot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_sheet(
+        &mut self,
+        position: usize,
+        css: &str,
+        origin: Origin,
+        owner: Option<NodeId>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+        quirks: bool,
+        resolve_url: Option<UrlResolver<'_>>,
+    ) -> Option<u16> {
+        let slot = self.new_sheet(origin, owner)?;
+        let pos = position.min(self.sheet_order.len());
+        self.sheet_order.insert(pos, slot);
+        self.parse_into(
+            slot,
+            css,
+            media,
+            limits,
+            None,
+            Context::new(quirks, resolve_url, None),
+        );
         Some(slot)
     }
 
@@ -945,6 +1039,159 @@ impl RuleIndex {
         {
             return false;
         }
+        self.parse_into(slot, css, media, limits, None, Context::default());
+        true
+    }
+
+    pub fn insert_rule(
+        &mut self,
+        slot: u16,
+        position: usize,
+        css: &str,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> bool {
+        if has_global_at_rule(css)
+            || !self
+                .sheets
+                .get(slot as usize)
+                .is_some_and(|sheet| sheet.active)
+        {
+            return false;
+        }
+        let old_len = self.sheets[slot as usize].rule_orders.len();
+        if position > old_len {
+            return false;
+        }
+        self.parse_into(slot, css, media, limits, None, Context::default());
+        let bases = std::mem::take(&mut self.sheets[slot as usize].rule_orders);
+        if bases.len() == old_len {
+            self.sheets[slot as usize].rule_orders = bases;
+            return false;
+        }
+        let new_bases = bases[old_len..].to_vec();
+        let mut order_seq = bases[..old_len].to_vec();
+        order_seq.splice(position..position, new_bases.iter().copied());
+        let mut all_old = bases[..old_len].to_vec();
+        all_old.extend_from_slice(&new_bases);
+        let mut positions = vec![0usize; all_old.len()];
+        for (pos, &base) in order_seq.iter().enumerate() {
+            if let Ok(old) = all_old.binary_search(&base) {
+                positions[old] = pos;
+            }
+        }
+        let mut rows = Vec::new();
+        for (idx, meta) in self.rule_meta.iter().enumerate() {
+            if meta.raw_decl_sheet != slot {
+                continue;
+            }
+            let old = all_old
+                .partition_point(|&base| base <= meta.source_order)
+                .saturating_sub(1);
+            rows.push((positions[old], meta.source_order, idx));
+        }
+        rows.sort_unstable_by_key(|&(pos, order, _)| (pos, order));
+        let mut next_order = 0u32;
+        let mut last_pos = usize::MAX;
+        let mut new_orders = vec![0u32; order_seq.len()];
+        for (pos, _, idx) in rows {
+            if pos != last_pos {
+                if let Some(entry) = new_orders.get_mut(pos) {
+                    *entry = next_order;
+                }
+                last_pos = pos;
+            }
+            self.rule_meta[idx].source_order = next_order;
+            next_order = next_order.wrapping_add(1);
+        }
+        self.sheets[slot as usize].rule_orders = new_orders;
+        self.source_order = self.source_order.max(next_order);
+        true
+    }
+
+    pub fn delete_rule(&mut self, slot: u16, position: usize) -> bool {
+        let Some(sheet) = self.sheets.get(slot as usize) else {
+            return false;
+        };
+        if !sheet.active || position >= sheet.rule_orders.len() {
+            return false;
+        }
+        let base = sheet.rule_orders[position];
+        let next = sheet
+            .rule_orders
+            .get(position + 1)
+            .copied()
+            .unwrap_or(u32::MAX);
+        let mut start = 0u32;
+        let mut hit_runs = Vec::new();
+        let mut layered = false;
+        for (run_idx, run) in self.runs.iter().enumerate() {
+            let end = run.end[compact::RULES];
+            if run.slot == slot && !run.removed {
+                let mut hit = false;
+                for idx in start..end {
+                    let meta = &self.rule_meta[idx as usize];
+                    let order = meta.source_order;
+                    if order >= base && order < next {
+                        hit = true;
+                        layered |= meta.layer != NO_LAYER;
+                    }
+                }
+                if hit {
+                    hit_runs.push(run_idx);
+                }
+            }
+            start = end;
+        }
+        if hit_runs.is_empty() || layered {
+            return false;
+        }
+        for idx in hit_runs {
+            self.runs[idx].removed = true;
+        }
+        self.sheets[slot as usize].rule_orders.remove(position);
+        true
+    }
+
+    pub fn replace_rule(
+        &mut self,
+        slot: u16,
+        position: usize,
+        css: &str,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> bool {
+        if has_global_at_rule(css) || !self.delete_rule(slot, position) {
+            return false;
+        }
+        self.insert_rule(slot, position, css, media, limits)
+    }
+
+    pub fn replace_sheet(
+        &mut self,
+        slot: u16,
+        css: &str,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> bool {
+        let Some(sheet) = self.sheets.get(slot as usize) else {
+            return false;
+        };
+        if !sheet.active {
+            return false;
+        }
+        let (origin, owner) = (sheet.origin, sheet.owner);
+        for run in &mut self.runs {
+            if run.slot == slot && !run.removed {
+                run.removed = true;
+            }
+        }
+        self.sheets[slot as usize] = SheetState {
+            origin,
+            owner,
+            active: true,
+            ..SheetState::default()
+        };
         self.parse_into(slot, css, media, limits, None, Context::default());
         true
     }
@@ -1004,30 +1251,100 @@ impl RuleIndex {
         if u32::try_from(src.len()).is_err() {
             return;
         }
+        let decls = scan_leading_namespaces(src, limits)
+            .into_iter()
+            .map(|prelude| prelude.slice(src).to_owned())
+            .collect();
+        self.parse_with(
+            slot,
+            decls,
+            SheetInput::Text(src),
+            media,
+            limits,
+            presence,
+            ctx,
+        );
+    }
+
+    fn parse_index_into(
+        &mut self,
+        slot: u16,
+        sheet: SheetIndex,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+        presence: Option<&DocPresence>,
+        ctx: Context<'_>,
+    ) {
+        let SheetIndex {
+            chunks,
+            namespaces,
+            len,
+        } = sheet;
+        if u32::try_from(len).is_err() {
+            return;
+        }
+        self.parse_with(
+            slot,
+            namespaces,
+            SheetInput::Staged(chunks, len),
+            media,
+            limits,
+            presence,
+            ctx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_with(
+        &mut self,
+        slot: u16,
+        decls: Vec<String>,
+        input: SheetInput<'_>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+        presence: Option<&DocPresence>,
+        ctx: Context<'_>,
+    ) {
         self.limits = *limits;
         let mut namespaces = NamespaceMap::default();
         let (origin, owner) = {
             let Some(sheet) = self.sheets.get_mut(slot as usize) else {
                 return;
             };
-            for prelude in scan_leading_namespaces(src, limits) {
-                sheet.namespace_decls.push(prelude.slice(src).to_owned());
-            }
+            sheet.namespace_decls.extend(decls);
             for decl in &sheet.namespace_decls {
                 namespaces.declare(decl);
             }
             (sheet.origin, sheet.owner)
         };
         let mut builder = Builder::new_for(self, media, limits, presence, namespaces, slot, ctx);
-        builder.add_sheet(src, owner, origin);
+        match input {
+            SheetInput::Text(src) => builder.add_sheet(src, owner, origin),
+            SheetInput::Staged(chunks, len) => {
+                builder.add_sheet_index(chunks, owner, origin, len);
+            }
+        }
         builder.end_parse();
-        self.end_run(slot);
+    }
+
+    fn compact_ancestor_masks(&mut self) {
+        let old = std::mem::take(&mut self.ancestor_masks);
+        for filter in &mut self.rule_filters {
+            let index = filter.mask_index as usize;
+            if filter.flags & RuleFilter::ANCESTOR != 0 {
+                filter.mask_index = self.ancestor_masks.len() as u32;
+                let mask = old.get(index).copied().unwrap_or([0, 0]);
+                self.ancestor_masks.push(mask);
+            }
+        }
     }
 
     fn publish_with(&mut self, presence: Option<&DocPresence>) {
         self.assign_sheet_ranks();
-        if !self.removed_slots.is_empty() {
+        let any_removed_runs = self.runs.iter().any(|run| run.removed);
+        if !self.removed_slots.is_empty() || any_removed_runs {
             self.compact_removed();
+            self.compact_ancestor_masks();
         }
         self.rebuild_layers();
         self.rebuild_properties();
@@ -1116,7 +1433,7 @@ impl RuleIndex {
             ($($field:ident),* $(,)?) => { $(self.$field = Default::default();)* };
         }
         reset!(normal, pseudo_buckets, scope_buckets);
-        reset!(feature_set, state_scopes, referenced_attrs, atom_flags);
+        reset!(feature_set, referenced_attrs, atom_flags);
         reset!(atom_flag_mask, attr_predicates, attr_tests);
         reset!(attr_key_hashed, structural_tags, structural_classes);
         reset!(structural_ancestor_masks, structural_sibling_masks);
@@ -1394,11 +1711,15 @@ impl RuleIndex {
         for scope in &self.scopes {
             if let ScopeRoot::Selectors(root) = &scope.root {
                 collect_broad_list(&mut set, root, broad_scope());
+                set.collect_selectors(root.selectors.iter());
             }
             if let Some(limit) = &scope.limit {
                 collect_broad_list(&mut set, limit, broad_scope());
+                set.collect_selectors(limit.selectors.iter());
             }
         }
+        set.has_empty = self.has_empty_rules;
+        set.has_dir = self.has_dir_rules;
         let lang = InvalidationScope {
             self_dirty: true,
             descendants: true,
@@ -1428,7 +1749,6 @@ impl RuleIndex {
 
     pub fn release_invalidation(&mut self) {
         self.feature_set = OnceCell::from(RuleFeatureSet::default());
-        self.state_scopes = OnceCell::new();
     }
 
     /// Invalidation scope for a change of the `states` bits, collected lazily.
@@ -1439,39 +1759,7 @@ impl RuleIndex {
         if !self.feature_set_enabled {
             return state_full_scope();
         }
-        let scopes = self
-            .state_scopes
-            .get_or_init(|| self.collect_state_scopes());
-        let mut out = InvalidationScope::default();
-        let mut bits = states.0;
-        while bits != 0 {
-            let low = bits & bits.wrapping_neg();
-            if let Some(&scope) = scopes.get(&ElementState(low)) {
-                out.merge(scope);
-            }
-            bits &= bits - 1;
-        }
-        out
-    }
-
-    fn collect_state_scopes(&self) -> FxHashMap<ElementState, InvalidationScope> {
-        let mut map = FxHashMap::default();
-        for rule in &self.rules {
-            collect_state_ops(&rule.selector.ops, StateRelation::SelfNode, None, &mut map);
-        }
-        for scope in &self.scopes {
-            if let ScopeRoot::Selectors(list) = &scope.root {
-                for selector in &list.selectors {
-                    collect_state_ops(&selector.ops, StateRelation::SelfNode, None, &mut map);
-                }
-            }
-            if let Some(limit) = &scope.limit {
-                for selector in &limit.selectors {
-                    collect_state_ops(&selector.ops, StateRelation::SelfNode, None, &mut map);
-                }
-            }
-        }
-        map
+        self.feature_set().state_scope(states)
     }
 
     pub fn compile_lazy_decls(
@@ -1486,7 +1774,7 @@ impl RuleIndex {
         let Some(slice) = self.lazy_decl_arena.get(start as usize..end as usize) else {
             return;
         };
-        let mut tokens = self.decl_tokens.borrow_mut();
+        let mut tokens = self.decl_scratch.borrow_mut();
         parse_decl_block(
             slice,
             limits,
@@ -1499,13 +1787,6 @@ impl RuleIndex {
     }
 }
 
-fn document_scope() -> InvalidationScope {
-    InvalidationScope {
-        document: true,
-        ..InvalidationScope::default()
-    }
-}
-
 const fn state_full_scope() -> InvalidationScope {
     InvalidationScope {
         self_dirty: true,
@@ -1514,114 +1795,6 @@ const fn state_full_scope() -> InvalidationScope {
         siblings: true,
         parent_children: true,
         document: true,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum StateRelation {
-    SelfNode,
-    Descendant,
-    NextSibling(u16),
-    Siblings,
-}
-
-impl StateRelation {
-    fn from_combinator(self, comb: Combinator) -> Self {
-        match comb {
-            Combinator::Descendant | Combinator::Child => Self::Descendant,
-            Combinator::SubsequentSibling => Self::Siblings,
-            Combinator::NextSibling => match self {
-                Self::NextSibling(count) => count
-                    .checked_add(1)
-                    .map_or(Self::Siblings, Self::NextSibling),
-                Self::Siblings => Self::Siblings,
-                Self::SelfNode | Self::Descendant => Self::NextSibling(1),
-            },
-        }
-    }
-
-    fn scope(self) -> InvalidationScope {
-        match self {
-            Self::SelfNode => InvalidationScope {
-                self_dirty: true,
-                ..InvalidationScope::default()
-            },
-            Self::Descendant => InvalidationScope {
-                descendants: true,
-                ..InvalidationScope::default()
-            },
-            Self::NextSibling(count) => InvalidationScope {
-                next_siblings: count,
-                ..InvalidationScope::default()
-            },
-            Self::Siblings => InvalidationScope {
-                siblings: true,
-                ..InvalidationScope::default()
-            },
-        }
-    }
-}
-
-fn record_state_scope(
-    map: &mut FxHashMap<ElementState, InvalidationScope>,
-    state: ElementState,
-    scope: InvalidationScope,
-) {
-    let mut bits = state.0;
-    while bits != 0 {
-        let low = bits & bits.wrapping_neg();
-        map.entry(ElementState(low)).or_default().merge(scope);
-        bits &= bits - 1;
-    }
-}
-
-fn collect_state_list(
-    list: &[CompiledSelector],
-    relation: StateRelation,
-    forced: Option<InvalidationScope>,
-    map: &mut FxHashMap<ElementState, InvalidationScope>,
-) {
-    for selector in list {
-        collect_state_ops(&selector.ops, relation, forced, map);
-    }
-}
-
-fn collect_state_ops(
-    ops: &[SelectorOp],
-    mut relation: StateRelation,
-    forced: Option<InvalidationScope>,
-    map: &mut FxHashMap<ElementState, InvalidationScope>,
-) {
-    for op in ops {
-        let scope = forced.unwrap_or_else(|| relation.scope());
-        match op {
-            SelectorOp::Combinator(comb) => relation = relation.from_combinator(*comb),
-            SelectorOp::Pseudo(PseudoClass::State(state)) => record_state_scope(map, *state, scope),
-            SelectorOp::Pseudo(PseudoClass::AnyLink) => {
-                record_state_scope(map, ElementState::LINK.union(ElementState::VISITED), scope)
-            }
-            SelectorOp::Is(list) => collect_state_list(list, relation, forced, map),
-            SelectorOp::Not(list) => collect_state_list(list, relation, forced, map),
-            SelectorOp::Has(list) => {
-                collect_state_list(list, StateRelation::SelfNode, Some(document_scope()), map)
-            }
-            SelectorOp::Pseudo(PseudoClass::Host(Some(list))) => {
-                collect_state_list(list.as_slice(), relation, forced, map)
-            }
-            SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                collect_state_list(list.as_slice(), relation, forced, map)
-            }
-            SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
-                if let Some(of) = &nth.of {
-                    let scope = InvalidationScope {
-                        parent_children: true,
-                        ..InvalidationScope::default()
-                    };
-                    collect_state_list(of.as_slice(), relation, Some(scope), map);
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -1702,7 +1875,7 @@ fn collect_nested_broad_features(set: &mut RuleFeatureSet, ops: &[SelectorOp]) {
         // Only the lists that widen invalidation wholesale; Is and Not are visited instead.
         let (mut broad, mut nth) = (false, false);
         visit_op_dependencies(op, &mut |dependency| match dependency {
-            Dependency::Descendants | Dependency::ShadowHost => broad = true,
+            Dependency::ShadowHost => broad = true,
             Dependency::SiblingPosition => nth = true,
             _ => {}
         });
@@ -1724,8 +1897,8 @@ fn collect_nested_broad_features(set: &mut RuleFeatureSet, ops: &[SelectorOp]) {
 
 const IMPORTANT: &str = "important";
 /// Token scratch kept between compiles; one giant rule must not pin a big buffer.
-const MAX_RETAINED_TOKENS: usize = 512;
-const SHRUNK_RETAINED_TOKENS: usize = 256;
+const MAX_RETAINED_DECLS: usize = 512;
+const SHRUNK_RETAINED_DECLS: usize = 256;
 // Declaration byte classes: 0 ordinary, 1 slow-parser fallback, 2 ';', 3 ':'.
 const DECL_FALLBACK_BYTES: [u8; 256] = {
     let mut table = [0u8; 256];
@@ -1749,7 +1922,7 @@ const DECL_FALLBACK_BYTES: [u8; 256] = {
 fn parse_declarations_fast(
     decl_text: &str,
     limits: &StyleLimits,
-    tokens: &mut Vec<Token>,
+    decls: &mut Vec<RawDecl>,
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
@@ -1762,8 +1935,8 @@ fn parse_declarations_fast(
         scan_declarations_fast(decl_text, limits, scratch, out, custom, ctx);
         return;
     }
-    let parsed = crate::syntax::parser::parse_declaration_list_into(decl_text, limits, tokens);
-    for decl in &parsed {
+    crate::syntax::parser::parse_declaration_list_into(decl_text, limits, decls);
+    for decl in decls.iter() {
         let name = decl.name_span.slice(decl_text);
         let value = decl.value_span.slice(decl_text);
         expand_raw_decl_into(
@@ -1783,7 +1956,7 @@ fn parse_declarations_fast(
 fn parse_decl_block(
     decl_text: &str,
     limits: &StyleLimits,
-    tokens: &mut Vec<Token>,
+    tokens: &mut Vec<RawDecl>,
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
@@ -1791,8 +1964,8 @@ fn parse_decl_block(
 ) {
     parse_declarations_fast(decl_text, limits, tokens, scratch, out, custom, ctx);
     tokens.clear();
-    if tokens.capacity() > MAX_RETAINED_TOKENS {
-        tokens.shrink_to(SHRUNK_RETAINED_TOKENS);
+    if tokens.capacity() > MAX_RETAINED_DECLS {
+        tokens.shrink_to(SHRUNK_RETAINED_DECLS);
     }
 }
 
@@ -2488,6 +2661,7 @@ pub(crate) struct SheetState {
     decl_attr_names: Vec<String>,
     has_sibling_func: bool,
     active: bool,
+    rule_orders: Vec<u32>,
 }
 
 enum ParsedScopeList {
@@ -2567,14 +2741,12 @@ struct Builder<'a, 'c> {
     sel_scratch: String,
     sel_flat: String,
     selector_scratch: Vec<CompiledSelector>,
-    decl_tokens: Vec<Token>,
+    decl_scratch: Vec<RawDecl>,
     namespaces: NamespaceMap,
     /// Direct-mapped cache of shared declaration blocks; dropped when the builder ends.
-    raw_decl_dedup: Vec<(u64, u32, u32)>,
-    /// Whether the block last passed to `push_raw_decl` calls attr().
-    raw_reads_attr: bool,
-    /// Whether the block last passed to `push_raw_decl` calls var(), env() or attr().
-    raw_may_call: bool,
+    raw_decl_dedup: Vec<(u64, u32, u32, u8)>,
+    /// `push_raw_decl` scan bits: 1 attr(), 2 var()/env()/attr(), 4 parent-dependent.
+    raw_flags: u8,
     sheet_slot: u16,
     ctx: Context<'c>,
 }
@@ -2612,11 +2784,10 @@ impl<'a, 'c> Builder<'a, 'c> {
             sel_scratch: String::new(),
             sel_flat: String::new(),
             selector_scratch: Vec::new(),
-            decl_tokens: Vec::new(),
+            decl_scratch: Vec::new(),
             namespaces,
             raw_decl_dedup: Vec::new(),
-            raw_reads_attr: false,
-            raw_may_call: false,
+            raw_flags: 0,
             sheet_slot,
             ctx,
         }
@@ -2640,8 +2811,10 @@ impl<'a, 'c> Builder<'a, 'c> {
     }
 }
 
-/// Fixed slot count of `Builder::raw_decl_dedup`; 64 KB peak, allocated on first use.
+/// Fixed slot count of `Builder::raw_decl_dedup`; 96 KB peak, allocated on first use.
 const RAW_DECL_DEDUP_SLOTS: usize = 4096;
+
+type DeclScan = (bool, bool, bool);
 
 #[derive(Clone, Copy)]
 struct BucketLink {
@@ -2755,6 +2928,65 @@ impl BucketBuilder {
     }
 }
 
+/// A sheet source for `RuleIndex::parse_with`: raw text or scanned chunks.
+enum SheetInput<'a> {
+    Text(&'a str),
+    Staged(Vec<StagedChunk>, usize),
+}
+
+/// Applies the at-rule prefilter with the media query verdict cache.
+fn keep_at_with_media(
+    name: &str,
+    prelude: &str,
+    depth: u16,
+    media: &dyn MediaEnv,
+    limits: &StyleLimits,
+    media_cache: &mut TextMap<String, (u16, bool)>,
+) -> bool {
+    let here = limits.reduced_by(depth);
+    if !trim_css(name)
+        .trim_start_matches('@')
+        .eq_ignore_ascii_case("media")
+    {
+        return keep_at_rule(name, prelude, media, &here);
+    }
+    let key = trim_css(prelude);
+    match media_cache.get(key) {
+        Some(&(cached_depth, verdict)) if cached_depth == depth => return verdict,
+        _ => {}
+    }
+    let verdict = keep_at_rule(name, prelude, media, &here);
+    media_cache.insert(key.to_owned(), (depth, verdict));
+    verdict
+}
+
+/// Drops staged at-rules that the media prefilter rejects, at every nesting depth.
+fn keep_staged_rules(
+    rules: Vec<FastRule>,
+    src: &str,
+    depth: u16,
+    keep_at: &mut dyn FnMut(&str, &str, u16) -> bool,
+) -> Vec<FastRule> {
+    let mut out = Vec::with_capacity(rules.len());
+    for mut rule in rules {
+        if let FastRule::At {
+            name,
+            prelude,
+            block: Some(_),
+            nested,
+        } = &mut rule
+        {
+            if !keep_at(name.slice(src), prelude.slice(src), depth) {
+                continue;
+            }
+            let inner = std::mem::take(nested).into_vec();
+            *nested = keep_staged_rules(inner, src, depth + 1, keep_at).into_boxed_slice();
+        }
+        out.push(rule);
+    }
+    out
+}
+
 /// At-rule prefilter for the fast stylesheet scanner.
 #[inline(never)]
 fn keep_at_rule(name: &str, prelude: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> bool {
@@ -2849,7 +3081,7 @@ impl Builder<'_, '_> {
                 parse_decl_block(
                     text,
                     limits,
-                    &mut self.decl_tokens,
+                    &mut self.decl_scratch,
                     scratch,
                     out,
                     &mut custom,
@@ -2880,21 +3112,7 @@ impl Builder<'_, '_> {
         let limits = self.limits;
         let mut media_cache: TextMap<String, (u16, bool)> = TextMap::default();
         let mut keep_at = |name: &str, prelude: &str, depth: u16| {
-            let here = limits.reduced_by(depth);
-            if !trim_css(name)
-                .trim_start_matches('@')
-                .eq_ignore_ascii_case("media")
-            {
-                return keep_at_rule(name, prelude, media, &here);
-            }
-            let key = trim_css(prelude);
-            match media_cache.get(key) {
-                Some(&(cached_depth, verdict)) if cached_depth == depth => return verdict,
-                _ => {}
-            }
-            let verdict = keep_at_rule(name, prelude, media, &here);
-            media_cache.insert(key.to_owned(), (depth, verdict));
-            verdict
+            keep_at_with_media(name, prelude, depth, media, limits, &mut media_cache)
         };
         self.reserve_sheet(src.len());
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
@@ -2907,15 +3125,49 @@ impl Builder<'_, '_> {
         };
         if let Some(rules) = cached {
             for rule in rules {
-                self.add_fast_rule_checked(rule, src, &ctx, 0);
+                self.add_top_level_rule(rule, src, &ctx);
             }
         } else {
             scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
-                self.add_fast_rule_checked(&rule, src, &ctx, 0);
+                self.add_top_level_rule(&rule, src, &ctx);
             });
         }
     }
 
+    fn add_sheet_index(
+        &mut self,
+        chunks: Vec<StagedChunk>,
+        owner: Option<NodeId>,
+        origin: Origin,
+        src_len: usize,
+    ) {
+        let media = self.media;
+        let limits = self.limits;
+        let mut media_cache: TextMap<String, (u16, bool)> = TextMap::default();
+        let mut keep_at = |name: &str, prelude: &str, depth: u16| {
+            keep_at_with_media(name, prelude, depth, media, limits, &mut media_cache)
+        };
+        self.reserve_sheet(src_len);
+        let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
+        for chunk in chunks {
+            let rules = keep_staged_rules(chunk.rules, &chunk.text, 0, &mut keep_at);
+            for rule in &rules {
+                self.add_top_level_rule(rule, &chunk.text, &ctx);
+            }
+        }
+    }
+
+    fn add_top_level_rule(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>) {
+        let base = self.source_order;
+        let before = self.index.rules.len();
+        self.add_fast_rule_checked(rule, src, ctx, 0);
+        self.index.end_run(self.sheet_slot);
+        if self.index.rules.len() > before {
+            if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
+                sheet.rule_orders.push(base);
+            }
+        }
+    }
     /// Reserves per-sheet index storage up front, capped to avoid over-allocation.
     fn reserve_sheet(&mut self, src_len: usize) {
         if src_len < 16 {
@@ -3469,15 +3721,15 @@ impl Builder<'_, '_> {
         let mut hash = FNV_START;
         fold_bytes(&mut hash, decl_text.as_bytes());
         if self.raw_decl_dedup.is_empty() {
-            self.raw_decl_dedup.resize(RAW_DECL_DEDUP_SLOTS, (0, 0, 0));
+            self.raw_decl_dedup
+                .resize(RAW_DECL_DEDUP_SLOTS, (0, 0, 0, 0));
         }
         let slot = (hash as usize) & (RAW_DECL_DEDUP_SLOTS - 1);
-        if let Some(&(cached_hash, start, end)) = self.raw_decl_dedup.get(slot) {
+        if let Some(&(cached_hash, start, end, bits)) = self.raw_decl_dedup.get(slot) {
             let existing = self.index.lazy_decl_arena.get(start as usize..end as usize);
             if cached_hash == hash && existing == Some(decl_text) {
-                // First insert already scanned this text and recorded its attr() names.
-                self.raw_reads_attr = crate::values::attr::contains_call(decl_text);
-                self.raw_may_call = crate::values::var::contains_call(decl_text);
+                // First insert already scanned this text and recorded its flags.
+                self.raw_flags = bits;
                 return Some((0, start, end));
             }
         }
@@ -3486,12 +3738,13 @@ impl Builder<'_, '_> {
         let len = u32::try_from(decl_text.len()).ok()?;
         let end = start.checked_add(len)?;
         buf.push_str(decl_text);
-        if let Some(entry) = self.raw_decl_dedup.get_mut(slot) {
-            *entry = (hash, start, end);
-        }
         let funcs = scan_decl_funcs(decl_text);
-        self.raw_reads_attr = funcs.attr;
-        self.raw_may_call = funcs.subst;
+        let parent = self.block_is_parent_dependent(decl_text, funcs.subst);
+        let bits = u8::from(funcs.attr) | (u8::from(funcs.subst) << 1) | (u8::from(parent) << 2);
+        if let Some(entry) = self.raw_decl_dedup.get_mut(slot) {
+            *entry = (hash, start, end, bits);
+        }
+        self.raw_flags = bits;
         if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
             sheet.has_sibling_func |= funcs.sibling || funcs.random;
             if funcs.attr {
@@ -3499,6 +3752,30 @@ impl Builder<'_, '_> {
             }
         }
         Some((0, start, end))
+    }
+
+    fn block_is_parent_dependent(&mut self, text: &str, may_call: bool) -> bool {
+        let bytes = text.as_bytes();
+        let inherit = contains_substitution(text)
+            || bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"inherit"));
+        if !inherit {
+            return false;
+        }
+        let (mut names, mut arena, mut out) = (Vec::new(), String::new(), Vec::new());
+        let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
+        custom.may_call = may_call;
+        parse_decl_block(
+            text,
+            self.limits,
+            &mut self.decl_scratch,
+            &mut self.scratch_shorthand,
+            &mut out,
+            &mut custom,
+            Context::default(),
+        );
+        #[cfg(test)]
+        INHERIT_SCAN_DECLS.with(|count| count.set(count.get() + out.len()));
+        decls_parent_dependent(&out, &arena)
     }
 
     #[cold]
@@ -3810,7 +4087,7 @@ impl Builder<'_, '_> {
         let mut list = std::mem::take(&mut self.selector_scratch);
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
-        let (reads_attr, may_call) = self.note_decl_attrs(range, raw);
+        let (reads_attr, may_call, parent_dependent) = self.note_decl_attrs(range, raw);
         let sheet_slot = self.sheet_slot;
         for selector in list.drain(..) {
             #[cfg(test)]
@@ -3833,9 +4110,12 @@ impl Builder<'_, '_> {
             if may_call {
                 meta.mark_may_call();
             }
-            self.index
-                .rule_filters
-                .push(RuleFilter::new(ancestor_mask, requires_state, &meta));
+            if parent_dependent {
+                meta.flags |= RuleMeta::PARENT_DEPENDENT;
+            }
+            let masks = &mut self.index.ancestor_masks;
+            let filter = RuleFilter::new(ancestor_mask, requires_state, &meta, masks);
+            self.index.rule_filters.push(filter);
             self.index.rules.push(rule);
             self.index.rule_meta.push(meta);
         }
@@ -3843,31 +4123,33 @@ impl Builder<'_, '_> {
     }
 
     /// Records attr() names and call flags for a rule's declarations.
-    fn note_decl_attrs(&mut self, range: (u32, u32), raw: Option<(u16, u32, u32)>) -> (bool, bool) {
+    fn note_decl_attrs(&mut self, range: (u32, u32), raw: Option<(u16, u32, u32)>) -> DeclScan {
         if raw.is_some() {
-            return (self.raw_reads_attr, self.raw_may_call);
+            let flags = self.raw_flags;
+            return (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
         }
         let lo = range.0 as usize;
         let hi = lo.saturating_add(range.1 as usize);
         let mut calls = false;
         let mut may_call = false;
+        let mut parent_dependent = false;
         let mut names = Vec::new();
         for decl in self.index.decls.get(lo..hi).unwrap_or(&[]) {
+            let value = decl.value.get(&self.index.decl_arena).unwrap_or("");
+            parent_dependent |= decl_is_parent_dependent(decl.property, decl.compiled, value);
             if !matches!(decl.compiled, CompiledValue::Raw) {
                 continue;
             }
             may_call = true;
-            if let Some(value) = decl.value.get(&self.index.decl_arena) {
-                if crate::values::attr::contains_call(value) {
-                    calls = true;
-                    crate::values::attr::append_names(value, &mut names);
-                }
+            if crate::values::attr::contains_call(value) {
+                calls = true;
+                crate::values::attr::append_names(value, &mut names);
             }
         }
         if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
             sheet.decl_attr_names.extend(names);
         }
-        (calls, may_call)
+        (calls, may_call, parent_dependent)
     }
 
     fn bucket_indexed(&mut self, idx: u32, rules: &Chunked<IndexedRule>, metas: &[RuleMeta]) {
@@ -3877,18 +4159,18 @@ impl Builder<'_, '_> {
         let Some(filter) = self.index.rule_filters.get(idx as usize).copied() else {
             return;
         };
-        self.index.has_has_rules |= rule.selector.flags.uses_has;
+        self.index.has_has_rules |= rule.selector.flags.contains(Flags::USES_HAS);
         self.index.has_scope_rules |= meta.scope_id().is_some();
         self.index.has_container_rules |= meta.container_query_id().is_some();
+        let ancestor_mask = filter.ancestor_mask(&self.index.ancestor_masks);
         self.index.track_ancestor_filter |=
-            filter.ancestor_mask != [0, 0] || rule.selector.flags.has_branch_masks;
+            ancestor_mask != [0, 0] || rule.selector.flags.contains(Flags::HAS_BRANCH_MASKS);
         self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
         let mut seen = FxHashSet::default();
         self.record_ancestor_keys(&rule.selector.ops, false, &mut seen);
         self.classify_attr_sharing(&rule.selector.ops);
         let pseudo_slot = pseudo_slot_for(rule.selector.pseudo_element);
-        let ancestor_mask = filter.ancestor_mask;
         let root_only = is_root_or_host_only(&rule.selector);
         if pseudo_slot.is_some() || root_only || is_unconditional_universal(rule, meta, &filter) {
             self.bucket_special(idx, rule, meta, pseudo_slot, filter, root_only);
@@ -3906,7 +4188,7 @@ impl Builder<'_, '_> {
     #[inline(never)]
     fn record_referenced_names(&mut self, selector: &CompiledSelector) {
         let Self { index, atoms, .. } = self;
-        if selector.flags.has_attrs {
+        if selector.flags.contains(Flags::HAS_ATTRS) {
             selector.for_each_attr_name(&mut |attr| {
                 with_ascii_lower(attr, |lower| {
                     if !index.referenced_attrs.contains(lower) {
@@ -3944,7 +4226,7 @@ impl Builder<'_, '_> {
             }
         }
         let presence = self.presence;
-        let ancestor_mask = filter.ancestor_mask;
+        let ancestor_mask = filter.ancestor_mask(&self.index.ancestor_masks);
         let unconditional_universal = is_unconditional_universal(rule, meta, &filter);
         let Self {
             atoms,
@@ -4380,11 +4662,14 @@ impl Builder<'_, '_> {
                 ScopeRoot::Selectors(list) => &list.selectors,
                 ScopeRoot::Node(_) => &[],
             };
-            let has_has = root_selectors.iter().any(|s| s.flags.uses_has)
-                || scope
-                    .limit
-                    .as_ref()
-                    .is_some_and(|l| l.selectors.iter().any(|s| s.flags.uses_has));
+            let has_has = root_selectors
+                .iter()
+                .any(|s| s.flags.contains(Flags::USES_HAS))
+                || scope.limit.as_ref().is_some_and(|l| {
+                    l.selectors
+                        .iter()
+                        .any(|s| s.flags.contains(Flags::USES_HAS))
+                });
             self.index.has_has_rules |= has_has;
             let limits = scope.limit.iter().flat_map(|l| &l.selectors);
             for selector in root_selectors.iter().chain(limits) {
@@ -4412,9 +4697,6 @@ impl Builder<'_, '_> {
             layer_index,
             layer_roots,
             source_order,
-            limits,
-            mut decl_tokens,
-            mut scratch_shorthand,
             raw_decl_dedup,
             ..
         } = self;
@@ -4485,8 +4767,11 @@ impl Builder<'_, '_> {
         index.track_ancestor_filter = track_ancestor_filter;
         index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
-        index.has_non_inherited_inherit_keyword =
-            scan_non_inherited_inherit(index, limits, &mut decl_tokens, &mut scratch_shorthand);
+        let parent = RuleMeta::PARENT_DEPENDENT;
+        index.has_non_inherited_inherit_keyword = index
+            .rule_meta
+            .iter()
+            .any(|meta| meta.origin != Origin::UserAgent && meta.flags & parent != 0);
         for name in &mut index.decl_attr_names {
             name.make_ascii_lowercase();
         }
@@ -4501,72 +4786,6 @@ impl Builder<'_, '_> {
 #[cfg(test)]
 thread_local! {
     static INHERIT_SCAN_DECLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn scan_non_inherited_inherit(
-    index: &RuleIndex,
-    limits: &StyleLimits,
-    tokens: &mut Vec<Token>,
-    scratch: &mut Vec<ExpandedDecl>,
-) -> bool {
-    // The rules of one selector list are adjacent and share a declaration range, so
-    // comparing with the previous rule checks each block once.
-    let mut last_raw = None;
-    let mut last_eager = None;
-    for meta in &index.rule_meta {
-        if meta.origin == Origin::UserAgent {
-            continue;
-        }
-        if let Some((_, start, end)) = meta.raw_decl() {
-            if last_raw.replace((start, end)) == Some((start, end)) {
-                continue;
-            }
-            let Some(text) = index.lazy_decl_arena.get(start as usize..end as usize) else {
-                continue;
-            };
-            if !contains_substitution(text)
-                && !text
-                    .as_bytes()
-                    .windows(7)
-                    .any(|window| window.eq_ignore_ascii_case(b"inherit"))
-            {
-                continue;
-            }
-            let mut names = Vec::new();
-            let mut arena = String::new();
-            let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
-            custom.may_call = meta.may_call();
-            let mut out = Vec::new();
-            parse_decl_block(
-                text,
-                limits,
-                tokens,
-                scratch,
-                &mut out,
-                &mut custom,
-                Context::default(),
-            );
-            #[cfg(test)]
-            INHERIT_SCAN_DECLS.with(|count| count.set(count.get() + out.len()));
-            if decls_parent_dependent(&out, &arena) {
-                return true;
-            }
-            continue;
-        }
-        let range = (meta.decl_start, meta.decl_len);
-        if last_eager.replace(range) == Some(range) {
-            continue;
-        }
-        let start = meta.decl_start as usize;
-        let end = start.saturating_add(meta.decl_len as usize);
-        let Some(decls) = index.decls.get(start..end) else {
-            continue;
-        };
-        if decls_parent_dependent(decls, &index.decl_arena) {
-            return true;
-        }
-    }
-    false
 }
 
 fn decls_parent_dependent(decls: &[IndexedDecl], arena: &str) -> bool {
@@ -5345,6 +5564,26 @@ fn scan_child_parts(
         len += text.len();
     }
     (len, has_amp)
+}
+
+fn has_global_at_rule(css: &str) -> bool {
+    let mut rest = css;
+    while let Some(at) = rest.find('@') {
+        let tail = &rest[at + 1..];
+        let len = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            .count();
+        let name = &tail[..len];
+        let allowed = ["media", "supports", "container", "scope"]
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed));
+        if !allowed {
+            return true;
+        }
+        rest = &tail[len..];
+    }
+    false
 }
 
 fn split_commas(s: &str) -> Vec<&str> {

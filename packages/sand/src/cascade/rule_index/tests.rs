@@ -1112,6 +1112,66 @@ fn shared_raw_blocks_are_inherit_scanned_once() {
 }
 
 #[test]
+fn inherit_keyword_flag_tracks_sheet_and_rule_edits() {
+    let (media, limits) = (DefaultMediaEnv::default(), StyleLimits::default());
+    let flag = |sheets: &[&str]| {
+        build_rule_index("", sheets, &media, &limits).has_non_inherited_inherit_keyword
+    };
+    let inherited = ".b { color: inherit }";
+    let plain = ".c { background-color: red }";
+    let cases = [
+        (".a { background-color: inherit }", true),
+        (".a { background-color: INHERIT }", true),
+        (".a { margin: inherit }", true),
+        (".a { background-color: var(--x, red) }", true),
+        (".a { background-color: env(x) }", true),
+        (".a { background-color: attr(data-x) }", true),
+        (
+            ".a::before { content: \"x\"; background-color: inherit }",
+            true,
+        ),
+        (".a { color: inherit }", false),
+        (".a { background-color: red }", false),
+    ];
+    for (css, expected) in cases {
+        let same = |index: &RuleIndex, want: bool, label: &str| {
+            assert_eq!(
+                index.has_non_inherited_inherit_keyword, want,
+                "{label} {css}"
+            );
+        };
+        assert_eq!(flag(&[css]), expected, "fresh {css}");
+        let mut index = RuleIndex::default();
+        let slot = index
+            .append_sheet(inherited, Origin::Author, None, &media, &limits)
+            .unwrap();
+        index.publish();
+        same(&index, false, "start");
+        assert!(index.insert_rule(slot, 0, css, &media, &limits), "{css}");
+        index.publish();
+        same(&index, expected, "insert");
+        assert_eq!(flag(&[css, inherited]), expected, "{css}");
+        assert!(index.delete_rule(slot, 0), "{css}");
+        index.publish();
+        same(&index, false, "delete");
+        assert!(index.replace_sheet(slot, css, &media, &limits), "{css}");
+        index.publish();
+        same(&index, expected, "replace");
+        let other = index
+            .append_sheet(plain, Origin::Author, None, &media, &limits)
+            .unwrap();
+        index.publish();
+        same(&index, expected, "append");
+        assert!(index.remove_sheet(slot), "{css}");
+        index.publish();
+        same(&index, false, "remove");
+        assert!(index.replace_rule(other, 0, css, &media, &limits), "{css}");
+        index.publish();
+        same(&index, expected, "rule");
+    }
+}
+
+#[test]
 fn scope_prelude_respects_dead_selectors_and_consumed_depth() {
     let limits = StyleLimits {
         max_nesting_depth: 8,

@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::hash::BuildHasher;
+use std::sync::Arc;
 
 use cssparser::{Delimiter, ParseError, Parser, SourceLocation, Token};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -84,6 +85,7 @@ impl RuleTexts {
 /// the same text in the same order are the same objects as before.
 pub(crate) struct RuleChange {
     index: usize,
+    css: Arc<str>,
     texts: RuleTexts,
     rules: Vec<CssRule>,
     added: Vec<CssRule>,
@@ -362,6 +364,7 @@ impl Document {
         let (hashes, rules) = valid.filter_map(|(hash, rule)| Some((hash, rule?))).unzip();
         Some(RuleChange {
             index,
+            css: Arc::from(source.css.as_ref()),
             texts: RuleTexts(hashes),
             rules,
             added,
@@ -412,6 +415,7 @@ impl Document {
         let has_changed = !change.added.is_empty() || !change.removed.is_empty();
         let entry = &mut self.author_stylesheets[change.index];
         entry.rule_texts = Some(KnownRules::Hashed(change.texts));
+        entry.css = change.css;
         let sheet = DocumentStyleSheet(entry.sheet.clone());
         if !has_changed {
             return;

@@ -453,10 +453,10 @@ fn corner_shaped_edge_wedge(
     let (x0, y0) = (f64::from(bounds.x), f64::from(bounds.y));
     let (x1, y1) = (x0 + f64::from(bounds.width), y0 + f64::from(bounds.height));
     let (wt, wr, wb, wl) = (
-        f64::from(non_negative(widths[0])),
-        f64::from(non_negative(widths[1])),
-        f64::from(non_negative(widths[2])),
-        f64::from(non_negative(widths[3])),
+        non_negative(widths[0]),
+        non_negative(widths[1]),
+        non_negative(widths[2]),
+        non_negative(widths[3]),
     );
     let inner = |outer: Point, inward: Vec2, radius: CornerRadius| {
         let reach = |r: f64, w: f64| if w != 0.0 { r / w.abs() } else { 0.0 };

@@ -25,7 +25,9 @@ impl Document {
     /// animation timeline where the last full style pass left it.
     pub fn resolve_unlocked_styles(&mut self) {
         self.prepare_style_pass();
+        self.collect_sand_marks();
         stylo_bridge::resolve_unlocked_styles(self);
+        self.styles.borrow_mut().resolve(self, 0.0);
     }
 
     fn prepare_style_pass(&mut self) {
@@ -48,6 +50,7 @@ impl Document {
     /// Run Stylo 0.25 cascade and style resolution at timeline time `now`.
     pub fn resolve_styles_at(&mut self, now: f64) {
         self.prepare_style_pass();
+        self.collect_sand_marks();
         let mut animated_nodes: Vec<(NodeId, Option<ServoArc<style::properties::ComputedValues>>)> =
             self.active_animation_nodes()
                 .into_iter()
@@ -55,6 +58,7 @@ impl Document {
                 .collect();
         let _live_value_guard = LiveInputValueGuard::enter();
         stylo_bridge::resolve_styles_at(self, now);
+        self.styles.borrow_mut().resolve(self, now);
         // Animation-only restyles skip layout damage, so sync box styles here.
         let known: FxHashSet<NodeId> = animated_nodes.iter().map(|(node, _)| *node).collect();
         for node in self.active_animation_nodes() {

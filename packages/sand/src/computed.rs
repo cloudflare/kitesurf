@@ -104,13 +104,14 @@ pub(crate) fn only_transforms(fx: &EffectsStyle) -> bool {
         && fx.clip_path.is_none()
 }
 
-/// Current value of every custom property at one chain head, indexed by name.
-/// Chain links never change, so the view is right whenever the asked id is `head`.
+/// Custom property values at one chain head, indexed by name, plus links pushed
+/// below it so a parent's view stays open while its children are styled.
 #[derive(Clone, Debug, Default)]
 struct CustomPropView {
     head: CustomPropsId,
     epoch: u32,
     slots: Vec<(u32, u32)>,
+    links: Vec<(CustomPropsId, AtomId, u32)>,
 }
 
 /// Marks an inherited-chain cache entry that holds a base to derive from, not the chain.
@@ -141,18 +142,21 @@ fn unpack_view_value(packed: u32) -> Option<AtomId> {
 
 impl CustomPropView {
     fn get_packed(&self, id: CustomPropsId, name: AtomId) -> Option<u32> {
-        if self.epoch == 0 || self.head != id {
+        if self.epoch == 0 {
             return None;
+        }
+        if self.head != id {
+            let frame = self.links.iter().rposition(|&(link, _, _)| link == id)?;
+            for &(_, link_name, packed) in self.links.get(..=frame)?.iter().rev() {
+                if link_name == name {
+                    return Some(packed);
+                }
+            }
         }
         match self.slots.get(name.as_u32() as usize) {
             Some(&(epoch, packed)) if epoch == self.epoch => Some(packed),
             _ => Some(0),
         }
-    }
-
-    /// `None` when the view is not at `id`; `Some(None)` when the property has no value there.
-    fn get(&self, id: CustomPropsId, name: AtomId) -> Option<Option<AtomId>> {
-        self.get_packed(id, name).map(unpack_view_value)
     }
 
     fn get_entry(&self, id: CustomPropsId, name: AtomId) -> Option<(Option<AtomId>, bool)> {
@@ -166,6 +170,7 @@ impl CustomPropView {
             self.slots.clear();
             self.epoch = 1;
         }
+        self.links.clear();
         self.head = head;
     }
 
@@ -195,11 +200,19 @@ impl CustomPropView {
         value: Option<AtomId>,
         taint: bool,
     ) {
-        if self.epoch == 0 || self.head != parent {
+        if self.epoch == 0 {
             return;
         }
-        *self.slot(name) = (self.epoch, pack_view_value(value, taint));
-        self.head = id;
+        let keep = if self.head == parent {
+            0
+        } else {
+            let Some(pos) = self.links.iter().rposition(|link| link.0 == parent) else {
+                return;
+            };
+            pos + 1
+        };
+        self.links.truncate(keep);
+        self.links.push((id, name, pack_view_value(value, taint)));
     }
 }
 
@@ -239,15 +252,25 @@ impl HashSlots {
         }
     }
 
-    /// Rebuild the table at cap entries, asking hash_at for each item hash.
+    /// Rebuild the table at cap entries, hashing items only when no old table exists.
     #[cold]
     #[inline(never)]
     fn rebuild(&mut self, cap: usize, count: usize, hash_at: &mut dyn FnMut(usize) -> u32) {
-        // Free the old table first so a grow holds one table, not two.
-        self.slots = Vec::new();
+        // Both tables live for a moment; slots are 8 bytes each, so this is fine.
+        let old = std::mem::take(&mut self.slots);
         let mut slots = vec![(0u32, 0u32); cap];
-        for index in 0..count {
-            Self::place(&mut slots, hash_at(index), index as u32 + 1);
+        if old.is_empty() {
+            for index in 0..count {
+                #[cfg(test)]
+                crate::test_support::bump_work(1);
+                Self::place(&mut slots, hash_at(index), index as u32 + 1);
+            }
+        } else {
+            for &(hash, stored) in &old {
+                if stored != 0 {
+                    Self::place(&mut slots, hash, stored);
+                }
+            }
         }
         self.slots = slots;
     }
@@ -263,10 +286,9 @@ impl HashSlots {
         hash_at: &mut dyn FnMut(usize) -> u32,
     ) {
         if count * 10 > self.slots.len() * 7 {
-            self.rebuild(self.slots.len() * 2, count, hash_at);
-        } else {
-            Self::place(&mut self.slots, hash, idx + 1);
+            self.rebuild(self.slots.len() * 2, count - 1, hash_at);
         }
+        Self::place(&mut self.slots, hash, idx + 1);
     }
 
     /// Stored item index plus one for hash when eq matches its item.
@@ -671,6 +693,11 @@ impl StylePool {
         self.boxes.get(id)
     }
 
+    /// Whether a value resolved for `id` used a viewport unit.
+    pub fn uses_viewport_units(&self, id: StyleId) -> bool {
+        self.get(id).uses_viewport_units()
+    }
+
     pub fn rare_layout(&self, id: RareLayoutId) -> &RareLayout {
         self.rares.get(id)
     }
@@ -959,17 +986,14 @@ impl StylePool {
         taint: bool,
     ) -> CustomPropsId {
         let value = value.as_ref();
-        let viewed = self.custom_prop_view.get(parent, name);
-        if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value))
-            && self.custom_prop_tainted(parent, name) == taint
-        {
+        let viewed = self.custom_prop_view.get_entry(parent, name);
+        if viewed.is_some_and(|(current, current_taint)| {
+            current_taint == taint && self.custom_prop_value(current) == Some(value)
+        }) {
             return parent;
         }
         let value_id = self.custom_prop_values.intern(value);
-        if viewed.is_none()
-            && self.custom_prop_atom(parent, name) == Some(value_id)
-            && self.custom_prop_tainted(parent, name) == taint
-        {
+        if viewed.is_none() && self.lookup_custom_prop(parent, name) == (Some(value_id), taint) {
             return parent;
         }
         self.push_custom_prop(parent, name, Some(value_id), taint)
@@ -989,7 +1013,9 @@ impl StylePool {
             + self.custom_prop_values.retained_bytes()
             + self.atoms.retained_bytes()
             + self.inherited_custom_cache.len() * std::mem::size_of::<u32>()
-            + self.custom_prop_view.slots.len() * std::mem::size_of::<(u32, u32)>();
+            + self.custom_prop_view.slots.len() * std::mem::size_of::<(u32, u32)>()
+            + self.custom_prop_view.links.len()
+                * std::mem::size_of::<(CustomPropsId, AtomId, u32)>();
         if let Some(cold) = &self.cold {
             bytes = bytes.saturating_add(cold.retained_bytes());
         }
@@ -1044,13 +1070,6 @@ impl StylePool {
         value: impl AsRef<str>,
         taint: bool,
     ) -> CustomPropsId {
-        let value = value.as_ref();
-        let viewed = self.custom_prop_view.get(parent, name);
-        if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value))
-            && self.custom_prop_tainted(parent, name) == taint
-        {
-            return parent;
-        }
         self.set_custom_prop_tainted(parent, name, value, taint)
     }
 
@@ -1061,16 +1080,9 @@ impl StylePool {
         name: AtomId,
         value_id: AtomId,
     ) -> CustomPropsId {
-        let viewed = self.custom_prop_view.get(parent, name);
-        if viewed.is_some_and(|current| current == Some(value_id))
-            && !self.custom_prop_tainted(parent, name)
-        {
-            return parent;
-        }
-        if viewed.is_none()
-            && self.custom_prop_atom(parent, name) == Some(value_id)
-            && !self.custom_prop_tainted(parent, name)
-        {
+        let viewed = self.custom_prop_view.get_entry(parent, name);
+        let current = viewed.unwrap_or_else(|| self.lookup_custom_prop(parent, name));
+        if current == (Some(value_id), false) {
             return parent;
         }
         self.push_custom_prop(parent, name, Some(value_id), false)

@@ -106,13 +106,13 @@ pub(crate) fn parse_text_orientation(v: &str) -> Option<TextOrientation> {
 }
 
 enum_parsers!(
-    (parse_display_keyword, DisplayMode, [None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer]);
+    (parse_display_keyword, DisplayMode, [None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, BlockMath, Math, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer]);
     (parse_position, PositionKind, [Static, Relative, Absolute, Fixed, Sticky]);
     (parse_float_physical, FloatSide, [None, Left, Right]);
     (parse_clear_physical, ClearSide, [None, Left, Right, Both]);
     (parse_box_sizing, BoxSizing, [ContentBox, BorderBox]);
     (parse_direction, Direction, [Ltr, Rtl]);
-    (parse_white_space_collapse, WhiteSpaceCollapse, [Collapse, Preserve, PreserveBreaks, BreakSpaces, PreserveSpaces]);
+    (parse_white_space_collapse, WhiteSpaceCollapse, [Collapse, Preserve, PreserveBreaks, BreakSpaces]);
     (parse_text_wrap_mode, TextWrapMode, [Wrap, Nowrap]);
     (parse_text_wrap, TextWrapStyle, [Auto, Stable, Balance, Pretty]);
     (parse_word_break, WordBreak, [Normal, BreakAll, KeepAll, BreakWord, AutoPhrase, Manual]);
@@ -142,7 +142,7 @@ pub(crate) fn parse_overflow(v: &str) -> Option<OverflowMode> {
 
 fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     const ALIASES: &[(&str, (DisplayMode, bool))] = &[
-        ("math", (DisplayMode::Inline, false)),
+        ("math", (DisplayMode::Math, false)),
         ("flow", (DisplayMode::Block, false)),
         ("-webkit-box", (DisplayMode::Flex, true)),
         ("-webkit-flex", (DisplayMode::Flex, false)),
@@ -207,7 +207,8 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
         (Out::Inline, In::Flow) if list_item => Some(DisplayMode::InlineListItem),
         (Out::Inline, In::FlowRoot) if list_item => Some(DisplayMode::InlineFlowRootListItem),
         _ if list_item => None,
-        (Out::Block, In::Flow | In::Math) => Some(DisplayMode::Block),
+        (Out::Block, In::Flow) => Some(DisplayMode::Block),
+        (Out::Block, In::Math) => Some(DisplayMode::BlockMath),
         (Out::Block, In::FlowRoot) => Some(DisplayMode::FlowRoot),
         (Out::Block, In::Flex) => Some(DisplayMode::Flex),
         (Out::Block, In::Grid) => Some(DisplayMode::Grid),
@@ -215,7 +216,7 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
         (Out::Block, In::Ruby) => Some(DisplayMode::BlockRuby),
         (Out::Inline, In::Flow) => Some(DisplayMode::Inline),
         (Out::Inline, In::FlowRoot) => Some(DisplayMode::InlineBlock),
-        (Out::Inline, In::Math) => Some(DisplayMode::Inline),
+        (Out::Inline, In::Math) => Some(DisplayMode::Math),
         (Out::Inline, In::Flex) => Some(DisplayMode::InlineFlex),
         (Out::Inline, In::Grid) => Some(DisplayMode::InlineGrid),
         (Out::Inline, In::Table) => Some(DisplayMode::InlineTable),
@@ -223,8 +224,21 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
     }
 }
 
+#[cfg(test)]
 #[inline(never)]
 pub(super) fn parse_display(v: &str) -> Option<(DisplayMode, bool)> {
+    parse_display_raw(v).map(|(mode, webkit)| {
+        let mode = match mode {
+            DisplayMode::Math => DisplayMode::Inline,
+            DisplayMode::BlockMath => DisplayMode::Block,
+            other => other,
+        };
+        (mode, webkit)
+    })
+}
+
+#[inline(never)]
+pub(super) fn parse_display_raw(v: &str) -> Option<(DisplayMode, bool)> {
     let trimmed = v.trim_ascii();
     if !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         if let Some(single) = parse_display_single(trimmed) {
@@ -1416,13 +1430,14 @@ fn lighter_weight(parent: f32) -> f32 {
 }
 
 pub fn generic_family(name: &str) -> Option<GenericFamily> {
-    const GENERICS: [GenericFamily; 6] = [
+    const GENERICS: [GenericFamily; 7] = [
         GenericFamily::Serif,
         GenericFamily::SansSerif,
         GenericFamily::Monospace,
         GenericFamily::Cursive,
         GenericFamily::Fantasy,
         GenericFamily::SystemUi,
+        GenericFamily::Emoji,
     ];
     find_ci(&GENERICS, GenericFamily::as_str, name)
 }
@@ -1466,14 +1481,16 @@ fn push_family(families: &mut Vec<String>, name: String) {
 
 /// Generic family keywords that cannot start a multi-word family name.
 fn is_generic_family_word(word: &str) -> bool {
-    generic_family(word).is_some() || crate::ascii::eq_ci(word, "math")
+    matches!(generic_family(word), Some(family) if family != GenericFamily::Emoji)
+        || crate::ascii::eq_ci(word, "math")
 }
 
 /// Canonical CSS text of one named family: bare identifiers, or else a quoted string.
 fn canonical_family_name(name: &str) -> String {
     let reserved = is_forbidden_family_keyword(name)
-        || name.split(' ').all(|word| generic_family(word).is_some())
-        || name.starts_with("--");
+        || generic_family(name).is_some()
+        || name.starts_with("--")
+        || (name.contains(' ') && name.split(' ').all(is_generic_family_word));
     if !reserved && name.split(' ').all(is_valid_family_ident) {
         return name.to_owned();
     }

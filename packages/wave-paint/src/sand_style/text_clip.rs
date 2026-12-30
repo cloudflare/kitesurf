@@ -54,7 +54,7 @@ pub fn rtl_override(pool: &StylePool, style: StyleId) -> bool {
 }
 
 /// The clip boxes of an inline element that paints `style`.
-pub fn text_clip_boxes_of_inline(
+pub(crate) fn text_clip_boxes_of_inline(
     pool: &StylePool,
     style: StyleId,
     target: PhysicalRect,
@@ -69,7 +69,7 @@ pub fn text_clip_boxes_of_inline(
 }
 
 /// The background layers of `style` that clip to the text of `element`.
-pub fn text_clip_layers(
+pub(crate) fn text_clip_layers(
     ctx: &LinePaintContext<'_>,
     pool: &StylePool,
     style: StyleId,
@@ -99,7 +99,7 @@ pub fn text_clip_layers(
 
 /// The text-clipped background of a text run, from its generated pseudo or its element.
 #[allow(clippy::too_many_arguments)]
-pub fn text_clip_background(
+pub(crate) fn text_clip_background(
     ctx: &LinePaintContext<'_>,
     styles: &DocumentStyles,
     view: LayoutView,

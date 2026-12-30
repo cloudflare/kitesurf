@@ -110,7 +110,7 @@ pub fn should_suppress_empty_table_part(
 }
 
 fn table_part_has_cell_fragment(
-    doc: &Document,
+    _doc: &Document,
     view: LayoutView,
     root: Piece,
     styles: &DocumentStyles,
@@ -170,9 +170,7 @@ fn element_visibility_visible(doc: &Document, node: NodeId, styles: &DocumentSty
 
 fn text_is_non_empty_for_empty_cells(text: &str, collapse: WhiteSpaceCollapse) -> bool {
     let skip: &[char] = match collapse {
-        WhiteSpaceCollapse::Preserve
-        | WhiteSpaceCollapse::BreakSpaces
-        | WhiteSpaceCollapse::PreserveSpaces => return !text.is_empty(),
+        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => return !text.is_empty(),
         WhiteSpaceCollapse::PreserveBreaks => &[' ', '\t', '\r', '\x0C'],
         WhiteSpaceCollapse::Collapse => &[' ', '\t', '\n', '\r', '\x0C'],
     };
@@ -304,7 +302,7 @@ fn check_cell_element_child(
 }
 
 /// Collapsed-model border edges of a Sand style, in top, right, bottom, left order.
-pub fn border_edges_from_cv(pool: &StylePool, style: StyleId) -> [CollapsedEdge; 4] {
+pub(crate) fn border_edges_from_cv(pool: &StylePool, style: StyleId) -> [CollapsedEdge; 4] {
     let box_ = pool.get(style);
     let paint = pool.paint(box_.paint);
     std::array::from_fn(|index| {

@@ -164,3 +164,15 @@ fn appended_rules_survive_compaction_in_order() {
     reference.publish();
     assert_eq!(rule_signatures(&index), rule_signatures(&reference));
 }
+#[test]
+fn compaction_keeps_ancestor_masks_of_surviving_rules() {
+    let mut index = RuleIndex::default();
+    let slots =
+        [".a .x{top:0}", ".b .y{top:0}", ".c .z{top:0}"].map(|css| add_sheet(&mut index, css));
+    assert!(index.remove_sheet(slots[1]));
+    index.publish();
+    for (i, filter) in index.rule_filters.iter().enumerate() {
+        let expected = crate::selectors::ancestor_mask(&index.rules[i].selector.ops);
+        assert_eq!(filter.ancestor_mask(&index.ancestor_masks), expected);
+    }
+}

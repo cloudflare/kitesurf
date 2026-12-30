@@ -29,6 +29,7 @@ cargo_toml_env_vars(
 
 # `all_crate_deps` covers registry crates only; workspace path deps are explicit.
 _WAVE_DEPS = [
+    "//packages/sand",
     "//packages/wave-dom:wave_dom",
     "//packages/wave-layout:wave_layout",
     "//packages/wave-paint:wave_paint",

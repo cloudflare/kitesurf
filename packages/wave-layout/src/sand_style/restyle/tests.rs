@@ -107,3 +107,20 @@ fn is_resized_by_paint_matches_stylo() {
         assert_eq!(sand, expected, "sand {label}");
     }
 }
+
+#[test]
+fn paints_own_box_matches_stylo() {
+    let cases = [
+        "",
+        "background-color:red",
+        "background-color:transparent",
+        "background-image:linear-gradient(red,blue)",
+    ];
+    for decl in cases {
+        let (doc, styles, old_node, _) = styled_pair(decl, "");
+        let cv = doc.computed_style(old_node).expect("stylo");
+        let style = styles.style_for(old_node.index() as usize);
+        let expected = crate::style_extract::paints_own_box(&cv);
+        assert!(paints_own_box(&styles.pool, style) == expected, "{decl}");
+    }
+}

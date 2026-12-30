@@ -224,10 +224,8 @@ fn cell_dom_has_visible_content(doc: &Document, cell_node: NodeId) -> bool {
                     return true;
                 }
             }
-            NodeKind::Element => {
-                if check_cell_element_child(doc, id, &mut stack) {
-                    return true;
-                }
+            NodeKind::Element if check_cell_element_child(doc, id, &mut stack) => {
+                return true;
             }
             _ => {}
         }
@@ -653,12 +651,7 @@ fn boundary_index(bounds: &[f32], value: f32) -> Option<usize> {
     }
     let start = lo.saturating_sub(1);
     let end = (lo + 1).min(bounds.len() - 1);
-    for index in start..=end {
-        if (bounds[index] - value).abs() <= 0.05 {
-            return Some(index);
-        }
-    }
-    None
+    (start..=end).find(|&index| (bounds[index] - value).abs() <= 0.05)
 }
 
 /// The collapsed-border candidate grid one table band offers its own edges into.
@@ -760,7 +753,7 @@ fn offer_collapsed_column_edges(
     let (row_start, row_end) = (grid.row_start, grid.row_end);
     if let Some(node) = col.node {
         if let Some(cv) = doc.primary_styles(node) {
-            let edges = border_edges_from_cv(&*cv);
+            let edges = border_edges_from_cv(&cv);
             grid.box_edges(col_index, col_index + 1, 2, &edges);
         }
     }
@@ -770,7 +763,7 @@ fn offer_collapsed_column_edges(
     let Some(cv) = doc.primary_styles(group) else {
         return;
     };
-    let edges = border_edges_from_cv(&*cv);
+    let edges = border_edges_from_cv(&cv);
     grid.box_edges(col_index, col_index + 1, 1, &edges);
     // The grid may have more columns than there are column elements.
     let in_group = |index: usize| {
@@ -794,7 +787,7 @@ fn offer_collapsed_row_edges(
 ) {
     if let Some(node) = row_nodes[row_index] {
         if let Some(cv) = doc.primary_styles(node) {
-            let edges = border_edges_from_cv(&*cv);
+            let edges = border_edges_from_cv(&cv);
             grid.row_edges(row_index, 4, &edges, true, true);
         }
     }
@@ -804,7 +797,7 @@ fn offer_collapsed_row_edges(
     let Some(cv) = doc.primary_styles(group) else {
         return;
     };
-    let edges = border_edges_from_cv(&*cv);
+    let edges = border_edges_from_cv(&cv);
     let group_start = row_index == 0 || row_groups[row_index - 1] != Some(group);
     let group_end = row_index + 1 == grid.rows || row_groups[row_index + 1] != Some(group);
     grid.row_edges(row_index, 3, &edges, group_start, group_end);
@@ -829,6 +822,7 @@ fn collapsed_edge_paintable(edge: &CollapsedEdge) -> bool {
         && !edge.color.is_transparent()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collapsed_h_extent(
     c: usize,
     r: usize,
@@ -1042,6 +1036,7 @@ impl CollapsedGrid<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_collapsed_edges<S: PaintSink>(
     sink: &mut S,
     h: &[CollapsedCandidate],
@@ -1435,7 +1430,7 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
             );
             (
                 rtl,
-                border_edges_from_cv(&*table_cv),
+                border_edges_from_cv(&table_cv),
                 collect_collapsed_columns(doc, table),
             )
         }
@@ -1585,7 +1580,6 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     for cell in mapped.iter() {
         offer_collapsed_cell_edges(&mut grid, cell);
     }
-    drop(grid);
     if let Some(node) = table_node {
         sink.begin_part(node, crate::PaintPartKind::TableBorder);
     }

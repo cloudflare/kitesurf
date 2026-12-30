@@ -6,8 +6,8 @@ use crate::element::EL_HAS_STYLESHEET;
 use crate::{
     AllowImportRules, Arc, AuthorSheetEntry, Damage, DocumentStyleSheet, KnownRules, Locked,
     MAX_SHARED_MEDIA_LISTS, MediaList, NaturalSize, NodeId, NodeKind, Origin, PreparsedStylesheet,
-    QuirksMode, ServoArc, SharedRwLock, SheetArrival, Stylesheet, Url, UrlExtraData,
-    cached_ua_sheets, media_list_matches,
+    QuirksMode, ServoArc, ShadowSheetEntry, SharedRwLock, SheetArrival, Stylesheet, Url,
+    UrlExtraData, cached_ua_sheets, media_list_matches,
 };
 use cssparser::Parser as CssParser;
 use std::borrow::Cow;
@@ -34,6 +34,13 @@ pub(super) fn sheet_has_page_wide_rules(sheet: &Stylesheet) -> bool {
     has_page_wide_rules(sheet.contents.read_with(&guard).rules(&guard), &guard)
 }
 
+fn remove_shadow_sheet_text(list: Option<&mut Vec<ShadowSheetEntry>>, at: usize) {
+    let Some(list) = list else { return };
+    if at < list.len() {
+        list.remove(at);
+    }
+}
+
 impl Document {
     /// Parse an author stylesheet for a link before a document attaches it.
     pub fn preparse_external_stylesheet(
@@ -50,17 +57,19 @@ impl Document {
         let scan = css_compat::SheetScan::of(css);
         let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
         let css_text = rewritten.as_deref().unwrap_or(css);
+        let css: Arc<str> = Arc::from(css_text);
         let sheet = parse_sheet_shared(
-            Arc::from(css_text),
+            css.clone(),
             0..css_text.len(),
             url_extra_data,
             media,
             &sheets.lock,
             quirks,
         );
-        let rule_texts = KnownRules::hashed(css, &sheet);
+        let rule_texts = KnownRules::hashed(css.as_ref(), &sheet);
         PreparsedStylesheet {
             sheet,
+            css,
             quirks,
             media: media.map(str::to_owned),
             references: scan.attr_references,
@@ -227,6 +236,8 @@ impl Document {
         let page_wide = sheet_has_page_wide_rules(&arc);
         self.author_stylesheets.push(AuthorSheetEntry {
             sheet: arc,
+            css: Arc::from(css),
+            base_url: None,
             owner: None,
             media: None,
             disabled: false,
@@ -235,6 +246,7 @@ impl Document {
             rule_texts: None,
             load: 0,
         });
+        self.note_sand_sheets_changed();
         self.recompute_selector_features();
         self.restyle_for_sheet(false, page_wide);
     }
@@ -400,7 +412,11 @@ impl Document {
             .iter()
             .position(|entry| entry.owner == Some(node))
         else {
-            return self.set_shadow_sheet_disabled(node, disabled);
+            let changed = self.set_shadow_sheet_disabled(node, disabled);
+            if changed {
+                self.note_sand_sheets_changed();
+            }
+            return changed;
         };
         let is_local = self.is_local_sheet(&self.author_stylesheets[index]);
         let page_wide = sheet_has_page_wide_rules(&self.author_stylesheets[index].sheet);
@@ -410,6 +426,7 @@ impl Document {
         }
         entry.disabled = disabled;
         entry.sheet.set_disabled(disabled);
+        self.note_sand_sheets_changed();
         let origins = style::stylesheets::OriginSet::ORIGIN_AUTHOR
             | style::stylesheets::OriginSet::ORIGIN_USER
             | style::stylesheets::OriginSet::ORIGIN_USER_AGENT;
@@ -435,6 +452,8 @@ impl Document {
         let rule_texts = KnownRules::hashed(css, &sheet);
         let entry = AuthorSheetEntry {
             sheet,
+            css: Arc::from(css),
+            base_url: base_url.cloned(),
             owner: Some(node),
             media: media.map(str::to_owned),
             disabled: arrival.disabled,
@@ -450,8 +469,9 @@ impl Document {
             && self.is_local_sheet(&entry);
         if let Some(shadow) = self.containing_shadow_root_for(node) {
             entry.sheet.set_disabled(arrival.disabled);
+            let css_text = entry.css.clone();
             let sheet = entry.sheet;
-            if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
+            if self.insert_shadow_sheet_for_style(shadow, node, sheet, features, css_text, media) {
                 self.set_element_has_stylesheet(node, true);
             }
             self.restyle_for_sheet(is_local, page_wide);
@@ -475,6 +495,7 @@ impl Document {
             .get(insert_at)
             .map(|entry| DocumentStyleSheet(entry.sheet.clone()));
         self.author_stylesheets.insert(insert_at, entry);
+        self.note_sand_sheets_changed();
         self.recompute_selector_features();
         let guard = self.shared_lock.read();
         match before {
@@ -524,6 +545,19 @@ impl Document {
         rules
     }
 
+    /// The text of the shadow sheet owned by `node` in `shadow`.
+    fn shadow_sheet_css(&self, shadow: NodeId, node: NodeId) -> Option<Arc<str>> {
+        let payload = self.shadow_payload_idx(shadow)?;
+        let pos = self
+            .shadows
+            .get(payload)?
+            .sheet_owners
+            .iter()
+            .position(|(owner, _)| *owner == Some(node))?;
+        let list = self.shadow_sheet_entries.get(&shadow)?;
+        list.get(pos).map(|entry| entry.css.clone())
+    }
+
     /// Add a stylesheet scoped to `shadow_root`.
     pub fn add_shadow_stylesheet(&mut self, shadow_root: NodeId, css: &str) {
         let Some(payload) = self.shadow_payload_idx(shadow_root) else {
@@ -537,13 +571,26 @@ impl Document {
         let page_wide = sheet_has_page_wide_rules(&sheet);
         let sheet = DocumentStyleSheet(sheet);
         let guard = self.shared_lock.read();
-        if let Some(data) = self.shadows.get_mut(payload) {
+        let added = if let Some(data) = self.shadows.get_mut(payload) {
             data.author_stylesheets
                 .append_stylesheet(sheet.clone(), &guard);
             data.sheet_owners.push((None, sheet));
             data.author_styles_dirty = true;
-        }
+            true
+        } else {
+            false
+        };
         drop(guard);
+        if added {
+            self.shadow_sheet_entries
+                .entry(shadow_root)
+                .or_default()
+                .push(ShadowSheetEntry {
+                    css: Arc::from(css),
+                    media: None,
+                });
+        }
+        self.note_sand_sheets_changed();
         self.note_shadow_features(shadow_root, None, features);
         self.note_rules(page_wide);
     }
@@ -599,8 +646,13 @@ impl Document {
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
         let is_disabled = self.starts_disabled(node);
+        let base_url = self
+            .linked_stylesheet_url(node)
+            .and_then(|url| Url::parse(url).ok());
         let entry = AuthorSheetEntry {
             sheet,
+            css: preparsed.css.clone(),
+            base_url,
             owner: Some(node),
             media: media.map(str::to_owned),
             disabled: is_disabled,
@@ -613,8 +665,9 @@ impl Document {
         let is_local = !is_disabled && !replaced && media.is_none() && self.is_local_sheet(&entry);
         if let Some(shadow) = self.containing_shadow_root_for(node) {
             entry.sheet.set_disabled(is_disabled);
+            let css_text = entry.css.clone();
             let sheet = entry.sheet;
-            if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
+            if self.insert_shadow_sheet_for_style(shadow, node, sheet, features, css_text, media) {
                 self.set_element_has_stylesheet(node, true);
             }
             self.restyle_for_sheet(is_local, page_wide);
@@ -658,6 +711,8 @@ impl Document {
                 media: self.parse_media_list(media),
                 disabled: AtomicBool::new(old.disabled),
             }),
+            css: old.css.clone(),
+            base_url: old.base_url.clone(),
             owner: Some(node),
             media: media.map(str::to_owned),
             disabled: old.disabled,
@@ -698,8 +753,9 @@ impl Document {
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
         let page_wide = sheet_has_page_wide_rules(&old.0) || sheet_has_page_wide_rules(&sheet);
+        let css = self.shadow_sheet_css(shadow, node).unwrap_or_default();
         self.remove_shadow_sheet_for_node(shadow, node);
-        if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
+        if self.insert_shadow_sheet_for_style(shadow, node, sheet, features, css, media) {
             self.set_element_has_stylesheet(node, true);
         }
         self.restyle_for_sheet(false, page_wide);
@@ -787,6 +843,10 @@ impl Document {
         }
         drop(guard);
         for shadow_index in 0..self.shadows.len() as u32 {
+            let shadow_node = self
+                .shadows
+                .get(shadow_index)
+                .and_then(|data| self.attached_shadow_root_id(data.host));
             let Some(data) = self.shadows.get_mut(shadow_index) else {
                 continue;
             };
@@ -800,6 +860,9 @@ impl Document {
                     data.author_stylesheets
                         .remove_stylesheet(None, &custom_media, sheet, &guard);
                     data.author_styles_dirty = true;
+                    let list =
+                        shadow_node.and_then(|shadow| self.shadow_sheet_entries.get_mut(&shadow));
+                    remove_shadow_sheet_text(list, pos);
                     removed = true;
                     removed_shadow = true;
                 } else {
@@ -812,6 +875,7 @@ impl Document {
                 rare.shadow_sheet_features
                     .retain(|&(_, owner, _, _)| owner != Some(node));
             }
+            self.note_sand_sheets_changed();
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);
             self.damage.insert(Damage::STYLE);
@@ -841,6 +905,7 @@ impl Document {
                 data.author_stylesheets
                     .remove_stylesheet(None, &custom_media, sheet, &guard);
                 data.author_styles_dirty = true;
+                remove_shadow_sheet_text(self.shadow_sheet_entries.get_mut(&shadow), pos);
                 removed = true;
             } else {
                 pos += 1;
@@ -854,6 +919,7 @@ impl Document {
                         owner_shadow != shadow || owner != Some(node)
                     });
             }
+            self.note_sand_sheets_changed();
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);
         }

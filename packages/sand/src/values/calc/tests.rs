@@ -1180,3 +1180,16 @@ fn whitespace_before_percent_rejected() {
     assert_eq!(eval_number_or_percentage("50 %", &c, &l), None);
     assert_eq!(parse_length_or_pct("50%", &c, &l), pct(50.0));
 }
+
+#[test]
+fn min_max_accept_more_than_inline_args() {
+    let (c, l) = (EvalContext::default(), StyleLimits::default());
+    assert_eq!(
+        eval_calc("min(9px, 8px, 7px, 6px, 5px, 4px)", &c, &l),
+        px(4.0)
+    );
+    assert_eq!(
+        eval_calc("max(1px, 2px, 3px, 4px, 5px, 6px)", &c, &l),
+        px(6.0)
+    );
+}

@@ -97,7 +97,7 @@ map_direct!(
     map_generic_family,
     sc::GenericFamily,
     GenericFamily,
-    [Serif, SansSerif, Monospace, Cursive, Fantasy, SystemUi]
+    [Serif, SansSerif, Monospace, Cursive, Fantasy, SystemUi, Emoji]
 );
 
 keyword_map!(map_variant_caps, FontVariantCapsMode, FontVariantCapsMode::Normal, [
@@ -228,6 +228,11 @@ fn value_has_word(value: Option<&ExtValue>, word: &str) -> bool {
             .any(|item| matches!(item, ExtValue::Keyword(keyword) if *keyword == word)),
         _ => false,
     }
+}
+
+/// How the text of an element treats its white space, without extracting its whole style.
+pub fn text_white_space(pool: &StylePool, style: StyleId) -> WhiteSpaceMode {
+    map_white_space(pool.get(style).white_space)
 }
 
 fn map_font_families(
@@ -527,3 +532,6 @@ pub(crate) fn fill(
         *flags |= FLAG_POINTER_EVENTS_NONE;
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,6 +2,8 @@ use super::*;
 use crate::cascade::{resolve_document, DocumentStyles};
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
 use crate::limits::SandConfig;
+use crate::properties::ext::ExtValue;
+use crate::properties::{property_meta, property_table};
 
 fn pair(css: &str) -> (DocumentStyles, StyleId, StyleId) {
     let mut dom = TestDom::new();
@@ -78,5 +80,41 @@ fn classifies_style_changes() {
     for &(css, expected) in cases {
         let (styles, old, new) = pair(css);
         assert_eq!(style_damage(&styles.pool, old, new), expected, "{css}");
+    }
+}
+
+#[test]
+fn ext_damage_matches_name_rule_for_every_property() {
+    let none = ExtValue::Keyword("none");
+    let some = ExtValue::Keyword("1");
+    let mut props: Vec<PropertyId> = property_table().iter().map(|meta| meta.id).collect();
+    props.push(PropertyId::Custom);
+    for prop in props {
+        let name = property_meta(prop).name();
+        let old = |old: Option<&ExtValue>, new: Option<&ExtValue>| {
+            if matches!(name, "counter-increment" | "counter-reset" | "counter-set") {
+                StyleDamage::Boxes
+            } else if matches!(
+                name,
+                "backdrop-filter" | "clip-path" | "filter" | "isolation" | "mask-image"
+            ) {
+                if is_none_value(old) == is_none_value(new) {
+                    StyleDamage::Repaint
+                } else {
+                    StyleDamage::Layout
+                }
+            } else if is_paint_only(name) {
+                StyleDamage::Repaint
+            } else {
+                StyleDamage::Layout
+            }
+        };
+        for value in [&none, &some] {
+            assert_eq!(
+                ext_property_damage(prop, None, Some(value)),
+                old(None, Some(value)),
+                "{name}"
+            );
+        }
     }
 }

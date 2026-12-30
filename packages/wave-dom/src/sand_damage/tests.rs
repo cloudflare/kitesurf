@@ -202,3 +202,36 @@ fn damage_and_pseudos_match_stylo() {
     assert!(!replaced_styles_differ(pool, &old, &old, false));
     assert!(same_pseudo_styles(&old.pseudos, &old.pseudos));
 }
+
+#[test]
+fn page_look_matches_stylo() {
+    let html = "<style>#a{background:red}#b{border:1px solid}#c{background:revert}\
+        #e::before{content:\"\";background:red}</style>\
+        <button id=a></button><button id=b></button><button id=c></button><button id=e></button>";
+    let (doc, styles) = styled_by_both(html);
+    for id in ["a", "b", "c"] {
+        let sel = format!("#{id}");
+        let node = doc
+            .query_selector(doc.root(), &sel)
+            .expect("sel")
+            .expect("node");
+        let style = styles.style_for(node.index() as usize);
+        let look = doc.style_has_page_look(&stylo(&doc, node));
+        assert_eq!(style_has_page_look(&styles.pool, style), look, "{id}");
+    }
+    let node = doc
+        .query_selector(doc.root(), "#e")
+        .expect("sel")
+        .expect("node");
+    let style = styles
+        .pseudo_style_for(node.index() as usize, PseudoElement::Before)
+        .expect("pseudo");
+    let cv = doc
+        .probe_pseudo_style(node, style::selector_parser::PseudoElement::Before)
+        .expect("cv");
+    assert_eq!(
+        style_has_page_look(&styles.pool, style),
+        doc.style_has_page_look(&cv),
+        "e"
+    );
+}

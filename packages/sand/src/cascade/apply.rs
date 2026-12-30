@@ -43,9 +43,10 @@ use crate::computed::{
     TextWrapMode as TextWrapModeValue, WhiteSpaceCollapse as WhiteSpaceCollapseValue,
     WhiteSpaceMode, WritingMode, COLOR_SCHEME_DARK, COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK,
     FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK, FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC,
-    FLAG_IN_RUBY, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_RESOLVED, FLAG_WEBKIT_BOX,
-    FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword,
-    set_font_size_keyword,
+    FLAG_IN_RUBY, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_PAGE_LOOK, FLAG_RESOLVED, FLAG_WEBKIT_BOX,
+    FLAG_PARENT_DEPENDENT_NON_INHERITED, FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT,
+    FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword, set_font_size_keyword,
+    FLAG_USES_VIEWPORT_UNITS,
 };
 use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, Multiplier, SyntaxType};
 use crate::cssom::{PropertyRegistration, PropertyRegistry, PropertySyntax};
@@ -61,6 +62,15 @@ use crate::values::var::{
     try_borrow_simple_var, Sources,
 };
 use crate::values::EvalContext;
+
+thread_local! {
+    static VIEWPORT_UNIT_USED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Record that the value being resolved used a viewport unit.
+pub(crate) fn note_viewport_unit_used() {
+    VIEWPORT_UNIT_USED.with(|used| used.set(true));
+}
 
 macro_rules! assign_some {
     ($slot:expr, $value:expr) => {
@@ -119,6 +129,8 @@ pub trait ElementAttrs {
 pub struct ResolveEnv<'a> {
     /// The element is the document root, so its `rlh` starts from the initial line height.
     pub is_root: bool,
+    /// The element is in the MathML namespace, where `display: math` keeps its inside value.
+    pub is_mathml: bool,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub container_width: f32,
@@ -272,6 +284,7 @@ pub(crate) struct ColdApplyState {
     touched: bool,
     var_buf: String,
     font_families: TextMap<String, (FontFamilyId, GenericFamily, bool)>,
+    shorthand_cache: Vec<ShorthandEntry>,
     custom_seen_epochs: Vec<u32>,
     custom_seen_epoch: u32,
 }
@@ -415,6 +428,7 @@ struct ApplyState<'s> {
     bg_is_current: bool,
     root_line_height: f32,
     is_root: bool,
+    is_mathml: bool,
     keyword_font_size: bool,
     specified_zoom: f32,
     effective_zoom: f32,
@@ -462,6 +476,7 @@ impl<'s> ApplyState<'s> {
             bg_is_current: false,
             root_line_height: pool.root_line_height,
             is_root: false,
+            is_mathml: false,
             keyword_font_size: false,
             specified_zoom: 1.0,
             effective_zoom,
@@ -847,6 +862,9 @@ impl<'s> ApplyState<'s> {
     #[inline(never)]
     fn finish(&mut self, pool: &mut StylePool) -> StyleId {
         self.box_style.flags |= FLAG_RESOLVED;
+        if VIEWPORT_UNIT_USED.with(Cell::get) {
+            self.box_style.flags |= FLAG_USES_VIEWPORT_UNITS;
+        }
         self.box_style.white_space = white_space_mode(
             WhiteSpaceCollapseValue::from_flags(self.box_style.flags),
             TextWrapModeValue::from_flags(self.box_style.flags),
@@ -871,6 +889,13 @@ impl<'s> ApplyState<'s> {
             && is_inline_level(self.box_style.display)
         {
             self.box_style.flags |= FLAG_ORIGINAL_INLINE_LEVEL;
+        }
+        if !self.is_mathml {
+            self.box_style.display = match self.box_style.display {
+                DisplayMode::Math => DisplayMode::Inline,
+                DisplayMode::BlockMath => DisplayMode::Block,
+                other => other,
+            };
         }
         let blockified = blockify_display(self.box_style.display);
         if blockified != self.box_style.display
@@ -1000,14 +1025,27 @@ impl std::hash::Hash for SharedText<'_> {
     }
 }
 
-type ShorthandCache<'a> = TextMap<(ShorthandId, SharedText<'a>), Option<Vec<ExpandedDecl>>>;
+const SHORTHAND_CACHE_MAX: usize = 32;
+const SHORTHAND_KEY_MAX: usize = 256;
 
-struct ApplyScratch<'a> {
-    cache: Option<ShorthandCache<'a>>,
-    buf: String,
+struct ShorthandEntry {
+    shorthand: ShorthandId,
+    limits: StyleLimits,
+    hash: u64,
+    text: String,
+    expanded: Option<Vec<ExpandedDecl>>,
 }
 
-/// Apply declarations reusing one caller-owned cold buffer across elements.
+enum CachedShorthand {
+    Index(usize),
+    Owned(Option<Vec<ExpandedDecl>>),
+}
+
+struct ApplyScratch<'a> {
+    cache: Option<(ShorthandId, SharedText<'a>, CachedShorthand)>,
+    expansions: Vec<ShorthandEntry>,
+    buf: String,
+}
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
@@ -1023,12 +1061,18 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
     names: CustomNames<'a>,
     atoms: &mut CustomAtoms,
     used: &'a Cell<bool>,
+    page_look: bool,
 ) -> StyleId {
     let mut scratch: ApplyScratch<'a> = ApplyScratch {
         cache: None,
+        expansions: std::mem::take(&mut cold_scratch.shorthand_cache),
         buf: std::mem::take(&mut cold_scratch.var_buf),
     };
+    VIEWPORT_UNIT_USED.with(|used| used.set(false));
     let mut state = ApplyState::new(parent, parent_facts, pool, cold_scratch);
+    if page_look {
+        state.box_style.flags |= FLAG_PAGE_LOOK;
+    }
     if env.font_relative {
         state = state.with_metrics(MetricsCtx {
             fonts: env.fonts,
@@ -1039,6 +1083,7 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
         state.is_root = true;
         state.root_line_height = INITIAL_ROOT_LINE_HEIGHT;
     }
+    state.is_mathml = env.is_mathml;
     let style = apply_with_state(
         &mut state,
         winners,
@@ -1052,6 +1097,7 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
         atoms,
     );
     cold_scratch.var_buf = scratch.buf;
+    cold_scratch.shorthand_cache = scratch.expansions;
     style
 }
 
@@ -1194,6 +1240,10 @@ const COMPONENT: [(PropertyId, PropertyId, usize); 7] = [
         1,
     ),
 ];
+
+fn base_slot(base: PropertyId) -> usize {
+    (base != PropertyId::BorderSpacing) as usize + (base == PropertyId::PerspectiveOrigin) as usize
+}
 
 #[inline]
 fn component_slot(prop: PropertyId) -> Option<(PropertyId, usize)> {
@@ -1341,18 +1391,35 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
         }
         seen[slot] |= bit;
     }
-    for &(entry, physical) in specials.iter().rev() {
-        // A compiled value has no text for the cold path.
+    let mut base_success = [usize::MAX; 3];
+    for (i, &(entry, physical)) in specials.iter().enumerate().rev() {
+        if component_slot(physical).is_some() {
+            continue;
+        }
         let applied = apply_compiled::<ZOOMED>(
             &mut *ctx.state,
             physical,
             entry.compiled,
             &ctx.env,
             &mut *ctx.pool,
-        );
-        if applied || ctx.apply_cold(&entry, physical, 0) {
-            let index = physical as usize;
-            seen[index >> 6] |= 1u64 << (index & 63);
+        ) || ctx.apply_cold(&entry, physical, 0);
+        if applied {
+            base_success[base_slot(physical)] = i;
+            seen[physical as usize >> 6] |= 1u64 << (physical as usize & 63);
+        }
+    }
+    let mut done = 0u16;
+    for (i, &(entry, physical)) in specials.iter().enumerate() {
+        let Some((base, index)) = component_slot(physical) else {
+            continue;
+        };
+        let slot = base_slot(base) * 3 + index;
+        if done & (1 << slot) != 0 || i >= base_success[base_slot(base)] {
+            continue;
+        }
+        if ctx.apply_cold(&entry, physical, 0) {
+            done |= 1 << slot;
+            seen[physical as usize >> 6] |= 1u64 << (physical as usize & 63);
         }
     }
     let color_settled = ctx.state.color_settled;
@@ -1809,21 +1876,22 @@ fn merge_runs(left: &[WinnerEntry], right: &[WinnerEntry], out: &mut [WinnerEntr
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expand_pending(
-    raw: &str,
-    shorthand: ShorthandId,
-    custom_id: CustomPropsId,
-    limits: &StyleLimits,
-    pool: &mut StylePool,
-    scratch: &mut String,
-    attrs: &dyn ElementAttrs,
-    substitutes: bool,
-) -> Option<Vec<ExpandedDecl>> {
-    let substituted =
-        resolve_var_or_unset(raw, custom_id, limits, pool, scratch, attrs, substitutes)?;
-    let normalized = crate::syntax::normalize_value(substituted);
-    expand_shorthand(shorthand, normalized.as_ref(), limits)
+fn cached_decl<'e>(
+    decl: &WinnerDecl<'_>,
+    sh_name: ShorthandId,
+    cached: &'e CachedShorthand,
+    expansions: &'e [ShorthandEntry],
+) -> Option<&'e ExpandedDecl> {
+    let list = match cached {
+        CachedShorthand::Index(index) => expansions.get(*index)?.expanded.as_deref()?,
+        CachedShorthand::Owned(list) => list.as_deref()?,
+    };
+    if sh_name == ShorthandId::All {
+        return list.first();
+    }
+    list.iter()
+        .rev()
+        .find(|entry| entry.property == decl.property)
 }
 
 fn pending_expansion<'a, 'c>(
@@ -1831,34 +1899,68 @@ fn pending_expansion<'a, 'c>(
     custom_id: CustomPropsId,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &'c mut Option<ShorthandCache<'a>>,
-    scratch: &mut String,
+    scratch: &'c mut ApplyScratch<'a>,
     attrs: &dyn ElementAttrs,
 ) -> Option<&'c ExpandedDecl> {
     let sh_name = decl.pending_shorthand?;
     let value = decl.value;
-    let cache = cache.get_or_insert_with(TextMap::default);
-    let expanded: &'c Option<Vec<ExpandedDecl>> = cache
-        .entry((sh_name, SharedText(value)))
-        .or_insert_with(|| {
-            expand_pending(
-                value,
-                sh_name,
-                custom_id,
-                limits,
-                pool,
-                scratch,
-                attrs,
-                decl.has_substitution,
-            )
-        });
-    let list = expanded.as_ref()?;
-    if sh_name == ShorthandId::All {
-        return list.first();
+    let hit = match scratch.cache.as_ref() {
+        Some(entry) => entry.0 == sh_name && entry.1 == SharedText(value),
+        None => false,
+    };
+    if !hit {
+        let cached =
+            resolve_cached_shorthand(decl, sh_name, custom_id, limits, pool, scratch, attrs);
+        scratch.cache = Some((sh_name, SharedText(value), cached));
     }
-    list.iter()
-        .rev()
-        .find(|entry| entry.property == decl.property)
+    let (_, _, cached) = scratch.cache.as_ref()?;
+    cached_decl(decl, sh_name, cached, &scratch.expansions)
+}
+
+fn resolve_cached_shorthand<'a>(
+    decl: &WinnerDecl<'a>,
+    sh_name: ShorthandId,
+    custom_id: CustomPropsId,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    scratch: &mut ApplyScratch<'a>,
+    attrs: &dyn ElementAttrs,
+) -> CachedShorthand {
+    let value = decl.value;
+    let Some(substituted) = resolve_var_or_unset(
+        value,
+        custom_id,
+        limits,
+        pool,
+        &mut scratch.buf,
+        attrs,
+        decl.has_substitution,
+    ) else {
+        return CachedShorthand::Owned(None);
+    };
+    let hash = crate::hash::hash_text(substituted.as_bytes(), sh_name as u64);
+    let found = scratch.expansions.iter().position(|entry| {
+        entry.hash == hash
+            && entry.shorthand == sh_name
+            && entry.limits == *limits
+            && entry.text == substituted
+    });
+    if let Some(index) = found {
+        return CachedShorthand::Index(index);
+    }
+    let normalized = crate::syntax::normalize_value(substituted);
+    let expanded = expand_shorthand(sh_name, normalized.as_ref(), limits);
+    if substituted.len() <= SHORTHAND_KEY_MAX && scratch.expansions.len() < SHORTHAND_CACHE_MAX {
+        scratch.expansions.push(ShorthandEntry {
+            shorthand: sh_name,
+            limits: *limits,
+            hash,
+            text: substituted.to_owned(),
+            expanded,
+        });
+        return CachedShorthand::Index(scratch.expansions.len() - 1);
+    }
+    CachedShorthand::Owned(expanded)
 }
 #[inline(never)]
 fn resolve_winner_value<'v, 'a: 'v>(
@@ -1873,7 +1975,6 @@ fn resolve_winner_value<'v, 'a: 'v>(
     if decl.pending_shorthand.is_none() && !decl.has_substitution {
         return Some(Cow::Borrowed(decl.value));
     }
-    let ApplyScratch { cache, buf } = scratch;
     let custom_id = state.box_style.custom_props;
     if decl.pending_shorthand.is_none() && !pool.has_custom_taint() {
         let lookup = |name: &str| {
@@ -1884,13 +1985,13 @@ fn resolve_winner_value<'v, 'a: 'v>(
             if borrowed.trim_ascii().is_empty() {
                 return None;
             }
-            buf.clear();
-            buf.push_str(borrowed);
-            return Some(Cow::Borrowed(buf.as_str()));
+            scratch.buf.clear();
+            scratch.buf.push_str(borrowed);
+            return Some(Cow::Borrowed(scratch.buf.as_str()));
         }
     }
     if decl.pending_shorthand.is_some() {
-        let entry = pending_expansion(decl, custom_id, limits, pool, cache, buf, attrs)?;
+        let entry = pending_expansion(decl, custom_id, limits, pool, scratch, attrs)?;
         return Some(Cow::Borrowed(entry.value.as_str()));
     }
     let resolved = resolve_var_or_unset(
@@ -1898,7 +1999,7 @@ fn resolve_winner_value<'v, 'a: 'v>(
         custom_id,
         limits,
         pool,
-        buf,
+        &mut scratch.buf,
         attrs,
         decl.has_substitution,
     )?;
@@ -2573,10 +2674,6 @@ fn white_space_mode(collapse: WhiteSpaceCollapseValue, wrap: TextWrapModeValue) 
         }
         (WhiteSpaceCollapseValue::PreserveBreaks, TextWrapModeValue::Nowrap) => WhiteSpaceMode::Pre,
         (WhiteSpaceCollapseValue::BreakSpaces, _) => WhiteSpaceMode::BreakSpaces,
-        (WhiteSpaceCollapseValue::PreserveSpaces, TextWrapModeValue::Wrap) => {
-            WhiteSpaceMode::PreWrap
-        }
-        (WhiteSpaceCollapseValue::PreserveSpaces, TextWrapModeValue::Nowrap) => WhiteSpaceMode::Pre,
     }
 }
 
@@ -2614,6 +2711,7 @@ fn blockify_display(display: DisplayMode) -> DisplayMode {
         DisplayMode::InlineGrid => DisplayMode::Grid,
         DisplayMode::InlineTable => DisplayMode::Table,
         DisplayMode::InlineListItem | DisplayMode::InlineFlowRootListItem => DisplayMode::ListItem,
+        DisplayMode::Math => DisplayMode::BlockMath,
         other => other,
     }
 }
@@ -2629,6 +2727,7 @@ fn is_inline_level(display: DisplayMode) -> bool {
             | DisplayMode::InlineListItem
             | DisplayMode::InlineFlowRootListItem
             | DisplayMode::Ruby
+            | DisplayMode::Math
     )
 }
 
@@ -3792,10 +3891,12 @@ fn apply_early_font_size(
             ((f64::from(v) * f64::from(env.root_font_size) * f64::from(zoom)) as f32).max(0.0)
         }
         CompiledValue::Vw(v) if v >= 0.0 && v.is_finite() => {
+            note_viewport_unit_used();
             ((f64::from(v) * f64::from(env.viewport_width) / 100.0 * f64::from(zoom)) as f32)
                 .max(0.0)
         }
         CompiledValue::Vh(v) if v >= 0.0 && v.is_finite() => {
+            note_viewport_unit_used();
             ((f64::from(v) * f64::from(env.viewport_height) / 100.0 * f64::from(zoom)) as f32)
                 .max(0.0)
         }
@@ -4008,6 +4109,9 @@ fn apply_compiled<const ZOOMED: bool>(
         Color(rgba) => apply_compiled_color(s, prop, ColorRef::from_rgba8(rgba), pool),
         CurrentColor => apply_compiled_color(s, prop, ColorRef::CURRENT, pool),
         Px(_) | Pct(_) | Em(_) | Rem(_) | Vw(_) | Vh(_) => {
+            if matches!(value, Vw(_) | Vh(_)) {
+                note_viewport_unit_used();
+            }
             let zoom = s.effective_zoom;
             let length = match value {
                 Px(v) if ZOOMED => LengthPct::Px(zoomed(v, zoom)),
@@ -4552,6 +4656,9 @@ fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, po
         | CssWideKeyword::RevertLayer
         | CssWideKeyword::RevertRule => property_meta(prop).inherited,
     };
+    if use_parent && !property_meta(prop).inherited {
+        state.box_style.flags |= FLAG_PARENT_DEPENDENT_NON_INHERITED;
+    }
     let source = if use_parent {
         state.parent
     } else {
@@ -5012,7 +5119,7 @@ fn apply_one(
             .is_some_and(|value| set_length_auto(s, prop, value, pool));
     }
     match prop {
-        Display => match parse::parse_display(v) {
+        Display => match parse::parse_display_raw(v) {
             Some((x, webkit_box)) => {
                 s.box_style.display = x;
                 if webkit_box {
@@ -5151,6 +5258,7 @@ fn apply_rare_or_paint(
         JustifyItems => {
             let value = match parse::parse_align_for(prop, v) {
                 Some(AlignValue::Legacy) => {
+                    s.box_style.flags |= FLAG_PARENT_DEPENDENT_NON_INHERITED;
                     let parent = pool
                         .rare_layout(s.parent_box(pool).rare_layout)
                         .justify_items;

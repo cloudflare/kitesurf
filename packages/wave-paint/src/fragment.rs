@@ -74,6 +74,7 @@ fn content_scroll(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_fragment_entry<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
@@ -595,11 +596,10 @@ fn paint_column_rules<S: PaintSink>(
     let box_style = cv.get_inherited_box();
     let (mode, direction) = (*box_style.get_writing_mode(), *box_style.get_direction());
     let vertical = !matches!(mode, WritingModeProperty::HorizontalTb);
-    let reversed = match (mode, direction) {
-        (WritingModeProperty::SidewaysLr, DirectionProperty::Ltr) => true,
-        (_, DirectionProperty::Rtl) => true,
-        _ => false,
-    };
+    let reversed = matches!(
+        (mode, direction),
+        (WritingModeProperty::SidewaysLr, DirectionProperty::Ltr) | (_, DirectionProperty::Rtl)
+    );
     // Column rules are content: they follow the box's scroll offset and clip to its
     // own overflow like its children.
     let rule_clip = if view.clips_overflow(fragment) {

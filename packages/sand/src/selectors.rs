@@ -18,6 +18,7 @@ pub mod serialize;
 #[cfg(test)]
 mod tests;
 
+pub use directionality::own_direction;
 pub use invalidation::{InvalidationScope, RuleFeatureSet};
 pub use matcher::{
     matches_selector, matches_selector_list, matches_selector_with_has_cache, MatchCache,
@@ -98,6 +99,16 @@ pub enum PseudoElement {
     Never,
 }
 
+impl PseudoElement {
+    /// Whether the cascade computes this pseudo-element eagerly, as Stylo's eager set does.
+    pub const fn is_eager(self) -> bool {
+        matches!(
+            self,
+            Self::Before | Self::After | Self::FirstLine | Self::FirstLetter | Self::Selection
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RightmostKey {
     Id(String),
@@ -158,15 +169,25 @@ pub struct InvalidationFeatures {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SelectorFeatureFlags {
-    pub states: ElementState,
-    pub has_attrs: bool,
-    pub uses_structural: bool,
-    pub uses_has: bool,
-    pub needs_memo: bool,
-    pub refers_to_scope: bool,
+pub struct SelectorFeatureFlags(u8);
+
+impl SelectorFeatureFlags {
+    pub const HAS_ATTRS: Self = Self(1);
+    pub const USES_STRUCTURAL: Self = Self(2);
+    pub const USES_HAS: Self = Self(4);
+    pub const NEEDS_MEMO: Self = Self(8);
+    pub const REFERS_TO_SCOPE: Self = Self(16);
     /// A nested `:is()` list has `branch_masks`, so matching needs the ancestor filter.
-    pub has_branch_masks: bool,
+    pub const HAS_BRANCH_MASKS: Self = Self(32);
+    pub fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 == flag.0
+    }
+    pub fn set(&mut self, flag: Self) {
+        self.0 |= flag.0;
+    }
+    pub fn set_if(&mut self, flag: Self, cond: bool) {
+        self.0 |= flag.0 * u8::from(cond);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -896,6 +917,7 @@ impl PartialEq for SelectorOp {
 const _: () = assert!(core::mem::size_of::<SelectorOp>() <= 24);
 const _: () = assert!(core::mem::size_of::<PseudoClass>() <= 16);
 const _: () = assert!(core::mem::size_of::<AttrSelector>() <= 40);
+const _: () = assert!(core::mem::size_of::<SelectorFeatureFlags>() == 1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompiledSelector {

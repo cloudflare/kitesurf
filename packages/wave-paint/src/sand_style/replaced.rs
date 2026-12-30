@@ -198,6 +198,7 @@ pub fn paint_replaced_image_with_position<S: PaintSink>(
 }
 
 /// Paint a replaced image with `object-fit` and the default `object-position`.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_replaced_image<S: PaintSink>(
     pool: &StylePool,
     sink: &mut S,

@@ -255,10 +255,9 @@ fn collect_stops(
     let raw = stops
         .iter()
         .filter_map(|item| match item {
-            SandStop::Stop { color, position } => Some((
-                (*position).map(|pos| offset(pos)),
-                stop_color(pool, style, *color),
-            )),
+            SandStop::Stop { color, position } => {
+                Some(((*position).map(&offset), stop_color(pool, style, *color)))
+            }
             SandStop::Hint(_) => None,
         })
         .collect();

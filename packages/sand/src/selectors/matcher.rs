@@ -229,7 +229,7 @@ pub fn matches_selector_with_has_cache<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
-    cache.begin_match(sel.flags.needs_memo);
+    cache.begin_match(sel.flags.contains(SelectorFeatureFlags::NEEDS_MEMO));
     matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched && !cache.exhausted
 }
 
@@ -254,7 +254,7 @@ pub(crate) fn matches_selector_presence_checked<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
-    cache.begin_match(sel.flags.needs_memo);
+    cache.begin_match(sel.flags.contains(SelectorFeatureFlags::NEEDS_MEMO));
     matches_selector_ready(dom, node, sel, ctx, cache) == MatchResult::Matched && !cache.exhausted
 }
 
@@ -272,7 +272,7 @@ pub(crate) fn subject_can_match<D: DomView>(
     if ops_refer_to_scope(subject) {
         return true;
     }
-    cache.begin_match(sel.flags.needs_memo);
+    cache.begin_match(sel.flags.contains(SelectorFeatureFlags::NEEDS_MEMO));
     dom.is_element(node)
         && match_compound(dom, node, subject, ctx, cache) == MatchResult::Matched
         && !cache.exhausted
@@ -315,7 +315,8 @@ pub(crate) fn matches_selector_list_with_cache<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
-    let needs_memo = list.selectors.iter().any(|sel| sel.flags.needs_memo);
+    let flag = |sel: &Sel| sel.flags.contains(SelectorFeatureFlags::NEEDS_MEMO);
+    let needs_memo = list.selectors.iter().any(flag);
     cache.begin_match(needs_memo);
     list.selectors
         .iter()
@@ -479,7 +480,8 @@ fn prev_element_sibling<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
 
 /// Whether `ops` refer to the enclosing `:scope` or `&`. Inner lists answer from their flags.
 pub(crate) fn ops_refer_to_scope(ops: &[SelectorOp]) -> bool {
-    let refers = |list: &[Sel]| list.iter().any(|sel| sel.flags.refers_to_scope);
+    let scoped = |sel: &Sel| sel.flags.contains(SelectorFeatureFlags::REFERS_TO_SCOPE);
+    let refers = |list: &[Sel]| list.iter().any(scoped);
     ops.iter().any(|op| match op {
         SelectorOp::Pseudo(PseudoClass::Scope) | SelectorOp::Anchor => true,
         SelectorOp::Is(list) => refers(list),

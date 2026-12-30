@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use super::SelectorFeatureFlags as Flags;
 use crate::dom::{DomView, ElementState, TestDom};
 use crate::limits::StyleLimits;
 
@@ -325,11 +326,11 @@ fn features_and_limits() {
     assert!(features.states.contains(ElementState::HOVER));
     assert!(features.uses_structural);
     assert!(!features.uses_has);
-    assert!(selector.flags.has_attrs);
-    assert!(selector.flags.states.contains(ElementState::HOVER));
-    assert!(selector.flags.uses_structural);
-    assert!(!selector.flags.uses_has);
-    assert!(compile("div:has(.x)").flags.uses_has);
+    assert!(selector.flags.contains(Flags::HAS_ATTRS));
+    assert!(selector.required_states.contains(ElementState::HOVER));
+    assert!(selector.flags.contains(Flags::USES_STRUCTURAL));
+    assert!(!selector.flags.contains(Flags::USES_HAS));
+    assert!(compile("div:has(.x)").flags.contains(Flags::USES_HAS));
     let deep = format!("{}div{}", ":is(".repeat(140), ")".repeat(140));
     assert_eq!(
         parse_selector_list(&deep, &StyleLimits::default()).unwrap_err(),
@@ -373,9 +374,9 @@ fn selector_name_walkers_reach_nested_lists() {
     assert_eq!(features.ids, ids);
     assert!(features.uses_has);
     assert!(features.uses_structural);
-    assert!(selector.flags.has_attrs);
-    assert!(selector.flags.uses_has);
-    assert!(selector.flags.uses_structural);
+    assert!(selector.flags.contains(Flags::HAS_ATTRS));
+    assert!(selector.flags.contains(Flags::USES_HAS));
+    assert!(selector.flags.contains(Flags::USES_STRUCTURAL));
 }
 
 #[test]
@@ -681,15 +682,15 @@ fn rule_feature_set_invalidation_scopes() {
     };
     let mut features = RuleFeatureSet::default();
     features.collect_selectors([&compile(".self")]);
-    let set = features.invalidation_for_class("self").unwrap();
+    let set = features.scope_for_class("self");
     assert_eq!(set, scope(true, false, false));
     features.collect_selectors([&compile(".anc .child")]);
-    let anc = features.invalidation_for_class("anc").unwrap();
+    let anc = features.scope_for_class("anc");
     assert_eq!(anc, scope(false, true, false));
-    let child = features.invalidation_for_class("child").unwrap();
+    let child = features.scope_for_class("child");
     assert_eq!(child, scope(true, false, false));
     features.collect_selectors([&compile("#prev + .next")]);
-    let prev = features.invalidation_for_id("prev").unwrap();
+    let prev = features.scope_for_id("prev");
     assert_eq!(
         prev,
         InvalidationScope {
@@ -697,11 +698,10 @@ fn rule_feature_set_invalidation_scopes() {
             ..scope(false, false, false)
         }
     );
-    let next = features.invalidation_for_class("next").unwrap();
+    let next = features.scope_for_class("next");
     assert_eq!(next, scope(true, false, false));
     features.collect_selectors([&compile(".a + .b .c")]);
-    let scope_of =
-        |features: &RuleFeatureSet, class: &str| features.invalidation_for_class(class).unwrap();
+    let scope_of = |features: &RuleFeatureSet, class: &str| features.scope_for_class(class);
     assert_eq!(
         scope_of(&features, "a"),
         InvalidationScope {
@@ -712,9 +712,12 @@ fn rule_feature_set_invalidation_scopes() {
     assert_eq!(scope_of(&features, "b"), scope(false, true, false));
     assert_eq!(scope_of(&features, "c"), scope(true, false, false));
     features.collect_selectors([&compile("[data-x] .y:hover")]);
-    let attr = features.invalidation_for_attr("data-x").unwrap();
+    let attr = features.scope_for_attr("data-x");
     assert_eq!(attr, scope(false, true, false));
-    assert!(features.invalidation_for_class("missing").is_none());
+    assert_eq!(
+        features.scope_for_class("missing"),
+        InvalidationScope::default()
+    );
 }
 
 /// Cached matching must give the same answer as a plain search for every element, in any order.

@@ -231,9 +231,11 @@ pub fn caret_color(pool: &StylePool, style: StyleId) -> Rgba8 {
 pub fn form_control_metrics(pool: &StylePool, style: StyleId) -> (f32, f32) {
     let box_ = pool.get(style);
     let raw = box_.used_font_size(pool.effective_zoom(style));
-    let font_size = (raw.is_finite() && raw > 0.0)
-        .then_some(raw)
-        .unwrap_or(16.0);
+    let font_size = if raw.is_finite() && raw > 0.0 {
+        raw
+    } else {
+        16.0
+    };
     let line_height = match box_.line_height {
         LineHeightValue::Normal => font_size * 1.2,
         LineHeightValue::Number(n) => (font_size * n).max(1.0),

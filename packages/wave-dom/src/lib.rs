@@ -40,12 +40,15 @@ mod restyle_reads_tests;
 mod rule_change;
 pub mod sand_change;
 mod sand_damage;
+pub mod sand_access;
 pub mod sand_dom;
 #[cfg(test)]
 mod sand_hint_tests;
 pub mod sand_inline;
+pub mod sand_media;
 pub mod sand_query;
 pub mod sand_sheets;
+pub mod sand_driver;
 mod selector_features;
 mod selectors;
 pub mod serialize;
@@ -759,6 +762,7 @@ struct SheetArrival {
 #[derive(Clone)]
 pub struct PreparsedStylesheet {
     sheet: ServoArc<Stylesheet>,
+    css: Arc<str>,
     quirks: QuirksMode,
     media: Option<String>,
     references: attr_references::AttrReferences,
@@ -814,6 +818,8 @@ impl InlineStyleCache {
 /// An author stylesheet entry with its owning DOM node and media list.
 pub(crate) struct AuthorSheetEntry {
     pub sheet: ServoArc<Stylesheet>,
+    pub css: Arc<str>,
+    pub base_url: Option<Url>,
     pub owner: Option<NodeId>,
     pub media: Option<String>,
     pub disabled: bool,
@@ -821,6 +827,13 @@ pub(crate) struct AuthorSheetEntry {
     pub has_sibling_selector: bool,
     pub rule_texts: Option<KnownRules>,
     pub load: u32,
+}
+
+/// A shadow root sheet's text and media, in the order of its owner's `sheet_owners`.
+#[derive(Clone)]
+pub(crate) struct ShadowSheetEntry {
+    pub css: Arc<str>,
+    pub media: Option<String>,
 }
 
 /// Result of writing an attribute on a node.
@@ -859,7 +872,10 @@ pub struct Document {
     pub(crate) url_extra_data: UrlExtraData,
     pub(crate) shared_lock: SharedRwLock,
     pub(crate) stylist: Box<Stylist>,
+    pub(crate) styles: Box<RefCell<crate::sand_driver::SandStyles>>,
     pub(crate) author_stylesheets: Vec<AuthorSheetEntry>,
+    /// The text of each shadow root's sheets, in the same order as its `sheet_owners`.
+    pub(crate) shadow_sheet_entries: FxHashMap<NodeId, Vec<ShadowSheetEntry>>,
     /// Parsed media lists shared by the `@media` rules of the page, keyed by their text.
     media_lists: RefCell<FxHashMap<Box<str>, ServoArc<Locked<MediaList>>>>,
     pub(crate) stylo_scratch: stylo_bridge::StyleScratchRef,
@@ -959,6 +975,8 @@ impl Document {
             shared_lock,
             stylist,
             author_stylesheets: Vec::new(),
+            shadow_sheet_entries: FxHashMap::default(),
+            styles: Box::new(RefCell::new(crate::sand_driver::SandStyles::empty())),
             media_lists: RefCell::default(),
             stylo_scratch: stylo_bridge::StyleScratch::new(),
             viewport,

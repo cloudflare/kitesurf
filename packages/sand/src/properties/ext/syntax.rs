@@ -134,16 +134,15 @@ pub enum ComponentKind {
 #[derive(Clone, Copy, Debug)]
 pub struct Component<'a> {
     kind: ComponentKind,
-    text: &'a str,
-    inner: &'a str,
-    name: &'a str,
-    unit: &'a str,
+    src: &'a str,
+    text: Span,
+    inner: Span,
+    name: Span,
+    unit: Span,
     number: f32,
     is_int: bool,
     next: usize,
     inner_start: usize,
-    inner_end: usize,
-    inner_offset: u32,
     closed: bool,
 }
 
@@ -152,16 +151,16 @@ impl<'a> Component<'a> {
         self.kind
     }
     pub fn text(self) -> &'a str {
-        self.text
+        self.text.slice(self.src)
     }
     pub fn inner(self) -> &'a str {
-        self.inner
+        self.inner.slice(self.src)
     }
     pub fn name(self) -> &'a str {
-        self.name
+        self.name.slice(self.src)
     }
     pub fn unit(self) -> &'a str {
-        self.unit
+        self.unit.slice(self.src)
     }
     pub fn number(self) -> f32 {
         self.number
@@ -181,27 +180,14 @@ fn tokenize_buf(text: &str, limits: &StyleLimits) -> Vec<Token> {
     tokens
 }
 
-fn shift_token(token: &mut Token, base: u32) {
-    token.span.start = token.span.start.saturating_sub(base);
-    token.span.end = token.span.end.saturating_sub(base);
-    if let TokenKind::Dimension {
-        unit_start,
-        unit_end,
-        ..
-    } = &mut token.kind
-    {
-        *unit_start = unit_start.saturating_sub(base);
-        *unit_end = unit_end.saturating_sub(base);
-    }
-}
-
 /// Cursor over the component values of one value text.
 pub struct Input<'a> {
     src: &'a str,
-    tokens: Vec<Token>,
+    tokens: Cow<'a, [Token]>,
     pos: usize,
     limits: &'a StyleLimits,
     depth: u16,
+    scope_end: usize,
     close_cache: Cell<(usize, usize)>,
 }
 
@@ -209,18 +195,23 @@ impl<'a> Input<'a> {
     /// Tokenize `text` into a fresh cursor.
     pub fn new(text: &'a str, limits: &'a StyleLimits) -> Option<Self> {
         let tokens = tokenize_buf(text, limits);
-        Some(Self::from_tokens(text, tokens, limits))
+        Some(Self::from_tokens(text, Cow::Owned(tokens), limits))
     }
 
-    fn from_tokens(text: &'a str, tokens: Vec<Token>, limits: &'a StyleLimits) -> Self {
+    fn from_tokens(text: &'a str, tokens: Cow<'a, [Token]>, limits: &'a StyleLimits) -> Self {
         Self {
             src: text,
             tokens,
             pos: 0,
             limits,
             depth: 0,
+            scope_end: text.len(),
             close_cache: Cell::new((usize::MAX, usize::MAX)),
         }
+    }
+
+    fn from_slice(text: &'a str, tokens: &'a [Token], limits: &'a StyleLimits) -> Self {
+        Self::from_tokens(text, Cow::Borrowed(tokens), limits)
     }
 
     pub fn save(&self) -> usize {
@@ -242,7 +233,7 @@ impl<'a> Input<'a> {
         if matches!(token.kind, TokenKind::Eof) {
             return None;
         }
-        self.src.get(token.span.start as usize..)
+        self.src.get(token.span.start as usize..self.scope_end)
     }
 
     /// Consume every remaining component value.
@@ -262,30 +253,24 @@ impl<'a> Input<'a> {
         if depth > self.limits.max_nesting_depth {
             return None;
         }
-        let inner = component.inner();
-        let base = component.inner_offset;
-        let source = self
-            .tokens
-            .get(component.inner_start..component.inner_end)?;
-        let mut tokens = Vec::with_capacity(source.len() + 1);
-        for token in source {
-            let mut token = *token;
-            shift_token(&mut token, base);
-            tokens.push(token);
-        }
-        if !matches!(tokens.last().map(|token| token.kind), Some(TokenKind::Eof)) {
-            let len = inner.len().min(u32::MAX as usize) as u32;
-            tokens.push(Token {
-                kind: TokenKind::Eof,
-                span: Span::new(len, len),
-            });
-        }
+        let inner_end = component.next - usize::from(component.closed);
+        let range = component.inner_start..inner_end;
+        let tokens = match &self.tokens {
+            Cow::Borrowed(slice) => Cow::Borrowed((*slice).get(range)?),
+            Cow::Owned(slice) => {
+                let source = slice.get(range)?;
+                let mut tokens = Vec::with_capacity(source.len());
+                tokens.extend_from_slice(source);
+                Cow::Owned(tokens)
+            }
+        };
         Some(Input {
-            src: inner,
+            src: self.src,
             tokens,
             pos: 0,
             limits: self.limits,
             depth,
+            scope_end: component.inner.end as usize,
             close_cache: Cell::new((usize::MAX, usize::MAX)),
         })
     }
@@ -337,19 +322,17 @@ impl<'a> Input<'a> {
     fn component_at(&self, index: usize) -> Option<Component<'a>> {
         let token = self.tokens.get(index)?;
         let span = token.span;
-        let start = span.start as usize;
         let mut component = Component {
             kind: ComponentKind::Other,
-            text: span.slice(self.src),
-            inner: "",
-            name: "",
-            unit: "",
+            src: self.src,
+            text: span,
+            inner: Span::default(),
+            name: Span::default(),
+            unit: Span::default(),
             number: 0.0,
             is_int: false,
             next: index + 1,
             inner_start: 0,
-            inner_end: 0,
-            inner_offset: 0,
             closed: true,
         };
         match token.kind {
@@ -373,10 +356,7 @@ impl<'a> Input<'a> {
             } => {
                 component.kind = ComponentKind::Dimension;
                 component.number = value;
-                component.unit = self
-                    .src
-                    .get(unit_start as usize..unit_end as usize)
-                    .unwrap_or("");
+                component.unit = Span::new(unit_start, unit_end);
             }
             TokenKind::Hash { .. } => component.kind = ComponentKind::Hash,
             TokenKind::Delim(ch) => component.kind = ComponentKind::Delim(ch),
@@ -389,27 +369,21 @@ impl<'a> Input<'a> {
                     ComponentKind::Block
                 };
                 if is_function {
-                    let raw = span.slice(self.src);
-                    component.name = raw.strip_suffix('(').unwrap_or(raw);
+                    component.name = Span::new(span.start, span.end.saturating_sub(1));
                 }
                 component.inner_start = index + 1;
-                component.inner_offset = span.end;
                 match self.find_close(index) {
                     Some(close) => {
                         let close_span = self.tokens.get(close)?.span;
-                        component.text = self.src.get(start..close_span.end as usize).unwrap_or("");
-                        component.inner = self
-                            .src
-                            .get(span.end as usize..close_span.start as usize)
-                            .unwrap_or("");
+                        component.text = Span::new(span.start, close_span.end);
+                        component.inner = Span::new(span.end, close_span.start);
                         component.next = close + 1;
-                        component.inner_end = close;
                     }
                     None => {
-                        component.text = self.src.get(start..).unwrap_or("");
-                        component.inner = self.src.get(span.end as usize..).unwrap_or("");
+                        let end = self.scope_end.min(u32::MAX as usize) as u32;
+                        component.text = Span::new(span.start, end);
+                        component.inner = Span::new(span.end, end);
                         component.next = self.tokens.len();
-                        component.inner_end = self.tokens.len();
                         component.closed = false;
                     }
                 }
@@ -784,8 +758,15 @@ fn parse_any_order<'a>(
     ctx: &ExtCtx<'_>,
     depth: u16,
 ) -> Option<Option<ExtValue>> {
-    let mut used = vec![false; alternatives.len()];
-    let mut values: Vec<Option<ExtValue>> = vec![None; alternatives.len()];
+    const INLINE: usize = 4;
+    let mut inline: [Option<ExtValue>; INLINE] = std::array::from_fn(|_| None);
+    let mut spill: Vec<Option<ExtValue>>;
+    let slots: &mut [Option<ExtValue>] = if alternatives.len() <= INLINE {
+        &mut inline[..alternatives.len()]
+    } else {
+        spill = vec![None; alternatives.len()];
+        &mut spill
+    };
     let mut count = 0usize;
     loop {
         let mark = input.save();
@@ -794,14 +775,13 @@ fn parse_any_order<'a>(
         }
         let mut matched = false;
         for (index, alternative) in alternatives.iter().enumerate() {
-            if used[index] {
+            if slots[index].is_some() {
                 continue;
             }
             input.restore(mark);
             match parse_node(alternative, input, pool, ctx, depth + 1) {
                 Some(Some(value)) if input.save() != mark => {
-                    used[index] = true;
-                    values[index] = Some(value);
+                    slots[index] = Some(value);
                     count += 1;
                     matched = true;
                     break;
@@ -817,10 +797,13 @@ fn parse_any_order<'a>(
     if count == 0 {
         return None;
     }
-    let items = values.into_iter().flatten().collect::<Vec<_>>();
+    let items = slots
+        .iter_mut()
+        .filter_map(Option::take)
+        .collect::<Box<[_]>>();
     Some(Some(ExtValue::List {
         sep: Sep::Space,
-        items: items.into_boxed_slice(),
+        items,
     }))
 }
 
@@ -1999,20 +1982,19 @@ pub(super) fn parse_bare(syntax: &'static Syntax, text: &str, _ctx: &ExtCtx<'_>)
     }
 }
 
+/// `None` continues; `Some(None)` stops the scan; `Some(Some(word))` matches.
+fn leading(syntax: &'static Syntax, text: &str) -> Option<Option<&'static str>> {
+    match syntax {
+        Syntax::Keywords(table) => find_ci(table, text).map(Some),
+        Syntax::OneOf(alternatives) => alternatives.iter().find_map(|alt| leading(alt, text)),
+        _ => Some(None),
+    }
+}
+
 /// Match a lone keyword without tokenizing. Only keyword tables tried before any other
 /// alternative count, so the result is the one the full parser would give.
 fn leading_keyword(syntax: &'static Syntax, text: &str) -> Option<&'static str> {
-    let alternatives = match syntax {
-        Syntax::OneOf(alternatives) => *alternatives,
-        single => std::slice::from_ref(single),
-    };
-    alternatives
-        .iter()
-        .map_while(|alternative| match alternative {
-            Syntax::Keywords(table) => Some(*table),
-            _ => None,
-        })
-        .find_map(|table| find_ci(table, text))
+    leading(syntax, text).flatten()
 }
 
 /// Parse `text` completely against `syntax`.
@@ -2025,25 +2007,25 @@ pub fn parse(
     if let Some(keyword) = leading_keyword(syntax, text) {
         return Some(ExtValue::Keyword(keyword));
     }
-    let tokens = tokenize_buf(text, ctx.limits);
-    let stack = unclosed_stack(&tokens, usize::from(ctx.limits.max_nesting_depth))?;
-    let closed = if stack.is_empty() {
-        None
-    } else {
-        Some(close_text(text, &stack))
-    };
-    let mut input = match closed.as_deref() {
-        None => Input::from_tokens(text, tokens, ctx.limits),
-        Some(closed_text) => {
-            drop(tokens);
-            Input::new(closed_text, ctx.limits)?
+    let mut closed = None;
+    let value = with_tokens(text, ctx.limits, |tokens| {
+        let stack = unclosed_stack(tokens, usize::from(ctx.limits.max_nesting_depth))?;
+        if !stack.is_empty() {
+            closed = Some(close_text(text, &stack));
+            return None;
         }
-    };
-    let value = parse_node(syntax, &mut input, pool, ctx, 0)??;
-    if input.peek().is_some() {
-        return None;
+        let mut input = Input::from_slice(text, tokens, ctx.limits);
+        let value = parse_node(syntax, &mut input, pool, ctx, 0)??;
+        input.peek().is_none().then_some(value)
+    });
+    if let Some(closed_text) = closed {
+        return with_tokens(&closed_text, ctx.limits, |tokens| {
+            let mut input = Input::from_slice(&closed_text, tokens, ctx.limits);
+            let value = parse_node(syntax, &mut input, pool, ctx, 0)??;
+            input.peek().is_none().then_some(value)
+        });
     }
-    Some(value)
+    value
 }
 
 #[cfg(test)]

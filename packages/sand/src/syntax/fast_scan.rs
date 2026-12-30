@@ -10,6 +10,8 @@ use crate::limits::StyleLimits;
 
 use super::Span;
 
+pub mod stream;
+
 #[derive(Clone, Debug)]
 pub enum FastRule {
     LeafStyle {
@@ -642,6 +644,9 @@ pub(crate) fn skip_decl_trivia(bytes: &[u8], i: usize, hi: usize) -> usize {
 /// Skips trivia at the top level of a stylesheet, where CDO and CDC are ignored.
 #[inline(never)]
 pub(crate) fn skip_top_level_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
+    if i == 0 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
     loop {
         i = skip_trivia(bytes, i, hi);
         if i + 4 <= hi && bytes.get(i..i + 4) == Some(&b"<!--"[..]) {
@@ -1146,31 +1151,41 @@ pub fn scan_stylesheet_fast(
     out
 }
 
-/// Returns the preludes of leading @namespace rules before any other rule.
-pub fn scan_leading_namespaces(src: &str, _limits: &StyleLimits) -> Vec<Span> {
+/// Scans leading @charset, @import, @namespace and @layer statements, pushing each
+/// @namespace prelude, and reports whether the leading region reaches the end of `src`.
+pub(crate) fn scan_leading_into(src: &str, out: &mut Vec<Span>) -> bool {
     let bytes = src.as_bytes();
     let hi = src.len();
-    let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < hi {
         pos = skip_top_level_trivia(bytes, pos, hi);
-        if pos >= hi || bytes.get(pos) != Some(&b'@') || !starts_ident(bytes, pos + 1, hi) {
-            break;
+        if pos >= hi {
+            return true;
+        }
+        if bytes.get(pos) != Some(&b'@') || !starts_ident(bytes, pos + 1, hi) {
+            return false;
         }
         let name_end = scan_ident(bytes, pos + 1, hi);
         let name = Span::new((pos + 1) as u32, name_end as u32).slice(src);
         let (term, kind) = scan_statement(bytes, name_end, hi, false, true);
         if kind == b'{' {
-            break;
+            return false;
         }
         let prelude = trim_span(bytes, name_end, term);
         if crate::ascii::eq_ci(name, "namespace") {
             out.push(prelude);
         } else if !crate::ascii::eq_ci_any(name, &["charset", "import", "layer"]) {
-            break;
+            return false;
         }
         pos = if kind == b';' { term + 1 } else { term };
     }
+    true
+}
+
+/// Returns the preludes of leading @namespace rules before any other rule.
+pub fn scan_leading_namespaces(src: &str, _limits: &StyleLimits) -> Vec<Span> {
+    let mut out = Vec::new();
+    scan_leading_into(src, &mut out);
     out
 }
 

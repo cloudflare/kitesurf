@@ -18,7 +18,8 @@ macro_rules! map_enum {
     };
 }
 
-fn map_display(value: sc::DisplayMode) -> ws::DisplayMode {
+/// The Wave display mode of a Sand one.
+pub fn map_display(value: sc::DisplayMode) -> ws::DisplayMode {
     use sc::DisplayMode as S;
     use ws::DisplayMode as W;
     match value {
@@ -46,6 +47,8 @@ fn map_display(value: sc::DisplayMode) -> ws::DisplayMode {
         S::FlowRoot => W::FlowRoot,
         S::Ruby => W::Ruby,
         S::BlockRuby => W::BlockRuby,
+        S::Math => W::InlineBlock,
+        S::BlockMath => W::Block,
         S::RubyBase | S::RubyBaseContainer | S::RubyTextContainer => W::Inline,
         S::RubyText => W::RubyText,
     }

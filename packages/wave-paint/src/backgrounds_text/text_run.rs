@@ -25,13 +25,13 @@ use wave_layout::geometry::{snap_to_pixel, PhysicalRect};
 use wave_layout::view::{LayoutView, Piece};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ResolvedTextRunStyle {
-    pub(super) color: Rgba8,
-    pub(super) opacity: f32,
-    pub(super) decorations: DecorationList,
-    pub(super) shadows: Vec<TextShadowSpec>,
-    pub(super) glyph_style: GlyphRunStyle,
-    pub(super) rtl_override: bool,
+pub(crate) struct ResolvedTextRunStyle {
+    pub(crate) color: Rgba8,
+    pub(crate) opacity: f32,
+    pub(crate) decorations: DecorationList,
+    pub(crate) shadows: Vec<TextShadowSpec>,
+    pub(crate) glyph_style: GlyphRunStyle,
+    pub(crate) rtl_override: bool,
 }
 
 /// Round half away from zero without the libm roundf call; wasm has floor and copysign.

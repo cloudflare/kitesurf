@@ -135,7 +135,7 @@ const LINE_CULL_SLANT: f32 = 0.25;
 pub(crate) struct LineCullCache {
     fonts: FxHashMap<(u32, u32), Option<[f32; 4]>>,
     runs: FxHashMap<(Option<NodeId>, Option<BoxId>, u32), Option<f32>>,
-    pub(super) filters: FxHashMap<NodeId, bool>,
+    pub(crate) filters: FxHashMap<NodeId, bool>,
 }
 
 impl LineCullCache {
@@ -415,11 +415,8 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
     line_cache.clear();
     let mut style_cache = std::mem::take(&mut scratch.style_cache);
     style_cache.clear();
-    let mut fragment_lines = view.lines_with_items(fragment);
-    loop {
-        let Some((line, items)) = fragment_lines.next() else {
-            break;
-        };
+    let fragment_lines = view.lines_with_items(fragment);
+    for (line, items) in fragment_lines {
         if line_is_outside(sink, ctx, view, line, items, &mut cull_cache) {
             continue;
         }
@@ -559,7 +556,7 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
     scratch.style_cache = style_cache;
 }
 
-pub(super) fn decoration_target(
+pub(crate) fn decoration_target(
     ctx: &LinePaintContext<'_>,
     local: PhysicalRect,
     margin_offset_x: f32,
@@ -672,13 +669,13 @@ pub(super) struct InlineRunStyle {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct LineInlineCache {
-    decorations: FxHashMap<NodeId, PhysicalRect>,
-    line_rect: Option<PhysicalRect>,
+pub(crate) struct LineInlineCache {
+    pub(crate) decorations: FxHashMap<NodeId, PhysicalRect>,
+    pub(crate) line_rect: Option<PhysicalRect>,
     steps: FxHashMap<NodeId, InlineEffectStep>,
     terminal_steps: FxHashMap<NodeId, InlineEffectStep>,
-    effect_chains: FxHashMap<NodeId, ()>,
-    pub(super) opacity: FxHashMap<NodeId, f32>,
+    pub(crate) effect_chains: FxHashMap<NodeId, ()>,
+    pub(crate) opacity: FxHashMap<NodeId, f32>,
     depths: FxHashMap<NodeId, usize>,
     clip_text: FxHashMap<NodeId, bool>,
     walked: Vec<NodeId>,
@@ -703,7 +700,8 @@ impl LineInlineCache {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum InlineEffectStep {
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum InlineEffectStep {
     Stop,
     Continue,
     Apply(EffectLayerSpec),
@@ -736,7 +734,7 @@ fn cached_inline_effect_step(
     step
 }
 
-pub(super) fn inline_effect_specs(
+pub(crate) fn inline_effect_specs(
     ctx: &LinePaintContext<'_>,
     start_node: NodeId,
     own_node: Option<NodeId>,
@@ -812,7 +810,7 @@ pub(super) fn inline_effect_specs(
     specs
 }
 
-pub(super) fn paint_with_inline_effects<S: PaintSink>(
+pub(crate) fn paint_with_inline_effects<S: PaintSink>(
     sink: &mut S,
     effects: &[EffectLayerSpec],
     paint: &mut dyn FnMut(&mut S),

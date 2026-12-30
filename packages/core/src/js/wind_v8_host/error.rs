@@ -102,7 +102,11 @@ fn define_stack(error: &JsValue, stack: &str) {
     let (yes, no) = (JsValue::TRUE, JsValue::FALSE);
     let stack = JsValue::from_str(stack);
     let descriptor = glue::descriptor(1 | 8 | 16 | 32, &stack, &none, &none, &yes, &no, &yes);
-    let _ = js_sys::Reflect::define_property(error.unchecked_ref(), &"stack".into(), &descriptor);
+    let _ = js_sys::Reflect::define_property::<JsValue>(
+        error.unchecked_ref(),
+        &"stack".into(),
+        &descriptor,
+    );
 }
 
 pub(crate) fn error_to_js(error: &RuntimeError) -> JsValue {

@@ -86,6 +86,13 @@ impl Document {
             current.remove(state);
         }
         el.set_state(current);
+        if state_changed {
+            self.styles.borrow_mut().note_state_change(
+                self,
+                node,
+                crate::sand_access::sand_state(state),
+            );
+        }
         if depends {
             self.mark_node_dirty(node, true, true);
             if !precise {
@@ -333,6 +340,11 @@ impl Document {
             if let Some(el) = self.element_mut(node) {
                 el.set_state(new_state);
             }
+            self.styles.borrow_mut().note_state_change(
+                self,
+                node,
+                crate::sand_access::sand_state(old_state ^ new_state),
+            );
         }
         if is_control && self.set_control_invalid(node, invalid) {
             self.rare_doc_mut().form_validity_dirty = true;

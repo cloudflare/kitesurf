@@ -5,7 +5,7 @@
 //! Effect layer specs from a Sand computed style, sharing the Stylo geometry.
 
 use sand::computed::shapes::ClipPathSpec;
-use sand::computed::{StyleId, StylePool};
+use sand::computed::{LengthPct, LengthPctAuto, StyleId, StylePool};
 use sand::properties::ext::ExtValue;
 use sand::properties::PropertyId;
 use wave_dom::Document;
@@ -188,6 +188,63 @@ pub fn extract_effect_spec_with_border_rect(
         None,
         None,
     )
+}
+
+fn margin_edge(pool: &StylePool, value: LengthPctAuto, basis: f32) -> f32 {
+    let value = match value {
+        LengthPctAuto::Px(px) => LengthPct::Px(px),
+        LengthPctAuto::Pct(pct) => LengthPct::Pct(pct),
+        LengthPctAuto::Calc { px, pct } => LengthPct::Calc { px, pct },
+        LengthPctAuto::Expr(id) => LengthPct::Expr(id),
+        _ => return 0.0,
+    };
+    super::resolve_length(pool, value, basis.max(0.0)).max(0.0)
+}
+
+/// The resolved margin edges of `style`, with percentages of `basis`.
+pub(crate) fn computed_margin_edges(pool: &StylePool, style: StyleId, basis: f32) -> PhysicalEdges {
+    let margin = pool.get(style).margin;
+    PhysicalEdges {
+        top: margin_edge(pool, margin[0], basis),
+        right: margin_edge(pool, margin[1], basis),
+        bottom: margin_edge(pool, margin[2], basis),
+        left: margin_edge(pool, margin[3], basis),
+    }
+}
+
+/// Extract group effects for an inline element using its decoration bounds.
+pub fn extract_inline_effect_spec(
+    pool: &StylePool,
+    style: StyleId,
+    doc: &Document,
+    border_rect: PhysicalRect,
+) -> EffectLayerSpec {
+    let radii = border_radii(pool, style, border_rect);
+    let border = computed_border_widths(pool, style);
+    let padding = PhysicalEdges::default();
+    let margin = computed_margin_edges(pool, style, border_rect.width);
+    let margin_rect = PhysicalRect {
+        x: border_rect.x - margin.left,
+        y: border_rect.y - margin.top,
+        width: border_rect.width + margin.left + margin.right,
+        height: border_rect.height + margin.top + margin.bottom,
+    };
+    let mut spec = build_effect_spec(
+        pool,
+        style,
+        doc,
+        border_rect,
+        border_rect,
+        border_rect,
+        margin_rect,
+        radii,
+        border,
+        padding,
+        None,
+        None,
+    );
+    spec.opacity = 1.0;
+    spec
 }
 
 #[cfg(test)]

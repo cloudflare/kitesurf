@@ -8,6 +8,7 @@ use sand::computed::bg_filters::FilterOp;
 use sand::computed::{BorderCollapse, DisplayMode, PositionKind, StyleId, StylePool, Visibility};
 use sand::properties::ext::ExtValue;
 use sand::properties::PropertyId;
+use wave_layout::sand_style::map_display;
 use wave_layout::style_extract::{
     DisplayMode as WaveDisplayMode, FontFamilies, PositionKind as WavePositionKind,
 };
@@ -45,36 +46,7 @@ const WILL_CHANGE_CB: [&str; 11] = [
 
 /// The Wave display mode of `style`, as layout reads it.
 pub(crate) fn display(pool: &StylePool, style: StyleId) -> WaveDisplayMode {
-    use DisplayMode as S;
-    use WaveDisplayMode as W;
-    match pool.get(style).display {
-        S::None => W::None,
-        S::Contents => W::Contents,
-        S::Block => W::Block,
-        S::Inline => W::Inline,
-        S::InlineBlock => W::InlineBlock,
-        S::Flex => W::Flex,
-        S::InlineFlex => W::InlineFlex,
-        S::Grid => W::Grid,
-        S::InlineGrid => W::InlineGrid,
-        S::Table => W::Table,
-        S::InlineTable => W::InlineTable,
-        S::TableRowGroup => W::TableRowGroup,
-        S::TableHeaderGroup => W::TableHeaderGroup,
-        S::TableFooterGroup => W::TableFooterGroup,
-        S::TableRow => W::TableRow,
-        S::TableCell => W::TableCell,
-        S::TableColumn => W::TableColumn,
-        S::TableColumnGroup => W::TableColumnGroup,
-        S::TableCaption => W::TableCaption,
-        S::ListItem | S::FlowRootListItem | S::InlineListItem => W::ListItem,
-        S::InlineFlowRootListItem => W::InlineBlock,
-        S::FlowRoot => W::FlowRoot,
-        S::Ruby => W::Ruby,
-        S::BlockRuby => W::BlockRuby,
-        S::RubyBase | S::RubyBaseContainer | S::RubyTextContainer => W::Inline,
-        S::RubyText => W::RubyText,
-    }
+    map_display(pool.get(style).display)
 }
 
 /// Which side of the line `style` puts its box on.
@@ -90,6 +62,7 @@ pub(crate) fn display_outside(pool: &StylePool, style: StyleId) -> DisplayOutsid
         | D::InlineTable
         | D::InlineListItem
         | D::InlineFlowRootListItem
+        | D::Math
         | D::Ruby => DisplayOutside::Inline,
         D::RubyBase | D::RubyBaseContainer | D::RubyText | D::RubyTextContainer => {
             DisplayOutside::InternalRuby
@@ -108,6 +81,7 @@ pub(crate) fn display_outside(pool: &StylePool, style: StyleId) -> DisplayOutsid
         | D::ListItem
         | D::FlowRoot
         | D::FlowRootListItem
+        | D::BlockMath
         | D::BlockRuby => DisplayOutside::Block,
     }
 }

@@ -144,7 +144,7 @@ fn auto_is_rtl<D: DomView>(dom: &D, node: NodeId) -> bool {
 }
 
 /// The direction the element sets for itself, if any. `Some(true)` is right-to-left.
-pub(crate) fn own_direction<D: DomView>(dom: &D, node: NodeId) -> Option<bool> {
+pub fn own_direction<D: DomView>(dom: &D, node: NodeId) -> Option<bool> {
     match declared_direction(dom, node)? {
         OwnDirection::Fixed(rtl) => Some(rtl),
         OwnDirection::Auto => Some(auto_is_rtl(dom, node)),

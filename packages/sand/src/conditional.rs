@@ -9,7 +9,9 @@ use std::borrow::Cow;
 use crate::dom::{MediaEnv, MediaType};
 use crate::limits::StyleLimits;
 use crate::properties::{lookup_property, lookup_shorthand};
+use crate::selectors::{parse_selector_list, PseudoElement, SelectorOp};
 use crate::selectors::parse_selector_list_strict;
+use crate::syntax::{parse_stylesheet, Rule, StyleRule};
 use crate::values::calc::{
     eval_calc, is_math_function, split_number_unit, EvalContext, ResolvedLengthPct,
 };
@@ -95,6 +97,100 @@ fn eval_media_query_list_dyn(prelude: &str, media: &dyn MediaEnv, limits: &Style
         return eval_media_query(trimmed, media, limits);
     }
     any
+}
+
+pub fn changed_media_selectors(
+    css: &str,
+    old: &dyn MediaEnv,
+    new: &dyn MediaEnv,
+    sheet_old: bool,
+    sheet_new: bool,
+    limits: &StyleLimits,
+) -> Option<Vec<String>> {
+    let sheet = parse_stylesheet(css, limits);
+    let mut changed = Changed {
+        old,
+        new,
+        limits,
+        out: Vec::new(),
+    };
+    changed.rules(&sheet.rules, css, sheet_old, sheet_new)?;
+    Some(changed.out)
+}
+
+struct Changed<'a> {
+    old: &'a dyn MediaEnv,
+    new: &'a dyn MediaEnv,
+    limits: &'a StyleLimits,
+    out: Vec<String>,
+}
+
+impl Changed<'_> {
+    fn rules(&mut self, rules: &[Rule], src: &str, was: bool, is: bool) -> Option<()> {
+        for rule in rules {
+            let (mut on_old, mut on_new) = (was, is);
+            match rule {
+                Rule::At(at) => {
+                    let raw = at.name_span.slice(src).trim();
+                    let name = raw.trim_start_matches('@').to_ascii_lowercase();
+                    if name == "media" {
+                        let q = at.prelude_span.slice(src);
+                        on_old = on_old && eval_media_query_list(q, &self.old, self.limits);
+                        on_new = on_new && eval_media_query_list(q, &self.new, self.limits);
+                    }
+                    if !on_old && !on_new {
+                        continue;
+                    }
+                    let hold = match name.as_str() {
+                        "media" | "supports" => true,
+                        "layer" => on_old == on_new,
+                        _ if on_old != on_new => return None,
+                        _ => false,
+                    };
+                    let before = self.out.len();
+                    self.rules(&at.nested_rules, src, on_old, on_new)?;
+                    if !hold && self.out.len() != before {
+                        return None;
+                    }
+                }
+                Rule::Style(style) => {
+                    if !on_old && !on_new {
+                        continue;
+                    }
+                    if on_old != on_new {
+                        self.add(style, src)?;
+                    }
+                    let before = self.out.len();
+                    self.rules(&style.nested_rules, src, on_old, on_new)?;
+                    if self.out.len() != before {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn add(&mut self, style: &StyleRule, src: &str) -> Option<()> {
+        let text = style.selector_span.slice(src).trim();
+        if text.contains('&') || text.to_ascii_lowercase().contains(":has(") {
+            return None;
+        }
+        let list = parse_selector_list(text, self.limits).ok()?;
+        for sel in &list.selectors {
+            let tracked = sel.pseudo_element.is_none()
+                || matches!(
+                    sel.pseudo_element,
+                    Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Marker)
+                );
+            let has = sel.ops.iter().any(|op| matches!(op, SelectorOp::Has(_)));
+            if !tracked || has {
+                return None;
+            }
+        }
+        self.out.push(text.to_owned());
+        Some(())
+    }
 }
 
 /// Evaluate an @supports condition (declarations, selectors, and/or/not).
