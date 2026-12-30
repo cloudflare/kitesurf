@@ -3,6 +3,7 @@ use wave_dom::element::NamespaceId;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_text::TextContext;
 
+use crate::geometry::IntrinsicSizes;
 use crate::tests::incremental_layout;
 use crate::LayoutEngine;
 
@@ -385,6 +386,33 @@ fn probe_entries_are_capped_per_box() {
     let other = crate::BoxId::from_index(2).expect("box id");
     cache.insert_probed(other, 0, super::Probed::default());
     assert_eq!(cache.probed.len(), super::MAX_PROBE_ENTRIES_PER_BOX + 1);
+}
+
+#[test]
+fn one_measurement_stays_inline_and_a_box_keeps_its_extras_across_a_rename() {
+    assert_eq!(size_of::<(u64, super::Stamped<IntrinsicSizes>)>(), 24);
+    assert_eq!(size_of::<(u64, super::Stamped<u32>)>(), 24);
+    let mut cache = super::MeasureCache::default();
+    let one = crate::BoxId::from_index(1).expect("box id");
+    let two = crate::BoxId::from_index(2).expect("box id");
+    let first = IntrinsicSizes {
+        min_content: 1.0,
+        max_content: 2.0,
+    };
+    let second = IntrinsicSizes {
+        min_content: 3.0,
+        max_content: 4.0,
+    };
+    cache.insert_intrinsic(one, 7, first);
+    cache.insert_intrinsic(one, 8, second);
+    assert_eq!(cache.get_intrinsic(one, 7), Some(first));
+    assert_eq!(cache.get_intrinsic(one, 8), Some(second));
+    cache.keep_boxes(|id| (id == one).then_some(two));
+    assert_eq!(cache.get_intrinsic(one, 7), None);
+    assert_eq!(cache.get_intrinsic(two, 7), Some(first));
+    assert_eq!(cache.get_intrinsic(two, 8), Some(second));
+    assert_eq!(cache.take_intrinsic(two, 7), Some(first));
+    assert_eq!(cache.get_intrinsic(two, 8), Some(second));
 }
 
 #[test]

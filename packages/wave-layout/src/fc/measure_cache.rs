@@ -47,16 +47,26 @@ struct Stamped<T> {
     used: u32,
 }
 
-/// Measurements of one kind, keyed by box and constraint hash.
+/// Measurements of one kind, keyed by box and constraint hash. The common single measurement
+/// sits in the map, and the few boxes with more keep the rest beside it.
 #[derive(Debug, Default)]
 struct StampMap<T> {
-    entries: ChunkedMap<SmallVec<[(u64, Stamped<T>); 1]>, BoxId>,
+    entries: ChunkedMap<(u64, Stamped<T>), BoxId>,
+    extra: FxHashMap<BoxId, Vec<(u64, Stamped<T>)>>,
 }
 
 impl<T: Copy> StampMap<T> {
     fn get(&mut self, box_id: BoxId, hash: u64, pass: u32, valid_from: &[u32]) -> Option<T> {
         let from = valid_from_at(valid_from, box_id);
-        let list = self.entries.get_mut(box_id)?;
+        let first = self.entries.get_mut(box_id)?;
+        if first.0 == hash {
+            if first.1.measured < from {
+                return None;
+            }
+            first.1.used = pass;
+            return Some(first.1.value);
+        }
+        let list = self.extra.get_mut(&box_id)?;
         let (_, entry) = list.iter_mut().find(|(known, _)| *known == hash)?;
         if entry.measured < from {
             return None;
@@ -71,7 +81,16 @@ impl<T: Copy> StampMap<T> {
             measured: pass,
             used: pass,
         };
-        let list = self.entries.get_or_default(box_id);
+        if let Some(first) = self.entries.get_mut(box_id) {
+            if first.0 == hash {
+                first.1 = stamped;
+                return false;
+            }
+        } else {
+            self.entries.insert(box_id, (hash, stamped));
+            return true;
+        }
+        let list = self.extra.entry(box_id).or_default();
         if let Some((_, entry)) = list.iter_mut().find(|(known, _)| *known == hash) {
             *entry = stamped;
             return false;
@@ -81,71 +100,101 @@ impl<T: Copy> StampMap<T> {
     }
 
     fn take(&mut self, box_id: BoxId, hash: u64, valid_from: &[u32]) -> Option<T> {
-        let list = self.entries.get_mut(box_id)?;
+        let first_hash = self.entries.get(box_id)?.0;
+        let from = valid_from_at(valid_from, box_id);
+        if first_hash == hash {
+            let (_, entry) = self.entries.remove(box_id).expect("the box has an answer");
+            if let Some(list) = self.extra.get_mut(&box_id) {
+                if !list.is_empty() {
+                    let next = list.remove(0);
+                    self.entries.insert(box_id, next);
+                }
+                if list.is_empty() {
+                    self.extra.remove(&box_id);
+                }
+            }
+            return (entry.measured >= from).then_some(entry.value);
+        }
+        let list = self.extra.get_mut(&box_id)?;
         let at = list.iter().position(|(known, _)| *known == hash)?;
         let (_, entry) = list.remove(at);
         let is_empty = list.is_empty();
         if is_empty {
-            self.entries.remove(box_id);
+            self.extra.remove(&box_id);
         }
-        (entry.measured >= valid_from_at(valid_from, box_id)).then_some(entry.value)
+        (entry.measured >= from).then_some(entry.value)
     }
 
     fn remove_box(&mut self, box_id: BoxId) {
         self.entries.remove(box_id);
+        self.extra.remove(&box_id);
     }
 
     fn len(&self) -> usize {
-        self.entries.iter().map(|(_, list)| list.len()).sum()
-    }
-
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut Stamped<T>> {
-        self.entries
-            .iter_mut()
-            .flat_map(|(_, list)| list.iter_mut().map(|(_, entry)| entry))
+        self.entries.len() + self.extra.values().map(Vec::len).sum::<usize>()
     }
 
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    /// Keep the measurements that keep accepts, dropping a box that loses its last one.
+    fn retain_measurements(&mut self, mut keep: impl FnMut(BoxId, &Stamped<T>) -> bool) {
+        self.entries.retain(|box_id, first| {
+            let Some(list) = self.extra.get_mut(&box_id) else {
+                return keep(box_id, &first.1);
+            };
+            list.retain(|(_, entry)| keep(box_id, entry));
+            if keep(box_id, &first.1) {
+                return true;
+            }
+            if list.is_empty() {
+                return false;
+            }
+            *first = list.remove(0);
+            true
+        });
+        self.extra
+            .retain(|box_id, list| !list.is_empty() && self.entries.contains_key(*box_id));
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Stamped<T>> {
+        let Self { entries, extra } = self;
+        entries.iter_mut().map(|(_, (_, entry))| entry).chain(
+            extra
+                .values_mut()
+                .flat_map(|list| list.iter_mut().map(|(_, entry)| entry)),
+        )
+    }
+
     fn prune(&mut self, pass: u32, valid_from: &[u32]) {
-        self.entries.retain(|box_id, list| {
-            let from = valid_from_at(valid_from, box_id);
-            list.retain(|(_, entry)| entry.used + 1 >= pass && entry.measured >= from);
-            !list.is_empty()
+        self.retain_measurements(|box_id, entry| {
+            entry.used + 1 >= pass && entry.measured >= valid_from_at(valid_from, box_id)
         });
     }
 
     fn keep_boxes(&mut self, new_id: &impl Fn(BoxId) -> Option<BoxId>, valid_from: &[u32]) {
-        let old = std::mem::take(&mut self.entries);
-        for (box_id, list) in old.into_entries() {
-            let Some(kept) = new_id(box_id) else {
-                continue;
-            };
-            let from = valid_from_at(valid_from, box_id);
-            let kept_list = self.entries.get_or_default(kept);
-            for (hash, entry) in list {
-                if entry.measured >= from {
-                    kept_list.push((hash, entry));
-                }
+        self.retain_measurements(|box_id, entry| {
+            entry.measured >= valid_from_at(valid_from, box_id)
+        });
+        self.entries.rename(|box_id| new_id(box_id));
+        for (box_id, list) in std::mem::take(&mut self.extra) {
+            if let Some(kept) = new_id(box_id) {
+                self.extra.insert(kept, list);
             }
         }
-        self.entries.retain(|_, list| !list.is_empty());
     }
 
     /// Drop the entries whose box was invalidated since they were made, without copying the map.
     fn drop_stale(&mut self, valid_from: &[u32]) {
-        self.entries.retain(|box_id, list| {
-            let from = valid_from_at(valid_from, box_id);
-            list.retain(|(_, entry)| entry.measured >= from);
-            !list.is_empty()
+        self.retain_measurements(|box_id, entry| {
+            entry.measured >= valid_from_at(valid_from, box_id)
         });
     }
 
     fn shrink(&mut self) {
-        for (_, list) in self.entries.iter_mut() {
-            if list.capacity() > 1 && list.capacity() > list.len() {
+        for list in self.extra.values_mut() {
+            if list.capacity() > list.len() {
                 list.shrink_to_fit();
             }
         }
@@ -218,8 +267,13 @@ impl MeasureCache {
             return;
         }
         let entries = self.probed.entries.get(box_id);
-        let count = entries.map_or(0, |list| list.len());
-        let has = entries.is_some_and(|list| list.iter().any(|(known, _)| *known == hash));
+        let count = entries.is_some() as usize + self.probed.extra.get(&box_id).map_or(0, Vec::len);
+        let has = entries.is_some_and(|first| first.0 == hash)
+            || self
+                .probed
+                .extra
+                .get(&box_id)
+                .is_some_and(|list| list.iter().any(|(known, _)| *known == hash));
         if count >= MAX_PROBE_ENTRIES_PER_BOX && !has {
             return;
         }
