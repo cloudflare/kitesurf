@@ -14,7 +14,7 @@ use crate::geometry::{Direction, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, extract_box_style, FloatSide, PositionKind};
 use smallvec::SmallVec;
 use super::{Edges, FIT_SLACK, is_bidi_control_char, NodeId, oof};
-use super::collect::{inline_is_plain, inline_needs_stand_in, is_element};
+use super::collect::is_element;
 use super::shape::is_collapsible_space;
 use wave_dom::flat_tree::for_each_flat_child;
 use wave_dom::NodeKind;
@@ -56,6 +56,9 @@ pub(super) fn replay_inline(
         edges,
     } = input;
     let record = crate::fc::text_sizes::lookup(&ctx.text_sizes, box_id)?;
+    if !record.first_baseline.is_finite() {
+        return None;
+    }
     if ctx.columns_depth > 0
         || ctx.column_trial.is_some()
         || mode.is_vertical()
@@ -74,7 +77,6 @@ pub(super) fn replay_inline(
     if style.line_clamp().is_some()
         || style.anchor_rare().is_some()
         || ctx.first_line_sources.contains_key(&box_id)
-        || ctx.line_marker(box_id).is_some()
     {
         return None;
     }
@@ -120,12 +122,16 @@ pub(super) fn replay_inline(
     let mut texts = ReplayTexts::default();
     let root = ctx.boxes.get(box_id).copied()?;
     if root.kind == BoxKind::Text {
-        let is_blank = !has_text_content(ctx.box_text(box_id), style.white_space);
-        texts.push_text(root.node_id?, is_blank);
+        if let Some(node) = root.node_id {
+            let is_blank = !has_text_content(ctx.box_text(box_id), style.white_space);
+            texts.push_text(node, is_blank);
+        } else if record.text_count != 0 {
+            return None;
+        }
     } else if root.is_inline_dom_direct() {
         let root_space = ctx.boxes.style_by_id(root.style_id).white_space;
         let doc = ctx.doc?;
-        replay_dom_nodes(ctx, doc, node_id?, root_space, &mut texts)?;
+        replay_dom_nodes(doc, node_id?, root_space, &mut texts)?;
     } else {
         replay_box_nodes(ctx, box_id, &mut texts)?;
     }
@@ -189,6 +195,25 @@ pub(super) fn replay_inline(
     if let Some(fragment) = ctx.fragments.get_mut(fragment) {
         fragment.set_evicted_text_count(record.text_count);
     }
+    let (start, len) = (record.piece_start as usize, record.piece_len as usize);
+    let end = start
+        .saturating_add(len)
+        .min(ctx.fragments.pending_inline_pieces.len());
+    for index in start..end {
+        let piece = ctx.fragments.pending_inline_pieces[index];
+        let piece_id = ctx.fragments.alloc_fragment(FragmentInit::new(
+            box_id,
+            Some(piece.node_id),
+            piece.rect,
+        ));
+        if let Some(piece_fragment) = ctx.fragments.get_mut(piece_id) {
+            piece_fragment.parent = Some(fragment);
+        }
+        ctx.fragments.marks_above(piece_id);
+    }
+    if start < end {
+        ctx.fragments.mark_stand_in_parent(fragment);
+    }
     if space.keep_inline_band.0 > f32::NEG_INFINITY {
         ctx.fragments
             .keep_evicted_layout(fragment, space, border_block - edges.logical.block_end);
@@ -243,11 +268,7 @@ fn has_text_content(text: &str, white_space: WhiteSpaceMode) -> bool {
         || (!white_space.collapses_spaces() && text.chars().any(|c| !is_bidi_control_char(c)))
 }
 
-fn replay_box_nodes(
-    ctx: &mut LayoutCtx<'_>,
-    box_id: BoxId,
-    texts: &mut ReplayTexts,
-) -> Option<()> {
+fn replay_box_nodes(ctx: &mut LayoutCtx<'_>, box_id: BoxId, texts: &mut ReplayTexts) -> Option<()> {
     let mut stack: SmallVec<[BoxId; 8]> = ctx.boxes.children(box_id).collect();
     while let Some(id) = stack.pop() {
         let node = ctx.boxes.get(id).copied()?;
@@ -290,10 +311,6 @@ fn replay_box_nodes(
                     continue;
                 }
                 if let Some(nid) = node.node_id {
-                    let plain = inline_is_plain(ctx, Some(nid), style);
-                    if inline_needs_stand_in(ctx, Some(nid), style, plain) {
-                        return None;
-                    }
                     texts.seen.push(nid);
                 }
                 stack.extend(ctx.boxes.children(id));
@@ -305,7 +322,6 @@ fn replay_box_nodes(
 }
 
 fn replay_dom_nodes(
-    ctx: &mut LayoutCtx<'_>,
     doc: &wave_dom::Document,
     root: NodeId,
     white_space: WhiteSpaceMode,
@@ -341,10 +357,6 @@ fn replay_dom_nodes(
                     || style.position != PositionKind::Static
                     || style.float != FloatSide::None
                 {
-                    return None;
-                }
-                let plain = inline_is_plain(ctx, Some(nid), &style);
-                if inline_needs_stand_in(ctx, Some(nid), &style, plain) {
                     return None;
                 }
                 texts.seen.push(nid);

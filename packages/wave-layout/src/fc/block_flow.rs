@@ -473,7 +473,9 @@ impl LayoutCtx<'_> {
                     break;
                 }
             }
-            freed_count += 1 + self.fragments.freed_block(id).map_or(0, |r| r.child_count);
+            let stand_ins = usize::from(self.fragments.has_stand_in_children(id));
+            freed_count +=
+                1 + stand_ins + self.fragments.freed_block(id).map_or(0, |r| r.child_count);
             freed.extend(self.fragments.children(id));
         }
         if !can_free || freed_count < 2 {

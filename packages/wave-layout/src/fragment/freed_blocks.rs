@@ -49,30 +49,66 @@ impl FragmentTree {
         self.freed_blocks.get(&id)
     }
 
+    /// Take the recorded inline sizes and piece rects of a freed block, leaving empty lists.
+    pub(crate) fn take_freed_inline_record(
+        &mut self,
+        id: FragmentId,
+    ) -> (Box<[InlineSize]>, Box<[crate::fc::text_sizes::InlinePiece]>) {
+        self.freed_blocks.get_mut(&id).map_or_else(
+            || (Box::default(), Box::default()),
+            |record| {
+                (
+                    std::mem::take(&mut record.inline_sizes),
+                    std::mem::take(&mut record.inline_pieces),
+                )
+            },
+        )
+    }
+
     /// Take the recorded inline sizes of a freed block, leaving an empty list.
     pub(crate) fn take_freed_inline_sizes(&mut self, id: FragmentId) -> Box<[InlineSize]> {
-        self.freed_blocks
-            .get_mut(&id)
-            .map_or_else(Box::default, |record| {
-                std::mem::take(&mut record.inline_sizes)
-            })
+        let (sizes, pieces) = self.take_freed_inline_record(id);
+        self.pending_inline_pieces = pieces;
+        sizes
     }
 
     /// Put the recorded inline sizes of a freed block back, so it keeps them when freed again.
     pub(crate) fn put_freed_inline_sizes(&mut self, id: FragmentId, sizes: Box<[InlineSize]>) {
+        let pieces = std::mem::take(&mut self.pending_inline_pieces);
         if let Some(record) = self.freed_blocks.get_mut(&id) {
             record.inline_sizes = sizes;
+            record.inline_pieces = pieces;
         }
     }
 
     /// The sizes of an inline root that needs no shaping to be laid out again.
     pub(crate) fn inline_size_of(&self, id: FragmentId) -> Option<InlineSize> {
         let fragment = *self.get(id)?;
-        if fragment.is_freed_block() || fragment.first_child.is_some() {
+        if fragment.is_freed_block() {
             return None;
         }
-        let FragmentPayload::EvictedInline { line_count } = fragment.payload() else {
-            return None;
+        if fragment.first_child.is_some() {
+            // An outside marker is the only child replay can leave out: its geometry is in the
+            // recorded height and baselines. Any other child, such as an atomic inline, is not.
+            let marker_only = fragment.has_marker_child()
+                && fragment
+                    .first_child
+                    .and_then(|child| self.get(child))
+                    .is_some_and(|child| child.next_sibling.is_none());
+            if !marker_only {
+                return None;
+            }
+        }
+        let line_count = match fragment.payload() {
+            FragmentPayload::EvictedInline { line_count } => line_count,
+            FragmentPayload::LineRange { .. } => {
+                let parent = fragment.parent.and_then(|parent| self.get(parent))?;
+                if !(parent.has_marker_child() && parent.first_child == Some(id)) {
+                    return None;
+                }
+                self.lines_for(&fragment).len() as u32
+            }
+            _ => return None,
         };
         if fragment.is_sliced()
             || fragment.ink_overflow(self) != fragment.border_local()
@@ -82,13 +118,20 @@ impl FragmentTree {
         {
             return None;
         }
+        let border = fragment.border(self);
+        let padding = fragment.padding(self);
+        let width =
+            fragment.border_rect.width - border.left - border.right - padding.left - padding.right;
         Some(InlineSize {
             box_id: fragment.box_id,
             line_count,
             text_count: fragment.evicted_text_count(),
+            width,
             height: fragment.border_rect.height,
             first_baseline: fragment.first_baseline().unwrap_or(f32::NAN),
             last_baseline: fragment.last_baseline().unwrap_or(f32::NAN),
+            piece_start: 0,
+            piece_len: 0,
         })
     }
 
@@ -141,7 +184,7 @@ impl FragmentTree {
             }
         }
         self.stand_in_marks = marks;
-        let inline_sizes = crate::fc::text_sizes::collect(self, freed);
+        let (inline_sizes, inline_pieces) = crate::fc::text_sizes::collect(self, freed);
         let record = FreedBlock {
             space: self.spaces.share_without_place(space),
             offset: space.fragmentainer_offset,
@@ -151,6 +194,7 @@ impl FragmentTree {
             last_baseline: block_fragment.last_baseline(),
             child_count: freed.len(),
             inline_sizes,
+            inline_pieces,
         };
         let has_letters = !self.letter_fragments.is_empty();
         let has_extra = !self.inline_node_extra.is_empty();

@@ -50,6 +50,20 @@ impl Page {
         self.rect(selector).map(|rect| rect.height)
     }
 
+    /// The bounds of an element, including an inline one that has no fragment of its own.
+    fn bounds(&self, selector: &str) -> Option<PhysicalRect> {
+        self.engine.bounding_client_rect(self.node(selector))
+    }
+
+    /// Read the bounds of an element after laying out the skipped boxes around it.
+    fn read_bounds(&mut self, selector: &str) -> Option<PhysicalRect> {
+        let node = self.node(selector);
+        let (doc, text) = (&mut self.doc, &mut self.text);
+        self.engine
+            .ensure_skipped_descendant_laid_out(doc, text, node);
+        self.bounds(selector)
+    }
+
     /// Run the incremental layout that the next geometry read runs.
     fn lay_out_again(&mut self) {
         let Self { doc, text, engine } = self;
@@ -434,6 +448,31 @@ fn a_counter_that_leaves_closed_details_rebuilds_the_text_after_it() {
     reset_work();
     assert!(page.read_rect("#in").is_some());
     assert_eq!(work().0, 1);
+}
+
+#[test]
+fn a_read_of_inline_content_in_closed_details_lays_out_only_that_details() {
+    let body: String = (0..50)
+        .map(|i| {
+            format!(
+                "<details><summary>s{i}</summary>\
+                 <span id=x{i}>text <b>bold</b></span></details>"
+            )
+        })
+        .collect::<String>();
+    let mut page = Page::new("body{margin:0} summary{height:20px}", &body);
+    reset_work();
+    let got = page.read_bounds("#x25");
+    let (builds, laid_out) = work();
+    assert_eq!(builds, 0);
+    assert!(laid_out < 20, "laid out {laid_out}");
+    assert_eq!(page.rect("#x24"), None);
+    let opened = body.replace("<details><summary>s25<", "<details open><summary>s25<");
+    assert_eq!(
+        got,
+        Page::new("body{margin:0} summary{height:20px}", &opened).bounds("#x25")
+    );
+    assert!(got.is_some());
 }
 
 #[test]

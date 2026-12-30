@@ -240,6 +240,7 @@ impl LayoutEngine {
                 self.boxes.details_opened = self.details_opened.clone();
             }
             if self.auto_box_of(details).is_some()
+                && !self.boxes.skips_auto_children(details)
                 && !self.open_details_in_place(doc, text, details)
             {
                 failed = true;
@@ -262,9 +263,11 @@ impl LayoutEngine {
         text: &mut TextContext,
         node: NodeId,
     ) -> bool {
-        let box_id = self
-            .auto_box_of(node)
-            .filter(|&id| self.boxes.get(id).is_some_and(|b| b.kind == BoxKind::Block));
+        let box_id = self.auto_box_of(node).filter(|&id| {
+            self.boxes
+                .get(id)
+                .is_some_and(|b| b.kind.is_block_container())
+        });
         let Some(box_id) = box_id else {
             return false;
         };
@@ -294,13 +297,25 @@ impl LayoutEngine {
             .filter(|&child| Some(child) != summary)
             .collect();
         let fonts = Some(&text.fonts);
-        let new = build_children(&mut self.boxes, doc, fonts, wrapper, &nodes, None);
-        let fit = new.filter(|new| self.built_children_fit(wrapper, new));
-        let Some(new) = fit else {
+        let Some(new) = build_children(&mut self.boxes, doc, fonts, wrapper, &nodes, None) else {
             return false;
         };
+        if !self.details_children_fit(&new) {
+            return false;
+        }
         self.boxes.replace_between(wrapper, None, None, &new.boxes);
         self.lay_out_auto_box(doc, text, node)
+    }
+
+    /// Whether new children of a closed `<details>` wrapper can be laid out as a full build does.
+    /// Its raw children are not run-wrapped, so the wrapper's own run boxes are fine.
+    fn details_children_fit(&self, new: &NewChildren) -> bool {
+        !new.reads_outside
+            && !new.has_loose_items
+            && !new.has_loose_numbers
+            && !self.boxes.counters().are_read(new.changed_after)
+            && !self.boxes.has_ruby()
+            && !self.boxes.has_split_inlines()
     }
 
     fn built_children_fit(&self, block: BoxId, new: &NewChildren) -> bool {

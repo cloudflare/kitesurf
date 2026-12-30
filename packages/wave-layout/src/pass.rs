@@ -96,6 +96,7 @@ impl LayoutEngine {
     ) -> &FragmentTree {
         let _calcs = self.calcs.enter();
         self.far_state = None;
+        self.largest_thaw = 0;
         self.shaped_text.clear();
         const MAX_AUTO_PASSES: usize = 4;
         let mut converged = false;

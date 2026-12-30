@@ -5,9 +5,11 @@
 //! Text far from the screen has no lines after a layout, but scrolling and rect reads shape it.
 //! This takes the lines back once many have piled up, or a long page would end with all of them.
 
-use rustc_hash::FxHashSet;
+use std::mem::size_of_val;
 
-use crate::fragment::{Fragment, FragmentPayload};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::fragment::{Fragment, FragmentPayload, LineItem};
 use crate::geometry::PhysicalPoint;
 use crate::{BandFrame, FragmentId, FrameWalk, LayoutEngine, TextView};
 
@@ -28,14 +30,19 @@ impl LayoutEngine {
         let (bytes, room) = self.fragments.text_capacity();
         // That block only stays while the page does: a frame at another scroll reads other blocks.
         let is_same_view = |state: &TextView| state.scroll == self.scroll;
-        let read_block = if self.far_state.as_ref().is_some_and(is_same_view) {
+        let read_block = if self.far_state.as_ref().is_none_or(is_same_view) {
             self.largest_thaw
         } else {
             0
         };
         let limit = TEXT_BUDGET.max(2 * (self.text_left + read_block));
         if bytes > limit || room > limit {
-            self.drop_far_lines();
+            let target = if bytes > limit {
+                self.text_left + read_block
+            } else {
+                bytes
+            };
+            self.drop_far_lines_to(target, read_block);
         } else if room > bytes.saturating_mul(2) {
             // The vectors of lines grew for twice the room their text needs: give it back without
             // walking the page.
@@ -55,11 +62,12 @@ impl LayoutEngine {
             keep_extent: self.inline_keep_extent,
             is_eviction_disabled: self.inline_eviction_disabled,
         };
-        let (far, blocks) = if self.far_state.as_ref() != Some(&state) {
-            self.far_text(None)
+        let scan = if self.far_state.as_ref() != Some(&state) {
+            self.scan_far(None, true)
         } else {
-            self.far_text_shaped()
+            self.scan_far_shaped(true)
         };
+        let (far, blocks) = (scan.far, scan.blocks);
         // The scan lets a page keep some dead lines, and a few long ones can fill the budget.
         if far.is_empty()
             && blocks.is_empty()
@@ -114,13 +122,114 @@ impl LayoutEngine {
         });
     }
 
+    /// Drop the oldest far lines until the text is back under `target`, then compact once.
+    /// `read_block` stays as the block a read laid out, so the baseline leaves it out.
+    fn drop_far_lines_to(&mut self, target: usize, read_block: usize) {
+        let state = TextView {
+            scroll: self.scroll.clone(),
+            keep_extent: self.inline_keep_extent,
+            is_eviction_disabled: self.inline_eviction_disabled,
+        };
+        let mut scan = if self.far_state.as_ref() != Some(&state) {
+            self.scan_far(None, false)
+        } else {
+            self.scan_far_shaped(false)
+        };
+        let bytes = self.fragments.text_bytes();
+        if scan.far.is_empty() && bytes <= self.text_left && !self.fragments.has_dead_lines() {
+            self.fragments.shrink_text();
+            self.text_left = self.fragments.text_bytes();
+            self.largest_thaw = 0;
+            self.shaped_text.clear();
+            self.far_state = Some(state);
+            return;
+        }
+        let mut age: FxHashMap<FragmentId, usize> = FxHashMap::default();
+        for (index, &id) in self.shaped_text.iter().enumerate() {
+            age.insert(id, index + 1);
+        }
+        scan.far
+            .sort_by_key(|&(id, _, _)| (age.get(&id).copied().unwrap_or(0), id.index()));
+        let (mut freed, mut chosen, mut kept) = (0usize, Vec::new(), Vec::new());
+        for entry in scan.far {
+            if bytes.saturating_sub(freed) <= target {
+                kept.push(entry);
+                continue;
+            }
+            freed += self.line_bytes(entry.0);
+            chosen.push(entry);
+        }
+        self.shaped_view = None;
+        let mut cache = self.evicted_inlines.take();
+        if let Some(cache) = cache.as_mut() {
+            self.follow_scroll(cache);
+            let ids: FxHashSet<FragmentId> = chosen.iter().map(|&(id, _, _)| id).collect();
+            cache.remove_ids(&ids);
+        }
+        for &(id, _, _) in &chosen {
+            let payload = self.fragments.evict_text(id);
+            self.round_backup.set_payload(id, payload);
+        }
+        self.places.take();
+        let replaced = self.fragments.compact(&mut self.round_backup);
+        if let Some(cache) = cache.as_mut() {
+            cache.remove_ids(&replaced);
+            cache.transformed = self.transformed_ancestors();
+            for &(id, frame, is_complex) in &chosen {
+                if self.fragments.get(id).is_none() {
+                    continue;
+                }
+                self.insert_evicted(cache, id, frame, is_complex);
+            }
+        }
+        self.evicted_inlines = cache;
+        let boxes = self.fragments.take_freed_boxes();
+        self.cache.forget_freed(&replaced, &boxes);
+        self.scroll.forget(&replaced);
+        self.shaped_text = kept.iter().map(|&(id, _, _)| id).collect();
+        if target < bytes {
+            self.text_left = self.fragments.text_bytes().saturating_sub(read_block);
+        } else {
+            // Only room went over: no line was dropped, so the baseline keeps its old lines out.
+            self.text_left = self.text_left.min(self.fragments.text_bytes());
+        }
+        self.far_state = Some(state);
+    }
+
+    /// Bytes of the lines, items and glyphs that the text of `id` holds.
+    fn line_bytes(&self, id: FragmentId) -> usize {
+        let Some(fragment) = self.fragments.get(id) else {
+            return 0;
+        };
+        let lines = self.fragments.lines_for(fragment);
+        let mut bytes = size_of_val(lines);
+        for line in lines {
+            let items = self.fragments.line_items(line);
+            bytes += size_of_val(items);
+            for item in items {
+                let LineItem::TextRun {
+                    glyph_start,
+                    glyph_len,
+                    ..
+                } = item
+                else {
+                    continue;
+                };
+                let start = *glyph_start as usize;
+                let end = start.saturating_add(*glyph_len as usize);
+                bytes += size_of_val(self.fragments.glyphs().get(start..end).unwrap_or(&[]));
+            }
+        }
+        bytes
+    }
+
     #[cfg(test)]
     pub(crate) fn force_full_far_walk(&mut self) {
         self.far_state = None;
     }
 
     /// The far text of the fragments that got lines since the last drop, and of thawed blocks.
-    fn far_text_shaped(&self) -> (Vec<(FragmentId, BandFrame, bool)>, Vec<FragmentId>) {
+    fn scan_far_shaped(&self, atomic_thawed: bool) -> FarScan {
         let mut allowed: FxHashSet<FragmentId> = FxHashSet::default();
         let roots = self.fragments.thawed_blocks.keys().copied();
         for id in roots.chain(self.shaped_text.iter().copied()) {
@@ -131,14 +240,25 @@ impl LayoutEngine {
                 }
             }
         }
-        self.far_text(Some(&allowed))
+        if !atomic_thawed {
+            let mut expanded: FxHashSet<FragmentId> = FxHashSet::default();
+            let roots: Vec<FragmentId> = self.fragments.thawed_blocks.keys().copied().collect();
+            for root in roots {
+                let mut stack = vec![root];
+                while let Some(id) = stack.pop() {
+                    if !expanded.insert(id) {
+                        continue;
+                    }
+                    allowed.insert(id);
+                    stack.extend(self.fragments.children(id));
+                }
+            }
+        }
+        self.scan_far(Some(&allowed), atomic_thawed)
     }
 
     /// The shaped text far from the screen, and the blocks there that a read laid out.
-    fn far_text(
-        &self,
-        allowed: Option<&FxHashSet<FragmentId>>,
-    ) -> (Vec<(FragmentId, BandFrame, bool)>, Vec<FragmentId>) {
+    fn scan_far(&self, allowed: Option<&FxHashSet<FragmentId>>, atomic_thawed: bool) -> FarScan {
         let around_scrolled = self.around_scrolled();
         let mut walk = FarTextWalk {
             engine: self,
@@ -146,9 +266,13 @@ impl LayoutEngine {
             far: Vec::new(),
             blocks: Vec::new(),
             allowed,
+            atomic_thawed,
         };
         self.visit_frames_where(&mut walk);
-        (walk.far, walk.blocks)
+        FarScan {
+            far: walk.far,
+            blocks: walk.blocks,
+        }
     }
 
     /// How many texts each condition of `far_text` rejects: visited, with lines, near, without a
@@ -196,6 +320,12 @@ impl LayoutEngine {
     }
 }
 
+/// The far text and the thawed blocks to free.
+struct FarScan {
+    far: Vec<(FragmentId, BandFrame, bool)>,
+    blocks: Vec<FragmentId>,
+}
+
 /// Collects the shaped text that is far from the screen, with the frame it moves in.
 struct FarTextWalk<'a> {
     engine: &'a LayoutEngine,
@@ -204,6 +334,8 @@ struct FarTextWalk<'a> {
     blocks: Vec<FragmentId>,
     /// The fragments to visit, or None to visit the whole page.
     allowed: Option<&'a FxHashSet<FragmentId>>,
+    /// Whether a thawed block is freed whole instead of losing its oldest lines.
+    atomic_thawed: bool,
 }
 
 impl FarTextWalk<'_> {
@@ -229,7 +361,10 @@ impl FrameWalk for FarTextWalk<'_> {
             return false;
         }
         let is_thawed = self.engine.fragments.thawed_blocks.contains_key(&id);
-        if is_thawed && !self.is_near_block(fragment, frame) && !self.around_scrolled.contains(&id)
+        if self.atomic_thawed
+            && is_thawed
+            && !self.is_near_block(fragment, frame)
+            && !self.around_scrolled.contains(&id)
         {
             self.blocks.push(id);
             return false;
