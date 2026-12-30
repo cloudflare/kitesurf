@@ -565,12 +565,9 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
                 });
                 if let Some(style) = resolved.as_ref() {
                     let styles = ctx.doc.map(|doc| doc.styles());
-                    let effects = match &styles {
-                        Some(styles) => {
-                            text_run_effects(ctx, styles, line, item, generated, &mut line_cache)
-                        }
-                        None => Vec::new(),
-                    };
+                    let effects = styles.as_ref().map_or_else(Vec::new, |styles| {
+                        text_run_effects(ctx, styles, line, item, generated, &mut line_cache)
+                    });
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
                     let (doc, selection) = (ctx.doc, ctx.selection);
                     let source = source_text(doc, selection, item, wants_text, &mut last_source);

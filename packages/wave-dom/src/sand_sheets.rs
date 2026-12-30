@@ -486,6 +486,7 @@ impl SandSheets {
         crate::SAND_SHEET_PARSES.set(crate::SAND_SHEET_PARSES.get() + 1);
         let slot = self.index.insert_sheet_in_layer(
             position,
+            &css,
             Origin::Author,
             owner,
             env,

@@ -4050,7 +4050,7 @@ impl Builder<'_, '_> {
         _owner: Option<NodeId>,
     ) -> Option<u16> {
         let limits = self.limits;
-        let names = parse_layer_names(name, &limits)?;
+        let names = parse_layer_names(name, limits)?;
         let [segments] = names.as_slice() else {
             return None;
         };

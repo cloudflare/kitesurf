@@ -205,12 +205,9 @@ fn elements_matching(
         }
         if let Some(element) = doc.element(id) {
             element.or_selector_flags(self_flags);
-            if !parent_flags.is_empty() {
-                if let Some(parent) = doc.links(id).and_then(|links| links.parent) {
-                    if let Some(parent) = doc.element(parent) {
-                        parent.or_selector_flags(parent_flags);
-                    }
-                }
+            let parent = doc.links(id).and_then(|links| links.parent);
+            if let Some(parent) = parent.and_then(|parent| doc.element(parent)) {
+                parent.or_selector_flags(parent_flags);
             }
         }
         let sand_id = SandNodeId(id.index());

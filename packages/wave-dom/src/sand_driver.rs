@@ -22,7 +22,6 @@ use sand::properties::property_meta;
 use sand::selectors::invalidation::{Change as SandChange, DirtyMark};
 use sand::selectors::{matches_selector_list, MatchContext, PseudoElement as SandPseudo, SelectorList};
 
-use crate::linked_rules::SheetSource;
 use crate::sand_dom::SandDom;
 use crate::sand_sheets::rule_change::AppliedRuleChange;
 use crate::sand_sheets::{SandSheets, SheetKey, SheetSpec, SheetTree};

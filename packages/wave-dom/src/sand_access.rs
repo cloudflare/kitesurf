@@ -12,7 +12,7 @@ use sand::cascade::changes::{Reach, Restyled};
 use sand::cascade::rule_index::RuleIndex;
 use sand::cascade::{DocumentStyles, ProbedPseudo};
 use sand::computed::StyleId;
-use sand::dom::{ElementState as SandState, NodeId as SandNodeId};
+use sand::dom::ElementState as SandState;
 use sand::selectors::PseudoElement as SandPseudo;
 
 use crate::sand_sheets::SandSheets;

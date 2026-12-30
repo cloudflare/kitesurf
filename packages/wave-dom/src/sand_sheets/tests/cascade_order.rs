@@ -111,7 +111,8 @@ fn user_agent_important_rules_beat_author_important_rules() {
 
 #[test]
 fn author_layers_and_their_reverse_important_order_match_chrome() {
-    // Chrome values: l1 blue, l2 unlayered, l3 earlier layer important, l4 layered important, y1 blue.
+    // Chrome values: l1 blue, l2 unlayered, l3 earlier layer important, l4 layered important,
+    // y1 blue.
     let html = "<!doctype html><html><head><style>\
         @layer la, lb;\
         @layer la { #l1 { color: rgb(1, 0, 0) } }\

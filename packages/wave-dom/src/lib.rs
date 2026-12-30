@@ -122,9 +122,10 @@ use node_free::{
     managed_static_state, tag_has_state_work,
 };
 pub use style_device::init_style_prefs;
+#[cfg(test)]
+use style_device::media_list_matches;
 use style_device::{
-    cached_ua_sheets, make_media_data, make_stylo_device, media_list_matches,
-    sheet_conditional_rules_need_epoch,
+    cached_ua_sheets, make_media_data, make_stylo_device, sheet_conditional_rules_need_epoch,
 };
 use style_elements::is_style_element;
 
