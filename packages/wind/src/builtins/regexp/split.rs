@@ -41,6 +41,23 @@ pub(crate) fn split_text(vm: &mut Vm, rx: V, input: V, limit: V) -> Option<R<V>>
     ok.then(|| split_plain(vm, plain, input))
 }
 
+#[inline(never)]
+pub(crate) fn split_shortcut(vm: &mut Vm, rx: V, input: Sid) -> V {
+    if vm.heap.strings.len(input) == 0 {
+        return V::EMPTY;
+    }
+    let Some(plain) = plain_rx(vm, rx) else {
+        return V::EMPTY;
+    };
+    if !plain.protocol.has(RegExpProtocol::SPLIT)
+        || plain.flags.0 & Flags::STICKY != 0
+        || !species_is_builtin(vm)
+    {
+        return V::EMPTY;
+    }
+    split_plain(vm, plain, input).unwrap_or(V::EMPTY)
+}
+
 fn make_single_string_array(vm: &mut Vm, input: Sid) -> V {
     let value = sv(input);
     #[cfg(feature = "gc_zeal")]
@@ -69,9 +86,12 @@ fn make_single_string_array(vm: &mut Vm, input: Sid) -> V {
 }
 
 fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
-    let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
-        compiled.exec_split_fuel(vm, input)
-    })?;
+    let found = match engine::exec_split_cached(vm, plain.id, &plain.data, plain.flags, input)? {
+        Some(found) => found,
+        None => engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+            compiled.exec_split_fuel(vm, input)
+        })?,
+    };
     let size = vm.heap.strings.len(input);
     match found {
         engine::GlobalMatches::Empty => Ok(make_single_string_array(vm, input)),
