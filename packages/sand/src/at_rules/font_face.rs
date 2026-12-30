@@ -501,6 +501,22 @@ fn string_css(text: &str) -> String {
     out
 }
 
+fn family_css(family: &str) -> String {
+    let bytes = family.as_bytes();
+    let plain = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'-')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && !is_reserved_family(family);
+    if plain {
+        family.to_owned()
+    } else {
+        string_css(family)
+    }
+}
+
 fn number_css(value: f32) -> String {
     format!("{value}")
 }
@@ -598,7 +614,7 @@ pub fn descriptor_name(name: &str) -> Option<&'static str> {
 /// Parse and canonicalize one descriptor value.
 pub fn descriptor_css(name: &str, value: &str) -> Option<String> {
     match descriptor_name(name)? {
-        "font-family" => parse_family(value).map(|family| string_css(&family)),
+        "font-family" => parse_family(value).map(|family| family_css(&family)),
         "src" => {
             let sources = parse_src(value)?;
             let parts: Vec<String> = sources.iter().map(source_css).collect();
