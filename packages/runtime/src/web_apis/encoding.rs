@@ -926,6 +926,10 @@ fn data_clone_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, message: &str) ->
     throw_dom_exception(vm, host, "DataCloneError", message)
 }
 
+fn intrinsic_ctor(vm: &Vm, id: Option<ObjectId>) -> Value {
+    id.map_or(Value::UNDEFINED, Value::from_object)
+}
+
 fn call_method_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -989,7 +993,7 @@ fn clone_regexp(
 ) -> Result<Value, JsError> {
     let source = get_prop_named(vm, host, value, "source")?;
     let flags = get_prop_named(vm, host, value, "flags")?;
-    let ctor = global_value(vm, "RegExp");
+    let ctor = intrinsic_ctor(vm, vm.intrinsics.regexp_ctor);
     let clone = vm.construct_value_with_target(host, ctor, &[source, flags], ctor)?;
     seen.insert(id.raw(), clone);
     Ok(clone)
@@ -1002,7 +1006,7 @@ fn clone_map(
     id: ObjectId,
     seen: &mut FxHashMap<u32, Value>,
 ) -> Result<Value, JsError> {
-    let ctor = global_value(vm, "Map");
+    let ctor = intrinsic_ctor(vm, vm.intrinsics.map_ctor);
     let clone = vm.construct_value_with_target(host, ctor, &[], ctor)?;
     seen.insert(id.raw(), clone);
     let iterator = call_method_value(vm, host, value, "entries", &[])?;
@@ -1023,7 +1027,7 @@ fn clone_set(
     id: ObjectId,
     seen: &mut FxHashMap<u32, Value>,
 ) -> Result<Value, JsError> {
-    let ctor = global_value(vm, "Set");
+    let ctor = intrinsic_ctor(vm, vm.intrinsics.set_ctor);
     let clone = vm.construct_value_with_target(host, ctor, &[], ctor)?;
     seen.insert(id.raw(), clone);
     let iterator = call_method_value(vm, host, value, "values", &[])?;
@@ -1066,14 +1070,22 @@ fn clone_error(
     let message = get_prop_named(vm, host, value, "message")?;
     let clone = if is_dom_exception {
         let name = get_prop_named(vm, host, value, "name")?;
-        let ctor = global_value(vm, "DOMException");
-        vm.construct_value_with_target(host, ctor, &[message, name], ctor)?
+        let name_text = value_to_string(vm, host, name)?;
+        let message_text = value_to_string(vm, host, message)?;
+        super::dom_exception::make_dom_exception(vm, host, &name_text, &message_text)?
     } else {
         let mut ctor = get_prop_named(vm, host, value, "constructor")?;
         if !ctor.is_object() || !is_callable(vm, ctor) {
-            ctor = global_value(vm, "Error");
+            let message_text = value_to_string(vm, host, message)?;
+            wind::builtins::error::error_value(
+                vm,
+                host,
+                wind::error::ErrorKind::Error,
+                &message_text,
+            )?
+        } else {
+            vm.construct_value_with_target(host, ctor, &[message], ctor)?
         }
-        vm.construct_value_with_target(host, ctor, &[message], ctor)?
     };
     seen.insert(id.raw(), clone);
     clone_own_properties(vm, host, value, clone, seen)?;
@@ -1283,7 +1295,7 @@ pub(super) fn structured_clone_inner(
         ObjectKind::Date => {
             let get_time = get_prop_named(vm, host, value, "getTime")?;
             let time = vm.call_value(get_time, value, &[], host)?;
-            let date_ctor = global_value(vm, "Date");
+            let date_ctor = intrinsic_ctor(vm, vm.intrinsics.date_ctor);
             let clone = vm.construct_value_with_target(host, date_ctor, &[time], date_ctor)?;
             seen.insert(id.raw(), clone);
             Ok(clone)

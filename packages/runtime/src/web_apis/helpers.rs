@@ -147,6 +147,9 @@ pub(super) fn proto_of_global(
     host: &mut dyn HostHooks<Vm>,
     ctor_name: &str,
 ) -> Result<Option<ObjectId>, JsError> {
+    if let Some(proto) = crate::state::intrinsic_proto(vm, ctor_name) {
+        return Ok(proto);
+    }
     let ctor = global_value(vm, ctor_name);
     if !ctor.is_object() {
         return Ok(None);
@@ -322,9 +325,7 @@ pub(super) fn promise_resolve(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<Value, JsError> {
-    let ctor = global_value(vm, "Promise");
-    let resolve = get_prop_named(vm, host, ctor, "resolve")?;
-    vm.call_value(resolve, ctor, &[value], host)
+    wind::builtins::promise::promise_resolve_intrinsic(vm, host, value)
 }
 
 pub(super) fn promise_reject(
@@ -332,9 +333,7 @@ pub(super) fn promise_reject(
     host: &mut dyn HostHooks<Vm>,
     reason: Value,
 ) -> Result<Value, JsError> {
-    let ctor = global_value(vm, "Promise");
-    let reject = get_prop_named(vm, host, ctor, "reject")?;
-    vm.call_value(reject, ctor, &[reason], host)
+    wind::builtins::promise::promise_reject_intrinsic(vm, host, reason)
 }
 
 pub(super) fn json_stringify(
@@ -342,15 +341,7 @@ pub(super) fn json_stringify(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Option<String> {
-    let json = global_value(vm, "JSON");
-    if !json.is_object() {
-        return None;
-    }
-    let func = get_prop_named(vm, host, json, "stringify").ok()?;
-    if !is_callable(vm, func) {
-        return None;
-    }
-    let result = vm.call_value(func, json, &[value], host).ok()?;
+    let result = wind::builtins::json::json_stringify_one(vm, host, value).ok()?;
     if result.is_string() {
         Some(with_js_str(vm, result, |s| s.to_owned()))
     } else {
@@ -363,28 +354,11 @@ pub(super) fn json_parse(
     host: &mut dyn HostHooks<Vm>,
     text: &str,
 ) -> Result<Value, JsError> {
-    let json = global_value(vm, "JSON");
-    let func = get_prop_named(vm, host, json, "parse")?;
-    let source = intern_js_str(vm, text);
-    vm.call_value(func, json, &[source], host)
+    wind::builtins::json::json_parse_text(vm, host, text)
 }
 
 pub(super) fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    if vm.heap.kind_of(id) == ObjectKind::Array {
-        return true;
-    }
-    let atom = vm.intern("isArray");
-    let array_ctor = global_value(vm, "Array");
-    if let Ok(func) = get_property(vm, host, array_ctor, atom)
-        && is_callable(vm, func)
-        && let Ok(result) = vm.call_value(func, array_ctor, &[value], host)
-    {
-        return to_bool(vm, result);
-    }
-    false
+    wind::builtins::array::is_array(vm, host, value).unwrap_or(false)
 }
 
 pub(super) fn array_len(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> usize {
@@ -493,11 +467,7 @@ pub(super) fn install_symbol_method(
     symbol_name: &str,
     func: NativeFnPtr,
 ) {
-    let symbol_ctor = global_value(vm, "Symbol");
-    if !symbol_ctor.is_object() {
-        return;
-    }
-    let Ok(symbol) = get_prop_named(vm, host, symbol_ctor, symbol_name) else {
+    let Some(symbol) = wind::builtins::symbol::well_known_symbol_value(symbol_name) else {
         return;
     };
     let name_atom = vm.intern(&format!("[Symbol.{symbol_name}]"));
@@ -513,11 +483,7 @@ pub(super) fn install_symbol_data(
     symbol_name: &str,
     value: Value,
 ) {
-    let symbol_ctor = global_value(vm, "Symbol");
-    if !symbol_ctor.is_object() {
-        return;
-    }
-    let Ok(symbol) = get_prop_named(vm, host, symbol_ctor, symbol_name) else {
+    let Some(symbol) = wind::builtins::symbol::well_known_symbol_value(symbol_name) else {
         return;
     };
     let desc = PropDesc::data(value, true, false, true);

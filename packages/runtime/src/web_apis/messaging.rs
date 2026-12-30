@@ -138,13 +138,7 @@ fn frozen_ports(
     items: &[Value],
 ) -> Result<Value, JsError> {
     let array = make_js_array(vm, host, items, None);
-    let object_ctor = global_value(vm, "Object");
-    if object_ctor.is_object() {
-        let freeze = get_prop_named(vm, host, object_ctor, "freeze")?;
-        if is_callable(vm, freeze) {
-            let _ = vm.call_value(freeze, object_ctor, &[array], host);
-        }
-    }
+    let _ = wind::builtins::object::freeze_value(vm, host, array);
     Ok(array)
 }
 
@@ -1010,7 +1004,10 @@ fn clone_date_value(
 ) -> Result<Value, JsError> {
     let get_time = get_prop_named(vm, host, value, "getTime")?;
     let time = vm.call_value(get_time, value, &[], host)?;
-    let date_ctor = global_value(vm, "Date");
+    let date_ctor = vm
+        .intrinsics
+        .date_ctor
+        .map_or(Value::UNDEFINED, Value::from_object);
     let clone = vm.construct_value_with_target(host, date_ctor, &[time], date_ctor)?;
     seen.insert(id.raw(), clone);
     Ok(clone)
@@ -1027,7 +1024,10 @@ fn clone_regexp_value(
     let flags_val = get_prop_named(vm, host, value, "flags")?;
     let source = value_to_string(vm, host, source_val)?;
     let flags = value_to_string(vm, host, flags_val)?;
-    let ctor = global_value(vm, "RegExp");
+    let ctor = vm
+        .intrinsics
+        .regexp_ctor
+        .map_or(Value::UNDEFINED, Value::from_object);
     let source_text = str_value(vm, &source);
     let flags_text = str_value(vm, &flags);
     let clone = vm.call_value(ctor, Value::UNDEFINED, &[source_text, flags_text], host)?;

@@ -254,6 +254,9 @@ pub(super) fn global_ctor_proto(
     host: &mut dyn HostHooks<Vm>,
     ctor_name: &str,
 ) -> Option<ObjectId> {
+    if let Some(proto) = crate::state::intrinsic_proto(vm, ctor_name) {
+        return proto;
+    }
     let global = global_object_value(vm)?;
     let ctor = get_prop_named(vm, host, global, ctor_name).ok()?;
     if !ctor.is_object() {
@@ -264,21 +267,11 @@ pub(super) fn global_ctor_proto(
 }
 
 pub(super) fn global_symbol(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
     symbol_name: &str,
 ) -> Option<Value> {
-    let global = global_object_value(vm)?;
-    let ctor = get_prop_named(vm, host, global, "Symbol").ok()?;
-    if !ctor.is_object() {
-        return None;
-    }
-    let value = get_prop_named(vm, host, ctor, symbol_name).ok()?;
-    if value.is_undefined() {
-        None
-    } else {
-        Some(value)
-    }
+    wind::builtins::symbol::well_known_symbol_value(symbol_name)
 }
 
 pub(super) fn install_symbol_data(
@@ -362,18 +355,7 @@ pub(super) fn resolved_promise(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<Value, JsError> {
-    let Some(global) = global_object_value(vm) else {
-        return Ok(Value::UNDEFINED);
-    };
-    let ctor = get_prop_named(vm, host, global, "Promise")?;
-    if !wind::vm::is_callable(vm, ctor) {
-        return Ok(Value::UNDEFINED);
-    }
-    let resolve = get_prop_named(vm, host, ctor, "resolve")?;
-    if !wind::vm::is_callable(vm, resolve) {
-        return Ok(Value::UNDEFINED);
-    }
-    vm.call_value(resolve, ctor, &[value], host)
+    wind::builtins::promise::promise_resolve_intrinsic(vm, host, value)
 }
 
 pub(crate) fn rejected_promise(
@@ -381,18 +363,7 @@ pub(crate) fn rejected_promise(
     host: &mut dyn HostHooks<Vm>,
     reason: Value,
 ) -> Result<Value, JsError> {
-    let Some(global) = global_object_value(vm) else {
-        return Ok(Value::UNDEFINED);
-    };
-    let ctor = get_prop_named(vm, host, global, "Promise")?;
-    if !wind::vm::is_callable(vm, ctor) {
-        return Ok(Value::UNDEFINED);
-    }
-    let reject = get_prop_named(vm, host, ctor, "reject")?;
-    if !wind::vm::is_callable(vm, reject) {
-        return Ok(Value::UNDEFINED);
-    }
-    vm.call_value(reject, ctor, &[reason], host)
+    wind::builtins::promise::promise_reject_intrinsic(vm, host, reason)
 }
 
 pub(super) fn array_iterator(

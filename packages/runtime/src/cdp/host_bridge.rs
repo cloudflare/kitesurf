@@ -309,12 +309,7 @@ fn make_type_error(
     host: &mut dyn HostHooks<Vm>,
     message: &str,
 ) -> Result<Value, JsError> {
-    let ctor = global_value(vm, "TypeError");
-    let msg = intern_js_str(vm, message);
-    if ctor.is_object() {
-        return vm.construct_value_with_target(host, ctor, &[msg], ctor);
-    }
-    Ok(msg)
+    wind::builtins::error::error_value(vm, host, wind::error::ErrorKind::TypeError, message)
 }
 
 // ---------------------------------------------------------------------------
