@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::{DefaultHost, Engine};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 #[test]
 fn inline_upvals_closure_skips_arena_slot_survives_gc_and_frees_on_sweep() {
@@ -274,6 +277,69 @@ fn fused_capture_sizes_zero_through_seven_free_list_reuse_and_special_closures()
     );
     engine
         .eval_script("f0 = f1l = f1p = f2 = f3 = f4 = f5 = f6 = f7 = specialOut = null; 0")
+        .expect("drop");
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    vm.collect_garbage(&mut DefaultHost);
+    vm.heap.complete_sweep();
+    assert!(vm.heap.miscounted().is_empty());
+    assert_eq!(vm.heap.upval_lists.held_bytes(), upvals_before);
+}
+
+#[test]
+fn wide_closures_slab_and_overflow_survive_gc_and_free_on_sweep() {
+    let mut decls = String::new();
+    for i in 0..520 {
+        if i > 0 {
+            decls.push_str(", ");
+        }
+        decls.push_str(&format!("v{i} = {}", i + 1));
+    }
+    let sum = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let s10 = sum(10);
+    let s11 = sum(11);
+    let s40 = sum(40);
+    let s520 = sum(520);
+    let script = format!(
+        "function outer() {{
+           let {decls};
+           globalThis.w10 = () => {s10};
+           globalThis.w40 = () => {{ v0 += 100; return {s40}; }};
+           globalThis.w520 = () => {s520};
+           function mid() {{
+             let m0 = 7, m1 = 8;
+             globalThis.nested12 = () => m0 + m1 + {s10};
+           }}
+           mid();
+           for (let i = 0; i < 80; i++) {{
+             (() => i + {s11})();
+           }}
+         }}
+         outer();"
+    );
+    let mut engine = Engine::new().expect("engine");
+    let upvals_before = engine.realm().vm.heap.upval_lists.held_bytes();
+    engine.eval_script(&script).expect("setup");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_garbage(&mut DefaultHost);
+        vm.collect_garbage(&mut DefaultHost);
+        vm.heap.complete_sweep();
+        assert!(vm.heap.miscounted().is_empty());
+    }
+    assert_eq!(
+        engine
+            .eval_script("[w10(), w40(), w10(), nested12(), w520()].join(',')")
+            .expect("after gc"),
+        "55,920,155,170,135560"
+    );
+    engine
+        .eval_script("w10 = w40 = nested12 = w520 = null; 0")
         .expect("drop");
     let vm = &mut engine.realm_mut().vm;
     vm.collect_garbage(&mut DefaultHost);
