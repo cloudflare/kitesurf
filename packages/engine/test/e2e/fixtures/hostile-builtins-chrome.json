@@ -1,0 +1,447 @@
+{
+  "chrome": "Chrome/159.0.8154.113",
+  "counts": {
+    "window.navigator(get)": 2,
+    "Object.prototype.value(get)": 2,
+    "EventTarget.prototype.addEventListener": 7,
+    "window.fetch": 1,
+    "Promise.prototype.then": 8,
+    "Promise.[Symbol(Symbol.species)](get)": 8,
+    "window.XMLHttpRequest": 1,
+    "Object.prototype.get(get)": 22,
+    "XMLHttpRequest.prototype.open": 1,
+    "XMLHttpRequestEventTarget.prototype.onload(set)": 1,
+    "XMLHttpRequestEventTarget.prototype.onerror(set)": 1,
+    "XMLHttpRequest.prototype.send": 1,
+    "Document.prototype.createElement": 8,
+    "HTMLScriptElement.prototype.src(set)": 1,
+    "HTMLElement.prototype.onload(set)": 3,
+    "HTMLElement.prototype.onerror(set)": 2,
+    "Document.prototype.head(get)": 2,
+    "Node.prototype.appendChild": 8,
+    "window.Image": 1,
+    "HTMLImageElement.prototype.src(set)": 1,
+    "Document.prototype.readyState(get)": 1,
+    "window.TextEncoder": 1,
+    "window.TextDecoder": 1,
+    "window.ReadableStream": 1,
+    "TextEncoder.prototype.encode": 1,
+    "ReadableStreamDefaultController.prototype.enqueue": 1,
+    "ReadableStreamDefaultController.prototype.close": 1,
+    "ReadableStream.prototype.getReader": 1,
+    "ReadableStreamDefaultReader.prototype.read": 2,
+    "Object.prototype.then(get)": 5,
+    "window.setInterval": 1,
+    "window.setTimeout": 2,
+    "window.requestAnimationFrame": 1,
+    "window.queueMicrotask": 1,
+    "Promise.resolve": 4,
+    "window.Promise": 5,
+    "Element.prototype.id(set)": 1,
+    "HTMLIFrameElement.prototype.src(set)": 1,
+    "Document.prototype.body(get)": 3,
+    "window.postMessage": 1,
+    "window.MessageChannel": 1,
+    "MessageChannel.prototype.port1(get)": 2,
+    "MessagePort.prototype.onmessage(set)": 1,
+    "MessageChannel.prototype.port2(get)": 2,
+    "MessagePort.prototype.postMessage": 1,
+    "window.EventTarget": 1,
+    "window.CustomEvent": 2,
+    "EventTarget.prototype.dispatchEvent": 3,
+    "EventTarget.prototype.removeEventListener": 3,
+    "Document.prototype.getElementById": 7,
+    "window.Event": 1,
+    "window.customElements(get)": 1,
+    "CustomElementRegistry.prototype.define": 1,
+    "window.HTMLElement": 1,
+    "Node.prototype.textContent(set)": 6,
+    "Element.prototype.tagName(get)": 1,
+    "HTMLFormElement.prototype.elements(get)": 1,
+    "HTMLFormControlsCollection.prototype.namedItem": 1,
+    "HTMLInputElement.prototype.value(set)": 1,
+    "HTMLElement.prototype.click": 1,
+    "Event.prototype.preventDefault": 1,
+    "HTMLInputElement.prototype.value(get)": 1,
+    "Element.prototype.setAttribute": 3,
+    "Document.prototype.querySelector": 1,
+    "Element.prototype.classList(get)": 1,
+    "DOMTokenList.prototype.add": 1,
+    "HTMLElement.prototype.style(get)": 1,
+    "Node.prototype.textContent(get)": 4,
+    "TextDecoder.prototype.decode": 1,
+    "Promise.all": 1,
+    "Array.prototype.[Symbol(Symbol.iterator)]": 1,
+    "Iterator.prototype^0.next": 3,
+    "MessageEvent.prototype.data(get)": 3,
+    "MessagePort.prototype.close": 2,
+    "Response.prototype.text": 1,
+    "XMLHttpRequest.prototype.status(get)": 1,
+    "HTMLImageElement.prototype.naturalWidth(get)": 1,
+    "window.clearTimeout": 1,
+    "HTMLIFrameElement.prototype.contentDocument(get)": 1,
+    "HTMLIFrameElement.prototype.contentWindow(get)": 1,
+    "window.clearInterval": 1,
+    "console.log": 1,
+    "Document.prototype.querySelectorAll": 1,
+    "window.Number": 1
+  },
+  "samples": {
+    "window.navigator(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:264:3\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:544:3",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:265:51\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:544:3"
+    ],
+    "Object.prototype.value(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at defineProperty (<anonymous>)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:280:9\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:292:7\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:544:3",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at defineProperty (<anonymous>)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:280:9\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:292:7\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:544:3"
+    ],
+    "EventTarget.prototype.addEventListener": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:543:12\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:544:3",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:366:14)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:465:12)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:484:12)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:489:9)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:515:10)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:537:36)"
+    ],
+    "window.fetch": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:315:5)"
+    ],
+    "Promise.prototype.then": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:315:54)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:319:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pump (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:388:23)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:403:7\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pump (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:388:23)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:396:13",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at async Promise.all (index 0)\n    at async http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:15",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)"
+    ],
+    "Promise.[Symbol(Symbol.species)](get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Promise.then (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:315:54)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Promise.then (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:319:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Promise.then (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at pump (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:388:23)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:403:7\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Promise.then (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at pump (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:388:23)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:396:13",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Promise.then (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Promise.then (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Promise.then (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at async Promise.all (index 0)\n    at async http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:15",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Promise.then (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)"
+    ],
+    "window.XMLHttpRequest": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:330:15)"
+    ],
+    "Object.prototype.get(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:330:15)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:353:14)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:377:21\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:378:21\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:379:16\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:433:29\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:437:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at new Promise (<anonymous>)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at Proxy.resolve (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:433:29\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:437:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:469:19)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:479:18)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:485:26)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:487:26)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:490:23)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:496:34)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:501:20)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:501:20)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:42",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at new Promise (<anonymous>)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at Proxy.resolve (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:42",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at new Promise (<anonymous>)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at new Promise (<anonymous>)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at Proxy.resolve (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at new Promise (<anonymous>)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at Proxy.resolve (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29"
+    ],
+    "XMLHttpRequest.prototype.open": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:331:9)"
+    ],
+    "XMLHttpRequestEventTarget.prototype.onload(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:332:16)"
+    ],
+    "XMLHttpRequestEventTarget.prototype.onerror(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:336:17)"
+    ],
+    "XMLHttpRequest.prototype.send": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:339:9)"
+    ],
+    "Document.prototype.createElement": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:342:24)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:440:26)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:502:23)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:507:28)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:523:25)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:525:25)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:525:25)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:525:25)"
+    ],
+    "HTMLScriptElement.prototype.src(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:343:13)"
+    ],
+    "HTMLElement.prototype.onload(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:344:16)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:354:15)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:445:18)"
+    ],
+    "HTMLElement.prototype.onerror(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:347:17)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:358:16)"
+    ],
+    "Document.prototype.head(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:350:14)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:509:14)"
+    ],
+    "Node.prototype.appendChild": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:350:19)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:456:19)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:504:19)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:509:19)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:528:12)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:528:12)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:528:12)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:530:19)"
+    ],
+    "window.Image": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:353:14)"
+    ],
+    "HTMLImageElement.prototype.src(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:361:12)"
+    ],
+    "Document.prototype.readyState(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:364:18)"
+    ],
+    "window.TextEncoder": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:377:21\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)"
+    ],
+    "window.TextDecoder": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:378:21\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)"
+    ],
+    "window.ReadableStream": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:379:16\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)"
+    ],
+    "TextEncoder.prototype.encode": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Object.start (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:381:29)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:379:16\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)"
+    ],
+    "ReadableStreamDefaultController.prototype.enqueue": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Object.start (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:381:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:379:16\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)"
+    ],
+    "ReadableStreamDefaultController.prototype.close": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Object.start (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:382:13)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:69:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:379:16\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)"
+    ],
+    "ReadableStream.prototype.getReader": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:385:23\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)"
+    ],
+    "ReadableStreamDefaultReader.prototype.read": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pump (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:388:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:403:7\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pump (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:388:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:396:13"
+    ],
+    "Object.prototype.then(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at pump (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:388:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:403:7\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:404:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at pump (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:388:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:396:13",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Array.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)\n    at <anonymous>",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Response.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at HTMLDocument.get (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:282:13)"
+    ],
+    "window.setInterval": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:408:14)"
+    ],
+    "window.setTimeout": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:417:5)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:442:22)"
+    ],
+    "window.requestAnimationFrame": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:422:5)"
+    ],
+    "window.queueMicrotask": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:427:5)"
+    ],
+    "Promise.resolve": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:433:29\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:437:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:42",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29"
+    ],
+    "window.Promise": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at Proxy.resolve (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:433:29\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:437:7)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at Proxy.resolve (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:42",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at Proxy.resolve (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at Proxy.resolve (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29"
+    ],
+    "Element.prototype.id(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:441:14)"
+    ],
+    "HTMLIFrameElement.prototype.src(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:455:15)"
+    ],
+    "Document.prototype.body(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:456:14)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:504:14)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:530:14)"
+    ],
+    "window.postMessage": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:466:12)"
+    ],
+    "window.MessageChannel": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:469:19)"
+    ],
+    "MessageChannel.prototype.port1(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:470:13)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at channel.port1.onmessage (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:472:15)"
+    ],
+    "MessagePort.prototype.onmessage(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:470:29)"
+    ],
+    "MessageChannel.prototype.port2(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:476:13)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at channel.port1.onmessage (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:473:15)"
+    ],
+    "MessagePort.prototype.postMessage": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:476:19)"
+    ],
+    "window.EventTarget": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:479:18)"
+    ],
+    "window.CustomEvent": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:485:26)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:487:26)"
+    ],
+    "EventTarget.prototype.dispatchEvent": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:485:12)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:487:12)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:490:9)"
+    ],
+    "EventTarget.prototype.removeEventListener": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:486:12)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:491:9)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at onMessage (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:461:16)"
+    ],
+    "Document.prototype.getElementById": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:488:24)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:511:25)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:519:14)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:537:14)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pptr:evaluate;driveHostilePage%20(file%3A%2F%2F%2FUsers%2Fbpereira%2F.cache%2Fworktrees%2Fdv8-tests%2Fpackages%2Fengine%2Ftest%2Fe2e%2Fhostile-builtins-driver.ts%3A177%3A14):1:10",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLButtonElement.<anonymous> (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:538:24)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pptr:evaluate;driveHostilePage%20(file%3A%2F%2F%2FUsers%2Fbpereira%2F.cache%2Fworktrees%2Fdv8-tests%2Fpackages%2Fengine%2Ftest%2Fe2e%2Fhostile-builtins-driver.ts%3A181%3A14):1:10"
+    ],
+    "window.Event": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:490:23)"
+    ],
+    "window.customElements(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:501:5)"
+    ],
+    "CustomElementRegistry.prototype.define": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:501:20)"
+    ],
+    "window.HTMLElement": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.construct (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:68:9)\n    at new HostileElement (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:496:5)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:502:23)"
+    ],
+    "Node.prototype.textContent(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:503:20)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:508:25)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:526:22)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:526:22)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:526:22)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLButtonElement.<anonymous> (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:539:21)"
+    ],
+    "Element.prototype.tagName(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HostileElement.connectedCallback (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:498:23)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:504:19)"
+    ],
+    "HTMLFormElement.prototype.elements(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:512:22)"
+    ],
+    "HTMLFormControlsCollection.prototype.namedItem": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:512:31)"
+    ],
+    "HTMLInputElement.prototype.value(set)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:513:17)"
+    ],
+    "HTMLElement.prototype.click": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:519:39)"
+    ],
+    "Event.prototype.preventDefault": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLFormElement.<anonymous> (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:516:9)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:519:39)"
+    ],
+    "HTMLInputElement.prototype.value(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:520:27)"
+    ],
+    "Element.prototype.setAttribute": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:527:10)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:527:10)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:527:10)"
+    ],
+    "Document.prototype.querySelector": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:531:26)"
+    ],
+    "Element.prototype.classList(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:532:11)"
+    ],
+    "DOMTokenList.prototype.add": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:532:21)"
+    ],
+    "HTMLElement.prototype.style(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:533:11)"
+    ],
+    "Node.prototype.textContent(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLDocument.runWorkload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:534:25)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pptr:evaluate;driveHostilePage%20(file%3A%2F%2F%2FUsers%2Fbpereira%2F.cache%2Fworktrees%2Fdv8-tests%2Fpackages%2Fengine%2Ftest%2Fe2e%2Fhostile-builtins-driver.ts%3A177%3A14):1:31",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLButtonElement.<anonymous> (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:539:43)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pptr:evaluate;driveHostilePage%20(file%3A%2F%2F%2FUsers%2Fbpereira%2F.cache%2Fworktrees%2Fdv8-tests%2Fpackages%2Fengine%2Ftest%2Fe2e%2Fhostile-builtins-driver.ts%3A181%3A14):1:34"
+    ],
+    "TextDecoder.prototype.decode": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:395:29"
+    ],
+    "Promise.all": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29"
+    ],
+    "Array.prototype.[Symbol(Symbol.iterator)]": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29"
+    ],
+    "Iterator.prototype^0.next": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at Proxy.all (<anonymous>)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:65:16)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:434:29"
+    ],
+    "MessageEvent.prototype.data(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at onMessage (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:460:14)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at onMessage (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:460:25)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at channel.port1.onmessage (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:471:28)"
+    ],
+    "MessagePort.prototype.close": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at channel.port1.onmessage (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:472:21)",
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at channel.port1.onmessage (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:473:21)"
+    ],
+    "Response.prototype.text": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:317:18"
+    ],
+    "XMLHttpRequest.prototype.status(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at xhr.onload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:333:27)"
+    ],
+    "HTMLImageElement.prototype.naturalWidth(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at im.onload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:355:25)"
+    ],
+    "window.clearTimeout": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at frame.onload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:446:7)"
+    ],
+    "HTMLIFrameElement.prototype.contentDocument(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at frame.onload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:448:32)"
+    ],
+    "HTMLIFrameElement.prototype.contentWindow(get)": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at frame.onload (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:449:15)"
+    ],
+    "window.clearInterval": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:411:9"
+    ],
+    "console.log": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at finish (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:306:17)\n    at http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:418:7"
+    ],
+    "Document.prototype.querySelectorAll": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at pptr:evaluate;driveHostilePage%20(file%3A%2F%2F%2FUsers%2Fbpereira%2F.cache%2Fworktrees%2Fdv8-tests%2Fpackages%2Fengine%2Ftest%2Fe2e%2Fhostile-builtins-driver.ts%3A178%3A14):1:10"
+    ],
+    "window.Number": [
+      "Error\n    at record (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:46:28)\n    at Object.apply (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:64:9)\n    at HTMLButtonElement.<anonymous> (http://127.0.0.1:PORT/__fixtures/hostile-builtins.js:539:34)"
+    ]
+  }
+}

@@ -175,7 +175,8 @@ it("nodeFor and nodePeek keep wrapper identity across mutations without _typeChe
   Reflect.set(el, "note", "kept");
   bumpMutationSeq("text");
   expect(nodeFor(el._id) === el).toBe(true);
-  expect(nodePeek(el._id) === el).toBe(true);
+  const peeked = nodePeek(el._id, 0);
+  expect(Array.isArray(peeked) && (peeked as unknown[])[0] === el).toBe(true);
   expect(Reflect.get(el, "note")).toBe("kept");
 
   const text = liveDocument().createTextNode("hi");

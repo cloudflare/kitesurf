@@ -45,6 +45,7 @@ import { Element, InternalElementCtorToken, resolveElementClass } from "../src/e
 import {
   makeHtmlCollection,
   makeTreeCollection,
+  scopedQueryElements,
   scopedQuerySelector,
   scopedQuerySelectorAll,
 } from "../src/collections.js";
@@ -92,7 +93,7 @@ beforeEach(() => {
   setNodeFor(nodeFor);
   setMakeHtmlCollection(makeHtmlCollection);
   setMakeTreeCollection(makeTreeCollection);
-  setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
+  setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll, scopedQueryElements);
 });
 
 it("querySelector asks for the first match and wraps nothing else", () => {
