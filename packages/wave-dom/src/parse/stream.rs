@@ -12,9 +12,30 @@ use html5ever::tendril::{StrTendril, TendrilSink};
 use url::Url;
 use html5ever::tokenizer::{BufferQueue, TokenizerOpts};
 use html5ever::tree_builder::TreeBuilder;
-use html5ever::{ParseOpts, TokenizerResult};
+use html5ever::{local_name, ParseOpts, TokenizerResult};
 
+use crate::element::NamespaceId;
 use crate::{Document, InlineStyleCache, NodeId, Viewport};
+
+/// A script end tag the parser stopped at, with its kind by the HTML standard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScriptPause(pub NodeId, pub ScriptKind);
+
+/// How a script element is classified when the parser stops at its end tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptKind {
+    BlockingClassic,
+    Async,
+    Defer,
+    Module,
+    ImportMap,
+    NotRunType,
+    NotRunLanguage,
+    NotRunForEvent,
+    NotRunEmptySrc,
+    NotRunNoModule,
+    NotRunNoSource,
+}
 
 use super::entry::{finish_parsed, html_parse_opts, parse_document_base, xml_parse_opts};
 use super::sink::{ParseEvent, WaveHandle, WaveTreeSink};
@@ -23,10 +44,12 @@ use super::tokenizer::{SharedSink, SharedTokenizer, shared_tokenizer};
 pub(super) struct HtmlParser {
     tokenizer: SharedTokenizer,
     input_buffer: BufferQueue,
+    pending_writes: String,
 }
 
 impl HtmlParser {
-    fn loop_until_done(&self) {
+    fn loop_until_done(&mut self) {
+        self.flush_writes();
         loop {
             if matches!(
                 self.tokenizer.feed(&self.input_buffer),
@@ -46,31 +69,44 @@ impl HtmlParser {
             .with_document(f)
     }
 
-    /// Run until the input is exhausted or a `</script>` end tag pauses the parse.
-    fn loop_until_script(&self) -> Option<WaveHandle> {
+    /// Run until the input is exhausted or any script end tag pauses the parse.
+    fn loop_until_script(&mut self) -> Option<ScriptPause> {
+        self.flush_writes();
         loop {
             match self.tokenizer.feed(&self.input_buffer) {
                 TokenizerResult::Done => return None,
-                TokenizerResult::Script(node) => return Some(node),
+                TokenizerResult::Script(node) => {
+                    if let Some(kind) = self.with_document(|doc| classify_script(doc, node.id)) {
+                        return Some(ScriptPause(node.id, kind));
+                    }
+                }
                 TokenizerResult::EncodingIndicator(_) => {}
             }
         }
     }
 
-    /// Feed a chunk and stop at the first `</script>` end tag it completes.
-    fn process_paused(&mut self, t: StrTendril) -> Option<WaveHandle> {
+    /// Feed a chunk and stop at the first script end tag it completes.
+    fn process_paused(&mut self, t: StrTendril) -> Option<ScriptPause> {
         self.input_buffer.push_back(t);
         self.loop_until_script()
     }
 
-    /// Continue from a pause, stopping at the next `</script>` end tag.
-    fn resume_paused(&self) -> Option<WaveHandle> {
+    /// Continue from a pause, stopping at the next script end tag.
+    fn resume_paused(&mut self) -> Option<ScriptPause> {
         self.loop_until_script()
     }
 
     /// Queue document.write text at the pause point for the next feed to tokenize.
-    fn write_text(&self, text: &str) {
-        self.input_buffer.push_front(StrTendril::from_slice(text));
+    fn write_text(&mut self, text: &str) {
+        self.pending_writes.push_str(text);
+    }
+
+    fn flush_writes(&mut self) {
+        let writes = std::mem::take(&mut self.pending_writes);
+        if !writes.is_empty() {
+            self.input_buffer
+                .push_front(StrTendril::from_slice(&writes));
+        }
     }
 }
 
@@ -86,7 +122,7 @@ impl TendrilSink<html5ever::tendril::fmt::UTF8> for HtmlParser {
 
     type Output = Box<Document>;
 
-    fn finish(self) -> Self::Output {
+    fn finish(mut self) -> Self::Output {
         self.loop_until_done();
         assert!(
             self.input_buffer.is_empty(),
@@ -104,6 +140,7 @@ pub(super) fn parse_html_document(sink: WaveTreeSink, opts: ParseOpts) -> HtmlPa
     HtmlParser {
         tokenizer,
         input_buffer: BufferQueue::default(),
+        pending_writes: String::new(),
     }
 }
 
@@ -126,6 +163,7 @@ pub(super) fn parse_html_fragment_for_element(
     HtmlParser {
         tokenizer,
         input_buffer: BufferQueue::default(),
+        pending_writes: String::new(),
     }
 }
 /// A document parse fed in UTF-8 pieces, so the whole source never has to be in memory at once.
@@ -139,8 +177,8 @@ pub struct ParseStream {
     stripped_bom: bool,
     /// Whether feeds stop at `</script>` end tags instead of running to the end.
     pause_at_scripts: bool,
-    /// The script node the parse is paused at, if any.
-    paused_script: Option<NodeId>,
+    /// The script node and kind the parse is paused at, if any.
+    paused_script: Option<ScriptPause>,
     parser: StreamParser,
     /// Parsed inline `<style>` sheets, shared with documents that re-parse the same HTML.
     style_cache: Rc<RefCell<InlineStyleCache>>,
@@ -199,10 +237,10 @@ impl StreamParser {
         self.sink().take_events()
     }
 
-    /// Feed a chunk and stop at the first `</script>` end tag it completes.
-    fn process_paused(&mut self, text: StrTendril) -> Option<NodeId> {
+    /// Feed a chunk and stop at the first script end tag it completes.
+    fn process_paused(&mut self, text: StrTendril) -> Option<ScriptPause> {
         match self {
-            StreamParser::Html(parser) => parser.process_paused(text).map(|handle| handle.id),
+            StreamParser::Html(parser) => parser.process_paused(text),
             StreamParser::Xml(parser) => {
                 parser.process(text);
                 None
@@ -210,10 +248,10 @@ impl StreamParser {
         }
     }
 
-    /// Continue from a pause, stopping at the next `</script>` end tag.
-    fn resume_paused(&mut self) -> Option<NodeId> {
+    /// Continue from a pause, stopping at the next script end tag.
+    fn resume_paused(&mut self) -> Option<ScriptPause> {
         match self {
-            StreamParser::Html(parser) => parser.resume_paused().map(|handle| handle.id),
+            StreamParser::Html(parser) => parser.resume_paused(),
             StreamParser::Xml(_) => None,
         }
     }
@@ -279,9 +317,9 @@ impl ParseStream {
         self.parser.sink().start_marking();
     }
 
-    /// Feed bytes and pause at the first `</script>` end tag the chunk completes, returning its
-    /// node. Input after the script stays queued for [`ParseStream::resume`].
-    pub fn feed_paused(&mut self, bytes: &[u8]) -> Option<NodeId> {
+    /// Feed bytes and pause at the first script end tag the chunk completes, returning its node
+    /// and kind. Input after the script stays queued for [`ParseStream::resume`].
+    pub fn feed_paused(&mut self, bytes: &[u8]) -> Option<ScriptPause> {
         self.pause_at_scripts = true;
         if bytes.is_empty() {
             return self.paused_script;
@@ -291,9 +329,9 @@ impl ParseStream {
         script
     }
 
-    /// Continue a paused parse, pausing at the next `</script>` end tag. `None` means the
+    /// Continue a paused parse, pausing at the next script end tag. `None` means the
     /// buffered input is exhausted.
-    pub fn resume(&mut self) -> Option<NodeId> {
+    pub fn resume(&mut self) -> Option<ScriptPause> {
         let script = self.parser.resume_paused();
         self.paused_script = script;
         script
@@ -314,8 +352,8 @@ impl ParseStream {
         let _ = self.feed_bytes(bytes);
     }
 
-    /// Feed bytes, returning the script node the tokenizer paused at, if any.
-    fn feed_bytes(&mut self, bytes: &[u8]) -> Option<NodeId> {
+    /// Feed bytes, returning the script pause the tokenizer stopped at, if any.
+    fn feed_bytes(&mut self, bytes: &[u8]) -> Option<ScriptPause> {
         if bytes.is_empty() {
             return None;
         }
@@ -360,7 +398,7 @@ impl ParseStream {
     }
 
     /// Drop a leading U+FEFF from the first text, as `feed_parts` does for a whole source.
-    fn push_text(&mut self, text: &str) -> Option<NodeId> {
+    fn push_text(&mut self, text: &str) -> Option<ScriptPause> {
         if text.is_empty() {
             return None;
         }
@@ -445,6 +483,95 @@ impl Document {
             }
         }
     }
+}
+
+/// Classify a script end tag, or `None` when it is inert inside a template.
+fn classify_script(doc: &Document, id: NodeId) -> Option<ScriptKind> {
+    let element = doc.element(id)?;
+    let is_svg = element.ns().is_svg();
+    if *doc.tag_name(element) != local_name!("script") || (!element.ns().is_html() && !is_svg) {
+        return None;
+    }
+    let mut ancestor = doc.links(id).and_then(|links| links.parent);
+    while let Some(node) = ancestor {
+        if doc.html_tag(node) == Some(&local_name!("template")) {
+            return None;
+        }
+        ancestor = doc.links(node).and_then(|links| links.parent);
+    }
+    Some(script_kind(doc, id, is_svg))
+}
+
+fn script_kind(doc: &Document, id: NodeId, is_svg: bool) -> ScriptKind {
+    let mut special = None;
+    if let Some(value) = doc.attr(id, &local_name!("type")) {
+        let trimmed = value.trim();
+        if !is_svg && trimmed.eq_ignore_ascii_case("module") {
+            special = Some(ScriptKind::Module);
+        } else if !is_svg && trimmed.eq_ignore_ascii_case("importmap") {
+            special = Some(ScriptKind::ImportMap);
+        } else if !is_classic_script_type(value) {
+            return ScriptKind::NotRunType;
+        }
+    } else if !is_svg {
+        if let Some(language) = doc.attr(id, &local_name!("language")) {
+            if !language.is_empty() && !is_classic_script_type(&format!("text/{language}")) {
+                return ScriptKind::NotRunLanguage;
+            }
+        }
+    }
+    let source = if is_svg {
+        doc.attr(id, &local_name!("href"))
+            .or_else(|| doc.attr_ns(id, NamespaceId::XLink, &local_name!("href")))
+    } else {
+        doc.attr(id, &local_name!("src"))
+    };
+    if source == Some("") {
+        return ScriptKind::NotRunEmptySrc;
+    }
+    if source.is_none() && doc.text_content(id).is_empty() {
+        return ScriptKind::NotRunNoSource;
+    }
+    if let Some(kind) = special {
+        return kind;
+    }
+    if !is_svg && doc.attr(id, &local_name!("nomodule")).is_some() {
+        return ScriptKind::NotRunNoModule;
+    }
+    if !is_svg {
+        if let (Some(for_value), Some(event_value)) = (
+            doc.attr(id, &local_name!("for")),
+            doc.attr(id, &local_name!("event")),
+        ) {
+            let event = event_value.trim();
+            if !for_value.trim().eq_ignore_ascii_case("window")
+                || !(event.eq_ignore_ascii_case("onload") || event.eq_ignore_ascii_case("onload()"))
+            {
+                return ScriptKind::NotRunForEvent;
+            }
+        }
+    }
+    if source.is_some() && doc.attr(id, &local_name!("async")).is_some() {
+        return ScriptKind::Async;
+    }
+    if source.is_some() && !is_svg && doc.attr(id, &local_name!("defer")).is_some() {
+        return ScriptKind::Defer;
+    }
+    ScriptKind::BlockingClassic
+}
+
+fn is_classic_script_type(value: &str) -> bool {
+    const JS_MIME_TYPES: &str = concat!(
+        "application/ecmascript application/javascript application/x-ecmascript ",
+        "application/x-javascript text/ecmascript text/javascript text/javascript1.0 ",
+        "text/javascript1.1 text/javascript1.2 text/javascript1.3 text/javascript1.4 ",
+        "text/javascript1.5 text/jscript text/livescript text/x-ecmascript text/x-javascript"
+    );
+    let kind = value.trim();
+    kind.is_empty()
+        || JS_MIME_TYPES
+            .split(' ')
+            .any(|mime| kind.eq_ignore_ascii_case(mime))
 }
 
 /// The length of the part of `bytes` that no later byte can change: a character cut at the end

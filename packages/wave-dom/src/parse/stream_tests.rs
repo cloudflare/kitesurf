@@ -4,7 +4,7 @@
 
 //! Chunked parse tests: every-byte splits, mutations between chunks and the `</script>` pause.
 
-use super::{parse_html, ParseStream};
+use super::{parse_html, ParseStream, ScriptKind};
 use crate::element::NamespaceId;
 use crate::{Document, NodeId, Viewport};
 use html5ever::local_name;
@@ -121,7 +121,8 @@ fn script_pause_writes_at_the_pause_point_and_resumes() {
     assert!(!stream.write_document("ignored"));
     let text = b"<div><script id=one>1</script><script id=two>2</script>";
     let first = stream.feed_paused(text).expect("first script");
-    assert!(stream.write_document("between"));
+    assert!(stream.write_document("bet"));
+    assert!(stream.write_document("ween"));
     let second = stream.resume().expect("second script");
     assert_ne!(first, second);
     assert!(stream.write_document("<b>bold</b>"));
@@ -156,7 +157,7 @@ fn pause_survives_a_split_end_tag_and_xml_never_pauses() {
     assert!(stream.write_document("w"));
     assert_eq!(stream.resume(), None);
     let doc = stream.finish();
-    assert!(doc.element(script).is_some());
+    assert!(doc.element(script.0).is_some());
     let div = find_element(&doc, "div").expect("div");
     assert_eq!(doc.text_content(div), "awb");
     let mut xml = open_stream(true);
@@ -165,4 +166,103 @@ fn pause_survives_a_split_end_tag_and_xml_never_pauses() {
     let xml_doc = xml.finish();
     let root = find_element(&xml_doc, "root").expect("root");
     assert_eq!(xml_doc.text_content(root), "1");
+}
+
+#[test]
+fn every_script_kind_is_classified_by_the_html_standard() {
+    let cases: [(&str, ScriptKind); 18] = [
+        ("<script>1</script>", ScriptKind::BlockingClassic),
+        ("<script src=a.js></script>", ScriptKind::BlockingClassic),
+        ("<script defer>1</script>", ScriptKind::BlockingClassic),
+        (
+            "<script language=JavaScript>1</script>",
+            ScriptKind::BlockingClassic,
+        ),
+        ("<script async src=a.js></script>", ScriptKind::Async),
+        ("<script defer src=a.js></script>", ScriptKind::Defer),
+        ("<script type=module>1</script>", ScriptKind::Module),
+        ("<script type=importmap>{}</script>", ScriptKind::ImportMap),
+        (
+            "<script type=text/template>1</script>",
+            ScriptKind::NotRunType,
+        ),
+        (
+            "<script language=vbscript>1</script>",
+            ScriptKind::NotRunLanguage,
+        ),
+        (
+            "<script for=document event=onload>1</script>",
+            ScriptKind::NotRunForEvent,
+        ),
+        ("<script src=\"\"></script>", ScriptKind::NotRunEmptySrc),
+        ("<script nomodule>1</script>", ScriptKind::NotRunNoModule),
+        ("<script></script>", ScriptKind::NotRunNoSource),
+        ("<svg><script>1</script></svg>", ScriptKind::BlockingClassic),
+        (
+            "<svg><script href=a.js></script></svg>",
+            ScriptKind::BlockingClassic,
+        ),
+        (
+            "<svg><script async href=a.js></script></svg>",
+            ScriptKind::Async,
+        ),
+        (
+            "<svg><script type=text/template>1</script></svg>",
+            ScriptKind::NotRunType,
+        ),
+    ];
+    for (html, expected) in cases {
+        let mut stream = open_stream(false);
+        let pause = stream.feed_paused(html.as_bytes()).expect(html);
+        assert_eq!(pause.1, expected, "{html}");
+        assert_eq!(stream.resume(), None, "{html}");
+        let _ = stream.finish();
+    }
+}
+
+#[test]
+fn script_page_chunk_borders_match_one_chunk() {
+    let html = concat!(
+        "<div id=a></div><script id=s1>1</script>",
+        "<script async src=a.js></script><svg><script>2</script></svg>",
+        "<template><script>3</script></template><!-- <script>4</script> -->",
+        "<textarea><script>5</script></textarea><p id=after>end</p>"
+    );
+    let one_shot = parse_html(html, base_url(), Viewport::default());
+    let expected = one_shot.inner_html(one_shot.root());
+    let bytes = html.as_bytes();
+    for split in 0..=bytes.len() {
+        let mut stream = open_stream(false);
+        stream.feed(&bytes[..split]);
+        stream.feed(&bytes[split..]);
+        let doc = stream.finish();
+        assert_eq!(doc.inner_html(doc.root()), expected, "split {split}");
+        let mut stream = open_stream(false);
+        let mut pause = stream.feed_paused(&bytes[..split]);
+        while pause.is_some() {
+            pause = stream.resume();
+        }
+        pause = stream.feed_paused(&bytes[split..]);
+        while pause.is_some() {
+            pause = stream.resume();
+        }
+        let doc = stream.finish();
+        assert_eq!(doc.inner_html(doc.root()), expected, "paused split {split}");
+    }
+}
+
+#[test]
+fn script_text_outside_a_script_element_never_pauses() {
+    let html = concat!(
+        "<!-- <script>1</script> -->",
+        "<template><script>2</script></template>",
+        "<textarea><script>3</script></textarea>"
+    );
+    let mut stream = open_stream(false);
+    assert_eq!(stream.feed_paused(html.as_bytes()), None);
+    assert_eq!(stream.resume(), None);
+    assert!(!stream.write_document("x"));
+    let doc = stream.finish();
+    let textarea = find_element(&doc, "textarea").expect("textarea");
+    assert_eq!(doc.text_content(textarea), "<script>3</script>");
 }

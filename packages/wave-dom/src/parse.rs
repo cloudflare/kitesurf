@@ -18,7 +18,7 @@ pub use entry::{
 };
 pub(crate) use selectedcontent::{subtree_contains_selectedcontent, sync_selectedcontent};
 pub use sink::{DocRestore, ParseEvent, WaveHandle, WaveTreeSink};
-pub use stream::ParseStream;
+pub use stream::{ParseStream, ScriptKind, ScriptPause};
 pub use tokenizer::{CoreTokenHandler, SharedSink, SharedTokenizer, shared_tokenizer};
 
 #[cfg(test)]

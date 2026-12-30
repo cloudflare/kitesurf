@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kitesurf <kitesurf@cloudflare.com>
+Date: Tue, 1 Jan 2030 00:00:00 +0000
+Subject: [PATCH] Return a script result for an SVG script end tag
+
+The foreign-content end tag rule truncated the open elements and returned
+Done, so the streaming parser never saw an SVG script end tag. Return Script
+for an SVG script so the parser can stop there.
+
+diff --git a/src/tree_builder/rules.rs b/src/tree_builder/rules.rs
+--- a/src/tree_builder/rules.rs
++++ b/src/tree_builder/rules.rs
+@@ -1674,28 +1674,34 @@ where
+             Token::Tag(tag @ tag!(<>)) => self.foreign_start_tag(tag),
+ 
+-            // FIXME(#118): </script> in SVG
+             Token::Tag(tag @ tag!(</>)) => {
+                 let mut first = true;
+                 let mut stack_idx = self.open_elems.borrow().len() - 1;
+                 loop {
+                     if stack_idx == 0 {
+                         return ProcessResult::Done;
+                     }
+ 
+                     let html;
+                     let eq;
++                    let svg_script;
+                     {
+                         let open_elems = self.open_elems.borrow();
+                         let node_name = self.sink.elem_name(&open_elems[stack_idx]);
+                         html = *node_name.ns() == ns!(html);
+                         eq = node_name.local_name().eq_ignore_ascii_case(&tag.name);
++                        svg_script = *node_name.ns() == ns!(svg)
++                            && node_name.local_name() == &local_name!("script");
+                     }
+                     if !first && html {
+                         let mode = self.mode.get();
+                         return self.step(mode, Token::Tag(tag));
+                     }
+ 
+                     if eq {
++                        let node = svg_script.then(|| self.open_elems.borrow()[stack_idx].clone());
+                         self.truncate_open_elems(stack_idx);
++                        if let Some(node) = node {
++                            return ProcessResult::Script(node);
++                        }
+                         return ProcessResult::Done;
+                     }
+ 
