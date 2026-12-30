@@ -25,8 +25,8 @@ use crate::traits::WaveDocument;
 
 use super::helpers::{
     arg, arg_string, bool_val, get_global_prop, get_prop_bool, get_prop_named, global_object_id,
-    global_object_value, global_value, new_object_with_proto, promise_reject, promise_resolve,
-    set_prop_named, str_value, to_bool, value_to_number, value_to_string, viewport_size,
+    global_object_value, new_object_with_proto, promise_reject, promise_resolve, set_prop_named,
+    str_value, to_bool, value_to_number, value_to_string, viewport_size,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::{dispatch_event_override, dispatch_window_event_value};

@@ -68,6 +68,7 @@ pub fn promise_reject_intrinsic(
 
 use crate::atom::Atom;
 use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjectKind, SlabClass};
+use crate::host::HostHooks;
 use crate::realm::{Intrinsics, PromiseIntrinsics};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};

@@ -34,7 +34,7 @@ use super::dom_exception::throw_dom_exception;
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
     get_hidden, get_hidden_string, get_prop_named, global_value, new_object_with_proto,
-    proto_of_global, set_prop_named, str_value, this_obj, value_to_number,
+    proto_of_global, set_prop_named, str_value, this_obj, value_to_number, value_to_string,
 };
 
 // ---------------------------------------------------------------------------
@@ -926,7 +926,7 @@ fn data_clone_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, message: &str) ->
     throw_dom_exception(vm, host, "DataCloneError", message)
 }
 
-fn intrinsic_ctor(vm: &Vm, id: Option<ObjectId>) -> Value {
+fn intrinsic_ctor(id: Option<ObjectId>) -> Value {
     id.map_or(Value::UNDEFINED, Value::from_object)
 }
 
@@ -993,7 +993,7 @@ fn clone_regexp(
 ) -> Result<Value, JsError> {
     let source = get_prop_named(vm, host, value, "source")?;
     let flags = get_prop_named(vm, host, value, "flags")?;
-    let ctor = intrinsic_ctor(vm, vm.intrinsics.regexp_ctor);
+    let ctor = intrinsic_ctor(vm.intrinsics.regexp_ctor);
     let clone = vm.construct_value_with_target(host, ctor, &[source, flags], ctor)?;
     seen.insert(id.raw(), clone);
     Ok(clone)
@@ -1006,7 +1006,7 @@ fn clone_map(
     id: ObjectId,
     seen: &mut FxHashMap<u32, Value>,
 ) -> Result<Value, JsError> {
-    let ctor = intrinsic_ctor(vm, vm.intrinsics.map_ctor);
+    let ctor = intrinsic_ctor(vm.intrinsics.map_ctor);
     let clone = vm.construct_value_with_target(host, ctor, &[], ctor)?;
     seen.insert(id.raw(), clone);
     let iterator = call_method_value(vm, host, value, "entries", &[])?;
@@ -1027,7 +1027,7 @@ fn clone_set(
     id: ObjectId,
     seen: &mut FxHashMap<u32, Value>,
 ) -> Result<Value, JsError> {
-    let ctor = intrinsic_ctor(vm, vm.intrinsics.set_ctor);
+    let ctor = intrinsic_ctor(vm.intrinsics.set_ctor);
     let clone = vm.construct_value_with_target(host, ctor, &[], ctor)?;
     seen.insert(id.raw(), clone);
     let iterator = call_method_value(vm, host, value, "values", &[])?;
@@ -1295,7 +1295,7 @@ pub(super) fn structured_clone_inner(
         ObjectKind::Date => {
             let get_time = get_prop_named(vm, host, value, "getTime")?;
             let time = vm.call_value(get_time, value, &[], host)?;
-            let date_ctor = intrinsic_ctor(vm, vm.intrinsics.date_ctor);
+            let date_ctor = intrinsic_ctor(vm.intrinsics.date_ctor);
             let clone = vm.construct_value_with_target(host, date_ctor, &[time], date_ctor)?;
             seen.insert(id.raw(), clone);
             Ok(clone)
