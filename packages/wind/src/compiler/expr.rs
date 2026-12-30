@@ -92,6 +92,30 @@ fn imm_opcode(spec: BinaryConstOp) -> Option<Opcode> {
     })
 }
 
+/// Commutative operators whose left-side `0..=255` integer constant can use the right-side
+/// immediate opcode. `+` and shifts are excluded because strings and operand order differ.
+fn commutative_imm_opcode(spec: BinaryConstOp) -> Option<Opcode> {
+    Some(match spec {
+        BinaryConstOp::Mul => Opcode::MulImm,
+        BinaryConstOp::BitAnd => Opcode::BitAndImm,
+        BinaryConstOp::BitOr => Opcode::BitOrImm,
+        BinaryConstOp::BitXor => Opcode::BitXorImm,
+        _ => return None,
+    })
+}
+
+/// Exact boolean negation for equality operators so `!(a === b)` avoids emitting `Not`.
+/// Ordered comparisons (`<`, `<=`, `>`, `>=`) are excluded because `NaN` makes both false.
+fn negate_equality(op: BinaryOp) -> Option<BinaryOp> {
+    Some(match op {
+        BinaryOp::StrictEq => BinaryOp::StrictNeq,
+        BinaryOp::StrictNeq => BinaryOp::StrictEq,
+        BinaryOp::Eq => BinaryOp::Neq,
+        BinaryOp::Neq => BinaryOp::Eq,
+        _ => return None,
+    })
+}
+
 fn const_u8(value: Value) -> Option<u32> {
     if !value.is_i32() {
         return None;
@@ -494,6 +518,16 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
                 return Ok(());
             }
+            ExprKind::Logical { op, left, right }
+                if *op != LogicalOp::Nullish && self.can_branch_logical(expr) =>
+            {
+                let _guard = crate::nesting::guard()?;
+                let end = self.new_label();
+                self.emit_branch(*left, end, *op == LogicalOp::Or, span)?;
+                self.emit_discard_expr(*right)?;
+                self.bind_label(end);
+                return Ok(());
+            }
             _ => {}
         }
         let mark = self.temp_mark();
@@ -532,6 +566,7 @@ impl<'a> Compiler<'a> {
         self.bind_label(end_label);
         Ok(())
     }
+    #[optimize(size)]
     fn emit_logical(
         &mut self,
         dst: u8,
@@ -540,6 +575,23 @@ impl<'a> Compiler<'a> {
         right: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
+        if op != LogicalOp::Nullish && self.is_boolean_expr(left) {
+            let decided = op == LogicalOp::Or;
+            let short = self.new_label();
+            let end = self.new_label();
+            self.emit_branch(left, short, decided, span)?;
+            if self.is_boolean_expr(right) {
+                self.emit_branch(right, short, decided, span)?;
+                self.emit_bool(!decided, dst, span);
+            } else {
+                self.compile_expr_to(right, dst)?;
+            }
+            self.emit_jmp_label(end, span);
+            self.bind_label(short);
+            self.emit_bool(decided, dst, span);
+            self.bind_label(end);
+            return Ok(());
+        }
         let end = self.new_label();
         self.compile_expr_to(left, dst)?;
         self.emit_logical_jump(op, dst, end, span);
@@ -610,13 +662,66 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             UnaryOp::Typeof => self.emit_typeof(dst, arg, span),
-            UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot | UnaryOp::Not => {
+            UnaryOp::Not => {
+                let inner = unwrap_paren(self.arena, arg);
+                match self.arena.expr(inner).kind {
+                    ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        arg: double,
+                    } if self.is_boolean_expr(double) => {
+                        return self.compile_expr_to(double, dst);
+                    }
+                    ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        arg: double,
+                    } => {
+                        let inner2 = unwrap_paren(self.arena, double);
+                        if let ExprKind::Logical { op: log_op, .. } = self.arena.expr(inner2).kind
+                            && log_op != LogicalOp::Nullish
+                            && self.can_branch_logical(inner2)
+                        {
+                            return self.emit_branch_bool(
+                                inner2,
+                                dst,
+                                log_op == LogicalOp::Or,
+                                true,
+                                span,
+                            );
+                        }
+                    }
+                    ExprKind::Binary {
+                        op: bin_op,
+                        left,
+                        right,
+                    } => {
+                        if let Some(negated) = negate_equality(bin_op) {
+                            return self.emit_binary(dst, negated, left, right, span);
+                        }
+                    }
+                    ExprKind::Logical { op: log_op, .. }
+                        if log_op != LogicalOp::Nullish && self.can_branch_logical(inner) =>
+                    {
+                        return self.emit_branch_bool(
+                            inner,
+                            dst,
+                            log_op == LogicalOp::Or,
+                            false,
+                            span,
+                        );
+                    }
+                    _ => {}
+                }
+                let mark = self.temp_mark();
+                let reg = self.operand_reg_or_scratch(arg, dst)?;
+                self.emit_abx(Opcode::Not, dst, reg as u16, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => {
                 let mark = self.temp_mark();
                 let reg = self.operand_reg_or_scratch(arg, dst)?;
                 if op == UnaryOp::Minus {
                     self.emit_abx(Opcode::Neg, dst, reg as u16, span);
-                } else if op == UnaryOp::Not {
-                    self.emit_abx(Opcode::Not, dst, reg as u16, span);
                 } else {
                     let ext = if op == UnaryOp::Plus {
                         ExtOp::Pos
@@ -875,8 +980,12 @@ impl<'a> Compiler<'a> {
         const_left: bool,
         span: Span,
     ) -> Result<(), JsError> {
-        if !const_left
-            && let Some(op) = imm_opcode(spec)
+        let imm_op = if const_left {
+            commutative_imm_opcode(spec)
+        } else {
+            imm_opcode(spec)
+        };
+        if let Some(op) = imm_op
             && let Some(imm) = const_u8(value)
         {
             self.emit_abc(op, dst, reg, imm as u8, span);
