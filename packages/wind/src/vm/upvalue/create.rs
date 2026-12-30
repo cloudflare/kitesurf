@@ -738,11 +738,8 @@ fn alloc_upval_list_many_body(
     if k > 5 {
         return alloc_upval_list_large(
             heap,
-            open_upvals,
-            open_upvals_top,
-            open_for_slot,
-            reg_base,
-            parent_closure,
+            (open_upvals, open_upvals_top, open_for_slot),
+            (reg_base, parent_closure),
             descriptors,
         );
     }
@@ -810,31 +807,69 @@ fn alloc_upval_list_many_body(
 }
 
 #[cfg(not(feature = "gc_zeal"))]
-#[cold]
 #[inline(never)]
 fn alloc_upval_list_large(
     heap: &mut crate::heap::Heap,
-    open_upvals: &mut Vec<OpenUpvalue>,
-    open_upvals_top: &mut u32,
-    open_for_slot: &mut Vec<Option<UpvalId>>,
-    reg_base: u32,
-    parent_closure: ObjectId,
+    open: (&mut Vec<OpenUpvalue>, &mut u32, &mut Vec<Option<UpvalId>>),
+    parent: (u32, ObjectId),
+    descriptors: &[UpvalueDesc],
+) -> Option<UpvalListId> {
+    if descriptors.len() > crate::heap::upval_slab::MAX_SLAB_LARGE {
+        return alloc_upval_list_overflow(heap, open, parent, descriptors);
+    }
+    let id = heap.upval_lists.alloc_large_slot(descriptors.len());
+    if fill_large_slab(heap, open, parent, descriptors, id).is_some() {
+        return Some(id);
+    }
+    heap.upval_lists.free(id);
+    None
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[cold]
+#[inline(never)]
+fn alloc_upval_list_overflow(
+    heap: &mut crate::heap::Heap,
+    open: (&mut Vec<OpenUpvalue>, &mut u32, &mut Vec<Option<UpvalId>>),
+    parent: (u32, ObjectId),
     descriptors: &[UpvalueDesc],
 ) -> Option<UpvalListId> {
     let mut list = Vec::with_capacity(descriptors.len());
-    resolve_descriptors_each(
-        heap,
-        open_upvals,
-        open_upvals_top,
-        open_for_slot,
-        (reg_base, parent_closure),
-        descriptors,
-        |upval| {
-            list.push(UpvalSlot::new(upval));
-            true
-        },
-    )?;
+    resolve_descriptors_each(heap, open.0, open.1, open.2, parent, descriptors, |upval| {
+        list.push(UpvalSlot::new(upval));
+        true
+    })?;
     Some(heap.upval_lists.alloc_large_boxed(list.into_boxed_slice()))
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn fill_large_slab(
+    heap: &mut crate::heap::Heap,
+    open: (&mut Vec<OpenUpvalue>, &mut u32, &mut Vec<Option<UpvalId>>),
+    (reg_base, parent_closure): (u32, ObjectId),
+    descriptors: &[UpvalueDesc],
+    id: UpvalListId,
+) -> Option<()> {
+    let dst = heap.upval_lists.slice_large_slab(id)?;
+    let dst = (dst.len() == descriptors.len()).then_some(dst)?;
+    let cells = &heap.cells;
+    let closures = &heap.closures;
+    let lists = &heap.upval_lists;
+    let parent_upvals = parent_upval_slice(cells, closures, lists, parent_closure).unwrap_or(&[]);
+    let upvals = &mut heap.upvalues;
+    let (open_upvals, open_upvals_top, open_for_slot) = open;
+    for (slot_dst, &descriptor) in dst.iter().zip(descriptors) {
+        let raw = if descriptor.is_local {
+            let slot = reg_base.saturating_add(u32::from(descriptor.index));
+            capture_upvalue_in(upvals, open_upvals, open_upvals_top, open_for_slot, slot)?.raw()
+        } else {
+            let raw = parent_upvals.get(usize::from(descriptor.index))?.raw();
+            (raw != 0).then_some(raw)?
+        };
+        slot_dst.set_raw(raw);
+    }
+    Some(())
 }
 
 #[inline(always)]
