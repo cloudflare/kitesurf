@@ -5,17 +5,21 @@
 //! Inline-cache population, slow property reads/writes, and metadata helpers.
 
 use crate::atom::Atom;
+use crate::builtins::function::FLAG_BOUND;
 use crate::compiler::bytecode::{
-    IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a, decode_c, decode_op,
+    ChunkStorage, IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a, decode_c, decode_op,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ObjectKind, ObjHeader};
+use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{Entered, Found, NO_HOLDER, describe, find, may_add, may_have_accessor, watch};
-use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
+use super::call::{
+    MethodSlotState, call_getter, enter_get, enter_get_direct, enter_getter, enter_set,
+    enter_setter,
+};
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
@@ -84,6 +88,12 @@ impl IcWrite {
             self.store(vm, next);
         }
     }
+
+    fn store_if_changed(self, vm: &mut Vm, prev: InlineCache, next: InlineCache) {
+        if next.slot_aux != prev.slot_aux || next.shape != prev.shape {
+            self.store(vm, next);
+        }
+    }
 }
 
 fn load_pic(vm: &Vm, chunk: ChunkId, index: u32) -> Option<PicTable> {
@@ -132,7 +142,7 @@ pub(super) fn add_pic_entry(
     cache: InlineCache,
     entry: PicEntry,
 ) -> InlineCache {
-    let current = if cache.kind() == IcKind::ProtoShortcut {
+    let current = if matches!(cache.kind(), IcKind::ProtoShortcut | IcKind::ProtoMethod) {
         make_entry(cache.shape, NO_HOLDER.0, pack_kind(IcKind::ProtoConst))
     } else {
         make_entry(cache.shape, cache.slot_or_pic(), cache.aux())
@@ -147,7 +157,7 @@ pub(super) fn add_pic_entry(
         | IcKind::StringMember
         | IcKind::NumberMember
         | IcKind::OwnShortcut => true,
-        IcKind::ProtoShortcut => cache.shape == entry.shape(),
+        IcKind::ProtoShortcut | IcKind::ProtoMethod => cache.shape == entry.shape(),
         IcKind::Polymorphic => false,
         _ => same_case(&current, &entry),
     };
@@ -617,7 +627,7 @@ fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
 }
 
 fn demote_method_entry(fresh: InlineCache, header: ObjHeader, entry: PicEntry) -> PicEntry {
-    let demote = fresh.kind() == IcKind::ProtoShortcut
+    let demote = matches!(fresh.kind(), IcKind::ProtoShortcut | IcKind::ProtoMethod)
         && fresh.shape == header.shape
         && entry_kind(&entry) == IcKind::ProtoConst;
     if demote {
@@ -689,6 +699,79 @@ fn cache_method_shortcut(
     ))
 }
 
+/// Caches a monomorphic inherited plain JS closure target in `CallCache::methods`.
+/// Watches the full prototype chain so any write, delete, or GC sweep invalidates it.
+#[cold]
+#[inline(never)]
+fn cache_proto_method(
+    vm: &mut Vm,
+    fresh: InlineCache,
+    header: ObjHeader,
+    entry: PicEntry,
+    value: Value,
+) -> Option<InlineCache> {
+    if entry_kind(&entry) != IcKind::ProtoConst || computes_properties(header) {
+        return None;
+    }
+    let is_mono = fresh.kind() == IcKind::Uninitialized
+        || (fresh.kind() == IcKind::ProtoMethod && fresh.shape == header.shape);
+    if !is_mono {
+        return None;
+    }
+    let proto = header.proto?;
+    let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return None;
+    }
+    if fresh.kind() == IcKind::ProtoMethod {
+        match vm.call_cache.method_slot_state(
+            fresh.slot_or_pic() as usize,
+            fresh.atom,
+            header.shape,
+            proto,
+            vm.heap.shapes.global_proto_epoch_u32(),
+            code_epoch,
+        ) {
+            MethodSlotState::SameLive => return Some(fresh),
+            MethodSlotState::OtherLiveProto => return None,
+            MethodSlotState::StaleOrEvicted => {}
+        }
+    }
+    let callee_id = value.as_object()?;
+    let (_, callee_chunk, marks) = super::call::closure_parts(vm, callee_id)?;
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return None;
+    }
+    match vm.chunks.get(callee_chunk).map(|chunk| &chunk.storage) {
+        Some(ChunkStorage::Lazy(_)) if fresh.kind() == IcKind::Uninitialized => {
+            return Some(fresh);
+        }
+        Some(ChunkStorage::Resident(body)) if body.lazy_id().is_none() => {}
+        _ => return None,
+    }
+    let target = super::call::find_plain(vm, callee_id)?;
+    watch(vm, proto, None);
+    let proto_epoch = vm.fresh_global_proto_epoch_u32();
+    let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return None;
+    }
+    let slot = vm.call_cache.record_method(
+        header.shape,
+        proto,
+        fresh.atom,
+        proto_epoch,
+        code_epoch,
+        target,
+    );
+    Some(InlineCache::with_fields(
+        fresh.atom,
+        header.shape,
+        slot,
+        pack_kind(IcKind::ProtoMethod),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn get_prop_ic_with(
     vm: &mut Vm,
@@ -757,8 +840,9 @@ fn get_prop_ic_with(
                     if for_method
                         && let Some(next) =
                             cache_method_shortcut(vm, fresh, id, header, entry, value)
+                                .or_else(|| cache_proto_method(vm, fresh, header, entry, value))
                     {
-                        ic.store(vm, next);
+                        ic.store_if_changed(vm, fresh, next);
                     } else {
                         let next = add_pic_entry(vm, chunk, fresh, fallback);
                         ic.store(vm, next);
