@@ -11,6 +11,7 @@ import { ksGlobal, ksGlobalByKey, dom, getDocumentUrl } from "./state.js";
 import { getInternalState } from "./internal-state.js";
 import { canvas2dCache, parsedHandle, postMutationHooks } from "./registries.js";
 import { DOMRectReadOnly } from "./element/rect.js";
+import { DOMMatrix } from "./css-typed-om.js";
 import { markBrandWrapped } from "./webidl.js";
 import { ksInternals, nativeDateNow } from "./internals.js";
 import { errorMessage } from "./util/strings.js";
@@ -2665,23 +2666,7 @@ function buildContextImpl(canvas: CanvasHost) {
     },
     getTransform() {
       const m = st.transform;
-      return {
-        a: m[0],
-        b: m[1],
-        c: m[2],
-        d: m[3],
-        e: m[4],
-        f: m[5],
-        m11: m[0],
-        m12: m[1],
-        m21: m[2],
-        m22: m[3],
-        m41: m[4],
-        m42: m[5],
-        is2D: true,
-        isIdentity:
-          m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0,
-      };
+      return new DOMMatrix([m[0], m[1], m[2], m[3], m[4], m[5]]);
     },
 
     fillRect(x: number, y: number, w: number, h: number) {
