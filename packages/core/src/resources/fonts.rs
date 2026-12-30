@@ -14,6 +14,10 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use crate::paint::font_container::{inflate_font_container, FontContainer, MAX_DECOMPRESSED_FONT_BYTES};
 use crate::paint::scene_record::{blob_content_hash, font_data_key, fx_hash_u64, remember_blob_hash};
 use peniko::Blob;
+use wave_layout::sand_style::font_metrics::{
+    FontMetrics as _, FontRelativeMetrics as SandFontRelativeMetrics,
+    FontRequest as SandFontRequest, WaveFontMetrics,
+};
 use wave_text::fonts::{
     decode_font_blob, FontFaceDescriptors as WaveFontFaceDescriptors, FontId as WaveFontId,
     FontRegistry as WaveFontRegistry, FontStyle as WaveFontStyle,
@@ -131,6 +135,7 @@ fn is_lazy_shaping(bytes: &[u8]) -> bool {
 #[cfg(test)]
 fn reset_shared_wave_fonts() {
     SHARED_WAVE_FONTS.with(|cell| *cell.borrow_mut() = Some(WaveFontRegistry::new()));
+    wave_dom::sand_driver::set_sand_font_metrics_hook(sand_font_metrics);
     FONT_STATE.with(|s| {
         s.wave_path_ids.borrow_mut().clear();
         s.wave_lazy_paths.borrow_mut().clear();
@@ -173,6 +178,7 @@ fn build_initial_wave_fonts() -> WaveFontRegistry {
     let mut reg = WaveFontRegistry::new();
     #[cfg(test)]
     populate_test_wave_fonts(&mut reg);
+    wave_dom::sand_driver::set_sand_font_metrics_hook(sand_font_metrics);
     reg
 }
 
@@ -724,9 +730,15 @@ fn cached_stylo_font_metrics(
     Some(entry)
 }
 
-/// Whether Stylo queried font metrics since the last call, clearing the flag.
+/// Real metrics for Sand font-relative units from the shared Wave font registry.
+fn sand_font_metrics(font: SandFontRequest<'_>) -> SandFontRelativeMetrics {
+    with_wave_font_registry(|registry| WaveFontMetrics::new(registry).relative_metrics(font))
+}
+
+/// Whether Stylo or Sand queried font metrics since the last call, clearing both flags.
 pub(crate) fn take_stylo_font_metrics_used() -> bool {
-    STYLO_FONT_METRICS_USED.with(|used| used.replace(false))
+    let stylo = STYLO_FONT_METRICS_USED.with(|used| used.replace(false));
+    wave_layout::sand_style::font_metrics::take_any_font_metrics_used(|| stylo)
 }
 
 /// Current generation of the shared font registry.
@@ -4105,6 +4117,98 @@ mod tests {
             !dom.doc_for_test().borrow().stylo_font_metrics_used,
             "delivering a font must not make the document restyle for metrics"
         );
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
+    fn sand_font_metrics_match_chrome_for_noto_sans() {
+        use sand::computed::{FontStyle, WritingMode};
+        use sand::dom::FontMetrics as _;
+        use wave_layout::sand_style::font_metrics::FontRequest;
+        reset_shared_wave_fonts();
+        with_wave_font_registry_mut(|reg| {
+            reg.register_font_bytes(NOTO_SANS_TEST_BYTES.to_vec(), None, Vec::new())
+        })
+        .expect("face registers");
+        let request = |writing_mode| FontRequest {
+            families: &["Noto Sans"],
+            size: 100.0,
+            weight: 400.0,
+            stretch: 100.0,
+            style: FontStyle::Normal,
+            writing_mode,
+        };
+        let horizontal = with_wave_font_registry(|registry| {
+            WaveFontMetrics::new(registry).relative_metrics(request(WritingMode::HorizontalTb))
+        });
+        let vertical = with_wave_font_registry(|registry| {
+            WaveFontMetrics::new(registry).relative_metrics(request(WritingMode::VerticalRl))
+        });
+        assert_eq!(horizontal, vertical);
+        // Chrome headless at 100px Noto Sans: 1ch 57.1875, 1ex 53.5938, 1cap 71.3906,
+        // 1ic 100, 1lh 136; letter-spacing and vertical-rl leave all five unchanged.
+        let at_100px = |ratio: f32| ratio * 100.0;
+        assert!((at_100px(horizontal.ch) - 57.1875).abs() < 0.02);
+        assert!((at_100px(horizontal.ex) - 53.5938).abs() < 0.02);
+        assert!((at_100px(horizontal.cap) - 71.3906).abs() < 0.02);
+        assert!((at_100px(horizontal.ic) - 100.0).abs() < 0.02);
+        assert!((at_100px(horizontal.line_height) - 136.0).abs() < 0.02);
+        reset_shared_wave_fonts();
+    }
+
+    fn sand_property(dom: &crate::DomHandle, selector: &str, property: &str) -> Option<String> {
+        let handle = dom.query_selector(selector)? as u32;
+        let node = dom.resolve_node_id(handle)?;
+        let doc = dom.doc_for_test().borrow();
+        let styles = doc.styles();
+        let style = styles.style_for(node.index() as usize);
+        styles.pool.serialize_property(style, property)
+    }
+
+    fn sand_px(dom: &crate::DomHandle, selector: &str, property: &str) -> f32 {
+        let value = sand_property(dom, selector, property).expect("sand property");
+        value
+            .strip_suffix("px")
+            .unwrap_or_else(|| panic!("not px: {value:?}"))
+            .parse()
+            .expect("px parses")
+    }
+
+    #[test]
+    fn sand_font_relative_units_follow_chrome_and_font_delivery() {
+        reset_shared_wave_fonts();
+        with_wave_font_registry_mut(|reg| {
+            reg.register_font_bytes(NOTO_SANS_TEST_BYTES.to_vec(), None, Vec::new())
+        })
+        .expect("face registers");
+        crate::style::cssom::init_style_prefs();
+        let html = r#"<!DOCTYPE html><style>
+            @font-face { font-family: "Late"; src: url("/late"); }
+            #p { font-family: "Noto Sans"; font-size: 100px; width: 1ch; height: 1ex;
+                 min-width: 1cap; min-height: 1ic; max-width: 1lh; letter-spacing: 10px; }
+            #c { font-size: 2ch; }
+            #v { font-family: "Noto Sans"; font-size: 100px; writing-mode: vertical-rl;
+                 width: 1ch; height: 1ex; }
+            #late { font-family: "Late", "Noto Sans"; font-size: 100px; width: 1ch; }
+        </style><div id="p"><div id="c"></div></div><div id="v"></div><div id="late"></div>"#;
+        let dom = crate::DomHandle::new(html, TEST_URL);
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        assert!((sand_px(&dom, "#p", "width") - 57.1875).abs() < 0.02);
+        assert!((sand_px(&dom, "#p", "height") - 53.5938).abs() < 0.02);
+        assert!((sand_px(&dom, "#p", "min-width") - 71.3906).abs() < 0.02);
+        assert!((sand_px(&dom, "#p", "min-height") - 100.0).abs() < 0.02);
+        assert!((sand_px(&dom, "#p", "max-width") - 136.0).abs() < 0.02);
+        assert!((sand_px(&dom, "#c", "font-size") - 114.4).abs() < 0.05);
+        assert!((sand_px(&dom, "#v", "width") - 57.1875).abs() < 0.02);
+        assert!((sand_px(&dom, "#v", "height") - 53.5938).abs() < 0.02);
+        assert!((sand_px(&dom, "#late", "width") - 57.1875).abs() < 0.02);
+        assert!(
+            dom.deliver_font_resource(1, NOTO_SANS_MONO_TEST_BYTES.to_vec(), ""),
+            "the pending @font-face request accepts the bytes"
+        );
+        dom.resolve_layout();
+        assert!((sand_px(&dom, "#late", "width") - 60.0).abs() < 0.02);
         reset_shared_wave_fonts();
     }
 

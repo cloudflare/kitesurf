@@ -5,10 +5,8 @@
 //! The driver that joins Wave DOM changes to Sand style resolution.
 
 use std::borrow::Cow;
-use std::sync::Arc;
-
-#[cfg(test)]
 use std::cell::Cell;
+use std::sync::Arc;
 
 use markup5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,7 +14,10 @@ use sand::animation_set::AnimationSet;
 use sand::cascade::changes::{Reach, Restyled};
 use sand::cascade::{resolve_env, DocumentStyles, ProbedPseudo};
 use sand::computed::{StyleId, StylePool};
-use sand::dom::{DefaultFontMetrics, ElementState as SandState, NodeId as SandNodeId};
+use sand::dom::{
+    DefaultFontMetrics, ElementState as SandState, FontMetrics, FontRelativeMetrics, FontRequest,
+    NodeId as SandNodeId,
+};
 use sand::limits::StyleLimits;
 use sand::properties::property_meta;
 use sand::selectors::invalidation::{Change as SandChange, DirtyMark};
@@ -27,6 +28,29 @@ use crate::sand_dom::SandDom;
 use crate::sand_sheets::rule_change::AppliedRuleChange;
 use crate::sand_sheets::{SandSheets, SheetKey, SheetSpec, SheetTree};
 use crate::{Document, NodeId as WaveNodeId, NodeKind, Viewport};
+
+type FontMetricsHook = fn(FontRequest<'_>) -> FontRelativeMetrics;
+
+thread_local! {
+    static FONT_METRICS_HOOK: Cell<Option<FontMetricsHook>> = const { Cell::new(None) };
+}
+
+/// Installs the host font metrics source for Sand font-relative units.
+pub fn set_sand_font_metrics_hook(hook: FontMetricsHook) {
+    FONT_METRICS_HOOK.with(|cell| cell.set(Some(hook)));
+}
+
+#[derive(Clone, Copy, Default)]
+struct SandFontMetrics;
+
+impl FontMetrics for SandFontMetrics {
+    fn relative_metrics(&self, font: FontRequest<'_>) -> FontRelativeMetrics {
+        match FONT_METRICS_HOOK.with(|cell| cell.get()) {
+            Some(hook) => hook(font),
+            None => DefaultFontMetrics.relative_metrics(font),
+        }
+    }
+}
 
 /// Styles of one document, driven by incremental DOM marks.
 pub struct SandStyles {
@@ -339,7 +363,7 @@ impl SandStyles {
                 marked.push((SandNodeId(root.index()), Reach::Subtree));
             }
         }
-        let env = resolve_env(&dom, &DefaultFontMetrics);
+        let env = resolve_env(&dom, &SandFontMetrics);
         let limits = StyleLimits::default();
         let mut report = Vec::new();
         let prev_len = self.styles.node_styles.len();
@@ -489,7 +513,7 @@ impl SandStyles {
             });
         }
         let dom = SandDom::new(doc);
-        let env = resolve_env(&dom, &DefaultFontMetrics);
+        let env = resolve_env(&dom, &SandFontMetrics);
         let limits = StyleLimits::default();
         let index = self.sheets.index();
         self.styles
