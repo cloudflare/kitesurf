@@ -21,6 +21,8 @@ mod buf;
 mod fast;
 #[path = "json_scan.rs"]
 mod scan;
+#[path = "json_parse_deep.rs"]
+mod parse_deep;
 #[path = "json_members.rs"]
 mod members;
 #[path = "json_raw.rs"]
@@ -57,7 +59,8 @@ pub(crate) fn find_json_special_ascii(bytes: &[u8], start: usize) -> usize {
     start + scan_ascii_stop::<true>(&bytes[start..])
 }
 
-/// Maximum object/array nesting accepted by [`json_parse_into_heap`].
+/// Recursive nesting ceiling before parsing switches to the heap-backed iterative path.
+/// Ordinary documents at or below this depth stay on the recursive parser.
 pub const MAX_JSON_DEPTH: usize = 512;
 
 #[cold]
@@ -508,8 +511,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     fn parse_object_hint(
         &mut self, depth: usize, hint: ShapeHint,
     ) -> Result<(Value, ShapeHint), JsError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(fault(self.input_str(), "Too much nesting", self.pos)); }
+        if depth > MAX_JSON_DEPTH { return self.parse_deep_object(); }
         self.pos += 1; self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -804,8 +806,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     #[inline(never)]
     #[rustfmt::skip]
     fn parse_array(&mut self, depth: usize) -> Result<Value, JsError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(fault(self.input_str(), "Too much nesting", self.pos)); }
+        if depth > MAX_JSON_DEPTH { return self.parse_deep_array(); }
         self.pos += 1; self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1; let id = self.alloc_object(SlabClass::Class0, true);
