@@ -4,7 +4,7 @@ use crate::css_compat;
 use crate::linked_rules;
 use crate::names::TAG_STYLE;
 use crate::selector_features::SelectorFeatures;
-use crate::sheets::sheet_has_page_wide_rules;
+use crate::sheets::{sheet_has_page_wide_rules, sheet_rule_flags};
 use crate::{
     AllowImportRules, Arc, AuthorSheetEntry, Damage, Document, DocumentStyleSheet,
     InlineStyleCache, KnownRules, NodeId, NodeKind, Origin, PreparsedStylesheet, Rc, RefCell,
@@ -171,6 +171,7 @@ impl Document {
             owner: Some(node),
             media,
             disabled,
+            has_font_face: false,
             has_has_selector: false,
             has_sibling_selector: false,
             rule_texts: None,
@@ -387,12 +388,14 @@ impl Document {
                 .shadow_sheet(node)
                 .is_some_and(|(_, sheet)| sheet_has_page_wide_rules(&sheet.0));
             let replaced = self.remove_shadow_sheet_for_node(shadow, node);
-            let page_wide = old_page_wide || sheet_has_page_wide_rules(&sheet);
+            let flags = sheet_rule_flags(&sheet);
+            let page_wide = old_page_wide || flags.page_wide;
             let entry = AuthorSheetEntry {
                 sheet: sheet.clone(),
                 owner: Some(node),
                 media: None,
                 disabled: is_disabled,
+                has_font_face: flags.font_face,
                 has_has_selector: features.has_relative,
                 has_sibling_selector: features.has_sibling,
                 rule_texts,
@@ -407,12 +410,14 @@ impl Document {
             return;
         }
         self.remove_parsed_stylesheet(node);
-        let page_wide = sheet_has_page_wide_rules(&sheet);
+        let flags = sheet_rule_flags(&sheet);
+        let page_wide = flags.page_wide;
         let entry = AuthorSheetEntry {
             sheet,
             owner: Some(node),
             media,
             disabled: is_disabled,
+            has_font_face: flags.font_face,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
             rule_texts,

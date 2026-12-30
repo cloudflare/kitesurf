@@ -106,17 +106,26 @@ impl Document {
         new_parent: NodeId,
         child: NodeId,
     ) {
-        let live = self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements);
-        if live == 0 {
+        let Some(links) = self.links(child) else {
+            return;
+        };
+        if !matches!(
+            links.kind,
+            NodeKind::Element | NodeKind::Document | NodeKind::ShadowRoot
+        ) {
             return;
         }
-        let count = self.subtree_style_count(child);
-        if count == 0 {
+        let live = self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements);
+        if live == 0 {
             return;
         }
         let was_connected = old_parent.is_some_and(|parent| self.is_node_connected(parent));
         let now_connected = self.is_node_connected(new_parent);
         if was_connected == now_connected {
+            return;
+        }
+        let count = self.subtree_style_count(child);
+        if count == 0 {
             return;
         }
         let rare = self.rare_doc_mut();

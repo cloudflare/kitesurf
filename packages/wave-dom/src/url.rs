@@ -292,7 +292,11 @@ impl Document {
     }
 
     pub(super) fn maybe_refresh_base_after_insert(&mut self, child: NodeId, appended_tail: bool) {
-        if !self.has_base_elements() || !self.subtree_has_base_href(child) {
+        let leaf = self.element(child).is_none() && self.last_child(child).is_none();
+        if !self.has_base_elements() || leaf {
+            return;
+        }
+        if !self.subtree_has_base_href(child) {
             return;
         }
         let tracked = self.rare_doc.as_ref().and_then(|rare| rare.first_base_href);

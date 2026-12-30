@@ -193,6 +193,7 @@ impl WaveTreeSink {
     pub(super) fn with_document<R>(&self, f: impl FnOnce(&mut Document) -> R) -> R {
         let mut slot = self.doc.borrow_mut();
         let doc = slot.as_mut().expect("parse document is live");
+        doc.flush_parse_state();
         f(&mut **doc)
     }
 
@@ -208,7 +209,9 @@ impl WaveTreeSink {
             .borrow_mut()
             .take()
             .expect("parse document is live");
-        *doc
+        let mut doc = *doc;
+        doc.flush_parse_state();
+        doc
     }
 
     pub(super) fn take_events(&self) -> Vec<ParseEvent> {
@@ -365,6 +368,7 @@ impl TreeSink for WaveTreeSink {
         if !fragment && doc.scripting() && self.has_templates.get() {
             attach_pending_declarative_shadows(&mut doc);
         }
+        doc.flush_parse_state();
         doc.flush_dirty_controls();
         doc
     }
@@ -392,7 +396,7 @@ impl TreeSink for WaveTreeSink {
         let ns = NamespaceId::from_markup5ever(&name.ns);
         let local = name.local.clone();
         let m5_ns = name.ns.clone();
-        let id = doc.create_element(local.clone(), ns, name.prefix);
+        let id = doc.create_element_parsed(local.clone(), ns, name.prefix);
         if ns == NamespaceId::Custom {
             doc.set_element_custom_namespace(id, m5_ns);
         }
@@ -656,7 +660,7 @@ impl FastTreeSink for WaveTreeSink {
         let id = {
             let mut guard = self.doc();
             let doc = &mut **guard;
-            let id = doc.create_element(name.clone(), NamespaceId::Html, None);
+            let id = doc.create_element_parsed(name.clone(), NamespaceId::Html, None);
             let buf = slices.buf;
             let no_ns = ns!();
             for (local, start, end) in slices.attrs.iter_mut() {

@@ -337,6 +337,11 @@ impl Document {
         if is_control && self.set_control_invalid(node, invalid) {
             self.rare_doc_mut().form_validity_dirty = true;
         }
+        if let Some(rare) = self.rare_doc.as_mut() {
+            if !rare.parse_state_pending.is_empty() {
+                rare.parse_state_pending.remove(&node);
+            }
+        }
         changed
     }
 
@@ -348,6 +353,21 @@ impl Document {
                 self.mark_node_dirty(node, true, true);
             } else {
                 self.mark_style_change_at(node);
+            }
+        }
+    }
+
+    /// Give the state to parsed elements that never reached an insert.
+    pub(super) fn flush_parse_state(&mut self) {
+        let pending = match self.rare_doc.as_mut() {
+            Some(rare) if !rare.parse_state_pending.is_empty() => {
+                std::mem::take(&mut rare.parse_state_pending)
+            }
+            _ => return,
+        };
+        for id in pending {
+            if self.links(id).is_some() && self.element(id).is_some() {
+                self.refresh_element_state(id);
             }
         }
     }

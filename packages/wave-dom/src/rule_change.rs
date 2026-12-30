@@ -23,7 +23,7 @@ use url::Url;
 use crate::attr_references::AttrReferences;
 use crate::linked_rules::SheetSource;
 use crate::selector_features::SelectorFeatures;
-use crate::sheets::has_page_wide_rules;
+use crate::sheets::{has_page_wide_rules, rule_flags, sheet_rule_flags};
 use crate::text_buf::{TextBuffer, TextSpan};
 use crate::{AuthorSheetEntry, Document, NodeId, BOX_PSEUDOS};
 
@@ -410,6 +410,10 @@ impl Document {
         let is_local = self.is_local_change(&change);
         self.note_attr_references(change.attr_references);
         let has_changed = !change.added.is_empty() || !change.removed.is_empty();
+        let added_font_face = {
+            let guard = self.shared_lock.read();
+            rule_flags(&change.added, &guard).font_face
+        };
         let entry = &mut self.author_stylesheets[change.index];
         entry.rule_texts = Some(KnownRules::Hashed(change.texts));
         let sheet = DocumentStyleSheet(entry.sheet.clone());
@@ -426,6 +430,12 @@ impl Document {
         rules.write_with(&mut guard).0 = change.rules;
         drop(guard);
         self.update_selector_features(change.index, change.added_features, &change.removed);
+        if change.removed.is_empty() {
+            self.author_stylesheets[change.index].has_font_face |= added_font_face;
+        } else {
+            let flags = sheet_rule_flags(&self.author_stylesheets[change.index].sheet);
+            self.author_stylesheets[change.index].has_font_face = flags.font_face;
+        }
         self.report_changed_rules(&sheet, &change.added, &change.removed, is_local);
         self.restyle_for_rules(is_local);
         if has_page_wide {
