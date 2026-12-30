@@ -22,36 +22,46 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn compute_origin_uncached(&self, id: Piece, state: &FragmentState) -> PhysicalPoint {
-        let Some(Rounded(border)) = self.view.border_box(id) else {
-            return PhysicalPoint::default();
-        };
-        if id == self.root {
-            return self.root_origin;
-        }
-        let Some(parent_id) = self.view.parent(id) else {
-            return PhysicalPoint {
+        let mut pending: Vec<(Piece, PhysicalPoint, Piece)> = Vec::new();
+        let mut current = id;
+        let mut origin = loop {
+            let Some(Rounded(border)) = self.view.border_box(current) else {
+                break PhysicalPoint::default();
+            };
+            if current == self.root {
+                break self.root_origin;
+            }
+            let corner = PhysicalPoint {
                 x: border.x,
                 y: border.y,
             };
+            let Some(parent_id) = self.view.parent(current) else {
+                break corner;
+            };
+            pending.push((current, corner, parent_id));
+            match state.origin(parent_id) {
+                Some(parent_origin) => break parent_origin,
+                None => current = parent_id,
+            }
         };
-        let parent_origin = state
-            .origin(parent_id)
-            .unwrap_or_else(|| self.compute_origin_uncached(parent_id, state));
-        let scroll_offset = if self.view.clips_overflow(parent_id) && parent_id != self.root {
-            self.view.scroll_offset_in(self.scroll, parent_id)
-        } else {
-            PhysicalPoint::default()
-        };
-        let sticky = sticky_offset_for(self.view, id, self.scroll);
-        let mut origin = PhysicalPoint {
-            x: parent_origin.x + border.x - scroll_offset.x + sticky.x,
-            y: parent_origin.y + border.y - scroll_offset.y + sticky.y,
-        };
-        if self.view.is_fixed_position(id) && parent_id == self.root {
-            origin.x += self.root_scroll.x;
-            origin.y += self.root_scroll.y;
+        for (node, corner, parent_id) in pending.into_iter().rev() {
+            let scroll = if self.view.clips_overflow(parent_id) && parent_id != self.root {
+                self.view.scroll_offset_in(self.scroll, parent_id)
+            } else {
+                PhysicalPoint::default()
+            };
+            let sticky = sticky_offset_for(self.view, node, self.scroll);
+            let mut next = PhysicalPoint {
+                x: origin.x + corner.x - scroll.x + sticky.x,
+                y: origin.y + corner.y - scroll.y + sticky.y,
+            };
+            if self.view.is_fixed_position(node) && parent_id == self.root {
+                next.x += self.root_scroll.x;
+                next.y += self.root_scroll.y;
+            }
+            origin = self.transform_paint_origin(node, next);
         }
-        self.transform_paint_origin(id, origin)
+        origin
     }
 
     // A transform that is not a pure translation cannot carry a subpixel paint offset.

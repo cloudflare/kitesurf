@@ -1123,3 +1123,26 @@ fn nested_marks_restore_each_level() {
     assert_eq!(tree.inline_fragment_for_node(node), Some(a));
     tree.release();
 }
+
+#[test]
+fn deep_fragment_chain_copies_without_overflow() {
+    const DEPTH: usize = 100_000;
+    let mut tree = FragmentTree::new();
+    let root = tree.alloc_fragment(empty_fragment(0, None));
+    let mut parent = root;
+    for index in 1..=DEPTH {
+        let id = tree.alloc_fragment(empty_fragment(index as u32, None));
+        tree.append_child(parent, id);
+        parent = id;
+    }
+    let mut copy = FragmentTree::new();
+    let (new_root, mapping) = copy.copy_subtree_from(&tree, root).expect("copy");
+    assert_eq!(mapping.len(), DEPTH + 1);
+    let mut depth = 0;
+    let mut current = Some(new_root);
+    while let Some(id) = current {
+        depth += 1;
+        current = copy.get(id).and_then(|fragment| fragment.first_child);
+    }
+    assert_eq!(depth, DEPTH + 1);
+}
