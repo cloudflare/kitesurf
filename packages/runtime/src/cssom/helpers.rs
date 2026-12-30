@@ -376,7 +376,7 @@ pub(super) fn resolved_promise(
     vm.call_value(resolve, ctor, &[value], host)
 }
 
-pub(super) fn rejected_promise(
+pub(crate) fn rejected_promise(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     reason: Value,

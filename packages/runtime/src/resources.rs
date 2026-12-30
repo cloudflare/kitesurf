@@ -67,6 +67,7 @@ pub struct ResourceStore {
     pub font_faces: FxHashMap<u64, FontFaceEntry>,
     pub font_bytes: FxHashMap<String, Vec<u8>>,
     pub image_failed: FxHashSet<String>,
+    pub image_origin_clean: FxHashMap<String, bool>,
     pub ua_fonts: wave_text::fonts::FontRegistry,
     pub ua_font_faces: FxHashMap<u64, FontFaceEntry>,
     pub ua_families: Vec<String>,
@@ -245,6 +246,9 @@ impl ResourceStore {
         self.images.retain(|_, asset| asset.pending);
         self.image_by_url
             .retain(|_, hash| self.images.contains_key(hash));
+        let kept = &self.image_by_url;
+        self.image_origin_clean
+            .retain(|url, _| kept.contains_key(url));
         self.fonts_by_url.retain(|_, asset| asset.pending);
         self.font_bytes
             .retain(|url, _| self.fonts_by_url.contains_key(url));

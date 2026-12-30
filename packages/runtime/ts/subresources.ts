@@ -223,7 +223,8 @@ async function storeEngineImageRef(
   engineRef: Uint8Array,
 ): Promise<boolean> {
   await cancelResponseBody(response);
-  session.wasm.preload(url, 200, "application/x-kitesurf-engine-image", engineRef);
+  const type = "application/x-kitesurf-engine-image; ks-origin=tainted";
+  session.wasm.preload(url, 200, type, engineRef);
   session.preloaded.add(url);
   if (session.pageLoaded) session.markPaintDirty();
   return true;
@@ -359,6 +360,7 @@ async function preloadResponseBody(
   session: SessionHost,
   sub: SubresourceSpec,
   response: Response,
+  finalUrl: string,
 ): Promise<boolean> {
   const fallbackType = subresourceFallbackType(sub.kind);
   const contentType = response.headers?.get?.("content-type") || fallbackType;
@@ -366,7 +368,11 @@ async function preloadResponseBody(
   if (!body) return false;
   const prepared = await preparePreloadBody(sub, contentType, body);
   if (!prepared) return false;
-  session.wasm.preload(sub.url, response.status || 200, prepared.contentType, prepared.body);
+  let type = prepared.contentType;
+  if (sub.kind === "Image") {
+    type += imageOriginMarker(session, finalUrl, response, sub.cors || "no-cors");
+  }
+  session.wasm.preload(sub.url, response.status || 200, type, prepared.body);
   session.preloaded.add(sub.url);
   if (session.pageLoaded && prepared.body.byteLength > 0 && sub.kind !== "Stylesheet") {
     session.markPaintDirty();
@@ -393,7 +399,7 @@ async function preloadSubresourceInner(
     }
     const engineRef = sub.kind === "Image" ? packEngineImageRef(response.headers) : null;
     if (engineRef) return storeEngineImageRef(session, sub.url, response, engineRef);
-    return await preloadResponseBody(session, sub, response);
+    return await preloadResponseBody(session, sub, response, followed.finalUrl || sub.url);
   } catch {
     return false;
   }
@@ -435,7 +441,8 @@ export async function fetchFontBytes(
     const contentType = response.headers?.get?.("content-type") || "font/woff2";
     const bytes = await readResponseBytes(session, response);
     if (!bytes || bytes.byteLength === 0) return null;
-    session.wasm.preload(url, response.status || 200, contentType, bytes);
+    // A font URL can redirect to an image of another site, which a canvas must not read.
+    session.wasm.preload(url, response.status || 200, `${contentType}; ks-origin=tainted`, bytes);
     return { bytes, contentType };
   } catch {
     return null;
@@ -651,14 +658,16 @@ async function fetchPendingImage(session: SessionHost, url: string): Promise<boo
     const engineRef = packEngineImageRef(response.headers);
     if (engineRef) {
       await cancelResponseBody(response);
-      session.wasm.preload(url, 200, "application/x-kitesurf-engine-image", engineRef);
+      const type = "application/x-kitesurf-engine-image; ks-origin=tainted";
+      session.wasm.preload(url, 200, type, engineRef);
       session.preloaded.add(url);
       return true;
     }
     const rawType = response.headers?.get?.("content-type") || "";
     const bytes = await readResponseBytes(session, response);
     if (!bytes || bytes.byteLength === 0) return false;
-    const contentType = normalizeImageContentType(url, rawType, bytes);
+    const marker = imageOriginMarker(session, followed.finalUrl || url, response, "no-cors");
+    const contentType = normalizeImageContentType(url, rawType, bytes) + marker;
     session.wasm.preload(url, response.status || 200, contentType, bytes);
     session.preloaded.add(url);
     return true;
@@ -821,6 +830,25 @@ function resolveImageUrl(value: string, baseUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+function imageOriginMarker(
+  session: SessionHost,
+  finalUrl: string,
+  response: Response | null | undefined,
+  corsMode: string,
+): string {
+  const verdict = response?.headers?.get?.("x-kitesurf-cors");
+  if (verdict) return verdict === "clean" ? "; ks-origin=clean" : "; ks-origin=tainted";
+  try {
+    const page = new URL(session.url || "about:blank");
+    const final = new URL(finalUrl, page.href);
+    const allow = response?.headers?.get?.("access-control-allow-origin") || "";
+    const same = ["data:", "blob:"].includes(final.protocol) || final.origin === page.origin;
+    if (same || (corsMode === "cors" && (allow === "*" || allow === page.origin)))
+      return "; ks-origin=clean";
+  } catch {}
+  return "; ks-origin=tainted";
 }
 
 function addNodeToUrlGroup(groups: Map<string, number[]>, url: string, nodeId: number): void {

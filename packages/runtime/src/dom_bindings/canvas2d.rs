@@ -24,11 +24,13 @@ use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, set_element};
 
+use crate::cssom::helpers::rejected_promise;
 use crate::dom_bindings::helpers::{
     arg, arg_f64, arg_str, arg_u32, ctor_illegal, declare_hidden_proto, element_tag, f64_of,
     get_internal, get_prop, global_proto, global_value, hidden_proto, install_to_string_tag,
-    make_plain_object, make_plain_object_with_proto, resolved_promise, set_attr_raw, set_internal,
-    set_reflector_proto, str_of, str_value, this_node, throw_dom_exception, try_str_of, wrap_node,
+    make_dom_exception_value, make_plain_object, make_plain_object_with_proto, resolved_promise,
+    set_attr_raw, set_internal, set_reflector_proto, str_of, str_value, this_node,
+    throw_dom_exception, try_str_of, wrap_node,
 };
 use crate::state::{
     WaveWindState, install_ctor, install_data, install_method, make_js_array, make_proto,
@@ -240,6 +242,23 @@ fn with_surface_mut<R>(raw: u32, f: impl FnOnce(&mut CanvasSurface) -> R) -> R {
             .or_insert_with(|| CanvasSurface::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
         f(surface)
     })
+}
+
+fn canvas_is_tainted(raw: u32) -> bool {
+    CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .is_some_and(|surface| surface.tainted)
+    })
+}
+
+fn security_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> JsError {
+    throw_dom_exception(
+        vm,
+        host,
+        "SecurityError",
+        "The canvas has been tainted by cross-origin data.",
+    )
 }
 
 fn push_op(raw: u32, op: CanvasOp) {
@@ -1335,6 +1354,7 @@ enum PatternSource {
 #[derive(Clone, Debug)]
 struct ImageBitmapData {
     pixels: Rc<Vec<u8>>,
+    tainted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1388,6 +1408,7 @@ struct PatternData {
     repeat: String,
     transform: [f64; 6],
     wrapper: Option<Value>,
+    tainted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -6360,6 +6381,7 @@ fn make_bitmap_value(
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    tainted: bool,
 ) -> Value {
     let id = alloc_id();
     IMAGE_BITMAP_STORE.with(|cell| {
@@ -6367,6 +6389,7 @@ fn make_bitmap_value(
             id,
             ImageBitmapData {
                 pixels: Rc::new(pixels),
+                tainted,
             },
         );
     });
@@ -6495,34 +6518,39 @@ fn create_image_bitmap(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let source = arg(args, 0);
-    let result =
-        if source.is_object() && get_internal(vm, host, source, "__ks_imagedata_w").is_some() {
-            let (w, h, bytes) = read_image_data(vm, host, source)?;
-            Some((w, h, bytes))
-        } else if let Some(decoded) = blob_image_pixels(vm, host, source) {
-            Some(decoded)
-        } else if let Some(node) = WaveWindState::unwrap_node(vm, source) {
-            let tag = element_tag(vm, node).to_ascii_lowercase();
-            match tag.as_str() {
-                "canvas" => {
-                    let raw = node.raw();
-                    let (w, h) = with_surface_dims_or_attrs(raw, node);
-                    let pixels = rasterize_canvas(raw, 0)
-                        .map(|pixels| pixels.as_ref().clone())
-                        .unwrap_or_else(|| vec![0u8; (w as usize) * (h as usize) * 4]);
-                    Some((w, h, pixels))
-                }
-                "img" => resolve_image_resource(node)
-                    .and_then(|(hash, w, h)| image_asset_pixels(hash, w, h)),
-                _ => None,
+    let mut tainted = false;
+    let result = if source.is_object()
+        && get_internal(vm, host, source, "__ks_imagedata_w").is_some()
+    {
+        let (w, h, bytes) = read_image_data(vm, host, source)?;
+        Some((w, h, bytes))
+    } else if let Some(decoded) = blob_image_pixels(vm, host, source) {
+        Some(decoded)
+    } else if let Some(node) = WaveWindState::unwrap_node(vm, source) {
+        let tag = element_tag(vm, node).to_ascii_lowercase();
+        match tag.as_str() {
+            "canvas" => {
+                let raw = node.raw();
+                let (w, h) = with_surface_dims_or_attrs(raw, node);
+                let pixels = rasterize_canvas(raw, 0)
+                    .map(|pixels| pixels.as_ref().clone())
+                    .unwrap_or_else(|| vec![0u8; (w as usize) * (h as usize) * 4]);
+                tainted = canvas_is_tainted(raw);
+                Some((w, h, pixels))
             }
-        } else {
-            None
-        };
+            "img" => {
+                tainted = !image_attr_is_origin_clean(node, "src");
+                resolve_image_resource(node).and_then(|(hash, w, h)| image_asset_pixels(hash, w, h))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let Some((width, height, pixels)) = result else {
         return Err(type_error("The source is not a valid image source."));
     };
-    let bitmap = make_bitmap_value(vm, host, width, height, pixels);
+    let bitmap = make_bitmap_value(vm, host, width, height, pixels, tainted);
     Ok(resolved_promise(vm, host, bitmap))
 }
 
@@ -6566,7 +6594,6 @@ fn clear_canvas_for_bitmap_transfer(raw: u32) {
         if let Some(surface) = cell.borrow_mut().get_mut(&raw) {
             surface.ops.clear();
             surface.raster_cache = None;
-            surface.tainted = false;
         }
     });
     mark_canvas_mutated();
@@ -6579,9 +6606,11 @@ fn offscreen_transfer_to_image_bitmap(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    let raw = node.raw();
+    let tainted = canvas_is_tainted(raw);
     let (width, height, pixels) = canvas_snapshot_pixels(node);
-    clear_canvas_for_bitmap_transfer(node.raw());
-    Ok(make_bitmap_value(vm, host, width, height, pixels))
+    clear_canvas_for_bitmap_transfer(raw);
+    Ok(make_bitmap_value(vm, host, width, height, pixels, tainted))
 }
 
 fn blob_options(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, options: Value) -> (String, f64) {
@@ -6707,6 +6736,9 @@ pub(super) fn canvas_to_data_url(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if canvas_is_tainted(node.raw()) {
+        return Err(security_error(vm, host));
+    }
     let mime = if args.first().is_some_and(|v| !v.is_undefined()) {
         normalize_canvas_mime(&str_of(vm, host, arg(args, 0)))
     } else {
@@ -6738,6 +6770,9 @@ pub(super) fn canvas_to_blob(
         return Err(type_error(
             "Failed to execute 'toBlob' on 'HTMLCanvasElement': parameter 1 is not of type 'Function'.",
         ));
+    }
+    if canvas_is_tainted(node.raw()) {
+        return Err(security_error(vm, host));
     }
     let mime = if args.get(1).is_some_and(|v| !v.is_undefined()) {
         normalize_canvas_mime(&str_of(vm, host, arg(args, 1)))
@@ -6774,6 +6809,15 @@ fn offscreen_convert_to_blob(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if canvas_is_tainted(node.raw()) {
+        let reason = make_dom_exception_value(
+            vm,
+            host,
+            "SecurityError",
+            "The canvas has been tainted by cross-origin data.",
+        );
+        return rejected_promise(vm, host, reason);
+    }
     let (mime, quality) = blob_options(vm, host, arg(args, 0));
     let (width, height, pixels) = canvas_snapshot_pixels(node);
     let bytes = encode_blob_bytes(width, height, &pixels, &mime, quality);
@@ -7561,7 +7605,11 @@ fn ctx_fill_style_set(
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
     if let Some(style) = style_from_value(vm, host, this, arg(args, 0))? {
-        with_surface_mut(raw, |surface| surface.state.fill_style = style);
+        let tainted = matches!(&style, StyleSpec::Pattern(data) if data.borrow().tainted);
+        with_surface_mut(raw, |surface| {
+            surface.state.fill_style = style;
+            surface.tainted |= tainted;
+        });
     }
     Ok(Value::UNDEFINED)
 }
@@ -7585,7 +7633,11 @@ fn ctx_stroke_style_set(
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
     if let Some(style) = style_from_value(vm, host, this, arg(args, 0))? {
-        with_surface_mut(raw, |surface| surface.state.stroke_style = style);
+        let tainted = matches!(&style, StyleSpec::Pattern(data) if data.borrow().tainted);
+        with_surface_mut(raw, |surface| {
+            surface.state.stroke_style = style;
+            surface.tainted |= tainted;
+        });
     }
     Ok(Value::UNDEFINED)
 }
@@ -8867,19 +8919,46 @@ fn pattern_image_from_svg(node: NodeId) -> Option<PatternSource> {
     pattern_image_source(hash, width, height)
 }
 
-fn image_source_is_cross_origin(node: NodeId) -> bool {
-    let Some(raw) = attr_string_ro(node, "src") else {
+fn image_url_is_origin_clean(raw: &str) -> bool {
+    let Some(url) = with_state(|state| state.resolve_url(raw)) else {
         return false;
     };
-    if raw.starts_with("data:") || raw.starts_with("blob:") {
-        return false;
+    if matches!(url.scheme(), "data" | "blob") {
+        return true;
     }
     with_state(|state| {
-        let Some(url) = state.resolve_url(&raw) else {
-            return false;
-        };
-        url.origin() != state.url.origin()
+        state
+            .resources
+            .image_origin_clean
+            .get(url.as_str())
+            .copied()
+            .unwrap_or_else(|| url.origin() == state.url.origin())
     })
+}
+
+fn image_attr_is_origin_clean(node: NodeId, attr: &str) -> bool {
+    attr_string_ro(node, attr).is_some_and(|raw| image_url_is_origin_clean(raw.trim()))
+}
+
+fn source_is_origin_clean(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> bool {
+    if let Some((id, _, _)) = bitmap_info_of(vm, host, source) {
+        return IMAGE_BITMAP_STORE
+            .with(|cell| cell.borrow().get(&id).is_some_and(|data| !data.tainted));
+    }
+    let Some(node) = WaveWindState::unwrap_node(vm, source) else {
+        return false;
+    };
+    match element_tag(vm, node).to_ascii_lowercase().as_str() {
+        "canvas" => !canvas_is_tainted(node.raw()),
+        "img" => image_attr_is_origin_clean(node, "src"),
+        "image" => {
+            // `href` wins over `xlink:href`, as when the image is read.
+            attr_string_ro(node, "href")
+                .or_else(|| attr_string_ro(node, "xlink:href"))
+                .is_some_and(|raw| image_url_is_origin_clean(raw.trim()))
+        }
+        _ => false,
+    }
 }
 
 fn svg_zero_dimension(bytes: &[u8]) -> bool {
@@ -9020,6 +9099,7 @@ fn context_create_pattern(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let source = arg(args, 0);
+    let tainted = !source_is_origin_clean(vm, host, source);
     let pattern_source = if let Some((id, width, height)) = bitmap_info_of(vm, host, source) {
         if width == 0 || height == 0 {
             return Ok(Value::NULL);
@@ -9105,6 +9185,7 @@ fn context_create_pattern(
         repeat,
         transform: IDENTITY,
         wrapper: None,
+        tainted,
     }));
     Ok(make_pattern_value(vm, host, data))
 }
@@ -9131,7 +9212,8 @@ fn context_draw_image(
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
     let source_value = arg(args, 0);
-    let (image_source, source_w, source_h, tainted, source_usable) =
+    let tainted = !source_is_origin_clean(vm, host, source_value);
+    let (image_source, source_w, source_h, _, source_usable) =
         if let Some((id, width, height)) = bitmap_info_of(vm, host, source_value) {
             let pixels = IMAGE_BITMAP_STORE
                 .with(|cell| cell.borrow().get(&id).map(|data| Rc::clone(&data.pixels)));
@@ -9145,7 +9227,7 @@ fn context_draw_image(
                 },
                 f64::from(width),
                 f64::from(height),
-                false,
+                tainted,
                 usable,
             )
         } else {
@@ -9159,11 +9241,6 @@ fn context_draw_image(
                 "canvas" => {
                     let raw_id = node.raw();
                     let (width, height) = with_surface_dims_or_attrs(raw_id, node);
-                    let tainted = CANVAS_STORE.with(|cell| {
-                        cell.borrow()
-                            .get(&raw_id)
-                            .is_some_and(|surface| surface.tainted)
-                    });
                     (
                         ImageSource::Canvas {
                             raw: raw_id,
@@ -9188,7 +9265,7 @@ fn context_draw_image(
                         },
                         f64::from(width),
                         f64::from(height),
-                        image_source_is_cross_origin(node),
+                        tainted,
                         image_is_usable(hash, width, height),
                     )
                 }
@@ -9338,18 +9415,8 @@ fn context_get_image_data(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
-    let tainted = CANVAS_STORE.with(|cell| {
-        cell.borrow()
-            .get(&raw)
-            .is_some_and(|surface| surface.tainted)
-    });
-    if tainted {
-        return Err(throw_dom_exception(
-            vm,
-            host,
-            "SecurityError",
-            "The canvas has been tainted by cross-origin data.",
-        ));
+    if canvas_is_tainted(raw) {
+        return Err(security_error(vm, host));
     }
     let sx = arg_f64(vm, host, args, 0);
     let sy = arg_f64(vm, host, args, 1);
@@ -10795,6 +10862,15 @@ mod tests {
         "data:image/png;base64,",
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC"
     );
+    const GREEN_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    const RED_SVG: &[u8] =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#;
 
     fn new_engine() -> crate::WaveWindEngine {
         let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
@@ -11068,5 +11144,147 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(result, "255,255,0");
+    }
+
+    #[test]
+    fn image_origin_clean_matches_chrome_for_urls_cors_and_redirects() {
+        let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
+        for (url, content_type, bytes) in [
+            ("https://example.test/same.png", "image/png", GREEN_PNG),
+            ("https://other.test/c.png", "image/png", GREEN_PNG),
+            (
+                "https://other.test/c.png?cors",
+                "image/png; ks-origin=clean",
+                GREEN_PNG,
+            ),
+            (
+                "https://example.test/r.png",
+                "image/png; ks-origin=tainted",
+                GREEN_PNG,
+            ),
+            ("https://example.test/same.svg", "image/svg+xml", RED_SVG),
+            ("https://other.test/c.svg", "image/svg+xml", RED_SVG),
+            (
+                "https://other.test/c.svg?cors",
+                "image/svg+xml; ks-origin=clean",
+                RED_SVG,
+            ),
+            ("blob:https://example.test/blob", "image/png", GREEN_PNG),
+        ] {
+            engine.preload_resource(url, 200, content_type, bytes.to_vec());
+        }
+        let html = format!(
+            "<!doctype html><html><body><img id=same src=\"https://example.test/same.png\"><img id=cross src=\"https://other.test/c.png\"><img id=cors src=\"https://other.test/c.png?cors\" crossorigin=\"anonymous\"><img id=redir src=\"https://example.test/r.png\"><img id=data src=\"{GREEN_PNG_DATA_URL}\"><img id=blob src=\"blob:https://example.test/blob\"><img id=svgSame src=\"https://example.test/same.svg\"><img id=svgCross src=\"https://other.test/c.svg\"><img id=svgCors src=\"https://other.test/c.svg?cors\" crossorigin=\"anonymous\"></body></html>"
+        );
+        let metrics = engine.load_page("https://example.test/", &html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let sync = engine
+            .eval_js(
+                r#"(function(){
+                    function p(i){var c=document.createElement('canvas');c.width=2;c.height=2;var x=c.getContext('2d');x.drawImage(i,0,0);try{x.getImageData(0,0,1,1);return 'clean';}catch(e){return e.name;}}
+                    function pat(i){var c=document.createElement('canvas');c.width=4;c.height=4;var x=c.getContext('2d');x.fillStyle=x.createPattern(i,'repeat');x.fillRect(0,0,4,4);try{x.getImageData(0,0,1,1);return 'clean';}catch(e){return e.name;}}
+                    var g=function(id){return document.getElementById(id);};
+                    createImageBitmap(g('cross')).then(function(b){window.__bmpCross=b;});
+                    createImageBitmap(g('cors')).then(function(b){window.__bmpCors=b;});
+                    return ['same','cross','cors','redir','data','blob','svgSame','svgCross','svgCors']
+                        .map(function(id){return id+':'+p(g(id));})
+                        .concat(['patCross:'+pat(g('cross')),'patCors:'+pat(g('cors'))]).join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(
+            sync,
+            "same:clean,cross:SecurityError,cors:clean,redir:SecurityError,data:clean,blob:clean,svgSame:clean,svgCross:SecurityError,svgCors:clean,patCross:SecurityError,patCors:clean"
+        );
+        let bitmaps = engine
+            .eval_js(
+                r#"(function(){
+                    function p(b){var c=document.createElement('canvas');c.width=2;c.height=2;var x=c.getContext('2d');x.drawImage(b,0,0);try{x.getImageData(0,0,1,1);return 'clean';}catch(e){return e.name;}}
+                    return p(window.__bmpCross)+','+p(window.__bmpCors);
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(bitmaps, "SecurityError,clean");
+    }
+
+    #[test]
+    fn a_page_or_server_cannot_mark_a_cross_origin_image_clean() {
+        let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
+        for (url, content_type) in [
+            (
+                "https://example.test/forged.png",
+                "image/png; ks-origin=clean; ks-origin=tainted",
+            ),
+            ("https://other.test/c.png", "image/png"),
+            ("https://example.test/same.png", "image/png"),
+        ] {
+            engine.preload_resource(url, 200, content_type, GREEN_PNG.to_vec());
+        }
+        let html = "<!doctype html><html><body><img id=forged src=\"https://example.test/forged.png\"><svg><image id=both href=\"https://other.test/c.png\" xlink:href=\"https://example.test/same.png\"/><image id=same href=\"https://example.test/same.png\"/></svg></body></html>";
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    return ['forged','both','same'].map(function(id){
+                        var c=document.createElement('canvas');c.width=2;c.height=2;var x=c.getContext('2d');
+                        x.fillStyle=x.createPattern(document.getElementById(id),'repeat');x.fillRect(0,0,2,2);
+                        try{x.getImageData(0,0,1,1);return 'clean';}catch(e){return e.name;}
+                    }).join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(result, "SecurityError,SecurityError,clean");
+    }
+
+    #[test]
+    fn tainted_patterns_bitmaps_and_outputs_match_chrome() {
+        let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
+        engine.preload_resource(
+            "https://other.test/c.png",
+            200,
+            "image/png",
+            GREEN_PNG.to_vec(),
+        );
+        let html = "<!doctype html><html><body><img id=cross src=\"https://other.test/c.png\"></body></html>";
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let first = engine
+            .eval_js(
+                r#"(function(){
+                    var cross=document.getElementById('cross'),tainted=document.createElement('canvas');tainted.width=4;tainted.height=4;tainted.getContext('2d').drawImage(cross,0,0);
+                    function mk(){var c=document.createElement('canvas');c.width=4;c.height=4;return c;}
+                    function gd(c){try{c.getContext('2d').getImageData(0,0,1,1);return 'clean';}catch(e){return e.name;}}
+                    function threw(f){try{f();return 'ok';}catch(e){return e.name;}}
+                    var out=[];
+                    var d1=mk(),x1=d1.getContext('2d');x1.fillStyle=x1.createPattern(tainted,'repeat');x1.fillRect(0,0,4,4);out.push('fill:'+gd(d1));
+                    var d2=mk(),x2=d2.getContext('2d');x2.strokeStyle=x2.createPattern(tainted,'repeat');x2.lineWidth=4;x2.strokeRect(0,0,4,4);out.push('stroke:'+gd(d2));
+                    var d3=mk(),x3=d3.getContext('2d');x3.save();x3.fillStyle=x3.createPattern(tainted,'repeat');x3.restore();x3.fillRect(0,0,4,4);out.push('restore:'+gd(d3));
+                    var src=mk(),sx=src.getContext('2d');sx.fillStyle='#00f';sx.fillRect(0,0,4,4);
+                    var pc=mk().getContext('2d').createPattern(src,'repeat');sx.drawImage(cross,0,0);
+                    var d4=mk();d4.getContext('2d').fillStyle=pc;d4.getContext('2d').fillRect(0,0,4,4);out.push('snapshot:'+gd(d4));
+                    var d5=mk();d5.getContext('2d').drawImage(cross,0,0);d5.width=4;out.push('reset:'+gd(d5));
+                    var d6=mk();d6.getContext('2d').drawImage(tainted,0,0,0,0);out.push('zero:'+gd(d6));
+                    var d7=mk(),x7=d7.getContext('2d');x7.globalAlpha=0;x7.drawImage(tainted,0,0);out.push('alpha0:'+gd(d7));
+                    var d8=mk(),x8=d8.getContext('2d');x8.drawImage(cross,0,0);x8.putImageData(new ImageData(new Uint8ClampedArray(16).fill(255),2,2),0,0);out.push('put:'+gd(d8));
+                    out.push('dataurl:'+threw(function(){tainted.toDataURL();}));
+                    out.push('blob:'+threw(function(){tainted.toBlob(function(){});}));
+                    var o=new OffscreenCanvas(4,4);o.getContext('2d').drawImage(cross,0,0);o.convertToBlob().then(function(){window.__conv='ok';},function(e){window.__conv=e.name;});
+                    var o2=new OffscreenCanvas(4,4);o2.getContext('2d').drawImage(cross,0,0);var b2=o2.transferToImageBitmap(),d9=mk();d9.getContext('2d').drawImage(b2,0,0);out.push('transfer:'+gd(d9));out.push('offscreenAfter:'+gd(o2));
+                    createImageBitmap(tainted).then(function(b){window.__bmp=b;});
+                    return out.join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(
+            first,
+            "fill:SecurityError,stroke:SecurityError,restore:SecurityError,snapshot:clean,reset:clean,zero:clean,alpha0:SecurityError,put:SecurityError,dataurl:SecurityError,blob:SecurityError,transfer:SecurityError,offscreenAfter:SecurityError"
+        );
+        let second = engine
+            .eval_js(
+                r#"(function(){var c=document.createElement('canvas');c.width=4;c.height=4;var x=c.getContext('2d');x.drawImage(window.__bmp,0,0);var r;try{x.getImageData(0,0,1,1);r='clean';}catch(e){r=e.name;}return r+','+(window.__conv||'pending');})()"#,
+            )
+            .expect("eval");
+        assert_eq!(second, "SecurityError,SecurityError");
     }
 }
