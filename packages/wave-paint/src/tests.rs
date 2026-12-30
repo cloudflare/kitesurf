@@ -1415,7 +1415,6 @@ fn captioned_table_paints_grid_rect_below_caption() {
         "table outline must start at the wrapper top including captions: {outline:?}"
     );
 }
-
 #[test]
 fn inset_box_shadow_carries_elliptical_padding_radii() {
     let sink = paint_html(

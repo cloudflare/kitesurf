@@ -491,15 +491,16 @@ pub fn image_layer_filling(
     })
 }
 
-/// The image of a list marker, which fills `rect`.
+/// The image of a list marker: `item` names it, `style` gives `currentColor`.
 pub fn extract_marker_image_layer(
     pool: &StylePool,
     style: StyleId,
+    item: StyleId,
     node: NodeId,
     rect: PhysicalRect,
     provider: Option<&dyn PaintResourceProvider>,
 ) -> Option<BackgroundLayer> {
-    let ext = pool.get(style).ext;
+    let ext = pool.get(item).ext;
     let image = match pool.ext_value(ext, PropertyId::ListStyleImage) {
         Some(ExtValue::Image(image)) => image.as_ref(),
         _ => return None,

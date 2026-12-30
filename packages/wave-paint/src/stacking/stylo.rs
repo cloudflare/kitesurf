@@ -90,8 +90,5 @@ pub(crate) fn compute_style_facts(
 }
 
 pub(super) fn inline_ancestor_has_effects(doc: &Document, node: NodeId) -> bool {
-    doc.with_computed_style(node, |cv| {
-        cv.get_effects().opacity < 1.0 || crate::backgrounds_text::inline_element_has_effects(cv)
-    })
-    .unwrap_or(false)
+    crate::sand_style::stacking::inline_ancestor_has_effects(&doc.styles(), node)
 }

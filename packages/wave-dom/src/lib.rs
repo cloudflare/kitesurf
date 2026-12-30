@@ -690,6 +690,8 @@ pub(crate) struct RareDocumentData {
     pub print_media: bool,
     pub dark_color_scheme: bool,
     pub terminal_ua: bool,
+    /// UA sheets added after construction, such as the terminal UA sheet.
+    pub ua_stylesheets: Vec<Arc<str>>,
     pub preserve_damage: bool,
     pub emptied: Option<Emptied>,
     pub child_changes: child_changes::ChildChanges,
@@ -1009,10 +1011,13 @@ impl Document {
         let arc = ServoArc::new(sheet);
         self.note_end_reach(self.selector_features(&arc));
         self.rare_doc_mut().terminal_ua = true;
+        self.rare_doc_mut().ua_stylesheets.push(Arc::from(css));
         let guard = self.shared_lock.read();
         self.stylist
             .append_stylesheet(style::stylesheets::DocumentStyleSheet(arc), &guard);
+        drop(guard);
         self.full_restyle_needed = true;
+        self.note_sand_sheets_changed();
     }
 
     /// Return the document root node identifier.

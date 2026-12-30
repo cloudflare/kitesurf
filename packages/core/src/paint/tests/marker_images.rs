@@ -178,6 +178,19 @@ fn marker_rules_apply_to_the_image() {
     assert!(image_bounds(&colored).is_some());
 }
 
+// Chrome ignores `list-style-image` on `::marker` and paints the item's image; a gradient's
+// `currentColor` still takes the marker's colour.
+#[test]
+fn the_item_names_the_marker_image_and_the_marker_its_color() {
+    let on_marker = format!("li::marker{{list-style-image:{}}}", png_url());
+    assert_eq!(image_bounds(&fresh("disc", &on_marker)), None);
+    let both = format!("li{{list-style-image:{}}}{on_marker}", png_url());
+    assert!(image_bounds(&fresh("disc", &both)).is_some());
+    let gradient = "linear-gradient(currentColor,currentColor)";
+    assert!(image_bounds(&fresh(gradient, "li::marker{color:red}")).is_some());
+    assert_eq!(image_bounds(&fresh(gradient, "")), None);
+}
+
 #[test]
 fn changing_the_property_swaps_the_marker() {
     let live = dom(&page("disc", ""));

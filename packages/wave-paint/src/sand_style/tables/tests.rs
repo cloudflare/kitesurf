@@ -37,6 +37,16 @@ fn table_part_predicates_match_stylo() {
             "td",
         ),
         ("<table><colgroup><col></colgroup></table>", "col"),
+        ("<table><colgroup></colgroup></table>", "colgroup"),
+        (
+            "<table><tr style=\"visibility: collapse\"><td></td></tr></table>",
+            "tr",
+        ),
+        ("<table dir=\"rtl\"><tr><td></td></tr></table>", "td"),
+        (
+            "<table><tr><td><table><tr><td></td></tr></table></td></tr></table>",
+            "td",
+        ),
     ];
     for (html, selector) in cases {
         let (styles, style, cv) = styled(html, selector);

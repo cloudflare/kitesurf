@@ -229,7 +229,7 @@ fn sand_all(
                 BORDER,
                 PADDING,
             ),
-            extract_marker_image_layer(pool, style, node, BORDER_RECT, None),
+            extract_marker_image_layer(pool, style, style, node, BORDER_RECT, None),
         ],
         [
             has_background(pool, style),
