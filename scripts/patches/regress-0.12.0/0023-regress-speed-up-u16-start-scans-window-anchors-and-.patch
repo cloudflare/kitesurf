@@ -1,0 +1,774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 29 Dec 2026 23:27:42 +0000
+Subject: [PATCH] regress: speed up u16 start scans, window anchors, and
+ backtrack scratch
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+UTF-16 start scanning fell back to a scalar loop on x86-64, optional-prefix patterns like /\s?;\s?/ missed fixed-offset anchors and scanned byte by byte, and MatchScratch cleared/resized its group buffer on every capturing match while storing 40-byte BacktrackInsn entries. Chunked u16 scanning, required-byte window anchors, register-resident ASCII start scans, 24-byte BacktrackInsn, and high-water scratch reuse cut matching overhead on both native x86-64 and Wasm.
+
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/classicalbacktrack.rs | 174 +++++++++++++++++++-------------
+ src/hints.rs              |  19 ++++
+ src/hints_scan.rs         | 207 ++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 323 insertions(+), 77 deletions(-)
+
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index 94d659c..c8841cf 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -71,7 +71,7 @@ impl SavedGroup {
+ #[derive(Clone, Debug)]
+ enum BacktrackInsn {
+     /// Restore the IP and position.
+-    SetPosition { ip: IP, pos: usize },
++    SetPosition { ip: u32, pos: usize },
+
+     SetLoopData {
+         id: LoopID,
+@@ -86,22 +86,19 @@ enum BacktrackInsn {
+     EnterNonGreedyLoop {
+         // The IP of the loop.
+         // This is guaranteed to point to an EnterLoopInsn.
+-        ip: IP,
+-        // The input position of the loop before entering it.
+-        // This is used to set up backtracking that restores this position.
+-        orig_pos: usize,
++        ip: u32,
+         data: SavedLoop,
+     },
+
+     GreedyLoop1Char {
+-        continuation: IP,
++        continuation: u32,
+         min: usize,
+         max: usize,
+     },
+
+     #[cfg(not(feature = "utf16"))]
+     NonGreedyLoop1Char {
+-        continuation: IP,
++        continuation: u32,
+         min: usize,
+         max: usize,
+     },
+@@ -110,12 +107,14 @@ enum BacktrackInsn {
+     /// take `left` more.
+     #[cfg(feature = "utf16")]
+     LazyLoop1Char {
+-        ip: IP,
++        ip: u32,
+         pos: usize,
+         left: usize,
+     },
+ }
+
++const _: () = assert!(core::mem::size_of::<BacktrackInsn>() <= 24);
++
+ const MAX_SCRATCH_BTS: usize = 256;
+ const MAX_SCRATCH_LOOPS: usize = 64;
+ const MAX_SCRATCH_GROUPS: usize = 128;
+@@ -162,24 +161,28 @@ impl MatchScratch {
+
+     #[inline(always)]
+     pub(crate) fn prepare(&mut self, loops: usize, groups: usize) {
+-        if self.dirty || loops > 0 || groups > 0 {
++        if self.dirty || self.loops.len() < loops || self.groups.len() < groups {
+             self.prepare_slow(loops, groups);
+         }
+     }
+
++    #[cold]
+     #[inline(never)]
+     fn prepare_slow(&mut self, loops: usize, groups: usize) {
+         self.bts.clear();
+         self.saved_groups.clear();
+-        self.loops.clear();
+-        if loops > 0 {
++        if self.dirty {
++            for g in &mut self.groups {
++                *g = SavedGroup::EMPTY;
++            }
++            self.dirty = false;
++        }
++        if self.loops.len() < loops {
+             self.loops.resize(loops, SavedLoop { iters: 0, entry: 0 });
+         }
+-        self.groups.clear();
+-        if groups > 0 {
++        if self.groups.len() < groups {
+             self.groups.resize(groups, SavedGroup::EMPTY);
+         }
+-        self.dirty = loops > 0 || groups > 0;
+         if loops > MAX_SCRATCH_LOOPS || groups > MAX_SCRATCH_GROUPS {
+             self.needs_trim = true;
+         }
+@@ -193,7 +196,13 @@ impl MatchScratch {
+             return false;
+         }
+         let grow = cap.max(16).min(MAX_BT_ENTRIES - cap);
+-        self.bts.try_reserve_exact(grow).is_ok()
++        if self.bts.try_reserve_exact(grow).is_err() {
++            return false;
++        }
++        if self.bts.capacity() > MAX_SCRATCH_BTS {
++            self.needs_trim = true;
++        }
++        true
+     }
+
+     #[inline(always)]
+@@ -201,11 +210,7 @@ impl MatchScratch {
+         if self.bts.len() == self.bts.capacity() && !self.grow_bt() {
+             return false;
+         }
+-        self.dirty = true;
+         self.bts.push(bt);
+-        if self.bts.len() > MAX_SCRATCH_BTS {
+-            self.needs_trim = true;
+-        }
+         true
+     }
+
+@@ -232,11 +237,7 @@ impl MatchScratch {
+             self.saved_groups = Vec::new();
+         }
+         self.needs_trim = false;
+-        if self.bts.is_empty()
+-            && self.loops.is_empty()
+-            && self.groups.is_empty()
+-            && self.saved_groups.is_empty()
+-        {
++        if self.bts.is_empty() && self.groups.is_empty() && self.saved_groups.is_empty() {
+             self.dirty = false;
+         }
+     }
+@@ -287,11 +288,18 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         (budget.saturating_sub(self.steps_left), self.exhausted)
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn mark_exhausted(&mut self) {
++        self.exhausted = true;
++        self.scratch.dirty = true;
++    }
++
+     #[inline(always)]
+     fn charge(&mut self, units: u64) -> bool {
+         if self.steps_left < units {
+             self.steps_left = 0;
+-            self.exhausted = true;
++            self.mark_exhausted();
+             return false;
+         }
+         self.steps_left -= units;
+@@ -301,7 +309,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+     #[inline(always)]
+     fn push_backtrack(&mut self, bt: BacktrackInsn) -> bool {
+         if !self.scratch.push_bt(bt) {
+-            self.exhausted = true;
++            self.mark_exhausted();
+             return false;
+         }
+         true
+@@ -407,7 +415,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     loop_fields,
+                     &mut loop_data,
+                 ) {
+-                    self.exhausted = true;
++                    self.mark_exhausted();
+                     return None;
+                 }
+                 Some(loop_taken_ip)
+@@ -416,9 +424,14 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                 // Both arms are viable; backtrack into the loop.
+                 let orig_pos = loop_data.entry;
+                 loop_data.entry = pos_to_off(input, pos);
+-                if !self.push_backtrack(BacktrackInsn::EnterNonGreedyLoop {
+-                    ip,
+-                    orig_pos,
++                if !self.push_backtrack(BacktrackInsn::SetLoopData {
++                    id: loop_fields.loop_id,
++                    data: SavedLoop {
++                        entry: orig_pos,
++                        ..loop_data
++                    },
++                }) || !self.push_backtrack(BacktrackInsn::EnterNonGreedyLoop {
++                    ip: ip as u32,
+                     data: loop_data,
+                 }) {
+                     return None;
+@@ -429,7 +442,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                 debug_assert!(loop_fields.greedy, "Should be greedy");
+                 // Both arms are viable; backtrack out of the loop.
+                 if !self.push_backtrack(BacktrackInsn::SetPosition {
+-                    ip: loop_not_taken_ip,
++                    ip: loop_not_taken_ip as u32,
+                     pos: pos_to_off(input, pos),
+                 }) || !Self::prepare_to_enter_loop(
+                     &mut self.scratch,
+@@ -437,7 +450,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     loop_fields,
+                     &mut loop_data,
+                 ) {
+-                    self.exhausted = true;
++                    self.mark_exhausted();
+                     return None;
+                 }
+                 Some(loop_taken_ip)
+@@ -726,13 +739,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+             // Backtracking is possible.
+             let bti = if greedy {
+                 BacktrackInsn::GreedyLoop1Char {
+-                    continuation,
++                    continuation: continuation as u32,
+                     min: pos_to_off(input, min_pos),
+                     max: pos_to_off(input, max_pos),
+                 }
+             } else {
+                 BacktrackInsn::NonGreedyLoop1Char {
+-                    continuation,
++                    continuation: continuation as u32,
+                     min: pos_to_off(input, min_pos),
+                     max: pos_to_off(input, max_pos),
+                 }
+@@ -878,7 +891,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+             *pos = last?;
+             if *pos != min_pos && !apart {
+                 if !self.push_backtrack(BacktrackInsn::GreedyLoop1Char {
+-                    continuation,
++                    continuation: continuation as u32,
+                     min: pos_to_off(input, min_pos),
+                     max: pos_to_off(input, *pos),
+                 }) {
+@@ -895,7 +908,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         *pos = stop;
+         if left > 0 && !apart {
+             if !self.push_backtrack(BacktrackInsn::LazyLoop1Char {
+-                ip,
++                ip: ip as u32,
+                 pos: pos_to_off(input, stop),
+                 left,
+             }) {
+@@ -932,7 +945,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+             if saved_base.saturating_add(needed) > MAX_SAVED_GROUP_ENTRIES
+                 || self.scratch.saved_groups.try_reserve(needed).is_err()
+             {
+-                self.exhausted = true;
++                self.mark_exhausted();
+                 return false;
+             }
+             self.scratch.dirty = true;
+@@ -1002,7 +1015,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     ip: saved_ip,
+                     pos: saved_pos,
+                 } => {
+-                    *ip = *saved_ip;
++                    *ip = *saved_ip as IP;
+                     *pos = off_to_pos(input, *saved_pos);
+                     self.pop_backtrack();
+                     return true;
+@@ -1016,11 +1029,9 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     self.pop_backtrack();
+                 }
+
+-                &mut BacktrackInsn::EnterNonGreedyLoop {
+-                    ip: loop_ip,
+-                    orig_pos,
+-                    data,
+-                } => {
++                &mut BacktrackInsn::EnterNonGreedyLoop { ip: loop_ip, data } => {
++                    let loop_ip = loop_ip as IP;
++                    self.pop_backtrack();
+                     *ip = loop_ip + 1;
+                     *pos = off_to_pos(input, data.entry);
+                     let loop_fields = match &self.re.insns.iat(loop_ip) {
+@@ -1028,23 +1039,14 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                         _ => rs_unreachable!("EnterNonGreedyLoop must point at a loop instruction"),
+                     };
+                     let loop_id = loop_fields.loop_id as usize;
+-                    let mut loop_data = self.scratch.loops[loop_id];
+-                    // Need to restore the position should we backtrack out of the loop (#131).
+-                    *bt = BacktrackInsn::SetLoopData {
+-                        id: loop_fields.loop_id,
+-                        data: SavedLoop {
+-                            entry: orig_pos,
+-                            ..data
+-                        },
+-                    };
+-                    loop_data = data;
++                    let mut loop_data = data;
+                     if !Self::prepare_to_enter_loop(
+                         &mut self.scratch,
+                         data.entry,
+                         loop_fields,
+                         &mut loop_data,
+                     ) {
+-                        self.exhausted = true;
++                        self.mark_exhausted();
+                         self.scratch.bts.truncate(base);
+                         return false;
+                     }
+@@ -1062,7 +1064,8 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                         if Dir::FORWARD { max >= min } else { max <= min },
+                         "max should be >= min (or <= if tracking backwards)"
+                     );
+-                    let (continuation, min_off, max_off) = (*continuation, *min, *max);
++                    let (continuation, min_off, max_off) =
++                        (*continuation as IP, *min, *max);
+                     let min = off_to_pos(input, min_off);
+                     let max = off_to_pos(input, max_off);
+                     let choice = self.choice::<Dir>(continuation - 2);
+@@ -1092,6 +1095,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     pos: stop,
+                     left,
+                 } => {
++                    let loop_ip = loop_ip as IP;
+                     self.scratch.bts.pop();
+                     let stop = off_to_pos(input, stop);
+                     let more = self.take_more(input, dir, loop_ip, stop, left);
+@@ -1100,7 +1104,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     };
+                     if left > 0
+                         && !self.push_backtrack(BacktrackInsn::LazyLoop1Char {
+-                            ip: loop_ip,
++                            ip: loop_ip as u32,
+                             pos: pos_to_off(input, stop),
+                             left,
+                         })
+@@ -1142,7 +1146,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     } else {
+                         rs_unreachable!("Should always be able to advance since min != max")
+                     }
+-                    *ip = *continuation;
++                    *ip = *continuation as IP;
+                     return true;
+                 }
+             }
+@@ -1478,7 +1482,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                         }
+                         if first && second
+                             && !self.push_backtrack(BacktrackInsn::SetPosition {
+-                                ip: secondary as IP,
++                                ip: secondary as IP as u32,
+                                 pos: pos_to_off(input, pos),
+                             })
+                         {
+@@ -1600,10 +1604,11 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         start: Input::Position,
+         end: Input::Position,
+     ) -> Range<usize> {
+-        if !self.scratch.groups.is_empty() {
++        let group_count = self.re.groups as usize;
++        if group_count != 0 {
+             self.scratch.captures.clear();
+-            self.scratch.captures.reserve(self.scratch.groups.len());
+-            for gd in self.scratch.groups.iter_mut() {
++            self.scratch.captures.reserve(group_count);
++            for gd in &mut self.scratch.groups[..group_count] {
+                 self.scratch.captures.push(gd.as_offset_range());
+                 *gd = SavedGroup::EMPTY;
+             }
+@@ -1624,6 +1629,16 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         start.ok().filter(|_| !self.exhausted)
+     }
+
++    #[inline(always)]
++    fn debug_assert_clean_scratch(&self) {
++        debug_assert!(
++            self.exhausted
++                || (self.scratch.bts.is_empty()
++                    && self.scratch.saved_groups.is_empty()
++                    && self.scratch.groups.iter().all(|g| !g.start_matched() && !g.end_matched()))
++        );
++    }
++
+     #[cfg_attr(not(feature = "utf16"), allow(unused_mut))]
+     pub(crate) fn find_next_range(
+         &mut self,
+@@ -1667,7 +1682,11 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+             let mut first = first_already_viable;
+             loop {
+                 if !first {
+-                    pos = self.next_viable_start(&input, pos)?;
++                    let Some(viable) = self.next_viable_start(&input, pos) else {
++                        self.debug_assert_clean_scratch();
++                        return None;
++                    };
++                    pos = viable;
+                 }
+                 first = false;
+                 self.leading_loop_end = None;
+@@ -1679,15 +1698,21 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                             *next_start = input.next_right_pos(end);
+                         }
+                     }
+-                    return Some(self.finish_match(&input, pos, end));
++                    let range = self.finish_match(&input, pos, end);
++                    self.debug_assert_clean_scratch();
++                    return Some(range);
+                 }
+                 if self.exhausted || !self.charge(1) || self.re.flags.sticky {
++                    self.debug_assert_clean_scratch();
+                     return None;
+                 }
+                 // Didn't find it at this position, try the next one. If a leading char loop
+                 // failed, every start inside the run it scanned has the same possible end
+                 // positions, so resume past that run.
+-                let mut next = input.next_right_pos(pos)?;
++                let Some(mut next) = input.next_right_pos(pos) else {
++                    self.debug_assert_clean_scratch();
++                    return None;
++                };
+                 if self.re.leading_loop_ip.is_some() {
+                     if let Some(run_end) = self.leading_loop_end {
+                         if run_end > next {
+@@ -1715,7 +1740,11 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+             // Don't try this unless CODE_UNITS_ARE_BYTES - i.e. don't do byte searches
+             // on UTF-16 or UCS2.
+             if Input::CODE_UNITS_ARE_BYTES {
+-                pos = input.find_bytes(pos, prefix_search)?;
++                let Some(found) = input.find_bytes(pos, prefix_search) else {
++                    self.debug_assert_clean_scratch();
++                    return None;
++                };
++                pos = found;
+             }
+             self.leading_loop_end = None;
+             if let Some(end) = self.try_at_pos(input, 0, pos, Forward::new()) {
+@@ -1727,15 +1756,21 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                         *next_start = input.next_right_pos(end);
+                     }
+                 }
+-                return Some(self.finish_match(&input, pos, end));
++                let range = self.finish_match(&input, pos, end);
++                self.debug_assert_clean_scratch();
++                return Some(range);
+             }
+             if self.exhausted || !self.charge(1) || self.re.flags.sticky {
++                self.debug_assert_clean_scratch();
+                 return None;
+             }
+             // Didn't find it at this position, try the next one. If a leading char loop
+             // failed, every start inside the run it scanned has the same possible end
+             // positions, so resume past that run.
+-            let mut next = input.next_right_pos(pos)?;
++            let Some(mut next) = input.next_right_pos(pos) else {
++                self.debug_assert_clean_scratch();
++                return None;
++            };
+             if self.re.leading_loop_ip.is_some() {
+                 if let Some(run_end) = self.leading_loop_end {
+                     if run_end > next {
+@@ -1766,9 +1801,12 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     *next_start = input.next_right_pos(end);
+                 }
+             }
+-            Some(self.finish_match(&input, pos, end))
++            let range = self.finish_match(&input, pos, end);
++            self.debug_assert_clean_scratch();
++            Some(range)
+         } else {
+             // Anchored regex failed to match at this position, no more matches
++            self.debug_assert_clean_scratch();
+             None
+         }
+     }
+diff --git a/src/hints.rs b/src/hints.rs
+index b7fc759..bad4545 100644
+--- a/src/hints.rs
++++ b/src/hints.rs
+@@ -539,6 +539,25 @@ impl Starts {
+                 None => {}
+             }
+         }
++        if Input::ONLY_ASCII {
++            let tail = input.tail_bytes(pos).unwrap_or(&[]);
++            let scan_len = if min_rem == 0 {
++                tail.len()
++            } else {
++                tail.len() + 1 - min_rem
++            };
++            let (lo, hi) = self.later.ascii_u64();
++            for (i, &b) in tail[..scan_len].iter().enumerate() {
++                let word = if b < 64 { lo } else { hi };
++                if (word >> (b & 63)) & 1 != 0 {
++                    return Ok(pos + i);
++                }
++            }
++            if min_rem == 0 && self.later.end {
++                return Ok(end);
++            }
++            return Err(end);
++        }
+         loop {
+             if end - pos < min_rem {
+                 return Err(end);
+diff --git a/src/hints_scan.rs b/src/hints_scan.rs
+index dca1288..cbd00ee 100644
+--- a/src/hints_scan.rs
++++ b/src/hints_scan.rs
+@@ -16,6 +16,7 @@ const MAX_VISITED_STATES: usize = 128;
+ #[derive(Clone, Debug)]
+ pub(crate) enum StartScanner {
+     Anchor(AnchorScan),
++    Window(WindowAnchor),
+     Table(TableScan),
+ }
+
+@@ -37,6 +38,15 @@ pub(crate) struct AnchorScan {
+     prefix_ascii_only: bool,
+ }
+
++#[derive(Clone, Debug)]
++pub(crate) struct WindowAnchor {
++    byte: u8,
++    min_off: u8,
++    max_off: u8,
++    later: NextSet,
++    prefix_ascii_only: bool,
++}
++
+ #[derive(Clone, Debug)]
+ pub(crate) struct TableScan {
+     tables: Box<[[u8; 256]]>,
+@@ -50,12 +60,20 @@ enum BranchStart {
+     Loop1Take(IP),
+ }
+
+-pub(crate) fn build_scanner(re: &CompiledRegex, _later: &NextSet) -> Option<Box<StartScanner>> {
++pub(crate) fn build_scanner(re: &CompiledRegex, later: &NextSet) -> Option<Box<StartScanner>> {
+     let pos_sets = analyze_from::<ANCHOR_DEPTH>(re, BranchStart::Ip(0))?;
+     if let Some(anchor) = build_anchor(pos_sets) {
+         return Some(Box::new(StartScanner::Anchor(anchor)));
+     }
+-    build_table(re).map(|table| Box::new(StartScanner::Table(table)))
++    let branches = collect_branches(re)?;
++    let bsets: Vec<[NextSet; TABLE_MAX_DEPTH]> = branches
++        .iter()
++        .map(|&branch| analyze_from::<TABLE_MAX_DEPTH>(re, branch))
++        .collect::<Option<_>>()?;
++    if let Some(window) = build_window_anchor(&bsets, *later) {
++        return Some(Box::new(StartScanner::Window(window)));
++    }
++    build_table_from(&bsets).map(|table| Box::new(StartScanner::Table(table)))
+ }
+
+ impl StartScanner {
+@@ -66,6 +84,7 @@ impl StartScanner {
+     ) -> Option<Result<Input::Position, Input::Position>> {
+         match self {
+             StartScanner::Anchor(scan) => scan.find(input, pos),
++            StartScanner::Window(scan) => scan.find(input, pos),
+             StartScanner::Table(scan) => scan.find(input, pos),
+         }
+     }
+@@ -345,12 +364,77 @@ fn collect_branches(re: &CompiledRegex) -> Option<Vec<BranchStart>> {
+     (2..=8).contains(&branches.len()).then_some(branches)
+ }
+
+-fn build_table(re: &CompiledRegex) -> Option<TableScan> {
+-    let branches = collect_branches(re)?;
+-    let bsets: Vec<[NextSet; TABLE_MAX_DEPTH]> = branches
++fn build_window_anchor(
++    bsets: &[[NextSet; TABLE_MAX_DEPTH]],
++    later: NextSet,
++) -> Option<WindowAnchor> {
++    if bsets.iter().any(|sets| sets[0].end) {
++        return None;
++    }
++    let min_lens: Vec<usize> = bsets
+         .iter()
+-        .map(|&branch| analyze_from::<TABLE_MAX_DEPTH>(re, branch))
+-        .collect::<Option<_>>()?;
++        .map(|sets| (0..TABLE_MAX_DEPTH).take_while(|&k| !sets[k].end).count())
++        .collect();
++    if min_lens.iter().any(|&len| len == 0) {
++        return None;
++    }
++    let mut best: Option<(u8, usize, u8, u8, u8, bool)> = None;
++    for k0 in 0..min_lens[0] {
++        let Some([byte]) = bsets[0][k0].as_bytes::<1>() else {
++            continue;
++        };
++        let mut offs = Vec::with_capacity(bsets.len());
++        offs.push(k0);
++        let mut all_found = true;
++        for (b, sets) in bsets.iter().enumerate().skip(1) {
++            let found = (0..min_lens[b])
++                .find(|&kb| sets[kb].as_bytes::<1>() == Some([byte]));
++            match found {
++                Some(kb) => offs.push(kb),
++                None => {
++                    all_found = false;
++                    break;
++                }
++            }
++        }
++        if !all_found {
++            continue;
++        }
++        let min_off = *offs.iter().min().unwrap();
++        let max_off = *offs.iter().max().unwrap();
++        let prefix_ascii_only = bsets
++            .iter()
++            .zip(&offs)
++            .all(|(sets, &kb)| (0..kb).all(|j| sets[j].other == 0));
++        let score = byte_rarity(byte);
++        let spread = max_off - min_off;
++        let better = match best {
++            None => true,
++            Some((best_score, best_spread, ..)) => {
++                score > best_score || (score == best_score && spread < best_spread)
++            }
++        };
++        if better {
++            best = Some((
++                score,
++                spread,
++                byte,
++                min_off as u8,
++                max_off as u8,
++                prefix_ascii_only,
++            ));
++        }
++    }
++    best.map(|(_, _, byte, min_off, max_off, prefix_ascii_only)| WindowAnchor {
++        byte,
++        min_off,
++        max_off,
++        later,
++        prefix_ascii_only,
++    })
++}
++
++fn build_table_from(bsets: &[[NextSet; TABLE_MAX_DEPTH]]) -> Option<TableScan> {
+     if bsets.iter().any(|sets| sets[0].end) {
+         return None;
+     }
+@@ -527,7 +611,19 @@ fn find_u16_1(slice: &[u16], needle: u16) -> Option<usize> {
+     }
+     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+     {
+-        slice.iter().position(|&u| u == needle)
++        let (chunks, tail) = slice.as_chunks::<8>();
++        for (index, chunk) in chunks.iter().enumerate() {
++            let mut hit = false;
++            for &u in chunk {
++                hit |= u == needle;
++            }
++            if hit {
++                let rel = chunk.iter().position(|&u| u == needle).unwrap();
++                return Some(index * 8 + rel);
++            }
++        }
++        let base = chunks.len() * 8;
++        tail.iter().position(|&u| u == needle).map(|rel| base + rel)
+     }
+ }
+
+@@ -557,6 +653,99 @@ fn find_u16_2(slice: &[u16], a: u16, b: u16) -> Option<usize> {
+     }
+     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+     {
+-        slice.iter().position(|&u| u == a || u == b)
++        let (chunks, tail) = slice.as_chunks::<8>();
++        for (index, chunk) in chunks.iter().enumerate() {
++            let mut hit = false;
++            for &u in chunk {
++                hit |= (u == a) | (u == b);
++            }
++            if hit {
++                let rel = chunk.iter().position(|&u| u == a || u == b).unwrap();
++                return Some(index * 8 + rel);
++            }
++        }
++        let base = chunks.len() * 8;
++        tail.iter()
++            .position(|&u| u == a || u == b)
++            .map(|rel| base + rel)
++    }
++}
++
++impl WindowAnchor {
++    fn find<Input: InputIndexer>(
++        &self,
++        input: &Input,
++        pos: Input::Position,
++    ) -> Option<Result<Input::Position, Input::Position>> {
++        if !Input::FIXED_WIDTH && !self.prefix_ascii_only {
++            return None;
++        }
++        if let Some(bytes) = input.tail_bytes(pos) {
++            return Some(self.find_bytes::<Input>(bytes, pos));
++        }
++        #[cfg(feature = "utf16")]
++        if let Some(units) = input.tail_u16(pos) {
++            return Some(self.find_u16::<Input>(units, pos));
++        }
++        None
++    }
++
++    fn find_bytes<Input: InputIndexer>(
++        &self,
++        bytes: &[u8],
++        pos: Input::Position,
++    ) -> Result<Input::Position, Input::Position> {
++        let len = bytes.len();
++        let min_off = self.min_off as usize;
++        let max_off = self.max_off as usize;
++        if len <= min_off {
++            return Err(pos + len);
++        }
++        let mut idx = min_off;
++        while idx < len {
++            let Some(rel) = memchr::memchr(self.byte, &bytes[idx..]) else {
++                return Err(pos + len);
++            };
++            let hit = idx + rel;
++            let lo = hit.saturating_sub(max_off);
++            let hi = hit - min_off;
++            for cand in lo..=hi {
++                if self.later.allows(Some(u32::from(bytes[cand]))) {
++                    return Ok(pos + cand);
++                }
++            }
++            idx = hit + 1;
++        }
++        Err(pos + len)
++    }
++
++    #[cfg(feature = "utf16")]
++    fn find_u16<Input: InputIndexer>(
++        &self,
++        units: &[u16],
++        pos: Input::Position,
++    ) -> Result<Input::Position, Input::Position> {
++        let len = units.len();
++        let min_off = self.min_off as usize;
++        let max_off = self.max_off as usize;
++        if len <= min_off {
++            return Err(pos + len);
++        }
++        let mut idx = min_off;
++        while idx < len {
++            let Some(rel) = find_u16_1(&units[idx..], u16::from(self.byte)) else {
++                return Err(pos + len);
++            };
++            let hit = idx + rel;
++            let lo = hit.saturating_sub(max_off);
++            let hi = hit - min_off;
++            for cand in lo..=hi {
++                if self.later.allows(Some(u32::from(units[cand]))) {
++                    return Ok(pos + cand);
++                }
++            }
++            idx = hit + 1;
++        }
++        Err(pos + len)
+     }
+ }
