@@ -819,6 +819,7 @@ pub(crate) struct AuthorSheetEntry {
     pub disabled: bool,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
+    pub has_font_face: bool,
     pub rule_texts: Option<KnownRules>,
     pub load: u32,
 }

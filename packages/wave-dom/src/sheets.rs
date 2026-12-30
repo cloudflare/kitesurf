@@ -22,16 +22,42 @@ use style_traits::{CssWriter, ParsingMode};
 #[cfg(test)]
 use crate::SHEET_PARSES;
 
+/// Rule kinds the sheet lists cannot answer without, and the font faces it declares.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SheetRuleFlags {
+    pub page_wide: bool,
+    pub font_face: bool,
+}
+pub(super) fn rule_flags(rules: &[CssRule], guard: &SharedRwLockReadGuard) -> SheetRuleFlags {
+    let mut flags = SheetRuleFlags::default();
+    for rule in rules {
+        match rule {
+            CssRule::CounterStyle(_) | CssRule::Property(_) => flags.page_wide = true,
+            CssRule::FontFace(_) => {
+                flags.page_wide = true;
+                flags.font_face = true;
+            }
+            _ => {
+                let nested = rule_flags(rule.children(guard), guard);
+                flags.page_wide |= nested.page_wide;
+                flags.font_face |= nested.font_face;
+            }
+        }
+    }
+    flags
+}
+
 pub(super) fn has_page_wide_rules(rules: &[CssRule], guard: &SharedRwLockReadGuard) -> bool {
-    rules.iter().any(|rule| match rule {
-        CssRule::CounterStyle(_) | CssRule::FontFace(_) | CssRule::Property(_) => true,
-        _ => has_page_wide_rules(rule.children(guard), guard),
-    })
+    rule_flags(rules, guard).page_wide
+}
+
+pub(super) fn sheet_rule_flags(sheet: &Stylesheet) -> SheetRuleFlags {
+    let guard = sheet.shared_lock.read();
+    rule_flags(sheet.contents.read_with(&guard).rules(&guard), &guard)
 }
 
 pub(super) fn sheet_has_page_wide_rules(sheet: &Stylesheet) -> bool {
-    let guard = sheet.shared_lock.read();
-    has_page_wide_rules(sheet.contents.read_with(&guard).rules(&guard), &guard)
+    sheet_rule_flags(sheet).page_wide
 }
 
 impl Document {
@@ -224,12 +250,14 @@ impl Document {
         self.stylist
             .append_stylesheet(DocumentStyleSheet(arc.clone()), &guard);
         drop(guard);
-        let page_wide = sheet_has_page_wide_rules(&arc);
+        let flags = sheet_rule_flags(&arc);
+        let page_wide = flags.page_wide;
         self.author_stylesheets.push(AuthorSheetEntry {
             sheet: arc,
             owner: None,
             media: None,
             disabled: false,
+            has_font_face: flags.font_face,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
             rule_texts: None,
@@ -433,17 +461,19 @@ impl Document {
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
         let rule_texts = KnownRules::hashed(css, &sheet);
+        let flags = sheet_rule_flags(&sheet);
         let entry = AuthorSheetEntry {
             sheet,
             owner: Some(node),
             media: media.map(str::to_owned),
             disabled: arrival.disabled,
+            has_font_face: flags.font_face,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
             rule_texts,
             load: 0,
         };
-        let page_wide = sheet_has_page_wide_rules(&entry.sheet);
+        let page_wide = flags.page_wide;
         let is_local = !arrival.disabled
             && !arrival.replaced
             && media.is_none()
@@ -511,7 +541,7 @@ impl Document {
         let guard = self.shared_lock.read();
         let mut rules = Vec::new();
         for entry in &self.author_stylesheets {
-            if entry.disabled {
+            if entry.disabled || !entry.has_font_face {
                 continue;
             }
             let contents = entry.sheet.contents.read_with(&guard);
@@ -599,17 +629,19 @@ impl Document {
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
         let is_disabled = self.starts_disabled(node);
+        let flags = sheet_rule_flags(&sheet);
         let entry = AuthorSheetEntry {
             sheet,
             owner: Some(node),
             media: media.map(str::to_owned),
             disabled: is_disabled,
+            has_font_face: flags.font_face,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
             rule_texts: preparsed.rule_texts.clone(),
             load: 0,
         };
-        let page_wide = sheet_has_page_wide_rules(&entry.sheet);
+        let page_wide = flags.page_wide;
         let is_local = !is_disabled && !replaced && media.is_none() && self.is_local_sheet(&entry);
         if let Some(shadow) = self.containing_shadow_root_for(node) {
             entry.sheet.set_disabled(is_disabled);
@@ -651,22 +683,25 @@ impl Document {
         let guard = self.shared_lock.read();
         let contents = old.sheet.contents.read_with(&guard).clone();
         drop(guard);
+        let sheet = ServoArc::new(Stylesheet {
+            contents: self.shared_lock.wrap(contents),
+            shared_lock: self.shared_lock.clone(),
+            media: self.parse_media_list(media),
+            disabled: AtomicBool::new(old.disabled),
+        });
+        let flags = sheet_rule_flags(&sheet);
         let entry = AuthorSheetEntry {
-            sheet: ServoArc::new(Stylesheet {
-                contents: self.shared_lock.wrap(contents),
-                shared_lock: self.shared_lock.clone(),
-                media: self.parse_media_list(media),
-                disabled: AtomicBool::new(old.disabled),
-            }),
+            sheet,
             owner: Some(node),
             media: media.map(str::to_owned),
             disabled: old.disabled,
+            has_font_face: flags.font_face,
             has_has_selector: old.has_has_selector,
             has_sibling_selector: old.has_sibling_selector,
             rule_texts: None,
             load: old.load,
         };
-        let page_wide = sheet_has_page_wide_rules(&entry.sheet);
+        let page_wide = flags.page_wide;
         self.remove_stylesheet_for_node(node);
         let len = self.author_stylesheets.len();
         let insert_at =
