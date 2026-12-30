@@ -5,13 +5,12 @@
 //! Style damage: what a change between two computed styles needs.
 
 use crate::computed::{
-    BlendMode, BorderStyle, ComputedBox, ContentId, CustomPropsId, DisplayMode, EffectsStyleId,
-    ExtId, FloatSide, FontFamilyId, PaintStyle, PaintStyleId, PositionKind, RareLayout,
-    RareLayoutId, StyleId, StylePool, Visibility, FLAG_COLOR_SCHEME_MASK, FLAG_FONT_KEYWORD_MASK,
+    BlendMode, ComputedBox, ContentId, EffectsStyleId, ExtId, FontFamilyId, PaintStyle,
+    PaintStyleId, RareLayout, StyleId, StylePool, FLAG_COLOR_SCHEME_MASK, FLAG_FONT_KEYWORD_MASK,
     FLAG_LONE_GENERIC, FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK, FLAG_WS_NOWRAP, FLAG_ZOOMED,
 };
 use crate::properties::ext::ExtValue;
-use crate::properties::{property_meta, PropertyId};
+use crate::properties::PropertyId;
 
 /// What a change between two computed styles needs, from least to most work.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -27,7 +26,41 @@ pub fn style_damage(pool: &StylePool, old: StyleId, new: StyleId) -> StyleDamage
     if old == new {
         return StyleDamage::None;
     }
-    let (old_box, new_box) = (*pool.get(old), *pool.get(new));
+    let (old_box, new_box) = (pool.get(old), pool.get(new));
+    let ComputedBox {
+        display: _,
+        position: _,
+        float: _,
+        flags: _,
+        rare_layout: _,
+        paint: _,
+        custom_props: _,
+        ext: _,
+        width,
+        height,
+        margin,
+        padding,
+        border_width,
+        font_size,
+        line_height,
+        font_family,
+        font_weight,
+        font_style,
+        clear,
+        box_sizing,
+        writing_mode,
+        text_orientation,
+        direction,
+        overflow_x,
+        overflow_y,
+        generic_family,
+        text_align,
+        white_space,
+        text_wrap,
+        word_break,
+        overflow_wrap,
+        line_break,
+    } = old_box;
     if old_box.display != new_box.display
         || old_box.position != new_box.position
         || old_box.float != new_box.float
@@ -35,7 +68,31 @@ pub fn style_damage(pool: &StylePool, old: StyleId, new: StyleId) -> StyleDamage
         return StyleDamage::Boxes;
     }
     let mut damage = flags_damage(old_box.flags, new_box.flags);
-    if rest_box(old_box) != rest_box(new_box) {
+    if *width != new_box.width
+        || *height != new_box.height
+        || *margin != new_box.margin
+        || *padding != new_box.padding
+        || *border_width != new_box.border_width
+        || *font_size != new_box.font_size
+        || *line_height != new_box.line_height
+        || *font_family != new_box.font_family
+        || *font_weight != new_box.font_weight
+        || *font_style != new_box.font_style
+        || *clear != new_box.clear
+        || *box_sizing != new_box.box_sizing
+        || *writing_mode != new_box.writing_mode
+        || *text_orientation != new_box.text_orientation
+        || *direction != new_box.direction
+        || *overflow_x != new_box.overflow_x
+        || *overflow_y != new_box.overflow_y
+        || *generic_family != new_box.generic_family
+        || *text_align != new_box.text_align
+        || *white_space != new_box.white_space
+        || *text_wrap != new_box.text_wrap
+        || *word_break != new_box.word_break
+        || *overflow_wrap != new_box.overflow_wrap
+        || *line_break != new_box.line_break
+    {
         damage = damage.max(StyleDamage::Layout);
     }
     if old_box.custom_props != new_box.custom_props {
@@ -54,20 +111,6 @@ pub fn style_damage(pool: &StylePool, old: StyleId, new: StyleId) -> StyleDamage
         damage = damage.max(ext_damage(pool, old_box.ext, new_box.ext));
     }
     damage
-}
-
-fn rest_box(style: ComputedBox) -> ComputedBox {
-    ComputedBox {
-        display: DisplayMode::Inline,
-        position: PositionKind::Static,
-        float: FloatSide::None,
-        flags: 0,
-        rare_layout: RareLayoutId(0),
-        paint: PaintStyleId(0),
-        custom_props: CustomPropsId(0),
-        ext: ExtId(0),
-        ..style
-    }
 }
 
 fn flags_damage(old: u32, new: u32) -> StyleDamage {
@@ -120,7 +163,24 @@ fn rare_damage(old: &RareLayout, new: &RareLayout) -> StyleDamage {
 }
 
 fn paint_damage(pool: &StylePool, old_id: PaintStyleId, new_id: PaintStyleId) -> StyleDamage {
-    let (old, new) = (*pool.paint(old_id), *pool.paint(new_id));
+    let (old, new) = (pool.paint(old_id), pool.paint(new_id));
+    let PaintStyle {
+        border_style: _,
+        visibility: _,
+        mix_blend_mode: _,
+        effects: _,
+        border_radius,
+        opacity,
+        outline_width,
+        outline_offset,
+        color,
+        background_color,
+        border_color,
+        outline_style,
+        outline_color,
+        text_decoration_line,
+        text_decoration_color,
+    } = old;
     let layout = old.border_style != new.border_style
         || old.visibility != new.visibility
         || (old.mix_blend_mode == BlendMode::Normal) != (new.mix_blend_mode == BlendMode::Normal);
@@ -132,21 +192,18 @@ fn paint_damage(pool: &StylePool, old_id: PaintStyleId, new_id: PaintStyleId) ->
     if old.effects != new.effects {
         damage = damage.max(effects_damage(pool, old.effects, new.effects));
     }
-    let old_rest = PaintStyle {
-        border_style: [BorderStyle::None; 4],
-        visibility: Visibility::Visible,
-        mix_blend_mode: BlendMode::Normal,
-        effects: EffectsStyleId(0),
-        ..old
-    };
-    let new_rest = PaintStyle {
-        border_style: [BorderStyle::None; 4],
-        visibility: Visibility::Visible,
-        mix_blend_mode: BlendMode::Normal,
-        effects: EffectsStyleId(0),
-        ..new
-    };
-    if old_rest != new_rest {
+    if *border_radius != new.border_radius
+        || *opacity != new.opacity
+        || *outline_width != new.outline_width
+        || *outline_offset != new.outline_offset
+        || *color != new.color
+        || *background_color != new.background_color
+        || *border_color != new.border_color
+        || *outline_style != new.outline_style
+        || *outline_color != new.outline_color
+        || *text_decoration_line != new.text_decoration_line
+        || *text_decoration_color != new.text_decoration_color
+    {
         damage = damage.max(StyleDamage::Repaint);
     }
     damage
@@ -220,24 +277,67 @@ fn ext_property_damage(
     old: Option<&ExtValue>,
     new: Option<&ExtValue>,
 ) -> StyleDamage {
-    let name = property_meta(prop).name();
-    if matches!(name, "counter-increment" | "counter-reset" | "counter-set") {
-        return StyleDamage::Boxes;
-    }
-    if matches!(
-        name,
-        "backdrop-filter" | "clip-path" | "filter" | "isolation" | "mask-image"
-    ) {
-        return if is_none_value(old) == is_none_value(new) {
-            StyleDamage::Repaint
-        } else {
-            StyleDamage::Layout
-        };
-    }
-    if is_paint_only(name) {
-        StyleDamage::Repaint
-    } else {
-        StyleDamage::Layout
+    use PropertyId::*;
+    use self::StyleDamage::{Boxes, Layout, Repaint};
+    let id = prop as u16;
+    match prop {
+        // PropertyId is in name order, so each prefix group is a contiguous range.
+        CounterIncrement | CounterReset | CounterSet => Boxes,
+        BackdropFilter | ClipPath | Filter | Isolation | MaskImage => {
+            if is_none_value(old) == is_none_value(new) {
+                Repaint
+            } else {
+                Layout
+            }
+        }
+        _ if matches!(
+            prop,
+            WebkitTapHighlightColor
+                | WebkitTextFillColor
+                | WebkitTextStrokeColor
+                | WebkitUserDrag
+                | WebkitUserModify
+                | AccentColor
+                | BoxShadow
+                | CaretColor
+                | CaretShape
+                | Color
+                | ColorInterpolation
+                | ColorInterpolationFilters
+                | ColorRendering
+                | ColumnRuleColor
+                | Cursor
+                | Fill
+                | FillOpacity
+                | FillRule
+                | FloodColor
+                | FloodOpacity
+                | ImageRendering
+                | Interactivity
+                | LightingColor
+                | Opacity
+                | PaintOrder
+                | PointerEvents
+                | ScrollbarColor
+                | ShapeRendering
+                | StopColor
+                | StopOpacity
+                | StrokeOpacity
+                | PrintColorAdjust
+                | TextEmphasisColor
+                | TextShadow
+                | TouchAction
+                | UserSelect
+        ) || (AnimationComposition as u16..=AnimationTrigger as u16).contains(&id)
+            || (BackgroundAttachment as u16..=BackgroundSize as u16).contains(&id)
+            || (MaskClip as u16..=MaskType as u16).contains(&id)
+            || (OverscrollBehaviorBlock as u16..=OverscrollBehaviorY as u16).contains(&id)
+            || (ScrollAxisLock as u16..=ScrollTimelineName as u16).contains(&id)
+            || (TransitionBehavior as u16..=TransitionTimingFunction as u16).contains(&id) =>
+        {
+            Repaint
+        }
+        _ => Layout,
     }
 }
 
