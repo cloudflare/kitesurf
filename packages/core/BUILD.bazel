@@ -73,7 +73,6 @@ _TEST_SRCS = [
         # Layout of 512 nested grids needs more than the default 1 MiB of stack. With 4 MiB, nested
         # tables overflow the call stack of V8 before `stack_is_low` in wave-layout stops them.
         rustc_flags = [
-            "--crate-type=rlib",
             "-Copt-level=3",
             "-Clink-arg=-zstack-size=2097152",
         ] + rustc_flags + (["--cfg=" + cfg] if cfg else []),

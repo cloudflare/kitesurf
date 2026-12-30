@@ -181,7 +181,7 @@ js_binary(
     name = "realm_image",
     entry_point = "realm-image.mjs",
     node_options = _CORE_WASM_NODE_OPTIONS,
-    visibility = ["//packages/core/pkg:__pkg__"],
+    visibility = ["//packages/core/pkg:__pkg__", "//packages/runtime:__pkg__"],
 )
 
 js_test(

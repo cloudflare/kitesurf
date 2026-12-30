@@ -215,7 +215,7 @@ function sameEntries(table, before) {
 }
 
 /** Builds the realm in a new instance and returns its memory, without the dead stack. */
-function prepare(module, tableCount, stackTop) {
+function prepare(module, tableCount, stackTop, prepareExport) {
   const calls = [];
   const { exports } = new WebAssembly.Instance(module, throwingImports(module, calls));
   const tables = Object.values(exports).filter((value) => value instanceof WebAssembly.Table);
@@ -224,12 +224,18 @@ function prepare(module, tableCount, stackTop) {
 
   let prepared = false;
   try {
-    prepared = exports.ks_prepare_realm() === 1;
+    const fn = prepareExport
+      ? exports[prepareExport]
+      : (exports.ks_prepare_realm ?? exports.ww_prepare_realm);
+    if (typeof fn !== "function") {
+      throw new Error(`missing prepare export ${prepareExport ?? "ks_prepare_realm"}`);
+    }
+    prepared = fn() === 1;
   } catch (error) {
     throw calls[0] ?? error;
   }
   if (calls.length > 0) throw calls[0];
-  if (!prepared) throw new Error("ks_prepare_realm did not build a realm");
+  if (!prepared) throw new Error("prepare export did not build a realm");
   if (exports[STACK_POINTER_EXPORT].value !== stackTop) {
     throw new Error("the stack pointer is not back where it started");
   }
@@ -270,9 +276,13 @@ function checkImage(image, memory) {
 }
 
 /** Writes a module with the code of `wasm` whose memory holds a prepared page realm.
- * @param {Uint8Array} wasm @param {number} [maxStoredZeros]
+ * @param {Uint8Array} wasm
+ * @param {number | { maxStoredZeros?: number, prepareExport?: string }} [opts]
  * @returns {{ image: Buffer, segments: number }} */
-export function writeRealmImage(wasm, maxStoredZeros = MAX_STORED_ZEROS) {
+export function writeRealmImage(wasm, opts = MAX_STORED_ZEROS) {
+  const maxStoredZeros =
+    typeof opts === "number" ? opts : (opts?.maxStoredZeros ?? MAX_STORED_ZEROS);
+  const prepareExport = typeof opts === "object" ? opts?.prepareExport : undefined;
   const sections = readEntries(wasm.subarray(8));
   if (sections.some(({ id }) => id === SECTION.start)) {
     throw new Error("the module has a start function, which would run on the prepared memory");
@@ -283,7 +293,12 @@ export function writeRealmImage(wasm, maxStoredZeros = MAX_STORED_ZEROS) {
 
   const exported = withExportedStackPointer(wasm, sections, stackPointer.index);
   const tableCount = sectionReader(sections, SECTION.table).u32();
-  const memory = prepare(new WebAssembly.Module(exported), tableCount, stackPointer.init);
+  const memory = prepare(
+    new WebAssembly.Module(exported),
+    tableCount,
+    stackPointer.init,
+    prepareExport,
+  );
 
   const segments = writeSegments(memory, maxStoredZeros);
   const pages = Buffer.concat([u32(1), Buffer.from([0]), u32(memory.length / PAGE)]);
@@ -300,11 +315,24 @@ export function writeRealmImage(wasm, maxStoredZeros = MAX_STORED_ZEROS) {
 function main() {
   const { values } = parseArgs({
     options: {
+      in: { type: "string" },
+      out: { type: "string" },
+      export: { type: "string" },
       from: { type: "string" },
       "out-dir": { type: "string" },
       "without-image": { type: "boolean", default: false },
     },
   });
+  if (values.in || values.out) {
+    if (!values.in || !values.out) throw new Error("realm-image.mjs needs both --in and --out");
+    const wasm = readFileSync(values.in);
+    const { image, segments } = writeRealmImage(wasm, {
+      prepareExport: values.export,
+    });
+    writeFileSync(values.out, image);
+    console.log(`[realm-image] ${wasm.length} -> ${image.length} bytes, ${segments} segments`);
+    return;
+  }
   const { from, "out-dir": outDir, "without-image": withoutImage } = values;
   if (!from || !outDir) throw new Error("realm-image.mjs needs --from and --out-dir");
 
@@ -314,7 +342,9 @@ function main() {
   }
   if (withoutImage) return;
   const wasm = readFileSync(join(from, WASM));
-  const { image, segments } = writeRealmImage(wasm);
+  const { image, segments } = writeRealmImage(wasm, {
+    prepareExport: values.export,
+  });
   writeFileSync(join(outDir, WASM), image);
   console.log(`[realm-image] ${wasm.length} -> ${image.length} bytes, ${segments} segments`);
 }
