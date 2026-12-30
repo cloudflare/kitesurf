@@ -1558,3 +1558,28 @@ fn space_pair_gate_reads_the_face_flag_and_counts_lookups() {
         .is_none());
     assert_eq!(shaper.space_pair_lookups, 1);
 }
+
+#[test]
+fn ascii_spacing_saturating_cluster_matches_reference() {
+    let bytes = real_font_bytes("NotoSans.ttf");
+    let cases = [
+        ("a b c", 1.5, 2.0, u32::MAX - 2),
+        ("a b c", 1.5, 2.0, u32::MAX - 1),
+        ("hello world", 0.5, 1.25, u32::MAX),
+    ];
+    for (text, letter, word, offset) in cases {
+        let mut p = params(text);
+        p.font_id = 7;
+        p.font_bytes = &bytes;
+        p.font_size_px = 16.0;
+        p.letter_spacing = letter;
+        p.word_spacing = word;
+        p.source_offset = offset;
+        let mut fast = Shaper::new();
+        let mut reference = Shaper::new();
+        reference.ascii_disabled = true;
+        let got = shape_one(&mut fast, p);
+        let want = shape_one(&mut reference, p);
+        assert_buffer_bit_equal(&got, &want, text);
+    }
+}

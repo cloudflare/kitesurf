@@ -309,6 +309,12 @@ fn study_ascii(
         }
     }
     let glyphs = table.glyphs;
+    let mut by_glyph = [(0u16, 0u8); ASCII_COUNT];
+    for byte in ASCII_MIN..=ASCII_MAX {
+        let index = ascii_index(byte);
+        by_glyph[index] = (glyphs[index], byte);
+    }
+    by_glyph.sort_unstable();
     let mut ascii = IntSet::<GlyphId>::empty();
     for byte in ASCII_MIN..=ASCII_MAX {
         ascii.insert(GlyphId::new(u32::from(glyphs[ascii_index(byte)])));
@@ -363,7 +369,7 @@ fn study_ascii(
                 SubstitutionSubtables::Ligature(tables) => {
                     for sub in tables.iter() {
                         take_study_op(ops)?;
-                        mark_ligature_pairs(sub.ok()?, &glyphs, table, ops)?;
+                        mark_ligature_pairs(sub.ok()?, &glyphs, &by_glyph, table, ops)?;
                     }
                 }
                 SubstitutionSubtables::Contextual(_)
@@ -398,7 +404,14 @@ fn study_ascii(
             if !lookup.intersects(&ascii).ok()? {
                 continue;
             }
-            collect_gpos_subtables(lookup.subtables().ok()?, &glyphs, table, varied, ops)?;
+            collect_gpos_subtables(
+                lookup.subtables().ok()?,
+                &glyphs,
+                &by_glyph,
+                table,
+                varied,
+                ops,
+            )?;
         }
     }
     if let Ok(kern) = font.kern() {
@@ -419,10 +432,16 @@ fn study_ascii(
                 SubtableKind::Format0(format0) if !has_gpos_kern => {
                     for pair in format0.pairs() {
                         take_study_op(ops)?;
-                        let first =
-                            ascii_byte_for_glyph(&glyphs, GlyphId::new(pair.left().to_u32()));
-                        let second =
-                            ascii_byte_for_glyph(&glyphs, GlyphId::new(pair.right().to_u32()));
+                        let first = ascii_byte_for_glyph(
+                            &glyphs,
+                            &by_glyph,
+                            GlyphId::new(pair.left().to_u32()),
+                        );
+                        let second = ascii_byte_for_glyph(
+                            &glyphs,
+                            &by_glyph,
+                            GlyphId::new(pair.right().to_u32()),
+                        );
                         let (Some(first), Some(second)) = (first, second) else {
                             continue;
                         };
@@ -441,6 +460,7 @@ fn study_ascii(
 fn collect_gpos_subtables(
     subtables: PositionSubtables<'_>,
     glyphs: &[u16; ASCII_COUNT],
+    by_glyph: &[(u16, u8); ASCII_COUNT],
     table: &mut AsciiTable,
     varied: bool,
     ops: &mut usize,
@@ -451,10 +471,10 @@ fn collect_gpos_subtables(
                 take_study_op(ops)?;
                 match sub.ok()? {
                     PairPos::Format1(inner) => {
-                        collect_pair_pos1(&inner, glyphs, table, varied, ops)?;
+                        collect_pair_pos1(&inner, glyphs, by_glyph, table, varied, ops)?;
                     }
                     PairPos::Format2(inner) => {
-                        collect_pair_pos2(&inner, glyphs, table, varied, ops)?;
+                        collect_pair_pos2(&inner, glyphs, by_glyph, table, varied, ops)?;
                     }
                     _ => return None,
                 }
@@ -505,6 +525,7 @@ fn collect_gpos_subtables(
 fn collect_pair_pos1(
     inner: &PairPosFormat1<'_>,
     glyphs: &[u16; ASCII_COUNT],
+    by_glyph: &[(u16, u8); ASCII_COUNT],
     table: &mut AsciiTable,
     varied: bool,
     ops: &mut usize,
@@ -513,7 +534,7 @@ fn collect_pair_pos1(
     let sets = inner.pair_sets();
     for (first_gid, set) in coverage.iter().zip(sets.iter()) {
         take_study_op(ops)?;
-        let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
+        let Some(first_byte) = ascii_byte_for_glyph(glyphs, by_glyph, first_gid) else {
             continue;
         };
         let set = set.ok()?;
@@ -521,7 +542,7 @@ fn collect_pair_pos1(
             take_study_op(ops)?;
             let record = record.ok()?;
             let second_gid = GlyphId::new(record.second_glyph().to_u32());
-            let Some(second_byte) = ascii_byte_for_glyph(glyphs, second_gid) else {
+            let Some(second_byte) = ascii_byte_for_glyph(glyphs, by_glyph, second_gid) else {
                 continue;
             };
             add_pair_records(
@@ -540,31 +561,69 @@ fn collect_pair_pos1(
 fn collect_pair_pos2(
     inner: &PairPosFormat2<'_>,
     glyphs: &[u16; ASCII_COUNT],
+    by_glyph: &[(u16, u8); ASCII_COUNT],
     table: &mut AsciiTable,
     varied: bool,
     ops: &mut usize,
 ) -> Option<()> {
+    #[cfg(test)]
+    if tests::legacy_study() {
+        return tests::legacy_collect_pair_pos2(inner, glyphs, table, varied, ops);
+    }
     let coverage = inner.coverage().ok()?;
     let class1 = inner.class_def1().ok()?;
     let class2 = inner.class_def2().ok()?;
     let records = inner.class_value_records();
+    let mut groups = [(0u16, 0u8); ASCII_COUNT];
+    for byte in ASCII_MIN..=ASCII_MAX {
+        let index = ascii_index(byte);
+        let gid = GlyphId::new(u32::from(glyphs[index]));
+        groups[index] = (u16::try_from(class2.get(gid)).ok()?, byte);
+    }
+    groups.sort_unstable();
     for first_gid in coverage.iter() {
-        take_study_op(ops)?;
-        let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
+        let Some(first_byte) = ascii_byte_for_glyph(glyphs, by_glyph, first_gid) else {
             continue;
         };
         let c1 = u16::try_from(class1.get(first_gid)).ok()?;
-        for byte in ASCII_MIN..=ASCII_MAX {
+        let mut start = 0;
+        while start < groups.len() {
+            let c2 = groups[start].0;
+            let mut end = start + 1;
+            while end < groups.len() && groups[end].0 == c2 {
+                end += 1;
+            }
             take_study_op(ops)?;
-            let second_gid = GlyphId::new(u32::from(glyphs[ascii_index(byte)]));
-            let c2 = u16::try_from(class2.get(second_gid)).ok()?;
-            let Some([r1, r2]) = records.get(c1, c2) else {
-                continue;
-            };
-            add_pair_records(table, first_byte, byte, &r1, &r2, varied);
+            if let Some([r1, r2]) = records.get(c1, c2) {
+                apply_class_pair(table, &groups[start..end], first_byte, &r1, &r2, varied);
+            }
+            start = end;
         }
     }
     Some(())
+}
+
+fn apply_class_pair(
+    table: &mut AsciiTable,
+    bytes: &[(u16, u8)],
+    first: u8,
+    r1: &ValueRecord<'_>,
+    r2: &ValueRecord<'_>,
+    varied: bool,
+) {
+    if r1.format().is_empty() && r2.format().is_empty() {
+        return;
+    }
+    let delta = pair_delta(r1, r2, varied);
+    if delta == Some(0) {
+        return;
+    }
+    for &(_, second) in bytes {
+        match delta {
+            Some(value) => table.add_static_pair(first, second, value),
+            None => table.set_pair(first, second, PAIR_SLOW),
+        }
+    }
 }
 
 fn add_pair_records(
@@ -575,6 +634,17 @@ fn add_pair_records(
     r2: &ValueRecord<'_>,
     varied: bool,
 ) {
+    #[cfg(test)]
+    if tests::legacy_study() {
+        match pair_delta(r1, r2, varied) {
+            Some(delta) => table.add_static_pair(first, second, delta),
+            None => table.set_pair(first, second, PAIR_SLOW),
+        }
+        return;
+    }
+    if r1.format().is_empty() && r2.format().is_empty() {
+        return;
+    }
     match pair_delta(r1, r2, varied) {
         Some(delta) => table.add_static_pair(first, second, delta),
         None => table.set_pair(first, second, PAIR_SLOW),
@@ -675,14 +745,32 @@ fn coverage_touches_ascii(
     })
 }
 
-fn ascii_byte_for_glyph(glyphs: &[u16; ASCII_COUNT], gid: GlyphId) -> Option<u8> {
+fn ascii_byte_for_glyph(
+    glyphs: &[u16; ASCII_COUNT],
+    by_glyph: &[(u16, u8); ASCII_COUNT],
+    gid: GlyphId,
+) -> Option<u8> {
+    #[cfg(test)]
+    if tests::legacy_study() {
+        return tests::legacy_ascii_byte_for_glyph(glyphs, gid);
+    }
+    #[cfg(not(test))]
+    let _ = glyphs;
     let target = u16::try_from(gid.to_u32()).ok()?;
-    (ASCII_MIN..=ASCII_MAX).find(|&byte| glyphs[ascii_index(byte)] == target)
+    if target < by_glyph[0].0 || target > by_glyph[ASCII_COUNT - 1].0 {
+        return None;
+    }
+    let index = by_glyph.partition_point(|&(glyph, _)| glyph < target);
+    by_glyph
+        .get(index)
+        .filter(|&&(glyph, _)| glyph == target)
+        .map(|&(_, byte)| byte)
 }
 
 fn mark_ligature_pairs(
     table: LigatureSubst<'_>,
     glyphs: &[u16; ASCII_COUNT],
+    by_glyph: &[(u16, u8); ASCII_COUNT],
     ascii_table: &mut AsciiTable,
     ops: &mut usize,
 ) -> Option<()> {
@@ -693,14 +781,14 @@ fn mark_ligature_pairs(
     let sets = inner.ligature_sets();
     for (first_gid, set) in coverage.iter().zip(sets.iter()) {
         take_study_op(ops)?;
-        let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
+        let Some(first_byte) = ascii_byte_for_glyph(glyphs, by_glyph, first_gid) else {
             continue;
         };
         let set = set.ok()?;
         for ligature in set.ligatures().iter() {
             take_study_op(ops)?;
             let ligature = ligature.ok()?;
-            mark_one_ligature(&ligature, first_byte, glyphs, ascii_table);
+            mark_one_ligature(&ligature, first_byte, glyphs, by_glyph, ascii_table);
         }
     }
     Some(())
@@ -710,6 +798,7 @@ fn mark_one_ligature(
     ligature: &Ligature<'_>,
     first_byte: u8,
     glyphs: &[u16; ASCII_COUNT],
+    by_glyph: &[(u16, u8); ASCII_COUNT],
     ascii_table: &mut AsciiTable,
 ) {
     let Some(second) = ligature.component_glyph_ids().first() else {
@@ -717,7 +806,7 @@ fn mark_one_ligature(
         return;
     };
     let second_gid = GlyphId::from(second.get());
-    if let Some(second_byte) = ascii_byte_for_glyph(glyphs, second_gid) {
+    if let Some(second_byte) = ascii_byte_for_glyph(glyphs, by_glyph, second_gid) {
         ascii_table.set_pair(first_byte, second_byte, PAIR_SLOW);
     }
 }

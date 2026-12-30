@@ -55,7 +55,7 @@ fn pack_lang(bytes: &[u8]) -> (u64, u64) {
 }
 
 /// Direct-mapped cache of font lookups, valid for one state of the registry.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FontChoices {
     generation: u32,
     fonts: usize,
@@ -63,17 +63,6 @@ pub struct FontChoices {
     slots: Vec<Slot>,
     /// Index of the slot that answered last, so a repeated piece skips the hash and the probe.
     last: Option<usize>,
-}
-
-impl Default for FontChoices {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            fonts: 0,
-            slots: Vec::new(),
-            last: None,
-        }
-    }
 }
 
 impl FontChoices {

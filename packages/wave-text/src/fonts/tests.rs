@@ -1846,3 +1846,32 @@ fn covers_text_declines_unicode_range_faces_and_later_overrides() {
     assert!(!registry.covers_text(plain, "abc"));
     assert!(registry.covers_text(plain, "bcd"));
 }
+
+#[test]
+fn best_in_family_caches_many_chars_per_family() {
+    let bytes = real_font_bytes("Arimo.ttf");
+    let mut registry = FontRegistry::new();
+    let face = registry
+        .register_font_bytes(bytes.clone(), Some("Wide"), Vec::new())
+        .expect("font registers")[0];
+    let chars: Vec<char> = ('\u{00c0}'..='\u{00ff}').collect();
+    assert!(chars.len() > 32);
+    for _ in 0..2 {
+        for &ch in &chars {
+            let expected = registry.covers(0, Some(ch)).then_some(face);
+            assert_eq!(
+                registry.best_in_family("Wide", 400.0, Normal, 100.0, Some(ch)),
+                expected,
+                "char {ch:?}"
+            );
+        }
+    }
+    assert!(registry.memo.lock().cached_chars() >= chars.len());
+    let added = registry
+        .register_font_bytes(bytes, Some("Wide"), Vec::new())
+        .expect("second registers")[0];
+    assert_eq!(
+        registry.best_in_family("Wide", 400.0, Normal, 100.0, Some('\u{00c0}')),
+        Some(added)
+    );
+}
