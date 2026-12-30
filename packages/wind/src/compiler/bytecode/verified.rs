@@ -283,8 +283,8 @@ impl VerifiedChunkBody {
         })
     }
 
-    /// Caches a frozen template object into its reserved `undefined` constant-pool slot.
-    /// Rejects non-undefined slots so string roots and class names cannot be overwritten.
+    /// Caches a frozen template object into its reserved `EMPTY` constant-pool slot.
+    /// Rejects non-empty slots so deduplicated constants and populated caches stay immutable.
     #[cold]
     #[optimize(size)]
     pub(crate) fn cache_template_const(&mut self, index: usize, value: Value) -> bool {
@@ -292,7 +292,7 @@ impl VerifiedChunkBody {
             let Some(slot) = body.consts.get_mut(index) else {
                 return false;
             };
-            if !slot.is_undefined() || value.as_object().is_none() {
+            if !slot.is_empty() || value.as_object().is_none() {
                 return false;
             }
             *slot = value;
@@ -518,10 +518,10 @@ mod tests {
     }
 
     #[test]
-    fn cache_template_const_only_replaces_undefined_with_object() {
+    fn cache_template_const_only_replaces_empty_with_object() {
         let mut body = VerifiedChunkBody::verified_for_test(ChunkBody {
             code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
-            consts: vec![Value::UNDEFINED, Value::from_i32(42)],
+            consts: vec![Value::EMPTY, Value::UNDEFINED, Value::from_i32(42)],
             ..ChunkBody::default()
         });
         let raw = core::num::NonZeroU32::new(1).expect("nonzero");
@@ -529,6 +529,7 @@ mod tests {
         assert!(!body.cache_template_const(0, Value::from_i32(1)));
         assert!(!body.cache_template_const(1, obj));
         assert!(!body.cache_template_const(2, obj));
+        assert!(!body.cache_template_const(3, obj));
         assert!(body.cache_template_const(0, obj));
         assert_eq!(body.consts[0], obj);
         assert!(!body.cache_template_const(0, obj));

@@ -19,6 +19,10 @@ impl FuncCtx {
     /// Returns the place of a constant in the pool, which holds each only once. `None` means
     /// that there are more than an index can tell apart.
     pub(crate) fn add_const(&mut self, value: Value) -> Option<u32> {
+        debug_assert!(!value.is_empty(), "internal sentinel cannot be interned");
+        if value.is_empty() {
+            return None;
+        }
         let bits = value.to_bits();
         let count = self.consts.len();
         if count < SMALL_MAP_LIMIT {
@@ -30,7 +34,12 @@ impl FuncCtx {
             // Tables and templates add many constants at once, so the pool can already be far
             // over the limit when the first single one arrives.
             if self.const_map.is_empty() {
-                for (index, entry) in self.consts.iter().enumerate() {
+                for (index, entry) in self
+                    .consts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| !entry.is_empty())
+                {
                     self.const_map.insert(entry.to_bits(), index as u32);
                 }
             }

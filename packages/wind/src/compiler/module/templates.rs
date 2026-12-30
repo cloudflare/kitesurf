@@ -292,7 +292,7 @@ impl<'a> Compiler<'a> {
         if first + 1 + 2 * usize::from(count) > 0xFF_FFFF {
             return Err(overflow());
         }
-        self.ctx_mut().consts.push(Value::UNDEFINED);
+        self.ctx_mut().consts.push(Value::EMPTY);
         for &(cooked, raw) in quasi_ids {
             let cooked_value = match cooked {
                 Some(id) => self.pool_str_const_value(id),
