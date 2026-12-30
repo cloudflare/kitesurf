@@ -21,6 +21,7 @@ pub(crate) use lex_sort::{SortKey, lex_key, sort_with_keys};
 pub(crate) use lex_sort::sort_indices_stable;
 pub(crate) use search::{
     DenseHit, search_dense_fwd, search_dense_rev, search_shortcut_fwd, search_shortcut_rev,
+    search_visits,
 };
 
 /// Comparison mode for [`index_of_dense`].

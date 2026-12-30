@@ -278,3 +278,55 @@ fn packed_values_shortcut_matches_mixed_boxes_and_holes_across_chunks() {
     );
     vm.exit_roots(base);
 }
+
+#[test]
+fn sparse_search_skips_holes_and_keeps_order() {
+    let source = r#"(() => {
+        const far = 4000000000;
+        const a = [1, "x"];
+        a[far] = 33;
+        a[far - 5] = 33;
+        a[far - 9] = NaN;
+        a[far - 10] = -0;
+        a[far - 11] = 7n;
+        a[far - 12] = "long" + "er text";
+        const results = [
+            a.indexOf(33), a.lastIndexOf(33), a.includes(33),
+            a.indexOf(33, far - 4), a.lastIndexOf(33, far - 1), a.lastIndexOf(33, far - 6),
+            a.indexOf(1), a.lastIndexOf(1), a.indexOf(1, 1), a.lastIndexOf("x", 0),
+            a.indexOf(34), a.lastIndexOf(34), a.includes(34),
+            a.indexOf(NaN), a.lastIndexOf(NaN), a.includes(NaN),
+            a.indexOf(0), a.includes(0), a.indexOf(7n), a.includes("longer text"),
+            a.indexOf(undefined), a.lastIndexOf(undefined), a.includes(undefined),
+            a.includes(undefined, far - 5), a.includes(undefined, far),
+            a.indexOf(33, far + 1), a.includes(undefined, far + 1),
+            a.indexOf(33, -1), a.includes(1, -1),
+        ];
+        const empty = [];
+        empty.length = 4294967295;
+        results.push(empty.indexOf(undefined), empty.includes(undefined), empty.lastIndexOf(1));
+        return results.join();
+    })()"#;
+    let expected = "3999999995,4000000000,true,4000000000,3999999995,-1,\
+                    0,0,-1,-1,-1,-1,false,-1,-1,true,3999999990,true,3999999989,true,\
+                    -1,-1,true,true,false,-1,false,4000000000,false,-1,true,-1";
+    assert_eq!(crate::eval_fresh(source).unwrap(), expected);
+}
+
+#[test]
+fn sparse_search_reads_inherited_indices_and_getters() {
+    let source = r#"(() => {
+        const a = [1];
+        a[5000] = 2;
+        const inherited = Object.create(Array.prototype);
+        inherited[40] = 77;
+        Object.setPrototypeOf(a, inherited);
+        const results = [a.indexOf(77), a.lastIndexOf(77), a.includes(77)];
+        const b = [1];
+        b[5000] = 2;
+        Object.defineProperty(b, 30, { get: () => 88, configurable: true });
+        results.push(b.indexOf(88), b.lastIndexOf(88), b.includes(88));
+        return results.join();
+    })()"#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "40,40,true,30,30,true");
+}

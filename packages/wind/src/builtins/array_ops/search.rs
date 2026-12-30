@@ -10,6 +10,7 @@ use crate::value::{BigIntId, ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
 use super::IndexEqMode;
+use crate::builtins::collections_ops::same_value_zero;
 
 /// Result of a dense search in one word: `>= 0` found index, `-1` absent, `-2` bail.
 /// Returning a single `i64` avoids shadow-stack sret spills in Wasm on short searches.
@@ -183,7 +184,76 @@ fn dense_search<const REV: bool>(
             let single = data.len() == 1 && !data[0].is_empty();
             search_values::<REV>(vm, elements, search, bound, mode, header.proto, single)
         }
-        None => DenseHit::BAIL,
+        None => search_sparse::<REV>(vm, elements, search, bound, mode, header.proto),
+    }
+}
+
+/// Searches a sparse array without visiting every index up to its length. The first indices are
+/// probed in order, one more than there are stored values, so an early match stays cheap and a
+/// range with a hole always shows one. After that only stored values can match.
+#[inline(never)]
+fn search_sparse<const REV: bool>(
+    vm: &mut Vm,
+    elements: ElementsId,
+    target: Value,
+    bound: u32,
+    mode: IndexEqMode,
+    proto: Option<ObjectId>,
+) -> DenseHit {
+    if !crate::vm::inherits_no_index(vm, proto) {
+        return DenseHit::BAIL;
+    }
+    let heap = &vm.heap;
+    let Some(ElementsKind::Sparse(map)) = heap.elements.get(elements) else {
+        return DenseHit::BAIL;
+    };
+    let strict = mode == IndexEqMode::StrictEq;
+    if strict && target.is_f64() && target.as_f64_unchecked().is_nan() {
+        return DenseHit::NOT_FOUND;
+    }
+    let hole_matches = !strict && target.is_undefined();
+    let matches = |value: Value| {
+        if value.is_empty() {
+            return hole_matches;
+        }
+        same_value_zero(value, target, heap)
+    };
+    let range = if REV {
+        0..bound + 1
+    } else {
+        bound..map.length()
+    };
+    let probe = |index: &u32| matches(map.get(index).copied().unwrap_or(Value::EMPTY));
+    let probes = map.len() + 1;
+    let early = if REV {
+        range.clone().rev().take(probes).find(probe)
+    } else {
+        range.clone().take(probes).find(probe)
+    };
+    if let Some(index) = early {
+        return DenseHit::found(index);
+    }
+    if range.len() <= probes {
+        return DenseHit::NOT_FOUND;
+    }
+    let stored = map
+        .iter()
+        .filter(|(index, value)| range.contains(index) && matches(**value))
+        .map(|(index, _)| *index);
+    let hit = if REV { stored.max() } else { stored.min() };
+    hit.map_or(DenseHit::NOT_FOUND, DenseHit::found)
+}
+
+/// Upper bound of the elements that a search of `target` visits, for its fuel charge.
+pub(crate) fn search_visits(vm: &Vm, target: Value) -> u64 {
+    let kind = target
+        .as_object()
+        .and_then(|id| vm.heap.elements_of(id))
+        .and_then(|elements| vm.heap.elements.get(elements));
+    match kind {
+        Some(ElementsKind::Sparse(map)) => 2 * map.len() as u64 + 1,
+        Some(kind) => u64::from(kind.len()),
+        None => 0,
     }
 }
 

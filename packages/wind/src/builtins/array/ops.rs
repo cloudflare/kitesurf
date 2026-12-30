@@ -599,7 +599,8 @@ pub(super) fn index_of(
             let visited = hit
                 .index()
                 .map_or(len, |i| u64::from(i) + 1)
-                .saturating_sub(from);
+                .saturating_sub(from)
+                .min(array_ops::search_visits(vm, this));
             vm.charge_work(visited)?;
             return Ok(hit
                 .index()
@@ -645,7 +646,8 @@ pub(super) fn rindex(
         if !hit.is_bail() {
             let visited = hit
                 .index()
-                .map_or(start_u64 + 1, |i| start_u64 + 1 - u64::from(i));
+                .map_or(start_u64 + 1, |i| start_u64 + 1 - u64::from(i))
+                .min(array_ops::search_visits(vm, this));
             vm.charge_work(visited)?;
             return Ok(hit
                 .index()
@@ -686,7 +688,8 @@ pub(super) fn includes(
             let visited = hit
                 .index()
                 .map_or(len, |i| u64::from(i) + 1)
-                .saturating_sub(from);
+                .saturating_sub(from)
+                .min(array_ops::search_visits(vm, this));
             vm.charge_work(visited)?;
             return Ok(if hit.index().is_some() { TRUE } else { FALSE });
         }
