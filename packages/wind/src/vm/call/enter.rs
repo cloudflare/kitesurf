@@ -5,15 +5,22 @@
 //! Calls that stay in the interpreter loop. Each looks the callee up once and hands the loop
 //! what it found, because a short function costs less than finding its parts again.
 
+use crate::atom::Atom;
 use crate::builtins::function::{FLAG_BOUND, FLAG_BOUND_ARGS};
-use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
+use crate::compiler::bytecode::{ChunkStorage, Entry, IcKind, PicEntry, WIDE_SLOT_BASE};
 use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_INLINE_UPVALS, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 
 use super::super::Vm;
-use super::super::dispatch_cold::Resume;
+use super::super::dispatch_cold::{Resume, active_chunk_body, active_ic};
 use super::super::frame::{CallFrame, FRAME_IS_ASYNC};
+use super::super::ic::{Found, header_word, is_own, own_value, probe_or_search, watch};
+use super::super::prop_policy::{
+    computes_properties, creates_on_first_use, is_global, is_kind_computed_atom,
+};
+use super::super::property::{is_integer_indexed, shape_has_prop};
 use super::super::slot::slot_dispatch;
+use super::cache::{METHOD_MASK, MethodSlotState};
 use super::leave::PackedResume;
 use super::start::{
     Place, Target, closure_parts, find, push, push_bound_args, target_cached, target_cached_parts,
@@ -23,6 +30,14 @@ use super::CallSite;
 pub(crate) enum FastCall {
     Pushed(Resume),
     Other(u32),
+}
+
+/// Result of entering a cached inherited method target or falling back to its slow path.
+/// Distinguishes a pushed frame, a depth-overflow callee, and a cache miss.
+pub(crate) enum ProtoMethodCall {
+    Pushed(Resume),
+    Callee(Value),
+    Miss,
 }
 
 #[inline(always)]
@@ -118,10 +133,381 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
         instr_pc: 0,
         resume_pc,
     };
-    let Some(frame) = push_target::<true>(vm, &target, site) else {
+    let Some(frame) = push_target::<true, METHOD>(vm, &target, receiver, site) else {
         return FastCall::Other(0);
     };
     FastCall::Pushed(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Pushes a cached inherited method target without rechecking CONVERTS_THIS on object receivers.
+/// One frame borrow keeps the depth check and caller PC update in a single load.
+#[inline(always)]
+fn push_proto_method_target(
+    vm: &mut Vm,
+    target: &Target,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> ProtoMethodCall {
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last_mut() else {
+        return ProtoMethodCall::Miss;
+    };
+    if depth >= caller.call_depth(limit) {
+        return ProtoMethodCall::Callee(Value::from_object(target.closure));
+    }
+    let base = caller.reg_base() as usize + usize::from(a) + 1;
+    caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
+    let place = Place {
+        ret_dst: u16::from(a),
+        flags: 0,
+        ..Place::new(base, usize::from(argc))
+    };
+    let frame = push(vm, target, place);
+    ProtoMethodCall::Pushed(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Packed-return variant of inherited method entry for the polymorphic PIC fast path.
+/// Avoids building Resume through memory and skips CONVERTS_THIS on object receivers.
+#[inline(always)]
+fn push_proto_method_target_packed(
+    vm: &mut Vm,
+    target: &Target,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> PackedResume {
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last_mut() else {
+        return PackedResume::NONE;
+    };
+    if depth >= caller.call_depth(limit) {
+        return PackedResume::NONE;
+    }
+    let base = caller.reg_base() as usize + usize::from(a) + 1;
+    caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
+    let place = Place {
+        ret_dst: u16::from(a),
+        flags: 0,
+        ..Place::new(base, usize::from(argc))
+    };
+    let frame = push(vm, target, place);
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Enters a monomorphic inherited JS method by borrowing its cached entry in place.
+/// No 64-byte copy or prototype lookup runs on the hit path.
+#[inline(always)]
+pub(crate) fn push_proto_method_fast(
+    vm: &mut Vm,
+    id: ObjectId,
+    slot: usize,
+    site: u64,
+) -> ProtoMethodCall {
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let ic_index = (site >> 16) as u8;
+    let resume_pc = (site >> 32) as u32;
+    let atom = active_ic(vm, ic_index).atom;
+    let target = vm.call_cache.methods_ref().and_then(|entries| {
+        let cached = &entries[slot & METHOD_MASK];
+        let cells = vm.heap.cells.as_ptr() as *mut u64;
+        let word0 = header_word(cells, id, 0);
+        let atom_epoch =
+            (u64::from(vm.heap.shapes.global_proto_epoch_u32()) << 32) | u64::from(atom.0);
+        if cached.expected_word0 != word0
+            || cached.atom_epoch != atom_epoch
+            || cached.code_epoch != vm.chunks.evictions()
+        {
+            return None;
+        }
+        let (Some(chunk), Some(closure)) = (cached.chunk, cached.closure) else {
+            return None;
+        };
+        Some(Target {
+            chunk,
+            closure,
+            entry: cached.entry,
+            body: cached.body,
+            code: cached.code,
+            upvals: cached.upvals,
+            upvals_len: cached.upvals_len,
+        })
+    });
+    let Some(target) = target else {
+        return match refill_proto_method(vm, id.raw(), slot as u32, site).into_option() {
+            Some(resume) => ProtoMethodCall::Pushed(resume),
+            None => {
+                let callee = vm.call_cache.take_refill_callee();
+                if callee.is_empty() {
+                    ProtoMethodCall::Miss
+                } else {
+                    ProtoMethodCall::Callee(callee)
+                }
+            }
+        };
+    };
+    push_proto_method_target(vm, &target, a, argc, resume_pc)
+}
+
+// Polymorphic inherited method entry scans up to eight PIC shapes with four unrolled slots.
+// Out-of-line body keeps Wasm run_u32 free of loop stack checks and spills.
+slot_dispatch! {
+    pub(crate) fn push_poly_method_fast -> (
+        push_poly_method_fast_slot,
+        push_poly_method_fast_slow,
+        push_poly_method_fast_body
+    )(vm: &mut Vm, id_raw: u32, pic_index: u32, site: u64) -> PackedResume
+}
+
+/// Handles inherited, own, and prototype-constant method PIC entries without prototype walks.
+/// Non-closure callees return none so the caller can dispatch native shortcuts.
+#[inline(always)]
+fn push_poly_method_fast_body(vm: &mut Vm, id_raw: u32, pic_index: u32, site: u64) -> PackedResume {
+    let Some(id) = ObjectId::from_raw(id_raw) else {
+        return PackedResume::NONE;
+    };
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let ic_index = (site >> 16) as u8;
+    let resume_pc = (site >> 32) as u32;
+    let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    let word0 = header_word(cells, id, 0);
+    let shape = word0 as u32;
+    let Some(table) = active_chunk_body(vm).pics.get(pic_index as usize) else {
+        return PackedResume::NONE;
+    };
+    let sa = &table.shape_aux;
+    let (idx, shape_aux) = if sa[0] as u32 == shape {
+        (0usize, sa[0])
+    } else if sa[1] as u32 == shape {
+        (1usize, sa[1])
+    } else if sa[1] == PicEntry::EMPTY_SHAPE_AUX {
+        return PackedResume::NONE;
+    } else if sa[2] as u32 == shape {
+        (2usize, sa[2])
+    } else if sa[2] == PicEntry::EMPTY_SHAPE_AUX {
+        return PackedResume::NONE;
+    } else if sa[3] as u32 == shape {
+        (3usize, sa[3])
+    } else if sa[3] == PicEntry::EMPTY_SHAPE_AUX {
+        return PackedResume::NONE;
+    } else {
+        let mut found = None;
+        let mut i = 4usize;
+        while i < sa.len() {
+            let entry = sa[i];
+            if entry as u32 == shape {
+                found = Some((i, entry));
+                break;
+            }
+            if entry == PicEntry::EMPTY_SHAPE_AUX {
+                break;
+            }
+            i += 1;
+        }
+        let Some(pair) = found else {
+            return PackedResume::NONE;
+        };
+        pair
+    };
+    let aux = (shape_aux >> 32) as u32;
+    let kind = aux & 0xFF;
+    let slot_or_target = table.slot_or_target[idx];
+    if kind == IcKind::ProtoMethod as u32 {
+        let atom = active_ic(vm, ic_index).atom;
+        let atom_epoch =
+            (u64::from(vm.heap.shapes.global_proto_epoch_u32()) << 32) | u64::from(atom.0);
+        let evictions = vm.chunks.evictions();
+        let target = vm.call_cache.methods_ref().and_then(|entries| {
+            let cached = &entries[(slot_or_target as usize) & METHOD_MASK];
+            if cached.expected_word0 == word0
+                && cached.atom_epoch == atom_epoch
+                && cached.code_epoch == evictions
+            {
+                match (cached.chunk, cached.closure) {
+                    (Some(chunk), Some(closure)) => Some(Target {
+                        chunk,
+                        closure,
+                        entry: cached.entry,
+                        body: cached.body,
+                        code: cached.code,
+                        upvals: cached.upvals,
+                        upvals_len: cached.upvals_len,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+        let Some(target) = target else {
+            return refill_proto_method_with_shape::<false>(
+                vm,
+                id,
+                ShapeId(shape),
+                slot_or_target as usize,
+                site,
+            );
+        };
+        return push_proto_method_target_packed(vm, &target, a, argc, resume_pc);
+    }
+    if is_own(aux) {
+        let word3 = header_word(cells, id, 3);
+        let callee = own_value(vm, cells, id, word3, slot_or_target & 0x7FFF);
+        if !callee.is_empty() {
+            return match push_closure_fast::<true>(
+                vm,
+                callee,
+                Value::from_object(id),
+                a,
+                argc,
+                resume_pc,
+            ) {
+                FastCall::Pushed(resume) => PackedResume::some(resume),
+                FastCall::Other(_) => PackedResume::NONE,
+            };
+        }
+    }
+    if kind == IcKind::ProtoConst as u32 {
+        let Some(proto) = ObjectId::from_raw((word0 >> 32) as u32) else {
+            return PackedResume::NONE;
+        };
+        let atom = active_ic(vm, ic_index).atom;
+        let mut callee = Value::EMPTY;
+        if slot_or_target != super::super::ic::NO_HOLDER.0
+            && header_word(cells, proto, 0) as u32 == slot_or_target
+        {
+            let proto_word3 = header_word(cells, proto, 3);
+            callee = own_value(vm, cells, proto, proto_word3, aux >> 8);
+        }
+        if callee.is_empty() {
+            callee = probe_or_search(vm, proto, atom);
+        }
+        if !callee.is_empty() {
+            return match push_closure_fast::<true>(
+                vm,
+                callee,
+                Value::from_object(id),
+                a,
+                argc,
+                resume_pc,
+            ) {
+                FastCall::Pushed(resume) => PackedResume::some(resume),
+                FastCall::Other(_) => PackedResume::NONE,
+            };
+        }
+    }
+    PackedResume::NONE
+}
+
+/// Refills a monomorphic method slot after an epoch miss or GC sweep.
+/// Reuses the active IC shape so the entry can be validated without a property miss.
+#[cold]
+#[inline(never)]
+fn refill_proto_method(vm: &mut Vm, id_raw: u32, slot: u32, site: u64) -> PackedResume {
+    let Some(id) = ObjectId::from_raw(id_raw) else {
+        return PackedResume::NONE;
+    };
+    let ic_index = (site >> 16) as u8;
+    let shape = active_ic(vm, ic_index).shape;
+    refill_proto_method_with_shape::<true>(vm, id, shape, slot as usize, site)
+}
+
+/// Resolves and records a plain resident closure target for one receiver shape and prototype.
+/// Refuses another live prototype for the same shape so demotion happens in the IC instead.
+fn refill_proto_method_with_shape<const MONO: bool>(
+    vm: &mut Vm,
+    id: ObjectId,
+    expected_shape: ShapeId,
+    slot: usize,
+    site: u64,
+) -> PackedResume {
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let ic_index = (site >> 16) as u8;
+    let resume_pc = (site >> 32) as u32;
+    let atom = active_ic(vm, ic_index).atom;
+    let header = vm.heap.header(id);
+    if header.shape != expected_shape
+        || header.shape == ShapeId::DICT
+        || computes_properties(header)
+        || creates_on_first_use(vm, header, atom)
+        || shape_has_prop(vm, header.shape, atom)
+        || atom == Atom::NAME
+        || atom == Atom::PROTOTYPE
+        || (atom == Atom::LENGTH
+            && (header.kind == ObjectKind::Array || is_integer_indexed(vm, id)))
+    {
+        return PackedResume::NONE;
+    }
+    let Some(proto) = header.proto else {
+        return PackedResume::NONE;
+    };
+    let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return PackedResume::NONE;
+    }
+    let state = vm.call_cache.method_slot_state(
+        slot,
+        atom,
+        header.shape,
+        proto,
+        vm.heap.shapes.global_proto_epoch_u32(),
+        code_epoch,
+    );
+    if state == MethodSlotState::OtherLiveProto
+        || is_global(vm, proto)
+        || is_kind_computed_atom(vm, atom)
+    {
+        return PackedResume::NONE;
+    }
+    let Some(Found::Data(value)) = super::super::ic::find(vm, proto, atom) else {
+        return PackedResume::NONE;
+    };
+    let Some(callee_id) = value.as_object() else {
+        return PackedResume::NONE;
+    };
+    let Some((_, callee_chunk, marks)) = closure_parts(vm, callee_id) else {
+        return PackedResume::NONE;
+    };
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return PackedResume::NONE;
+    }
+    let resident = vm.chunks.get(callee_chunk).is_some_and(
+        |entry| matches!(&entry.storage, ChunkStorage::Resident(body) if body.lazy_id().is_none()),
+    );
+    if !resident {
+        return PackedResume::NONE;
+    }
+    let Some(target) = super::find_plain(vm, callee_id) else {
+        return PackedResume::NONE;
+    };
+    watch(vm, proto, None);
+    let proto_epoch = vm.fresh_global_proto_epoch_u32();
+    let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return PackedResume::NONE;
+    }
+    if !vm.call_cache.record_method_at(
+        slot,
+        header.shape,
+        proto,
+        atom,
+        proto_epoch,
+        code_epoch,
+        target,
+    ) {
+        return PackedResume::NONE;
+    }
+    let resumed = push_proto_method_target_packed(vm, &target, a, argc, resume_pc);
+    if MONO && resumed.into_option().is_none() {
+        vm.call_cache
+            .set_refill_callee(Value::from_object(target.closure));
+    }
+    resumed
 }
 
 slot_dispatch! {
@@ -572,22 +958,34 @@ pub(crate) fn push_call(
     }
     let target = target_cached(vm, callee, index, chunk, marks)
         .or_else(|| find(vm, callee, index, chunk, marks, super::start::CALL_WAYS))?;
-    push_target::<false>(vm, &target, site)
+    push_target::<false, false>(vm, &target, Value::UNDEFINED, site)
 }
 
 #[inline(always)]
-fn push_target<const ACTIVE: bool>(
+fn push_target<const ACTIVE: bool, const HAS_THIS: bool>(
     vm: &mut Vm,
     target: &Target,
+    known_this: Value,
     site: CallSite,
 ) -> Option<CallFrame> {
     let base = site.caller_base + usize::from(site.a) + 1;
     if target.entry.has(Entry::CONVERTS_THIS) {
-        let this = vm.regs.get_mut(base)?;
-        if this.is_nullish() {
-            *this = Value::from_object(vm.global_object?);
-        } else if !this.is_object() {
-            return None;
+        if HAS_THIS {
+            if !known_this.is_object() {
+                if known_this.is_nullish() {
+                    let slot = vm.regs.get_mut(base)?;
+                    *slot = Value::from_object(vm.global_object?);
+                } else {
+                    return None;
+                }
+            }
+        } else {
+            let this = vm.regs.get_mut(base)?;
+            if this.is_nullish() {
+                *this = Value::from_object(vm.global_object?);
+            } else if !this.is_object() {
+                return None;
+            }
         }
     }
     if let Some(caller) = vm.frames.last_mut() {
@@ -623,7 +1021,7 @@ pub(super) fn push_known(
     }
     let target = target_cached(vm, callee, index, chunk, marks)
         .or_else(|| find(vm, callee, index, chunk, marks, super::start::CALL_WAYS))?;
-    push_target::<false>(vm, &target, site)
+    push_target::<false, false>(vm, &target, Value::UNDEFINED, site)
 }
 
 #[cfg(test)]

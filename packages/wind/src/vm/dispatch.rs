@@ -64,6 +64,34 @@ struct MethodPush {
     inline_fn_call: bool,
 }
 
+enum MethodOutcome {
+    Push(MethodPush),
+    Direct(Value, u32),
+    Miss,
+}
+
+#[inline(always)]
+fn poly_method_fallback(
+    vm: &mut Vm,
+    ic_index: u8,
+    pic_index: u32,
+    receiver: Value,
+    id: crate::value::ObjectId,
+    argc: u8,
+) -> MethodOutcome {
+    let val = super::ic::view_pic_method_rest(vm, ic_index, pic_index, receiver, id);
+    if val.is_empty() {
+        MethodOutcome::Miss
+    } else {
+        MethodOutcome::Push(MethodPush {
+            callee: val,
+            call_argc: argc,
+            saved_this: Value::UNDEFINED,
+            inline_fn_call: false,
+        })
+    }
+}
+
 #[inline(always)]
 fn try_push_fn_call(vm: &mut Vm, pin: &Pin, a: u8, argc: u8, next: u32) -> Option<Resume> {
     let caller_base = ((pin.regs as usize).wrapping_sub(vm.regs.as_ptr() as usize) >> 3) as u32;
@@ -706,22 +734,20 @@ impl Vm {
                     let c = op.c();
                     let receiver = pin.reg(usize::from(a) + 1);
                     let slot_aux = pin.ic_at(self, c).slot_aux;
-                    let view = pin.raw(self);
                     let next = pin.index(pc);
-                    let pending = match fast_method_get(self, view, c, slot_aux, receiver) {
+                    let outcome = match fast_method_get(self, c, slot_aux, receiver) {
                         MethodHit::Direct(direct_callee, direct_sc) => {
                             if let Some(value) = leaf_direct(self, &pin, a, argc, direct_sc) {
                                 pin.set_reg(usize::from(a), value);
                                 continue;
                             }
                             if direct_sc != super::call::SHORTCUT_FN_CALL {
-                                Err((direct_callee, direct_sc))
-                            } else if direct_callee.is_empty() && argc <= 2 {
+                                MethodOutcome::Direct(direct_callee, direct_sc)
+                            } else if argc <= 2 {
                                 let idx = usize::from(a);
-                                let recv = pin.reg(idx + 1);
                                 let saved_this = shift_fn_call_inline(&mut pin, idx, argc);
-                                Ok(MethodPush {
-                                    callee: recv,
+                                MethodOutcome::Push(MethodPush {
+                                    callee: receiver,
                                     call_argc: argc.saturating_sub(1),
                                     saved_this,
                                     inline_fn_call: true,
@@ -732,16 +758,80 @@ impl Vm {
                                 pc = resume.pc;
                                 continue;
                             } else {
-                                Err((direct_callee, direct_sc))
+                                MethodOutcome::Direct(direct_callee, direct_sc)
                             }
                         }
-                        MethodHit::Callee(method_callee) => Ok(MethodPush {
+                        MethodHit::ProtoMethod(id) => {
+                            let site = u64::from(a)
+                                | (u64::from(argc) << 8)
+                                | (u64::from(c) << 16)
+                                | (u64::from(next) << 32);
+                            match super::call::push_proto_method_fast(
+                                self,
+                                id,
+                                (slot_aux >> 32) as usize,
+                                site,
+                            ) {
+                                super::call::ProtoMethodCall::Pushed(resume) => {
+                                    pin = resume.pin;
+                                    pc = resume.pc;
+                                    continue;
+                                }
+                                super::call::ProtoMethodCall::Callee(callee) => {
+                                    MethodOutcome::Direct(callee, 0u32)
+                                }
+                                super::call::ProtoMethodCall::Miss => MethodOutcome::Miss,
+                            }
+                        }
+                        MethodHit::PolyMethod(id) => {
+                            let site = u64::from(a)
+                                | (u64::from(argc) << 8)
+                                | (u64::from(c) << 16)
+                                | (u64::from(next) << 32);
+                            match super::call::push_poly_method_fast(
+                                self,
+                                id.raw(),
+                                (slot_aux >> 32) as u32,
+                                site,
+                            )
+                            .into_option()
+                            {
+                                Some(resume) => {
+                                    pin = resume.pin;
+                                    pc = resume.pc;
+                                    continue;
+                                }
+                                None => poly_method_fallback(
+                                    self,
+                                    c,
+                                    (slot_aux >> 32) as u32,
+                                    receiver,
+                                    id,
+                                    argc,
+                                ),
+                            }
+                        }
+                        MethodHit::Callee(method_callee) => MethodOutcome::Push(MethodPush {
                             callee: method_callee,
                             call_argc: argc,
                             saved_this: Value::UNDEFINED,
                             inline_fn_call: false,
                         }),
-                        MethodHit::Miss => {
+                        MethodHit::Miss => MethodOutcome::Miss,
+                    };
+                    let (callee, shortcut) = match outcome {
+                        MethodOutcome::Push(call) => {
+                            match push_method_or_fn_call(self, &mut pin, a, argc, next, call) {
+                                Ok(resume) => {
+                                    pin = resume.pin;
+                                    pc = resume.pc;
+                                    continue;
+                                }
+                                Err(pair) => pair,
+                            }
+                        }
+                        MethodOutcome::Direct(callee, shortcut) => (callee, shortcut),
+                        MethodOutcome::Miss => {
                             if let Some(callee) = super::call::enter_prop_get_fast(
                                 self,
                                 c,
@@ -771,19 +861,6 @@ impl Vm {
                             );
                             continue;
                         }
-                    };
-                    let (callee, shortcut) = match pending {
-                        Ok(call) => {
-                            match push_method_or_fn_call(self, &mut pin, a, argc, next, call) {
-                                Ok(resume) => {
-                                    pin = resume.pin;
-                                    pc = resume.pc;
-                                    continue;
-                                }
-                                Err(pair) => pair,
-                            }
-                        }
-                        Err(pair) => pair,
                     };
                     finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }

@@ -69,6 +69,7 @@ pub(crate) fn verify_pic_table(table: &PicTable) -> Result<(), &'static str> {
     const TYPED_LENGTH: u8 = IcKind::TypedLength as u8;
     const TRANSITION_OVERFLOW: u8 = IcKind::TransitionOverflow as u8;
     const OWN_ACCESSOR: u8 = IcKind::OwnAccessor as u8;
+    const PROTO_METHOD: u8 = IcKind::ProtoMethod as u8;
     const OVERFLOW_BIT: u32 = 1 << 31;
 
     let mut empty = false;
@@ -98,6 +99,7 @@ pub(crate) fn verify_pic_table(table: &PicTable) -> Result<(), &'static str> {
             ACCESSOR => meta <= 1,
             TYPED_LENGTH => meta <= 2 && slot_or_target == 0,
             OWN_ACCESSOR => meta <= 1 && slot_or_target <= u32::from(u16::MAX),
+            PROTO_METHOD => meta == 0 && slot_or_target < crate::vm::METHOD_LEN as u32,
             _ => false,
         };
         if !valid {

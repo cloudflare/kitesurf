@@ -4,11 +4,68 @@
 
 use alloc::boxed::Box;
 
+use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkArena, Entry};
-use crate::value::ChunkId;
+use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+
+use super::start::Target;
 
 const LEN: usize = 1024;
 const MASK: usize = LEN - 1;
+
+/// Side table sizes for inherited method targets: 512 aligned entries and an 8-way probe.
+/// Aligned entries keep each target's epoch and code pointers within one cache line.
+pub(crate) const METHOD_LEN: usize = 512;
+pub(crate) const METHOD_MASK: usize = METHOD_LEN - 1;
+const METHOD_PROBE: usize = 8;
+
+/// Cached inherited JS method target guarded by receiver shape, prototype epoch, and eviction.
+/// The 64-byte aligned layout keeps validation fields in one line for monomorphic probes.
+#[cfg_attr(not(target_arch = "wasm32"), repr(C, align(64)))]
+#[cfg_attr(target_arch = "wasm32", repr(C))]
+#[derive(Clone, Copy)]
+pub(crate) struct MethodEntry {
+    pub(crate) expected_word0: u64,
+    pub(crate) atom_epoch: u64,
+    pub(crate) entry: Entry,
+    pub(crate) body: usize,
+    pub(crate) code: usize,
+    pub(crate) upvals: usize,
+    pub(crate) upvals_len: u32,
+    pub(crate) code_epoch: u32,
+    pub(crate) chunk: Option<ChunkId>,
+    pub(crate) closure: Option<ObjectId>,
+    #[cfg(target_pointer_width = "32")]
+    _pad: [u32; 3],
+}
+
+impl MethodEntry {
+    const EMPTY: Self = Self {
+        expected_word0: u64::MAX,
+        atom_epoch: u64::MAX,
+        entry: Entry::from_raw(0),
+        body: 0,
+        code: 0,
+        upvals: 0,
+        upvals_len: 0,
+        code_epoch: u32::MAX,
+        chunk: None,
+        closure: None,
+        #[cfg(target_pointer_width = "32")]
+        _pad: [0; 3],
+    };
+}
+
+const _: () = assert!(core::mem::size_of::<MethodEntry>() == 64);
+
+/// Result of comparing a cached method slot with the receiver's current shape and prototype.
+/// Distinguishes live matches, another live prototype for one shape, and stale entries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MethodSlotState {
+    SameLive,
+    OtherLiveProto,
+    StaleOrEvicted,
+}
 
 pub(crate) use crate::platform::PairPtr;
 
@@ -45,6 +102,8 @@ impl CallEntry {
 pub(crate) struct CallCache {
     code_epoch: u32,
     entries: Option<Box<[CallEntry; LEN]>>,
+    methods: Option<Box<[MethodEntry; METHOD_LEN]>>,
+    refill_callee: Value,
 }
 
 impl CallCache {
@@ -52,6 +111,8 @@ impl CallCache {
         Self {
             code_epoch: 0,
             entries: Some(Box::new([CallEntry::EMPTY; LEN])),
+            methods: None,
+            refill_callee: Value::EMPTY,
         }
     }
 
@@ -62,6 +123,8 @@ impl CallCache {
         Self {
             code_epoch: 0,
             entries: None,
+            methods: None,
+            refill_callee: Value::EMPTY,
         }
     }
 
@@ -74,6 +137,176 @@ impl CallCache {
             entries.fill(CallEntry::EMPTY);
         }
         self.code_epoch = 0;
+        self.refill_callee = Value::EMPTY;
+        self.clear_methods();
+    }
+
+    /// Clears every cached method target after epoch reset or code eviction.
+    /// Keeps the backing table allocated so later calls refill without reallocating.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_methods(&mut self) {
+        if let Some(methods) = self.methods.as_deref_mut() {
+            methods.fill(MethodEntry::EMPTY);
+        }
+    }
+
+    /// Returns the lazy method-target table without allocating it on first access.
+    /// Callers borrow entries directly to avoid copying 64-byte entries on hot paths.
+    #[inline(always)]
+    pub(crate) fn methods_ref(&self) -> Option<&[MethodEntry; METHOD_LEN]> {
+        self.methods.as_deref()
+    }
+
+    /// Saves a refilled method callee when a depth safe point defers frame entry.
+    /// Keeps `refill_proto_method` returning `PackedResume` with zero Wasm stack spills.
+    #[inline(always)]
+    pub(crate) fn set_refill_callee(&mut self, callee: Value) {
+        self.refill_callee = callee;
+    }
+
+    /// Takes any deferred callee recorded by a monomorphic refill safe point.
+    /// Always resets the slot to `Value::EMPTY` so later misses never read stale state.
+    #[inline(always)]
+    pub(crate) fn take_refill_callee(&mut self) -> Value {
+        core::mem::replace(&mut self.refill_callee, Value::EMPTY)
+    }
+
+    /// Classifies a cached method slot against the live shape and prototype epochs.
+    /// Outlined because multi-prototype demotion only runs on cold refills.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn method_slot_state(
+        &self,
+        slot: usize,
+        atom: Atom,
+        shape: ShapeId,
+        proto: ObjectId,
+        proto_epoch: u32,
+        code_epoch: u32,
+    ) -> MethodSlotState {
+        let Some(entries) = self.methods.as_deref() else {
+            return MethodSlotState::StaleOrEvicted;
+        };
+        let cached = &entries[slot & METHOD_MASK];
+        let expected_word0 = u64::from(shape.0) | (u64::from(proto.raw()) << 32);
+        let atom_epoch = (u64::from(proto_epoch) << 32) | u64::from(atom.0);
+        if cached.atom_epoch == atom_epoch && cached.code_epoch == code_epoch {
+            if cached.expected_word0 == expected_word0 {
+                MethodSlotState::SameLive
+            } else if cached.expected_word0 as u32 == shape.0 {
+                MethodSlotState::OtherLiveProto
+            } else {
+                MethodSlotState::StaleOrEvicted
+            }
+        } else {
+            MethodSlotState::StaleOrEvicted
+        }
+    }
+
+    /// Overwrites a specific method slot only when it is empty, the same key, or stale.
+    /// Returns false when another live prototype owns the slot, preventing ping-pong.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_method_at(
+        &mut self,
+        slot: usize,
+        shape: ShapeId,
+        proto: ObjectId,
+        atom: Atom,
+        proto_epoch: u32,
+        code_epoch: u32,
+        target: Target,
+    ) -> bool {
+        let expected_word0 = u64::from(shape.0) | (u64::from(proto.raw()) << 32);
+        let atom_epoch = (u64::from(proto_epoch) << 32) | u64::from(atom.0);
+        let entries = self
+            .methods
+            .get_or_insert_with(|| Box::new([MethodEntry::EMPTY; METHOD_LEN]));
+        let entry = &mut entries[slot & METHOD_MASK];
+        let same = entry.expected_word0 == expected_word0 && entry.atom_epoch as u32 == atom.0;
+        let stale =
+            (entry.atom_epoch >> 32) != u64::from(proto_epoch) || entry.code_epoch != code_epoch;
+        if entry.expected_word0 != u64::MAX && !same && !stale {
+            return false;
+        }
+        *entry = MethodEntry {
+            expected_word0,
+            atom_epoch,
+            entry: target.entry,
+            body: target.body,
+            code: target.code,
+            upvals: target.upvals,
+            upvals_len: target.upvals_len,
+            code_epoch,
+            chunk: Some(target.chunk),
+            closure: Some(target.closure),
+            #[cfg(target_pointer_width = "32")]
+            _pad: [0; 3],
+        };
+        true
+    }
+
+    /// Probes the hashed method table for a matching or reusable slot and records the target.
+    /// Outlined so the monomorphic call fast path keeps its code small and spill-free.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_method(
+        &mut self,
+        shape: ShapeId,
+        proto: ObjectId,
+        atom: Atom,
+        proto_epoch: u32,
+        code_epoch: u32,
+        target: Target,
+    ) -> u32 {
+        let mixed = shape.0.wrapping_mul(0x9E37_79B1)
+            ^ proto.raw().wrapping_mul(0x85EB_CA6B)
+            ^ atom.0.wrapping_mul(0xC2B2_AE35);
+        let base = ((mixed ^ (mixed >> 16)) as usize) & METHOD_MASK;
+        let expected_word0 = u64::from(shape.0) | (u64::from(proto.raw()) << 32);
+        let atom_epoch = (u64::from(proto_epoch) << 32) | u64::from(atom.0);
+        let entries = self
+            .methods
+            .get_or_insert_with(|| Box::new([MethodEntry::EMPTY; METHOD_LEN]));
+        let mut chosen = base;
+        let mut fallback = None;
+        let mut found = false;
+        for probe in 0..METHOD_PROBE {
+            let slot = (base + probe) & METHOD_MASK;
+            let entry = &entries[slot];
+            if entry.expected_word0 == expected_word0 && entry.atom_epoch as u32 == atom.0 {
+                chosen = slot;
+                found = true;
+                break;
+            }
+            if fallback.is_none()
+                && (entry.expected_word0 == u64::MAX
+                    || (entry.atom_epoch >> 32) != u64::from(proto_epoch)
+                    || entry.code_epoch != code_epoch)
+            {
+                fallback = Some(slot);
+            }
+        }
+        if !found && let Some(slot) = fallback {
+            chosen = slot;
+        }
+        entries[chosen] = MethodEntry {
+            expected_word0,
+            atom_epoch,
+            entry: target.entry,
+            body: target.body,
+            code: target.code,
+            upvals: target.upvals,
+            upvals_len: target.upvals_len,
+            code_epoch,
+            chunk: Some(target.chunk),
+            closure: Some(target.closure),
+            #[cfg(target_pointer_width = "32")]
+            _pad: [0; 3],
+        };
+        chosen as u32
     }
 }
 
