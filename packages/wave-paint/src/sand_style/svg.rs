@@ -11,7 +11,7 @@ use sand::properties::ext::ExtValue;
 use sand::properties::PropertyId;
 use sand::values::color::ColorSpace;
 use wave_dom::element::{ElementData, NamespaceId};
-use wave_dom::{Document, NodeId};
+use wave_dom::Document;
 
 /// The kind of an SVG `fill` or `stroke` value, read from Sand's `ExtValue`.
 #[derive(Clone, Debug)]
@@ -254,7 +254,6 @@ fn computed_font_size(pool: &StylePool, style: StyleId) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub fn collect_stamps(
     doc: &Document,
-    node: NodeId,
     element: &ElementData,
     nesting: usize,
     pool: &StylePool,
