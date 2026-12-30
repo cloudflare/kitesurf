@@ -108,13 +108,26 @@ pub fn changed_media_selectors(
     limits: &StyleLimits,
 ) -> Option<Vec<String>> {
     let sheet = parse_stylesheet(css, limits);
+    changed_media_selectors_in(&sheet.rules, css, old, new, sheet_old, sheet_new, limits)
+}
+
+/// The selectors of the rules that a media change flips, from a sheet already parsed.
+pub fn changed_media_selectors_in(
+    rules: &[Rule],
+    css: &str,
+    old: &dyn MediaEnv,
+    new: &dyn MediaEnv,
+    sheet_old: bool,
+    sheet_new: bool,
+    limits: &StyleLimits,
+) -> Option<Vec<String>> {
     let mut changed = Changed {
         old,
         new,
         limits,
         out: Vec::new(),
     };
-    changed.rules(&sheet.rules, css, sheet_old, sheet_new)?;
+    changed.rules(rules, css, sheet_old, sheet_new)?;
     Some(changed.out)
 }
 

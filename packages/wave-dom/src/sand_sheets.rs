@@ -6,12 +6,14 @@
 //! node, tree, order key, media text and disabled flag. A sheet that is disabled or whose media
 //! does not match holds no slot, so its text stays in one place for a later reparse.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use sand::cascade::rule_index::{Origin, RuleIndex, UrlResolver};
-use sand::conditional::eval_media_query_list;
+use sand::conditional::{changed_media_selectors_in, eval_media_query_list};
 use sand::dom::MediaEnv;
 use sand::limits::StyleLimits;
+use sand::syntax::{parse_stylesheet, Rule};
 use sand::NodeId as SandNodeId;
 
 use crate::NodeId;
@@ -49,6 +51,7 @@ struct SheetEntry {
     media: Option<String>,
     disabled: bool,
     css: Arc<str>,
+    media_rules: OnceCell<Vec<Rule>>,
     base: Option<Url>,
     slot: Option<u16>,
     kept_rules: usize,
@@ -173,6 +176,7 @@ impl SandSheets {
             media: spec.media.map(str::to_owned),
             disabled: spec.disabled,
             css: spec.css,
+            media_rules: OnceCell::new(),
             base: spec.base.cloned(),
             slot: None,
             kept_rules: 0,
@@ -189,6 +193,7 @@ impl SandSheets {
         };
         let joined: Arc<str> = Arc::from(format!("{}{css}", self.entries[idx].css));
         self.entries[idx].css = joined;
+        self.entries[idx].media_rules = OnceCell::new();
         let Some(slot) = self.entries[idx].slot else {
             return true;
         };
@@ -204,6 +209,7 @@ impl SandSheets {
             return false;
         };
         self.deactivate(idx);
+        self.entries[idx].media_rules = OnceCell::new();
         self.entries[idx].css = css;
         self.activate(idx, env);
         self.note_change();
@@ -219,6 +225,7 @@ impl SandSheets {
             return true;
         }
         self.entries[idx].media = text;
+        self.entries[idx].media_rules = OnceCell::new();
         self.sync_slot(idx, env);
         true
     }
@@ -290,6 +297,34 @@ impl SandSheets {
         entries.into_iter().map(|entry| entry.css.as_ref())
     }
 
+    /// The selectors of the rules that a media change flips, or `None` if it needs a full restyle.
+    pub fn changed_media_selectors(
+        &self,
+        old: &dyn MediaEnv,
+        new: &dyn MediaEnv,
+    ) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if entry.disabled || entry.tree != SheetTree::Document {
+                continue;
+            }
+            let (was, is) = match entry.media.as_deref() {
+                Some(text) => (
+                    eval_media_query_list(text, &old, &self.limits),
+                    eval_media_query_list(text, &new, &self.limits),
+                ),
+                None => (true, true),
+            };
+            let rules = entry
+                .media_rules
+                .get_or_init(|| parse_media_rules(&entry.css, &self.limits, entry.media.is_some()));
+            let flipped =
+                changed_media_selectors_in(rules, &entry.css, old, new, was, is, &self.limits)?;
+            out.extend(flipped);
+        }
+        Some(out)
+    }
+
     /// Re-evaluate media for a new viewport; reports whether any sheet's result changed.
     pub fn viewport_changed(&mut self, env: &dyn MediaEnv) -> bool {
         let mut flipped = false;
@@ -333,7 +368,6 @@ impl SandSheets {
     fn index_of(&self, key: SheetKey) -> Option<usize> {
         self.entries.iter().position(|entry| entry.key == key.0)
     }
-
     fn media_matches(&self, idx: usize, env: &dyn MediaEnv) -> bool {
         let entry = &self.entries[idx];
         !entry.disabled
@@ -438,6 +472,58 @@ impl SandSheets {
         }
         self.next_order = (self.entries.len() as u64 + 1) * ORDER_STEP;
     }
+}
+
+/// Parses a sheet's rules once for media flips; a flip never parses it again.
+fn parse_media_rules(css: &str, limits: &StyleLimits, keep_all: bool) -> Vec<Rule> {
+    #[cfg(test)]
+    SHEET_PARSES.with(|count| count.set(count.get() + 1));
+    let rules = parse_stylesheet(css, limits).rules;
+    if keep_all {
+        return rules;
+    }
+    keep_media_rules(rules, css, false)
+}
+
+/// Keeps the rules under `@media` with the at rules around them.
+fn keep_media_rules(rules: Vec<Rule>, src: &str, inside: bool) -> Vec<Rule> {
+    let mut out = Vec::new();
+    for mut rule in rules {
+        match &mut rule {
+            Rule::Style(style) => {
+                let nested = std::mem::take(&mut style.nested_rules);
+                style.nested_rules = keep_media_rules(nested, src, inside);
+                if inside || !style.nested_rules.is_empty() {
+                    out.push(rule);
+                }
+            }
+            Rule::At(at) => {
+                let name = at.name_span.slice(src).trim().trim_start_matches('@');
+                let is_media = name.eq_ignore_ascii_case("media");
+                let nested = std::mem::take(&mut at.nested_rules);
+                at.nested_rules = keep_media_rules(nested, src, inside || is_media);
+                if inside || is_media || !at.nested_rules.is_empty() {
+                    out.push(rule);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHEET_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn sheet_parse_count() -> usize {
+    SHEET_PARSES.with(|count| count.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_sheet_parse_count() {
+    SHEET_PARSES.with(|count| count.set(0));
 }
 
 pub(crate) mod rule_change;

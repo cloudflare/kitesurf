@@ -97,7 +97,6 @@ impl SandStyles {
             ..Self::empty()
         }
     }
-
     /// The driver's view of the pool and stored styles.
     pub fn document_styles(&self) -> &DocumentStyles {
         &self.styles
