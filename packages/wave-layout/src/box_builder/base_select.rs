@@ -151,7 +151,7 @@ impl Builder<'_> {
         };
         let mut icon = {
             let styles = self.doc.styles();
-            crate::sand_style::box_style(&styles.pool, probed.style)
+            crate::sand_style::box_style(&styles.pool, probed.style, None)
         };
         if icon.display == DisplayMode::None || icon.content_none() {
             return;

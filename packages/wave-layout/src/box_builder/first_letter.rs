@@ -185,7 +185,7 @@ impl Builder<'_> {
         let style = {
             let sand_style = source.sand_style_id(self.doc)?;
             let styles = self.doc.styles();
-            crate::sand_style::box_style(&styles.pool, sand_style)
+            crate::sand_style::box_style(&styles.pool, sand_style, None)
         };
         let kind = if style.float == FloatSide::None {
             BoxKind::Inline
