@@ -779,7 +779,7 @@ fn verify_rejects_malformed_pic_entries() {
     let reject = |table: PicTable| check(table, false);
     let accept = |table: PicTable| check(table, true);
 
-    for raw in [19u32, 255] {
+    for raw in [20u32, 255] {
         reject(table_with(raw, 0, 0));
     }
     for kind in [
@@ -790,6 +790,7 @@ fn verify_rejects_malformed_pic_entries() {
         IcKind::NumberMember,
         IcKind::ProtoShortcut,
         IcKind::OwnShortcut,
+        IcKind::ProtoMethod,
     ] {
         reject(table_with(kind as u32, 0, 0));
     }

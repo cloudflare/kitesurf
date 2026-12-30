@@ -5,8 +5,9 @@
 //! Calls that stay in the interpreter loop. Each looks the callee up once and hands the loop
 //! what it found, because a short function costs less than finding its parts again.
 
+use crate::atom::Atom;
 use crate::builtins::function::{FLAG_BOUND, FLAG_BOUND_ARGS};
-use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
+use crate::compiler::bytecode::{ChunkStorage, Entry, WIDE_SLOT_BASE};
 use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_INLINE_UPVALS, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 
@@ -122,6 +123,160 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
         return FastCall::Other(0);
     };
     FastCall::Pushed(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Enters a monomorphic inherited JS method directly from `CallCache::methods`.
+/// Skips prototype slot reads, closure header loads, and chunk call-cache lookups.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_proto_method_fast(
+    vm: &mut Vm,
+    receiver: Value,
+    ic_index: u8,
+    atom: Atom,
+    slot: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<Resume> {
+    let id = receiver.as_object()?;
+    let target = {
+        let Some(entries) = vm.call_cache.methods_ref() else {
+            return refill_proto_method(vm, id, ic_index, atom, slot, a, argc, resume_pc);
+        };
+        let cached = &entries[slot & super::cache::METHOD_MASK];
+        let cells = vm.heap.cells.as_ptr() as *mut u64;
+        let word0 = super::super::ic::header_word(cells, id, 0);
+        let atom_epoch =
+            (u64::from(vm.heap.shapes.global_proto_epoch_u32()) << 32) | u64::from(atom.0);
+        if cached.expected_word0 != word0
+            || cached.atom_epoch != atom_epoch
+            || cached.code_epoch != vm.chunks.evictions()
+        {
+            return refill_proto_method(vm, id, ic_index, atom, slot, a, argc, resume_pc);
+        }
+        Target {
+            chunk: cached.chunk?,
+            closure: cached.closure?,
+            entry: cached.entry,
+            body: cached.body,
+            code: cached.code,
+            upvals: cached.upvals,
+            upvals_len: cached.upvals_len,
+        }
+    };
+    push_proto_method_target(vm, &target, a, argc, resume_pc)
+}
+
+#[inline(always)]
+fn push_proto_method_target(
+    vm: &mut Vm,
+    target: &Target,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<Resume> {
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let caller = vm.frames.last_mut()?;
+    if depth >= caller.call_depth(limit) {
+        return None;
+    }
+    let caller_base = caller.reg_base() as usize;
+    let base = caller_base + usize::from(a) + 1;
+    let len = super::super::slot::active_upvals_len();
+    caller.set_pc_with_upvals_len(resume_pc, len);
+    let place = Place {
+        ret_dst: u16::from(a),
+        flags: 0,
+        ..Place::new(base, usize::from(argc))
+    };
+    let frame = push(vm, target, place);
+    Some(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Refills a `ProtoMethod` slot in place after GC or prototype writes without counting an
+/// IC miss, returning `None` when the shape, prototype, or target kind changed.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn refill_proto_method(
+    vm: &mut Vm,
+    id: ObjectId,
+    ic_index: u8,
+    atom: Atom,
+    slot: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<Resume> {
+    let ic_shape = super::super::dispatch_cold::active_ic(vm, ic_index).shape;
+    let header = vm.heap.header(id);
+    if header.shape != ic_shape
+        || header.shape == ShapeId::DICT
+        || super::super::prop_policy::computes_properties(header)
+        || super::super::prop_policy::creates_on_first_use(vm, header, atom)
+        || super::super::property::shape_has_prop(vm, header.shape, atom)
+        || atom == Atom::NAME
+        || atom == Atom::PROTOTYPE
+        || (atom == Atom::LENGTH
+            && (header.kind == ObjectKind::Array
+                || super::super::property::is_integer_indexed(vm, id)))
+    {
+        return None;
+    }
+    let proto = header.proto?;
+    let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return None;
+    }
+    if vm.call_cache.method_slot_state(
+        slot,
+        atom,
+        header.shape,
+        proto,
+        vm.heap.shapes.global_proto_epoch_u32(),
+        code_epoch,
+    ) == super::cache::MethodSlotState::OtherLiveProto
+    {
+        return None;
+    }
+    if super::super::prop_policy::is_global(vm, proto)
+        || super::super::prop_policy::is_kind_computed_atom(vm, atom)
+    {
+        return None;
+    }
+    let super::super::ic::Found::Data(value) = super::super::ic::find(vm, proto, atom)? else {
+        return None;
+    };
+    let callee_id = value.as_object()?;
+    let (_, callee_chunk, marks) = closure_parts(vm, callee_id)?;
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return None;
+    }
+    match vm.chunks.get(callee_chunk).map(|chunk| &chunk.storage) {
+        Some(ChunkStorage::Resident(body)) if body.lazy_id().is_none() => {}
+        _ => return None,
+    }
+    let target = super::start::find_plain(vm, callee_id)?;
+    super::super::ic::watch(vm, proto, None);
+    let proto_epoch = vm.fresh_global_proto_epoch_u32();
+    let code_epoch = vm.chunks.evictions();
+    if code_epoch == u32::MAX {
+        return None;
+    }
+    if !vm.call_cache.record_method_at(
+        slot,
+        header.shape,
+        proto,
+        atom,
+        proto_epoch,
+        code_epoch,
+        target,
+    ) {
+        return None;
+    }
+    push_proto_method_target(vm, &target, a, argc, resume_pc)
 }
 
 slot_dispatch! {
