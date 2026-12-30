@@ -30,7 +30,7 @@ pub use text_rects::RunText;
 pub(crate) use transforms::{
     fragment_to_viewport, lines_to_viewport, mat_apply, mat_invert, mat_mul, mat_translate, origin,
     own_line_scroll, raw_fragment_to_viewport, transform_about, transform_local_rect,
-    viewport_to_local, Mat, IDENTITY,
+    viewport_pixel_to_local, viewport_to_local, Mat, IDENTITY,
 };
 use sticky::is_sticky;
 use transforms::{fragment_to_viewport_for_rect, transform_client_rect, RectTransform};
@@ -613,11 +613,6 @@ pub(crate) fn point_in_clipping_ancestors(
             fixed_skip = false;
         }
         if ancestor.clips_overflow() && !fixed_skip {
-            let Some((lx, ly)) =
-                viewport_to_local(tree, id, Some(scroll), hit_point.x, hit_point.y)
-            else {
-                return false;
-            };
             let border = ancestor.border(tree);
             let local_padding = PhysicalRect {
                 x: border.left,
@@ -625,7 +620,8 @@ pub(crate) fn point_in_clipping_ancestors(
                 width: (ancestor.border_rect.width - border.left - border.right).max(0.0),
                 height: (ancestor.border_rect.height - border.top - border.bottom).max(0.0),
             };
-            if !rect_contains(local_padding, point(lx, ly)) {
+            let pixel = viewport_pixel_to_local(tree, id, Some(scroll), hit_point.x, hit_point.y);
+            if !pixel.is_some_and(|pixel| rects_overlap(local_padding, pixel)) {
                 return false;
             }
         }
@@ -641,6 +637,9 @@ pub(crate) fn rect_contains(rect: PhysicalRect, point: PhysicalPoint) -> bool {
     let inside_x = point.x >= rect.x && point.x < rect.x + rect.width;
     let inside_y = point.y >= rect.y && point.y < rect.y + rect.height;
     inside_x && inside_y
+}
+pub(crate) fn rects_overlap(a: PhysicalRect, b: PhysicalRect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 pub(crate) use crate::fc::rect;
 pub(crate) fn point(x: f32, y: f32) -> PhysicalPoint {

@@ -322,15 +322,9 @@ pub(super) fn fragment_to_viewport_for_rect(
     }
 }
 
-/// Maps a viewport point into a fragment's local space, inverting the projection bounding rects use.
-pub(crate) fn viewport_to_local(
-    tree: &FragmentTree,
-    frag_id: FragmentId,
-    scroll: Option<&ScrollState>,
-    x: f32,
-    y: f32,
-) -> Option<(f32, f32)> {
-    let (lx, ly) = match fragment_to_viewport_for_rect(tree, frag_id, scroll)? {
+/// Applies the inverse of `transform` to a viewport point.
+fn map_local(transform: RectTransform, x: f32, y: f32) -> Option<(f32, f32)> {
+    let (lx, ly) = match transform {
         RectTransform::Affine(matrix) => {
             let inv = mat_invert(matrix)?;
             mat_apply(inv, x, y)
@@ -347,6 +341,41 @@ pub(crate) fn viewport_to_local(
         }
     };
     (lx.is_finite() && ly.is_finite()).then_some((lx, ly))
+}
+
+/// Maps a viewport point into a fragment's local space, inverting the projection bounding rects use.
+pub(crate) fn viewport_to_local(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+    x: f32,
+    y: f32,
+) -> Option<(f32, f32)> {
+    let transform = fragment_to_viewport_for_rect(tree, frag_id, scroll)?;
+    map_local(transform, x, y)
+}
+
+/// Local bounding box of the 1x1 viewport pixel Chrome hit-tests at `(x, y)`.
+pub(crate) fn viewport_pixel_to_local(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+    x: f32,
+    y: f32,
+) -> Option<PhysicalRect> {
+    let transform = fragment_to_viewport_for_rect(tree, frag_id, scroll)?;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (px, py) in [(x, y), (x + 1.0, y), (x + 1.0, y + 1.0), (x, y + 1.0)] {
+        let (lx, ly) = map_local(transform, px, py)?;
+        min_x = min_x.min(lx);
+        min_y = min_y.min(ly);
+        max_x = max_x.max(lx);
+        max_y = max_y.max(ly);
+    }
+    Some(rect(min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
 fn homography_inverse(m: &[f32; 16]) -> Option<[f64; 9]> {

@@ -449,6 +449,51 @@ fn perspective_transform_maps_hit_points_like_chrome() {
 }
 
 #[test]
+fn hit_points_test_a_whole_viewport_pixel() {
+    let untransformed = "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+        <div id='c' style='position:absolute;left:10.4px;top:20.6px;width:100px;height:100px'></div></body></html>";
+    let scaled = "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+        <div id='c' style='position:absolute;left:100px;top:100px;width:100px;height:100px;\
+        transform-origin:0 0;transform:scale(2)'></div></body></html>";
+    let cases = [
+        (
+            untransformed,
+            [
+                (9.5, 60.0, true),
+                (110.3, 60.0, true),
+                (50.0, 19.7, true),
+                (50.0, 120.5, true),
+                (9.0, 60.0, false),
+                (110.4, 60.0, false),
+                (50.0, 19.6, false),
+                (50.0, 120.6, false),
+            ],
+        ),
+        (
+            scaled,
+            [
+                (99.5, 150.0, true),
+                (299.5, 150.0, true),
+                (150.0, 99.5, true),
+                (150.0, 299.5, true),
+                (99.0, 150.0, false),
+                (300.0, 150.0, false),
+                (150.0, 99.0, false),
+                (150.0, 300.0, false),
+            ],
+        ),
+    ];
+    for (html, points) in cases {
+        let (doc, engine) = layout_html(html);
+        let c = query_node(&doc, "c");
+        for (x, y, expected) in points {
+            let hit = engine.hit_test(point(x, y)).and_then(|h| h.node_id) == Some(c);
+            assert_eq!(hit, expected, "({x},{y}) hit");
+        }
+    }
+}
+
+#[test]
 fn rotate_y_without_perspective_flattens_hit_points() {
     let html = "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
         <div id='p' style='position:absolute;left:0;top:0;width:400px;height:200px'>\
