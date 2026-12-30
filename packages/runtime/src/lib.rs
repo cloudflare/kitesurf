@@ -725,6 +725,8 @@ impl WaveWindEngine {
             s.dispatched_image_loads = Default::default();
             s.pending_style_hrefs = Vec::new();
             s.handled_style_nodes = Default::default();
+            s.applied_meta_policies = Default::default();
+            s.node_nonces = Default::default();
             s.same_doc_navigations = Vec::new();
             s.pending_history_traversals = Vec::new();
             s.pending_xhrs = Vec::new();
@@ -820,6 +822,7 @@ impl WaveWindEngine {
             }
         }
 
+        crate::script_gate::apply_initial_meta_policies();
         // Collect and execute `<script>` tags in document order.
         if run_scripts {
             self.install_bindings(&mut host);

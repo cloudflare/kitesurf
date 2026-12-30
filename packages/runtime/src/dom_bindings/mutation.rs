@@ -38,6 +38,7 @@ enum SubtreeHook {
     Style,
     Script,
     Link,
+    Meta,
 }
 
 fn special_element_hook(_vm: &Vm, node: NodeId) -> Option<SubtreeHook> {
@@ -49,6 +50,7 @@ fn special_element_hook(_vm: &Vm, node: NodeId) -> Option<SubtreeHook> {
             Some("style") => Some(SubtreeHook::Style),
             Some("script") => Some(SubtreeHook::Script),
             Some("link") => Some(SubtreeHook::Link),
+            Some("meta") => Some(SubtreeHook::Meta),
             _ => None,
         }
     })
@@ -106,6 +108,7 @@ pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
                     apply_stylesheet_link(vm, root, &href);
                 }
             }
+            Some(SubtreeHook::Meta) => crate::script_gate::note_meta_policy(root),
             None => {}
         }
         return;
@@ -114,6 +117,7 @@ pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
     let mut styles: Vec<NodeId> = Vec::new();
     let mut scripts: Vec<NodeId> = Vec::new();
     let mut links: Vec<(NodeId, String)> = Vec::new();
+    let mut metas: Vec<NodeId> = Vec::new();
     while let Some(node) = stack.pop() {
         match special_element_hook(vm, node) {
             Some(SubtreeHook::Style) => styles.push(node),
@@ -123,6 +127,7 @@ pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
                     links.push((node, href));
                 }
             }
+            Some(SubtreeHook::Meta) => metas.push(node),
             None => {}
         }
         push_children(vm, node, &mut stack);
@@ -137,6 +142,9 @@ pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
     }
     for (node, href) in links {
         apply_stylesheet_link(vm, node, &href);
+    }
+    for node in metas {
+        crate::script_gate::note_meta_policy(node);
     }
     if !scripts.is_empty() {
         with_state_mut(|s| {

@@ -11,8 +11,8 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 
-use crate::state::with_state;
-use crate::traits::WaveElement;
+use crate::state::{with_state, with_state_mut};
+use crate::traits::{WaveDocument, WaveElement, WaveNode};
 use crate::web_apis::wasm_bridge::invoke_host_raw;
 
 pub(crate) const HANDLER: &str = "handler";
@@ -70,14 +70,79 @@ pub(crate) fn compile_event_handler(
 
 fn node_nonce(node: NodeId) -> Option<String> {
     with_state(|s| {
-        s.page
-            .get_attribute(node, &LocalName::from("nonce"))
-            .map(|(_, value)| value.to_owned())
-            .filter(|value| !value.is_empty())
+        s.node_nonces.get(&node.raw()).cloned().or_else(|| {
+            s.page
+                .get_attribute(node, &LocalName::from("nonce"))
+                .map(|(_, value)| value.to_owned())
+        })
     })
+    .filter(|value| !value.is_empty())
+}
+
+/// Appends the policy of a `<meta http-equiv=Content-Security-Policy>` in the document head.
+pub(crate) fn note_meta_policy(node: NodeId) {
+    let content = with_state_mut(|s| {
+        if !s.page.namespace(node).is_some_and(|ns| ns.is_html())
+            || s.page.local_name(node).map(|name| name.as_ref()) != Some("meta")
+            || s.page.parent_node(node) != s.page.head_element()
+        {
+            return None;
+        }
+        let equiv = s
+            .page
+            .get_attribute(node, &LocalName::from("http-equiv"))
+            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("content-security-policy"));
+        if !equiv {
+            return None;
+        }
+        let content = s
+            .page
+            .get_attribute(node, &LocalName::from("content"))
+            .map(|(_, value)| value.trim().to_owned())
+            .filter(|value| !value.is_empty())?;
+        if s.applied_meta_policies.get(&node.raw()) == Some(&content) {
+            return None;
+        }
+        s.applied_meta_policies.insert(node.raw(), content.clone());
+        Some(content)
+    });
+    if let Some(content) = content {
+        let req = format!(
+            "{{\"op\":\"policy\",\"content\":{}}}",
+            crate::cdp::json::json_quote(&content)
+        );
+        let _ = invoke_host_raw(&req, &mut []);
+    }
+}
+
+/// Applies a head meta policy after its content or http-equiv attribute changes.
+pub(crate) fn note_meta_attribute_change(node: NodeId, attr: &str) {
+    if attr.eq_ignore_ascii_case("content") || attr.eq_ignore_ascii_case("http-equiv") {
+        note_meta_policy(node);
+    }
+}
+
+/// Applies head meta policies of a freshly parsed document before its scripts run.
+pub(crate) fn apply_initial_meta_policies() {
+    let metas = with_state(|s| {
+        s.page
+            .get_elements_by_tag_name(s.page.document_root(), "meta")
+    });
+    metas.into_iter().for_each(note_meta_policy);
 }
 
 pub(crate) fn inline_script_allowed(node: NodeId, code: &str) -> bool {
     let nonce = node_nonce(node);
     allowed(INLINE_SCRIPT, code, nonce.as_deref())
+}
+
+/// True when a header policy hides the nonce content attribute from `getAttribute`.
+pub(crate) fn nonce_attribute_hidden() -> bool {
+    let Some(reply) = invoke_host_raw("{\"op\":\"nonce_hidden\"}", &mut []) else {
+        return false;
+    };
+    crate::cdp::json::parse_json(&reply)
+        .ok()
+        .and_then(|parsed| parsed.get("hidden").and_then(|value| value.as_bool()))
+        .unwrap_or(false)
 }

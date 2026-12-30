@@ -160,6 +160,7 @@ export interface DocumentGate {
   policies: { enforced: string[]; reportOnly: string[] };
   upgradeInsecureRequests: boolean; sandboxScripts: boolean;
   scriptExecutionDisabled: boolean; evalAllowed: boolean;
+  hideNonceAttribute: boolean;
   importMaps: ImportMapDecision[]; resources: Map<string, ResourceDecision>;
 }
 export type GateRequest =

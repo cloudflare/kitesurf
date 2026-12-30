@@ -8,6 +8,7 @@ import {
   buildScriptGateContext,
   checkScriptBeforeFetch,
   cspAllowsEval,
+  parseCspPolicies,
   scriptGateIsNoop,
   type ScriptGateContext,
 } from "@kitesurf/script-gate";
@@ -82,6 +83,10 @@ function derivedDocumentOrigin(
 /** Builds the immutable per-document gate snapshot before any page script runs. */
 export function buildDocumentGate(input: DocumentGateInput): DocumentGate {
   const ctx = documentGateContext(input.documentUrl, input.sources ?? {});
+  const headerPolicies = parseCspPolicies([
+    input.sources?.csp ?? null,
+    input.sources?.cspReportOnly ?? null,
+  ]).length;
   const copy = <T extends object>(items: readonly T[] | undefined): T[] =>
     (items ?? []).map((item) => ({ ...item }));
   const resources = new Map<string, ResourceDecision>();
@@ -95,7 +100,7 @@ export function buildDocumentGate(input: DocumentGateInput): DocumentGate {
       input.documentUrl, input.sandbox, input.embedderOrigin),
     policies: { enforced: ctx.policies.map((p) => p.text), reportOnly: ctx.reportOnlyPolicies.map((p) => p.text) },
     upgradeInsecureRequests: ctx.upgradeInsecureRequests, sandboxScripts, scriptExecutionDisabled,
-    evalAllowed: cspAllowsEval(ctx.policies).allowed,
+    evalAllowed: cspAllowsEval(ctx.policies).allowed, hideNonceAttribute: headerPolicies > 0,
     importMaps: copy(input.importMaps), resources,
   };
 }
