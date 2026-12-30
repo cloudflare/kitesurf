@@ -344,6 +344,18 @@ impl<P: PageSource> OomHandler for HeapOom<P> {
         Self::extend_heap(talc, layout)
     }
 }
+#[cfg(any(test, debug_assertions))]
+// SAFETY: `ptr` is live and initialized for `size` bytes.
+// Comparing 16 KiB slices lowers to `compare_bytes`, keeping multi-MiB Miri checks fast.
+unsafe fn assert_zeroed_bytes(ptr: *const u8, size: usize) {
+    const ZEROS: [u8; 16 * 1024] = [0; 16 * 1024];
+    // SAFETY: caller guarantees `ptr..ptr + size` is a live initialized byte range.
+    // Checking each slice verifies every byte is initialized and zero.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, size) };
+    for chunk in bytes.chunks(ZEROS.len()) {
+        assert_eq!(chunk, &ZEROS[..chunk.len()]);
+    }
+}
 // SAFETY: `ptr` is live for `size` bytes; bytes at `>= fresh` outside `ZERO_GUARD`
 // came from the last zeroed grow untouched except by talc's boundary tags.
 #[rustfmt::skip]
@@ -363,7 +375,7 @@ unsafe fn zero_allocated(ptr: *mut u8, size: usize, fresh: usize, zero_pages: bo
             0
         };
         #[cfg(any(test, debug_assertions))]
-        assert!(core::slice::from_raw_parts(ptr, size).iter().all(|&b| b == 0));
+        assert_zeroed_bytes(ptr, size);
         skipped
     }
 }
@@ -372,6 +384,14 @@ impl<P: PageSource> TalcHeap<P> {
     #[rustfmt::skip]
     pub(crate) const fn new(pages: P) -> Self {
         Self(Talc::new(HeapOom::new(pages)), #[cfg(test)] 0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.0.oom_handler.0.total_bytes()
+    }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn page_source_mut(&mut self) -> &mut P {
+        &mut self.0.oom_handler.0
     }
     // SAFETY: `layout` has a nonzero size and the caller upholds `GlobalAlloc::alloc`.
     // The returned pointer is live for `layout` and must be freed with the same layout.

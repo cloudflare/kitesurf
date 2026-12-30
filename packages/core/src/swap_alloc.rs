@@ -41,8 +41,10 @@ unsafe impl Sync for SlabCell {}
 
 static SLABS: SlabCell = SlabCell(UnsafeCell::new(Slabs::new()));
 
+#[cfg(target_arch = "wasm32")]
 struct WasmPages;
 
+#[cfg(target_arch = "wasm32")]
 impl PageSource for WasmPages {
     fn end_addr(&self) -> usize {
         core::arch::wasm32::memory_size(0) * WASM_PAGE
@@ -64,13 +66,101 @@ impl PageSource for WasmPages {
     }
 }
 
-struct HeapCell(UnsafeCell<TalcHeap<WasmPages>>);
+#[cfg(target_arch = "wasm32")]
+type Pages = WasmPages;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HostPages {
+    base: *mut u8,
+    used_pages: usize,
+    cap_pages: usize,
+    limit_pages: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HostPages {
+    const fn empty() -> Self {
+        Self {
+            base: std::ptr::null_mut(),
+            used_pages: 0,
+            cap_pages: 0,
+            limit_pages: 0,
+        }
+    }
+    fn with_capacity(pages: usize) -> Self {
+        let layout = Layout::from_size_align(pages * WASM_PAGE, WASM_PAGE).unwrap();
+        // SAFETY: `layout` is valid and nonzero; `System.alloc_zeroed` returns aligned memory.
+        // `Drop` deallocates the exact same `cap_pages` layout once the test finishes.
+        let base = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        assert!(!base.is_null());
+        Self {
+            base,
+            used_pages: 0,
+            cap_pages: pages,
+            limit_pages: pages,
+        }
+    }
+    fn set_limit_pages(&mut self, limit: usize) {
+        self.limit_pages = limit.min(self.cap_pages);
+    }
+    fn used_pages(&self) -> usize {
+        self.used_pages
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PageSource for HostPages {
+    fn end_addr(&self) -> usize {
+        self.base as usize + self.used_pages * WASM_PAGE
+    }
+    fn total_bytes(&self) -> usize {
+        self.used_pages * WASM_PAGE
+    }
+    fn grown_zeroed(&self) -> bool {
+        true
+    }
+    // SAFETY: `pages` must fit `limit_pages`; returns the previous end without moving memory.
+    // On failure returns null and leaves `used_pages` unchanged.
+    unsafe fn grow(&mut self, pages: usize) -> *mut u8 {
+        if self.base.is_null()
+            || self
+                .used_pages
+                .checked_add(pages)
+                .is_none_or(|n| n > self.limit_pages)
+        {
+            return std::ptr::null_mut();
+        }
+        let old = self.used_pages;
+        self.used_pages += pages;
+        self.base.wrapping_add(old * WASM_PAGE)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for HostPages {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            let layout = Layout::from_size_align(self.cap_pages * WASM_PAGE, WASM_PAGE).unwrap();
+            // SAFETY: `self.base` came from `System.alloc_zeroed` with `self.cap_pages` pages.
+            // No allocation inside this buffer outlives the test guard that replaces `HEAP`.
+            unsafe { std::alloc::System.dealloc(self.base, layout) };
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Pages = HostPages;
+
+struct HeapCell(UnsafeCell<TalcHeap<Pages>>);
 
 // SAFETY: wasm32 has one thread and allocator calls do not reenter the heap.
 // The swap round runs before or after an allocation, never inside it.
 unsafe impl Sync for HeapCell {}
 
+#[cfg(target_arch = "wasm32")]
 static HEAP: HeapCell = HeapCell(UnsafeCell::new(TalcHeap::new(WasmPages)));
+#[cfg(not(target_arch = "wasm32"))]
+static HEAP: HeapCell = HeapCell(UnsafeCell::new(TalcHeap::new(HostPages::empty())));
 
 #[cold]
 #[inline(never)]
@@ -445,7 +535,16 @@ pub fn set_hook(hook: Option<fn() -> usize>) {
 /// Bytes of wasm linear memory this instance holds, which only ever grows: the pages behind
 /// a freed allocation stay charged to the isolate.
 pub fn wasm_memory_bytes() -> usize {
-    core::arch::wasm32::memory_size(0) * 65536
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::arch::wasm32::memory_size(0) * 65536
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // SAFETY: called between allocator operations while TEST_LOCK serializes host tests.
+        // The heap cell is not borrowed during the gauge read.
+        unsafe { (*HEAP.0.get()).total_bytes() }
+    }
 }
 
 /// Live bytes past which an allocation first runs a swap round; usize::MAX turns it off.
@@ -533,3 +632,7 @@ pub(crate) fn try_alloc_zeroed_vec(len: usize) -> Option<Vec<u8>> {
     // and every byte in `0..len` is initialized to zero.
     Some(unsafe { Vec::from_raw_parts(ptr, len, len) })
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "swap_alloc_tests.rs"]
+mod tests;

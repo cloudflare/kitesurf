@@ -16,9 +16,11 @@ exports_files(
     [
         "src/small_alloc.rs",
         "src/swap_alloc.rs",
+        "src/swap_alloc_tests.rs",
         "src/talc_heap.rs",
+        "src/talc_heap_tests.rs",
     ],
-    visibility = ["//packages/wind/bench:__pkg__"],
+    visibility = ["//packages/wind/bench:__pkg__", "//packages/wind/miri:__pkg__"],
 )
 exports_files(["tests/talc_fuzz.rs"], visibility = ["//packages/wind/miri:__pkg__"])
 

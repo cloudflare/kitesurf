@@ -1,5 +1,13 @@
 load("//bazel/miri:defs.bzl", "miri_talc_test", "miri_test", "miri_wind_test")
 
+_ALLOC_SRCS = [
+    "//packages/core:src/small_alloc.rs",
+    "//packages/core:src/swap_alloc.rs",
+    "//packages/core:src/swap_alloc_tests.rs",
+    "//packages/core:src/talc_heap.rs",
+    "//packages/core:src/talc_heap_tests.rs",
+]
+
 miri_test(
     name = "smoke_pass",
     edition = "2024",
@@ -360,6 +368,81 @@ miri_talc_test(
     target = "i686-unknown-linux-gnu",
 )
 
+miri_test(
+    name = "alloc_small",
+    edition = "2021",
+    src = "//packages/core:src/small_alloc.rs",
+    # `Slabs` keeps chunks until process exit, so its host unit tests do not free them.
+    # `-Zmiri-ignore-leaks` skips only the exit leak check while keeping all UB checks active.
+    miri_flags = ["-Zmiri-ignore-leaks"],
+    test_args = ["--test-threads=1"],
+    expect_output = "8 passed; 0 failed;",
+    miri_timeout = 120,
+)
+
+miri_test(
+    name = "alloc_small_i686",
+    edition = "2021",
+    src = "//packages/core:src/small_alloc.rs",
+    # `Slabs` keeps chunks until process exit, so its host unit tests do not free them.
+    # `-Zmiri-ignore-leaks` skips only the exit leak check while keeping all UB checks active.
+    miri_flags = ["-Zmiri-ignore-leaks"],
+    test_args = ["--test-threads=1"],
+    expect_output = "8 passed; 0 failed;",
+    miri_timeout = 120,
+    target = "i686-unknown-linux-gnu",
+)
+
+miri_talc_test(
+    name = "alloc_talc_heap",
+    edition = "2021",
+    features = "",
+    src = "core_alloc.rs",
+    srcs = _ALLOC_SRCS,
+    wind_stub = "wind_heap_stub.rs",
+    test_args = ["talc_heap::tests::"],
+    expect_output = "18 passed; 0 failed;",
+    miri_timeout = 120,
+)
+
+miri_talc_test(
+    name = "alloc_talc_heap_i686",
+    edition = "2021",
+    features = "",
+    src = "core_alloc.rs",
+    srcs = _ALLOC_SRCS,
+    wind_stub = "wind_heap_stub.rs",
+    test_args = ["talc_heap::tests::"],
+    expect_output = "18 passed; 0 failed;",
+    miri_timeout = 120,
+    target = "i686-unknown-linux-gnu",
+)
+
+miri_talc_test(
+    name = "alloc_swap",
+    edition = "2021",
+    features = "",
+    src = "core_alloc.rs",
+    srcs = _ALLOC_SRCS,
+    wind_stub = "wind_heap_stub.rs",
+    test_args = ["swap_alloc::tests::"],
+    expect_output = "5 passed; 0 failed;",
+    miri_timeout = 120,
+)
+
+miri_talc_test(
+    name = "alloc_swap_i686",
+    edition = "2021",
+    features = "",
+    src = "core_alloc.rs",
+    srcs = _ALLOC_SRCS,
+    wind_stub = "wind_heap_stub.rs",
+    test_args = ["swap_alloc::tests::"],
+    expect_output = "5 passed; 0 failed;",
+    miri_timeout = 120,
+    target = "i686-unknown-linux-gnu",
+)
+
 test_suite(
     name = "suite",
     tags = ["manual"],
@@ -400,5 +483,11 @@ test_suite(
         ":talc_unit_i686",
         ":talc_fuzz",
         ":talc_fuzz_i686",
+        ":alloc_small",
+        ":alloc_small_i686",
+        ":alloc_talc_heap",
+        ":alloc_talc_heap_i686",
+        ":alloc_swap",
+        ":alloc_swap_i686",
     ],
 )
