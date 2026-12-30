@@ -26,7 +26,7 @@ impl Page {
         doc.resolve_styles();
         let mut text = TextContext::new();
         let mut engine = LayoutEngine::new();
-        let _ = engine.layout_document(&doc, &mut text);
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
         Self { doc, text, engine }
     }
 
@@ -38,7 +38,7 @@ impl Page {
     fn rect(&self, selector: &str) -> Option<PhysicalRect> {
         let tree = self.engine.fragments();
         let id = *tree.fragments_for_node(self.node(selector)).first()?;
-        tree.get(id).map(|fragment| fragment.border_rect)
+        crate::query::absolute_layout_rect(tree, id)
     }
 
     /// The height of an element after one read of it, which lays out the skipped boxes around it.
