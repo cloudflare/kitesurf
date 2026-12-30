@@ -75,15 +75,18 @@ impl Builder<'_> {
 
     #[inline(never)]
     pub(super) fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        if !self.may_have_pseudos
-            || self.is_math_container(node)
+        if !self.may_have_pseudos {
+            return;
+        }
+        // Most elements have no such pseudo; that test costs less than the MathML and skip reads.
+        let Some(style) = self.pseudo_style(node, pseudo) else {
+            return;
+        };
+        if self.is_math_container(node)
             || (self.has_auto_skipped && self.tree.skips_auto_children(node))
         {
             return;
         }
-        let Some(style) = self.pseudo_style(node, pseudo) else {
-            return;
-        };
         if style.display == DisplayMode::None || style.content_none() {
             return;
         }

@@ -33,6 +33,9 @@ impl PseudoSource {
     }
 }
 
+/// Flag on [`BoxNode::flags`] for a box whose pseudo source sits in the tree's side tables.
+const BOX_FLAG_PSEUDO_SOURCE: u16 = 512;
+
 impl BoxTree {
     /// Record that `pseudo` of `origin` generated box `id`, since generated boxes carry no DOM
     /// node and both hit testing and paint must still reach their element.
@@ -47,6 +50,9 @@ impl BoxTree {
 
     /// Record `source` in the side record of a synthetic text box, or in the map for other boxes.
     fn store_pseudo_source(&mut self, id: BoxId, source: PseudoSource) {
+        if let Some(node) = self.get_mut(id) {
+            node.flags |= BOX_FLAG_PSEUDO_SOURCE;
+        }
         let index = self
             .get(id)
             .and_then(|node| self.synthetic_text_index(id, node));
@@ -60,6 +66,9 @@ impl BoxTree {
     /// The pseudo source of `id`, wherever the box keeps it.
     pub(super) fn pseudo_source_of(&self, id: BoxId) -> Option<&PseudoSource> {
         let node = self.get(id)?;
+        if node.flags & BOX_FLAG_PSEUDO_SOURCE == 0 {
+            return None;
+        }
         // Generated boxes carry no DOM node; every other box has no pseudo source.
         if node.node_id.is_some() {
             return None;
@@ -69,9 +78,6 @@ impl BoxTree {
                 .synthetic_texts
                 .get(index)
                 .and_then(|text| text.source.as_ref());
-        }
-        if self.pseudo_sources.is_empty() {
-            return None;
         }
         self.pseudo_sources.get(&id)
     }
