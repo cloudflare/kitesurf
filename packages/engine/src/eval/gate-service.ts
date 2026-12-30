@@ -9,7 +9,7 @@ import {
   type ScriptGateContext, type ScriptGateDecision, type StyleGateDecision,
 } from "@kitesurf/script-gate";
 import { KITESURF_CORS_VERDICT_HEADER, KITESURF_NOSNIFF_HEADER } from "@kitesurf/script-gate/gateway-headers";
-import type { DocumentGate, GateReply, GateRequest } from "@kitesurf/jsrpc-types/page-script";
+import type { DocumentGate, GateModuleType, GateReply, GateRequest } from "@kitesurf/jsrpc-types/page-script";
 import { MAX_DOCUMENT_BYTES, readCapped } from "../read-capped.ts";
 import { walkRedirects } from "./redirect-walk.ts";
 import type { SandboxOutboundOverride } from "./outbound.ts";
@@ -26,8 +26,8 @@ function refused(requestId: string, reason: string, message: string, reportOnly?
   return reportOnly === undefined ? { requestId, allowed: false, reason, message }
     : { requestId, allowed: false, reason, message, reportOnly };
 }
-function resolveUrl(value: string, base: string): string | null {
-  try { return new URL(value, base || undefined).toString(); } catch { return null; }
+function absoluteUrl(value: string): string | null {
+  try { return new URL(value).toString(); } catch { return null; }
 }
 function originOf(v: string): string { try { return new URL(v).origin; } catch { return ""; } }
 const HANDLER_MESSAGE_SUFFIX =
@@ -43,6 +43,8 @@ export function createGateService(options: GateServiceOptions): GateService {
     upgradeInsecureRequests: gate.upgradeInsecureRequests,
   };
   const used = new Set<string>();
+  // A policy that was unknown at prefetch time never judged the redirects of the prefetched bodies.
+  let prefetchIsCurrent = true;
   async function fetchResource(
     url: string, extra: Record<string, string>, checkRedirect?: (hopUrl: string) => Promise<string | null>,
   ): Promise<Fetched> {
@@ -89,6 +91,17 @@ export function createGateService(options: GateServiceOptions): GateService {
     if (!gate.sandboxScripts) return refused(requestId, "sandbox", "Sandbox omits allow-scripts.");
     return null;
   }
+  function cachedScript(
+    request: Extract<GateRequest, { kind: "script" }>, url: string,
+  ): { body: string; moduleType?: GateModuleType } | null {
+    if (!prefetchIsCurrent) return null;
+    const resource = gate.resources.get(`${url}\u0000${request.corsMode}`);
+    if (!resource || !resource.allowed || resource.body === undefined) return null;
+    const moduleType = request.expectedModuleType ?? (request.module ? "javascript" : undefined);
+    if (resource.moduleType !== moduleType) return null;
+    if ((resource.integrity ?? null) !== (request.integrity ?? null)) return null;
+    return { body: resource.body, ...(resource.moduleType === undefined ? {} : { moduleType: resource.moduleType }) };
+  }
   async function handlerReply(request: Extract<GateRequest, { kind: "handler" }>): Promise<GateReply> {
     const blocked = scriptsBlocked(request.requestId);
     if (blocked) return blocked;
@@ -114,25 +127,8 @@ export function createGateService(options: GateServiceOptions): GateService {
     const blocked = scriptsBlocked(request.requestId);
     if (blocked) return blocked;
     let url: string | null = null;
-    if (request.url !== null) { url = resolveUrl(request.url, gate.baseUrl);
+    if (request.url !== null) { url = absoluteUrl(request.url);
       if (url === null) return refused(request.requestId, "url", `Invalid script URL '${request.url}'.`); }
-    if (request.parserOrdinal !== undefined) {
-      const decision = gate.parserScripts[request.parserOrdinal];
-      if (!decision) return refused(request.requestId, "ordinal", "Unknown parser script.");
-      if (!decision.allowed) {
-        return refused(request.requestId, decision.reason ?? "csp",
-          decision.message ?? "Script blocked.", decision.reportOnly);
-      }
-      if ((decision.url ?? null) !== url) {
-        return refused(request.requestId, "url", "Parser script URL does not match the document.");
-      }
-      if (decision.body !== undefined || url === null) {
-        return { requestId: request.requestId, allowed: true,
-          ...(decision.body === undefined ? {} : { body: decision.body }),
-          ...(decision.moduleType === undefined ? {} : { moduleType: decision.moduleType }),
-          ...(decision.reportOnly === undefined ? {} : { reportOnly: decision.reportOnly }) };
-      }
-    }
     const gateReq = { url, integrity: request.integrity, nonce: request.nonce,
       runtimeInserted: request.runtimeInserted, module: request.module };
     const expected = request.expectedModuleType === undefined ? {} : { expectedModuleType: request.expectedModuleType };
@@ -142,6 +138,8 @@ export function createGateService(options: GateServiceOptions): GateService {
     const reportOnly = before.reportOnly === undefined ? {} : { reportOnly: before.reportOnly };
     if (url === null) return { requestId: request.requestId, allowed: true,
       ...(request.body === null ? {} : { body: request.body }), ...reportOnly };
+    const cached = cachedScript(request, before.upgradeTo ?? url);
+    if (cached) return { requestId: request.requestId, allowed: true, ...cached, ...reportOnly };
     const redirectRefusal: { decision: ScriptGateDecision | null } = { decision: null };
     const fetched = await fetchResource(
       before.upgradeTo ?? url,
@@ -161,7 +159,7 @@ export function createGateService(options: GateServiceOptions): GateService {
       ...(response.moduleType === undefined ? {} : { moduleType: response.moduleType }), ...reportOnly };
   }
   async function styleReply(request: Extract<GateRequest, { kind: "style-link" | "style-import" }>): Promise<GateReply> {
-    const url = resolveUrl(request.url, gate.baseUrl);
+    const url = absoluteUrl(request.url);
     if (url === null) return refused(request.requestId, "url", `Invalid stylesheet URL '${request.url}'.`);
     const nonce = request.kind === "style-link" ? (request.nonce ?? null) : null;
     const integrity = request.kind === "style-link" ? (request.integrity ?? null) : null;
@@ -200,7 +198,7 @@ export function createGateService(options: GateServiceOptions): GateService {
   async function workerReply(request: Extract<GateRequest, { kind: "worker" }>): Promise<GateReply> {
     const blocked = scriptsBlocked(request.requestId);
     if (blocked) return blocked;
-    const url = resolveUrl(request.url, gate.baseUrl);
+    const url = absoluteUrl(request.url);
     if (url === null) return refused(request.requestId, "url", `Invalid worker URL '${request.url}'.`);
     if (!sameOrigin(url)) {
       return refused(request.requestId, "origin",
@@ -254,6 +252,13 @@ export function createGateService(options: GateServiceOptions): GateService {
         if (!before.allowed) return refused(request.requestId, before.reason ?? "csp", before.message ?? "JavaScript URL blocked.");
         return { requestId: request.requestId, allowed: true,
           ...(before.reportOnly === undefined ? {} : { reportOnly: before.reportOnly }) };
+      }
+      case "policy": {
+        const added = parseCspPolicies([request.content], false);
+        if (added.some((p) => !ctx.policies.some((known) => known.text === p.text))) prefetchIsCurrent = false;
+        ctx.policies.push(...added);
+        if (added.some((p) => p.directives.has("upgrade-insecure-requests"))) ctx.upgradeInsecureRequests = true;
+        return { requestId: request.requestId, allowed: true };
       }
     }
   }

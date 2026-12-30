@@ -72,14 +72,14 @@ function handlerRequest(requestId: string): GateRequest {
 }
 
 describe("document gate", () => {
-  it("serves prefetched parser scripts without a second fetch", async () => {
+  it("serves a prefetched script body through resources for a matching request", async () => {
     const { external, fetches } = outbound();
     const sandboxOutbound = createSandboxOutboundOverride(exports, env, external);
     const descriptors: ParentScriptDescriptor[] = [
       descriptor({
         src: "/app.js",
         resolvedSrc: "https://example.com/app.js",
-        prefetchedSource: "window.ok = 1;",
+        prefetchedSource: "window.prefetched = 1;",
       }),
       descriptor({ body: "window.inline = 2;" }),
       descriptor({
@@ -89,33 +89,17 @@ describe("document gate", () => {
       }),
     ];
     const decisions = scriptGateDecisions(descriptors, PAGE);
-    expect(decisions.parserScripts).toEqual([
-      {
-        allowed: true,
-        url: "https://example.com/app.js",
-        kind: "classic",
-        body: "window.ok = 1;",
-      },
-      { allowed: true, kind: "classic", body: "window.inline = 2;" },
-      {
-        allowed: false,
-        url: "https://example.com/blocked.js",
-        kind: "classic",
-        reason: "csp",
-        message: "blocked by policy",
-      },
-    ]);
+    expect(decisions.resources.size).toBe(2);
     expect(decisions.resources.get("https://example.com/app.js\u0000no-cors")).toEqual({
       allowed: true,
       url: "https://example.com/app.js",
-      body: "window.ok = 1;",
+      body: "window.prefetched = 1;",
     });
     expect(decisions.resources.has("https://example.com/blocked.js\u0000no-cors")).toBe(true);
     const documentGate = buildDocumentGate({
       documentUrl: PAGE,
       frameId: "frame-1",
       sources: { scan: scan() },
-      parserScripts: decisions.parserScripts,
       resources: decisions.resources,
     });
     const svc = createGateService({ gate: documentGate, sandboxOutbound });
@@ -129,15 +113,14 @@ describe("document gate", () => {
       module: false,
       corsMode: "no-cors",
       runtimeInserted: false,
-      parserOrdinal: 0,
     });
     expect(allowed).toEqual({
       requestId: "req-1",
       allowed: true,
-      body: "window.ok = 1;",
+      body: "window.prefetched = 1;",
     });
     expect(fetches()).toBe(0);
-    const wrongUrl = await svc.handle({
+    const other = await svc.handle({
       requestId: "req-2",
       kind: "script",
       url: "https://example.com/other.js",
@@ -147,23 +130,9 @@ describe("document gate", () => {
       module: false,
       corsMode: "no-cors",
       runtimeInserted: false,
-      parserOrdinal: 0,
     });
-    expect(wrongUrl.allowed).toBe(false);
-    const blocked = await svc.handle({
-      requestId: "req-3",
-      kind: "script",
-      url: "https://example.com/blocked.js",
-      integrity: null,
-      nonce: null,
-      body: null,
-      module: false,
-      corsMode: "no-cors",
-      runtimeInserted: false,
-      parserOrdinal: 2,
-    });
-    expect(blocked).toMatchObject({ allowed: false, reason: "csp" });
-    expect(fetches()).toBe(0);
+    expect(other).toMatchObject({ allowed: true, body: "window.ok = 1;" });
+    expect(fetches()).toBe(1);
   });
 
   it("hands the gate stub beside outbound and refuses it after the next navigation", async () => {
@@ -256,7 +225,10 @@ describe("document gate", () => {
     });
     expect(child.documentOrigin).toBe("https://child.test");
     expect(child.policies.enforced).toEqual(["script-src 'self'"]);
-    expect(child.parserScripts[0]).toMatchObject({ allowed: false, reason: "csp" });
+    expect(child.resources.get("https://other.test/x.js\u0000no-cors")).toMatchObject({
+      allowed: false,
+      reason: "csp",
+    });
     const opaque = await buildChildDocumentGate({
       documentUrl: "https://child.test/frame.html",
       frameId: "frame-sandbox",

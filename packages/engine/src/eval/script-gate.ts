@@ -11,8 +11,7 @@ import {
   scriptGateIsNoop,
   type ScriptGateContext,
 } from "@kitesurf/script-gate";
-import type { DocumentGate, ImportMapDecision, ParserScriptDecision, ParserStyleDecision,
-  ResourceDecision } from "@kitesurf/jsrpc-types/page-script";
+import type { DocumentGate, ImportMapDecision, ResourceDecision } from "@kitesurf/jsrpc-types/page-script";
 import type { SandboxRestrictions } from "@kitesurf/jsrpc-types/sandbox";
 import type { DocScan, ParentScriptDescriptor } from "../wasm.ts";
 
@@ -60,7 +59,6 @@ export interface DocumentGateInput {
   documentOrigin?: string;
   // The embedder's origin for about:blank and srcdoc documents when documentOrigin is absent.
   embedderOrigin?: string;
-  parserScripts?: readonly ParserScriptDecision[]; parserStyles?: readonly ParserStyleDecision[];
   importMaps?: readonly ImportMapDecision[]; resources?: ReadonlyMap<string, ResourceDecision>;
 }
 function derivedDocumentOrigin(
@@ -98,7 +96,6 @@ export function buildDocumentGate(input: DocumentGateInput): DocumentGate {
     policies: { enforced: ctx.policies.map((p) => p.text), reportOnly: ctx.reportOnlyPolicies.map((p) => p.text) },
     upgradeInsecureRequests: ctx.upgradeInsecureRequests, sandboxScripts, scriptExecutionDisabled,
     evalAllowed: cspAllowsEval(ctx.policies).allowed,
-    parserScripts: copy(input.parserScripts), parserStyles: copy(input.parserStyles),
     importMaps: copy(input.importMaps), resources,
   };
 }
@@ -196,45 +193,32 @@ function descriptorCorsMode(d: ParentScriptDescriptor): "cors" | "no-cors" {
   return d.kind === "module" || d.crossOrigin != null ? "cors" : "no-cors";
 }
 export interface ScriptGateDecisions {
-  parserScripts: ParserScriptDecision[];
   resources: Map<string, ResourceDecision>;
 }
-/** Turns the prefetch gate's decisions into the document gate's parser scripts and resources. */
+/** Turns the prefetch gate's decisions into the document gate's resources. */
 export function scriptGateDecisions(
   descriptors: readonly ParentScriptDescriptor[],
   baseUrl: string,
 ): ScriptGateDecisions {
-  const parserScripts: ParserScriptDecision[] = [];
   const resources = new Map<string, ResourceDecision>();
   for (const d of descriptors) {
     if (d.injected) continue;
     const url = descriptorUrl(d, baseUrl);
-    const common = {
-      ...(url === undefined ? {} : { url }),
-      kind: d.kind,
-      ...(d.kind === "module" ? { moduleType: "javascript" as const } : {}),
-    };
-    let decision: ParserScriptDecision;
+    if (url === undefined) continue;
+    const integrity = d.integrity == null ? {} : { integrity: d.integrity };
+    let resource: ResourceDecision;
     if (d.blocked) {
-      decision = { allowed: false, reason: d.blocked.reason, message: d.blocked.message, ...common };
+      resource = { allowed: false, reason: d.blocked.reason, message: d.blocked.message, url, ...integrity };
     } else if (d.prefetchError) {
-      decision = { allowed: false, reason: "fetch", message: d.prefetchError, ...common };
+      resource = { allowed: false, reason: "fetch", message: d.prefetchError, url, ...integrity };
     } else {
       const body = d.src ? d.prefetchedSource : d.body;
-      decision = { allowed: true, ...(body === undefined ? {} : { body }), ...common };
+      resource = { allowed: true, url, ...(body === undefined ? {} : { body }), ...integrity,
+        ...(d.kind === "module" ? { moduleType: "javascript" as const } : {}) };
     }
-    parserScripts.push(decision);
-    if (url === undefined) continue;
-    if (!decision.allowed || decision.body !== undefined) {
-      const resource: ResourceDecision = decision.allowed
-        ? { allowed: true, url, ...(decision.body === undefined ? {} : { body: decision.body }),
-            ...(decision.moduleType === undefined ? {} : { moduleType: decision.moduleType }) }
-        : { allowed: false, url, reason: decision.reason ?? "csp",
-            message: decision.message ?? "Script blocked." };
-      resources.set(`${url}\u0000${descriptorCorsMode(d)}`, resource);
-    }
+    resources.set(`${url}\u0000${descriptorCorsMode(d)}`, resource);
   }
-  return { parserScripts, resources };
+  return { resources };
 }
 export interface ChildDocumentGateInput {
   documentUrl: string;
@@ -260,6 +244,6 @@ export async function buildChildDocumentGate(
     documentUrl: input.documentUrl, frameId: input.frameId, sources: input.sources,
     sandbox: input.sandbox, scriptExecutionDisabled: input.scriptExecutionDisabled,
     embedderOrigin: input.embedderOrigin,
-    parserScripts: decisions.parserScripts, importMaps, resources: decisions.resources,
+    importMaps, resources: decisions.resources,
   });
 }

@@ -3281,7 +3281,6 @@ async function pushNavigateToPageScriptInner(
     frameId: target.frameId,
     sources: { csp: target.docCsp, cspReportOnly: target.docCspReportOnly, scan: docScan },
     scriptExecutionDisabled,
-    parserScripts: scriptDecisions.parserScripts,
     importMaps: importMapDecisions,
     resources: scriptDecisions.resources,
   });
