@@ -190,6 +190,10 @@ impl SandStyles {
                 owner: entry.owner,
                 tree: SheetTree::Document,
                 media: entry.media.as_deref(),
+                media_conditions: &entry.conditions.media,
+                layer: entry.conditions.layer.as_deref(),
+                supports: entry.conditions.supports.as_deref(),
+                import_parent: entry.import_parent,
                 disabled: entry.disabled,
                 base: entry.base_url.as_ref().or(Some(doc.base_url())),
             };
@@ -211,6 +215,10 @@ impl SandStyles {
                     owner: (*owner).or(Some(node)),
                     tree: SheetTree::Shadow(data.host),
                     media: text.media.as_deref(),
+                    media_conditions: &text.conditions.media,
+                    layer: text.conditions.layer.as_deref(),
+                    supports: text.conditions.supports.as_deref(),
+                    import_parent: text.import_parent,
                     disabled: sheet.0.disabled(),
                     base: Some(doc.base_url()),
                 };
@@ -692,6 +700,10 @@ fn sheet_spec<'a>(doc: &'a Document, node: WaveNodeId, css: Arc<str>) -> SheetSp
         owner: Some(node),
         tree,
         media: media_attr(doc, node),
+        media_conditions: &[],
+        layer: None,
+        supports: None,
+        import_parent: None,
         disabled: false,
         base: Some(doc.base_url()),
     };

@@ -6,8 +6,8 @@ use crate::element::EL_HAS_STYLESHEET;
 use crate::{
     AllowImportRules, Arc, AuthorSheetEntry, Damage, DocumentStyleSheet, KnownRules, Locked,
     MAX_SHARED_MEDIA_LISTS, MediaList, NaturalSize, NodeId, NodeKind, Origin, PreparsedStylesheet,
-    QuirksMode, ServoArc, ShadowSheetEntry, SharedRwLock, SheetArrival, Stylesheet, Url,
-    UrlExtraData, cached_ua_sheets,
+    QuirksMode, ServoArc, ShadowSheetEntry, SharedRwLock, SheetArrival, SheetConditions,
+    Stylesheet, Url, UrlExtraData, cached_ua_sheets,
 };
 use crate::sand_dom::SandDom;
 use crate::sand_sheets::{SheetSpec, SheetTree};
@@ -283,6 +283,13 @@ impl Document {
         list.into_iter().collect()
     }
 
+    /// A fresh key for a sheet entry; zero is never a key.
+    pub(crate) fn alloc_sheet_key(&mut self) -> u32 {
+        let rare = self.rare_doc_mut();
+        rare.next_sheet_key = rare.next_sheet_key.wrapping_add(1).max(1);
+        rare.next_sheet_key
+    }
+
     /// Parse and append an author CSS stylesheet into Stylo.
     pub fn add_author_stylesheet(&mut self, css: &str) {
         self.settle_style_elements();
@@ -295,12 +302,17 @@ impl Document {
             .append_stylesheet(DocumentStyleSheet(arc.clone()), &guard);
         drop(guard);
         let page_wide = sheet_has_page_wide_rules(&arc);
+        let key = self.alloc_sheet_key();
         self.author_stylesheets.push(AuthorSheetEntry {
+            key,
             sheet: arc,
             css: Arc::from(css),
             base_url: None,
             owner: None,
             media: None,
+            conditions: SheetConditions::default(),
+            import_parent: None,
+            import_order: 0,
             disabled: false,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
@@ -313,6 +325,10 @@ impl Document {
             owner: None,
             tree: SheetTree::Document,
             media: None,
+            media_conditions: &[],
+            layer: None,
+            supports: None,
+            import_parent: None,
             disabled: false,
             base: None,
         };
@@ -487,7 +503,7 @@ impl Document {
         let Some(index) = self
             .author_stylesheets
             .iter()
-            .position(|entry| entry.owner == Some(node))
+            .position(|entry| entry.owner == Some(node) && entry.import_parent.is_none())
         else {
             let changed = self.set_shadow_sheet_disabled(node, disabled);
             if changed {
@@ -497,9 +513,14 @@ impl Document {
         };
         let is_local = self.is_local_sheet(&self.author_stylesheets[index]);
         let page_wide = sheet_has_page_wide_rules(&self.author_stylesheets[index].sheet);
-        let entry = &mut self.author_stylesheets[index];
-        entry.disabled = disabled;
-        entry.sheet.set_disabled(disabled);
+        for entry in self
+            .author_stylesheets
+            .iter_mut()
+            .filter(|entry| entry.owner == Some(node))
+        {
+            entry.disabled = disabled;
+            entry.sheet.set_disabled(disabled);
+        }
         self.note_sand_sheets_changed();
         let origins = style::stylesheets::OriginSet::ORIGIN_AUTHOR
             | style::stylesheets::OriginSet::ORIGIN_USER
@@ -524,12 +545,17 @@ impl Document {
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
         let rule_texts = KnownRules::hashed(css, &sheet);
+        let key = self.alloc_sheet_key();
         let entry = AuthorSheetEntry {
+            key,
             sheet,
             css: Arc::from(css),
             base_url: base_url.cloned(),
             owner: Some(node),
             media: media.map(str::to_owned),
+            conditions: SheetConditions::default(),
+            import_parent: None,
+            import_order: 0,
             disabled: arrival.disabled,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
@@ -573,6 +599,10 @@ impl Document {
             owner: entry.owner,
             tree: SheetTree::Document,
             media: entry.media.as_deref(),
+            media_conditions: &entry.conditions.media,
+            layer: entry.conditions.layer.as_deref(),
+            supports: entry.conditions.supports.as_deref(),
+            import_parent: entry.import_parent,
             disabled: entry.disabled,
             base: entry.base_url.as_ref(),
         };
@@ -631,13 +661,14 @@ impl Document {
     /// The text of the shadow sheet owned by `node` in `shadow`.
     fn shadow_sheet_css(&self, shadow: NodeId, node: NodeId) -> Option<Arc<str>> {
         let payload = self.shadow_payload_idx(shadow)?;
-        let pos = self
-            .shadows
-            .get(payload)?
-            .sheet_owners
-            .iter()
-            .position(|(owner, _)| *owner == Some(node))?;
         let list = self.shadow_sheet_entries.get(&shadow)?;
+        let owners = &self.shadows.get(payload)?.sheet_owners;
+        let pos = owners.iter().enumerate().position(|(index, (owner, _))| {
+            *owner == Some(node)
+                && list
+                    .get(index)
+                    .is_none_or(|entry| entry.import_parent.is_none())
+        })?;
         list.get(pos).map(|entry| entry.css.clone())
     }
 
@@ -665,12 +696,17 @@ impl Document {
         };
         drop(guard);
         if added {
+            let key = self.alloc_sheet_key();
             self.shadow_sheet_entries
                 .entry(shadow_root)
                 .or_default()
                 .push(ShadowSheetEntry {
+                    key,
                     css: Arc::from(css),
                     media: None,
+                    conditions: SheetConditions::default(),
+                    import_parent: None,
+                    import_order: 0,
                 });
             let host = self
                 .shadows
@@ -681,6 +717,10 @@ impl Document {
                 owner: Some(shadow_root),
                 tree: SheetTree::Shadow(host),
                 media: None,
+                media_conditions: &[],
+                layer: None,
+                supports: None,
+                import_parent: None,
                 disabled: false,
                 base: None,
             };
@@ -714,7 +754,9 @@ impl Document {
         rare.linked_loads = rare.linked_loads.wrapping_add(1).max(1);
         let load = rare.linked_loads;
         let mut entries = self.author_stylesheets.iter_mut();
-        if let Some(entry) = entries.find(|entry| entry.owner == Some(node)) {
+        if let Some(entry) =
+            entries.find(|entry| entry.owner == Some(node) && entry.import_parent.is_none())
+        {
             entry.load = load;
             entry.disabled = is_disabled;
             entry.sheet.set_disabled(is_disabled);
@@ -745,12 +787,17 @@ impl Document {
         let base_url = self
             .linked_stylesheet_url(node)
             .and_then(|url| Url::parse(url).ok());
+        let key = self.alloc_sheet_key();
         let entry = AuthorSheetEntry {
+            key,
             sheet,
             css: preparsed.css.clone(),
             base_url,
             owner: Some(node),
             media: media.map(str::to_owned),
+            conditions: SheetConditions::default(),
+            import_parent: None,
+            import_order: 0,
             disabled: is_disabled,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
@@ -778,7 +825,9 @@ impl Document {
         rare.linked_loads = rare.linked_loads.wrapping_add(1).max(1);
         let load = rare.linked_loads;
         let mut entries = self.author_stylesheets.iter_mut();
-        if let Some(entry) = entries.find(|entry| entry.owner == Some(node)) {
+        if let Some(entry) =
+            entries.find(|entry| entry.owner == Some(node) && entry.import_parent.is_none())
+        {
             entry.load = load;
             entry.disabled = is_disabled;
             entry.sheet.set_disabled(is_disabled);
@@ -794,18 +843,24 @@ impl Document {
             return self.set_shadow_linked_media(shadow, node, media);
         }
         let mut entries = self.author_stylesheets.iter();
-        let Some(old) = entries.find(|entry| entry.owner == Some(node)) else {
+        let Some(old) =
+            entries.find(|entry| entry.owner == Some(node) && entry.import_parent.is_none())
+        else {
             return false;
         };
         let guard = self.shared_lock.read();
         let contents = old.sheet.contents.read_with(&guard).clone();
         drop(guard);
         let entry = AuthorSheetEntry {
+            key: old.key,
             sheet: self.feed_stylo_sheet_with_media(contents, media, old.disabled),
             css: old.css.clone(),
             base_url: old.base_url.clone(),
             owner: Some(node),
             media: media.map(str::to_owned),
+            conditions: SheetConditions::default(),
+            import_parent: None,
+            import_order: 0,
             disabled: old.disabled,
             has_has_selector: old.has_has_selector,
             has_sibling_selector: old.has_sibling_selector,
@@ -813,7 +868,12 @@ impl Document {
             load: old.load,
         };
         let page_wide = sheet_has_page_wide_rules(&entry.sheet);
-        self.remove_stylesheet_for_node(node);
+        self.forget_pending_style(node);
+        self.forget_deferred_style(node);
+        if let Some(rare) = self.rare_doc.as_mut() {
+            rare.edited_links.remove(&node);
+        }
+        self.remove_parsed_stylesheet_keeping_imports(node);
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
@@ -903,6 +963,15 @@ impl Document {
     }
 
     pub(super) fn remove_parsed_stylesheet(&mut self, node: NodeId) -> bool {
+        self.remove_parsed_stylesheet_inner(node, true)
+    }
+
+    /// Remove the sheet of `node` but leave the sheets its `@import` rules brought.
+    pub(super) fn remove_parsed_stylesheet_keeping_imports(&mut self, node: NodeId) -> bool {
+        self.remove_parsed_stylesheet_inner(node, false)
+    }
+
+    fn remove_parsed_stylesheet_inner(&mut self, node: NodeId, include_imports: bool) -> bool {
         let has_sheet = self
             .element(node)
             .is_some_and(|el| el.flags & EL_HAS_STYLESHEET != 0);
@@ -916,7 +985,9 @@ impl Document {
         let guard = self.shared_lock.read();
         let mut index = 0;
         while index < self.author_stylesheets.len() {
-            if self.author_stylesheets[index].owner == Some(node) {
+            let entry = &self.author_stylesheets[index];
+            let keep = !include_imports && entry.import_parent.is_some();
+            if entry.owner == Some(node) && !keep {
                 let entry = self.author_stylesheets.remove(index);
                 is_local &= self.is_local_sheet(&entry);
                 removed_page_wide |= sheet_has_page_wide_rules(&entry.sheet);
@@ -940,7 +1011,12 @@ impl Document {
             let custom_media = style::stylesheets::CustomMediaMap::default();
             let mut pos = 0;
             while pos < data.sheet_owners.len() {
-                if data.sheet_owners[pos].0 == Some(node) {
+                let keep_import = !include_imports
+                    && shadow_node
+                        .and_then(|shadow| self.shadow_sheet_entries.get(&shadow))
+                        .and_then(|list| list.get(pos))
+                        .is_some_and(|entry| entry.import_parent.is_some());
+                if data.sheet_owners[pos].0 == Some(node) && !keep_import {
                     let (_, sheet) = data.sheet_owners.remove(pos);
                     removed_page_wide |= sheet_has_page_wide_rules(&sheet.0);
                     data.author_stylesheets
@@ -961,7 +1037,11 @@ impl Document {
                 rare.shadow_sheet_features
                     .retain(|&(_, owner, _, _)| owner != Some(node));
             }
-            self.sheets_mut().remove_by_node(node);
+            if include_imports {
+                self.sheets_mut().remove_by_node(node);
+            } else {
+                self.sheets_mut().remove_own_sheet_by_node(node);
+            }
             self.note_sand_sheets_changed();
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);

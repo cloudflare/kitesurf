@@ -155,6 +155,10 @@ impl SandSheets {
             owner: Some(owner),
             tree: SheetTree::Document,
             media,
+            media_conditions: &[],
+            layer: None,
+            supports: None,
+            import_parent: None,
             disabled,
             base: None,
         };

@@ -331,7 +331,8 @@ impl Document {
     /// sheet: there is none yet, or its rules would not be read today as they were then.
     pub(crate) fn rule_change(&self, node: NodeId, source: &SheetSource) -> Option<RuleChange> {
         let mut entries = self.author_stylesheets.iter();
-        let index = entries.position(|entry| entry.owner == Some(node))?;
+        let index =
+            entries.position(|entry| entry.owner == Some(node) && entry.import_parent.is_none())?;
         let entry = &self.author_stylesheets[index];
         let base = source.base.as_ref();
         let (old_hashes, old_rules) = {

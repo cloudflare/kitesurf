@@ -7,8 +7,8 @@ use crate::selector_features::SelectorFeatures;
 use crate::sheets::sheet_has_page_wide_rules;
 use crate::{
     Arc, AuthorSheetEntry, Damage, Document, DocumentStyleSheet, InlineStyleCache, KnownRules,
-    NodeId, NodeKind, PreparsedStylesheet, Rc, RefCell, ServoArc, ShadowSheetEntry, Stylesheet,
-    TextSpan, Url,
+    NodeId, NodeKind, PreparsedStylesheet, Rc, RefCell, ServoArc, ShadowSheetEntry,
+    SheetConditions, Stylesheet, TextSpan, Url,
 };
 use std::borrow::Cow;
 use markup5ever::local_name;
@@ -165,12 +165,17 @@ impl Document {
         let disabled = self.starts_disabled(node);
         let sheet = self.placeholder_media_sheet(media.as_deref(), disabled);
         self.remove_parsed_stylesheet(node);
+        let key = self.alloc_sheet_key();
         let entry = AuthorSheetEntry {
+            key,
             sheet,
             css: Arc::from(""),
             base_url: None,
             owner: Some(node),
             media,
+            conditions: SheetConditions::default(),
+            import_parent: None,
+            import_order: 0,
             disabled,
             has_has_selector: false,
             has_sibling_selector: false,
@@ -287,7 +292,7 @@ impl Document {
         let starts_disabled = if keep_disabled {
             self.author_stylesheets
                 .iter()
-                .find(|entry| entry.owner == Some(node))
+                .find(|entry| entry.owner == Some(node) && entry.import_parent.is_none())
                 .is_some_and(|entry| entry.disabled)
         } else {
             self.linked_sheet(node).is_none() && self.starts_disabled(node)
@@ -377,12 +382,17 @@ impl Document {
                 .is_some_and(|(_, sheet)| sheet_has_page_wide_rules(&sheet.0));
             let replaced = self.remove_shadow_sheet_for_node(shadow, node);
             let page_wide = old_page_wide || sheet_has_page_wide_rules(&sheet);
+            let key = self.alloc_sheet_key();
             let entry = AuthorSheetEntry {
+                key,
                 sheet: sheet.clone(),
                 css: css_text.clone(),
                 base_url: base.clone(),
                 owner: Some(node),
                 media: None,
+                conditions: SheetConditions::default(),
+                import_parent: None,
+                import_order: 0,
                 disabled: is_disabled,
                 has_has_selector: features.has_relative,
                 has_sibling_selector: features.has_sibling,
@@ -404,14 +414,24 @@ impl Document {
             self.restyle_for_sheet(is_local, page_wide);
             return;
         }
-        self.remove_parsed_stylesheet(node);
+        let old_key = self
+            .author_stylesheets
+            .iter()
+            .find(|entry| entry.owner == Some(node) && entry.import_parent.is_none())
+            .map(|entry| entry.key);
+        self.remove_parsed_stylesheet_keeping_imports(node);
         let page_wide = sheet_has_page_wide_rules(&sheet);
+        let key = old_key.unwrap_or_else(|| self.alloc_sheet_key());
         let entry = AuthorSheetEntry {
+            key,
             sheet,
             css: css_text,
             base_url: base.clone(),
             owner: Some(node),
             media,
+            conditions: SheetConditions::default(),
+            import_parent: None,
+            import_order: 0,
             disabled: is_disabled,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
@@ -543,22 +563,32 @@ impl Document {
         data.sheet_owners.insert(insert_at, (Some(node), sheet));
         data.author_styles_dirty = true;
         drop(guard);
+        let at = self.shadow_sheet_entries.get(&shadow).map_or(0, Vec::len);
+        let at = insert_at.min(at);
+        let key = self.alloc_sheet_key();
         let spec = crate::sand_sheets::SheetSpec {
             css: css.clone(),
             owner: Some(node),
             tree: crate::sand_sheets::SheetTree::Shadow(host),
             media,
+            media_conditions: &[],
+            layer: None,
+            supports: None,
+            import_parent: None,
             disabled,
             base: None,
         };
-        self.sand_insert_sheet(insert_at, spec);
+        self.sand_insert_sheet(at, spec);
         let list = self.shadow_sheet_entries.entry(shadow).or_default();
-        let at = insert_at.min(list.len());
         list.insert(
             at,
             ShadowSheetEntry {
+                key,
                 css,
                 media: media.map(str::to_owned),
+                conditions: SheetConditions::default(),
+                import_parent: None,
+                import_order: 0,
             },
         );
         self.note_shadow_features(shadow, Some(node), features);

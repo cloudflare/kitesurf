@@ -205,6 +205,10 @@ fn spec<'a>(entry: &'a Entry, css: &str, fix: &Fixture) -> SheetSpec<'a> {
         owner: Some(entry.owner),
         tree: sheet_tree(entry.tree, fix),
         media: entry.media.as_deref(),
+        media_conditions: &[],
+        layer: None,
+        supports: None,
+        import_parent: None,
         disabled: entry.disabled,
         base: None,
     }
@@ -264,6 +268,10 @@ fn add_fresh(
         owner: Some(entry.owner),
         tree: sheet_tree(tree, fix),
         media: entry.media.as_deref(),
+        media_conditions: &[],
+        layer: None,
+        supports: None,
+        import_parent: None,
         disabled: entry.disabled,
         base: None,
     };

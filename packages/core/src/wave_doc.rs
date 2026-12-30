@@ -2880,8 +2880,8 @@ impl WaveDoc {
 
     /// Deliver a fetched stylesheet and queue its imports and font faces.
     pub fn deliver_stylesheet(&mut self, node_id: Option<NodeId>, url: &str, css: &str) {
-        let mut shadow = None;
         let mut placements = Vec::new();
+        let mut link_placement = None;
         if let Some(node) = node_id {
             let media = self
                 .dom
@@ -2893,38 +2893,53 @@ impl WaveDoc {
             self.loaded_stylesheets.insert(node, index);
             self.loaded_stylesheet_media.insert(node, media.clone());
             self.resource_nodes.insert(node);
-            shadow = wave_dom::flat_tree::containing_shadow_root(&self.dom, node);
-            placements.push(ImportPlacement {
-                shadow,
-                media: media
-                    .filter(|text| !text.trim().is_empty())
-                    .into_iter()
-                    .collect(),
-                layer: None,
-            });
+            if let Some(parent) = self.dom.sheet_key_of_owner(node) {
+                link_placement = Some(ImportPlacement {
+                    parent,
+                    media: media
+                        .filter(|text| !text.trim().is_empty())
+                        .into_iter()
+                        .collect(),
+                    layer: None,
+                    supports: None,
+                    order: 0,
+                });
+            }
         } else {
             placements = self.import_placements.remove(url).unwrap_or_default();
-            if placements.is_empty() {
-                placements.push(ImportPlacement::default());
-            }
-            for placement in &placements {
-                let wrapped = wrap_import_css(css, placement);
-                if let Some(root) = placement.shadow {
-                    if self.dom.links(root).is_none() {
-                        continue;
-                    }
-                    self.dom.add_shadow_stylesheet(root, &wrapped);
-                } else {
-                    self.dom.add_author_stylesheet(&wrapped);
-                }
-            }
+        }
+        let base = Url::parse(url).ok();
+        let mut inserted = Vec::new();
+        for placement in &placements {
+            let conditions = wave_dom::SheetConditions {
+                media: placement.media.clone(),
+                layer: placement.layer.clone(),
+                supports: placement.supports.clone(),
+            };
+            let Some(key) = self.dom.insert_imported_sheet(
+                placement.parent,
+                Arc::from(css),
+                base.as_ref(),
+                conditions,
+                placement.order,
+            ) else {
+                continue;
+            };
+            inserted.push((key, placement.clone()));
         }
         self.queue_font_faces_from_document();
         // An imported sheet applies on its own, whatever the state of the one that imports it.
         // So one that is not in use must not bring any.
         if node_id.and_then(|node| self.dom.stylesheet_disabled(node)) != Some(true) {
-            for placement in &placements {
+            if let Some(placement) = &link_placement {
                 self.request_css_imports(url, css, placement);
+            }
+            for (key, placement) in &inserted {
+                let parent = ImportPlacement {
+                    parent: *key,
+                    ..placement.clone()
+                };
+                self.request_css_imports(url, css, &parent);
             }
         }
         // A local sheet restyles only what its rules match, and the restyle reports the layout,
@@ -3738,7 +3753,7 @@ impl WaveDoc {
         }
         let base = Url::parse(sheet_url).ok();
         let limits = sand::limits::StyleLimits::default();
-        for import in imports {
+        for (order, import) in imports.into_iter().enumerate() {
             if let Some(supports) = &import.supports {
                 if !sand::conditional::eval_supports_condition(supports, &limits) {
                     continue;
@@ -3762,9 +3777,11 @@ impl WaveDoc {
                 &mut self.next_import_layer,
             );
             let placement = ImportPlacement {
-                shadow: parent.shadow,
+                parent: parent.parent,
                 media,
                 layer,
+                supports: import.supports,
+                order: order as u32,
             };
             if self.requested_stylesheets.insert(resolved.clone()) {
                 self.import_placements
@@ -4864,11 +4881,15 @@ struct CssImport {
 }
 
 /// Where an imported sheet belongs and the conditions that gate it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ImportPlacement {
-    shadow: Option<NodeId>,
+    /// The entry key of the sheet that holds the `@import` rule.
+    parent: u32,
     media: Vec<String>,
     layer: Option<String>,
+    supports: Option<String>,
+    /// The place of the `@import` rule among the rules of the importing sheet.
+    order: u32,
 }
 
 fn skip_css_trivia(mut text: &str) -> &str {
@@ -4965,7 +4986,11 @@ fn parse_import_prelude(mut prelude: &str) -> (Option<String>, Option<String>, O
                 break;
             };
             let text = rest[1..1 + inner].trim();
-            *slot = Some(text.to_string());
+            if name == "supports" {
+                *slot = Some(format!("({text})"));
+            } else {
+                *slot = Some(text.to_string());
+            }
             prelude = &rest[inner + 2..];
             keyword = Some(());
             break;
@@ -5030,31 +5055,6 @@ fn combine_layer(parent: Option<&str>, own: Option<&str>, next: &mut u32) -> Opt
         (None, Some(name)) => Some(name.to_string()),
         (Some(parent), Some(name)) => Some(format!("{parent}.{name}")),
     }
-}
-
-fn wrap_import_css(css: &str, placement: &ImportPlacement) -> String {
-    if placement.media.is_empty() && placement.layer.is_none() {
-        return css.to_string();
-    }
-    let mut out = String::with_capacity(css.len() + 64);
-    if let Some(layer) = &placement.layer {
-        out.push_str("@layer ");
-        out.push_str(layer);
-        out.push_str(" { ");
-    }
-    for media in &placement.media {
-        out.push_str("@media ");
-        out.push_str(media);
-        out.push_str(" { ");
-    }
-    out.push_str(css);
-    for _ in &placement.media {
-        out.push_str(" }");
-    }
-    if placement.layer.is_some() {
-        out.push_str(" }");
-    }
-    out
 }
 
 const STYLE_DIRTY_BITS: u8 = wave_dom::NODE_STYLE_DIRTY

@@ -237,7 +237,7 @@ impl SandSheets {
         let idx = self
             .entries
             .iter()
-            .position(|entry| entry.owner == Some(node))?;
+            .position(|entry| entry.owner == Some(node) && entry.import_parent.is_none())?;
         let entry = &self.entries[idx];
         if entry.disabled
             || entry.media.as_deref() != source.media.as_deref()

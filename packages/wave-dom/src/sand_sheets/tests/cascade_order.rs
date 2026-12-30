@@ -32,6 +32,10 @@ fn spec(css: &str, owner: Option<NodeId>, tree: SheetTree) -> SheetSpec<'_> {
         owner,
         tree,
         media: None,
+        media_conditions: &[],
+        layer: None,
+        supports: None,
+        import_parent: None,
         disabled: false,
         base: None,
     }
