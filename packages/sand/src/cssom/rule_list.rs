@@ -96,6 +96,7 @@ pub struct RuleList(Vec<CssRule>);
 enum Mode {
     Top,
     Nested,
+    NestedStyle,
     Keyframes,
 }
 
@@ -201,6 +202,18 @@ fn at_text(keyword: &str, prelude: &str, block: &RuleBlock) -> String {
     } else {
         format!("{keyword} {prelude}")
     };
+    if keyword == "@keyframes" {
+        if let RuleBlock::Rules(rules) = block {
+            let mut out = format!("{head} {{ \n");
+            for rule in &rules.0 {
+                out.push_str("  ");
+                out.push_str(&rule.css_text().replace('\n', "\n  "));
+                out.push('\n');
+            }
+            out.push('}');
+            return out;
+        }
+    }
     match block {
         RuleBlock::None => format!("{head};"),
         RuleBlock::Text(text) if text.is_empty() => format!("{head} {{ }}"),
@@ -301,7 +314,13 @@ fn convert_style(
     limits: &StyleLimits,
     mode: Mode,
 ) -> Option<CssRule> {
-    let selector = style.selector_span.slice(src).trim().to_owned();
+    let mut selector = style.selector_span.slice(src).trim().to_owned();
+    if mode == Mode::NestedStyle && !selector.contains('&') {
+        selector = format!("& {selector}");
+    }
+    if mode == Mode::Keyframes {
+        selector = keyframe_selector(&selector);
+    }
     if mode != Mode::Keyframes && parse_selector_list(&selector, limits).is_err() {
         return None;
     }
@@ -319,11 +338,11 @@ fn convert_style(
                 }
             }
             Rule::Style(inner) => {
-                let rule = convert_style(inner, sheet, src, limits, Mode::Nested);
+                let rule = convert_style(inner, sheet, src, limits, Mode::NestedStyle);
                 nested.0.extend(rule);
             }
             Rule::At(at) => {
-                let rule = convert_at(at, sheet, src, limits, Mode::Nested);
+                let rule = convert_at(at, sheet, src, limits, Mode::NestedStyle);
                 nested.0.extend(rule);
             }
         }
@@ -363,21 +382,26 @@ fn convert_at(
     };
     let name = at.name_span.slice(src).trim().to_owned();
     let prelude = at.prelude_span.slice(src).trim().to_owned();
+    let child = if mode == Mode::NestedStyle {
+        Mode::NestedStyle
+    } else {
+        Mode::Nested
+    };
     let (kind, block) = match name.to_ascii_lowercase().as_str() {
-        "@media" => (Media, rules_block(Mode::Nested)?),
-        "@supports" => (Supports, rules_block(Mode::Nested)?),
-        "@container" => (Container, rules_block(Mode::Nested)?),
-        "@layer" if at.block_span.is_some() => (LayerBlock, rules_block(Mode::Nested)?),
+        "@media" => (Media, rules_block(child)?),
+        "@supports" => (Supports, rules_block(child)?),
+        "@container" => (Container, rules_block(child)?),
+        "@layer" if at.block_span.is_some() => (LayerBlock, rules_block(child)?),
         "@layer" => (LayerStatement, RuleBlock::None),
-        "@scope" => (Scope, rules_block(Mode::Nested)?),
-        "@starting-style" => (StartingStyle, rules_block(Mode::Nested)?),
+        "@scope" => (Scope, rules_block(child)?),
+        "@starting-style" => (StartingStyle, rules_block(child)?),
         "@keyframes" => (Keyframes, rules_block(Mode::Keyframes)?),
         "@font-face" => (FontFace, decl_block()?),
         "@page" => (Page, decl_block()?),
         "@property" => (Property, decl_block()?),
         "@counter-style" => (CounterStyle, decl_block()?),
-        "@namespace" if mode == Mode::Nested => return None,
-        "@import" if mode == Mode::Nested => return None,
+        "@namespace" if mode != Mode::Top => return None,
+        "@import" if mode != Mode::Top => return None,
         "@namespace" if at.block_span.is_none() => (Namespace, RuleBlock::None),
         "@import" if at.block_span.is_none() => (Import, RuleBlock::None),
         _ => return None,
@@ -406,6 +430,17 @@ fn decl_text(src: &str, sheet: &Stylesheet, start: u32, len: u32, limits: &Style
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn keyframe_selector(text: &str) -> String {
+    text.split(',')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "from" => "0%".to_owned(),
+            "to" => "100%".to_owned(),
+            _ => part.trim().to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
