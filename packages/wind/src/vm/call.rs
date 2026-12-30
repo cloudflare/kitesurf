@@ -39,6 +39,7 @@ pub(super) use native::{
     SHORTCUT_DIRECT, SHORTCUT_FN_CALL, SHORTCUT_FN_CALL_NATIVE, SHORTCUT_MAP, is_string_replace,
 };
 pub(super) use native::shortcut_id_of as native_shortcut_id;
+pub(in crate::vm) use native::parse_string_number_strict;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";

@@ -605,6 +605,7 @@ fn extra_shortcut(
         Shortcut::NUMBER_TO_STRING => number_to_string(vm, this, first, count),
         Shortcut::STRING_SLICE => string_slice(vm, this, first, second, count),
         Shortcut::NUMBER_CALL => super::parse::number_call(vm, first, count),
+        Shortcut::PARSE_FLOAT => super::parse::parse_float_call(vm, first, count),
         Shortcut::BIGINT_CALL => super::shortcut::bigint_call(vm, count, first),
         Shortcut::OBJ_TO_STRING => super::to_string::object_to_string(vm, this),
         Shortcut::MAP_DELETE | Shortcut::SET_DELETE | Shortcut::MAP_CLEAR | Shortcut::SET_CLEAR => {

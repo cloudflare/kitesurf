@@ -737,6 +737,7 @@ mod typed_array;
 mod hot;
 mod marks;
 mod parse;
+pub(in crate::vm) use parse::parse_string_number_strict;
 mod text_methods;
 mod to_string;
 pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};

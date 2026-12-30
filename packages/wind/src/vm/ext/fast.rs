@@ -79,6 +79,18 @@ pub(super) fn fast_step(
             let base = vm.top_reg_base();
             skip_empty_scope_step(vm, base, word, payload).map(NonZeroI32::get)
         }
+        ExtOp::Pos => {
+            let val = pin.reg(usize::from(payload as u8));
+            let out = if val.is_number() {
+                Some(val)
+            } else {
+                pos_non_number_fast(vm, val)
+            };
+            out.map(|value| {
+                pin.set_reg(usize::from(decode_bx(word) as u8), value);
+                2
+            })
+        }
         ExtOp::ToAddPrim => {
             let val = pin.reg(usize::from(payload as u8));
             (!val.is_object() && !val.is_symbol()).then_some(2)
@@ -120,6 +132,25 @@ pub(super) fn fast_step(
         }
         _ => None,
     }
+}
+
+/// Out-of-line unary `+` conversion for non-numeric primitives and short decimal strings.
+/// Keeping `scan_short_decimal` out of `vm::ext::exec` avoids frame bloat on other ext ops.
+#[inline(never)]
+fn pos_non_number_fast(vm: &Vm, val: Value) -> Option<Value> {
+    if let Some(id) = val.as_string() {
+        return crate::vm::call::parse_string_number_strict(&vm.heap.strings, id);
+    }
+    if let Some(flag) = val.as_bool() {
+        return Some(Value::from_i32(i32::from(flag)));
+    }
+    if val.is_null() {
+        return Some(Value::from_i32(0));
+    }
+    if val.is_undefined() {
+        return Some(Value::from_f64(f64::NAN));
+    }
+    None
 }
 
 /// Writes a register and reports the two-word instruction length.
