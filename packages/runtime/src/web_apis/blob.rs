@@ -16,7 +16,7 @@ use wind::vm::{Vm, get_element, get_own_property_desc, is_callable};
 use crate::binding_macros::{FromJs, IntoJs};
 use crate::idl::BindingContext;
 use crate::idl::types::{BlobIdl, BlobPropertyBag, EndingType, FilePropertyBag};
-use crate::state::{install_data, install_method, make_proto, type_error, with_state, with_state_mut};
+use crate::state::{install_data, install_method, make_proto, type_error, with_state};
 use crate::wind_interface;
 
 use super::dom_exception::{make_dom_exception, throw_dom_exception};
@@ -61,6 +61,11 @@ pub(super) fn blob_url_lookup(url: &str) -> Option<(String, Vec<u8>)> {
         .map(|entry| (entry.content_type.clone(), entry.bytes.clone()))
 }
 
+pub(super) fn new_blob_url() -> Result<String, JsError> {
+    let origin = with_state(|s| s.url.origin().ascii_serialization());
+    Ok(format!("blob:{origin}/{}", crate::csprng_uuid()?))
+}
+
 fn blob_create_object_url(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -81,8 +86,7 @@ fn blob_create_object_url(
     }
     let bytes = js_array_to_bytes(vm, host, bytes_val)?;
     let content_type = get_prop_str(vm, host, blob, "type");
-    let random = with_state_mut(|s| s.next_random_u64());
-    let url = format!("blob:https://kitesurf.invalid/{random:016x}");
+    let url = new_blob_url()?;
     let mut store = blob_url_store();
     store.push(BlobUrlEntry {
         url: url.clone(),

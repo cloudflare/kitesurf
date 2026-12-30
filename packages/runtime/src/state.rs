@@ -914,7 +914,6 @@ pub struct WaveWindState {
     pub custom_elements: FxHashMap<String, Value>,
     pub scroll_x: f64,
     pub scroll_y: f64,
-    pub random_seed: u64,
     /// SplitMix64 state backing `Math.random()`; persists across navigations.
     pub rng_state: u64,
     /// Host date base in ms for `Date.now()` / `HostHooks::now_ms`; 0 means unseeded.
@@ -1083,7 +1082,6 @@ impl WaveWindState {
             custom_elements: FxHashMap::default(),
             scroll_x: 0.0,
             scroll_y: 0.0,
-            random_seed: 0x9E37_79B9_7F4A_7C15,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             date_base_ms: 0.0,
             preloaded_resources: FxHashMap::default(),
@@ -1135,15 +1133,6 @@ impl WaveWindState {
         let obj = value.as_object()?;
         let payload = vm.dom_node_payload(obj)?;
         NodeId::from_raw(payload as u32)
-    }
-
-    pub fn next_random_u64(&mut self) -> u64 {
-        let mut x = self.random_seed;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.random_seed = x;
-        x
     }
 
     /// Returns the next SplitMix64 value in `[0, 1)` for `Math.random()`.

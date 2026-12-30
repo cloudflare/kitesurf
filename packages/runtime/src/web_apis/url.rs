@@ -1542,8 +1542,7 @@ impl UrlIdl for UrlBinding<'_> {
     }
 
     fn static_createObjectURL(_obj: Value) -> Result<String, JsError> {
-        let r = with_state_mut(|s| s.next_random_u64());
-        Ok(format!("blob:https://kitesurf.invalid/{r:016x}"))
+        super::blob::new_blob_url()
     }
 
     fn static_revokeObjectURL(_url: String) -> Result<(), JsError> {
@@ -1661,28 +1660,6 @@ pub(super) fn url_parse_static(
         Some(url) => Ok(Value::from_object(new_url_object(vm, host, &url)?)),
         None => Ok(Value::NULL),
     }
-}
-
-pub(super) fn url_create_object_url(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let r = with_state_mut(|s| s.next_random_u64());
-    Ok(str_value(
-        vm,
-        &format!("blob:https://kitesurf.invalid/{r:016x}"),
-    ))
-}
-
-pub(super) fn url_revoke_object_url(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_href_getter(
@@ -2030,8 +2007,6 @@ wind_interface! {
     fn install_url_statics(vm, host, ctor) {
         method "canParse" => url_can_parse;
         method "parse" => url_parse_static;
-        method "createObjectURL" => url_create_object_url;
-        method "revokeObjectURL" => url_revoke_object_url;
     }
 }
 
