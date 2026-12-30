@@ -45,6 +45,7 @@ pub trait V8HostCallbacks {
         &mut self,
         vm: &mut Vm,
         slot: u32,
+        recv: Value,
         key_id: u32,
         value: Value,
     ) -> Result<bool, JsError>;
@@ -53,6 +54,7 @@ pub trait V8HostCallbacks {
         &mut self,
         vm: &mut Vm,
         slot: u32,
+        recv: Value,
         key: Value,
         value: Value,
     ) -> Result<bool, JsError>;
