@@ -120,6 +120,28 @@ fn invoke_host_num(_fn_id: u32, _argc: u32, _a: [f64; 4]) -> (u32, f64) {
     (0, 0.0)
 }
 
+/// Fills `out` from the host CSPRNG; false when the host has no secure source.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn host_random_bytes(out: &mut [u8]) -> bool {
+    if out.is_empty() {
+        return true;
+    }
+    let req = "{\"op\":\"random_bytes\"}";
+    invoke_host_raw(req, out).is_some_and(|resp| resp.starts_with("{\"ok\":true"))
+}
+
+/// Fills `out` from OS-seeded host entropy for native test hosts.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_random_bytes(out: &mut [u8]) -> bool {
+    use core::hash::BuildHasher;
+    let state = std::collections::hash_map::RandomState::new();
+    for (index, chunk) in out.chunks_mut(8).enumerate() {
+        let word = state.hash_one(index as u64).to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
+    true
+}
+
 fn wasm_call_num_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

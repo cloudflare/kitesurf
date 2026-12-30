@@ -75,11 +75,30 @@ fn parse_page_url(url_str: &str) -> Url {
     Url::parse(url_str).unwrap_or_else(|_| Url::parse("about:blank").expect("valid about:blank"))
 }
 
+/// Fills `bytes` from the platform CSPRNG; false when no secure source is available.
+pub(crate) fn csprng_bytes(bytes: &mut [u8]) -> bool {
+    web_apis::wasm_bridge::host_random_bytes(bytes)
+}
+
+/// Draws a 64-bit security value from the platform CSPRNG.
+pub(crate) fn csprng_u64() -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    csprng_bytes(&mut bytes).then(|| u64::from_le_bytes(bytes))
+}
+
+/// Draws a 64-bit security value, reporting a missing CSPRNG as a JS error.
+pub(crate) fn csprng_u64_js() -> Result<u64, JsError> {
+    csprng_u64().ok_or_else(|| {
+        JsError::new(
+            wind::error::ErrorKind::Error,
+            "cryptographic random source unavailable",
+        )
+    })
+}
+
 /// Draws the instance hash seed from the platform CSPRNG.
 fn hash_seed_source() -> u64 {
-    let mut bytes = [0u8; 8];
-    getrandom::getrandom(&mut bytes).expect("platform CSPRNG unavailable for hash seed");
-    u64::from_le_bytes(bytes)
+    csprng_u64().expect("platform CSPRNG unavailable for hash seed")
 }
 
 /// Installs the Wind hash seed source before the first realm is built.
