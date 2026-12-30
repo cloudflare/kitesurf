@@ -22,6 +22,7 @@ _DEPS = [
     "@crates//:image",
     "@crates//:markup5ever",
     "@crates//:rustc-hash",
+    "@crates//:skrifa",
     "@crates//:stylo",
     "@crates//:stylo_traits",
     "@crates//:url",
@@ -305,6 +306,15 @@ node_test(
     data = [
         ":worker_srcs",
         "//packages/script-gate:pkg",
+    ],
+)
+
+node_test(
+    name = "query_dom_diagnostics_test",
+    args = ["ts/query-dom-diagnostics.test.ts"],
+    data = [
+        ":worker_srcs",
+        "//packages/jsrpc-types:pkg",
     ],
 )
 

@@ -1554,6 +1554,7 @@ dependencies = [
  "image",
  "markup5ever",
  "rustc-hash",
+ "skrifa",
  "stylo",
  "stylo_traits",
  "url",

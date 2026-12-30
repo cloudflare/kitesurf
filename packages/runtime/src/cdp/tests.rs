@@ -772,3 +772,32 @@ fn pump_timers_fires_due_timeouts_without_advancing_far() {
     let fired = engine.eval_js("window.__fired").expect("eval fired");
     assert_eq!(fired, "true");
 }
+
+#[test]
+fn ks_boa_force_collect_reports_heap_gauges() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let response = call(&mut engine, "__ks.boaForceCollect", "{}");
+    let result = result_of(&response);
+    let before = node_num(result, "beforeBytes");
+    let after = node_num(result, "afterBytes");
+    let threshold = node_num(result, "threshold");
+    assert!(
+        before.is_finite() && after.is_finite(),
+        "before={before} after={after}"
+    );
+    assert!(after <= before, "after={after} before={before}");
+    assert!(threshold > 0.0, "threshold={threshold}");
+}
+
+#[test]
+fn ks_font_families_returns_empty_array_and_unknown_method_still_errors() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let response = call(&mut engine, "__ks.fontFamilies", "{}");
+    assert_eq!(node_str(result_of(&response), "json"), "[]");
+    let missing = call(&mut engine, "__ks.noSuchDiagnostic", "{}");
+    let code = missing
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Json::as_f64);
+    assert_eq!(code, Some(-32601.0));
+}

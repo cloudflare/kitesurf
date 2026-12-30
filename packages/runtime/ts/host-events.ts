@@ -17,6 +17,7 @@ import {
 } from "./constants.ts";
 import { decodeCryptoArgs, encodeCryptoResultValue } from "./crypto-codec.ts";
 import { decodeHtmlAttr } from "./html-css-scan.ts";
+import { hasFrameContext } from "./query-dom-diagnostics.ts";
 import {
   bodyBuffer,
   decodeDataUrl,
@@ -139,6 +140,21 @@ function pendingCookieWrites(session: SessionHost): unknown[] {
   return session.pendingCookieWrites;
 }
 
+function withNavigationCookies(
+  session: SessionHost,
+  event: string,
+  params: JsonRecord,
+): JsonRecord {
+  const navigates =
+    event === "kitesurf.formSubmitNavigate" ||
+    (event === "kitesurf.traverseHistory" && !hasFrameContext(session)) ||
+    (event === "kitesurf.navigatedWithinDocument" && params.kind === "navigate");
+  if (!navigates) return params;
+  const cookieWrites = session.pendingCookieWrites.splice(0);
+  if (cookieWrites.length === 0) return params;
+  return { ...params, cookieWrites };
+}
+
 function capForDeadline(capMs: number, deadlineMs: number): number {
   return deadlineMs > 0 ? Math.max(10, Math.min(capMs, deadlineMs - Date.now())) : capMs;
 }
@@ -197,7 +213,10 @@ function absorbFrameEvent(
   return 1;
 }
 
-function absorbFrameEvents(session: SessionHost, events: JsonRecord): {
+function absorbFrameEvents(
+  session: SessionHost,
+  events: JsonRecord,
+): {
   attachedFrames: JsonRecord[];
   count: number;
 } {
@@ -291,7 +310,10 @@ function absorbSameDocumentNavigations(session: SessionHost, events: JsonRecord)
     const nav = isRecord(rawNav) ? rawNav : null;
     if (!nav) continue;
     if (session.bufferingNavs) session.bufferedSameDocNavs.push(nav);
-    else session.emitUpstream("kitesurf.navigatedWithinDocument", nav);
+    else {
+      const event = "kitesurf.navigatedWithinDocument";
+      session.emitUpstream(event, withNavigationCookies(session, event, nav));
+    }
     count += 1;
   }
   return count;
@@ -301,7 +323,8 @@ function absorbHistoryTraversals(session: SessionHost, events: JsonRecord): numb
   let count = 0;
   for (const delta of arrayValue(events.historyTraversals)) {
     if (typeof delta !== "number") continue;
-    session.emitUpstream("kitesurf.traverseHistory", { delta });
+    const event = "kitesurf.traverseHistory";
+    session.emitUpstream(event, withNavigationCookies(session, event, { delta }));
     count += 1;
   }
   return count;
@@ -638,7 +661,11 @@ function failPageSocket(session: SessionHost, id: number, message: string): void
   session.wsCloseRequests.delete(id);
   session.wsSockets.delete(id);
   deliverPageSocketEvent(session, { id, kind: "error" }, true);
-  deliverPageSocketEvent(session, { id, kind: "close", code: 1006, reason: "", wasClean: false }, true);
+  deliverPageSocketEvent(
+    session,
+    { id, kind: "close", code: 1006, reason: "", wasClean: false },
+    true,
+  );
 }
 
 async function handlePageSocketMessage(
@@ -804,14 +831,15 @@ function closePageSocket(session: SessionHost, item: JsonRecord): void {
   try {
     socket.close(code, reason);
   } catch {
-    deliverPageSocketEvent(session, { id, kind: "close", code: 1006, reason: "", wasClean: false }, true);
+    deliverPageSocketEvent(
+      session,
+      { id, kind: "close", code: 1006, reason: "", wasClean: false },
+      true,
+    );
   }
 }
 
-export async function handleWsEvents(
-  session: SessionHost,
-  events: JsonRecord[],
-): Promise<void> {
+export async function handleWsEvents(session: SessionHost, events: JsonRecord[]): Promise<void> {
   for (const item of events) {
     if (!isRecord(item)) continue;
     const kind = typeof item.kind === "string" ? item.kind : "";
@@ -836,8 +864,7 @@ export function closePageSockets(session: SessionHost): void {
 function readWorkerName(session: SessionHost, workerId: number): string {
   try {
     const resp = session.wasm.cdp("Runtime.evaluate", {
-      expression:
-        `(globalThis.__ksWorkerNames && globalThis.__ksWorkerNames[${workerId}]) || ""`,
+      expression: `(globalThis.__ksWorkerNames && globalThis.__ksWorkerNames[${workerId}]) || ""`,
       returnByValue: true,
       awaitPromise: false,
       skipDrain: true,
@@ -1038,10 +1065,7 @@ async function deliverWorkerPostMessage(
   } catch {}
 }
 
-function readReopenedScriptAttrs(
-  session: SessionHost,
-  nodeId: number,
-): ReopenedScriptAttrs | null {
+function readReopenedScriptAttrs(session: SessionHost, nodeId: number): ReopenedScriptAttrs | null {
   let attrs: unknown[] = [];
   try {
     const result = session.wasm.cdp("DOM.getAttributes", { nodeId });
@@ -1056,7 +1080,10 @@ function readReopenedScriptAttrs(
   for (let i = 0; i + 1 < attrs.length; i += 2) {
     const name = String(attrs[i]).toLowerCase();
     if (name === "src") src = decodeHtmlAttr(String(attrs[i + 1]));
-    else if (name === "type") type = String(attrs[i + 1]).trim().toLowerCase();
+    else if (name === "type")
+      type = String(attrs[i + 1])
+        .trim()
+        .toLowerCase();
     else if (name === "nomodule") nomodule = true;
   }
   return { src, type, nomodule };
@@ -1219,11 +1246,7 @@ async function fetchPendingScriptLoadPayload(
   if (url) session.scriptLoadUrls.add(url);
   const corsMode = isModule || crossOrigin ? "cors" : "no-cors";
   const credentials =
-    crossOrigin === "use-credentials"
-      ? "include"
-      : corsMode === "cors"
-        ? "same-origin"
-        : "include";
+    crossOrigin === "use-credentials" ? "include" : corsMode === "cors" ? "same-origin" : "include";
   const headers: HeaderPair[] = [
     ["x-kitesurf-resource-type", "Script"],
     ["x-kitesurf-allow-cross-origin", "1"],
@@ -1367,13 +1390,17 @@ async function processAbsorbedEvents(
   if (absorbed.formSubmits.length > 0) await session.sendUpstreamQueue();
   if (absorbed.reload) {
     session.reloadSerial += 1;
-    session.emitUpstream("kitesurf.navigatedWithinDocument", {
-      url: session.url,
-      previousUrl: session.url,
-      navigationType: "other",
-      kind: "navigate",
-      historyHandling: "reload",
-    });
+    const event = "kitesurf.navigatedWithinDocument";
+    session.emitUpstream(
+      event,
+      withNavigationCookies(session, event, {
+        url: session.url,
+        previousUrl: session.url,
+        navigationType: "other",
+        kind: "navigate",
+        historyHandling: "reload",
+      }),
+    );
     await session.sendUpstreamQueue();
   }
   if (absorbed.attachedFrames.length > 0) {
@@ -1409,10 +1436,10 @@ function emitFormSubmitEvents(session: SessionHost, formSubmits: string[]): void
     const params: JsonRecord = { url: data.url };
     if (typeof data.postData === "string") {
       params.postData = data.postData;
-      params.postContentType =
-        typeof data.postContentType === "string" ? data.postContentType : "";
+      params.postContentType = typeof data.postContentType === "string" ? data.postContentType : "";
     }
-    session.emitUpstream("kitesurf.formSubmitNavigate", params);
+    const event = "kitesurf.formSubmitNavigate";
+    session.emitUpstream(event, withNavigationCookies(session, event, params));
   }
 }
 
@@ -1435,9 +1462,7 @@ async function deliverLoadBatch(
   let fetchedScripts: ScriptLoadPayload[] = [];
   try {
     const tasks: Promise<unknown>[] = [
-      Promise.all(
-        inlineScriptLoads.map((item) => fetchPendingScriptLoadPayload(session, item)),
-      ),
+      Promise.all(inlineScriptLoads.map((item) => fetchPendingScriptLoadPayload(session, item))),
     ];
     for (const item of pendingStyleLoads) {
       tasks.push(deliverPendingStyleLoad(session, item));
@@ -1478,9 +1503,7 @@ async function processPendingLoads(session: SessionHost, events: JsonRecord): Pr
     return false;
   }
   const hasInline =
-    inlineScriptLoads.length > 0 ||
-    pendingStyleLoads.length > 0 ||
-    pendingImageLoads.length > 0;
+    inlineScriptLoads.length > 0 || pendingStyleLoads.length > 0 || pendingImageLoads.length > 0;
   if (hasInline) {
     await deliverLoadBatch(session, inlineScriptLoads, pendingStyleLoads, pendingImageLoads);
   }
@@ -1521,10 +1544,7 @@ async function processPendingFetches(
 ): Promise<boolean> {
   const pending = recordArray(events.pendingFetches);
   if (pending.length === 0) return false;
-  const capMs = capForDeadline(
-    session.initialNavigateFlush || pumpAsync ? 8000 : 1500,
-    deadlineMs,
-  );
+  const capMs = capForDeadline(session.initialNavigateFlush || pumpAsync ? 8000 : 1500, deadlineMs);
   const inlineFetches: JsonRecord[] = [];
   for (const item of pending) {
     if (session.initialNavigateFlush && isCrossOriginItem(session, item)) {
@@ -1608,10 +1628,7 @@ async function processPendingWsEvents(
 ): Promise<boolean> {
   const pending = recordArray(events.pendingWsEvents);
   if (pending.length === 0) return false;
-  const capMs = capForDeadline(
-    session.initialNavigateFlush || pumpAsync ? 8000 : 1500,
-    deadlineMs,
-  );
+  const capMs = capForDeadline(session.initialNavigateFlush || pumpAsync ? 8000 : 1500, deadlineMs);
   const timeout = new Promise<void>((resolve) => setTimeout(resolve, capMs));
   await Promise.race([handleWsEvents(session, pending).catch(() => {}), timeout]);
   return true;
