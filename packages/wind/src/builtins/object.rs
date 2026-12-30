@@ -304,12 +304,6 @@ pub(crate) fn define_mapped_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &
     }
     Ok(true)
 }
-fn sync_array_length(vm: &mut Vm, id: ObjectId, len: u32) {
-    let atom = Atom::LENGTH;
-    let h = vm.heap.header(id);
-    if h.shape != ShapeId::DICT { return; }
-    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) && let Some(e) = dict.get_mut(atom) { e.value = Value::from_number(f64::from(len)); }
-}
 fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
     complete(vm, id)?;
     if let Some(index) = crate::vm::property_cold::atom_index(vm, atom) {
@@ -332,7 +326,12 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
     }
     let h = vm.heap.header(id);
     let is_array = h.kind == ObjectKind::Array;
-    if is_array && index >= super::array_len(vm, id) { let len_atom = Atom::LENGTH; if !crate::builtins::object::array_length::array_length_writable(vm, id, len_atom) { return Ok(false); } }
+    if is_array && index >= crate::vm::property::current_array_length_u32(vm, id, h) {
+        let len_atom = Atom::LENGTH;
+        if !crate::builtins::object::array_length::array_length_writable(vm, id, len_atom) {
+            return Ok(false);
+        }
+    }
     let atom = index_atom(vm, index);
     if let Some(value) = element_value(vm, id, index) {
         let Some(merged) = merge_desc(vm, OwnEntry { flags: crate::vm::property_cold::element_flags(vm.heap.header(id)), value, setter: Value::UNDEFINED }, desc) else { return Ok(false) };
@@ -348,7 +347,14 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
     let plain = !desc.accessor() && desc.writable == Some(true) && desc.enumerable == Some(true) && desc.configurable == Some(true);
     if !plain || own_entry(vm, id, atom).is_some() {
         let ok = define_atom(vm, id, atom, desc)?;
-        if ok && is_array && index >= super::array_len(vm, id) { if index < crate::builtins::MAX_DENSE_ARRAY_LEN { crate::builtins::object::array_length::size_array_storage(vm, id, index + 1)?; } sync_array_length(vm, id, index + 1); }
+        if ok && is_array
+            && index >= crate::vm::property::current_array_length_u32(vm, id, vm.heap.header(id))
+        {
+            if index < crate::builtins::MAX_DENSE_ARRAY_LEN {
+                crate::builtins::object::array_length::size_array_storage(vm, id, index + 1)?;
+            }
+            crate::vm::property::bump_dict_array_length(vm, id, index.saturating_add(1));
+        }
         return Ok(ok);
     }
     if vm.heap.header(id).flags & FLAG_EXTENSIBLE == 0 { return Ok(false); }
@@ -363,7 +369,9 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
         }
     };
     vm.heap.elements.set_elem(elements, index, desc.value.unwrap_or(Value::UNDEFINED));
-    if is_array { sync_array_length(vm, id, super::array_len(vm, id)); }
+    if is_array {
+        crate::vm::property::bump_dict_array_length(vm, id, index.saturating_add(1));
+    }
     bump_proto(vm, id); Ok(true)
 }
 /// Defines or updates one own property using ordinary property semantics.

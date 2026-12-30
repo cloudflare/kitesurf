@@ -12,6 +12,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
 pub(super) mod array_set_length;
+pub(crate) use array_set_length::{bump_dict_array_length, current_array_length_u32};
 pub(super) mod spread;
 mod store;
 pub(crate) use store::{
@@ -476,12 +477,8 @@ pub(crate) fn array_length(vm: &Vm, id: ObjectId) -> u32 {
 }
 /// The length of an array. Very long arrays keep it only in the dictionary, and an element written
 /// past the end updates only the elements, so the larger one is current.
-pub(crate) fn current_array_length(vm: &Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Value {
-    let dict = (header.shape == ShapeId::DICT).then_some(header.aux);
-    let stored = dict
-        .and_then(|raw| vm.heap.dicts.get_raw(raw)?.get(atom)?.value.as_f64())
-        .unwrap_or(0.0);
-    Value::from_number(f64::from(array_length(vm, id)).max(stored))
+pub(crate) fn current_array_length(vm: &Vm, id: ObjectId, header: ObjHeader, _atom: Atom) -> Value {
+    Value::from_number(f64::from(current_array_length_u32(vm, id, header)))
 }
 /// Implements `[[Get]]` for a runtime key value.
 pub fn get_element(
@@ -900,7 +897,8 @@ fn set_ordinary_index(
         Inherited::Absent => {}
     }
     let header = vm.heap.header(id);
-    let grows = header.kind == ObjectKind::Array && index >= array_length(vm, id);
+    let grows =
+        header.kind == ObjectKind::Array && index >= current_array_length_u32(vm, id, header);
     if !header.is_extensible() || grows && !super::reflect_api::is_array_length_writable(vm, header)
     {
         if strict {
@@ -926,6 +924,7 @@ pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value)
         next.elements = Some(elements_id);
         vm.heap.set_header(id, &next);
     }
+    bump_dict_array_length(vm, id, index.saturating_add(1));
     bump_proto_if_needed(vm, id);
 }
 /// Reads a `super` property starting at `start` with `recv` as the receiver.

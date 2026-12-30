@@ -641,8 +641,10 @@ fn view_dictionary(vm: &mut Vm, cells: *mut u64, atom: Atom, id: ObjectId) -> Va
             *cells.add(base as usize + 3),
         )
     };
+    let kind = ((word3 >> 16) & 0xFF) as u8;
     if word0 as u32 != ShapeId::DICT.0
-        || !super::prop_policy::dict_cache_allows(((word3 >> 16) & 0xFF) as u8)
+        || !super::prop_policy::dict_cache_allows(kind)
+        || (kind == ObjectKind::Array as u8 && atom == Atom::LENGTH)
     {
         return Value::EMPTY;
     }

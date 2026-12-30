@@ -1085,6 +1085,9 @@ pub(crate) fn find_by_name(vm: &mut Vm, cells: *mut u64, id: ObjectId, atom: Ato
 #[inline(never)]
 fn find_by_name_slow(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
     let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
+        return Value::EMPTY;
+    }
     let missing = match own_property(vm, id, header, atom) {
         Own::Found(Found::Data(value)) => return value,
         Own::Found(Found::Accessor(_)) | Own::Other => false,

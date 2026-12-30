@@ -457,9 +457,12 @@ fn populate_set_ic(
         let next = add_pic_entry(vm, chunk, cache, entry);
         return store_next(vm, chunk, ic_index, next);
     }
+    let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
     if header.shape == ShapeId::DICT
         && dict_cache_allows(header.kind.as_u8())
         && vm.global_object != Some(id)
+        && !is_private_atom(atom)
+        && !(by_kind && is_kind_computed_atom(vm, atom))
         && let Some(entry) = property::own_private(vm, id, atom)
         && !entry.0.is_accessor()
         && entry.0.is_writable()

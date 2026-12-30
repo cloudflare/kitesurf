@@ -10,9 +10,7 @@ use crate::builtins::object::{Desc, KeyKind, define_data, define_own, element_va
 use crate::builtins::number::is_construct_call;
 use crate::builtins::{boxed_string, proxy};
 use crate::builtins::symbol::SYMBOL_SPECIES;
-use crate::builtins::{
-    R, array_len, array_with_len_proto, ensure_elements, err, make_array_owned_proto,
-};
+use crate::builtins::{R, array_with_len_proto, ensure_elements, err, make_array_owned_proto};
 use crate::error::ErrorKind;
 use crate::heap::{
     DenseView, ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
@@ -315,27 +313,8 @@ fn proto_set_chain(
 }
 
 fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array || header.shape != ShapeId::DICT {
-        return;
-    }
-    let atom = Atom::LENGTH;
-    let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
-        return;
-    };
-    let Some(entry) = dict.get_mut(atom) else {
-        return;
-    };
-    if entry.flags.is_accessor() || !entry.flags.is_writable() {
-        return;
-    }
-    let current = entry
-        .value
-        .as_f64()
-        .or_else(|| entry.value.as_i32().map(f64::from))
-        .unwrap_or(0.0);
-    if index as f64 >= current {
-        entry.value = Value::from_number((index + 1) as f64);
+    if index < u64::from(u32::MAX) {
+        crate::vm::property::bump_dict_array_length(vm, id, (index as u32).saturating_add(1));
     }
 }
 
@@ -615,7 +594,8 @@ pub(super) fn put_at(
         return Err(property_errors::not_extensible(vm, atom));
     }
     if header.kind == ObjectKind::Array {
-        if index >= u64::from(array_len(vm, id)) && !array_length_writable(vm, id) {
+        let cur_len = crate::vm::property::current_array_length_u32(vm, id, header);
+        if index >= u64::from(cur_len) && !array_length_writable(vm, id) {
             return Err(err(ErrorKind::TypeError, "cannot set array length"));
         }
         if let Some(slot) = element_slot

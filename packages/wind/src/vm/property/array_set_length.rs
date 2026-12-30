@@ -92,6 +92,47 @@ pub(in crate::vm) fn shrink_dense_array_fast(vm: &mut Vm, id: ObjectId, new_len:
     }
 }
 
+// Very long arrays can hold their length in the dictionary while index writes grow
+// elements storage, so the larger value is always the current array length.
+pub(crate) fn current_array_length_u32(vm: &Vm, id: ObjectId, header: ObjHeader) -> u32 {
+    let stored = if header.shape == ShapeId::DICT {
+        vm.heap
+            .dicts
+            .get_raw(header.aux)
+            .and_then(|dict| dict.get(Atom::LENGTH))
+            .and_then(|entry| entry.value.as_f64())
+            .map_or(0, |value| value.max(0.0).min(f64::from(u32::MAX)) as u32)
+    } else {
+        0
+    };
+    array_length(vm, id).max(stored)
+}
+
+// Keep a dictionary array's stored `length` entry in sync when an index write extends
+// elements storage, without shrinking an already larger dictionary length.
+pub(crate) fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, new_len: u32) {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array || header.shape != ShapeId::DICT {
+        return;
+    }
+    let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
+        return;
+    };
+    let Some(entry) = dict.get_mut(Atom::LENGTH) else {
+        return;
+    };
+    if entry.flags.is_accessor() || !entry.flags.is_writable() {
+        return;
+    }
+    let current = entry
+        .value
+        .as_f64()
+        .map_or(0, |value| value.max(0.0).min(f64::from(u32::MAX)) as u32);
+    if new_len > current {
+        entry.value = Value::from_number(f64::from(new_len));
+    }
+}
+
 pub(super) fn set_array_length(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -119,17 +160,7 @@ pub(super) fn set_array_length(
         return Ok(false);
     }
     let length_atom = Atom::LENGTH;
-    let stored_len = if header.shape == ShapeId::DICT {
-        vm.heap
-            .dicts
-            .get_raw(header.aux)
-            .and_then(|dict| dict.get(length_atom))
-            .and_then(|entry| entry.value.as_f64())
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let current_len = array_length(vm, id).max(stored_len.max(0.0).min(f64::from(u32::MAX)) as u32);
+    let current_len = current_array_length_u32(vm, id, header);
     let mut final_len = new_len;
     let mut blocked = false;
     if new_len < current_len
@@ -167,7 +198,8 @@ pub(super) fn set_array_length(
             }
         }
         bump_proto_if_needed(vm, id);
-    } else if final_len > MAX_DENSE_ARRAY_LEN
+    }
+    if final_len > MAX_DENSE_ARRAY_LEN
         && let Some(elements_id) = vm.heap.own_elements(id)
         && let Some(mut kind) = vm.heap.elements.get_mut(elements_id)
         && !matches!(&*kind, ElementsKind::Sparse(_))
