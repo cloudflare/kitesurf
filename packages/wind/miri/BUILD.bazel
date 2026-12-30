@@ -303,23 +303,29 @@ miri_wind_test(
     ],
 )
 
+# Five engines (one taking a full GC stress tick) can exceed the 600 s default on slow machines.
+# timeout = "eternal" lifts Bazel's 900 s large-test cap so miri_timeout = 1200 takes effect.
 miri_wind_test(
     name = "wind_stress_generator_panics",
     expect_output = "test result: ok. 1 passed; 0 failed",
+    miri_timeout = 1200,
     test_args = [
         "miri_tests::stress_full::full_generator_panics",
         "--exact",
     ],
+    timeout = "eternal",
 )
 
 miri_wind_test(
     name = "wind_stress_generator_panics_i686",
     expect_output = "test result: ok. 1 passed; 0 failed",
+    miri_timeout = 1200,
     target = "i686-unknown-linux-gnu",
     test_args = [
         "miri_tests::stress_full::full_generator_panics",
         "--exact",
     ],
+    timeout = "eternal",
 )
 
 miri_wind_test(
