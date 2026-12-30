@@ -772,6 +772,9 @@ impl V8HostCallbacks for V8Host {
         this: Value,
         args: &[Value],
     ) -> Option<Result<Value, JsError>> {
+        if class == "DateLocale" {
+            return self.hook_call_date_locale(vm, key, this, args);
+        }
         let method = {
             let _arm = ArmV8Ran;
             let _swap = match enter_crossing(vm, &self.shared) {

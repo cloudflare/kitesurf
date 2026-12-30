@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use js_sys::{Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
-use wind::error::JsError;
+use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, define_own_property, get_property};
@@ -16,16 +16,13 @@ use super::convert::v8_to_wind;
 use super::handles::SharedRef;
 use super::roots::VmRootScope;
 
-const LOCALE_METHODS: [(&str, &[&str]); 2] = [
-    (
-        "Date",
-        &["toLocaleString", "toLocaleDateString", "toLocaleTimeString"],
-    ),
-    (
-        "String",
-        &["localeCompare", "toLocaleLowerCase", "toLocaleUpperCase"],
-    ),
-];
+const LOCALE_METHODS: [(&str, &[&str]); 1] = [(
+    "String",
+    &["localeCompare", "toLocaleLowerCase", "toLocaleUpperCase"],
+)];
+
+const DATE_LOCALE_METHODS: [&str; 3] =
+    ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"];
 
 const INTL_CTORS: [&str; 10] = [
     "Collator",
@@ -50,6 +47,7 @@ struct CapturedIntl {
     ctors: Vec<(&'static str, JsValue, Option<JsValue>, Option<JsValue>)>,
     fns: Vec<(&'static str, JsValue)>,
     locale_methods: Vec<ClassMethods>,
+    date_locale_methods: [Option<JsValue>; 3],
 }
 
 thread_local! {
@@ -310,10 +308,17 @@ fn read_members() -> CapturedIntl {
             .filter_map(|&name| Some((name, v8_get(&from, name)?)));
         locale_methods.push((class, found.collect()));
     }
+    let date_proto = v8_get(&global, "Date").and_then(|ctor| v8_get(&ctor, "prototype"));
+    let date_locale_methods = std::array::from_fn(|index| {
+        date_proto
+            .as_ref()
+            .and_then(|proto| v8_get(proto, DATE_LOCALE_METHODS[index]))
+    });
     CapturedIntl {
         ctors,
         fns,
         locale_methods,
+        date_locale_methods,
     }
 }
 
@@ -324,6 +329,120 @@ pub(crate) fn capture_intl() {
 
 fn captured_intl() -> CapturedIntl {
     CAPTURED_INTL.with(|cell| cell.borrow_mut().get_or_insert_with(read_members).clone())
+}
+
+pub(super) fn captured_date_locale_method(name: &str) -> Option<JsValue> {
+    let index = DATE_LOCALE_METHODS
+        .iter()
+        .position(|&known| known == name)?;
+    captured_intl().date_locale_methods[index].clone()
+}
+
+// Formats Wind and V8 dates through V8's captured locale methods without requiring
+// proxied Wind dates to carry a V8 [[DateValue]] internal slot.
+fn date_locale_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let Some(&name) = DATE_LOCALE_METHODS.get(usize::from(magic)) else {
+        return Err(JsError::from_static(
+            ErrorKind::TypeError,
+            "this is not a Date object",
+        ));
+    };
+    let valid = this.as_object().is_some_and(|id| {
+        vm.heap.is_live(id)
+            && matches!(
+                vm.heap.kind_of(id),
+                wind::heap::ObjectKind::Date | wind::heap::ObjectKind::Host
+            )
+    });
+    if !valid {
+        return Err(JsError::from_static(
+            ErrorKind::TypeError,
+            "this is not a Date object",
+        ));
+    }
+    host.host_call_builtin(vm, "DateLocale", name, this, args)
+        .unwrap_or_else(|| {
+            Err(JsError::from_static(
+                ErrorKind::TypeError,
+                "this is not a Date object",
+            ))
+        })
+}
+
+fn make_date_locale_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    index: usize,
+    name: &str,
+) -> Result<Value, JsError> {
+    let atom = vm.atoms.intern(name);
+    let func = vm.register_magic_native(atom, date_locale_native, index as u16);
+    if let Some(id) = func.as_object() {
+        let mut header = vm.heap.header(id);
+        header.flags &= !wind::heap::FLAG_CTOR;
+        vm.heap.set_header(id, &header);
+    }
+    let mut scope = VmRootScope::enter(vm);
+    scope.root(func);
+    let meta_desc = |value| PropDesc {
+        value: Some(value),
+        writable: Some(false),
+        enumerable: Some(false),
+        configurable: Some(true),
+        ..PropDesc::default()
+    };
+    let name_key = v8_to_wind(scope.vm(), shared, &JsValue::from_str("name"));
+    scope.root(name_key);
+    let name_val = v8_to_wind(scope.vm(), shared, &JsValue::from_str(name));
+    scope.root(name_val);
+    define_own_property(scope.vm(), host, func, name_key, &meta_desc(name_val))?;
+    let len_key = v8_to_wind(scope.vm(), shared, &JsValue::from_str("length"));
+    scope.root(len_key);
+    define_own_property(
+        scope.vm(),
+        host,
+        func,
+        len_key,
+        &meta_desc(Value::from_i32(0)),
+    )?;
+    Ok(func)
+}
+
+fn install_date_locale_methods(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    global: Value,
+    captured: &CapturedIntl,
+    v8_proto: Option<&JsValue>,
+) -> Result<(), JsError> {
+    let mut scope = VmRootScope::enter(vm);
+    let ctor = wind_get(scope.vm(), host, global, "Date")?;
+    scope.root(ctor);
+    let to = wind_get(scope.vm(), host, ctor, "prototype")?;
+    scope.root(to);
+    for (index, &name) in DATE_LOCALE_METHODS.iter().enumerate() {
+        let overridden = v8_proto.filter(|proto| {
+            v8_get(proto, name)
+                .zip(captured.date_locale_methods[index].as_ref())
+                .is_some_and(|(current, pristine)| current != *pristine)
+        });
+        if let Some(proto) = overridden {
+            copy_from_v8(scope.vm(), host, shared, (proto, to), name)?;
+            continue;
+        }
+        let method = make_date_locale_method(scope.vm(), host, shared, index, name)?;
+        scope.root(method);
+        define_rooted(scope.vm(), host, shared, to, name, method)?;
+    }
+    Ok(())
 }
 
 /// Gives the page V8's own `Intl`, locale methods and disposable stacks, which it shares with its
@@ -353,6 +472,8 @@ fn install_in_page(
             copy_from_v8(scope.vm(), host, shared, (&from, to), name)?;
         }
     }
+    let v8_date_proto = v8_get(&v8_global, "Date").and_then(|ctor| v8_get(&ctor, "prototype"));
+    install_date_locale_methods(vm, host, shared, global, captured, v8_date_proto.as_ref())?;
     let format = captured
         .ctors
         .iter()
@@ -397,6 +518,7 @@ fn install_in_frame(
             define_rooted(scope.vm(), host, shared, to, name, wrapped)?;
         }
     }
+    install_date_locale_methods(scope.vm(), host, shared, global, captured, None)?;
     let intl = wind_get(scope.vm(), host, global, "Intl")?;
     let format = wind_get(scope.vm(), host, intl, "NumberFormat")?;
     Ok(format.is_object().then_some(format))
