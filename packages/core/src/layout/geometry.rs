@@ -828,7 +828,7 @@ fn svg_descendant_rect_for_node(
             }
             let css = style.map(|style| {
                 let styles = doc.dom.styles();
-                wave_layout::sand_style::box_style(&styles.pool, style)
+                wave_layout::sand_style::box_style(&styles.pool, style, None)
             });
             let positive_px = |value: LengthPctAuto| match value {
                 LengthPctAuto::Px(px) if px.is_finite() && px > 0.0 => Some(px),
