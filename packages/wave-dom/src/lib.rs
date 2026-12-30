@@ -1114,6 +1114,7 @@ impl Document {
         self.rare_doc_mut().print_media = print;
         self.reparse_deferred_media_styles();
         self.rebuild_device_and_dirty_styles();
+        self.note_sand_sheets_changed();
     }
 
     /// Whether the document prefers a dark color scheme.
@@ -1131,6 +1132,7 @@ impl Document {
         }
         self.rare_doc_mut().dark_color_scheme = dark;
         self.rebuild_device_and_dirty_styles();
+        self.note_sand_sheets_changed();
     }
 
     /// Return the base that URLs in the document's own declarations are relative to. A declaration

@@ -6,6 +6,7 @@
 //! node, tree, order key, media text and disabled flag. A sheet that is disabled or whose media
 //! does not match holds no slot, so its text stays in one place for a later reparse.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use sand::cascade::rule_index::{Origin, RuleIndex, UrlResolver};
@@ -50,7 +51,7 @@ struct SheetEntry {
     media: Option<String>,
     disabled: bool,
     css: Arc<str>,
-    rules: Vec<Rule>,
+    media_rules: OnceCell<Vec<Rule>>,
     base: Option<Url>,
     slot: Option<u16>,
     kept_rules: usize,
@@ -113,7 +114,6 @@ impl SandSheets {
         let order = self.order_for_insert(spec.tree, at);
         let key = self.next_key;
         self.next_key += 1;
-        let rules = parse_media_rules(&spec.css, &self.limits);
         self.entries.push(SheetEntry {
             key,
             owner: spec.owner,
@@ -122,7 +122,7 @@ impl SandSheets {
             media: spec.media.map(str::to_owned),
             disabled: spec.disabled,
             css: spec.css,
-            rules,
+            media_rules: OnceCell::new(),
             base: spec.base.cloned(),
             slot: None,
             kept_rules: 0,
@@ -138,9 +138,8 @@ impl SandSheets {
             return false;
         };
         let joined: Arc<str> = Arc::from(format!("{}{css}", self.entries[idx].css));
-        let rules = parse_media_rules(&joined, &self.limits);
         self.entries[idx].css = joined;
-        self.entries[idx].rules = rules;
+        self.entries[idx].media_rules = OnceCell::new();
         let Some(slot) = self.entries[idx].slot else {
             return true;
         };
@@ -156,7 +155,7 @@ impl SandSheets {
             return false;
         };
         self.deactivate(idx);
-        self.entries[idx].rules = parse_media_rules(&css, &self.limits);
+        self.entries[idx].media_rules = OnceCell::new();
         self.entries[idx].css = css;
         self.activate(idx, env);
         self.note_change();
@@ -172,6 +171,7 @@ impl SandSheets {
             return true;
         }
         self.entries[idx].media = text;
+        self.entries[idx].media_rules = OnceCell::new();
         self.sync_slot(idx, env);
         true
     }
@@ -261,15 +261,11 @@ impl SandSheets {
                 ),
                 None => (true, true),
             };
-            let flipped = changed_media_selectors_in(
-                &entry.rules,
-                &entry.css,
-                old,
-                new,
-                was,
-                is,
-                &self.limits,
-            )?;
+            let rules = entry
+                .media_rules
+                .get_or_init(|| parse_media_rules(&entry.css, &self.limits, entry.media.is_some()));
+            let flipped =
+                changed_media_selectors_in(rules, &entry.css, old, new, was, is, &self.limits)?;
             out.extend(flipped);
         }
         Some(out)
@@ -425,10 +421,40 @@ impl SandSheets {
 }
 
 /// Parses a sheet's rules once for media flips; a flip never parses it again.
-fn parse_media_rules(css: &str, limits: &StyleLimits) -> Vec<Rule> {
+fn parse_media_rules(css: &str, limits: &StyleLimits, keep_all: bool) -> Vec<Rule> {
     #[cfg(test)]
     SHEET_PARSES.with(|count| count.set(count.get() + 1));
-    parse_stylesheet(css, limits).rules
+    let rules = parse_stylesheet(css, limits).rules;
+    if keep_all {
+        return rules;
+    }
+    keep_media_rules(rules, css, false)
+}
+
+/// Keeps the rules under `@media` with the at rules around them.
+fn keep_media_rules(rules: Vec<Rule>, src: &str, inside: bool) -> Vec<Rule> {
+    let mut out = Vec::new();
+    for mut rule in rules {
+        match &mut rule {
+            Rule::Style(style) => {
+                let nested = std::mem::take(&mut style.nested_rules);
+                style.nested_rules = keep_media_rules(nested, src, inside);
+                if inside || !style.nested_rules.is_empty() {
+                    out.push(rule);
+                }
+            }
+            Rule::At(at) => {
+                let name = at.name_span.slice(src).trim().trim_start_matches('@');
+                let is_media = name.eq_ignore_ascii_case("media");
+                let nested = std::mem::take(&mut at.nested_rules);
+                at.nested_rules = keep_media_rules(nested, src, inside || is_media);
+                if inside || is_media || !at.nested_rules.is_empty() {
+                    out.push(rule);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

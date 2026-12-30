@@ -8,9 +8,10 @@ use sand::cascade::{AuthorSheet, DocumentIndex};
 pub use sand::cascade::DocumentStyles;
 pub use sand::computed::{StyleId, StylePool};
 use sand::conditional::eval_media_query_list;
-use sand::dom::{DefaultFontMetrics, DomView, ElementState, MediaEnv, NamespaceId, NodeId};
+use sand::dom::{DefaultFontMetrics, DomView, ElementState, MediaEnv, MediaType, NamespaceId, NodeId};
 use sand::limits::StyleLimits;
 use sand::SandConfig;
+use style::queries::values::PrefersReducedMotion;
 use stylo_dom::ElementState as StyloState;
 use crate::element::{ElementData, EL_HAS_ID, EL_HAS_PART, EL_HAS_STYLE_ATTR};
 use crate::{Document, NodeId as WaveNodeId, NodeKind};
@@ -446,6 +447,24 @@ impl MediaEnv for SandDom<'_> {
     }
     fn device_pixel_ratio(&self) -> f32 {
         self.doc.viewport().hidpi_scale
+    }
+    fn media_type(&self) -> MediaType {
+        if self.doc.is_print_media() {
+            MediaType::Print
+        } else {
+            MediaType::Screen
+        }
+    }
+    fn prefers_dark_color_scheme(&self) -> bool {
+        self.doc.is_dark_color_scheme()
+    }
+    fn prefers_reduced_motion(&self) -> bool {
+        self.doc
+            .stylist()
+            .device()
+            .media_data()
+            .prefers_reduced_motion
+            == PrefersReducedMotion::Reduce
     }
 }
 

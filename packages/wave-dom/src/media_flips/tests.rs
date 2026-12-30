@@ -39,6 +39,16 @@ fn reds(doc: &Document) -> Vec<&'static str> {
     ids.into_iter().filter(|id| is_red(doc, id)).collect()
 }
 
+fn sand_color(doc: &Document, id: &str) -> String {
+    let node = by_id(doc, id);
+    let styles = doc.styles();
+    let style = styles.style_for(node.index() as usize);
+    styles
+        .pool
+        .serialize_property(style, "color")
+        .expect("a color")
+}
+
 #[test]
 fn only_what_a_flipped_rule_matches_restyles() {
     let mut doc = styled("@media (max-width: 1000px) { .x, li::before { color: red } }");
@@ -148,12 +158,17 @@ fn a_flip_updates_sand_styles_too() {
 }
 
 #[test]
-fn a_flip_parses_no_sheet() {
+fn a_flip_parses_a_sheet_at_most_once() {
     let mut doc = styled("@media (max-width: 1000px) { .x { color: red } }");
     crate::sand_sheets::reset_sheet_parse_count();
     set_width(&mut doc, 900.0);
     doc.resolve_styles();
     assert_eq!(reds(&doc), ["a"]);
+    assert_eq!(crate::sand_sheets::sheet_parse_count(), 1);
+    crate::sand_sheets::reset_sheet_parse_count();
+    set_width(&mut doc, 1200.0);
+    doc.resolve_styles();
+    assert_eq!(reds(&doc), [""; 0]);
     assert_eq!(crate::sand_sheets::sheet_parse_count(), 0);
 }
 
@@ -206,6 +221,112 @@ fn a_dark_scheme_flip_restyles_its_elements() {
     doc.set_color_scheme(true);
     doc.resolve_styles();
     assert_eq!(reds(&doc), ["a"]);
+}
+
+#[test]
+fn sand_styles_flip_with_print_and_dark_media() {
+    let mut doc = Document::from_html(
+        "<!doctype html><style>@media print { #p { color: red } } \
+         @media (prefers-color-scheme: dark) { #d { color: red } }</style>\
+         <p id=p>x</p><p id=d>x</p>",
+    );
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "p"), "rgb(0, 0, 0)");
+    assert_eq!(sand_color(&doc, "d"), "rgb(0, 0, 0)");
+    doc.set_media_type(true);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "p"), "rgb(255, 0, 0)");
+    doc.set_color_scheme(true);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "d"), "rgb(255, 0, 0)");
+    doc.set_media_type(false);
+    doc.set_color_scheme(false);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "p"), "rgb(0, 0, 0)");
+    assert_eq!(sand_color(&doc, "d"), "rgb(0, 0, 0)");
+}
+
+#[test]
+fn sand_styles_flip_with_a_linked_print_media_attribute() {
+    let mut doc = Document::from_html("<!doctype html><link id=l rel=stylesheet><p id=p>x</p>");
+    let link = by_id(&doc, "l");
+    doc.add_linked_stylesheet(link, "#p { color: red }", Some("print"));
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "p"), "rgb(0, 0, 0)");
+    doc.set_media_type(true);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "p"), "rgb(255, 0, 0)");
+    doc.set_media_type(false);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "p"), "rgb(0, 0, 0)");
+}
+
+#[test]
+fn sand_styles_flip_light_dark_with_the_color_scheme() {
+    let mut doc = Document::from_html(
+        "<!doctype html><style>#a { color-scheme: light dark; \
+         color: light-dark(red, blue) }</style><p id=a>x</p>",
+    );
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "a"), "rgb(255, 0, 0)");
+    doc.set_color_scheme(true);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "a"), "rgb(0, 0, 255)");
+    doc.set_color_scheme(false);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "a"), "rgb(255, 0, 0)");
+}
+
+#[test]
+fn sand_styles_flip_system_colors_with_the_color_scheme() {
+    let mut doc = Document::from_html(
+        "<!doctype html><style>#a { color-scheme: light dark; color: CanvasText } \
+         #b { color-scheme: dark; color: CanvasText }</style><p id=a>x</p><p id=b>x</p>",
+    );
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "a"), "rgb(0, 0, 0)");
+    assert_eq!(sand_color(&doc, "b"), "rgb(255, 255, 255)");
+    doc.set_color_scheme(true);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "a"), "rgb(255, 255, 255)");
+    doc.set_color_scheme(false);
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, "a"), "rgb(0, 0, 0)");
+}
+
+#[test]
+fn sand_styles_flip_inside_a_shadow_root() {
+    let mut doc = Document::from_html("<!doctype html><div id=host></div>");
+    let host = by_id(&doc, "host");
+    let shadow = doc
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow");
+    doc.set_inner_html(
+        shadow,
+        "<style>@media print { #s { color: red } }</style><p id=s>x</p>",
+    );
+    doc.flush_slot_assignments();
+    doc.settle_style_elements();
+    doc.resolve_styles();
+    let s = doc
+        .query_selector(shadow, "#s")
+        .expect("selector")
+        .expect("s");
+    let color = |doc: &Document| {
+        let styles = doc.styles();
+        let style = styles.style_for(s.index() as usize);
+        styles
+            .pool
+            .serialize_property(style, "color")
+            .expect("color")
+    };
+    assert_eq!(color(&doc), "rgb(0, 0, 0)");
+    doc.set_media_type(true);
+    doc.resolve_styles();
+    assert_eq!(color(&doc), "rgb(255, 0, 0)");
+    doc.set_media_type(false);
+    doc.resolve_styles();
+    assert_eq!(color(&doc), "rgb(0, 0, 0)");
 }
 
 #[test]

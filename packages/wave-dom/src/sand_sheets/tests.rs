@@ -90,6 +90,59 @@ fn viewport_change_reparses_media_rules() {
 }
 
 #[test]
+fn adding_and_appending_sheets_parses_nothing_extra() {
+    let media = env(800.0);
+    let mut sheets = SandSheets::new();
+    reset_sheet_parse_count();
+    let key = sheets.add_sheet(
+        spec("@media (max-width: 1000px) { p { color: red } }"),
+        &media,
+    );
+    assert!(sheets.append_css(key, " div { color: blue }", &media));
+    assert!(sheets.replace_sheet(key, Arc::from("@media print { p { color: red } }"), &media));
+    assert_eq!(sheet_parse_count(), 0);
+}
+
+#[test]
+fn a_media_change_parses_a_sheet_once() {
+    let old = env(1200.0);
+    let new = env(900.0);
+    let mut sheets = SandSheets::new();
+    sheets.add_sheet(
+        spec("@media (max-width: 1000px) { p { color: red } }"),
+        &old,
+    );
+    reset_sheet_parse_count();
+    assert_eq!(
+        sheets.changed_media_selectors(&old, &new),
+        Some(vec!["p".to_owned()])
+    );
+    assert_eq!(sheet_parse_count(), 1);
+    reset_sheet_parse_count();
+    assert_eq!(
+        sheets.changed_media_selectors(&old, &new),
+        Some(vec!["p".to_owned()])
+    );
+    assert_eq!(sheet_parse_count(), 0);
+}
+
+#[test]
+fn a_sheet_without_media_keeps_no_rules_for_a_change() {
+    let old = env(1200.0);
+    let new = env(900.0);
+    let mut sheets = SandSheets::new();
+    let key = sheets.add_sheet(spec("div { color: blue }"), &old);
+    assert!(sheets
+        .changed_media_selectors(&old, &new)
+        .is_some_and(|selectors| selectors.is_empty()));
+    let idx = sheets.index_of(key).expect("sheet");
+    assert!(sheets.entries[idx]
+        .media_rules
+        .get()
+        .is_some_and(Vec::is_empty));
+}
+
+#[test]
 fn shadow_sheets_share_text_and_go_with_their_owner() {
     let media = env(800.0);
     let host = NodeId::from_index(1).expect("node");
