@@ -301,14 +301,14 @@ impl DomView for SandDom<'_> {
 /// One author stylesheet and the shadow root that owns it, or `None` for the document.
 pub struct OwnedAuthorSheet {
     pub css: String,
-    pub owner: Option<NodeId>,
+    pub owner: Option<WaveNodeId>,
+    pub media: Option<String>,
 }
-
 impl OwnedAuthorSheet {
     pub fn as_sheet(&self) -> AuthorSheet<'_> {
         AuthorSheet {
             css: &self.css,
-            owner: self.owner,
+            owner: self.owner.map(|id| NodeId(id.index())),
             resolve_url: None,
         }
     }
@@ -339,7 +339,7 @@ pub fn collect_author_sheets(doc: &Document) -> Vec<OwnedAuthorSheet> {
     collect_tree_sheets(doc, doc.root(), None, &media, &limits, &mut out);
     for (node, links) in doc.iter_nodes() {
         if links.kind == NodeKind::ShadowRoot {
-            let owner = Some(NodeId(node.index()));
+            let owner = Some(node);
             collect_tree_sheets(doc, node, owner, &media, &limits, &mut out);
         }
     }
@@ -349,7 +349,7 @@ pub fn collect_author_sheets(doc: &Document) -> Vec<OwnedAuthorSheet> {
 fn collect_tree_sheets(
     doc: &Document,
     root: WaveNodeId,
-    owner: Option<NodeId>,
+    owner: Option<WaveNodeId>,
     media: &SandDom<'_>,
     limits: &StyleLimits,
     out: &mut Vec<OwnedAuthorSheet>,
@@ -357,9 +357,15 @@ fn collect_tree_sheets(
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if is_style_element(doc, node) && style_media_matches(doc, node, media, limits) {
+            let media_text = media
+                .element(NodeId(node.index()))
+                .and_then(|el| media.element_attr(el, "media"))
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned);
             out.push(OwnedAuthorSheet {
                 css: crate::flat_tree::text_content(doc, node),
                 owner,
+                media: media_text,
             });
         }
         let mut children = doc.children(node);

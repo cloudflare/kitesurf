@@ -3096,6 +3096,7 @@ impl Builder<'_, '_> {
         self.reserve_sheet(src.len());
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
+        let is_default_ua = src.len() == ua.len() && src.as_ptr() == ua.as_ptr();
         let cached = if is_default_ua {
             default_ua_rules(limits)
         } else {
