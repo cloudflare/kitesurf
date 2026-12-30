@@ -289,6 +289,8 @@ fn collect_root(
         }
     }
     let root_node_id = boxes.get(root).and_then(|b| b.node_id);
+    let carry_owner = root_node_id.is_some() && ctx.doc.is_some();
+    let mut owners: Vec<CbOwner> = Vec::new();
     if let Some(root_node) = boxes.get(root) {
         if root_node.kind == BoxKind::Text {
             if root_node.is_placeholder_line() {
@@ -345,6 +347,9 @@ fn collect_root(
     while let Some(visit) = s.visit_stack.pop() {
         let (id, off_x, off_y, base) = match visit {
             Visit::Exit(edge, close, style_id) => {
+                if carry_owner {
+                    owners.pop();
+                }
                 push_bidi_close(s, close, style_id);
                 s.raw.push(Raw::Edge(edge, false));
                 open_rubies -= usize::from(is_ruby(style_id));
@@ -353,6 +358,7 @@ fn collect_root(
             Visit::Enter(id, x, y, base) => (id, x, y, base),
         };
         let Some(node) = boxes.get(id) else { continue };
+        let scope = owners.last().copied().unwrap_or_default();
         let is_break = node.kind == BoxKind::Inline && is_br_node(ctx, node.node_id);
         if !is_break {
             first_line_break_before(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
@@ -363,7 +369,11 @@ fn collect_root(
                 continue;
             }
             let fixed = node_style.position == PositionKind::Fixed;
-            let owner = inline_cb_owner(ctx, node.node_id, root_node_id, fixed, s);
+            let owner = if carry_owner {
+                carried_owner(ctx, s, node.node_id, scope, fixed)
+            } else {
+                inline_cb_owner(ctx, node.node_id, root_node_id, fixed, s)
+            };
             if node_style.original_inline_level() {
                 s.raw.push(Raw::Oof(id, fixed, owner, (off_x, off_y)));
             } else {
@@ -379,7 +389,11 @@ fn collect_root(
                     prior_space = false;
                     continue;
                 }
-                let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
+                let owner = if carry_owner {
+                    carried_owner(ctx, s, node.node_id, scope, false)
+                } else {
+                    inline_cb_owner(ctx, node.node_id, root_node_id, false, s)
+                };
                 let original = node.style_id;
                 let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
                 let style_id = first_line_style_at(ctx, s, node.node_id, original, offset);
@@ -446,6 +460,10 @@ fn collect_root(
                 if is_element(ctx, node.node_id, "wbr") {
                     push_break_chance(s);
                     continue;
+                }
+                if carry_owner {
+                    let style = boxes.style_by_id(node.style_id);
+                    owners.push(child_owner(node.node_id, root_node_id, style, scope));
                 }
                 let original_style = node.style_id;
                 let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
@@ -554,7 +572,11 @@ fn collect_root(
             }
             _ if node_style.float != FloatSide::None => s.raw.push(Raw::Float(id, off_x, off_y)),
             BoxKind::Ruby => {
-                let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
+                let owner = if carry_owner {
+                    carried_owner(ctx, s, node.node_id, scope, false)
+                } else {
+                    inline_cb_owner(ctx, node.node_id, root_node_id, false, s)
+                };
                 let keeps_space = seen && !prior_space;
                 let space_after = push_ruby(ctx, s, id, owner, base, keeps_space);
                 // The annotation's text stands between the base and what follows.
@@ -566,7 +588,11 @@ fn collect_root(
                 seen = true;
             }
             _ if is_inline_level_box(node.kind, node_style.display) => {
-                let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
+                let owner = if carry_owner {
+                    carried_owner(ctx, s, node.node_id, scope, false)
+                } else {
+                    inline_cb_owner(ctx, node.node_id, root_node_id, false, s)
+                };
                 let base = s.alignment.atomic(base, node_style.vertical_align);
                 push_atomic(s, id, owner, base, (off_x, off_y));
                 seen = true;
@@ -703,13 +729,59 @@ fn inline_cb_owner(
         if owns != Some(true) {
             continue;
         }
-        if !s.relative_owners.contains_key(&anc) {
-            let sid = resolve_dom_style(ctx, s, anc)?;
-            s.relative_owners.insert(anc, RelativeOwner::new(sid));
-        }
-        return Some(anc);
+        return ensure_relative_owner(ctx, s, anc);
     }
     None
+}
+
+// Carried inline owner: fixed boxes skip relative ancestors, so they track filters separately.
+#[derive(Clone, Copy, Default)]
+struct CbOwner {
+    any: Option<NodeId>,
+    filtered: Option<NodeId>,
+}
+
+fn child_owner(
+    node_id: Option<NodeId>,
+    root_node: Option<NodeId>,
+    style: &BoxStyle,
+    parent: CbOwner,
+) -> CbOwner {
+    let Some(node_id) = node_id else {
+        return parent;
+    };
+    let owns = style.display.is_inline_element() && Some(node_id) != root_node;
+    let filtered = owns && (style.has_filter() || style.has_backdrop_filter());
+    if !filtered && !(owns && style.position == PositionKind::Relative) {
+        return parent;
+    }
+    CbOwner {
+        any: Some(node_id),
+        filtered: filtered.then_some(node_id).or(parent.filtered),
+    }
+}
+
+fn carried_owner(
+    ctx: &mut LayoutCtx<'_>,
+    s: &mut InlineScratch,
+    node_id: Option<NodeId>,
+    scope: CbOwner,
+    fixed: bool,
+) -> Option<NodeId> {
+    let owner = if fixed { scope.filtered } else { scope.any };
+    ensure_relative_owner(ctx, s, node_id.and(owner)?)
+}
+
+fn ensure_relative_owner(
+    ctx: &mut LayoutCtx<'_>,
+    s: &mut InlineScratch,
+    owner: NodeId,
+) -> Option<NodeId> {
+    if !s.relative_owners.contains_key(&owner) {
+        let sid = resolve_dom_style(ctx, s, owner)?;
+        s.relative_owners.insert(owner, RelativeOwner::new(sid));
+    }
+    Some(owner)
 }
 
 fn uses_basis(style: &BoxStyle) -> bool {
