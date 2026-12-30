@@ -44,10 +44,29 @@ impl Lines {
         let lines = tree.get(root).map_or(&[][..], |root| tree.lines_for(root));
         let item_count: usize = lines.iter().map(|line| tree.line_items(line).len()).sum();
         let mut items: Vec<LineItem> = Vec::with_capacity(item_count);
+        let mut glyphs: Vec<FragmentGlyph> = Vec::new();
         let mut all = Vec::with_capacity(lines.len());
         for line in lines {
             let start = items.len();
-            items.extend_from_slice(tree.line_items(line));
+            for item in tree.line_items(line) {
+                let mut item = item.clone();
+                if let LineItem::TextRun {
+                    glyph_start,
+                    glyph_len,
+                    ..
+                } = &mut item
+                {
+                    let from = *glyph_start as usize;
+                    let run = tree
+                        .glyphs()
+                        .get(from..from + *glyph_len as usize)
+                        .unwrap_or(&[]);
+                    *glyph_start = glyphs.len() as u32;
+                    *glyph_len = run.len() as u32;
+                    glyphs.extend_from_slice(run);
+                }
+                items.push(item);
+            }
             all.push(LineBox {
                 item_start: start as u32,
                 item_len: (items.len() - start) as u32,
@@ -57,7 +76,7 @@ impl Lines {
         Self {
             all: all.into(),
             items: items.into(),
-            glyphs: tree.glyphs().into(),
+            glyphs: glyphs.into(),
         }
     }
 
@@ -75,7 +94,7 @@ impl Lines {
     }
 
     fn run(&self, item: &LineItem) -> Option<Run<'_>> {
-        Run::new(&self.glyphs, item)
+        Run::new(&self.glyphs[..], item)
     }
 
     fn items_of(&self, line: &LineBox) -> &[LineItem] {

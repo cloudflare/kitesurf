@@ -36,10 +36,9 @@ fn nested_column(fragments: &FragmentTree, id: FragmentId) -> Option<NestedColum
 }
 
 fn run_glyphs(fragments: &FragmentTree, start: u32, len: u32) -> &[FragmentGlyph] {
-    let glyphs = fragments.glyphs();
-    let from = (start as usize).min(glyphs.len());
-    let to = from.saturating_add(len as usize).min(glyphs.len());
-    &glyphs[from..to]
+    let from = start as usize;
+    let to = from.saturating_add(len as usize);
+    fragments.glyphs().get(from..to).unwrap_or(&[])
 }
 
 /// The characters of a part and which of them belong to each line item. The items of a nested

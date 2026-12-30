@@ -235,7 +235,7 @@ fn line_boxes_glyphs_and_side_tables_store_ranges() {
         ..Default::default()
     };
     assert_eq!(tree.push_glyphs(&[glyph, glyph]), (0, 2));
-    assert_eq!(tree.glyphs(), &[glyph, glyph]);
+    assert_eq!(tree.glyphs().get(0..2), Some(&[glyph, glyph][..]));
     let shaped = ShapedGlyph {
         glyph_id: 7,
         cluster: 2,
@@ -815,4 +815,175 @@ fn a_text_in_a_freed_block_lays_out_again_with_its_record() {
     let ends = tree.evicted_layout(again).map(|layout| layout.lines_end);
     assert_eq!(ends, Some(12.0));
     assert_eq!(tree.fragments_for_node(text_node), &[again]);
+}
+
+fn glyph_item(glyph_start: u32, glyph_len: u32, x: f32) -> LineItem {
+    LineItem::TextRun {
+        node_id: None,
+        generated_by: None,
+        font_id: 0,
+        font_size_px: 10.0,
+        glyph_start,
+        glyph_len,
+        source_start: 0,
+        source_end: 0,
+        x,
+        y: 0.0,
+        width: 10.0,
+        is_rtl: false,
+        is_vertical: false,
+    }
+}
+
+#[test]
+fn span_arena_keeps_spans_whole_at_chunk_borders() {
+    let mut arena: super::SpanArena<u32> = Default::default();
+    let first = arena.push_span(&[0]);
+    assert_eq!(arena.chunk_bytes(), vec![16 * size_of::<u32>()]);
+    let rest: Vec<u32> = (1..16_000).collect();
+    let second = arena.push_span(&rest);
+    assert_eq!(arena.get(first, 1), &[0]);
+    assert_eq!(arena.get(second, rest.len()), rest.as_slice());
+    let crossing: Vec<u32> = (0..400).collect();
+    let third = arena.push_span(&crossing);
+    assert_eq!(arena.get(third, crossing.len()), crossing.as_slice());
+    assert_eq!(arena.get(second, rest.len()), rest.as_slice());
+    assert!(arena.chunk_bytes().iter().all(|&bytes| bytes <= 64 * 1024));
+    assert_eq!(arena.get(third, 10_000), &[] as &[u32]);
+}
+
+#[test]
+fn span_arena_gives_a_long_span_its_own_chunk() {
+    let mut arena: super::SpanArena<u32> = Default::default();
+    let long: Vec<u32> = (0..40_000).collect();
+    let start = arena.push_span(&long);
+    assert_eq!(arena.get(start, long.len()), long.as_slice());
+    let small = arena.push_span(&[7, 8]);
+    assert_eq!(arena.get(small, 2), &[7, 8]);
+    assert_eq!(arena.len(), long.len() + 2);
+    assert_eq!(arena.chunk_bytes()[0], long.len() * size_of::<u32>());
+}
+
+#[test]
+fn span_arena_truncates_across_chunks_and_pushes_after() {
+    let mut arena: super::SpanArena<u32> = Default::default();
+    let first: Vec<u32> = (0..16_000).collect();
+    let a = arena.push_span(&first);
+    let mark = arena.len();
+    let b = arena.push_span(&(0..400).collect::<Vec<_>>());
+    let c = arena.push_span(&(0..40_000).collect::<Vec<_>>());
+    arena.truncate(mark);
+    assert_eq!(arena.len(), mark);
+    assert_eq!(arena.get(a, first.len()), first.as_slice());
+    assert!(arena.get(b, 400).is_empty());
+    assert!(arena.get(c, 40_000).is_empty());
+    let after = arena.push_span(&[1, 2, 3]);
+    assert_eq!(arena.get(after, 3), &[1, 2, 3]);
+    assert_eq!(arena.get(a, first.len()), first.as_slice());
+    arena.truncate(100);
+    assert_eq!(arena.len(), 100);
+    let tail = arena.push_span(&[9]);
+    assert_eq!(arena.get(tail, 1), &[9]);
+    assert_eq!(arena.get(a, 100), &first[..100]);
+}
+
+#[test]
+fn compact_keeps_every_line_item_and_glyph_span() {
+    let mut tree = FragmentTree::new();
+    let mut expected = Vec::new();
+    for fragment_index in 0..6u32 {
+        let id = tree.alloc_fragment(empty_fragment(fragment_index, None));
+        let mut lines = Vec::new();
+        let mut model = Vec::new();
+        for line_index in 0..40u32 {
+            let glyphs: Vec<FragmentGlyph> = (0..25)
+                .map(|glyph| FragmentGlyph {
+                    glyph_id: line_index * 25 + glyph,
+                    ..Default::default()
+                })
+                .collect();
+            let (glyph_start, glyph_len) = tree.push_glyphs(&glyphs);
+            let item = glyph_item(glyph_start, glyph_len, line_index as f32);
+            let (item_start, item_len) = tree.push_line_items(std::slice::from_ref(&item));
+            lines.push(LineBox {
+                item_start,
+                item_len,
+                baseline: line_index as f32,
+                ..Default::default()
+            });
+            model.push((line_index as f32, glyphs));
+        }
+        let (start, len) = tree.push_lines(lines);
+        tree.get_mut(id)
+            .expect("fragment")
+            .set_payload(FragmentPayload::LineRange { start, len });
+        expected.push((id, model));
+    }
+    tree.push_lines([LineBox::default()]);
+    tree.line_epoch = tree.line_epoch.wrapping_add(1);
+    tree.compact(&mut crate::round_grid::RoundBackup::default());
+    for (id, model) in expected {
+        let lines = tree.lines_for(tree.get(id).expect("fragment after compact"));
+        assert_eq!(lines.len(), model.len());
+        for (line, (baseline, expected_glyphs)) in lines.iter().zip(&model) {
+            assert_eq!(line.baseline, *baseline);
+            let items = tree.line_items(line);
+            assert_eq!(items.len(), 1);
+            let LineItem::TextRun {
+                glyph_start,
+                glyph_len,
+                ..
+            } = items[0]
+            else {
+                panic!("expected a text run");
+            };
+            let range = glyph_start as usize..(glyph_start + glyph_len) as usize;
+            assert_eq!(tree.glyphs().get(range), Some(expected_glyphs.as_slice()));
+        }
+    }
+}
+
+#[test]
+fn twenty_thousand_glyphs_keep_lines_and_items() {
+    let mut tree = FragmentTree::new();
+    let root = tree.alloc_fragment(empty_fragment(0, None));
+    let mut lines = Vec::new();
+    let mut model_items = Vec::new();
+    let mut model_glyphs = Vec::new();
+    for line_index in 0..200u32 {
+        let glyphs: Vec<FragmentGlyph> = (0..100)
+            .map(|glyph| FragmentGlyph {
+                glyph_id: line_index * 100 + glyph,
+                ..Default::default()
+            })
+            .collect();
+        model_glyphs.extend_from_slice(&glyphs);
+        let (glyph_start, glyph_len) = tree.push_glyphs(&glyphs);
+        let item = glyph_item(glyph_start, glyph_len, line_index as f32);
+        let (item_start, item_len) = tree.push_line_items(std::slice::from_ref(&item));
+        lines.push(LineBox {
+            item_start,
+            item_len,
+            baseline: line_index as f32,
+            ..Default::default()
+        });
+        model_items.push(item);
+    }
+    let (start, len) = tree.push_lines(lines.clone());
+    tree.get_mut(root)
+        .expect("root")
+        .set_payload(FragmentPayload::LineRange { start, len });
+    let stored = tree.lines_for(tree.get(root).expect("root"));
+    assert_eq!(stored, lines.as_slice());
+    for (line, model) in stored.iter().zip(&model_items) {
+        assert_eq!(tree.line_items(line), std::slice::from_ref(model));
+    }
+    assert_eq!(tree.glyphs().len(), 20_000);
+    let collected: Vec<FragmentGlyph> = tree.shaped_glyphs.iter().copied().collect();
+    assert_eq!(collected, model_glyphs);
+    assert!(tree
+        .shaped_glyphs
+        .chunk_bytes()
+        .iter()
+        .all(|&bytes| bytes <= 64 * 1024));
 }

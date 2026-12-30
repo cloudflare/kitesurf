@@ -313,20 +313,12 @@ impl FragmentTree {
                 // child lists avoids searching the whole copied subtree for each of them.
                 let atoms: FxHashMap<FragmentId, FragmentId> =
                     src.children(src_id).zip(self.children(new_id)).collect();
-                let start = start as usize;
-                let lines = src
-                    .lines
-                    .get(start..start.saturating_add(len as usize))
-                    .unwrap_or(&[]);
+                let lines = src.lines.get(start, len as usize);
                 let mut new_lines: SmallVec<[LineBox; 4]> = SmallVec::with_capacity(lines.len());
                 let mut nodes: SmallVec<[NodeId; 4]> = SmallVec::new();
                 for line in lines {
                     let mut copied = *line;
-                    let item_start = line.item_start as usize;
-                    let items = src
-                        .line_items
-                        .get(item_start..item_start.saturating_add(line.item_len as usize))
-                        .unwrap_or(&[]);
+                    let items = src.line_items.get(line.item_start, line.item_len as usize);
                     let mut new_items: SmallVec<[LineItem; 4]> =
                         SmallVec::with_capacity(items.len());
                     for item in items {
@@ -390,11 +382,7 @@ impl FragmentTree {
                 if let Some(node) = *node_id {
                     nodes.push(node);
                 }
-                let gs = *glyph_start as usize;
-                let glyphs = src
-                    .shaped_glyphs
-                    .get(gs..gs.saturating_add(*glyph_len as usize))
-                    .unwrap_or(&[]);
+                let glyphs = src.shaped_glyphs.get(*glyph_start, *glyph_len as usize);
                 let (new_start, new_len) = self.push_glyphs(glyphs);
                 *glyph_start = new_start;
                 *glyph_len = new_len;

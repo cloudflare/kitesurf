@@ -5,8 +5,6 @@
 //! Taking the lines from text again, and winning back the space of what no fragment needs any more.
 //! Fragments keep their ids, so everything that refers to one stays right.
 
-use std::mem::{size_of, size_of_val};
-
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use wave_dom::NodeId;
@@ -14,7 +12,7 @@ use wave_dom::NodeId;
 use super::{
     follow, needs_stand_in, u32_len, EvictedLine, Fragment, FragmentGlyph, FragmentInit,
     FragmentMark, FragmentPayload, FragmentTree, LineBox, LineItem, PartialLines, SlotKind,
-    NO_RARE,
+    SpanArena, NO_RARE,
 };
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
@@ -22,26 +20,18 @@ use crate::{BoxId, DenseBits, FragmentId};
 
 type Replaced = FxHashMap<FragmentId, Option<FragmentId>>;
 
-/// The line, item and glyph vectors of a compacted tree, sized once so they never grow in steps.
+/// The line, item and glyph spans of a compacted tree.
+#[derive(Default)]
 struct MovedLines {
-    lines: Vec<LineBox>,
-    line_items: Vec<LineItem>,
-    shaped_glyphs: Vec<FragmentGlyph>,
+    lines: SpanArena<LineBox>,
+    line_items: SpanArena<LineItem>,
+    shaped_glyphs: SpanArena<FragmentGlyph>,
 }
 
 impl MovedLines {
-    fn with_capacity(counts: [usize; 3]) -> Self {
-        Self {
-            lines: Vec::with_capacity(counts[0]),
-            line_items: Vec::with_capacity(counts[1]),
-            shaped_glyphs: Vec::with_capacity(counts[2]),
-        }
-    }
-
     fn push_glyphs(&mut self, glyphs: &[FragmentGlyph]) -> (u32, u32) {
-        let start = self.shaped_glyphs.len();
-        self.shaped_glyphs.extend_from_slice(glyphs);
-        (u32_len(start), u32_len(self.shaped_glyphs.len() - start))
+        let start = self.shaped_glyphs.push_span(glyphs);
+        (start, u32_len(glyphs.len()))
     }
 }
 
@@ -104,23 +94,21 @@ impl FragmentTree {
     /// The size of all lines, their items and glyphs. Those that no fragment has any more count, as
     /// they take the same space until `compact` runs.
     pub fn text_bytes(&self) -> usize {
-        size_of_val(self.lines.as_slice())
-            + size_of_val(self.line_items.as_slice())
-            + size_of_val(self.shaped_glyphs.as_slice())
+        self.lines.bytes_used() + self.line_items.bytes_used() + self.shaped_glyphs.bytes_used()
     }
 
-    /// Give back the room the line vectors grew for. A drop compacts and shrinks on its own.
+    /// Give back the room the line chunks grew for. A drop compacts and shrinks on its own.
     pub fn shrink_text(&mut self) {
         self.lines.shrink_to_fit();
         self.line_items.shrink_to_fit();
         self.shaped_glyphs.shrink_to_fit();
     }
 
-    /// The bytes the lines, their items and glyphs hold, and the room their vectors take.
+    /// The bytes the lines, their items and glyphs hold, and the room their chunks take.
     pub fn text_capacity(&self) -> (usize, usize) {
-        let cap = self.lines.capacity() * size_of::<LineBox>()
-            + self.line_items.capacity() * size_of::<LineItem>()
-            + self.shaped_glyphs.capacity() * size_of::<FragmentGlyph>();
+        let cap = self.lines.bytes_held()
+            + self.line_items.bytes_held()
+            + self.shaped_glyphs.bytes_held();
         (self.text_bytes(), cap)
     }
 
@@ -203,9 +191,7 @@ impl FragmentTree {
         let FragmentPayload::LineRange { start, len } = fragment.payload() else {
             return None;
         };
-        let range_start = start as usize;
-        let range_end = range_start.checked_add(len as usize)?;
-        let lines = self.lines.get(range_start..range_end)?;
+        let lines = self.lines.get(start, len as usize);
         if lines.is_empty() {
             return None;
         }
@@ -227,7 +213,7 @@ impl FragmentTree {
         if kept == lines.len() {
             return None;
         }
-        let lines = self.lines.get_mut(range_start..range_end)?;
+        let lines = self.lines.get_mut(start, len as usize)?;
         let mut write = 0usize;
         for read in 0..lines.len() {
             let line = lines[read];
@@ -516,7 +502,7 @@ impl FragmentTree {
             self.shrink_text();
             return;
         }
-        let mut moved = MovedLines::with_capacity(counts);
+        let mut moved = MovedLines::default();
         for &id in line_ids {
             let Some(old) = self.get(id).map(Fragment::payload) else {
                 continue;
@@ -540,10 +526,7 @@ impl FragmentTree {
         let FragmentPayload::LineRange { start, len } = payload else {
             return;
         };
-        let range = start as usize..(start as usize).saturating_add(len as usize);
-        let Some(lines) = self.lines.get(range) else {
-            return;
-        };
+        let lines = self.lines.get(start, len as usize);
         counts[0] += lines.len();
         for line in lines {
             let items = self.line_items(line);
@@ -560,26 +543,30 @@ impl FragmentTree {
         let FragmentPayload::LineRange { start, len } = payload else {
             return payload;
         };
-        let range = start as usize..(start as usize).saturating_add(len as usize);
-        let lines = self.lines.get(range).unwrap_or(&[]);
-        let new_start = to.lines.len();
+        let lines = self.lines.get(start, len as usize);
+        if lines.is_empty() {
+            return FragmentPayload::LineRange {
+                start: u32_len(to.lines.len()),
+                len: 0,
+            };
+        }
+        let mut copied_lines: SmallVec<[LineBox; 4]> = SmallVec::with_capacity(lines.len());
         for line in lines {
-            let item_start = to.line_items.len();
+            let mut items: SmallVec<[LineItem; 4]> = SmallVec::new();
             for item in self.line_items(line) {
-                let copied = self.copy_glyphs_to(item, to);
-                to.line_items.push(copied);
+                items.push(self.copy_glyphs_to(item, to));
             }
-            let item_len = to.line_items.len() - item_start;
-            to.lines.push(LineBox {
-                item_start: u32_len(item_start),
-                item_len: u32_len(item_len),
+            let item_start = to.line_items.push_span(&items);
+            copied_lines.push(LineBox {
+                item_start,
+                item_len: u32_len(items.len()),
                 ..*line
             });
         }
-        let new_len = to.lines.len() - new_start;
+        let new_start = to.lines.push_span(&copied_lines);
         FragmentPayload::LineRange {
-            start: u32_len(new_start),
-            len: u32_len(new_len),
+            start: new_start,
+            len: u32_len(copied_lines.len()),
         }
     }
 
@@ -591,9 +578,7 @@ impl FragmentTree {
             ..
         } = &mut item
         {
-            let start = *glyph_start as usize;
-            let range = start..start.saturating_add(*glyph_len as usize);
-            let glyphs = self.shaped_glyphs.get(range).unwrap_or(&[]);
+            let glyphs = self.shaped_glyphs.get(*glyph_start, *glyph_len as usize);
             (*glyph_start, *glyph_len) = to.push_glyphs(glyphs);
         }
         item

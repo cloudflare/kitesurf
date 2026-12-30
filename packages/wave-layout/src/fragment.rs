@@ -18,6 +18,7 @@ mod rare;
 mod copy;
 mod undo_log;
 mod lines;
+mod span_arena;
 use lines::u32_len;
 pub(crate) use lines::shift_line_item;
 use undo_log::{follow, InlineChange};
@@ -25,6 +26,8 @@ use rare::RareEntry;
 #[cfg(test)]
 use rare::rare_hash;
 pub(crate) use chunked_map::ChunkedMap;
+pub use span_arena::SpanView;
+pub(crate) use span_arena::SpanArena;
 use chunked_map::trim;
 use node_fragments::{DenseNodeFragments, SlotKind};
 #[cfg(test)]
@@ -964,9 +967,9 @@ pub struct FragmentTree {
     rare_changed: Option<(u32, FragmentId)>,
     /// The hash of the record stored last, which its neighbors usually share.
     rare_last: Option<u64>,
-    lines: Vec<LineBox>,
-    line_items: Vec<LineItem>,
-    shaped_glyphs: Vec<FragmentGlyph>,
+    lines: SpanArena<LineBox>,
+    line_items: SpanArena<LineItem>,
+    shaped_glyphs: SpanArena<FragmentGlyph>,
     sticky_constraints: Vec<StickyConstraint>,
     grid_infos: Vec<DetailedGridInfo>,
     column_infos: Vec<ColumnInfo>,
@@ -1057,9 +1060,9 @@ impl FragmentTree {
     pub fn shrink_to_fit(&mut self) {
         trim(&mut self.rare);
         self.rare_index.shrink_to_fit();
-        trim(&mut self.lines);
-        trim(&mut self.line_items);
-        trim(&mut self.shaped_glyphs);
+        self.lines.shrink_to_fit();
+        self.line_items.shrink_to_fit();
+        self.shaped_glyphs.shrink_to_fit();
         trim(&mut self.alloc_order);
         trim(&mut self.inline_log);
         self.extras.shrink_to_fit();
@@ -1075,9 +1078,6 @@ impl FragmentTree {
     pub(crate) fn reserve_like(&mut self, other: &Self) {
         let room = |len: usize| len + len / 8;
         self.rare.reserve(room(other.rare.len()));
-        self.lines.reserve(room(other.lines.len()));
-        self.line_items.reserve(room(other.line_items.len()));
-        self.shaped_glyphs.reserve(room(other.shaped_glyphs.len()));
         self.alloc_order.reserve(room(other.len()));
         self.node_fragments.reserve(other.node_fragments.len());
     }
@@ -1819,7 +1819,7 @@ impl FragmentTree {
                 fragment.box_id = new_id(fragment.box_id).unwrap_or(fragment.box_id);
             }
         }
-        for item in &mut self.line_items {
+        for item in self.line_items.iter_mut() {
             match item {
                 LineItem::TextRun { generated_by, .. }
                 | LineItem::InlineBoxDecoration { generated_by, .. } => {

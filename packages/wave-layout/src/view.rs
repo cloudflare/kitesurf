@@ -13,7 +13,7 @@ use crate::field_text::FieldText;
 use crate::style_extract::BoxStyle;
 use crate::fragment::{
     ColumnInfo, DetailedGridInfo, Fragment, FragmentChildren, FragmentGlyph, FragmentPayload,
-    FragmentTree, LineBox, LineItem,
+    FragmentTree, LineBox, LineItem, SpanView,
 };
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
@@ -596,7 +596,7 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
-    pub fn glyphs(self) -> &'a [FragmentGlyph] {
+    pub fn glyphs(self) -> SpanView<'a, FragmentGlyph> {
         self.fragments.glyphs()
     }
 
