@@ -227,6 +227,13 @@ pub struct AttrEntry {
     pub value: InternedStr,
 }
 
+/// Longest class text the interner deduplicates, so a shared range is found by its id again.
+/// Longer texts get a fresh id each time and would only add entries that never hit.
+const SHARED_CLASS_MAX_BYTES: usize = 32;
+/// A shared class range is packed as `start << 8 | len`, so both parts have to fit in it.
+const SHARED_CLASS_MAX_LEN: usize = 0xFF;
+const SHARED_CLASS_MAX_START: u32 = 1 << 24;
+
 /// Flat per-document storage for element attributes, prefixes, and class tokens.
 #[derive(Debug, Default)]
 pub struct AttrPool {
@@ -234,6 +241,8 @@ pub struct AttrPool {
     pub names: crate::names::NameTable,
     pub(crate) attrs: Vec<AttrEntry>,
     pub(crate) classes: Vec<AtomIdent>,
+    /// Token range of a class text that several elements share, keyed by its interned value.
+    class_lists: FxHashMap<InternedStr, u32>,
     pub(crate) prefixes: FxHashMap<u32, Prefix>,
     pub(crate) custom_ns: Option<Box<FxHashMap<u32, Namespace>>>,
     /// Bytes added to this pool and to the string pool since `kept_bytes` was measured. Writes
@@ -308,6 +317,9 @@ impl AttrPool {
         if more_than_eighth_spare(self.classes.capacity(), self.classes.len()) {
             self.classes.shrink_to_fit();
         }
+        if more_than_eighth_spare(self.class_lists.capacity(), self.class_lists.len()) {
+            self.class_lists.shrink_to_fit();
+        }
         if more_than_eighth_spare(self.prefixes.capacity(), self.prefixes.len()) {
             self.prefixes.shrink_to_fit();
         }
@@ -322,6 +334,7 @@ impl AttrPool {
     pub fn clear(&mut self) {
         self.attrs.clear();
         self.classes.clear();
+        self.class_lists.clear();
         self.prefixes.clear();
         if let Some(map) = self.custom_ns.as_deref_mut() {
             map.clear();
@@ -343,7 +356,17 @@ impl AttrPool {
         slot
     }
 
-    fn push_classes(&mut self, el: &mut ElementData, value: &str) {
+    fn push_classes(&mut self, el: &mut ElementData, interned: InternedStr, value: &str) {
+        // Equal class texts share one token range, so only the first element splits the text
+        // and interns its tokens. Ranges are never rewritten, so sharing needs no copies.
+        let shareable = value.len() <= SHARED_CLASS_MAX_BYTES && interned != InternedStr::EMPTY;
+        if shareable {
+            if let Some(&packed) = self.class_lists.get(&interned) {
+                el.class_start = packed >> 8;
+                el.set_class_len(packed & 0xFF);
+                return;
+            }
+        }
         let Ok(start) = u32::try_from(self.classes.len()) else {
             el.class_start = 0;
             el.set_class_len(0);
@@ -356,6 +379,10 @@ impl AttrPool {
         self.added_bytes += len * size_of::<AtomIdent>();
         el.class_start = start;
         el.set_class_len(u32::try_from(len).unwrap_or(u32::MAX));
+        if shareable && len < SHARED_CLASS_MAX_LEN && start < SHARED_CLASS_MAX_START {
+            self.class_lists.insert(interned, (start << 8) | len as u32);
+            self.added_bytes += size_of::<InternedStr>() + size_of::<u32>();
+        }
     }
 
     fn store_value(
@@ -898,7 +925,7 @@ impl ElementData {
                 self.flags |= EL_HAS_ID;
             }
         } else if affects_class && unchanged.is_none() {
-            pool.push_classes(self, value);
+            pool.push_classes(self, interned, value);
         }
     }
 
@@ -946,7 +973,7 @@ impl ElementData {
         if affects_id && !value.is_empty() {
             self.flags |= EL_HAS_ID;
         } else if affects_class && self.class_len() == 0 {
-            pool.push_classes(self, value);
+            pool.push_classes(self, interned, value);
         }
         slot
     }

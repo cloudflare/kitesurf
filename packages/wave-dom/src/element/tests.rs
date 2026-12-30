@@ -51,6 +51,65 @@ fn an_element_can_have_more_than_65535_attributes_and_classes() {
 }
 
 #[test]
+fn identical_class_texts_share_one_token_range() {
+    let mut pool = super::AttrPool::new();
+    let mut interner = StringInterner::new();
+    let (class, none) = (local_name!("class"), NamespaceId::None);
+    let mut first = make_element(&mut pool, "div", NamespaceId::Html);
+    let mut second = make_element(&mut pool, "div", NamespaceId::Html);
+    first.set_attr(&mut pool, &mut interner, class.clone(), none, None, "a b c");
+    second.set_attr(&mut pool, &mut interner, class.clone(), none, None, "a b c");
+    assert_eq!(pool.classes.len(), 3);
+    assert_eq!(first.class_start, second.class_start);
+    assert_eq!(first.classes(&pool), second.classes(&pool));
+    assert_eq!(second.classes(&pool).len(), 3);
+
+    // Changing one element leaves the shared range that the other points at untouched.
+    second.set_attr(&mut pool, &mut interner, class.clone(), none, None, "a b d");
+    assert_eq!(first.classes(&pool)[2], AtomIdent::from("c"));
+    assert_eq!(second.classes(&pool)[2], AtomIdent::from("d"));
+    assert_eq!(pool.classes.len(), 6);
+
+    // The parse path finds the same range, and clearing the pool drops it.
+    let mut third = make_element(&mut pool, "div", NamespaceId::Html);
+    third.push_fresh_attr(&mut pool, &mut interner, class.clone(), none, None, "a b c");
+    assert_eq!(third.class_start, first.class_start);
+    assert_eq!(pool.classes.len(), 6);
+    pool.clear();
+    let mut fourth = make_element(&mut pool, "div", NamespaceId::Html);
+    fourth.set_attr(&mut pool, &mut interner, class, none, None, "a b c");
+    assert_eq!(fourth.classes(&pool).len(), 3);
+    assert_eq!(pool.classes.len(), 3);
+}
+
+#[test]
+fn long_class_texts_are_not_shared() {
+    let mut pool = super::AttrPool::new();
+    let mut interner = StringInterner::new();
+    let text = "alpha beta gamma delta epsilon zeta";
+    let mut first = make_element(&mut pool, "div", NamespaceId::Html);
+    let mut second = make_element(&mut pool, "div", NamespaceId::Html);
+    first.set_attr(
+        &mut pool,
+        &mut interner,
+        local_name!("class"),
+        NamespaceId::None,
+        None,
+        text,
+    );
+    second.set_attr(
+        &mut pool,
+        &mut interner,
+        local_name!("class"),
+        NamespaceId::None,
+        None,
+        text,
+    );
+    assert_eq!(pool.classes.len(), 12);
+    assert_eq!(first.classes(&pool), second.classes(&pool));
+}
+
+#[test]
 fn empty_id_clears_flag_and_does_not_match() {
     let mut pool = super::AttrPool::new();
     let mut interner = StringInterner::new();

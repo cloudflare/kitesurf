@@ -1,12 +1,29 @@
 //! Element state, focus, hover, active and text-selection state.
 use crate::Document;
-use crate::names::TAG_STATE_CONTROL;
+use crate::element::{EL_CONTENTEDITABLE, EL_IS_LINK};
+use crate::names::{TAG_PLAIN_STATE, TAG_STATE_CONTROL};
 use crate::{Damage, ElementState, NodeId, TextSelection, managed_static_state, static_element_state};
 use markup5ever::LocalName;
 
 /// Tags whose validity refresh also updates the form control state.
 pub(super) fn is_state_control_tag(name: &LocalName) -> bool {
     matches!(&**name, "input" | "select" | "textarea" | "button")
+}
+
+/// The state an element shows: the bits it keeps, its static part and its dynamic part.
+fn combined_state(
+    old_state: ElementState,
+    static_state: ElementState,
+    dynamic: ElementState,
+) -> ElementState {
+    let mut new_state = old_state;
+    new_state.remove(managed_static_state());
+    if !static_state.contains(ElementState::UNVISITED) && !dynamic.contains(ElementState::VISITED) {
+        new_state.remove(ElementState::VISITED);
+    }
+    new_state.insert(static_state);
+    new_state.insert(dynamic);
+    new_state
 }
 
 impl Document {
@@ -271,40 +288,56 @@ impl Document {
     /// This is `None` for a node that is no element.
     pub(super) fn state_now(&self, node: NodeId) -> Option<ElementState> {
         let el = self.element(node)?;
-        let (static_state, old_state) = (static_element_state(self, node, el), el.state());
-        let dynamic = self
-            .rare_doc
-            .as_deref()
-            .and_then(|rare| rare.dynamic_state.get(&node))
-            .copied()
-            .unwrap_or_else(ElementState::empty);
-        let managed = managed_static_state();
-        let is_link = static_state.contains(ElementState::UNVISITED);
-        let mut new_state = old_state;
-        new_state.remove(managed);
-        if !is_link && !dynamic.contains(ElementState::VISITED) {
-            new_state.remove(ElementState::VISITED);
+        let static_state = static_element_state(self, node, el);
+        Some(combined_state(
+            el.state(),
+            static_state,
+            self.dynamic_state(node),
+        ))
+    }
+
+    /// Dynamic state bits of `node`, read without probing the map while nothing is recorded.
+    fn dynamic_state(&self, node: NodeId) -> ElementState {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return ElementState::empty();
+        };
+        if rare.dynamic_state.is_empty() {
+            return ElementState::empty();
         }
-        new_state.insert(static_state);
-        new_state.insert(dynamic);
-        Some(new_state)
+        rare.dynamic_state
+            .get(&node)
+            .copied()
+            .unwrap_or_else(ElementState::empty)
     }
 
     pub(super) fn refresh_element_state(&mut self, node: NodeId) -> bool {
-        let new_state = self.state_now(node);
-        let is_control = self.element(node).is_some_and(|el| {
-            el.ns().is_html() && self.attr_pool.names.has(el.name, TAG_STATE_CONTROL)
-        });
-        let Some((el, new_state)) = self.element_mut(node).zip(new_state) else {
+        // Almost every element is a plain-state tag with no link or editable bit, so its state
+        // is the constant DEFINED|READONLY and one borrow of its word settles it.
+        let Some(el) = self.element(node) else {
             return false;
         };
         let old_state = el.state();
+        let plain = el.flags & (EL_IS_LINK | EL_CONTENTEDITABLE) == 0
+            && el.ns().is_html()
+            && self.attr_pool.names.has(el.name, TAG_PLAIN_STATE);
+        let static_state = if plain {
+            ElementState::DEFINED | ElementState::READONLY
+        } else {
+            static_element_state(self, node, el)
+        };
+        let new_state = combined_state(old_state, static_state, self.dynamic_state(node));
+        let is_control = el.ns().is_html() && self.attr_pool.names.has(el.name, TAG_STATE_CONTROL);
         let invalid = new_state.contains(ElementState::INVALID);
-        el.set_state(new_state);
+        let changed = old_state != new_state;
+        if changed {
+            if let Some(el) = self.element_mut(node) {
+                el.set_state(new_state);
+            }
+        }
         if is_control && self.set_control_invalid(node, invalid) {
             self.rare_doc_mut().form_validity_dirty = true;
         }
-        old_state != new_state
+        changed
     }
 
     pub(super) fn refresh_state_and_mark(&mut self, node: NodeId) {
@@ -319,3 +352,6 @@ impl Document {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
