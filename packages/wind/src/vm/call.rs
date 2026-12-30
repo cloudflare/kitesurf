@@ -154,7 +154,7 @@ pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{
     Place, Target, closure_parts, closure_payload, find_plain, pop_top_frame_fast,
     push_async_generator_end, push_async_inline, push_frame, push_generator, push_generator_end,
-    push_suspended, restart_frame,
+    push_suspended, push_yield_star_inline, restart_frame,
 };
 pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast, pushes_ext_frame};
 pub(super) use super_call::construct_native_with_shim;

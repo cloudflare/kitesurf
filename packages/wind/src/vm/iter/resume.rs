@@ -99,10 +99,14 @@ pub(super) fn runs_in_loop(frame: CallFrame) -> bool {
         && frame.cold_idx() != 0
 }
 
-fn payload_of(vm: &Vm, frame: CallFrame) -> u32 {
+fn payload_of_opt(vm: &Vm, frame: CallFrame) -> Option<u32> {
     let below = (frame.reg_base() as usize).wrapping_sub(1);
-    let owner = vm.regs.get(below).and_then(|value| value.as_object());
-    owner.map_or(0, |id| vm.heap.kind_payload_of(id).1)
+    let id = vm.regs.get(below).and_then(|value| value.as_object())?;
+    Some(vm.heap.kind_payload_of(id).1)
+}
+
+fn payload_of(vm: &Vm, frame: CallFrame) -> u32 {
+    payload_of_opt(vm, frame).unwrap_or(0)
 }
 
 fn set_register(vm: &mut Vm, frame: CallFrame, register: u16, value: Value) {
@@ -523,6 +527,12 @@ fn park(vm: &mut Vm, mut frame: CallFrame) -> CallFrame {
         {
             data.state = GeneratorState::SuspendedYield;
         }
+        let child_base = frame.reg_base() as usize;
+        let child_gen = vm
+            .regs
+            .get(child_base.wrapping_sub(1))
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
         pop_frame_cleanup(vm, frame);
         if !frame.has_flag(FRAME_IS_DELEGATE) {
             return frame;
@@ -530,6 +540,28 @@ fn park(vm: &mut Vm, mut frame: CallFrame) -> CallFrame {
         let Some(waiting) = vm.frames.last().copied() else {
             return frame;
         };
+        if frame.ret_dst() & crate::vm::frame::DELEGATE_UNSTORED != 0 {
+            let base_roots = vm.enter_roots();
+            vm.root_temp(child_gen);
+            ensure_materialized(vm, waiting);
+            vm.exit_roots(base_roots);
+            let waiting_end = (waiting.reg_end() as usize).min(vm.regs.len());
+            if child_base < waiting_end {
+                vm.regs[child_base..waiting_end].fill(Value::UNDEFINED);
+            }
+            let next = vm
+                .intrinsics
+                .generator
+                .next
+                .map_or(Value::UNDEFINED, Value::from_object);
+            let raw_reg = frame.ret_dst() & !crate::vm::frame::DELEGATE_UNSTORED;
+            let delegate = Delegate {
+                iterator: child_gen,
+                next,
+                dest: raw_reg as u8,
+            };
+            store(vm, waiting, waiting.pc(), raw_reg, Some(delegate));
+        }
         frame = waiting;
     }
 }
@@ -613,8 +645,12 @@ pub(super) fn yield_value(
     if vm.parked_gen.is_some() {
         spill_parked(vm);
     }
+    let base_roots = vm.enter_roots();
+    vm.root_temp(value);
+    ensure_materialized(vm, frame);
     store(vm, frame, instr_pc + 2, reg, None);
     let consumer = park(vm, frame);
+    vm.exit_roots(base_roots);
     deliver(vm, consumer, value, false)
 }
 
@@ -650,6 +686,11 @@ pub(super) fn yield_from(
         next,
         dest: reg as u8,
     };
+    let base_roots = vm.enter_roots();
+    vm.root_temp(delegate.iterator);
+    vm.root_temp(delegate.next);
+    ensure_materialized(vm, frame);
+    vm.exit_roots(base_roots);
     store(vm, frame, instr_pc + 2, reg, Some(delegate));
     if let Some(top) = vm.frames.last_mut() {
         top.set_pc(instr_pc + 2);
@@ -662,8 +703,12 @@ pub(super) fn yield_from(
         Step::Running => ExtOutcome::Caught,
         Step::Unhandled => ExtOutcome::Unhandled,
         Step::Item(item) => {
+            let value = item.unwrap_or_default();
+            let base_roots = vm.enter_roots();
+            vm.root_temp(value);
             let consumer = park(vm, waiting);
-            deliver(vm, consumer, item.unwrap_or_default(), false)
+            vm.exit_roots(base_roots);
+            deliver(vm, consumer, value, false)
         }
         Step::Call => {
             let frame = park(vm, waiting);
@@ -895,11 +940,11 @@ pub(crate) fn finish_generator(vm: &mut Vm, value: Value) -> Option<ReturnOutcom
         upvalue::close_upvalues(vm, frame.reg_base());
     }
     abandon_generator(vm, frame);
-    pop_frame_cleanup(vm, frame);
+    crate::vm::call::pop_top_frame_fast(vm);
     if frame.has_flag(FRAME_IS_DELEGATE)
         && let Some(waiting) = vm.frames.last().copied()
     {
-        set_register(vm, waiting, frame.ret_dst(), value);
+        set_register(vm, waiting, u16::from(frame.ret_dst() as u8), value);
         return Some(ReturnOutcome::Resumed);
     }
     Some(match deliver(vm, frame, value, true) {
@@ -911,8 +956,43 @@ pub(crate) fn finish_generator(vm: &mut Vm, value: Value) -> Option<ReturnOutcom
 /// Ends the generator of a frame that is about to be removed for good. An error that leaves
 /// the body does this too, and later calls of `next` then find nothing to run.
 pub(crate) fn abandon_generator(vm: &mut Vm, frame: CallFrame) {
-    if runs_in_loop(frame) {
-        complete_generator(vm, payload_of(vm, frame));
+    if runs_in_loop(frame)
+        && let Some(payload) = payload_of_opt(vm, frame)
+    {
+        complete_generator(vm, payload);
+    }
+}
+
+/// Allocates a `Generator` object for an inline `yield*` delegate frame on first suspension.
+/// Keeps non-yielding delegated generators free of heap and arena allocations.
+#[cold]
+#[inline(never)]
+fn materialize_generator(vm: &mut Vm, frame: CallFrame, slot: usize) {
+    let shared = vm.intrinsics.generator.proto;
+    let proto = shared
+        .and_then(|s| create::plain_proto_for(vm, frame.closure(), s))
+        .or(shared)
+        .or(vm.intrinsics.object_proto);
+    let mut header = ObjHeader::new(ObjectKind::Generator);
+    header.proto = proto;
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+    let payload = vm.heap.generators.alloc_raw(GeneratorData {
+        state: GeneratorState::Executing,
+        argc: frame.argc(),
+        closure: Some(frame.closure()),
+        ..GeneratorData::default()
+    });
+    vm.heap.set_payload(id, u64::from(payload));
+    if let Some(reg) = vm.regs.get_mut(slot) {
+        *reg = Value::from_object(id);
+    }
+}
+
+#[inline(always)]
+fn ensure_materialized(vm: &mut Vm, frame: CallFrame) {
+    let slot = (frame.reg_base() as usize).wrapping_sub(1);
+    if !vm.regs.get(slot).is_some_and(|v| v.is_object()) {
+        materialize_generator(vm, frame, slot);
     }
 }
 

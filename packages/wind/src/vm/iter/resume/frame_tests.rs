@@ -243,6 +243,183 @@ fn a_generator_does_not_keep_what_was_in_its_registers_before() {
 }
 
 #[test]
+fn fused_yield_star_edge_cases() {
+    check(&[
+        (
+            "function* leaf(x) { return x + 1 } function* outer() { return yield* leaf(41) }
+             return outer().next().value",
+            "42",
+        ),
+        (
+            "const box = { *leaf(x) { return x + 1 } }; function* outer() { return yield* box.leaf(41) }
+             return outer().next().value",
+            "42",
+        ),
+        (
+            "function* leaf(a, b) { return typeof a + ':' + typeof b }
+             function* outer() { return yield* leaf(7) }
+             return outer().next().value",
+            "number:undefined",
+        ),
+        (
+            "function* leaf(a) { return a + 1 }
+             function* outer() { return yield* leaf(1, 2, 3) }
+             return outer().next().value",
+            "2",
+        ),
+        (
+            "function* leaf(a) { let x = a.v; const f = () => x; gc(); return f() }
+             function* outer() { return yield* leaf(box(9)) }
+             return outer().next().value",
+            "9",
+        ),
+        (
+            "function* inner(a) { gc(); const b = yield a + 1; gc(); return b + 2 }
+             function* outer() { const r = yield* inner(5); return r * 3 }
+             const it = outer(); const a = it.next(); const b = it.next(10);
+             return [a.value, b.value, b.done].join()",
+            "6,36,true",
+        ),
+        (
+            "function* c() { return 7 } function* b() { return (yield* c()) + 1 }
+             function* a() { return (yield* b()) * 2 }
+             const r = a().next(); return [r.value, r.done].join()",
+            "16,true",
+        ),
+        (
+            "function* c() { yield 1; yield 2; return 3 }
+             function* b() { const r = yield* c(); yield r; return r + 1 }
+             function* a() { const r = yield* b(); return r * 10 }
+             const it = a(); const out = [];
+             let r = it.next();
+             while (!r.done) { out.push(r.value); r = it.next() }
+             out.push(r.value); return out.join()",
+            "1,2,3,40",
+        ),
+        (
+            "function* c() { return 4 }
+             function* b() { yield* [1, 2, 3]; return yield* c() }
+             function* a() { return yield* b() }
+             const it = a(); const out = [];
+             let r = it.next();
+             while (!r.done) { out.push(r.value); r = it.next() }
+             out.push(r.value); return out.join()",
+            "1,2,3,4",
+        ),
+        (
+            "const log = []; function* inner() { return 'v' }
+             function* outer() { try { return yield* inner() } finally { log.push('fin') } }
+             const r = outer().next(); return [r.value, r.done, log.join()].join('|')",
+            "v|true|fin",
+        ),
+        (
+            "const log = [];
+             function* inner() { try { yield 1; yield 2 } finally { log.push('innerfin') } }
+             function* outer() { try { yield* inner() } finally { log.push('fin') } }
+             const it = outer(); const a = it.next(); const r = it.return('stop');
+             return [a.value, r.value, r.done, log.join()].join('|')",
+            "1|stop|true|innerfin,fin",
+        ),
+        (
+            "const log = [];
+             function* inner() { try { yield 1; yield 2 } catch (e) { log.push('innercatch:' + e); return 'recovered' } finally { log.push('innerfin') } }
+             function* outer() { try { return yield* inner() } catch (e) { log.push('outercatch:' + e); return 'outer' } finally { log.push('fin') } }
+             const it = outer(); const a = it.next(); const r = it.throw('err');
+             return [a.value, r.value, r.done, log.join()].join('|')",
+            "1|recovered|true|innercatch:err,innerfin,fin",
+        ),
+        (
+            "const log = [];
+             function* inner() { yield 1; yield 2 }
+             function* outer() { try { return yield* inner() } finally { log.push('fin') } }
+             const it = outer(); const a = it.next(); const r = it.return('stop');
+             return [a.value, r.value, r.done, log.join()].join('|')",
+            "1|stop|true|fin",
+        ),
+        (
+            "const log = [];
+             function* inner() { yield 1; yield 2 }
+             function* outer() { try { return yield* inner() } catch (e) { log.push('catch:' + e); return 'caught' } finally { log.push('fin') } }
+             const it = outer(); const a = it.next(); const r = it.throw('err');
+             return [a.value, r.value, r.done, log.join()].join('|')",
+            "1|caught|true|catch:err,fin",
+        ),
+        (
+            "const log = [];
+             function* inner() { try { yield 1; yield 2 } finally { log.push('innerfin') } }
+             function* outer() { try { yield* inner() } catch (e) { log.push('outercatch:' + e); return 'caught' } finally { log.push('fin') } }
+             const it = outer(); const a = it.next(); const r = it.throw('err');
+             return [a.value, r.value, r.done, log.join()].join('|')",
+            "1|caught|true|innerfin,outercatch:err,fin",
+        ),
+        (
+            "function* inner() { gc(); throw 'boom' }
+             function* outer() { try { yield* inner() } catch (e) { return 'caught:' + e } }
+             const r = outer().next(); return [r.value, r.done].join('|')",
+            "caught:boom|true",
+        ),
+        (
+            "function* inner() { gc(); throw 'boom' }
+             function* outer() { yield* inner() }
+             const it = outer(); let first;
+             try { it.next() } catch (e) { first = 'threw:' + e }
+             return [first, it.next().done].join('|')",
+            "threw:boom|true",
+        ),
+        (
+            "const inner = function* () { return 1 };
+             inner.prototype.next = () => ({ value: 77, done: true });
+             function* outer() { return yield* inner() }
+             const r = outer().next(); return [r.value, r.done].join('|')",
+            "77|true",
+        ),
+        (
+            "const genProto = Object.getPrototypeOf(function*() {}.prototype);
+             const original = genProto.next;
+             function* inner() { return 5 }
+             function* outer() { return yield* inner() }
+             const it = outer();
+             genProto.next = function() { return { value: 88, done: true } };
+             try { const r = original.call(it, undefined); return [r.value, r.done].join('|') }
+             finally { genProto.next = original }",
+            "88|true",
+        ),
+        (
+            "function* sloppy() { return typeof this + ':' + Number(this) }
+             function* sloppyThis() { return this === globalThis }
+             function* outer(v) { return yield* sloppy.call(v) }
+             function* outerNull() { return yield* sloppyThis.call(null) }
+             return [outer(42).next().value, outerNull().next().value].join('|')",
+            "object:42|true",
+        ),
+        (
+            "function* strict() { 'use strict'; return typeof this + ':' + this }
+             function* outer() { return yield* strict.call(42) }
+             return outer().next().value",
+            "number:42",
+        ),
+        (
+            "function* leaf(x) { if (x < 2) yield x; return x + 10 }
+             function* mid() { return yield* leaf(1) }
+             function* outer() { const r = yield* mid(); yield r; yield* leaf(3) }
+             return [...outer()].join()",
+            "1,11",
+        ),
+        (
+            "function* leaf() { return 7 } function* mid() { return yield* leaf() }
+             function* outer() { yield 1; yield yield* mid(); return 9 }
+             return [...outer()].join()",
+            "1,7",
+        ),
+        (
+            "function* rec() { yield* rec() }
+             try { rec().next(); return 'no' } catch (e) { return e.name }",
+            "RangeError",
+        ),
+    ]);
+}
+
+#[test]
 fn parked_fast_path_state_and_spill_transitions() {
     for (body, expected) in [
         (

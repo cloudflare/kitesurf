@@ -171,6 +171,11 @@ pub(crate) fn typed_array_species_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & TYPED_ARRAY_SPECIES_INTACT != 0
 }
 
+#[inline(always)]
+pub(in crate::vm::iter) fn generator_is_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & GENERATOR_INTACT != 0
+}
+
 fn check_typed_array_species(vm: &Vm) -> (bool, Option<ObjectId>) {
     let Some(first_ctor) = vm.intrinsics.typed_array_ctors[0] else {
         return (false, None);

@@ -125,6 +125,20 @@ fn steps_need_neither_a_nested_loop_nor_an_object() {
     }
 }
 
+#[test]
+fn direct_yield_star_without_yield_allocates_no_generator() {
+    let function_setup = "
+        function* leaf(x) { return x + 1 }
+        function* outer(n) { let s = 0; for (let i = 0; i < n; i++) s += yield* leaf(i); yield s }
+        function f(n) { let s = 0; for (const v of outer(n)) s += v; return s }";
+    assert_eq!(cost_of_hundred(function_setup), [0, 0]);
+    let method_setup = "
+        const box = { *leaf(x) { return x + 1 } };
+        function* outer(n) { let s = 0; for (let i = 0; i < n; i++) s += yield* box.leaf(i); yield s }
+        function f(n) { let s = 0; for (const v of outer(n)) s += v; return s }";
+    assert_eq!(cost_of_hundred(method_setup), [0, 0]);
+}
+
 /// Most steps are a `yield` to a spread, a loop or a call right below. The general way does
 /// several times as much, and nothing but a count tells when a step falls back to it.
 #[test]
