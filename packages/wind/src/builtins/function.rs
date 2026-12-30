@@ -987,14 +987,31 @@ pub(crate) fn bind_plain_closure(
             arg0,
         );
         #[cfg(feature = "gc_zeal")]
-        let object = vm.heap.alloc_inline_bound_slow(
-            target_header.proto,
-            payload,
-            flags,
-            length,
-            this_arg,
-            arg0,
-        );
+        let object = {
+            let base = vm.enter_roots();
+            vm.root_temp(target);
+            vm.root_temp(this_arg);
+            vm.root_temp(arg0);
+            if let Some(proto) = target_header.proto {
+                vm.root_temp(Value::from_object(proto));
+            }
+            let mut header = ObjHeader::new(ObjectKind::Closure);
+            header.proto = target_header.proto;
+            header.payload = payload;
+            header.flags = flags;
+            header.aux_u32 = length;
+            let id = vm.heap.alloc_object(SlabClass::Class1, header);
+            if let Some([_, g1, g2]) = vm
+                .heap
+                .cells
+                .get_mut(id.raw() as usize..id.raw() as usize + 3)
+            {
+                g1[1] &= !(0xFFu64 << 24);
+                *g2 = [this_arg.to_bits(), arg0.to_bits()];
+            }
+            vm.exit_roots(base);
+            id
+        };
         return Value::from_object(object);
     }
     let Some((chunk, helper, undef, null)) = bound_template_parts(vm) else {

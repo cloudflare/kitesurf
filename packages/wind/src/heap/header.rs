@@ -409,9 +409,10 @@ impl super::Heap {
         self.alloc_inline_bound_slow(proto, payload, flags, length, this_val, arg0)
     }
 
+    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
-    pub(crate) fn alloc_inline_bound_slow(
+    fn alloc_inline_bound_slow(
         &mut self,
         proto: Option<ObjectId>,
         payload: u64,

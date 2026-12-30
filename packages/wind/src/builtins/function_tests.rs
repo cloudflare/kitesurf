@@ -1070,3 +1070,26 @@ fn inline_bound_closures_call_construct_chain_mutate_and_gc() {
         "17|17|17|17|2|bound add|77|31|31|31|31|1|bound add|88|99|6|31|7:8|4:9|4:11|true|14|400"
     );
 }
+
+#[test]
+fn inline_bound_shortcut_roots_and_accounting() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let setup = r#"
+        function add(a, b) { return this.x + a.y + b; }
+        var b0 = add.bind({ x: 10 });
+        var b1 = add.bind({ x: 20 }, { y: 5 });
+        b1.extra = { z: 7 };
+        var chained = b1.bind({ x: 99 }, 1);
+        "ok"
+    "#;
+    assert_eq!(engine.eval_script(setup).expect("setup"), "ok");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let check = r#"
+        [b0({ y: 2 }, 3), b1(4), chained(), b1.extra.z].join("|")
+    "#;
+    assert_eq!(engine.eval_script(check).expect("check"), "15|29|26|7");
+}
