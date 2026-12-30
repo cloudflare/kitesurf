@@ -168,6 +168,24 @@ impl crate::heap::arena::BufferBytes for JsStringData {
         self.payload_bytes()
     }
 }
+
+/// Returns whether a Latin-1 slice is small enough to copy out instead of pinning its parent.
+/// Uses 64-bit arithmetic so large lengths near `MAX_STRING_UNITS` never wrap on `wasm32`.
+#[inline(always)]
+fn should_copy_small_slice(parent_len: u32, clamped: u32) -> bool {
+    parent_len > 64 && (clamped < 64 || u64::from(clamped) * 16 < u64::from(parent_len))
+}
+
+/// Copies a Latin-1 sub-slice with an exact ASCII tag, using inline storage for short ASCII.
+/// Short-circuits the scan when the parent is already proven pure ASCII.
+fn copy_latin1_slice(sliced: &[u8], parent_ascii: bool) -> JsStringData {
+    let ascii = parent_ascii || sliced.is_ascii();
+    if ascii && let Some(short) = JsStringData::short_ascii(sliced) {
+        return short;
+    }
+    JsStringData::latin1(sliced.to_vec().into_boxed_slice(), ascii)
+}
+
 impl StringArena {
     /// Creates an empty string arena keyed by the instance hash seed.
     /// Preinit snapshots use `with_seed(0)` instead so build-time init never reads the seed.
@@ -533,8 +551,7 @@ impl StringArena {
             data => {
                 let small = copy_small
                     && !matches!(data, JsStringData::Utf16 { .. })
-                    && parent_len > 64
-                    && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
+                    && should_copy_small_slice(parent_len, clamped);
                 if small
                     && clamped == 1
                     && let Some(id) = self.single_ascii_id(data, start as usize)
@@ -549,9 +566,9 @@ impl StringArena {
                         | JsStringData::AsciiLong { .. }) => data
                             .ascii_str_range(begin..end)
                             .map(JsStringData::from_ascii),
-                        JsStringData::Latin1 { bytes, .. } => bytes.get(begin..end).map(|sliced| {
-                            JsStringData::latin1(sliced.to_vec().into_boxed_slice(), parent_ascii)
-                        }),
+                        JsStringData::Latin1 { bytes, .. } => bytes
+                            .get(begin..end)
+                            .map(|sliced| copy_latin1_slice(sliced, parent_ascii)),
                         _ => None,
                     }
                 } else {
@@ -603,8 +620,7 @@ impl StringArena {
         let root_wide = root_data.is_wide_flag();
         let small = copy_small
             && !matches!(root_data, JsStringData::Utf16 { .. })
-            && root_len > 64
-            && (clamped < 64 || (clamped as usize) * 16 < root_len as usize);
+            && should_copy_small_slice(root_len, clamped);
         if small
             && clamped == 1
             && let Some(id) = self.single_ascii_id(root_data, composed_start as usize)
@@ -621,9 +637,9 @@ impl StringArena {
                 JsStringData::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
                     self.shared_slice(*start, begin, end)
                 }
-                JsStringData::Latin1 { bytes, .. } => bytes.get(begin..end).map(|sliced| {
-                    JsStringData::latin1(sliced.to_vec().into_boxed_slice(), root_ascii)
-                }),
+                JsStringData::Latin1 { bytes, .. } => bytes
+                    .get(begin..end)
+                    .map(|sliced| copy_latin1_slice(sliced, root_ascii)),
                 JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                     self.buffer_slice(*start, begin, end)
                 }

@@ -27,11 +27,11 @@ pub(crate) fn make_string_wrapper(vm: &mut Vm, proto: Option<ObjectId>, id: Stri
     };
     let length = Value::from_number(f64::from(vm.heap.strings.len(id)));
     let mut header = vm.heap.header(object);
-    header.kind = ObjectKind::BoxedString;
-    vm.heap.set_header(object, &header);
     if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
         dict.insert(Atom::LENGTH, PropertyFlags::NONE, length, Value::UNDEFINED);
     }
+    header.kind = ObjectKind::BoxedString;
+    vm.heap.set_header(object, &header);
     Ok(value)
 }
 
@@ -56,16 +56,27 @@ pub(crate) fn character(vm: &mut Vm, id: ObjectId, index: u32) -> Option<Value> 
 /// Turns the characters into properties, for everything but reading one. From then on this is
 /// an object like any other, and no code has to know how a string answers.
 pub(crate) fn store_characters(vm: &mut Vm, id: ObjectId) -> R<()> {
+    store_characters_with(vm, id, DictObject::try_with_capacity)
+}
+
+#[inline(always)]
+fn store_characters_with(
+    vm: &mut Vm,
+    id: ObjectId,
+    alloc_dict: impl FnOnce(usize) -> Result<DictObject, ()>,
+) -> R<()> {
     let Some(text) = unstored_text(vm, id) else {
         return Ok(());
     };
     let length = vm.heap.strings.len(text);
     vm.charge_work(u64::from(length))?;
     let mut header = vm.heap.header(id);
-    header.kind = ObjectKind::Ordinary;
-    vm.heap.set_header(id, &header);
-    let mut entries = DictObject::try_with_capacity(length as usize + 1)
-        .map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?;
+    let existing = vm.heap.dicts.get_raw(header.aux).map_or(0, |d| d.len());
+    let capacity = (length as usize)
+        .checked_add(existing)
+        .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
+    let mut entries =
+        alloc_dict(capacity).map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?;
     for index in 0..length {
         let name = vm.atoms.intern_u32(index);
         let unit = str_idx(vm, text, index);
@@ -77,6 +88,8 @@ pub(crate) fn store_characters(vm: &mut Vm, id: ObjectId) -> R<()> {
         }
         *dict = entries;
     }
+    header.kind = ObjectKind::Ordinary;
+    vm.heap.set_header(id, &header);
     bump_proto_if_needed(vm, id);
     Ok(())
 }

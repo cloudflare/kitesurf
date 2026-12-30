@@ -101,6 +101,28 @@ impl CompactIndex {
         }
     }
 
+    /// Allocates a pre-sized open-addressed index fallibly for `needed` entries.
+    /// Returns `Err(())` when the capacity calculation overflows or allocation fails.
+    pub(crate) fn try_with_capacity(needed: usize, entries_len: usize) -> Result<Self, ()> {
+        let cap = needed
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(2))
+            .map(|n| (n / 3).max(16))
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(())?;
+        if entries_len >= COMPACT_POS_MAX || needed >= COMPACT_POS_MAX {
+            let mut slots = Vec::new();
+            slots.try_reserve_exact(cap).map_err(|_| ())?;
+            slots.resize(cap, u64::EMPTY);
+            Ok(Self::Wide(slots.into_boxed_slice()))
+        } else {
+            let mut slots = Vec::new();
+            slots.try_reserve_exact(cap).map_err(|_| ())?;
+            slots.resize(cap, u32::EMPTY);
+            Ok(Self::Compact(slots.into_boxed_slice()))
+        }
+    }
+
     pub(crate) fn bytes_for_capacity(needed: usize) -> usize {
         let width = if needed >= COMPACT_POS_MAX { 8 } else { 4 };
         target_cap(needed).saturating_mul(width)

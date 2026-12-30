@@ -707,3 +707,51 @@ fn text_builder_budget_and_doubled_rope_pieces() {
         vec![97, 98, 97, 98, 97, 98, 97, 98, 0x20AC]
     );
 }
+
+#[test]
+fn small_slice_copy_predicate_handles_large_u32_boundaries() {
+    assert!(!should_copy_small_slice(0, 0));
+    assert!(!should_copy_small_slice(64, 1));
+    assert!(should_copy_small_slice(65, 63));
+    assert!(!should_copy_small_slice(65, 64));
+    assert!(!should_copy_small_slice(1024, 64));
+    assert!(should_copy_small_slice(1025, 64));
+    assert!(!should_copy_small_slice(MAX_STRING_UNITS, 1 << 28));
+    assert!(!should_copy_small_slice(MAX_STRING_UNITS, (1 << 28) + 1));
+    assert!(!should_copy_small_slice(
+        MAX_STRING_UNITS,
+        MAX_STRING_UNITS - 1
+    ));
+    assert!(should_copy_small_slice(
+        MAX_STRING_UNITS,
+        (MAX_STRING_UNITS - 1) / 16
+    ));
+    assert!(!should_copy_small_slice(
+        MAX_STRING_UNITS,
+        (MAX_STRING_UNITS - 1) / 16 + 1
+    ));
+    assert!(!should_copy_small_slice(u32::MAX, 1 << 28));
+    assert!(should_copy_small_slice(u32::MAX, (1 << 28) - 1));
+}
+
+#[test]
+fn small_slice_copy_from_latin1_sets_exact_ascii_flag() {
+    let mut arena = StringArena::new();
+    let mut bytes = vec![0xE9u8];
+    bytes.extend_from_slice(&[b'a'; 199]);
+    let parent = arena.intern_latin1(&bytes);
+    assert!(!arena.is_ascii(parent));
+    let outer = arena.slice_view(parent, 0, 180);
+    for (id, len) in [
+        (arena.slice(parent, 1, 20), 20),
+        (arena.slice(parent, 1, 8), 8),
+        (arena.slice(outer, 1, 20), 20),
+    ] {
+        assert!(arena.is_ascii(id));
+        assert_eq!(arena.as_latin1(id), Some(&vec![b'a'; len][..]));
+    }
+    for id in [arena.slice(parent, 0, 20), arena.slice(outer, 0, 20)] {
+        assert!(!arena.is_ascii(id));
+        assert_eq!(arena.code_units(id)[0], 0xE9);
+    }
+}
