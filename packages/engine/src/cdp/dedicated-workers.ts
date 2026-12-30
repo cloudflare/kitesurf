@@ -4,6 +4,7 @@
 
 // Tracks page-created dedicated workers and routes their events into CDP sessions.
 
+import { spawnDedicatedWorker } from "../eval/dedicated-worker.ts";
 import type {
   WorkerEventParams,
   WorkerImportedScript,
@@ -381,7 +382,6 @@ export class DedicatedWorkers {
     const timeOrigin = Date.now();
     void (async () => {
       try {
-        const { spawnDedicatedWorker } = await import("../eval/dedicated-worker.ts");
         if (entry.dead) return;
         entry.handle = spawnDedicatedWorker(ctx.env, ctx.ctx, {
           connectionId: ctx.connectionId,

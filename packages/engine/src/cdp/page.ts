@@ -4,6 +4,16 @@
 
 // Implements CDP Page commands and coordinates navigation, frames, and screencasts.
 
+import { dispatch } from "./dispatch.ts";
+import {
+  discardPrespawnedFrame,
+  navigatePrespawnedFrame,
+  prespawnFrameIsolate,
+  recordAndRasterizeFrame,
+  spawnAndNavigateFrame,
+} from "../eval/oopif-render.ts";
+import { replayReopenedLifecycle } from "./runtime.ts";
+import { renderHtmlToImage } from "../wasm.ts";
 import type Protocol from "devtools-protocol";
 import { decodeHtmlBytes } from "@kitesurf/dom-shim/html-encoding";
 import {
@@ -1154,7 +1164,6 @@ export const pageDomain = defineDomain("Page", {
         }
         const width = target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH;
         const height = target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT;
-        const { renderHtmlToImage } = await import("../wasm.ts");
         const bytes = renderHtmlToImage(html, pageUrl, width, height, format, quality);
         if (bytes.length === 0) {
           return {
@@ -3677,7 +3686,6 @@ async function drainLiveDocument(
     emitMutations(ctx, target, summary.cdpMutations);
   }
   if (summary.documentReopened) {
-    const { replayReopenedLifecycle } = await import("./runtime.ts");
     replayReopenedLifecycle(ctx, target, summary, undefined);
   }
 }
@@ -4182,7 +4190,6 @@ async function pollOopifFrame(
   parentPs: PageScriptStub,
 ): Promise<void> {
   try {
-    const { recordAndRasterizeFrame } = await import("../eval/oopif-render.ts");
     const manager = getRendererManager(ctx, target);
     let res;
     try {
@@ -4375,7 +4382,6 @@ function prespawnOopifFrame(ctx: DispatchCtx, target: TargetState, f: FrameState
   const promise = queue.tail.then(async () => {
     if (f.detached || ctx.browser.wsClosing) return null;
     try {
-      const { prespawnFrameIsolate } = await import("../eval/oopif-render.ts");
       const pre = await prespawnFrameIsolate(ctx.env, ctx.ctx, args);
       if (!pre.ok) {
         console.warn(`[kitesurf-oopif] prespawn failed for ${url}: ${pre.error}`);
@@ -4447,7 +4453,6 @@ async function discardOopifPrespawnResult(
   final = false,
 ): Promise<void> {
   try {
-    const { discardPrespawnedFrame } = await import("../eval/oopif-render.ts");
     await discardPrespawnedFrame(pre, reason, final);
   } catch {}
 }
@@ -4527,8 +4532,6 @@ async function spawnOopifPipeline(
   const generationAtStart = target.navigateGeneration;
   const urlAtStart = f.url;
   try {
-    const { spawnAndNavigateFrame, navigatePrespawnedFrame, recordAndRasterizeFrame } =
-      await import("../eval/oopif-render.ts");
     let viewport: { width: number; height: number } | undefined;
     try {
       const rectResp = await stubQueryDom(ps, "getRect", {
@@ -5322,7 +5325,6 @@ function handleUpstreamFrameEvent(
     if (postData !== null && postContentType === null) return;
     (async () => {
       try {
-        const { dispatch } = await import("./dispatch.ts");
         const navParams: Protocol.Page.NavigateRequest = {
           url,
           _kitesurfInternal: true,
@@ -5402,7 +5404,6 @@ function handleUpstreamFrameEvent(
     if (refetchOnHistoryApi || crossDocument) {
       (async () => {
         try {
-          const { dispatch } = await import("./dispatch.ts");
           await dispatch(ctx, {
             id: -1,
             method: "Page.navigate",
@@ -6306,7 +6307,6 @@ async function screencastLoop(
   try {
     const sendPlaceholder = async (): Promise<boolean> => {
       try {
-        const { renderHtmlToImage } = await import("../wasm.ts");
         const bytes = renderHtmlToImage(
           PLACEHOLDER_HTML,
           "https://kitesurf.local/",

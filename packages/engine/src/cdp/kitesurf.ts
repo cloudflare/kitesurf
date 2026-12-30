@@ -4,6 +4,7 @@
 
 // Handles Kitesurf CDP methods for scene transfer, engine settings, and diagnostics.
 
+import { compileOutboundFilters, registerOutboundFilters } from "./outbound-filter-registry.ts";
 import type { Protocol } from "devtools-protocol";
 import type { ProtocolMapping } from "devtools-protocol/types/protocol-mapping";
 import type { DispatchCtx } from "./dispatch.ts";
@@ -483,8 +484,6 @@ const kitesurfMethods = {
   },
 
   "Kitesurf.setOutboundFilters": async (ctx, req) => {
-    const { compileOutboundFilters, registerOutboundFilters } =
-      await import("./outbound-filter-registry.ts");
     const params = req.params ?? {};
     const input: Partial<Record<(typeof OUTBOUND_FILTER_FIELDS)[number], string[]>> = {};
     for (const name of OUTBOUND_FILTER_FIELDS) {
