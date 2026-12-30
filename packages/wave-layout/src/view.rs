@@ -397,8 +397,7 @@ impl<'a> LayoutView<'a> {
     /// Whether the piece has a child to paint.
     #[inline]
     pub fn has_children(self, piece: Piece) -> bool {
-        self.facts(piece)
-            .is_some_and(|facts| facts.first_child.is_some())
+        self.first_child(piece).is_some()
     }
 
     /// The band index of a piece's children when its fragments have one.
@@ -518,6 +517,17 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn first_child(self, piece: Piece) -> Option<Piece> {
+        let child = self.fragment(piece)?.first_child?;
+        Some(self.fragment_piece(child))
+    }
+
+    #[inline]
+    pub fn border_rect(self, piece: Piece) -> Option<PhysicalRect> {
+        Some(self.fragment(piece)?.border_rect)
+    }
+
+    #[inline]
     pub fn next_sibling(self, piece: Piece) -> Option<Piece> {
         let next = self.fragment(piece)?.next_sibling?;
         Some(self.fragment_piece(next))
@@ -536,6 +546,7 @@ impl<'a> LayoutView<'a> {
     fragment_flag!(visibility_hidden);
     fragment_flag!(is_fixed_position);
     fragment_flag!(clips_overflow);
+    fragment_flag!(is_anchored);
 
     /// Whether a hit on the piece is ignored by pointer events.
     #[inline]

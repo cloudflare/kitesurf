@@ -26,6 +26,10 @@ pub(super) fn follow(
     replaced: &FxHashMap<FragmentId, Option<FragmentId>>,
     id: FragmentId,
 ) -> Option<FragmentId> {
+    // Most layouts never replace a fragment, so skip hashing the id then.
+    if replaced.is_empty() {
+        return Some(id);
+    }
     let mut current = id;
     while let Some(&moved) = replaced.get(&current) {
         current = moved?;
