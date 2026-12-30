@@ -245,6 +245,8 @@ export interface CspScriptRequest {
   /** The element is not there to show its nonce yet: a policy that names one is taken as met. */
   nonceAssumed?: boolean;
   runtimeInserted?: boolean;
+  /** A javascript: URL: no nonce applies and a hash needs 'unsafe-hashes'. */
+  inlineKind?: "javascript-url";
   /** The URL is a redirect target, so source paths are not matched. */
   redirected?: boolean;
 }
@@ -282,7 +284,8 @@ function sourceListAllows(
   }
 
   const nonce = request.nonce ?? "";
-  if (kind !== "worker" && nonce && arrayIncludes(nonces, nonce)) return true;
+  if (kind !== "worker" && request.inlineKind !== "javascript-url" && nonce && arrayIncludes(nonces, nonce))
+    return true;
   if (kind !== "worker" && request.nonceAssumed === true && request.url !== null && nonces.length > 0)
     return true;
 
@@ -293,8 +296,12 @@ function sourceListAllows(
       if (kind === "script" && arrayIncludes(lowercaseSources, "'strict-dynamic'")) return false;
       return arrayIncludes(lowercaseSources, "'unsafe-inline'");
     }
-    for (let hashIndex = 0; hashIndex < inlineHashes.length; hashIndex++) {
-      if (arrayIncludes(hashes, inlineHashes[hashIndex]!)) return true;
+    const hashAllowed =
+      request.inlineKind !== "javascript-url" || arrayIncludes(lowercaseSources, "'unsafe-hashes'");
+    if (hashAllowed) {
+      for (let hashIndex = 0; hashIndex < inlineHashes.length; hashIndex++) {
+        if (arrayIncludes(hashes, inlineHashes[hashIndex]!)) return true;
+      }
     }
     return false;
   }
@@ -415,10 +422,13 @@ function handlerSourceList(policy: CspPolicy): { name: string; list: string[] } 
 }
 
 /** CSP3 inline check for an event handler attribute: a nonce never admits one. A hash needs
- *  'unsafe-hashes' and an async digest, but handlers compile synchronously, so it refuses.
+ *  'unsafe-hashes' and the handler's digest in `inlineHashes`.
  *  A nonce, a hash or 'strict-dynamic' turns 'unsafe-inline' off for the "script attribute"
  *  type: https://w3c.github.io/webappsec-csp/#allow-all-inline */
-export function cspAllowsInlineHandler(policies: readonly CspPolicy[]): CspVerdict {
+export function cspAllowsInlineHandler(
+  policies: readonly CspPolicy[],
+  inlineHashes: readonly string[] = [],
+): CspVerdict {
   for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
     const policy = policies[policyIndex]!;
     const found = handlerSourceList(policy);
@@ -431,7 +441,16 @@ export function cspAllowsInlineHandler(policies: readonly CspPolicy[]): CspVerdi
         regExpExec(HASH_RE, source) !== null ||
         source === "'strict-dynamic'",
     );
-    if (!arrayIncludes(sources, "'unsafe-inline'") || disablesUnsafeInline) {
+    const inlineAllowed = arrayIncludes(sources, "'unsafe-inline'") && !disablesUnsafeInline;
+    let hashed = false;
+    if (arrayIncludes(sources, "'unsafe-hashes'")) {
+      for (let index = 0; index < found.list.length; index++) {
+        const source = found.list[index]!;
+        if (regExpExec(HASH_RE, source) !== null &&
+          arrayIncludes(inlineHashes, stringSlice(source, 1, -1))) hashed = true;
+      }
+    }
+    if (!inlineAllowed && !hashed) {
       return {
         allowed: false,
         policyText: policy.text,
@@ -444,7 +463,7 @@ export function cspAllowsInlineHandler(policies: readonly CspPolicy[]): CspVerdi
 
 export function inlineHashAlgorithms(
   policies: readonly CspPolicy[],
-  directive: "script" | "style" | "style-attribute" = "script",
+  directive: "script" | "style" | "style-attribute" | "handler" = "script",
 ): SriAlgorithm[] {
   const algorithms = new NativeSet<SriAlgorithm>();
   for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
@@ -454,7 +473,9 @@ export function inlineHashAlgorithms(
         ? scriptSourceList(policy)
         : directive === "style"
           ? styleSourceList(policy)
-          : directiveOf(policy, STYLE_ATTRIBUTE_SOURCES)?.list ?? null;
+          : directive === "handler"
+            ? handlerSourceList(policy)?.list ?? null
+            : directiveOf(policy, STYLE_ATTRIBUTE_SOURCES)?.list ?? null;
     if (!sourceList) continue;
     for (let sourceIndex = 0; sourceIndex < sourceList.length; sourceIndex++) {
       const hashMatch = regExpExec(HASH_RE, sourceList[sourceIndex]!);

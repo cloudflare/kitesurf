@@ -115,6 +115,7 @@ export interface NavigateOptions {
     cspReportOnlyHeaders: string[];
     metaCsp: string[];
   };
+  bindingNames?: string[];
   charset?: string;
   contentType?: string;
   defaultStyle?: string;
@@ -157,6 +158,9 @@ export interface ResourceDecision extends ParserStyleDecision { moduleType?: Gat
 /** The engine's record for one document: a snapshot no page mutation can change. */
 export interface DocumentGate {
   gateId: string; frameId: string; documentUrl: string; baseUrl: string;
+  // The committed origin: "" when opaque (sandbox without allow-same-origin, data:), the
+  // embedder's origin for about:blank/srcdoc, and the inner origin for blob:.
+  documentOrigin: string;
   policies: { enforced: string[]; reportOnly: string[] };
   upgradeInsecureRequests: boolean; sandboxScripts: boolean;
   scriptExecutionDisabled: boolean; evalAllowed: boolean;
@@ -167,10 +171,12 @@ export type GateRequest =
   | { requestId: string; kind: "script"; url: string | null; integrity: string | null;
       nonce: string | null; body: string | null; module: boolean; expectedModuleType?: GateModuleType;
       corsMode: "cors" | "no-cors"; runtimeInserted: boolean; parserOrdinal?: number; }
-  | { requestId: string; kind: "style-link"; url: string; corsMode: "cors" | "no-cors" }
+  | { requestId: string; kind: "style-link"; url: string; corsMode: "cors" | "no-cors";
+      nonce?: string | null; integrity?: string | null; }
   | { requestId: string; kind: "style-import"; url: string }
-  | { requestId: string; kind: "style-element" | "style-attribute" | "handler" | "javascript-url";
-      body: string; name?: string; }
+  | { requestId: string; kind: "style-element" | "style-attribute"; body: string; nonce?: string | null; }
+  | { requestId: string; kind: "handler"; body: string; name?: string; }
+  | { requestId: string; kind: "javascript-url"; body: string; }
   | { requestId: string; kind: "worker"; url: string; module: boolean };
 export type GateReply =
   | { requestId: string; allowed: true; body?: string; readable?: boolean;

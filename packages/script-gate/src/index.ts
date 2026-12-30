@@ -9,6 +9,8 @@ export {
   checkScriptBeforeFetch,
   checkScriptRedirect,
   checkScriptResponse,
+  checkWorkerRedirect,
+  inlineBodyHashes,
   scriptGateIsNoop,
   type ScriptBlockReason,
   type ScriptGateContext,

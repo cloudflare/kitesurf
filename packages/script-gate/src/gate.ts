@@ -5,7 +5,13 @@
 // Applies shared CSP, mixed-content, MIME, and SRI rules. The engine prefetchers, module walker,
 // inserted scripts and Wind's module fallback all call it, so a refusal cannot be refetched.
 
-import { cspAllowsScript, inlineHashAlgorithms, parseCspPolicies, type CspPolicy } from "./csp.ts";
+import {
+  cspAllowsScript,
+  cspAllowsWorker,
+  inlineHashAlgorithms,
+  parseCspPolicies,
+  type CspPolicy,
+} from "./csp.ts";
 import {
   arrayConcat,
   arrayFilter,
@@ -117,6 +123,8 @@ export interface ScriptGateRequest {
   runtimeInserted?: boolean;
   module?: boolean;
   expectedModuleType?: ModuleType;
+  /** The code is a javascript: URL: hashes need 'unsafe-hashes' and cover the URL. */
+  javascriptUrl?: boolean;
 }
 
 export function isPotentiallyTrustworthy(url: URL): boolean {
@@ -186,12 +194,15 @@ export async function checkScriptBeforeFetch(
     return upgradedTo === null ? ALLOWED : nullPrototype({ allowed: true, upgradeTo: upgradedTo });
   }
 
+  const javascriptUrl = request.javascriptUrl === true;
+  const hashSource = javascriptUrl ? `javascript:${request.body ?? ""}` : (request.body ?? "");
   const enforcedHashAlgorithms =
     url === null && request.body ? inlineHashAlgorithms(ctx.policies) : [];
   let inlineHashes: string[] = [];
   if (url === null && request.body) {
-    inlineHashes = await awaitable(inlineBodyHashes(request.body, enforcedHashAlgorithms));
+    inlineHashes = await awaitable(inlineBodyHashes(hashSource, enforcedHashAlgorithms));
   }
+  const inlineKind = javascriptUrl ? { inlineKind: "javascript-url" as const } : {};
 
   const verdict = cspAllowsScript(
     ctx.policies,
@@ -201,10 +212,12 @@ export async function checkScriptBeforeFetch(
       nonce: request.nonce ?? null,
       nonceAssumed: ctx.aheadOfInsertion === true,
       runtimeInserted: request.runtimeInserted === true || ctx.aheadOfInsertion === true,
+      ...inlineKind,
     },
     inlineHashes,
   );
-  const scriptDescription = url === null ? "inline script" : `script from '${url}'`;
+  const scriptDescription =
+    url === null ? (javascriptUrl ? "JavaScript URL" : "inline script") : `script from '${url}'`;
   if (!verdict.allowed) {
     return nullPrototype({
       allowed: false,
@@ -229,7 +242,7 @@ export async function checkScriptBeforeFetch(
               (algorithm) => !arrayIncludes(enforcedHashAlgorithms, algorithm),
             )
           : reportOnlyAlgorithms;
-      const additionalHashes = await awaitable(inlineBodyHashes(request.body, algorithmsToCompute));
+      const additionalHashes = await awaitable(inlineBodyHashes(hashSource, algorithmsToCompute));
       if (additionalHashes.length > 0) {
         reportOnlyHashes = arrayConcat(inlineHashes, additionalHashes);
       }
@@ -242,6 +255,7 @@ export async function checkScriptBeforeFetch(
         nonce: request.nonce ?? null,
         nonceAssumed: ctx.aheadOfInsertion === true,
         runtimeInserted: request.runtimeInserted === true || ctx.aheadOfInsertion === true,
+        ...inlineKind,
       },
       reportOnlyHashes,
     );
@@ -308,6 +322,52 @@ export function checkScriptRedirect(
       `Refused to load the script '${url}' (a redirect of '${request.url ?? ""}') ` +
       `because it violates the following Content Security Policy directive: ` +
       `"${verdict.directive}".`,
+  });
+}
+
+/** Rechecks a worker script's redirect target against worker-src and mixed content. */
+export function checkWorkerRedirect(
+  ctx: ScriptGateContext,
+  requestUrl: string,
+  redirectUrl: string,
+): ScriptGateDecision {
+  let url = redirectUrl;
+  let upgradedTo: string | null = null;
+  const documentUrl = parseOrNull(ctx.documentUrl);
+  const target = parseOrNull(redirectUrl);
+  if (
+    documentUrl &&
+    urlProtocol(documentUrl) === "https:" &&
+    target &&
+    !isPotentiallyTrustworthy(target)
+  ) {
+    if (ctx.upgradeInsecureRequests && urlProtocol(target) === "http:") {
+      urlProtocolSet(target, "https:");
+      url = urlToString(target);
+      upgradedTo = url;
+    } else {
+      return nullPrototype({
+        allowed: false,
+        reason: "mixed-content",
+        message:
+          `Mixed Content: the page at ${ctx.documentUrl} was loaded over HTTPS, but a ` +
+          `worker script redirected to the insecure ${redirectUrl}. This request has been blocked.`,
+      });
+    }
+  }
+  const verdict = cspAllowsWorker(ctx.policies, {
+    url,
+    documentUrl: ctx.documentUrl,
+    redirected: true,
+  });
+  if (verdict.allowed)
+    return upgradedTo === null ? ALLOWED : nullPrototype({ allowed: true, upgradeTo: upgradedTo });
+  return nullPrototype({
+    allowed: false,
+    reason: "csp",
+    message:
+      `Refused to load the worker '${url}' (a redirect of '${requestUrl}') because it violates ` +
+      `the following Content Security Policy directive: "${verdict.directive}".`,
   });
 }
 

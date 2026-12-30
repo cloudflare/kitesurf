@@ -9,12 +9,16 @@ import {
 import { inlineBodyHashes, isPotentiallyTrustworthy, parseOrNull, type ScriptGateContext } from "./gate.ts";
 import { responseIsOpaque } from "./gateway-headers.ts";
 import { hasNosniff, mimeEssence } from "./mime.ts";
+import { digestBase64, integrityMatches, parseIntegrity } from "./sri.ts";
 import { awaitable, nullPrototype, urlProtocol, urlProtocolSet, urlToString } from "./intrinsics.ts";
-export type StyleBlockReason = "csp" | "mime" | "nosniff" | "mixed-content";
+export type StyleBlockReason = "csp" | "mime" | "nosniff" | "mixed-content" | "sri-mismatch" | "sri-opaque";
 export interface StyleGateDecision {
   allowed: boolean; reason?: StyleBlockReason; message?: string; upgradeTo?: string; reportOnly?: string; readable?: boolean;
 }
-export interface StyleGateRequest { url: string | null; nonce?: string | null; body?: string; attribute?: boolean; redirected?: boolean; }
+export interface StyleGateRequest {
+  url: string | null; nonce?: string | null; body?: string; attribute?: boolean; redirected?: boolean;
+  integrity?: string | null;
+}
 export interface StyleResponseFacts {
   contentType?: string | null; contentTypeOptions?: string | null; sameOrigin?: boolean; quirksMode?: boolean; corsVerdict?: string | null;
 }
@@ -82,6 +86,27 @@ export async function checkStyleBeforeFetch(ctx: ScriptGateContext, request: Sty
     }
   }
   return allowedResult;
+}
+/** Checks a stylesheet body against the link's integrity attribute. */
+export async function checkStyleIntegrity(
+  request: StyleGateRequest,
+  response: { bytes: Uint8Array; opaque: boolean },
+): Promise<StyleGateDecision> {
+  const metadata = parseIntegrity(request.integrity ?? null);
+  const strongest = metadata[0];
+  if (!strongest) return ALLOWED;
+  const url = request.url ?? "";
+  if (response.opaque) {
+    return nullPrototype({ allowed: false, reason: "sri-opaque",
+      message: `Failed to find a valid digest in the 'integrity' attribute for resource '${url}' ` +
+        `with computed integrity '<opaque>'. The resource has been blocked.` });
+  }
+  if (await awaitable(integrityMatches(response.bytes, metadata))) return ALLOWED;
+  const actual = await awaitable(digestBase64(response.bytes, strongest.algorithm));
+  return nullPrototype({ allowed: false, reason: "sri-mismatch",
+    message: `Failed to find a valid digest in the 'integrity' attribute for resource '${url}' ` +
+      `with computed ${strongest.algorithm.toUpperCase()} integrity '${actual ?? "<unavailable>"}'. ` +
+      `The resource has been blocked.` });
 }
 /** Checks stylesheet response MIME, nosniff and readability after fetch.
  *  Quirks mode accepts a same-origin non-CSS type without nosniff, as Chrome does. */
