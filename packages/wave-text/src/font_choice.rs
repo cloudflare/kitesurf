@@ -36,21 +36,30 @@ const EMPTY: Slot = Slot {
     weight: 0.0,
 };
 
+/// Pack up to `N` 8-byte words little-endian, with no string compare on a hit.
+fn pack_words<const N: usize>(bytes: &[u8]) -> [u64; N] {
+    let mut words = [0u64; N];
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for (word, chunk) in words.iter_mut().zip(chunks) {
+        *word = u64::from_le_bytes(*chunk);
+    }
+    if !remainder.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..remainder.len()].copy_from_slice(remainder);
+        words[chunks.len()] = u64::from_le_bytes(tail);
+    }
+    words
+}
+
 /// Pack up to 24 bytes little-endian, with no string compare on a hit.
 fn pack_text(bytes: &[u8]) -> (u64, u64, u64) {
-    let mut words = [0u64; 3];
-    for (index, &byte) in bytes.iter().enumerate() {
-        words[index / 8] |= u64::from(byte) << ((index % 8) * 8);
-    }
+    let words = pack_words::<3>(bytes);
     (words[0], words[1], words[2])
 }
 
 /// Pack up to 16 bytes little-endian, with no string compare on a hit.
 fn pack_lang(bytes: &[u8]) -> (u64, u64) {
-    let mut words = [0u64; 2];
-    for (index, &byte) in bytes.iter().enumerate() {
-        words[index / 8] |= u64::from(byte) << ((index % 8) * 8);
-    }
+    let words = pack_words::<2>(bytes);
     (words[0], words[1])
 }
 
@@ -155,9 +164,23 @@ fn lookup_key(font_key: u64, text: &str, language: Option<&str>) -> u64 {
         return (font_key ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     // No UTF-8 string contains 0xff, so it separates the two.
-    let mut hash = fnv1a(font_key, text.iter().copied());
-    hash = fnv1a(hash, [0xff].into_iter());
-    fnv1a(hash, language.iter().copied())
+    let mut hash = hash_words(font_key, text);
+    hash = (hash ^ 0xff).wrapping_mul(0x0000_0100_0000_01b3);
+    hash_words(hash, language)
+}
+
+/// Continue a 64-bit FNV-1a hash with whole 8-byte words.
+fn hash_words(mut hash: u64, bytes: &[u8]) -> u64 {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        hash = (hash ^ u64::from_le_bytes(*chunk)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if !remainder.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..remainder.len()].copy_from_slice(remainder);
+        hash = (hash ^ u64::from_le_bytes(tail)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Continue a 64-bit FNV-1a hash with `bytes`.

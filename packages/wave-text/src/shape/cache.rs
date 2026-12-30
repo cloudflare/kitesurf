@@ -222,6 +222,10 @@ pub(super) struct WordShapeCache {
     pub(super) word_buf: String,
     pub(super) glyph_buf: Vec<CompactGlyph>,
     pub(super) full_glyphs: Vec<ShapedGlyph>,
+    /// Keys inserted since the last compaction, used to find the live entries.
+    keys: Vec<u64>,
+    #[cfg(test)]
+    pub(super) compactions: usize,
     pub(super) max_entries: usize,
     pub(super) hits: u64,
     pub(super) misses: u64,
@@ -234,6 +238,9 @@ impl WordShapeCache {
             word_buf: String::new(),
             glyph_buf: Vec::new(),
             full_glyphs: Vec::new(),
+            keys: Vec::new(),
+            #[cfg(test)]
+            compactions: 0,
             max_entries,
             hits: 0,
             misses: 0,
@@ -349,6 +356,68 @@ impl WordShapeCache {
         })
     }
 
+    /// Free the bytes of entries that left the cache. Live ones stay up to half of the caps:
+    /// a cache left nearly full would be copied again at each of the next inserts.
+    fn compact(
+        &mut self,
+        word_cap: usize,
+        glyph_cap: usize,
+        word_extra: usize,
+        glyph_extra: usize,
+    ) {
+        #[cfg(test)]
+        {
+            self.compactions += 1;
+        }
+        let word_limit = word_cap.saturating_sub(word_extra).min(word_cap / 2);
+        let glyph_limit = glyph_cap.saturating_sub(glyph_extra).min(glyph_cap / 2);
+        let mut keys = std::mem::take(&mut self.keys);
+        keys.sort_unstable();
+        keys.dedup();
+        let mut live = Vec::with_capacity(keys.len().min(self.max_entries));
+        for key in keys {
+            if let Some(entry) = self.entries.get(key, |_| true) {
+                live.push((key, entry));
+            }
+        }
+        let old_word = std::mem::take(&mut self.word_buf);
+        let old_glyph = std::mem::take(&mut self.glyph_buf);
+        let old_full = std::mem::take(&mut self.full_glyphs);
+        self.entries.clear();
+        for (key, mut entry) in live {
+            let word_start = entry.word_start as usize;
+            let word_end = word_start.saturating_add(entry.word_len());
+            let Some(word) = old_word.get(word_start..word_end) else {
+                continue;
+            };
+            if self.word_buf.len() + word.len() > word_limit {
+                continue;
+            }
+            let glyph_start = entry.glyph_start as usize;
+            let glyph_end = glyph_start.saturating_add(entry.glyph_len());
+            if self.glyph_buf.len() + self.full_glyphs.len() + entry.glyph_len() > glyph_limit {
+                continue;
+            }
+            if entry.is_full() {
+                let Some(slice) = old_full.get(glyph_start..glyph_end) else {
+                    continue;
+                };
+                entry.glyph_start = u32::try_from(self.full_glyphs.len()).unwrap_or(u32::MAX);
+                self.full_glyphs.extend_from_slice(slice);
+            } else {
+                let Some(slice) = old_glyph.get(glyph_start..glyph_end) else {
+                    continue;
+                };
+                entry.glyph_start = u32::try_from(self.glyph_buf.len()).unwrap_or(u32::MAX);
+                self.glyph_buf.extend_from_slice(slice);
+            }
+            entry.word_start = u32::try_from(self.word_buf.len()).unwrap_or(u32::MAX);
+            self.word_buf.push_str(word);
+            self.entries.insert(key, entry);
+            self.keys.push(key);
+        }
+    }
+
     pub(super) fn insert(
         &mut self,
         key: WordShapeKey,
@@ -367,10 +436,7 @@ impl WordShapeCache {
         if self.word_buf.len() + word.len() > word_cap
             || self.glyph_buf.len() + self.full_glyphs.len() + glyphs.len() > glyph_cap
         {
-            self.entries.clear();
-            self.word_buf.clear();
-            self.glyph_buf.clear();
-            self.full_glyphs.clear();
+            self.compact(word_cap, glyph_cap, word.len(), glyphs.len());
         }
         let word_start = u32::try_from(self.word_buf.len()).unwrap_or(u32::MAX);
         self.word_buf.push_str(word);
@@ -402,6 +468,7 @@ impl WordShapeCache {
             packed,
         };
         self.entries.insert(key, entry);
+        self.keys.push(key);
     }
 
     /// Give back the room that nothing uses. A long page fills the cache several times, and after
@@ -416,6 +483,9 @@ impl WordShapeCache {
         if self.word_buf.capacity() > self.word_buf.len() * 2 {
             self.word_buf.shrink_to_fit();
         }
+        if self.keys.capacity() > self.keys.len() * 2 {
+            self.keys.shrink_to_fit();
+        }
     }
 
     pub(super) fn clear(&mut self) {
@@ -423,6 +493,11 @@ impl WordShapeCache {
         self.word_buf = String::new();
         self.glyph_buf = Vec::new();
         self.full_glyphs = Vec::new();
+        self.keys = Vec::new();
+        #[cfg(test)]
+        {
+            self.compactions = 0;
+        }
     }
 }
 

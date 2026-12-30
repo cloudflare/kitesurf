@@ -424,7 +424,8 @@ pub(super) fn is_spacing_skippable(ch: char) -> bool {
     )
 }
 pub(super) fn scale_glyphs(glyphs: &mut [ShapedGlyph], params: ShapeRunParams<'_>) -> f32 {
-    let ascii = params.text.is_ascii();
+    let spacing_on = params.letter_spacing != 0.0 || params.word_spacing != 0.0;
+    let ascii = params.letter_spacing != 0.0 && params.text.is_ascii();
     let grapheme_starts = if params.letter_spacing != 0.0 && !ascii {
         Some(grapheme_boundaries(params.text))
     } else {
@@ -434,24 +435,26 @@ pub(super) fn scale_glyphs(glyphs: &mut [ShapedGlyph], params: ShapeRunParams<'_
     let mut advance = 0.0;
     let mut last_cluster: Option<u32> = None;
     for glyph in glyphs {
-        let local_cluster = glyph.cluster.saturating_sub(params.source_offset);
-        let ch = char_at_local(params.text, local_cluster as usize);
-        let is_new_cluster = last_cluster != Some(glyph.cluster);
-        if is_new_cluster {
-            last_cluster = Some(glyph.cluster);
-        }
-        let is_grapheme_start = if let Some(starts) = grapheme_starts.as_ref() {
-            starts.binary_search(&local_cluster).is_ok()
-        } else if params.letter_spacing != 0.0 {
-            ascii_grapheme_start(bytes, local_cluster as usize)
-        } else {
-            true
-        };
         let mut spacing = 0.0;
-        if is_new_cluster && is_grapheme_start && ch.is_none_or(|c| !is_spacing_skippable(c)) {
-            spacing = params.letter_spacing;
-            if is_word_space(ch) {
-                spacing += params.word_spacing;
+        if spacing_on {
+            let local_cluster = glyph.cluster.saturating_sub(params.source_offset);
+            let ch = char_at_local(params.text, local_cluster as usize);
+            let is_new_cluster = last_cluster != Some(glyph.cluster);
+            if is_new_cluster {
+                last_cluster = Some(glyph.cluster);
+            }
+            let is_grapheme_start = if let Some(starts) = grapheme_starts.as_ref() {
+                starts.binary_search(&local_cluster).is_ok()
+            } else if params.letter_spacing != 0.0 {
+                ascii_grapheme_start(bytes, local_cluster as usize)
+            } else {
+                true
+            };
+            if is_new_cluster && is_grapheme_start && ch.is_none_or(|c| !is_spacing_skippable(c)) {
+                spacing = params.letter_spacing;
+                if is_word_space(ch) {
+                    spacing += params.word_spacing;
+                }
             }
         }
         glyph.x_advance *= params.font_size_px;

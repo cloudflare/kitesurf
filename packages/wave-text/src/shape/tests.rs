@@ -1198,6 +1198,107 @@ fn word_cache_glyph_pool_stays_bounded() {
     assert!(cache.lookup(99, &p, (0, 0)).is_some());
 }
 
+#[test]
+fn word_cache_compaction_keeps_live_entries_and_frees_dead_bytes() {
+    let neg_zero = f32::from_bits(0x8000_0000);
+    let mut cache = WordShapeCache::new(2);
+    let glyphs: Vec<ShapedGlyph> = (0..16)
+        .map(|cluster| ShapedGlyph {
+            glyph_id: 36,
+            cluster,
+            x_advance: 0.5,
+            y_advance: 0.0,
+            x_offset: 0.0,
+            y_offset: neg_zero,
+            flags: 0,
+        })
+        .collect();
+    let p = params("ab");
+    for key in 0..64u64 {
+        cache.insert(key, &p, &glyphs, 4.0, (0, 0));
+    }
+    let live: Vec<u64> = (0..64u64)
+        .filter(|&key| cache.lookup(key, &p, (0, 0)).is_some())
+        .collect();
+    assert_eq!(live.len(), 2);
+    assert_eq!(cache.glyph_buf.len(), 1024);
+    cache.insert(64, &p, &glyphs, 4.0, (0, 0));
+    assert_eq!(cache.entries.len(), 2);
+    assert!(cache.glyph_buf.len() < 1024);
+    let kept = live
+        .into_iter()
+        .find(|&key| cache.lookup(key, &p, (0, 0)).is_some())
+        .expect("live entry kept");
+    let entry = cache.lookup(kept, &p, (0, 0)).expect("kept entry");
+    let mut out = ShapedBuffer::default();
+    let advance = cache.append_cached(entry, &mut out, p);
+    assert_eq!(out.glyphs.len(), 16);
+    assert_eq!(advance, 16.0 * 0.5 * p.font_size_px);
+    assert!(cache.lookup(64, &p, (0, 0)).is_some());
+}
+
+#[test]
+fn word_cache_compaction_keeps_full_glyphs() {
+    let mut cache = WordShapeCache::new(2);
+    let glyphs: Vec<ShapedGlyph> = (0..16)
+        .map(|cluster| ShapedGlyph {
+            glyph_id: 70_000,
+            cluster,
+            x_advance: 0.5,
+            ..ShapedGlyph::default()
+        })
+        .collect();
+    let p = params("ab");
+    for key in 0..64u64 {
+        cache.insert(key, &p, &glyphs, 4.0, (0, 0));
+    }
+    let live: Vec<u64> = (0..64u64)
+        .filter(|&key| cache.lookup(key, &p, (0, 0)).is_some())
+        .collect();
+    assert_eq!(live.len(), 2);
+    assert_eq!(cache.full_glyphs.len(), 1024);
+    cache.insert(64, &p, &glyphs, 4.0, (0, 0));
+    assert_eq!(cache.entries.len(), 2);
+    assert!(cache.full_glyphs.len() < 1024);
+    let kept = live
+        .into_iter()
+        .find(|&key| cache.lookup(key, &p, (0, 0)).is_some())
+        .expect("live entry kept");
+    let entry = cache.lookup(kept, &p, (0, 0)).expect("kept entry");
+    assert!(entry.is_full());
+    let mut out = ShapedBuffer::default();
+    let advance = cache.append_cached(entry, &mut out, p);
+    assert_eq!(out.glyphs.len(), 16);
+    assert_eq!(out.glyphs[0].glyph_id, 70_000);
+    assert_eq!(advance, 16.0 * 0.5 * p.font_size_px);
+}
+
+#[test]
+fn word_cache_compacts_at_most_once_per_quarter_of_fit() {
+    let mut cache = WordShapeCache::new(64);
+    let glyphs = [ShapedGlyph {
+        glyph_id: 36,
+        cluster: 0,
+        x_advance: 0.5,
+        y_offset: f32::from_bits(0x8000_0000),
+        ..ShapedGlyph::default()
+    }];
+    let inserted = 400u64;
+    for key in 0..inserted {
+        let word = format!("w{key:029}");
+        assert_eq!(word.len(), 30);
+        let p = params(&word);
+        cache.insert(key, &p, &glyphs, 0.5, (0, 0));
+    }
+    assert!(cache.compactions > 0);
+    let fit = 1024 / 30;
+    assert!(
+        cache.compactions <= (inserted as usize) / (fit / 4),
+        "{} compactions over {inserted} inserts with {fit} entries that fit",
+        cache.compactions
+    );
+}
+
 fn assert_buffer_bit_equal(got: &ShapedBuffer, expected: &ShapedBuffer, context: &str) {
     assert_eq!(got.glyphs.len(), expected.glyphs.len(), "{context}");
     assert_eq!(got.runs.len(), expected.runs.len(), "{context}");
