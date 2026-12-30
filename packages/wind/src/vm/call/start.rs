@@ -375,6 +375,47 @@ pub(crate) fn push_async_inline(
     true
 }
 
+/// Pushes an unmaterialized sync generator frame directly into the caller's call window.
+/// Avoids allocating a generator object or saving outer registers unless the callee suspends.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_yield_star_inline(
+    vm: &mut Vm,
+    callee: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    marks: u16,
+    base: usize,
+    argc: u8,
+    caller_next_pc: u32,
+    ret_dst: u16,
+    collects: u16,
+    this: Value,
+) -> bool {
+    let Some(target) = find(vm, callee, index, chunk, marks, Entry::RESUMES) else {
+        return false;
+    };
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(caller_next_pc);
+    }
+    let place = Place {
+        ret_dst,
+        flags: crate::vm::frame::FRAME_IS_GENERATOR
+            | crate::vm::frame::FRAME_IS_DELEGATE
+            | collects,
+        cold_idx: u16::MAX,
+        ..Place::new(base, usize::from(argc))
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base - 1] = Value::UNDEFINED;
+    vm.regs[base] = this;
+    let first_free = base + 1 + usize::from(argc);
+    let reg_end = frame.reg_end() as usize;
+    if first_free < reg_end {
+        clear(vm, first_free, reg_end);
+    }
+    true
+}
+
 /// Pushes the frame of `target`. The arguments may already be in their registers, or follow
 /// before anything can allocate.
 #[inline(always)]
