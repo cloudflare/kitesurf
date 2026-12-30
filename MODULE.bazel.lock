@@ -309,9 +309,9 @@
     "//bazel/rust:crates.bzl%cargo_workspaces": {
       "general": {
         "bzlTransitiveDigest": "sVviCl/g06X0COHLxjVEalNzeH4jGhM66lwrgFFo5VA=",
-        "usagesDigest": "sIoTNhT/CCRp0SJtut54ij6UpSBNpS+x9861mGlQiYk=",
+        "usagesDigest": "GNxyr+UCUCozedZ21cujwpGOl5g1GUw5lwqn9CMw6uo=",
         "recordedInputs": [
-          "FILE:@@//Cargo.toml 31b52fe09c81259915dba4fe042b493473487d4b1f50c0030170933f59930b86"
+          "FILE:@@//Cargo.toml 15d3047965b350825806097777211ee199a443836df831c1b7e39ba46763c50a"
         ],
         "generatedRepoSpecs": {
           "patched_vello_cpu-0.5.0": {
@@ -548,6 +548,15 @@
               "patches_marker": "@@//scripts:patches/README.md"
             }
           },
+          "patched_talc-4.4.3": {
+            "repoRuleId": "@@//bazel/rust:crates.bzl%_patched_crate",
+            "attributes": {
+              "crate": "talc",
+              "version": "4.4.3",
+              "sha256": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
+              "patches_marker": "@@//scripts:patches/README.md"
+            }
+          },
           "cargo_ws_memprof": {
             "repoRuleId": "@@//bazel/rust:crates.bzl%_standalone_workspace",
             "attributes": {
@@ -588,7 +597,8 @@
                 "wasm-bindgen-cli-support-0.2.130": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
                 "js-sys-0.3.107": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
                 "futures-util-0.3.32": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel",
-                "regress-0.12.0": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel"
+                "regress-0.12.0": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel",
+                "talc-4.4.3": "@@+cargo_workspaces+patched_talc-4.4.3//:BUILD.bazel"
               }
             }
           },
@@ -627,7 +637,8 @@
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
                 "js-sys": "js-sys-0.3.107",
                 "futures-util": "futures-util-0.3.32",
-                "regress": "regress-0.12.0"
+                "regress": "regress-0.12.0",
+                "talc": "talc-4.4.3"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -655,7 +666,8 @@
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
                 "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
                 "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel",
-                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel"
+                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel",
+                "talc": "@@+cargo_workspaces+patched_talc-4.4.3//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -677,6 +689,7 @@
                 "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
                 "stylo_taffy-0.3.0-beta.7": "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
                 "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
+                "talc-4.4.3": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
                 "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
@@ -722,7 +735,8 @@
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
                 "js-sys": "js-sys-0.3.107",
                 "futures-util": "futures-util-0.3.32",
-                "regress": "regress-0.12.0"
+                "regress": "regress-0.12.0",
+                "talc": "talc-4.4.3"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -750,7 +764,8 @@
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
                 "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
                 "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel",
-                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel"
+                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel",
+                "talc": "@@+cargo_workspaces+patched_talc-4.4.3//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -772,6 +787,7 @@
                 "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
                 "stylo_taffy-0.3.0-beta.7": "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
                 "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
+                "talc-4.4.3": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
                 "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
@@ -817,7 +833,8 @@
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
                 "js-sys": "js-sys-0.3.107",
                 "futures-util": "futures-util-0.3.32",
-                "regress": "regress-0.12.0"
+                "regress": "regress-0.12.0",
+                "talc": "talc-4.4.3"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -845,7 +862,8 @@
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
                 "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
                 "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel",
-                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel"
+                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel",
+                "talc": "@@+cargo_workspaces+patched_talc-4.4.3//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -867,6 +885,7 @@
                 "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
                 "stylo_taffy-0.3.0-beta.7": "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
                 "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
+                "talc-4.4.3": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
                 "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
@@ -912,7 +931,8 @@
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
                 "js-sys": "js-sys-0.3.107",
                 "futures-util": "futures-util-0.3.32",
-                "regress": "regress-0.12.0"
+                "regress": "regress-0.12.0",
+                "talc": "talc-4.4.3"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -940,7 +960,8 @@
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
                 "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
                 "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel",
-                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel"
+                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel",
+                "talc": "@@+cargo_workspaces+patched_talc-4.4.3//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -962,6 +983,7 @@
                 "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
                 "stylo_taffy-0.3.0-beta.7": "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
                 "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
+                "talc-4.4.3": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
                 "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
@@ -1007,7 +1029,8 @@
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
                 "js-sys": "js-sys-0.3.107",
                 "futures-util": "futures-util-0.3.32",
-                "regress": "regress-0.12.0"
+                "regress": "regress-0.12.0",
+                "talc": "talc-4.4.3"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -1035,7 +1058,8 @@
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
                 "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
                 "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel",
-                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel"
+                "regress": "@@+cargo_workspaces+patched_regress-0.12.0//:BUILD.bazel",
+                "talc": "@@+cargo_workspaces+patched_talc-4.4.3//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -1057,6 +1081,7 @@
                 "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
                 "stylo_taffy-0.3.0-beta.7": "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
                 "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
+                "talc-4.4.3": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
                 "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
@@ -1408,21 +1433,21 @@
           "REPO_MAPPING:rules_rust+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock f7dec47f742cbb91c05db706530bba3ab0cbea4f7821f30dbae7a3043005eacb",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 6163e06eb0d3c6667c5488719661b2c616dbd3b5746065a5612597078eb2775d",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 60b798c2285882230a62668c6c8950be97af8c6fcd6250a64f10ebf3a0812b6b",
-          "FILE:@@+cargo_workspaces+cargo_ws_wind//Cargo.lock 6bb975c757b7350ebc8b25e5dd464ddb5a792578eb6778e564751c890cb19510",
-          "FILE:@@+cargo_workspaces+cargo_ws_wind//Cargo.toml 8b5e4aa32f5c77d522d93ce49633be97519feb874840bed194dfcbfa31bdd9ef",
-          "FILE:@@+cargo_workspaces+cargo_ws_wind//patched.json 60b798c2285882230a62668c6c8950be97af8c6fcd6250a64f10ebf3a0812b6b",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 7c056335961a044679590c980aae1390fff6f57d3d89a5256d4fa2d2b1ba1c6e",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 52dab5ad9a1f5aebb4f1557956a7921a418d2ee3abf95f7d4106cc59ceec22c4",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 60b798c2285882230a62668c6c8950be97af8c6fcd6250a64f10ebf3a0812b6b",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 750ec8e2b3771350f0645fd5bba018b9e907ac3f2c904bf03cc5a84fee79cc60",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 92a4515a19480fb99a2ea677ce267c985081140a3f2ee67384664813f6409705",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 60b798c2285882230a62668c6c8950be97af8c6fcd6250a64f10ebf3a0812b6b",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock 493c8dd19196b0bff496ae471f9472814a74570fcf974e5733285624f65f1000",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml dc2a8a9cefa216f8f46087b1f410d52919ebf8e96f464abcc5e089d7acda1bc2",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 60b798c2285882230a62668c6c8950be97af8c6fcd6250a64f10ebf3a0812b6b",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 6b71843d2415a533450e1bdf39f558fbe6c9a2c9c2308f2945f797bc86acdddd",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml de46b6990eca18c584a17ceb5cbc8fecfc90165037a66dcd8cad0f3dbd6074be",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 9218d3b2c9247abcc350e56675e29f2d3f1b6d6c2ac0512c81d50c4587724808",
+          "FILE:@@+cargo_workspaces+cargo_ws_wind//Cargo.lock 4af445d21ff1f177c3b4476cdf8baa2db0e96ea0792eaa511f4fe5b3028425c2",
+          "FILE:@@+cargo_workspaces+cargo_ws_wind//Cargo.toml 5acd693a1a885b65ec5d9dacb4087068bc83b80d2d2c13d1282b050e6ff1082e",
+          "FILE:@@+cargo_workspaces+cargo_ws_wind//patched.json 9218d3b2c9247abcc350e56675e29f2d3f1b6d6c2ac0512c81d50c4587724808",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock c4edf0e73d5027825853b2663ed3635f9dc60db72df66a84740e13f0b28d9fdc",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 43f7e4d486f9f6f0b9749df6d433005b63c11c68a94c0d9180f4c440604d8740",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 9218d3b2c9247abcc350e56675e29f2d3f1b6d6c2ac0512c81d50c4587724808",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock cc1c6466c42a77c2a6527933ac7a1f54d3a20166cddc5b8c9fadbe15bfdf9134",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 15b92b3a7768db8cbc9f5b8c335ea030aa2f67371cd0ed42393cb24f5e52def1",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 9218d3b2c9247abcc350e56675e29f2d3f1b6d6c2ac0512c81d50c4587724808",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock 207a12bada32667ffd864a104fd63ea791d2272f369e9f2666632700f1c238ee",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml d86ecbf3ae5e89e847e72467b740c198f34ebbbc3150e61496900309e4e9b35b",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 9218d3b2c9247abcc350e56675e29f2d3f1b6d6c2ac0512c81d50c4587724808",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -5468,6 +5493,12 @@
           "crates__talc-4.4.3": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
+              "patch_args": [
+                "-p1"
+              ],
+              "patches": [
+                "@@//scripts:patches/talc-4.4.3/0001-Look-at-a-few-chunks-that-do-not-fit-then-take-a-lar.patch"
+              ],
               "remote_patch_strip": 1,
               "sha256": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
               "type": "tar.gz",
