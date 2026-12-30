@@ -358,7 +358,7 @@ fn collect_tree_sheets(
     while let Some(node) = stack.pop() {
         if is_style_element(doc, node) && style_media_matches(doc, node, media, limits) {
             out.push(OwnedAuthorSheet {
-                css: crate::flat_tree::text_content(doc, node),
+                css: doc.sheet_source(node).css.into_owned(),
                 owner,
             });
         }

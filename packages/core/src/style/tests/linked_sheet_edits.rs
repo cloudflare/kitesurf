@@ -143,6 +143,29 @@ fn a_new_load_drops_the_edits() {
 }
 
 #[test]
+fn a_style_element_takes_splices_and_drops_them_when_its_text_changes() {
+    let html = "<!DOCTYPE html><html><head><style id=s>p { color: rgb(1, 1, 1) }</style></head>\
+         <body><p>text</p></body></html>";
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let style = query_selector_id(&dom, "style");
+    assert_eq!(value(&dom, "color"), "rgb(1, 1, 1)");
+    let rules = vec!["p { color: rgb(2, 2, 2) }".to_owned()];
+    assert!(dom.set_linked_rules(style, rules));
+    assert_eq!(value(&dom, "color"), "rgb(2, 2, 2)");
+    assert!(dom.splice_linked_rule(style, 1, 0, Some("p { color: rgb(3, 3, 3) }".to_owned())));
+    assert_eq!(value(&dom, "color"), "rgb(3, 3, 3)");
+    assert_eq!(dom.text_content(style), "p { color: rgb(1, 1, 1) }");
+    // Writing the same text keeps the edits; other text replaces them.
+    assert!(dom.set_node_text(style, "p { color: rgb(1, 1, 1) }"));
+    assert_eq!(value(&dom, "color"), "rgb(3, 3, 3)");
+    assert!(dom.set_node_text(style, "p { color: rgb(4, 4, 4) }"));
+    assert_eq!(value(&dom, "color"), "rgb(4, 4, 4)");
+    assert!(!dom.splice_linked_rule(style, 0, 1, None));
+}
+
+#[test]
 fn an_edit_leaves_an_imported_sheet_alone() {
     let import = "@import url(b.css);";
     let (dom, link) = page("", &format!("{import} {FIRST}"));

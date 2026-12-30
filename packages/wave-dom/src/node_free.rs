@@ -55,6 +55,10 @@ impl Document {
             };
             if links.kind == NodeKind::Element {
                 self.remove_stylesheet_for_node(node);
+                if let Some(rare) = self.rare_doc.as_mut() {
+                    rare.edited_links.remove(&node);
+                    rare.style_sheet_generations.remove(&node);
+                }
             }
             if self
                 .element(node)

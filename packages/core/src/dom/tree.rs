@@ -867,6 +867,15 @@ impl DomHandle {
         doc.linked_sheet_load(internal_id)
     }
 
+    /// A number that changes whenever the sheet of the `<style>` `node_id` is built again.
+    #[wasm_bindgen(js_name = "styleSheetGeneration")]
+    pub fn style_sheet_generation(&self, node_id: u32) -> u32 {
+        let Some((internal_id, doc)) = self.read_node(node_id) else {
+            return 0;
+        };
+        doc.style_sheet_generation(internal_id)
+    }
+
     /// Give the sheet of the link `node_id` other rules, one text for each. Returns `false` when
     /// the link has no sheet in the cascade.
     #[wasm_bindgen(js_name = "setLinkedRules")]

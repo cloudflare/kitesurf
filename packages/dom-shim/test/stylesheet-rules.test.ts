@@ -10,7 +10,7 @@ import {
   CSSRuleInterface,
   CSSStyleSheetCtor,
 } from "../src/collections.js";
-import { Element } from "../src/element/index.js";
+import { BODY_ID, FakeDom, FIRST_ID } from "./fake-dom.js";
 import { buildDocument } from "../src/index.js";
 import { nodeFor, type RuleStyleDeclarationStore } from "../src/state.js";
 import { CSSStyleDeclarationCls } from "../src/style-declaration.js";
@@ -82,19 +82,48 @@ class LinkDom extends SheetDom {
   held: string[] | null = null;
   handovers = 0;
   disabled: boolean[] = [];
+  sheetGenerations = new Map<number, number>();
+  linkedSheetLoad(): number {
+    return this.load;
+  }
+  styleSheetGeneration(id: number): number {
+    return this.sheetGenerations.get(id) ?? 0;
+  }
+  private detachStyle(id: number): void {
+    if (!this.sheetGenerations || this.nodes[id]?.localName !== "style") return;
+    this.sheetGenerations.set(id, (this.sheetGenerations.get(id) ?? 0) + 1);
+    this.held = null;
+  }
+  override removeNode(id: number): boolean {
+    this.detachStyle(id);
+    return super.removeNode(id);
+  }
+  override insertBeforeNode(parent: number, child: number, reference: number): boolean {
+    if (this.parentId(child) >= 0) this.detachStyle(child);
+    return super.insertBeforeNode(parent, child, reference);
+  }
   linkedSheetLoad(): number {
     return this.load;
   }
   setLinkedRules(_id: number, rules: string[]): boolean {
     this.handovers++;
     this.held = rules;
+    this.epoch++;
     return this.load > 0;
   }
   spliceLinkedRule(_id: number, index: number, removed: number, rule?: string): boolean {
     if (!this.held) return false;
     this.texts.push(rule ?? "");
     this.held.splice(index, removed, ...(rule === undefined ? [] : [rule]));
+    this.epoch++;
     return true;
+  }
+  // Writing other text to a `<style>` replaces the rules that a script edited.
+  override setNodeText(id: number, text: string): boolean {
+    const same = this.nodes[id]?.nodeValue === text;
+    const ok = super.setNodeText(id, text);
+    if (ok && !same) this.held = null;
+    return ok;
   }
   // Every state that was written. An element without a sheet has none, and takes none. What a
   // state does to the page is for the tests of the engine.
@@ -652,6 +681,110 @@ it("each load of a link makes a new sheet, and the old one can no longer change 
   expect(sheet?.disabled).toBe(false);
   sheet?.insertRule(".y{top:2px}", 1);
   expect(link.held).toEqual([".b { color:red }", ".y { top:2px }"]);
+});
+
+it("a style element sends only the changed rule and keeps its text", () => {
+  const link = new LinkDom("<style>.a{color:red}</style>");
+  page = link;
+  const sheet = openPage();
+  expect(selectors(sheet.cssRules)).toEqual([".a"]);
+  sheet.insertRule(".b{top:0}", 1);
+  sheet.insertRule(".c{top:0}", 1);
+  sheet.deleteRule(0);
+  expect(selectors(sheet.cssRules)).toEqual([".c", ".b"]);
+  expect(link.handovers).toBe(1);
+  expect(link.held).toEqual([".c { top:0 }", ".b { top:0 }"]);
+  expect(link.texts.filter(Boolean)).toEqual([".c { top:0 }"]);
+  expect(styleText()).toBe(".a{color:red}");
+});
+
+it("a hundred insertRule calls on a style send each rule once, not the whole sheet", () => {
+  const link = new LinkDom("<style></style>");
+  page = link;
+  const sheet = openPage();
+  const textReads = vi.spyOn(page, "textContent");
+  const count = 100;
+  for (let i = 0; i < count; i++) sheet.insertRule(`.c${i}{color:red}`, 0);
+  expect(sheet.cssRules.length).toBe(count);
+  expect(textReads.mock.calls.length).toBeLessThanOrEqual(2);
+  expect(link.handovers).toBe(1);
+  const sent = link.texts.filter(Boolean);
+  expect(sent).toHaveLength(count - 1);
+  expect(sent.every((text) => !text.includes("\n") && text.includes("{ color:red }"))).toBe(true);
+  expect(styleText()).toBe("");
+});
+
+it("a style element sends the rule around a nested edit", () => {
+  const link = new LinkDom("<style>.a{color:red}@media print{.b{color:red}}</style>");
+  page = link;
+  const sheet = openPage();
+  const [plain, media] = sheet.cssRules;
+  Reflect.set(plain, "selectorText", ".z");
+  expect(link.handovers).toBe(1);
+  expect(link.held?.[0]).toBe(".z { color:red }");
+  const [nested] = childRules(media);
+  Reflect.set(nested, "selectorText", ".q");
+  Reflect.set(media, "media", "screen");
+  expect(link.handovers).toBe(1);
+  expect(link.held?.[1]).toContain("@media screen {");
+  expect(link.held?.[1]).toContain(".q { color:red }");
+  sheet.insertRule("@layer one { .c { top:0 } }", 2);
+  expect(link.held).toHaveLength(3);
+  expect(link.held?.[2]).toContain("@layer one {");
+  expect(styleText()).toBe(".a{color:red}@media print{.b{color:red}}");
+});
+
+it("a style element keeps the @import and @namespace limits", () => {
+  const link = new LinkDom("<style>.a{color:red}</style>");
+  page = link;
+  const sheet = openPage();
+  expect(() => sheet.insertRule("@import url(x.css);", 1)).toThrow(/precede/);
+  expect(() => sheet.insertRule("@namespace svg url(x);", 1)).toThrow(/precede/);
+  sheet.insertRule("@namespace svg url(x);", 0);
+  sheet.insertRule("@import url(y.css);", 0);
+  expect(link.held?.[0]).toMatch(/^@import/);
+  expect(link.held?.[1]).toMatch(/^@namespace/);
+  expect(link.held?.slice(2).map((rule) => rule.replace(/\s+/g, ""))).toEqual([".a{color:red}"]);
+  expect(styleText()).toBe(".a{color:red}");
+});
+
+it("a style element takes new text after edits and keeps its rules when the text is the same", () => {
+  const link = new LinkDom("<style>.a{color:red}</style>");
+  page = link;
+  const sheet = openPage();
+  sheet.insertRule(".b{top:0}", 1);
+  expect(selectors(sheet.cssRules)).toEqual([".a", ".b"]);
+  page.setNodeText(TEXT_ID, ".a{color:red}");
+  expect(selectors(sheet.cssRules)).toEqual([".a", ".b"]);
+  expect(link.handovers).toBe(1);
+  page.setNodeText(TEXT_ID, ".z{top:1px}");
+  expect(selectors(sheet.cssRules)).toEqual([".z"]);
+  sheet.insertRule(".c{top:2px}", 1);
+  expect(link.handovers).toBe(2);
+  expect(link.held?.map((rule) => rule.replace(/\s+/g, ""))).toEqual([
+    ".z{top:1px}",
+    ".c{top:2px}",
+  ]);
+  expect(styleText()).toBe(".z{top:1px}");
+});
+
+it("a detached style element loses its edits and gets a new sheet, as in Chrome", () => {
+  const link = new LinkDom("<style>.a{color:red}</style><div></div>");
+  page = link;
+  const sheet = openPage();
+  sheet.insertRule(".b{top:0}", 1);
+  expect(selectors(sheet.cssRules)).toEqual([".a", ".b"]);
+  page.removeNode(STYLE_ID);
+  expect(firstElement().sheet).toBeNull();
+  page.appendChildNode(BODY_ID, STYLE_ID);
+  const moved = firstElement().sheet;
+  expect(moved).not.toBe(sheet);
+  expect(selectors(moved.cssRules)).toEqual([".a"]);
+  moved.insertRule(".b{top:0}", 1);
+  page.insertBeforeNode(BODY_ID, STYLE_ID, FIRST_ID + 2);
+  const again = firstElement().sheet;
+  expect(again).not.toBe(moved);
+  expect(selectors(again.cssRules)).toEqual([".a"]);
 });
 
 it("a sheet whose text has not arrived takes no edits", () => {

@@ -3,6 +3,7 @@ use crate::Document;
 use crate::attr_references;
 use crate::css_compat;
 use crate::element::EL_HAS_STYLESHEET;
+use crate::style_elements::is_style_element;
 use crate::{
     AllowImportRules, Arc, AuthorSheetEntry, Damage, DocumentStyleSheet, KnownRules, Locked,
     MAX_SHARED_MEDIA_LISTS, MediaList, NaturalSize, NodeId, NodeKind, Origin, PreparsedStylesheet,
@@ -789,8 +790,11 @@ impl Document {
     pub fn remove_stylesheet_for_node(&mut self, node: NodeId) -> bool {
         let was_pending = self.forget_pending_style(node);
         let was_deferred = self.forget_deferred_style(node);
+        let is_style = is_style_element(self, node);
         if let Some(rare) = self.rare_doc.as_mut() {
-            rare.edited_links.remove(&node);
+            if !is_style {
+                rare.edited_links.remove(&node);
+            }
         }
         self.remove_parsed_stylesheet(node) || was_pending || was_deferred
     }
