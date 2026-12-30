@@ -1145,7 +1145,7 @@ pub(super) fn crypto_get_random_values(
         return Err(JsError::new(ErrorKind::RangeError, "QuotaExceededError"));
     }
     for i in 0..len {
-        let r = with_state_mut(|s| s.next_random_u64());
+        let r = crate::csprng_u64_js()?;
         let value = (r & 0xFFFF_FFFF) as f64;
         set_element(
             vm,
@@ -1165,8 +1165,8 @@ pub(super) fn crypto_random_uuid(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let a = with_state_mut(|s| s.next_random_u64());
-    let b = with_state_mut(|s| s.next_random_u64());
+    let a = crate::csprng_u64_js()?;
+    let b = crate::csprng_u64_js()?;
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&a.to_be_bytes());
     bytes[8..].copy_from_slice(&b.to_be_bytes());

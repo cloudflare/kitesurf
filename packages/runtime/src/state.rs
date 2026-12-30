@@ -1411,6 +1411,9 @@ impl HostHooks<Vm> for WaveWindHost {
     }
 
     fn on_dom_node_swept(&mut self, payload: u64) {
+        if crate::dom_bindings::canvas2d::on_object_swept(payload) {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         state.reflectors.on_swept(payload);
         if let Some(node) = NodeId::from_raw(payload as u32) {

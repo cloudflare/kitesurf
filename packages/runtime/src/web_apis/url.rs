@@ -1542,7 +1542,7 @@ impl UrlIdl for UrlBinding<'_> {
     }
 
     fn static_createObjectURL(_obj: Value) -> Result<String, JsError> {
-        let r = with_state_mut(|s| s.next_random_u64());
+        let r = crate::csprng_u64_js()?;
         Ok(format!("blob:https://kitesurf.invalid/{r:016x}"))
     }
 
@@ -1669,7 +1669,7 @@ pub(super) fn url_create_object_url(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let r = with_state_mut(|s| s.next_random_u64());
+    let r = crate::csprng_u64_js()?;
     Ok(str_value(
         vm,
         &format!("blob:https://kitesurf.invalid/{r:016x}"),

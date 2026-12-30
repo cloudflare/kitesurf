@@ -6,9 +6,13 @@
 //! through a single synchronous `env.rt_wasm_host_call` Wasm import.
 
 use std::cell::Cell;
+#[cfg(all(not(target_arch = "wasm32"), test))]
+use std::cell::RefCell;
+#[cfg(all(not(target_arch = "wasm32"), test))]
+use std::rc::Rc;
 
 use wind::builtins::typed_array::view::write_view_bytes;
-use wind::error::JsError;
+use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::{Vm, is_callable};
@@ -45,36 +49,55 @@ unsafe extern "C" {
 #[derive(Clone, Copy)]
 struct ActiveCall {
     vm: *mut Vm,
-    host: *mut dyn HostHooks<Vm>,
+    host: *mut (dyn HostHooks<Vm> + 'static),
 }
 
 thread_local! {
     static ACTIVE_CALL: Cell<Option<ActiveCall>> = const { Cell::new(None) };
 }
 
-struct ActiveCallGuard(Option<ActiveCall>);
+struct ActiveCallGuard {
+    prev: Option<ActiveCall>,
+}
 
 impl ActiveCallGuard {
-    fn enter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Self {
-        // Erase the lifetime on the trait object pointer; the guard restores the previous value
-        // before the borrowed references leave scope.
-        let host_ptr: *mut (dyn HostHooks<Vm> + 'static) =
-            unsafe { std::mem::transmute::<*mut dyn HostHooks<Vm>, _>(host as *mut _) };
-        let prev = ACTIVE_CALL.with(|cell| {
-            cell.replace(Some(ActiveCall {
-                vm: vm as *mut Vm,
-                host: host_ptr,
-            }))
-        });
-        Self(prev)
+    fn enter(vm: *mut Vm, host: *mut (dyn HostHooks<Vm> + 'static)) -> Self {
+        let prev = ACTIVE_CALL.with(|cell| cell.replace(Some(ActiveCall { vm, host })));
+        Self { prev }
     }
 }
 
 impl Drop for ActiveCallGuard {
     fn drop(&mut self) {
-        let prev = self.0.take();
+        let prev = self.prev.take();
         ACTIVE_CALL.with(|cell| cell.set(prev));
     }
+}
+
+struct RestoreActive(ActiveCall);
+
+impl Drop for RestoreActive {
+    fn drop(&mut self) {
+        ACTIVE_CALL.with(|cell| cell.set(Some(self.0)));
+    }
+}
+
+/// Hands VM access to a host call and takes it back, so no second `&mut Vm` exists.
+fn hand_over<'a, R>(
+    vm: &'a mut Vm,
+    host: &'a mut dyn HostHooks<Vm>,
+    f: impl FnOnce() -> R,
+) -> (R, &'a mut Vm, &'a mut dyn HostHooks<Vm>) {
+    let vm_ptr = std::ptr::from_mut(vm);
+    let host_raw = std::ptr::from_mut(host);
+    let host_ptr: *mut (dyn HostHooks<Vm> + 'static) =
+        unsafe { std::mem::transmute::<*mut dyn HostHooks<Vm>, _>(host_raw) };
+    let guard = ActiveCallGuard::enter(vm_ptr, host_ptr);
+    let out = f();
+    drop(guard);
+    let vm = unsafe { &mut *vm_ptr };
+    let host: &'a mut dyn HostHooks<Vm> = unsafe { &mut *host_ptr };
+    (out, vm, host)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -97,14 +120,31 @@ fn invoke_host_raw(req: &str, bin: &mut [u8]) -> Option<String> {
     if ptr.is_null() || len == 0 {
         return Some(String::new());
     }
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let slice = unsafe { crate::ffi::bytes(ptr, len) };
     let text = String::from_utf8_lossy(slice).into_owned();
     unsafe { crate::rt_dealloc(ptr, len) };
     Some(text)
 }
 
+#[cfg(all(not(target_arch = "wasm32"), test))]
+thread_local! {
+    static TEST_HOST_RAW: RefCell<Option<Rc<dyn Fn(&str, &mut [u8]) -> Option<String>>>> =
+        const { RefCell::new(None) };
+    static TEST_HOST_NUM: RefCell<Option<Rc<dyn Fn(u32, u32, [f64; 4]) -> (u32, f64)>>> =
+        const { RefCell::new(None) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-fn invoke_host_raw(_req: &str, _bin: &mut [u8]) -> Option<String> {
+fn invoke_host_raw(req: &str, bin: &mut [u8]) -> Option<String> {
+    #[cfg(test)]
+    {
+        let hook = TEST_HOST_RAW.with(|cell| cell.borrow().clone());
+        if let Some(hook) = hook {
+            return hook(req, bin);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = (req, bin);
     None
 }
 
@@ -116,7 +156,16 @@ fn invoke_host_num(fn_id: u32, argc: u32, a: [f64; 4]) -> (u32, f64) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn invoke_host_num(_fn_id: u32, _argc: u32, _a: [f64; 4]) -> (u32, f64) {
+fn invoke_host_num(fn_id: u32, argc: u32, a: [f64; 4]) -> (u32, f64) {
+    #[cfg(test)]
+    {
+        let hook = TEST_HOST_NUM.with(|cell| cell.borrow().clone());
+        if let Some(hook) = hook {
+            return hook(fn_id, argc, a);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = (fn_id, argc, a);
     (0, 0.0)
 }
 
@@ -141,9 +190,8 @@ fn wasm_call_num_native(
             return Ok(Value::NULL);
         }
     }
-    let _guard = ActiveCallGuard::enter(vm, host);
-    let (status, out) = invoke_host_num(fn_id, argc as u32, a);
-    drop(_guard);
+    let ((status, out), _vm, _host) =
+        hand_over(vm, host, || invoke_host_num(fn_id, argc as u32, a));
     match status {
         1 => Ok(Value::from_number(out)),
         2 => Ok(Value::UNDEFINED),
@@ -165,8 +213,8 @@ fn wasm_host_call_native(
     } else {
         Vec::new()
     };
-    let _guard = ActiveCallGuard::enter(vm, host);
-    match invoke_host_raw(&req, &mut bin) {
+    let (resp, vm, _host) = hand_over(vm, host, || invoke_host_raw(&req, &mut bin));
+    match resp {
         Some(resp) => Ok(str_value(vm, &resp)),
         None => Ok(Value::NULL),
     }
@@ -186,17 +234,33 @@ fn wasm_mem_read_native(
     if byte_len == 0 || !dst.is_object() {
         return Ok(Value::TRUE);
     }
-    let mut buf = vec![0u8; byte_len];
-    let req = format!("{{\"op\":\"mem_read\",\"id\":{id}}}");
-    let _guard = ActiveCallGuard::enter(vm, host);
-    let ok = invoke_host_raw(&req, &mut buf).is_some();
-    drop(_guard);
-    if ok {
-        let _ = write_view_bytes(vm, dst, 0, &buf);
-        Ok(Value::TRUE)
-    } else {
-        Ok(Value::FALSE)
+    let len_req = format!("{{\"op\":\"mem_len\",\"id\":{id}}}");
+    let read_req = format!("{{\"op\":\"mem_read\",\"id\":{id}}}");
+    let (read, vm, _host) = hand_over(vm, host, || {
+        let len_text = invoke_host_raw(&len_req, &mut [])?;
+        let mem_len = json_u64_field(&len_text, "len")?;
+        let cap = byte_len.min(usize::try_from(mem_len).unwrap_or(usize::MAX));
+        let mut buf = vec![0u8; cap];
+        invoke_host_raw(&read_req, &mut buf).map(|_| buf)
+    });
+    let Some(buf) = read else {
+        return Ok(Value::FALSE);
+    };
+    if !write_view_bytes(vm, dst, 0, &buf) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Failed to write WebAssembly memory bytes into destination",
+        ));
     }
+    Ok(Value::TRUE)
+}
+
+fn json_u64_field(text: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 /// Re-entry point invoked by `worker.js` when a host Wasm module calls a JS-imported function.
@@ -207,13 +271,14 @@ pub(crate) fn handle_wasm_invoke_cb(
     args_len: u32,
     out_pair: *mut u32,
 ) -> u32 {
-    let Some(active) = ACTIVE_CALL.with(Cell::get) else {
+    let Some(active) = ACTIVE_CALL.with(|cell| cell.replace(None)) else {
         return 0;
     };
+    let _restore = RestoreActive(active);
     let args_json = if args_ptr.is_null() || args_len == 0 {
         "[]"
     } else {
-        let bytes = unsafe { std::slice::from_raw_parts(args_ptr, args_len as usize) };
+        let bytes = unsafe { crate::ffi::bytes(args_ptr, args_len as usize) };
         std::str::from_utf8(bytes).unwrap_or("[]")
     };
     let (vm, host) = unsafe { (&mut *active.vm, &mut *active.host) };
@@ -245,13 +310,11 @@ pub(crate) fn handle_wasm_invoke_cb(
         return 0;
     }
     if !bytes.is_empty() {
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+        unsafe { crate::ffi::bytes_mut(ptr, bytes.len()) }.copy_from_slice(bytes);
     }
-    if !out_pair.is_null() {
-        unsafe {
-            *out_pair = ptr as u32;
-            *out_pair.add(1) = bytes.len() as u32;
-        }
+    if let Some(pair) = unsafe { crate::ffi::pair_mut(out_pair) } {
+        pair[0] = ptr as u32;
+        pair[1] = bytes.len() as u32;
     }
     1
 }
@@ -263,6 +326,9 @@ pub(super) fn install_webassembly(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, global, "__ksWasmMemRead", wasm_mem_read_native);
     let _ = vm.eval_source(WEBASSEMBLY_JS, host);
 }
+
+#[cfg(test)]
+mod tests;
 
 const WEBASSEMBLY_JS: &str = r##"(function(g){
 "use strict";

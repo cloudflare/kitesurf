@@ -49,10 +49,10 @@ const IMAGE_DECODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 thread_local! {
     static CANVAS_STORE: RefCell<FxHashMap<u32, CanvasSurface>> = RefCell::new(FxHashMap::default());
     static PATH2D_STORE: RefCell<FxHashMap<u32, CanvasPath>> = RefCell::new(FxHashMap::default());
-    static GRADIENT_STORE: RefCell<FxHashMap<u32, GradientData>> = RefCell::new(FxHashMap::default());
-    static GRADIENT_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
-    static PATTERN_STORE: RefCell<FxHashMap<u32, PatternData>> = RefCell::new(FxHashMap::default());
-    static PATTERN_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
+    static GRADIENT_STORE: RefCell<FxHashMap<u32, Rc<RefCell<GradientData>>>> =
+        RefCell::new(FxHashMap::default());
+    static PATTERN_STORE: RefCell<FxHashMap<u32, Rc<RefCell<PatternData>>>> =
+        RefCell::new(FxHashMap::default());
     static IMAGE_BITMAP_STORE: RefCell<FxHashMap<u32, ImageBitmapData>> = RefCell::new(FxHashMap::default());
     static IMAGE_DECODE_CACHE: RefCell<ImageDecodeCache> =
         RefCell::new(ImageDecodeCache::default());
@@ -68,6 +68,30 @@ fn alloc_id() -> u32 {
     })
 }
 
+fn object_payload(id: u32) -> u64 {
+    u64::from(id) << 32
+}
+
+/// Releases gradient, pattern and bitmap stores when their JS wrapper is swept.
+pub(crate) fn on_object_swept(payload: u64) -> bool {
+    let id = (payload >> 32) as u32;
+    if id == 0 {
+        return false;
+    }
+    GRADIENT_STORE.with(|cell| {
+        if let Some(data) = cell.borrow_mut().remove(&id) {
+            data.borrow_mut().wrapper = None;
+        }
+    });
+    PATTERN_STORE.with(|cell| {
+        if let Some(data) = cell.borrow_mut().remove(&id) {
+            data.borrow_mut().wrapper = None;
+        }
+    });
+    IMAGE_BITMAP_STORE.with(|cell| cell.borrow_mut().remove(&id));
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Public surface API used by canvas media and paint integration
 // ---------------------------------------------------------------------------
@@ -77,9 +101,7 @@ pub(crate) fn clear_all_canvases() {
     CANVAS_STORE.with(|cell| cell.borrow_mut().clear());
     PATH2D_STORE.with(|cell| cell.borrow_mut().clear());
     GRADIENT_STORE.with(|cell| cell.borrow_mut().clear());
-    GRADIENT_OBJECTS.with(|cell| cell.borrow_mut().clear());
     PATTERN_STORE.with(|cell| cell.borrow_mut().clear());
-    PATTERN_OBJECTS.with(|cell| cell.borrow_mut().clear());
     IMAGE_BITMAP_STORE.with(|cell| cell.borrow_mut().clear());
     IMAGE_DECODE_CACHE.with(|cell| cell.borrow_mut().clear());
     TEXT_METRICS_STORE.with(|cell| cell.borrow_mut().clear());
@@ -1124,8 +1146,8 @@ enum JoinKind {
 #[derive(Clone, Debug)]
 enum StyleSpec {
     Color { css: String, color: Rgba8 },
-    Gradient(u32),
-    Pattern(u32),
+    Gradient(Rc<RefCell<GradientData>>),
+    Pattern(Rc<RefCell<PatternData>>),
 }
 
 impl StyleSpec {
@@ -1288,6 +1310,7 @@ struct GradientData {
     kind: GradientKind,
     stops: Vec<GradientStop>,
     oklab: bool,
+    wrapper: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -1364,6 +1387,7 @@ struct PatternData {
     source: PatternSource,
     repeat: String,
     transform: [f64; 6],
+    wrapper: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -1402,11 +1426,23 @@ enum CanvasPaint {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum ImageSource {
-    Canvas { raw: u32, width: u32, height: u32 },
-    Image { hash: u64, width: u32, height: u32 },
-    Bitmap { id: u32, width: u32, height: u32 },
+    Canvas {
+        raw: u32,
+        width: u32,
+        height: u32,
+    },
+    Image {
+        hash: u64,
+        width: u32,
+        height: u32,
+    },
+    Bitmap {
+        pixels: Rc<Vec<u8>>,
+        width: u32,
+        height: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2481,17 +2517,15 @@ fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
 fn resolve_paint(style: &StyleSpec) -> CanvasPaint {
     match style {
         StyleSpec::Color { color, .. } => CanvasPaint::Color(*color),
-        StyleSpec::Gradient(id) => GRADIENT_STORE.with(|cell| {
-            let Some(data) = cell.borrow().get(id).cloned() else {
-                return CanvasPaint::Color(Rgba8::TRANSPARENT);
-            };
+        StyleSpec::Gradient(data) => {
+            let data = data.borrow();
             match data.kind {
                 GradientKind::Linear { x0, y0, x1, y1 } => CanvasPaint::Linear {
                     x0,
                     y0,
                     x1,
                     y1,
-                    stops: data.stops,
+                    stops: data.stops.clone(),
                     oklab: data.oklab,
                 },
                 GradientKind::Radial {
@@ -2508,7 +2542,7 @@ fn resolve_paint(style: &StyleSpec) -> CanvasPaint {
                     x1,
                     y1,
                     r1,
-                    stops: data.stops,
+                    stops: data.stops.clone(),
                     oklab: data.oklab,
                 },
                 GradientKind::Conic {
@@ -2519,22 +2553,20 @@ fn resolve_paint(style: &StyleSpec) -> CanvasPaint {
                     center_x,
                     center_y,
                     start_angle,
-                    stops: data.stops,
+                    stops: data.stops.clone(),
                     oklab: data.oklab,
                 },
             }
-        }),
-        StyleSpec::Pattern(id) => PATTERN_STORE.with(|cell| {
-            let Some(data) = cell.borrow().get(id).cloned() else {
-                return CanvasPaint::Color(Rgba8::TRANSPARENT);
-            };
+        }
+        StyleSpec::Pattern(data) => {
+            let data = data.borrow();
             CanvasPaint::Pattern {
-                source: data.source,
-                repeat: data.repeat,
+                source: data.source.clone(),
+                repeat: data.repeat.clone(),
                 transform: data.transform,
                 color: Rgba8::TRANSPARENT,
             }
-        }),
+        }
     }
 }
 
@@ -3223,7 +3255,7 @@ fn replay_op(op: &CanvasOp, owner_raw: u32, sink: &mut dyn PaintSink, depth: u32
             if matches!(source, ImageSource::Canvas { raw, .. } if *raw == owner_raw) {
                 return;
             }
-            replay_draw_image(*ctm, *dest, *src, *source, *alpha, sink, depth);
+            replay_draw_image(*ctm, *dest, *src, source.clone(), *alpha, sink, depth);
         }
         CanvasOp::PutImageData { .. } => {}
     }
@@ -3990,12 +4022,11 @@ fn raster_draw_image(
             Some((pixels, decoded_w, decoded_h)) => (Some(pixels), decoded_w, decoded_h),
             None => (None, width, height),
         },
-        ImageSource::Bitmap { id, width, height } => (
-            IMAGE_BITMAP_STORE
-                .with(|cell| cell.borrow().get(&id).map(|data| Rc::clone(&data.pixels))),
+        ImageSource::Bitmap {
+            pixels,
             width,
             height,
-        ),
+        } => (Some(pixels), width, height),
     };
     let Some(source_pixels) = source_pixels else {
         return;
@@ -4261,7 +4292,15 @@ fn raster_replay_ops(ctx: &mut RasterCtx, raw: u32, depth: u32) {
                 alpha,
                 composite,
             } => raster_draw_image(
-                ctx, raw, *ctm, *dest, *src, *source, *alpha, *composite, depth,
+                ctx,
+                raw,
+                *ctm,
+                *dest,
+                *src,
+                source.clone(),
+                *alpha,
+                *composite,
+                depth,
             ),
             CanvasOp::PutImageData {
                 dx,
@@ -6023,11 +6062,15 @@ fn style_from_value(
     this: Value,
     value: Value,
 ) -> Result<Option<StyleSpec>, JsError> {
-    if let Some(id) = gradient_id_of(vm, host, value) {
-        return Ok(Some(StyleSpec::Gradient(id)));
+    if let Some(id) = gradient_id_of(vm, host, value)
+        && let Some(data) = GRADIENT_STORE.with(|cell| cell.borrow().get(&id).cloned())
+    {
+        return Ok(Some(StyleSpec::Gradient(data)));
     }
-    if let Some(id) = pattern_id_of(vm, host, value) {
-        return Ok(Some(StyleSpec::Pattern(id)));
+    if let Some(id) = pattern_id_of(vm, host, value)
+        && let Some(data) = PATTERN_STORE.with(|cell| cell.borrow().get(&id).cloned())
+    {
+        return Ok(Some(StyleSpec::Pattern(data)));
     }
     if let Some(parsed) = plain_color_object(vm, host, value) {
         return Ok(Some(StyleSpec::Color {
@@ -6049,37 +6092,51 @@ fn style_from_value(
     )
 }
 
-fn style_to_value(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, style: &StyleSpec) -> Value {
+fn style_to_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, style: &StyleSpec) -> Value {
     match style {
         StyleSpec::Color { css, .. } => str_value(vm, css),
-        StyleSpec::Gradient(id) => {
-            GRADIENT_OBJECTS.with(|cell| cell.borrow().get(id).copied().unwrap_or(Value::UNDEFINED))
+        StyleSpec::Gradient(data) => {
+            let wrapper = data.borrow().wrapper;
+            match wrapper {
+                Some(value) => value,
+                None => make_gradient_value(vm, host, Rc::clone(data)),
+            }
         }
-        StyleSpec::Pattern(id) => {
-            PATTERN_OBJECTS.with(|cell| cell.borrow().get(id).copied().unwrap_or(Value::UNDEFINED))
+        StyleSpec::Pattern(data) => {
+            let wrapper = data.borrow().wrapper;
+            match wrapper {
+                Some(value) => value,
+                None => make_pattern_value(vm, host, Rc::clone(data)),
+            }
         }
     }
 }
 
-fn make_gradient_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, data: GradientData) -> Value {
+fn make_gradient_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    data: Rc<RefCell<GradientData>>,
+) -> Value {
     let id = alloc_id();
-    GRADIENT_STORE.with(|cell| cell.borrow_mut().insert(id, data));
-    let proto = hidden_proto(vm, "__ks_canvas_gradient_proto");
-    let value = make_plain_object_with_proto(vm, host, proto, &[]);
+    GRADIENT_STORE.with(|cell| cell.borrow_mut().insert(id, Rc::clone(&data)));
+    let proto = hidden_proto(vm, "__ks_canvas_gradient_proto").or(vm.intrinsics.object_proto);
+    let value = Value::from_object(vm.alloc_dom_node(object_payload(id), proto));
     set_internal(vm, host, value, "__ks_grad_id", Value::from_u32(id));
-    vm.host_roots.add(value);
-    GRADIENT_OBJECTS.with(|cell| cell.borrow_mut().insert(id, value));
+    data.borrow_mut().wrapper = Some(value);
     value
 }
 
-fn make_pattern_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, data: PatternData) -> Value {
+fn make_pattern_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    data: Rc<RefCell<PatternData>>,
+) -> Value {
     let id = alloc_id();
-    PATTERN_STORE.with(|cell| cell.borrow_mut().insert(id, data));
-    let proto = hidden_proto(vm, "__ks_canvas_pattern_proto");
-    let value = make_plain_object_with_proto(vm, host, proto, &[]);
+    PATTERN_STORE.with(|cell| cell.borrow_mut().insert(id, Rc::clone(&data)));
+    let proto = hidden_proto(vm, "__ks_canvas_pattern_proto").or(vm.intrinsics.object_proto);
+    let value = Value::from_object(vm.alloc_dom_node(object_payload(id), proto));
     set_internal(vm, host, value, "__ks_pattern_id", Value::from_u32(id));
-    vm.host_roots.add(value);
-    PATTERN_OBJECTS.with(|cell| cell.borrow_mut().insert(id, value));
+    data.borrow_mut().wrapper = Some(value);
     value
 }
 
@@ -6313,12 +6370,11 @@ fn make_bitmap_value(
             },
         );
     });
-    let proto = hidden_proto(vm, "__ks_imagebitmap_proto");
-    let value = make_plain_object_with_proto(vm, host, proto, &[]);
+    let proto = hidden_proto(vm, "__ks_imagebitmap_proto").or(vm.intrinsics.object_proto);
+    let value = Value::from_object(vm.alloc_dom_node(object_payload(id), proto));
     set_internal(vm, host, value, "__ks_bitmap_id", Value::from_u32(id));
     set_internal(vm, host, value, "__ks_bitmap_w", Value::from_u32(width));
     set_internal(vm, host, value, "__ks_bitmap_h", Value::from_u32(height));
-    vm.host_roots.add(value);
     value
 }
 
@@ -6362,6 +6418,26 @@ fn bitmap_height_get(
         return Err(type_error("Illegal invocation"));
     }
     get_internal(vm, host, this, "__ks_bitmap_h").ok_or_else(|| type_error("Illegal invocation"))
+}
+
+fn bitmap_close(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !this.is_object() {
+        return Err(type_error("Illegal invocation"));
+    }
+    let id = get_internal(vm, host, this, "__ks_bitmap_id")
+        .map(|raw| f64_of(vm, host, raw).max(0.0) as u32)
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    IMAGE_BITMAP_STORE.with(|cell| {
+        cell.borrow_mut().remove(&id);
+    });
+    set_internal(vm, host, this, "__ks_bitmap_w", Value::from_u32(0));
+    set_internal(vm, host, this, "__ks_bitmap_h", Value::from_u32(0));
+    Ok(Value::UNDEFINED)
 }
 
 fn blob_bytes_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<Vec<u8>> {
@@ -8601,11 +8677,12 @@ fn context_create_linear_gradient(
     if ![x0, y0, x1, y1].iter().all(|value| value.is_finite()) {
         return Err(type_error("Gradient coordinates must be finite."));
     }
-    let data = GradientData {
+    let data = Rc::new(RefCell::new(GradientData {
         kind: GradientKind::Linear { x0, y0, x1, y1 },
         stops: Vec::new(),
         oklab: false,
-    };
+        wrapper: None,
+    }));
     Ok(make_gradient_value(vm, host, data))
 }
 
@@ -8635,7 +8712,7 @@ fn context_create_radial_gradient(
             "Radial gradient radii must not be negative.",
         ));
     }
-    let data = GradientData {
+    let data = Rc::new(RefCell::new(GradientData {
         kind: GradientKind::Radial {
             x0,
             y0,
@@ -8646,7 +8723,8 @@ fn context_create_radial_gradient(
         },
         stops: Vec::new(),
         oklab: false,
-    };
+        wrapper: None,
+    }));
     Ok(make_gradient_value(vm, host, data))
 }
 
@@ -8662,7 +8740,7 @@ fn context_create_conic_gradient(
     if ![x, y, angle].iter().all(|value| value.is_finite()) {
         return Err(type_error("Gradient coordinates must be finite."));
     }
-    let data = GradientData {
+    let data = Rc::new(RefCell::new(GradientData {
         kind: GradientKind::Conic {
             center_x: x,
             center_y: y,
@@ -8670,7 +8748,8 @@ fn context_create_conic_gradient(
         },
         stops: Vec::new(),
         oklab: false,
-    };
+        wrapper: None,
+    }));
     Ok(make_gradient_value(vm, host, data))
 }
 
@@ -8698,19 +8777,19 @@ fn context_gradient_add_stop(
         .ok_or_else(|| throw_dom_exception(vm, host, "SyntaxError", "Invalid color stop color."))?;
     let color = parsed.to_rgba8();
     let oklab = parsed.color_fn;
-    GRADIENT_STORE.with(|cell| {
-        if let Some(data) = cell.borrow_mut().get_mut(&id) {
-            data.oklab |= oklab;
-            data.stops.push(GradientStop {
-                offset: offset as f32,
-                color,
-            });
-            data.stops.sort_by(|a, b| {
-                a.offset
-                    .partial_cmp(&b.offset)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
+    let Some(data) = GRADIENT_STORE.with(|cell| cell.borrow().get(&id).cloned()) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let mut data = data.borrow_mut();
+    data.oklab |= oklab;
+    data.stops.push(GradientStop {
+        offset: offset as f32,
+        color,
+    });
+    data.stops.sort_by(|a, b| {
+        a.offset
+            .partial_cmp(&b.offset)
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(Value::UNDEFINED)
 }
@@ -9021,11 +9100,12 @@ fn context_create_pattern(
             "Invalid repetition value.",
         ));
     }
-    let data = PatternData {
+    let data = Rc::new(RefCell::new(PatternData {
         source: pattern_source,
         repeat,
         transform: IDENTITY,
-    };
+        wrapper: None,
+    }));
     Ok(make_pattern_value(vm, host, data))
 }
 
@@ -9037,11 +9117,9 @@ fn context_pattern_set_transform(
 ) -> Result<Value, JsError> {
     let id = pattern_id_of(vm, host, this).ok_or_else(|| type_error("Illegal invocation"))?;
     let transform = matrix_from_value(vm, host, arg(args, 0))?;
-    PATTERN_STORE.with(|cell| {
-        if let Some(data) = cell.borrow_mut().get_mut(&id) {
-            data.transform = transform;
-        }
-    });
+    if let Some(data) = PATTERN_STORE.with(|cell| cell.borrow().get(&id).cloned()) {
+        data.borrow_mut().transform = transform;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -9055,12 +9133,20 @@ fn context_draw_image(
     let source_value = arg(args, 0);
     let (image_source, source_w, source_h, tainted, source_usable) =
         if let Some((id, width, height)) = bitmap_info_of(vm, host, source_value) {
+            let pixels = IMAGE_BITMAP_STORE
+                .with(|cell| cell.borrow().get(&id).map(|data| Rc::clone(&data.pixels)));
+            let usable = width > 0 && height > 0 && pixels.is_some();
+            let pixels = pixels.unwrap_or_else(|| Rc::new(Vec::new()));
             (
-                ImageSource::Bitmap { id, width, height },
+                ImageSource::Bitmap {
+                    pixels,
+                    width,
+                    height,
+                },
                 f64::from(width),
                 f64::from(height),
                 false,
-                width > 0 && height > 0,
+                usable,
             )
         } else {
             let Some(node) = WaveWindState::unwrap_node(vm, source_value) else {
@@ -10459,6 +10545,7 @@ wind_interface! {
         ctor "ImageBitmap" => ctor_illegal;
         readonly "width" => bitmap_width_get;
         readonly "height" => bitmap_height_get;
+        method "close" => bitmap_close;
     }
 }
 
@@ -10702,10 +10789,25 @@ pub(crate) fn install_canvas_media(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 
 #[cfg(test)]
 mod tests {
+    use super::{GRADIENT_STORE, IMAGE_BITMAP_STORE, PATTERN_STORE};
+
     const GREEN_PNG_DATA_URL: &str = concat!(
         "data:image/png;base64,",
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC"
     );
+
+    fn new_engine() -> crate::WaveWindEngine {
+        let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
+        let metrics = engine.load_page(
+            "https://example.test/",
+            "<!doctype html><html><body></body></html>",
+            &[],
+            false,
+            false,
+        );
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        engine
+    }
 
     #[test]
     fn draw_image_of_img_paints_pixels_into_get_image_data_and_pattern() {
@@ -10786,6 +10888,40 @@ mod tests {
     }
 
     #[test]
+    fn swept_gradient_pattern_and_bitmap_wrappers_release_their_stores() {
+        let mut engine = new_engine();
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var c = document.createElement('canvas');
+                    c.width = 2;
+                    c.height = 2;
+                    var ctx = c.getContext('2d');
+                    globalThis.__keepGrad = ctx.createLinearGradient(0, 0, 1, 1);
+                    for (var i = 0; i < 1000; i++) {
+                        ctx.createLinearGradient(0, 0, 1, 1);
+                    }
+                    for (var j = 0; j < 8; j++) {
+                        ctx.createPattern(c, 'repeat');
+                        new OffscreenCanvas(1, 1).transferToImageBitmap();
+                    }
+                    return 'ok';
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(result, "ok");
+        engine.force_gc();
+        assert_eq!(GRADIENT_STORE.with(|cell| cell.borrow().len()), 1);
+        assert_eq!(PATTERN_STORE.with(|cell| cell.borrow().len()), 0);
+        assert_eq!(IMAGE_BITMAP_STORE.with(|cell| cell.borrow().len()), 0);
+        engine
+            .eval_js("globalThis.__keepGrad = null;")
+            .expect("eval");
+        engine.force_gc();
+        assert_eq!(GRADIENT_STORE.with(|cell| cell.borrow().len()), 0);
+    }
+
+    #[test]
     fn offscreen_canvas_convert_to_blob_returns_png_blob() {
         let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
         let metrics = engine.load_page(
@@ -10860,5 +10996,77 @@ mod tests {
         assert_eq!(res, "true,true,true,true,true");
         let blob_info = engine.eval_js("window.__canvasBlob").expect("eval");
         assert_eq!(blob_info, "image/png:true");
+    }
+
+    #[test]
+    fn styles_and_operations_survive_wrapper_collection() {
+        let mut engine = new_engine();
+        let identity = engine
+            .eval_js(
+                r#"(function(){
+                    function canvas(){ var c=document.createElement('canvas'); c.width=4; c.height=4; return c.getContext('2d'); }
+                    function grad(ctx, color){ var g=ctx.createLinearGradient(0,0,4,0); g.addColorStop(0,color); g.addColorStop(1,color); return g; }
+                    function pat(ctx){ var s=document.createElement('canvas'); s.width=1; s.height=1; var sc=s.getContext('2d'); sc.fillStyle='#00ff00'; sc.fillRect(0,0,1,1); return ctx.createPattern(s,'repeat'); }
+                    var c1=canvas(); c1.fillStyle=grad(c1,'#ff0000'); c1.strokeStyle=grad(c1,'#0000ff'); globalThis.__c1=c1;
+                    var c2=canvas(); c2.fillStyle=pat(c2); c2.strokeStyle=pat(c2); globalThis.__c2=c2;
+                    var c3=canvas(); c3.fillStyle=grad(c3,'#ff0000'); c3.strokeStyle=pat(c3); c3.save(); c3.fillStyle='#000000'; c3.strokeStyle='#000000'; globalThis.__c3=c3;
+                    var c4=canvas(); c4.fillStyle=grad(c4,'#ff0000'); c4.fillRect(0,0,4,4); globalThis.__c4=c4;
+                    var c5=canvas(); var g5=grad(c5,'#000000'); c5.fillStyle=g5; g5.addColorStop(0,'#0000ff'); g5.addColorStop(1,'#0000ff'); globalThis.__c5=c5;
+                    var c6=canvas(); var g6=c6.createLinearGradient(0,0,1,1); c6.fillStyle=g6; globalThis.__c6=c6;
+                    return c6.fillStyle===g6;
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(identity, "true");
+        engine.force_gc();
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    function pix(ctx){ return ctx.getImageData(0,0,1,1).data; }
+                    var c1=globalThis.__c1; c1.fillRect(0,0,4,4); var f1=pix(c1); c1.lineWidth=4; c1.strokeRect(0,0,4,4); var s1=pix(c1);
+                    var c2=globalThis.__c2; c2.fillRect(0,0,4,4); var f2=pix(c2); c2.lineWidth=4; c2.strokeRect(0,0,4,4); var s2=pix(c2);
+                    var c3=globalThis.__c3; c3.restore(); c3.fillRect(0,0,4,4); var f3=pix(c3); c3.lineWidth=4; c3.strokeRect(0,0,4,4); var s3=pix(c3);
+                    var f4=pix(globalThis.__c4);
+                    var c5=globalThis.__c5; c5.fillRect(0,0,4,4); var f5=pix(c5);
+                    var kind=Object.prototype.toString.call(globalThis.__c6.fillStyle);
+                    return [
+                        f1[0]>200 && f1[3]===255, s1[2]>200, f2[1]>200, s2[1]>200,
+                        f3[0]>200 && f3[3]===255, s3[1]>200, f4[0]>200 && f4[3]===255,
+                        f5[2]>200 && f5[3]===255, kind==='[object CanvasGradient]'
+                    ].join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(result, "true,true,true,true,true,true,true,true,true");
+    }
+
+    #[test]
+    fn bitmap_draw_and_close_survive_collection() {
+        let mut engine = new_engine();
+        let sizes = engine
+            .eval_js(
+                r#"(function(){
+                    function bitmap(){ var o=new OffscreenCanvas(2,2); var oc=o.getContext('2d'); oc.fillStyle='#00ff00'; oc.fillRect(0,0,2,2); return o.transferToImageBitmap(); }
+                    function canvas(){ var c=document.createElement('canvas'); c.width=2; c.height=2; return c.getContext('2d'); }
+                    var c1=canvas(); c1.drawImage(bitmap(),0,0); globalThis.__c1=c1;
+                    var b2=bitmap(); var before=b2.width; b2.close();
+                    var c2=canvas(); c2.drawImage(b2,0,0); globalThis.__c2=c2;
+                    return [before,b2.width,b2.height].join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(sizes, "2,0,0");
+        engine.force_gc();
+        assert_eq!(IMAGE_BITMAP_STORE.with(|cell| cell.borrow().len()), 0);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var d1=globalThis.__c1.getImageData(0,0,1,1).data;
+                    var d2=globalThis.__c2.getImageData(0,0,1,1).data;
+                    return [d1[1],d1[3],d2[3]].join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(result, "255,255,0");
     }
 }

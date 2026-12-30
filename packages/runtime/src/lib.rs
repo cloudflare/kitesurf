@@ -12,6 +12,7 @@ pub mod cdp;
 pub mod cssom;
 pub mod dom_bindings;
 pub mod events;
+pub mod ffi;
 pub mod idl;
 pub mod observers;
 pub mod resources;
@@ -75,11 +76,26 @@ fn parse_page_url(url_str: &str) -> Url {
     Url::parse(url_str).unwrap_or_else(|_| Url::parse("about:blank").expect("valid about:blank"))
 }
 
+/// Draws a 64-bit security value from the platform CSPRNG.
+pub(crate) fn csprng_u64() -> Result<u64, getrandom::Error> {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Draws a 64-bit security value, reporting a missing CSPRNG as a JS error.
+pub(crate) fn csprng_u64_js() -> Result<u64, JsError> {
+    csprng_u64().map_err(|_| {
+        JsError::new(
+            wind::error::ErrorKind::Error,
+            "cryptographic random source unavailable",
+        )
+    })
+}
+
 /// Draws the instance hash seed from the platform CSPRNG.
 fn hash_seed_source() -> u64 {
-    let mut bytes = [0u8; 8];
-    getrandom::getrandom(&mut bytes).expect("platform CSPRNG unavailable for hash seed");
-    u64::from_le_bytes(bytes)
+    csprng_u64().expect("platform CSPRNG unavailable for hash seed")
 }
 
 /// Installs the Wind hash seed source before the first realm is built.
@@ -1443,9 +1459,7 @@ pub extern "C" fn rt_alloc(len: usize) -> *mut u8 {
 /// `ptr` must point to `len` writable bytes allocated by `rt_alloc`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_dealloc(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() && len > 0 {
-        let _ = unsafe { Vec::from_raw_parts(ptr, 0, len) };
-    }
+    unsafe { ffi::reclaim(ptr, len) };
 }
 
 /// Live bytes handed out by the slab allocator, for memory diagnostics.
@@ -1540,10 +1554,9 @@ pub unsafe extern "C" fn rt_preload(
     body_len: usize,
     status: u16,
 ) -> i32 {
-    let url =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
-    let ct = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ct_ptr, ct_len)) };
-    let body = unsafe { std::slice::from_raw_parts(body_ptr, body_len) };
+    let url = unsafe { ffi::text(url_ptr, url_len) };
+    let ct = unsafe { ffi::text(ct_ptr, ct_len) };
+    let body = unsafe { ffi::bytes(body_ptr, body_len) };
     WASM_ENGINE.with(|cell| {
         if let Some(engine) = cell.borrow_mut().as_mut() {
             // Skip the copy when the same URL is preloaded twice (page HTML is often passed both
@@ -1627,8 +1640,7 @@ fn store_page_metrics(m: &PageMetrics) -> usize {
 /// `url` pointer/length must be a valid UTF-8 slice for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_parse_begin(url_ptr: *const u8, url_len: usize) -> i32 {
-    let url =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
+    let url = unsafe { ffi::text(url_ptr, url_len) };
     WASM_PARSE_STREAM.with(|slot| *slot.borrow_mut() = None);
     WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
     WASM_ENGINE.with(|cell| {
@@ -1649,7 +1661,7 @@ pub unsafe extern "C" fn rt_parse_chunk(ptr: *const u8, len: usize) -> i32 {
     if ptr.is_null() || len == 0 {
         return 0;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let bytes = unsafe { ffi::bytes(ptr, len) };
     WASM_PARSE_STREAM.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(pending) = slot.as_mut() else {
@@ -1700,10 +1712,8 @@ pub unsafe extern "C" fn rt_load_page(
     run_scripts: u32,
     paint: u32,
 ) -> usize {
-    let url =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
-    let html =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(html_ptr, html_len)) };
+    let url = unsafe { ffi::text(url_ptr, url_len) };
+    let html = unsafe { ffi::text(html_ptr, html_len) };
     WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -1719,8 +1729,7 @@ pub unsafe extern "C" fn rt_load_page(
 /// `src_ptr` must point to `src_len` bytes of valid UTF-8 for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_eval(src_ptr: *const u8, src_len: usize) -> usize {
-    let src =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(src_ptr, src_len)) };
+    let src = unsafe { ffi::text(src_ptr, src_len) };
     drop_large_last_result();
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -1775,12 +1784,8 @@ pub unsafe extern "C" fn rt_cdp(
     params_ptr: *const u8,
     params_len: usize,
 ) -> usize {
-    let method = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(method_ptr, method_len))
-    };
-    let params = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(params_ptr, params_len))
-    };
+    let method = unsafe { ffi::text(method_ptr, method_len) };
+    let params = unsafe { ffi::text(params_ptr, params_len) };
     drop_large_last_result();
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -2207,6 +2212,32 @@ setTimeout(function(){ window.__shortFired = true; }, 10);
             let vp = eng.state.borrow().page.doc.viewport();
             assert_eq!((vp.width, vp.height), (640.0, 480.0));
         });
+    }
+
+    #[test]
+    fn crypto_and_blob_urls_use_platform_csprng_not_math_random_state() {
+        let mut engine = WaveWindEngine::new(64.0, 64.0).expect("engine");
+        let before = engine.state.borrow().random_seed;
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var out = {};
+                    out.uuid = crypto.randomUUID();
+                    var arr = new Uint8Array(8);
+                    crypto.getRandomValues(arr);
+                    out.rand = Array.prototype.join.call(arr, ',');
+                    out.blob = URL.createObjectURL(new Blob(['a']));
+                    return JSON.stringify(out);
+                })()"#,
+            )
+            .expect("eval");
+        let after = engine.state.borrow().random_seed;
+        assert_eq!(
+            before, after,
+            "crypto and blob URLs must not advance Math.random state"
+        );
+        assert!(result.contains("\"uuid\":\""), "{result}");
+        assert!(result.contains("\"blob\":\"blob:"), "{result}");
     }
 
     #[test]
