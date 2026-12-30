@@ -411,6 +411,38 @@ fn font_size_adjust(
     Some(basis_value(prefix, ratio))
 }
 
+/// The metric that a computed `font-size-adjust` scales the font size by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SizeAdjustMetric {
+    ExHeight,
+    CapHeight,
+    ChWidth,
+    IcWidth,
+    IcHeight,
+}
+
+/// Read `font-size-adjust` as its metric and factor; `None` for `none`.
+pub fn font_size_adjust_value(value: &ExtValue) -> Option<(SizeAdjustMetric, f32)> {
+    match value {
+        ExtValue::Number(factor) => Some((SizeAdjustMetric::ExHeight, *factor)),
+        ExtValue::List { items, .. } if items.len() == 2 => {
+            let (ExtValue::Keyword(name), ExtValue::Number(factor)) = (&items[0], &items[1]) else {
+                return None;
+            };
+            let metric = match *name {
+                "ex-height" => SizeAdjustMetric::ExHeight,
+                "cap-height" => SizeAdjustMetric::CapHeight,
+                "ch-width" => SizeAdjustMetric::ChWidth,
+                "ic-width" => SizeAdjustMetric::IcWidth,
+                "ic-height" => SizeAdjustMetric::IcHeight,
+                _ => return None,
+            };
+            Some((metric, *factor))
+        }
+        _ => None,
+    }
+}
+
 /// Serialize a font-size-adjust factor; the ex-height prefix is left out.
 fn basis_value(prefix: Option<&'static str>, value: f32) -> ExtValue {
     match prefix {

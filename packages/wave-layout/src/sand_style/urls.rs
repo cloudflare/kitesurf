@@ -158,7 +158,7 @@ fn layout_reads_box(pool: &StylePool, old: StyleId, new: StyleId) -> bool {
     if appearance(old_box) != appearance(new_box) {
         return true;
     }
-    box_style(pool, old) != box_style(pool, new)
+    box_style(pool, old, None) != box_style(pool, new, None)
 }
 
 pub(crate) fn pseudo_change(

@@ -17,7 +17,7 @@ fn sand_style(declarations: &str) -> BoxStyle {
         &config,
         &[],
     );
-    crate::sand_style::box_style(&styles.pool, styles.style_for(1))
+    crate::sand_style::box_style(&styles.pool, styles.style_for(1), None)
 }
 
 fn stylo_style(declarations: &str) -> BoxStyle {

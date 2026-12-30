@@ -25,7 +25,7 @@ use crate::counters::CounterOp;
 use crate::style_extract::{DisplayMode, ListStyleType};
 
 pub fn display(pool: &StylePool, style: StyleId) -> DisplayMode {
-    box_style(pool, style).display
+    box_style(pool, style, None).display
 }
 
 pub fn element_display(pool: &StylePool, style: StyleId) -> (bool, bool) {
@@ -185,7 +185,7 @@ pub fn list_style_type(pool: &StylePool, style: StyleId) -> (ListStyleType, Opti
     } else {
         Some(pool.atom_text(rare.list_style_name).to_owned())
     };
-    (box_style(pool, style).list_style_type(), name)
+    (box_style(pool, style, None).list_style_type(), name)
 }
 
 pub fn pseudo_style(

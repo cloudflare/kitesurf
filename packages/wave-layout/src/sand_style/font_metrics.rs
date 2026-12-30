@@ -8,13 +8,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use sand::cascade::apply::parse::{family_name, generic_family};
-use sand::computed::{FontStyle as SandFontStyle, GenericFamily as SandGenericFamily};
+use sand::computed::{
+    ComputedBox, FontStyle as SandFontStyle, GenericFamily as SandGenericFamily, StylePool,
+};
 pub use sand::dom::{FontMetrics, FontRelativeMetrics, FontRequest};
+pub use sand::properties::ext::fonts::{font_size_adjust_value, SizeAdjustMetric};
 use wave_text::fonts::{FontId, FontRegistry, FontStyle, GenericFamily};
 
 #[derive(Default)]
 struct MetricsCache {
-    generation: Option<u32>,
+    identity: Option<(usize, u32)>,
     by_id: HashMap<FontId, FontRelativeMetrics>,
 }
 
@@ -64,37 +67,75 @@ fn map_generic_family(generic: SandGenericFamily) -> GenericFamily {
 
 impl FontMetrics for WaveFontMetrics<'_> {
     fn relative_metrics(&self, font: FontRequest<'_>) -> FontRelativeMetrics {
-        USED.with(|used| used.set(true));
-        let mut generic = GenericFamily::Serif;
-        let mut has_generic = false;
-        let mut families = Vec::with_capacity(font.families.len());
-        for entry in font.families {
-            let Some(found) = generic_family(entry) else {
-                families.push(family_name(entry));
-                continue;
-            };
-            if !has_generic {
-                generic = map_generic_family(found);
-                has_generic = true;
-            }
-        }
-        let refs: Vec<&str> = families.iter().map(|name| &**name).collect();
-        let style = map_font_style(font.style);
-        let weight = font.weight;
-        let registry = self.registry;
-        let Some(id) = registry.resolve(&refs, generic, weight, style, Some('0')) else {
-            return FontRelativeMetrics::default();
+        relative_metrics(self.registry, font)
+    }
+}
+
+fn relative_metrics(registry: &FontRegistry, font: FontRequest<'_>) -> FontRelativeMetrics {
+    USED.with(|used| used.set(true));
+    let mut generic = GenericFamily::Serif;
+    let mut has_generic = false;
+    let mut families = Vec::with_capacity(font.families.len());
+    for entry in font.families {
+        let Some(found) = generic_family(entry) else {
+            families.push(family_name(entry));
+            continue;
         };
-        cached_metrics(registry, id).unwrap_or_default()
+        if !has_generic {
+            generic = map_generic_family(found);
+            has_generic = true;
+        }
+    }
+    let refs: Vec<&str> = families.iter().map(|name| &**name).collect();
+    let style = map_font_style(font.style);
+    let weight = font.weight;
+    let Some(id) = registry.resolve(&refs, generic, weight, style, Some('0')) else {
+        return FontRelativeMetrics::default();
+    };
+    cached_metrics(registry, id).unwrap_or_default()
+}
+
+/// Ratio of the first available font's metric to the em, for `metric`.
+pub fn metric_ratio(
+    pool: &StylePool,
+    boxed: &ComputedBox,
+    metric: SizeAdjustMetric,
+    registry: Option<&FontRegistry>,
+) -> f32 {
+    let stored = pool.font_families(boxed.font_family);
+    let mut families: Vec<&str> = stored.iter().map(String::as_str).collect();
+    if families.is_empty() {
+        families.push(boxed.generic_family.as_str());
+    }
+    let request = FontRequest {
+        families: &families,
+        size: boxed.font_size,
+        weight: boxed.font_weight,
+        stretch: 100.0,
+        style: boxed.font_style,
+        writing_mode: boxed.writing_mode,
+    };
+    let metrics = match registry {
+        Some(registry) => relative_metrics(registry, request),
+        None => FontRelativeMetrics::default(),
+    };
+    match metric {
+        SizeAdjustMetric::ExHeight => metrics.ex,
+        SizeAdjustMetric::CapHeight => metrics.cap,
+        SizeAdjustMetric::ChWidth => metrics.ch,
+        SizeAdjustMetric::IcWidth | SizeAdjustMetric::IcHeight => metrics.ic,
     }
 }
 
 fn cached_metrics(registry: &FontRegistry, id: FontId) -> Option<FontRelativeMetrics> {
-    let generation = registry.generation();
+    let identity = (
+        registry as *const FontRegistry as usize,
+        registry.generation(),
+    );
     let cached = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.generation != Some(generation) {
-            cache.generation = Some(generation);
+        if cache.identity != Some(identity) {
+            cache.identity = Some(identity);
             cache.by_id.clear();
         }
         cache.by_id.get(&id).copied()

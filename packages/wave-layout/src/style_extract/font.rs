@@ -7,7 +7,6 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
 
-use style::values::computed::font::FontFamilyList;
 use wave_text::fonts::GenericFamily;
 
 use super::hash::StyleHash;
@@ -25,8 +24,6 @@ pub(super) struct FontStyleData {
     pub(super) families: Box<[FontFamilyEntry]>,
     pub(super) variant_caps: FontVariantCapsMode,
     pub(super) feature_settings: Box<[([u8; 4], u32)]>,
-    /// Stylo's shared family list; one allocation means equal families with no scan.
-    pub(super) stylo_families: Option<FontFamilyList>,
     /// FNV-1a of the family list, so a style's font key needs no scan of the names.
     pub(super) families_hash: u64,
 }
@@ -41,15 +38,6 @@ impl FontFamilies {
         variant_caps: FontVariantCapsMode,
         feature_settings: Vec<([u8; 4], u32)>,
     ) -> Self {
-        Self::with_stylo(families, variant_caps, feature_settings, None)
-    }
-
-    pub(super) fn with_stylo(
-        families: Vec<FontFamilyEntry>,
-        variant_caps: FontVariantCapsMode,
-        feature_settings: Vec<([u8; 4], u32)>,
-        stylo_families: Option<FontFamilyList>,
-    ) -> Self {
         if families.is_empty()
             && variant_caps == FontVariantCapsMode::Normal
             && feature_settings.is_empty()
@@ -61,7 +49,6 @@ impl FontFamilies {
             families: families.into_boxed_slice(),
             variant_caps,
             feature_settings: feature_settings.into_boxed_slice(),
-            stylo_families,
             families_hash,
         })))
     }
@@ -100,13 +87,9 @@ impl PartialEq for FontFamilies {
             (None, None) => true,
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
             (Some(a), Some(b)) => {
-                if a.variant_caps != b.variant_caps || a.feature_settings != b.feature_settings {
-                    return false;
-                }
-                match (&a.stylo_families, &b.stylo_families) {
-                    (Some(left), Some(right)) if left.list.as_ptr() == right.list.as_ptr() => true,
-                    _ => a.families == b.families,
-                }
+                a.variant_caps == b.variant_caps
+                    && a.feature_settings == b.feature_settings
+                    && a.families == b.families
             }
             _ => false,
         }

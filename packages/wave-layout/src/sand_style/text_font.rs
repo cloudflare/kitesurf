@@ -14,9 +14,10 @@ use sand::properties::PropertyId;
 use sand::syntax::unescape_css;
 use sand::{StyleId, StylePool};
 use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WhiteSpaceMode, WordBreak};
-use wave_text::fonts::{FontStyle, GenericFamily};
+use wave_text::fonts::{FontRegistry, FontStyle, GenericFamily};
 
 use super::counter_styles::parse_counter_style_ref;
+use super::font_metrics::{font_size_adjust_value, metric_ratio};
 use super::lengths;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{
@@ -413,12 +414,36 @@ fn content_pieces(items: &[sc::ContentItem]) -> Box<[ContentPiece]> {
     pieces.into_boxed_slice()
 }
 
+/// The used font size after `font-size-adjust` scales it by the first available font's ratio.
+fn adjusted_font_size(
+    pool: &StylePool,
+    b: &sc::ComputedBox,
+    size: f32,
+    fonts: Option<&FontRegistry>,
+) -> f32 {
+    let Some(value) = pool.ext_value(b.ext, PropertyId::FontSizeAdjust) else {
+        return size;
+    };
+    let Some((metric, factor)) = font_size_adjust_value(value) else {
+        return size;
+    };
+    if size <= 0.0 || !factor.is_finite() {
+        return size;
+    }
+    let ratio = metric_ratio(pool, b, metric, fonts);
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return size;
+    }
+    size * factor / ratio
+}
+
 pub(crate) fn fill(
     pool: &StylePool,
     style: StyleId,
     out: &mut BoxStyle,
     rare: &mut RareBoxStyle,
     flags: &mut u32,
+    fonts: Option<&FontRegistry>,
 ) {
     let b = pool.get(style);
     let layout = pool.rare_layout(b.rare_layout);
@@ -428,7 +453,7 @@ pub(crate) fn fill(
     out.writing_mode = map_writing_mode(b.writing_mode);
     out.text_orientation = map_text_orientation(b.text_orientation);
     out.direction = map_direction(b.direction);
-    out.font_size = used_font_size(used_size);
+    out.font_size = used_font_size(adjusted_font_size(pool, b, used_size, fonts));
     out.line_height = map_line_height(b.line_height, used_size);
     let caps = map_variant_caps(ext_keyword(pool, b, PropertyId::FontVariantCaps, "normal"));
     let settings = feature_settings(pool, b);
