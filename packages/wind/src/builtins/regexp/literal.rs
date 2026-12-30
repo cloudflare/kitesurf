@@ -866,4 +866,33 @@ mod tests {
             "true"
         );
     }
+
+    #[test]
+    fn global_literal_replace_iter_and_shrinking_buf() {
+        let source = r#"(() => {
+            const out = [];
+            const a = "x_a_b_".repeat(20);
+            const ra = a.replace(/_/g, "");
+            out.push(ra === "xab".repeat(20) && RegExp.lastMatch === "_");
+            const b = "abNQ_VQcd".repeat(12);
+            const rb = b.replace(/NQ_VQ/g, "");
+            out.push(rb === "abcd".repeat(12) && RegExp.lastMatch === "NQ_VQ");
+            out.push(b.replace(/NQ_VQ/g, "Z") === "abZcd".repeat(12));
+            out.push(b.replace(/NQ_VQ/g, "LONG_REPL") === "abLONG_REPLcd".repeat(12));
+            out.push("a".repeat(90).replace(/aa/g, "X") === "X".repeat(45));
+            out.push("a".repeat(91).replace(/aa/g, "X") === "X".repeat(45) + "a");
+            out.push("a".repeat(80).replace(/a/g, "") === "");
+            out.push(("hi" + "x".repeat(80)).replace(/x/g, "") === "hi");
+            out.push("caf\u00e9_".repeat(16).replace(/_/g, "") === "caf\u00e9".repeat(16));
+            out.push("ab_cd".repeat(20).replace(/_/g, "\u00a0") === "ab\u00a0cd".repeat(20));
+            out.push("z".repeat(100).replace(/NQ_VQ/g, "X") === "z".repeat(100));
+            out.push("z".repeat(50).replace(/_/g, "X") === "z".repeat(50));
+            return out.join("|");
+        })()"#;
+        let expected = "true|true|true|true|true|true|true|true|true|true|true|true";
+        assert_eq!(
+            crate::eval_fresh(source).expect("global literal replace"),
+            expected
+        );
+    }
 }
