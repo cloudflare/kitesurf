@@ -1,3 +1,4 @@
+use super::interner::h2;
 use super::{
     bytes_eq, bytes_eq_ignore_ascii_case, hash_str, match_byte, StringInterner, TextBuffer,
     TextSpan, EMPTY, GROUP_WIDTH, MAX_CHUNKS, TEXT_CHUNK_BYTES,
@@ -335,6 +336,34 @@ fn match_byte_reads_mirror_tail_at_group_end() {
     assert_eq!(match_byte(&ctrl, 12, 0x05), (1 << 2) | (1 << 6));
     assert_eq!(match_byte(&ctrl, 0, 0x05), (1 << 2) | (1 << 14));
     assert_eq!(match_byte(&ctrl, 12, EMPTY), 0xFFBB);
+}
+
+#[test]
+fn h2_takes_bits_that_exist_on_wasm32() {
+    let low = 0xFFFF_FFFF_u32;
+    let hash = u64::from(low);
+    assert_eq!(h2(hash), (low >> 25) as u8);
+    assert_ne!(
+        h2(u64::from(0x0200_0000_u32)),
+        h2(u64::from(0x0400_0000_u32))
+    );
+    assert_eq!(h2(hash), h2(hash | (0xDEAD_BEEF_u64 << 32)));
+}
+
+#[test]
+fn interning_keeps_ids_and_order() {
+    let mut interner = StringInterner::new();
+    let texts = ["div", "class", "id", "span", "href", "div", "src", "class"];
+    let ids: Vec<u32> = texts
+        .iter()
+        .map(|text| interner.intern(text).index())
+        .collect();
+    assert_eq!(ids, [0, 1, 2, 3, 4, 0, 5, 1]);
+    for (text, index) in texts.iter().zip(&ids) {
+        let id = interner.intern(text);
+        assert_eq!(id.index(), *index);
+        assert_eq!(interner.get(id), *text);
+    }
 }
 
 #[test]
