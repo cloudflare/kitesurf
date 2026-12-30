@@ -189,6 +189,70 @@ impl FragmentTree {
         src_id: FragmentId,
         mapping: &mut FragmentMapping,
     ) -> Option<FragmentId> {
+        #[derive(Clone, Copy)]
+        struct Pending {
+            src_id: FragmentId,
+            new_id: FragmentId,
+            payload: FragmentPayload,
+            split_node: Option<NodeId>,
+            child: Option<FragmentId>,
+            last: Option<FragmentId>,
+        }
+        let (root, first_child, payload, split_node) =
+            self.copy_node_header(src, src_id, mapping)?;
+        let mut pending: SmallVec<[Pending; 16]> = SmallVec::new();
+        pending.push(Pending {
+            src_id,
+            new_id: root,
+            payload,
+            split_node,
+            child: first_child,
+            last: None,
+        });
+        while let Some(frame) = pending.last().copied() {
+            let Some(child_id) = frame.child else {
+                let done = pending.pop().expect("pending frame");
+                self.copy_payload(src, done.src_id, done.new_id, done.payload, mapping);
+                if let Some(node) = done.split_node {
+                    self.register_split_block(node, done.new_id);
+                }
+                continue;
+            };
+            let next = src.get(child_id).and_then(|f| f.next_sibling);
+            if let Some(parent) = pending.last_mut() {
+                parent.child = next;
+            }
+            if let Some((new_id, first_child, payload, split_node)) =
+                self.copy_node_header(src, child_id, mapping)
+            {
+                let last = self.append_child_after(frame.new_id, frame.last, new_id);
+                if let Some(parent) = pending.last_mut() {
+                    parent.last = last;
+                }
+                pending.push(Pending {
+                    src_id: child_id,
+                    new_id,
+                    payload,
+                    split_node,
+                    child: first_child,
+                    last: None,
+                });
+            }
+        }
+        Some(root)
+    }
+
+    fn copy_node_header(
+        &mut self,
+        src: &FragmentTree,
+        src_id: FragmentId,
+        mapping: &mut FragmentMapping,
+    ) -> Option<(
+        FragmentId,
+        Option<FragmentId>,
+        FragmentPayload,
+        Option<NodeId>,
+    )> {
         #[cfg(test)]
         crate::fragment_visits::copy();
         let source = *src.get(src_id)?;
@@ -240,20 +304,7 @@ impl FragmentTree {
         if let Some(rare) = rare {
             self.put_copied_rare(src, new_id, rare);
         }
-        let mut child = source.first_child;
-        let mut last = None;
-        while let Some(child_id) = child {
-            let next = src.get(child_id).and_then(|f| f.next_sibling);
-            if let Some(new_child) = self.copy_node_from(src, child_id, mapping) {
-                last = self.append_child_after(new_id, last, new_child);
-            }
-            child = next;
-        }
-        self.copy_payload(src, src_id, new_id, payload, mapping);
-        if let Some(node) = split_node {
-            self.register_split_block(node, new_id);
-        }
-        Some(new_id)
+        Some((new_id, source.first_child, payload, split_node))
     }
 
     fn copy_payload(

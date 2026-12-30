@@ -6,7 +6,7 @@ use crate::borders_shadows::CornerRadius;
 use crate::box_styles::BoxStyles;
 use wave_dom::Document;
 use wave_layout::fragment::{Fragment, FragmentInit, FragmentTree};
-use wave_layout::geometry::PhysicalRect;
+use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::{BoxId, FragmentId};
 use wave_text::TextContext;
@@ -1033,4 +1033,41 @@ fn scrolled_steps_match_fresh_paint_with_moving_controls() {
             assert!(painted("#anchored"), "anchored at step {step}");
         }
     }
+}
+
+#[test]
+fn deep_fragment_chain_origin_does_not_overflow() {
+    const DEPTH: usize = 200_000;
+    let mut tree = FragmentTree::new();
+    let root = add(&mut tree, rect(0.0, 0.0, 10.0, 10.0));
+    tree.set_root(root);
+    let mut parent = root;
+    for _ in 0..DEPTH {
+        parent = child(&mut tree, parent, rect(1.0, 2.0, 5.0, 5.0));
+    }
+    let scroll = ScrollState::default();
+    let view = wave_layout::view::LayoutView::for_paint(&tree);
+    let no_radii = |_: wave_layout::view::Piece| [CornerRadius::ZERO; 4];
+    let root_piece = view.root_piece().expect("root piece");
+    let mut builder = super::builder::PlanBuilder::new(
+        view,
+        &scroll,
+        viewport(),
+        None,
+        &no_radii,
+        root_piece,
+        PhysicalPoint::default(),
+        PhysicalPoint::default(),
+        None,
+    );
+    let mut scratch = super::scratch::PlanScratch::default();
+    scratch.begin();
+    let origin = builder.origin_for(view.piece(parent), &mut scratch);
+    assert_eq!(
+        origin,
+        PhysicalPoint {
+            x: DEPTH as f32,
+            y: 2.0 * DEPTH as f32,
+        }
+    );
 }
