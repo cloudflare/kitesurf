@@ -16,11 +16,7 @@ use kurbo::{
     Shape, Stroke, Vec2,
 };
 use peniko::color::{parse_color, AlphaColor, ColorSpaceTag, PremulRgba8, Srgb};
-use style::color::{
-    AbsoluteColor as StyleAbsoluteColor, ColorFlags as StyleColorFlags,
-    ColorSpace as StyleColorSpace,
-};
-use style_traits::{CssWriter, ToCss as StyleToCss};
+use style::color::{AbsoluteColor as StyleAbsoluteColor, ColorSpace as StyleColorSpace};
 use peniko::{
     BlendMode, ColorStop, ColorStops, Compose, Extend, Fill, Gradient, ImageAlphaType, ImageBrush,
     ImageQuality, ImageSampler, InterpolationAlphaSpace, Mix,
@@ -2757,6 +2753,12 @@ fn is_modern_color_syntax(css: &str) -> bool {
     lower.contains("from ") || lower.contains("from(")
 }
 
+/// Whether `css` names `none`, which the `color` crate resolves to 0.
+fn mentions_none(css: &str) -> bool {
+    css.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("none"))
+}
+
 fn parse_modern_css_color(css: &str) -> Option<StyleAbsoluteColor> {
     let computed = crate::style::values::parse_computed_color(css)?;
     Some(computed.resolve_to_absolute(&StyleAbsoluteColor::BLACK))
@@ -2811,24 +2813,12 @@ fn serialize_legacy_color([r, g, b, a]: [f32; 4]) -> String {
 }
 
 fn serialize_modern_css_color(css: &str) -> Option<String> {
-    let color = parse_modern_css_color(css)?;
-    // Only the legacy syntax flag (set for rgb/hsl/hwb without an origin)
-    // collapses to hex; relative hsl() and other non-legacy values keep the
-    // CSS serialization, which converts them to sRGB for canvas.
-    if color.flags.contains(StyleColorFlags::IS_LEGACY_SRGB) {
-        let srgb = color.into_srgb_legacy();
-        return Some(serialize_legacy_color(*srgb.raw_components()));
-    }
-    let mut out = String::new();
-    color
-        .to_css(&mut CssWriter::new(&mut out))
-        .ok()
-        .map(|_| out)
+    wave_paint::sand_style::host_paint::serialize_modern_css_color(css)
 }
 
 pub fn serialize_css_color(css: &str) -> Option<String> {
     let normalized = normalize_css_color_input(css)?;
-    if is_modern_color_syntax(&normalized) {
+    if is_modern_color_syntax(&normalized) || mentions_none(&normalized) {
         return serialize_modern_css_color(&normalized);
     }
     match parse_color(&normalized) {

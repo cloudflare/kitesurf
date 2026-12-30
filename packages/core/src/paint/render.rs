@@ -217,10 +217,12 @@ fn unpack_u64_set(bytes: &[u8]) -> std::collections::HashSet<u64> {
 
 #[cfg(test)]
 fn ink_rect_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
-    use ::style::properties::generated::longhands::visibility::computed_value::T as Visibility;
-    let visible = doc.dom.with_computed_style(node_id, |styles| {
-        styles.get_inherited_box().visibility == Visibility::Visible
-    })?;
+    let style = doc.dom.style_id(node_id)?;
+    let visible = {
+        let styles = doc.dom.styles();
+        let pool = &styles.pool;
+        pool.paint(pool.get(style).paint).visibility == sand::computed::Visibility::Visible
+    };
     if !visible {
         return None;
     }
@@ -427,7 +429,6 @@ pub(super) fn clamped_root_scroll(
 }
 
 pub(super) fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
-    use ::style::values::computed::Overflow;
     doc.layout.with_view(&doc.dom, |view| {
         let scroll = clamped_root_scroll(doc, view);
         let mut roots: Vec<Piece> = view.own_pieces(node_id).collect();
@@ -502,16 +503,17 @@ pub(super) fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> 
             });
         }
         let mut local = bounds?;
-        let (clip_x, clip_y) = doc
-            .dom
-            .with_computed_style(node_id, |styles| {
-                let box_style = styles.get_box();
+        let (clip_x, clip_y) = match doc.dom.style_id(node_id) {
+            Some(style) => {
+                let styles = doc.dom.styles();
+                let box_ = styles.pool.get(style);
                 (
-                    box_style.overflow_x != Overflow::Visible,
-                    box_style.overflow_y != Overflow::Visible,
+                    box_.overflow_x != sand::computed::OverflowMode::Visible,
+                    box_.overflow_y != sand::computed::OverflowMode::Visible,
                 )
-            })
-            .unwrap_or((false, false));
+            }
+            None => (false, false),
+        };
         if clip_x || clip_y {
             let first = roots[0];
             if let Some(Rounded(rect)) = view.border_box(first) {

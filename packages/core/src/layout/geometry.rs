@@ -231,8 +231,12 @@ pub(super) fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
         return false;
     }
     if links.kind == NodeKind::Element {
-        if let Some(styles) = doc.primary_styles(node) {
-            if (*styles.get_display()).outside() == DisplayOutside::None {
+        if let Some(style) = doc.style_id(node) {
+            let styles = doc.styles();
+            if matches!(
+                styles.pool.get(style).display,
+                sand::computed::DisplayMode::None | sand::computed::DisplayMode::Contents
+            ) {
                 return false;
             }
         }
@@ -245,9 +249,13 @@ pub(super) fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
 
 fn generates_own_box(doc: &Document, node: NodeId) -> bool {
     match doc.links(node).map(|links| links.kind) {
-        Some(NodeKind::Element) => doc
-            .primary_styles(node)
-            .is_some_and(|styles| (*styles.get_display()).outside() != DisplayOutside::None),
+        Some(NodeKind::Element) => doc.style_id(node).is_some_and(|style| {
+            let styles = doc.styles();
+            !matches!(
+                styles.pool.get(style).display,
+                sand::computed::DisplayMode::None | sand::computed::DisplayMode::Contents
+            )
+        }),
         Some(NodeKind::Text) | Some(NodeKind::Document) => true,
         _ => false,
     }
@@ -970,9 +978,11 @@ pub(crate) fn establishes_fixed_containing_block(style: &ComputedValues) -> bool
 }
 
 fn containing_block_of(doc: &Document, node: NodeId) -> Option<NodeId> {
-    let position = doc
-        .primary_styles(node)
-        .map_or(Position::Static, |styles| *styles.get_box().get_position());
+    use sand::computed::{DisplayMode, PositionKind};
+    let position = doc.style_id(node).map_or(PositionKind::Static, |style| {
+        let styles = doc.styles();
+        styles.pool.get(style).position
+    });
     let mut current = flat_tree_parent(doc, node);
     for _ in 0..4096 {
         let id = current?;
@@ -981,15 +991,20 @@ fn containing_block_of(doc: &Document, node: NodeId) -> Option<NodeId> {
         }
         let parent = doc.links(id)?;
         if parent.kind == NodeKind::Element {
-            if let Some(styles) = doc.primary_styles(id) {
+            if let Some(style) = doc.style_id(id) {
+                let styles = doc.styles();
+                let pool = &styles.pool;
+                let box_ = pool.get(style);
+                let fixed_cb =
+                    wave_paint::sand_style::host_geometry::establishes_fixed_containing_block(
+                        pool, style,
+                    );
                 let establishes = match position {
-                    Position::Fixed => establishes_fixed_containing_block(&styles),
-                    Position::Absolute => {
-                        *styles.get_box().get_position() != Position::Static
-                            || establishes_fixed_containing_block(&styles)
-                    }
-                    _ => (*styles.get_display()).outside() != DisplayOutside::None,
+                    PositionKind::Fixed => fixed_cb,
+                    PositionKind::Absolute => box_.position != PositionKind::Static || fixed_cb,
+                    _ => !matches!(box_.display, DisplayMode::None | DisplayMode::Contents),
                 };
+                drop(styles);
                 if establishes {
                     return Some(id);
                 }
@@ -1215,10 +1230,15 @@ fn is_fixed_offset_parent(doc: &Document, node: NodeId) -> bool {
     if doc.element(node).is_none() || !generates_box(doc, node) {
         return false;
     }
-    let Some(styles) = doc.primary_styles(node) else {
+    let Some(style) = doc.style_id(node) else {
         return false;
     };
-    !is_display_contents(doc, node) && establishes_fixed_containing_block(&styles)
+    let styles = doc.styles();
+    !is_display_contents(doc, node)
+        && wave_paint::sand_style::host_geometry::establishes_fixed_containing_block(
+            &styles.pool,
+            style,
+        )
 }
 
 fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Option<NodeId> {

@@ -15,7 +15,7 @@ mod box_shadow_corner_shapes;
 mod canvas2d_text_and_metrics;
 mod canvas2d_wpt_pixels;
 mod canvas_draw_sources;
-mod clip_path_shapes;
+mod canvas_modern_color_serialization;
 mod column_rules;
 mod counter_damage_gate;
 mod css_filters;
