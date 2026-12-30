@@ -7,14 +7,25 @@
 // once to PageScript's session outbound.
 
 import type { SessionOutboundRequest } from "@kitesurf/jsrpc-types/page-script";
+import {
+  buildScriptGateContext,
+  checkScriptBeforeFetch,
+  cspAllowsScript,
+} from "@kitesurf/script-gate";
 import { anyInterceptionMatches } from "../cdp/fetch-interception.ts";
 import {
   declaredOverCap,
   MAX_CONNECTION_READ_BYTES,
+  MAX_DOCUMENT_BYTES,
   MAX_STYLESHEET_BYTES,
+  readCapped,
   readCappedBudgeted,
 } from "../read-capped.ts";
+import type { ParentScriptDescriptor } from "../wasm.ts";
+import { documentBaseUrl, resolveScriptUrl } from "./script-gate.ts";
+import { abortableBody, prefetchExternalScripts } from "./prefetch-scripts.ts";
 import { rpcSafeResponse, type SandboxOutboundOverride } from "./outbound.ts";
+import { walkRedirects } from "./redirect-walk.ts";
 
 const MAX_PREFETCH_STYLESHEETS = 24;
 const MAX_PRELOAD_SCRIPTS = 48;
@@ -33,10 +44,29 @@ export interface PrefetchedStylesheets {
   cancel(): void;
 }
 
+export type EarlyResourceKind = "Stylesheet" | "Font" | "Module";
+
 export interface EarlyStylesheetPrefetch extends PrefetchedStylesheets {
   addLinks(links: readonly ScannedStylesheetLink[]): void;
+  addResource(kind: EarlyResourceKind, url: string, corsMode: "cors" | "no-cors"): void;
+  addScript(script: ScannedEarlyScript): void;
+  addMetaCsp(policy: string): void;
+  takeScript(
+    descriptor: ParentScriptDescriptor,
+    baseUrl: string,
+  ): Promise<ParentScriptDescriptor | null> | null;
+  takeModule(url: string): Promise<Response | null> | null;
   /** Adopts the final list, cancels other entries and stops deferring Network events. */
-  finalize(links: readonly ScannedStylesheetLink[], cspHeaders: readonly string[]): boolean;
+  finalize(
+    links: readonly ScannedStylesheetLink[],
+    cspHeaders: readonly string[],
+    extra?: {
+      modules?: readonly (ScannedStylesheetLink & { nonce?: string | null })[];
+      fonts?: readonly ScannedStylesheetLink[];
+      scripts?: readonly ScannedEarlyScript[];
+      metaCsp?: readonly string[];
+    },
+  ): boolean;
 }
 
 type CachedStylesheet =
@@ -93,8 +123,9 @@ function decodeHtmlAttr(raw: string): string {
 
 function parseTagAttributes(tag: string): Map<string, string> {
   const attrs = new Map<string, string>();
-  let pos = 5; // skip "<link" or "<meta"
   const len = tag.length;
+  let pos = 1;
+  while (pos < len && !/[\s/>]/.test(tag[pos] ?? "")) pos++;
   while (pos < len) {
     while (pos < len && /[\s/]/.test(tag[pos] ?? "")) pos++;
     if (pos >= len || tag[pos] === ">") break;
@@ -231,7 +262,7 @@ function skipTemplateBlock(html: string, from: number, limit: number): number {
   return pos;
 }
 
-const TAG_OPEN_RE = /<(link|meta|base)(?=[\t\n\f\r />])/gi;
+const TAG_OPEN_RE = /<(link|meta|base|script)(?=[\t\n\f\r />])/gi;
 
 type LinkScanPending =
   | { kind: "comment" }
@@ -252,19 +283,14 @@ export class LinkTagScanner {
   private searchFrom = 0;
   private consumed = 0;
   private stopped = false;
-  private metaCspSeen = false;
   private pending: LinkScanPending | null = null;
   private retryAt = 0;
 
   constructor(
-    private readonly visit: (attrs: Map<string, string>) => boolean | void,
-    private readonly onMetaCsp?: () => boolean | void,
+    private readonly visit: (attrs: Map<string, string>, tagName: string) => boolean | void,
+    private readonly onMetaCsp?: (policy: string) => boolean | void,
     private readonly onBase?: (href: string) => void,
   ) {}
-
-  get sawMetaCsp(): boolean {
-    return this.metaCspSeen;
-  }
 
   get isStopped(): boolean {
     return this.stopped;
@@ -407,10 +433,30 @@ export class LinkTagScanner {
       }
       cursor = gt + 1;
       const attrs = parseTagAttributes(html.slice(pos, gt + 1));
-      if (rawName === "meta") {
+      if (rawName === "script") {
+        if (this.visit(attrs, rawName) === false) {
+          this.stopped = true;
+          return;
+        }
+        const closeRe = /<\/script/gi;
+        const end = rawBlockCloseEnd(html, gt + 1, limit, closeRe);
+        if (end >= 0) {
+          cursor = end;
+          re.lastIndex = cursor;
+          searchFrom = cursor;
+          continue;
+        }
+        if (done) {
+          this.stopped = true;
+          return;
+        }
+        this.cursor = gt + 1;
+        this.searchFrom = gt + 1;
+        this.pending = end === CLOSE_TAG_CUT ? { kind: "close" } : { kind: "raw", closeRe };
+        return;
+      } else if (rawName === "meta") {
         if ((attrs.get("http-equiv") ?? "").trim().toLowerCase() === "content-security-policy") {
-          this.metaCspSeen = true;
-          if (this.onMetaCsp?.() === false) {
+          if (this.onMetaCsp?.(attrs.get("content") ?? "") === false) {
             this.stopped = true;
             return;
           }
@@ -418,7 +464,7 @@ export class LinkTagScanner {
       } else if (rawName === "base") {
         const href = attrs.get("href");
         if (href !== undefined) this.onBase?.(href);
-      } else if (this.visit(attrs) === false) {
+      } else if (this.visit(attrs, rawName) === false) {
         this.stopped = true;
         return;
       }
@@ -530,25 +576,66 @@ export class LinkTagScanner {
   }
 }
 
-function forEachLinkTag(html: string, visit: (attrs: Map<string, string>) => boolean | void): void {
-  new LinkTagScanner(visit).scan(html);
+export interface ScannedEarlyScript {
+  url: string;
+  kind: "classic" | "module";
+  async: boolean;
+  defer: boolean;
+  crossOrigin: string | null;
+  integrity: string | null;
+  nonce: string | null;
 }
+
+export type EarlyScannedResource =
+  | {
+      kind: "preload-style" | "preload-font" | "modulepreload";
+      url: string;
+      corsMode: "cors" | "no-cors";
+    }
+  | { kind: "preload-script"; url: string; corsMode: "cors" | "no-cors" }
+  | { kind: "script"; script: ScannedEarlyScript };
 
 export interface ScannedLinkPrefetches {
   stylesheets: ScannedStylesheetLink[];
   preloadScripts: string[];
+  preloadStyles: ScannedStylesheetLink[];
+  preloadFonts: ScannedStylesheetLink[];
+  modulePreloads: ScannedStylesheetLink[];
+  scripts: ScannedEarlyScript[];
+}
+
+const JS_SCRIPT_TYPES = new Set([
+  "",
+  "text/javascript",
+  "application/javascript",
+  "application/ecmascript",
+  "text/ecmascript",
+  "text/jscript",
+]);
+
+function scriptTypeKind(attrs: Map<string, string>): "classic" | "module" | null {
+  if (attrs.has("nomodule")) return null;
+  const raw = (attrs.get("type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (raw === "module") return "module";
+  return JS_SCRIPT_TYPES.has(raw) ? "classic" : null;
 }
 
 export class LinkPrefetchCollector {
   readonly stylesheets: ScannedStylesheetLink[] = [];
   readonly preloadScripts: string[] = [];
+  readonly preloadStyles: ScannedStylesheetLink[] = [];
+  readonly preloadFonts: ScannedStylesheetLink[] = [];
+  readonly modulePreloads: ScannedStylesheetLink[] = [];
+  readonly scripts: ScannedEarlyScript[] = [];
   private readonly seenStylesheets = new Set<string>();
   private readonly seenPreloads = new Set<string>();
+  private readonly seenOther = new Set<string>();
   private hasBase = false;
 
   constructor(
     private baseUrl: string,
     private readonly onStylesheet?: (link: ScannedStylesheetLink) => void,
+    private readonly onResource?: (resource: EarlyScannedResource) => void,
   ) {}
 
   /** Only the first base of a document counts, and only for the links after it. */
@@ -558,7 +645,46 @@ export class LinkPrefetchCollector {
     this.baseUrl = baseUrl;
   }
 
-  visit(attrs: Map<string, string>): boolean {
+  private addLink(
+    list: ScannedStylesheetLink[],
+    kind: "preload-style" | "preload-font" | "modulepreload",
+    attrs: Map<string, string>,
+    corsMode: "cors" | "no-cors",
+  ): void {
+    const resolved = resolveHttpLinkUrl(attrs.get("href"), this.baseUrl);
+    if (!resolved) return;
+    const key = `${kind}\0${resolved}\0${corsMode}`;
+    if (this.seenOther.has(key)) return;
+    this.seenOther.add(key);
+    list.push({ url: resolved, corsMode });
+    this.onResource?.({ kind, url: resolved, corsMode });
+  }
+
+  visit(attrs: Map<string, string>, tagName = "link"): boolean {
+    if (tagName === "script") {
+      const kind = scriptTypeKind(attrs);
+      const resolved = kind ? resolveHttpLinkUrl(attrs.get("src"), this.baseUrl) : null;
+      if (
+        kind &&
+        resolved &&
+        this.scripts.length < MAX_PRELOAD_SCRIPTS &&
+        !this.seenOther.has(`script\0${kind}\0${resolved}`)
+      ) {
+        this.seenOther.add(`script\0${kind}\0${resolved}`);
+        const script: ScannedEarlyScript = {
+          url: resolved,
+          kind,
+          async: attrs.has("async"),
+          defer: attrs.has("defer"),
+          crossOrigin: attrs.has("crossorigin") ? (attrs.get("crossorigin") ?? "") : null,
+          integrity: attrs.get("integrity") ?? null,
+          nonce: attrs.get("nonce") ?? null,
+        };
+        this.scripts.push(script);
+        this.onResource?.({ kind: "script", script });
+      }
+      return true;
+    }
     const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
     if (
       this.stylesheets.length < MAX_PREFETCH_STYLESHEETS &&
@@ -579,16 +705,29 @@ export class LinkPrefetchCollector {
         }
       }
     }
-    if (
-      this.preloadScripts.length < MAX_PRELOAD_SCRIPTS &&
-      relTokens.includes("preload") &&
-      (attrs.get("as") ?? "").trim().toLowerCase() === "script"
-    ) {
-      const resolved = resolveHttpLinkUrl(attrs.get("href"), this.baseUrl);
-      if (resolved && !this.seenPreloads.has(resolved)) {
-        this.seenPreloads.add(resolved);
-        this.preloadScripts.push(resolved);
+    if (relTokens.includes("preload")) {
+      const as = (attrs.get("as") ?? "").trim().toLowerCase();
+      const corsMode = normalizeCrossOrigin(attrs.get("crossorigin"));
+      if (as === "script" && this.preloadScripts.length < MAX_PRELOAD_SCRIPTS) {
+        const resolved = resolveHttpLinkUrl(attrs.get("href"), this.baseUrl);
+        if (resolved && !this.seenPreloads.has(resolved)) {
+          this.seenPreloads.add(resolved);
+          this.preloadScripts.push(resolved);
+          this.onResource?.({ kind: "preload-script", url: resolved, corsMode });
+        }
+      } else if (as === "style" && this.preloadStyles.length < MAX_PREFETCH_STYLESHEETS) {
+        this.addLink(this.preloadStyles, "preload-style", attrs, corsMode);
+      } else if (as === "font" && this.preloadFonts.length < MAX_PRELOAD_SCRIPTS) {
+        this.addLink(this.preloadFonts, "preload-font", attrs, corsMode);
       }
+    }
+    if (relTokens.includes("modulepreload") && this.modulePreloads.length < MAX_PRELOAD_SCRIPTS) {
+      this.addLink(
+        this.modulePreloads,
+        "modulepreload",
+        attrs,
+        normalizeCrossOrigin(attrs.get("crossorigin")),
+      );
     }
     return !(
       this.stylesheets.length >= MAX_PREFETCH_STYLESHEETS &&
@@ -598,13 +737,29 @@ export class LinkPrefetchCollector {
 }
 
 /**
- * Extracts render-blocking stylesheets and `<link rel="preload" as="script">` URLs in document
- * order, skipping comments, quoted attributes, and rawtext/RCDATA/template/noscript blocks.
+ * Extracts render-blocking stylesheets, preloads, modulepreloads and external script URLs in
+ * document order, skipping comments, quoted attributes, and rawtext/RCDATA/template blocks.
  */
-export function scanLinkPrefetches(html: string, baseUrl: string): ScannedLinkPrefetches {
+export function scanLinkPrefetches(
+  html: string,
+  baseUrl: string,
+  documentUrl: string = baseUrl,
+): ScannedLinkPrefetches {
   const collector = new LinkPrefetchCollector(baseUrl);
-  forEachLinkTag(html, (attrs) => collector.visit(attrs));
-  return { stylesheets: collector.stylesheets, preloadScripts: collector.preloadScripts };
+  const scanner = new LinkTagScanner(
+    (attrs, tag) => collector.visit(attrs, tag),
+    undefined,
+    (href) => collector.setBase(documentBaseUrl(documentUrl, href)),
+  );
+  scanner.scan(html);
+  return {
+    stylesheets: collector.stylesheets,
+    preloadScripts: collector.preloadScripts,
+    preloadStyles: collector.preloadStyles,
+    preloadFonts: collector.preloadFonts,
+    modulePreloads: collector.modulePreloads,
+    scripts: collector.scripts,
+  };
 }
 
 function resolveHttpLinkUrl(href: string | undefined, baseUrl: string): string | null {
@@ -723,11 +878,32 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
   const entries = new Map<string, Promise<CachedStylesheet | null>>();
   const entryAborts = new Map<string, AbortController>();
   const liveStreams = new Set<() => void>();
+  const earlyScripts = new Map<
+    string,
+    { promise: Promise<ParentScriptDescriptor>; abort: AbortController }
+  >();
+  const metaCsp: string[] = [];
+  const counts: Record<EarlyResourceKind, number> = { Stylesheet: 0, Font: 0, Module: 0 };
   let cancelled = false;
   let batchBytes = 0;
   let active = 0;
-  let started = 0;
-  const waiters: Array<() => void> = [];
+  type SlotWaiter = { priority: number; wake: () => void };
+  const waiters: SlotWaiter[] = [];
+  const allCsp = (): string[] => [...opts.cspHeaders, ...metaCsp];
+  const styleBlocked = (): boolean => cspMayRestrictStyles(allCsp());
+  const fontBlocked = (): boolean =>
+    allCsp().some((policy) => /\b(?:font-src|default-src)\b/i.test(policy));
+  const scriptGate = () =>
+    buildScriptGateContext(opts.pageUrl, { cspHeaders: opts.cspHeaders, metaCsp });
+  const scriptCspAllows = (url: string, nonce: string | null): boolean => {
+    const gate = scriptGate();
+    const target =
+      gate.upgradeInsecureRequests && url.startsWith("http://") && opts.pageUrl.startsWith("https:")
+        ? "https://" + url.slice(7)
+        : url;
+    const request = { url: target, documentUrl: opts.pageUrl, nonce, runtimeInserted: false };
+    return cspAllowsScript(gate.policies, request).allowed;
+  };
 
   // Own every handed-off stream: enforce a read deadline, keep its buffered head
   // charged against batchBytes until finished/cancelled, and cancel on teardown
@@ -792,30 +968,66 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     );
   };
 
-  const acquireSlot = async (signal: AbortSignal): Promise<boolean> => {
-    if (controller.signal.aborted || signal.aborted) return false;
-    if (active < MAX_PREFETCH_CONCURRENCY) {
-      active++;
-      return true;
+  const takeBestWaiter = (): SlotWaiter | undefined => {
+    let best: SlotWaiter | undefined;
+    let index = -1;
+    for (let i = 0; i < waiters.length; i++) {
+      const waiter = waiters[i];
+      if (!waiter) continue;
+      if (!best || waiter.priority < best.priority) {
+        best = waiter;
+        index = i;
+      }
     }
-    await new Promise<void>((resolve) => {
-      const onAbort = () => resolve();
-      controller.signal.addEventListener("abort", onAbort, { once: true });
-      signal.addEventListener("abort", onAbort, { once: true });
-      waiters.push(() => {
-        controller.signal.removeEventListener("abort", onAbort);
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      });
-    });
-    if (controller.signal.aborted || signal.aborted) return false;
-    active++;
-    return true;
+    if (index < 0) return undefined;
+    return waiters.splice(index, 1)[0];
+  };
+  const grantWaiters = (): void => {
+    while (active < MAX_PREFETCH_CONCURRENCY) {
+      const next = takeBestWaiter();
+      if (!next) return;
+      active++;
+      next.wake();
+    }
   };
   const releaseSlot = (): void => {
     active--;
-    const next = waiters.shift();
-    if (next) next();
+    grantWaiters();
+  };
+  const acquireSlot = async (signal: AbortSignal, priority: number): Promise<boolean> => {
+    if (controller.signal.aborted || signal.aborted) return false;
+    if (active < MAX_PREFETCH_CONCURRENCY && waiters.length === 0) {
+      active++;
+      return true;
+    }
+    const granted = await new Promise<boolean>((resolve) => {
+      const waiter: SlotWaiter = { priority, wake: () => resolve(true) };
+      const clear = (): void => {
+        controller.signal.removeEventListener("abort", onAbort);
+        signal.removeEventListener("abort", onAbort);
+      };
+      const onAbort = (): void => {
+        const index = waiters.indexOf(waiter);
+        if (index >= 0) waiters.splice(index, 1);
+        clear();
+        resolve(false);
+      };
+      const wake = waiter.wake;
+      waiter.wake = () => {
+        clear();
+        wake();
+      };
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
+      waiters.push(waiter);
+      grantWaiters();
+    });
+    if (!granted) return false;
+    if (controller.signal.aborted || signal.aborted) {
+      releaseSlot();
+      return false;
+    }
+    return true;
   };
 
   const cancelEntry = (key: string): void => {
@@ -843,41 +1055,100 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
       });
     }
     entries.clear();
+    for (const entry of earlyScripts.values()) entry.abort.abort();
+    earlyScripts.clear();
     controller.abort();
   };
 
-  const addLink = (link: ScannedStylesheetLink): void => {
+  const keyOf = (kind: EarlyResourceKind, url: string, corsMode: string): string =>
+    kind === "Font" ? `Font\0${url}` : `${kind}\0${url}\0${corsMode}`;
+
+  const addFetch = (
+    kind: EarlyResourceKind,
+    url: string,
+    corsMode: "cors" | "no-cors",
+    script: { nonce?: string | null } = {},
+  ): void => {
     if (cancelled) return;
-    if (cspMayRestrictStyles(opts.cspHeaders)) return;
-    if (started >= MAX_PREFETCH_STYLESHEETS) return;
-    const { url, corsMode } = link;
-    const key = `${url}\0${corsMode}`;
+    const limit = kind === "Module" ? MAX_PRELOAD_SCRIPTS : MAX_PREFETCH_STYLESHEETS;
+    if (counts[kind] >= limit) return;
+    const key = keyOf(kind, url, corsMode);
     if (entries.has(key)) return;
-    if (connectionId && anyInterceptionMatches(connectionId, url, "Stylesheet")) return;
-    started += 1;
+    if (
+      connectionId &&
+      anyInterceptionMatches(connectionId, url, kind === "Module" ? "Script" : kind)
+    ) {
+      return;
+    }
+    counts[kind] += 1;
     const entryAbort = new AbortController();
     entryAborts.set(key, entryAbort);
     const headers: Record<string, string> = {
-      "x-kitesurf-resource-type": "Stylesheet",
-      "x-kitesurf-initiator": "parser",
+      "x-kitesurf-resource-type": kind === "Module" ? "Script" : kind,
+      "x-kitesurf-initiator": kind === "Module" ? "module-graph" : "parser",
       "x-kitesurf-allow-cross-origin": "1",
-      "x-kitesurf-stylesheet-cors": corsMode,
       // Match PageScript's trustedFetch default so cross-origin <link crossorigin> never sends
       // jar cookies and gets accepted under wildcard ACAO.
       "x-kitesurf-credentials": "same-origin",
     };
+    if (kind === "Stylesheet") headers["x-kitesurf-stylesheet-cors"] = corsMode;
+    if (kind === "Module") {
+      headers["x-kitesurf-script-cors"] = "cors";
+      headers["x-kitesurf-page-origin"] = opts.pageOrigin;
+      if (opts.pageOrigin) headers["origin"] = opts.pageOrigin;
+    }
     if (opts.connectionId) headers["x-kitesurf-connection-id"] = opts.connectionId;
     if (opts.mainFrameId) headers["x-kitesurf-frame-id"] = opts.mainFrameId;
     if (opts.cookieKey) headers["x-kitesurf-cookie-key"] = opts.cookieKey;
 
+    const priority = kind === "Stylesheet" ? 0 : kind === "Module" ? 1 : 2;
     const promise = (async (): Promise<CachedStylesheet | null> => {
-      if (!(await acquireSlot(entryAbort.signal))) return null;
+      if (!(await acquireSlot(entryAbort.signal, priority))) return null;
       const onParentAbort = () => entryAbort.abort();
       controller.signal.addEventListener("abort", onParentAbort, { once: true });
       const timer = setTimeout(() => entryAbort.abort(), PREFETCH_TIMEOUT_MS);
       let chargedBatch = 0;
       let kept = false;
       try {
+        if (kind === "Stylesheet" && styleBlocked()) return null;
+        if (kind === "Font" && fontBlocked()) return null;
+        if (kind === "Module") {
+          const decision = await checkScriptBeforeFetch(scriptGate(), {
+            url,
+            nonce: script.nonce ?? null,
+            module: true,
+          });
+          if (!decision.allowed || decision.upgradeTo) return null;
+          const walk = await walkRedirects({
+            url,
+            signal: entryAbort.signal,
+            headers,
+            taintOriginFrom: opts.pageOrigin || undefined,
+            fetchHop: (hopReq) => getOutbound().fetch(hopReq),
+          });
+          if (!walk.ok) return null;
+          const resp = walk.response;
+          if (!resp.ok || cancelled || entryAbort.signal.aborted) {
+            await resp.body?.cancel().catch(() => {});
+            return null;
+          }
+          const got = await readCapped(
+            resp.body ? abortableBody(resp.body, entryAbort.signal) : null,
+            MAX_DOCUMENT_BYTES,
+          );
+          if (got.bytes === null) {
+            await got.rest.cancel().catch(() => {});
+            return null;
+          }
+          if (cancelled || entryAbort.signal.aborted) return null;
+          kept = true;
+          return {
+            status: resp.status,
+            headers: extractStylesheetHeaders(resp),
+            bytes: got.bytes,
+            stream: null,
+          };
+        }
         const resp = await getOutbound().fetch(
           new Request(url, {
             method: "GET",
@@ -886,13 +1157,13 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
             signal: entryAbort.signal,
           }),
         );
+        if (cancelled || entryAbort.signal.aborted) {
+          await resp.body?.cancel().catch(() => {});
+          return null;
+        }
         const respHeaders = extractStylesheetHeaders(resp);
         const readCap = Math.min(MAX_STYLESHEET_BYTES, MAX_PREFETCH_TOTAL_BYTES);
         if (declaredOverCap(resp.headers, readCap) || batchBytes >= MAX_PREFETCH_TOTAL_BYTES) {
-          if (cancelled || entryAbort.signal.aborted) {
-            await resp.body?.cancel().catch(() => {});
-            return null;
-          }
           if (!resp.body) {
             return {
               status: resp.status,
@@ -909,7 +1180,7 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
           };
         }
         const got = await readCappedBudgeted(
-          resp.body,
+          resp.body ? abortableBody(resp.body, entryAbort.signal) : null,
           readCap,
           opts.connectionId,
           MAX_CONNECTION_READ_BYTES,
@@ -920,6 +1191,7 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
           },
         );
         if (got.bytes !== null) {
+          if (cancelled || entryAbort.signal.aborted) return null;
           kept = true;
           return { status: resp.status, headers: respHeaders, bytes: got.bytes, stream: null };
         }
@@ -953,42 +1225,196 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     entries.set(key, promise);
   };
 
+  const addScript = (script: ScannedEarlyScript): void => {
+    if (cancelled) return;
+    if (script.kind === "module") {
+      addFetch("Module", script.url, "cors", { nonce: script.nonce });
+      return;
+    }
+    if (earlyScripts.has(script.url)) return;
+    const d: ParentScriptDescriptor = {
+      src: script.url,
+      kind: "classic",
+      defer: script.defer,
+      async: script.async,
+      body: "",
+      crossOrigin: script.crossOrigin,
+      integrity: script.integrity,
+      nonce: script.nonce,
+    };
+    const abort = new AbortController();
+    const priority = script.async ? 4 : script.defer ? 3 : 0;
+    const promise = (async () => {
+      if (!(await acquireSlot(abort.signal, priority))) return d;
+      try {
+        const gate = scriptGate();
+        const decision = await checkScriptBeforeFetch(gate, {
+          url: script.url,
+          integrity: script.integrity,
+          nonce: script.nonce,
+          module: false,
+        });
+        if (!decision.allowed) {
+          d.blocked = {
+            reason: decision.reason ?? "csp",
+            message: decision.message ?? "blocked by policy",
+          };
+          return d;
+        }
+        if (decision.upgradeTo) d.resolvedSrc = decision.upgradeTo;
+        return (
+          (
+            await prefetchExternalScripts({
+              descriptors: [d],
+              pageUrl: opts.pageUrl,
+              connectionId: opts.connectionId,
+              mainFrameId: opts.mainFrameId,
+              mainLoaderId: opts.mainLoaderId,
+              extraHeaders: opts.extraHeaders,
+              cookieKey: opts.cookieKey,
+              baseUrl: opts.pageUrl,
+              sandboxOutbound: opts.sandboxOutbound,
+              signal: abort.signal,
+              gate,
+              initiator: "parser",
+              networkHoldKey: deferEvents ? opts.networkHoldKey : undefined,
+            })
+          )[0] ?? d
+        );
+      } finally {
+        releaseSlot();
+      }
+    })().catch(() => d);
+    earlyScripts.set(script.url, { promise, abort });
+  };
+
+  const takeScript = (
+    descriptor: ParentScriptDescriptor,
+    baseUrl: string,
+  ): Promise<ParentScriptDescriptor | null> | null => {
+    const resolved = resolveScriptUrl(descriptor.src ?? "", baseUrl);
+    for (const key of [descriptor.resolvedSrc, resolved]) {
+      if (!key) continue;
+      const entry = earlyScripts.get(key);
+      if (!entry) continue;
+      earlyScripts.delete(key);
+      return entry.promise;
+    }
+    return null;
+  };
+
+  const takeModule = (url: string): Promise<Response | null> | null => {
+    const key = keyOf("Module", url, "cors");
+    const pending = entries.get(key);
+    if (!pending) return null;
+    entries.delete(key);
+    return pending.then((cached) => {
+      if (!cached?.bytes) return null;
+      return rpcSafeResponse(
+        new Response(cached.bytes, { status: cached.status, headers: cached.headers }),
+      );
+    });
+  };
+
   const addLinks = (links: readonly ScannedStylesheetLink[]): void => {
-    for (const link of links) addLink(link);
+    for (const link of links) addFetch("Stylesheet", link.url, link.corsMode);
   };
 
   return {
     hasEntries(): boolean {
-      return entries.size > 0;
+      return entries.size > 0 || earlyScripts.size > 0;
     },
     addLinks,
-    finalize(links: readonly ScannedStylesheetLink[], cspHeaders: readonly string[]): boolean {
+    addResource(kind, url, corsMode) {
+      addFetch(kind, url, corsMode);
+    },
+    addScript,
+    addMetaCsp(policy) {
+      if (policy) metaCsp.push(policy);
+    },
+    takeScript,
+    takeModule,
+    finalize(links, cspHeaders, extra = {}) {
       deferEvents = false;
-      if (cspMayRestrictStyles(cspHeaders)) {
-        cancelAll();
-        return false;
-      }
+      for (const policy of extra.metaCsp ?? []) if (policy) metaCsp.push(policy);
+      const combinedCsp = [...opts.cspHeaders, ...cspHeaders, ...metaCsp];
+      const styleBlocked = cspMayRestrictStyles(combinedCsp);
+      const fontBlocked = combinedCsp.some((policy) =>
+        /\b(?:font-src|default-src)\b/i.test(policy),
+      );
       const keep = new Set<string>();
-      for (const link of links) {
-        if (connectionId && anyInterceptionMatches(connectionId, link.url, "Stylesheet")) continue;
-        keep.add(`${link.url}\0${link.corsMode}`);
+      if (!styleBlocked) {
+        for (const link of links) {
+          if (connectionId && anyInterceptionMatches(connectionId, link.url, "Stylesheet"))
+            continue;
+          keep.add(keyOf("Stylesheet", link.url, link.corsMode));
+        }
+      }
+      for (const link of extra.modules ?? []) {
+        if (!scriptCspAllows(link.url, link.nonce ?? null)) continue;
+        if (connectionId && anyInterceptionMatches(connectionId, link.url, "Script")) continue;
+        keep.add(keyOf("Module", link.url, "cors"));
+      }
+      if (!fontBlocked) {
+        for (const link of extra.fonts ?? []) {
+          if (connectionId && anyInterceptionMatches(connectionId, link.url, "Font")) continue;
+          keep.add(keyOf("Font", link.url, link.corsMode));
+        }
       }
       for (const key of [...entries.keys()]) {
         if (!keep.has(key)) cancelEntry(key);
       }
-      for (const link of links) {
-        if (keep.has(`${link.url}\0${link.corsMode}`)) addLink(link);
+      if (!styleBlocked) {
+        for (const link of links) {
+          if (keep.has(keyOf("Stylesheet", link.url, link.corsMode))) {
+            addFetch("Stylesheet", link.url, link.corsMode);
+          }
+        }
+      }
+      for (const link of extra.modules ?? []) {
+        if (keep.has(keyOf("Module", link.url, "cors"))) {
+          addFetch("Module", link.url, "cors", { nonce: link.nonce ?? null });
+        }
+      }
+      if (extra.scripts) {
+        const byUrl = new Map(extra.scripts.map((s) => [s.url, s]));
+        for (const [url, entry] of [...earlyScripts]) {
+          const script = byUrl.get(url);
+          if (!script || !scriptCspAllows(url, script.nonce)) {
+            entry.abort.abort();
+            earlyScripts.delete(url);
+          }
+        }
+        for (const script of extra.scripts) {
+          if (scriptCspAllows(script.url, script.nonce) && !earlyScripts.has(script.url)) {
+            addScript(script);
+          }
+        }
+      }
+      if (!fontBlocked) {
+        for (const link of extra.fonts ?? []) {
+          if (keep.has(keyOf("Font", link.url, link.corsMode))) {
+            addFetch("Font", link.url, link.corsMode);
+          }
+        }
       }
       return entries.size > 0;
     },
     take(req: SessionOutboundRequest): Promise<Response | null> | null {
       if (req.method !== "GET") return null;
-      if (requestHeader(req.headers, "x-kitesurf-resource-type") !== "Stylesheet") return null;
       if (requestHeader(req.headers, "x-kitesurf-initiator") !== "parser") return null;
-      if (requestHeader(req.headers, "x-kitesurf-credentials") !== "same-origin") return null;
-      const rawCors = requestHeader(req.headers, "x-kitesurf-stylesheet-cors");
-      const corsMode = rawCors === "cors" ? "cors" : "no-cors";
-      const key = `${req.url}\0${corsMode}`;
+      const resourceType = requestHeader(req.headers, "x-kitesurf-resource-type");
+      let key: string;
+      if (resourceType === "Stylesheet") {
+        if (requestHeader(req.headers, "x-kitesurf-credentials") !== "same-origin") return null;
+        const rawCors = requestHeader(req.headers, "x-kitesurf-stylesheet-cors");
+        const corsMode = rawCors === "cors" ? "cors" : "no-cors";
+        key = keyOf("Stylesheet", req.url, corsMode);
+      } else if (resourceType === "Font") {
+        key = keyOf("Font", req.url, "no-cors");
+      } else {
+        return null;
+      }
       const pending = entries.get(key);
       if (!pending) return null;
       entries.delete(key);
@@ -1002,6 +1428,33 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     },
     cancel(): void {
       cancelAll();
+    },
+  };
+}
+
+/** Lets the module walker consume a module fetch that started during the document download. */
+export function withPrefetchedModules(
+  inner: SandboxOutboundOverride,
+  take: (url: string) => Promise<Response | null> | null,
+): SandboxOutboundOverride {
+  return {
+    ...inner,
+    parent(props) {
+      const fetcher = inner.parent(props);
+      return new Proxy(fetcher, {
+        get(target, prop) {
+          if (prop === "fetch") {
+            return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+              const req = input instanceof Request ? input : new Request(input, init);
+              const hit = take(req.url);
+              if (hit) return hit.then((resp) => resp ?? target.fetch(req));
+              return target.fetch(req);
+            };
+          }
+          const value = Reflect.get(target, prop);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
     },
   };
 }

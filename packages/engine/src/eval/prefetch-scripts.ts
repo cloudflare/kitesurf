@@ -26,6 +26,35 @@ const PREFETCH_TIMEOUT_MS = 10_000;
 
 const MAX_BLOCKED_MESSAGE_BYTES = 4 * 1024;
 
+/** Cancels the source reader when `signal` aborts so a dropped prefetch releases its body. */
+export function abortableBody(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  return new ReadableStream<Uint8Array>({
+    async pull(c) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          signal.removeEventListener("abort", onAbort);
+          c.close();
+        } else if (value) c.enqueue(value);
+      } catch (err) {
+        c.error(err);
+      }
+    },
+    cancel(reason) {
+      signal.removeEventListener("abort", onAbort);
+      return reader.cancel(reason);
+    },
+  });
+}
+
 function resolveScriptUrl(src: string, baseUrl: string): string | null {
   if (!src) return null;
   try {
@@ -104,6 +133,10 @@ interface PrefetchExternalScriptsOptions {
   // critical path. It cannot change the fetch result: a throw here is swallowed
   // and leaves the descriptor exactly as the fetch left it.
   onFetched?: (d: ParentScriptDescriptor) => void;
+  // A fetch started during the document download, keyed by the resolved url.
+  takePrefetched?: (d: ParentScriptDescriptor) => Promise<ParentScriptDescriptor | null> | null;
+  // Defers this fetch's Network events until the navigation announces the document.
+  networkHoldKey?: string;
 }
 
 /** Prefetches classic scripts; per-script failures are stored on each descriptor. */
@@ -121,6 +154,8 @@ export async function prefetchExternalScripts({
   gate = null,
   initiator = "script",
   onFetched,
+  takePrefetched,
+  networkHoldKey,
 }: PrefetchExternalScriptsOptions): Promise<ParentScriptDescriptor[]> {
   const resolveBase = baseUrl || pageUrl;
 
@@ -135,6 +170,7 @@ export async function prefetchExternalScripts({
     extraHeaders,
     connectionId,
     cookieKey,
+    ...(networkHoldKey === undefined ? {} : { networkHoldKey }),
   });
 
   for (const d of out) {
@@ -147,6 +183,23 @@ export async function prefetchExternalScripts({
       continue;
     }
     d.resolvedSrc = resolved;
+    const early = takePrefetched?.(d) ?? null;
+    if (early) {
+      const prefetched = await early;
+      if (prefetched) {
+        if (prefetched.resolvedSrc) d.resolvedSrc = prefetched.resolvedSrc;
+        if (prefetched.prefetchedSource !== undefined)
+          d.prefetchedSource = prefetched.prefetchedSource;
+        if (prefetched.prefetchError !== undefined) d.prefetchError = prefetched.prefetchError;
+        if (prefetched.blocked !== undefined) d.blocked = prefetched.blocked;
+        if (onFetched && typeof d.prefetchedSource === "string") {
+          try {
+            onFetched(d);
+          } catch {}
+        }
+        continue;
+      }
+    }
     let target: URL;
     try {
       target = new URL(resolved);
@@ -226,6 +279,10 @@ export async function prefetchExternalScripts({
             return;
           }
           const res = walk.response;
+          if (ctrl.signal.aborted) {
+            await res.body?.cancel().catch(() => {});
+            return;
+          }
           const blockedReason = res.headers.get("x-kitesurf-blocked");
           if (res.status === 403 && blockedReason) {
             const text = await readCappedText(res, MAX_BLOCKED_MESSAGE_BYTES, connectionId);
@@ -239,12 +296,16 @@ export async function prefetchExternalScripts({
           }
           // Capped per body, not charged to the shared read budget: a budget refusal would
           // drop a script the page needs. Concurrent reads are bounded only per body.
-          const capped = await readCapped(res.body, MAX_DOCUMENT_BYTES);
+          const capped = await readCapped(
+            res.body ? abortableBody(res.body, ctrl.signal) : null,
+            MAX_DOCUMENT_BYTES,
+          );
           if (capped.bytes === null) {
             await capped.rest.cancel().catch(() => {});
             d.prefetchError = "<script src> body " + capped.failure + " for " + resolved;
             return;
           }
+          if (ctrl.signal.aborted) return;
           const bytes = capped.bytes;
           const opaque = responseIsOpaque(res.headers.get(KITESURF_CORS_VERDICT_HEADER));
           const verdict = await checkScriptResponse(
