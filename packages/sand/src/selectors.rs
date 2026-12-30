@@ -476,7 +476,7 @@ pub(crate) fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
     mask[1] |= 1u64 << ((hash >> 6) & 63);
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum NamespaceMatch {
     Any,
     Unprefixed,
@@ -1031,6 +1031,64 @@ fn visit_selector_ops_inner<'a>(
                 visit_selector_ops_inner(&selector.ops, &mut *visit, seen);
             }
         }
+    }
+}
+
+/// Hashes a selector by its compiled form, stable across sheet parses.
+pub(crate) fn hash_selector(selector: &CompiledSelector, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    selector.ops.len().hash(hasher);
+    hash_selector_ops(&selector.ops, hasher);
+    selector.doc_bloom_mask.hash(hasher);
+    selector.flags.0.hash(hasher);
+    selector.specificity.0.hash(hasher);
+    selector.required_states.0.hash(hasher);
+    selector.pseudo_element.hash(hasher);
+    selector.slotted.hash(hasher);
+}
+
+fn hash_selector_ops(ops: &[SelectorOp], hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for op in ops {
+        std::mem::discriminant(op).hash(hasher);
+        match op {
+            SelectorOp::Tag { name, ns } => {
+                name.as_str().hash(hasher);
+                ns.hash(hasher);
+            }
+            SelectorOp::Id(text) | SelectorOp::Class(text) | SelectorOp::Part(text) => {
+                text.hash(hasher)
+            }
+            SelectorOp::Attr(attr) => {
+                attr.name.as_str().hash(hasher);
+                std::mem::discriminant(&attr.op).hash(hasher);
+                attr.value.hash(hasher);
+                attr.case_insensitive.hash(hasher);
+            }
+            SelectorOp::Pseudo(pseudo) => hash_pseudo_class(pseudo, hasher),
+            _ => {}
+        }
+        if let Some(list) = nested_selector_list(op) {
+            for selector in list {
+                hash_selector_ops(&selector.ops, hasher);
+            }
+        }
+    }
+}
+
+fn hash_pseudo_class(pseudo: &PseudoClass, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    std::mem::discriminant(pseudo).hash(hasher);
+    match pseudo {
+        PseudoClass::State(state) => state.0.hash(hasher),
+        PseudoClass::Lang(tag) => tag.as_str().hash(hasher),
+        PseudoClass::Dir(direction) => direction.hash(hasher),
+        PseudoClass::Nth(nth) => {
+            std::mem::discriminant(&nth.kind).hash(hasher);
+            nth.anb.a.hash(hasher);
+            nth.anb.b.hash(hasher);
+        }
+        _ => {}
     }
 }
 

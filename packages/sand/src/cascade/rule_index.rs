@@ -1034,6 +1034,12 @@ impl RuleIndex {
     pub fn rule_fingerprints(&self, from: usize, to: usize) -> Vec<u64> {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
+        let names = CustomNames {
+            eager: &self.custom_names,
+            lazy: &[],
+            eager_arena: &self.decl_arena,
+            lazy_arena: "",
+        };
         let mut out = Vec::new();
         for index in from..to {
             let Some(rule) = self.rules.get(index) else {
@@ -1043,21 +1049,34 @@ impl RuleIndex {
                 continue;
             };
             let mut hasher = DefaultHasher::new();
-            format!("{:?}", rule.selector).hash(&mut hasher);
-            format!(
-                "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-                meta.specificity,
-                meta.layer,
-                meta.decl_start,
-                meta.decl_len,
-                meta.raw_decl_start,
-                meta.raw_decl_len,
-                meta.scope_id,
-                meta.container_query_id,
-                meta.flags,
-                meta.origin as u8
-            )
-            .hash(&mut hasher);
+            crate::selectors::hash_selector(&rule.selector, &mut hasher);
+            meta.specificity.0.hash(&mut hasher);
+            meta.flags.hash(&mut hasher);
+            meta.origin.hash(&mut hasher);
+            meta.decl_len.hash(&mut hasher);
+            (meta.layer != NO_LAYER).hash(&mut hasher);
+            (meta.scope_id != RuleMeta::NONE).hash(&mut hasher);
+            (meta.container_query_id != RuleMeta::NONE).hash(&mut hasher);
+            let start = meta.decl_start as usize;
+            let end = start.saturating_add(meta.decl_len as usize);
+            for decl in self.decls.get(start..end).unwrap_or(&[]) {
+                decl.property.hash(&mut hasher);
+                decl.important.hash(&mut hasher);
+                format!("{:?}", decl.compiled).hash(&mut hasher);
+                if let Some(value) = decl.value.get(&self.decl_arena) {
+                    value.hash(&mut hasher);
+                }
+                if decl.property == PropertyId::Custom {
+                    names.get(decl.custom_id).hash(&mut hasher);
+                }
+            }
+            if let Some((_, start, end)) = meta.raw_decl() {
+                let text = self
+                    .lazy_decl_arena
+                    .get(start as usize..end as usize)
+                    .unwrap_or("");
+                text.hash(&mut hasher);
+            }
             out.push(hasher.finish());
         }
         out

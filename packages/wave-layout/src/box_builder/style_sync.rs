@@ -93,9 +93,7 @@ fn computed_style_id(
     let style = {
         let styles = doc.styles();
         match doc.element(node) {
-            Some(el) => {
-                markers::element_box_style(doc, node, el, &styles.pool, sand_style, fonts)
-            }
+            Some(el) => markers::element_box_style(doc, node, el, &styles.pool, sand_style, fonts),
             None => crate::sand_style::box_style(&styles.pool, sand_style, fonts),
         }
     };
@@ -296,6 +294,7 @@ fn sync_dirty_styles_inner(
                 if sid.is_some_and(|sid| was_multicol != tree.style_by_id(sid).is_multicol()) {
                     return None;
                 }
+                updates.extend(sid.map(|sid| (id, sid)));
             }
         } else if (ancestor_dirty
             && (ancestor_restyled || !anonymous_takes_parent_style(tree, id, kind)))

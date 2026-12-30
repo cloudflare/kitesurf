@@ -467,6 +467,7 @@ impl SandStyles {
         }
         let env = resolve_env(&dom, &SandFontMetrics);
         let limits = StyleLimits::default();
+        self.last_report.clear();
         let mut report = Vec::new();
         let prev_len = self.styles.node_styles.len();
         let reused: Vec<SandNodeId> = self

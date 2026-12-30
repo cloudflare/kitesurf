@@ -82,8 +82,10 @@ fn fix_meta(meta: &mut RuleMeta, shift: &Lengths) {
 }
 
 fn fix_decl(decl: &mut IndexedDecl, shift: &Lengths) {
-    decl.value.start -= shift[DECL_TEXT];
-    if decl.property == PropertyId::Custom {
+    if decl.value.start >= shift[DECL_TEXT] {
+        decl.value.start -= shift[DECL_TEXT];
+    }
+    if decl.property == PropertyId::Custom && decl.custom_id >= shift[CUSTOM_NAMES] {
         decl.custom_id -= shift[CUSTOM_NAMES];
     }
 }

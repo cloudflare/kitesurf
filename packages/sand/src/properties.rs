@@ -693,7 +693,7 @@ properties! {
 use self::PropertyId::*;
 
 /// CSS-wide keywords accepted by every property.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CssWideKeyword {
     Initial,
     Inherit,
