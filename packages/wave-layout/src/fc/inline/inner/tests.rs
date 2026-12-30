@@ -17,7 +17,7 @@ use crate::style_extract::{
 use smallvec::SmallVec;
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::TextContext;
-fn root(tree: &mut BoxTree, style: BoxStyle) -> BoxId {
+pub(super) fn root(tree: &mut BoxTree, style: BoxStyle) -> BoxId {
     let id = tree.alloc_box_with_style(BoxKind::Block, None, style);
     tree.set_root(id);
     id
@@ -35,7 +35,7 @@ fn aligned_text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle)
         },
     );
 }
-fn text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle) {
+pub(super) fn text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle) {
     let sid = tree.push_style(style);
     let id = tree.alloc_synthetic_text(value.into(), sid);
     tree.append_child(parent, id);
@@ -49,7 +49,7 @@ fn run(
     let mut tx = TextContext::new();
     run_with_text(tree, root, width, ex, &mut tx)
 }
-fn run_with_text(
+pub(super) fn run_with_text(
     tree: &BoxTree,
     root: BoxId,
     width: f32,
@@ -70,7 +70,7 @@ fn run_with_text(
     };
     (frags, id)
 }
-fn lines(tree: &FragmentTree, root: FragmentId) -> &[LineBox] {
+pub(super) fn lines(tree: &FragmentTree, root: FragmentId) -> &[LineBox] {
     tree.get(root).map_or(&[], |f| tree.lines_for(f))
 }
 #[test]
@@ -429,7 +429,7 @@ fn nowrap_line_keeps_runs_past_u16_max() {
         "{last:?}"
     );
 }
-fn real_font_bytes(name: &str) -> Vec<u8> {
+pub(super) fn real_font_bytes(name: &str) -> Vec<u8> {
     let path = format!(
         "{}/../engine/public/fonts/{name}",
         env!("CARGO_MANIFEST_DIR")

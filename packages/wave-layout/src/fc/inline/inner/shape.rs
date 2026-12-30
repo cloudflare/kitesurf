@@ -22,7 +22,9 @@ use super::{
 };
 use super::bidi::{clip_bidi_runs, push_bidi_marker_parts, resolve_paragraph_bidi};
 use super::collect::relative_inline_offset;
-use super::fonts::{choose_font, parent_metrics, rounded_metrics, style_font_box, style_metrics};
+use super::fonts::{
+    choose_font, parent_metrics, resolve_style_font, rounded_metrics, style_font_box, style_metrics,
+};
 use super::geometry::{axis_spec, margins, padding, phys_extent, phys};
 use super::measure::Clusters;
 use super::root_sizing::transfer_ratio_bounds;
@@ -1342,6 +1344,29 @@ fn shape_piece(input: &mut ShapeInput<'_, '_>, start: usize, end: usize, tab: Op
     let Some(slice) = source.get(start..end) else {
         return;
     };
+    // A face that covers the whole piece draws the merged run the cluster loop would build,
+    // so resolve no face per cluster.
+    if !slice.is_ascii() {
+        let word_start = previous_is_word_boundary(input, start);
+        let transformed = transform_text_for_style(slice, input.style, word_start);
+        let text = transformed
+            .as_ref()
+            .map_or(slice, |(value, _)| value.as_str());
+        let resolved = resolve_style_font(input.fonts, input.style, None)
+            .filter(|resolved| input.fonts.covers_text(resolved.id, text));
+        if let Some(resolved) = resolved {
+            shape_piece_with_font(
+                input,
+                start,
+                end,
+                None,
+                Some(resolved.id),
+                resolved.weight,
+                word_start,
+            );
+            return;
+        }
+    }
     let boundaries = grapheme_boundaries(slice);
     let mut run: Option<(usize, usize, Option<FontId>, f32)> = None;
     for window in boundaries.windows(2) {
@@ -1993,3 +2018,5 @@ pub(super) fn atomic_dimensions(
         grows: false,
     }
 }
+#[cfg(test)]
+mod tests;
