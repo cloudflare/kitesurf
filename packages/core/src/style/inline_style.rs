@@ -6,23 +6,13 @@
 //! the page keeps no copy and a write parses one value.
 
 use style::context::QuirksMode;
-use style::font_face::DescriptorId;
 use style::properties::declaration_block::{parse_style_attribute, Importance};
 use style::properties::{LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId};
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use wasm_bindgen::prelude::*;
 
-use super::cssom::{
-    cssom_property_name, guarded, parser_context, property_allowed_in_rule, with_property,
-    without_property,
-};
+use super::cssom::{cssom_property_name, guarded, parser_context, with_property, without_property};
 use crate::DomHandle;
-
-/// The kinds of rule that know a name, as bits. An element's style takes what a style rule does.
-/// The shim has the same constants.
-const IN_STYLE_RULE: u32 = 1;
-const IN_PAGE_RULE: u32 = 2;
-const IN_FONT_FACE_RULE: u32 = 4;
 
 fn property_id(name: &str, url_data: &UrlExtraData) -> Option<PropertyId> {
     PropertyId::parse(name, &parser_context(url_data, CssRuleType::Style)).ok()
@@ -151,24 +141,7 @@ impl DomHandle {
     /// and the shim asks once for each name.
     #[wasm_bindgen(js_name = "styleNameKinds")]
     pub fn style_name_kinds(&self, name: &str) -> u32 {
-        let mut kinds = 0;
-        if let Ok(id) = PropertyId::parse_enabled_for_all_content(name) {
-            let is_in = |rule: CssRuleType| {
-                id.allowed_in_rule(rule.into()) && property_allowed_in_rule(rule, &id)
-            };
-            for (rule, bit) in [
-                (CssRuleType::Style, IN_STYLE_RULE),
-                (CssRuleType::Page, IN_PAGE_RULE),
-            ] {
-                if is_in(rule) {
-                    kinds |= bit;
-                }
-            }
-        }
-        if DescriptorId::from_ident(name).is_ok() {
-            kinds |= IN_FONT_FACE_RULE;
-        }
-        kinds
+        crate::sand_style::declarations::style_name_kinds(name)
     }
 
     #[wasm_bindgen(js_name = "inlineStyleText")]

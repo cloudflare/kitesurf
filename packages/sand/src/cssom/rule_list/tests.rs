@@ -44,5 +44,63 @@ fn drops_invalid_selectors_and_keeps_nesting() {
     assert_eq!(nested.len(), 1);
     let inner = nested.get(0).unwrap().nested().unwrap();
     assert_eq!(inner.len(), 1);
-    assert_eq!(inner.get(0).unwrap().css_text(), ".b { color: red; }");
+    assert_eq!(inner.get(0).unwrap().css_text(), "& .b { color: red; }");
+}
+
+#[test]
+fn rule_texts_match_chrome() {
+    for (css, expected) in [
+        (
+            "@media print{.a{color:red}}",
+            "@media print {\n  .a { color: red; }\n}",
+        ),
+        (
+            "@supports(display:grid){.a{color:red}}",
+            "@supports (display:grid) {\n  .a { color: red; }\n}",
+        ),
+        (
+            "@layer base{.a{color:red}}",
+            "@layer base {\n  .a { color: red; }\n}",
+        ),
+        (
+            "@container (min-width: 10px) { .a { color: red } }",
+            "@container (min-width: 10px) {\n  .a { color: red; }\n}",
+        ),
+        (
+            "@keyframes k { from { opacity: 0 } to { opacity: 1 } }",
+            "@keyframes k { \n  0% { opacity: 0; }\n  100% { opacity: 1; }\n}",
+        ),
+        (
+            "@font-face { font-family: X; font-weight: 700 }",
+            "@font-face { font-family: X; font-weight: 700; }",
+        ),
+        (
+            "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 1px; }",
+            "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 1px; }",
+        ),
+        (
+            "@counter-style a { system: numeric; symbols: x y; }",
+            "@counter-style a { system: numeric; symbols: x y; }",
+        ),
+        (
+            "@page :first { margin: 1cm; }",
+            "@page :first { margin: 1cm; }",
+        ),
+        (
+            ".a { color: red; & .b { color: blue } }",
+            ".a {\n  color: red;\n  & .b { color: blue; }\n}",
+        ),
+        (
+            ".a { color: red; .b { color: blue } }",
+            ".a {\n  color: red;\n  & .b { color: blue; }\n}",
+        ),
+        (
+            ".a{color:red;> .b{color:blue}}",
+            ".a {\n  color: red;\n  & > .b { color: blue; }\n}",
+        ),
+    ] {
+        let list = parse(css);
+        assert_eq!(list.len(), 1, "{css}");
+        assert_eq!(list.get(0).unwrap().css_text(), expected, "{css}");
+    }
 }

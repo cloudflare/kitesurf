@@ -123,44 +123,43 @@ fn counter_style_rules_match_stylo() {
 }
 
 #[test]
-fn page_selectors_match_stylo() {
-    for prelude in [
-        "",
-        "  A , b:FIRST ",
-        ":left",
-        "name1\\{\\}name2, Foo:first:LEFT",
-        "a:first:left",
-        "--dashed",
-        "bogus:visited",
-        "a,",
-        ",",
-        "a,,b",
-        "a :first",
+fn page_selectors_are_canonical() {
+    for (prelude, expected) in [
+        ("", Some("")),
+        ("  A , b:FIRST ", Some("A, b:first")),
+        (":left", Some(":left")),
+        (
+            "name1\\{\\}name2, Foo:first:LEFT",
+            Some("name1\\{\\}name2, Foo:first:left"),
+        ),
+        ("a:first:left", Some("a:first:left")),
     ] {
         assert_eq!(
-            ks_canonicalize_page_selectors(prelude),
-            crate::style::cssom::ks_canonicalize_page_selectors(prelude),
+            ks_canonicalize_page_selectors(prelude).as_deref(),
+            expected,
             "{prelude}"
         );
     }
-    assert_eq!(ks_canonicalize_page_selectors("--dashed"), None);
+    for bad in ["--dashed", "bogus:visited", "a,", ",", "a,,b", "a :first"] {
+        assert_eq!(ks_canonicalize_page_selectors(bad), None, "{bad}");
+    }
 }
 
 #[test]
-fn inline_property_values_match_stylo() {
-    for (css, property) in [
-        ("color: red; margin: 1px 2px", "color"),
-        ("color: red; margin: 1px 2px", "margin"),
-        ("color: rgb(1 2 3)", "color"),
-        ("margin: 1px", "padding"),
-        ("COLOR: red", "color"),
-        ("--x: 1", "--x"),
-        ("width: 10px", "width"),
-        ("width: not-a-width", "width"),
+fn inline_property_values_are_canonical() {
+    for (css, property, expected) in [
+        ("color: red; margin: 1px 2px", "color", "red"),
+        ("color: red; margin: 1px 2px", "margin", "1px 2px"),
+        ("color: rgb(1 2 3)", "color", "rgb(1, 2, 3)"),
+        ("margin: 1px", "padding", ""),
+        ("COLOR: red", "color", "red"),
+        ("--x: 1", "--x", "1"),
+        ("width: 10px", "width", "10px"),
+        ("width: not-a-width", "width", ""),
     ] {
         assert_eq!(
             ks_get_property_value(css, property),
-            crate::style::cssom::ks_get_property_value(css, property),
+            expected,
             "{css} {property}"
         );
     }

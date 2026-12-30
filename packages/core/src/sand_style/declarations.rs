@@ -41,10 +41,9 @@ pub fn page_property_allowed(id: PropertyId) -> bool {
 
 /// Whether a property name is known in a rule kind, twin of `property_allowed_in_rule`.
 pub fn property_allowed_in_rule(rule: RuleKind, name: &str) -> bool {
-    if rule != RuleKind::Page {
-        return true;
-    }
-    lookup_property(name).is_none_or(page_property_allowed)
+    rule != RuleKind::Page
+        || !name.trim_ascii().eq_ignore_ascii_case("transform")
+        || lookup_property(name).is_none_or(page_property_allowed)
 }
 
 /// A declaration block of a rule, with what that rule does not allow dropped.
@@ -85,11 +84,16 @@ pub fn without_property(block: &DeclarationBlock, name: &str) -> Option<Declarat
 /// Which style objects know `name`: a style rule, a page rule or a `@font-face` descriptor.
 pub fn style_name_kinds(name: &str) -> u32 {
     let mut kinds = 0;
-    if lookup_property(name).is_some() || lookup_shorthand(name).is_some() {
+    let exact = name.trim_ascii() == name;
+    if exact && (lookup_property(name).is_some() || lookup_shorthand(name).is_some()) {
         kinds |= IN_STYLE_RULE;
-        if lookup_property(name).is_none_or(page_property_allowed) {
+        if property_allowed_in_rule(RuleKind::Page, name) {
             kinds |= IN_PAGE_RULE;
         }
+    }
+    if exact && (name.eq_ignore_ascii_case("size") || name.eq_ignore_ascii_case("page-orientation"))
+    {
+        kinds |= IN_PAGE_RULE;
     }
     if font_face::descriptor_name(name).is_some() {
         kinds |= IN_FONT_FACE_RULE;
@@ -255,7 +259,10 @@ impl DeclarationStore {
 
     /// Remove one declaration and return the value it had, or nothing when it was absent.
     pub fn remove_property(&mut self, name: &str) -> String {
-        let old = self.get_property_value(name);
+        let old = match lookup_shorthand(name) {
+            Some(_) => String::new(),
+            None => self.get_property_value(name),
+        };
         let removed = match &mut self.backing {
             Backing::Properties(block) => block.remove(name),
             Backing::FontFace(block) => block.remove(name),
