@@ -4,6 +4,7 @@
 
 //! Stylo computed-value extraction for paint: backgrounds, effects, borders, text.
 
+use sand::computed::{DisplayMode, StyleId, StylePool};
 use style::color::AbsoluteColor;
 use style::properties::style_structs::{Background, Border};
 use style::properties::ComputedValues;
@@ -146,23 +147,29 @@ pub fn extract_column_rule(cv: &ComputedValues) -> Option<(f32, Rgba8)> {
 /// The element whose computed style `node` takes: itself, or a text node's flat-tree parent.
 /// Slotted text inherits from its slot, not from the light-tree parent it is written in.
 pub fn resolve_element_node(doc: &Document, node: NodeId) -> Option<NodeId> {
-    nearest_styled_element(doc, node, |_| true)
+    nearest_styled_element(doc, node, |_, _| true)
 }
 
 /// The nearest element around `node` that has a box, for values that are not inherited. A slot
 /// is `display: contents`, so the text in it sits directly in the box around the slot.
 pub fn resolve_box_element(doc: &Document, node: NodeId) -> Option<NodeId> {
-    nearest_styled_element(doc, node, |cv| !cv.get_box().display.is_contents())
+    nearest_styled_element(doc, node, |pool, style| {
+        pool.get(style).display != DisplayMode::Contents
+    })
 }
 
 fn nearest_styled_element(
     doc: &Document,
     node: NodeId,
-    accept: impl Fn(&ComputedValues) -> bool,
+    accept: impl Fn(&StylePool, StyleId) -> bool,
 ) -> Option<NodeId> {
+    let styles = doc.styles();
     let mut current = Some(node);
     while let Some(id) = current {
-        if doc.with_computed_style(id, &accept) == Some(true) {
+        if doc
+            .style_id(id)
+            .is_some_and(|style| accept(&styles.pool, style))
+        {
             return Some(id);
         }
         current = flat_parent(doc, id);
