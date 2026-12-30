@@ -563,7 +563,7 @@ fn upgrade_custom_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, root: Node
     }
 }
 
-pub(super) fn mark_subtree_scripts_started(root: NodeId) {
+pub(crate) fn mark_subtree_scripts_started(root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let (is_script, template_contents, shadow_root, children) = with_state(|s| {
@@ -741,6 +741,17 @@ fn collect_shadow_roots_from_node(doc: &Document, node: NodeId, out: &mut Vec<No
     }
 }
 
+enum SerWork {
+    Node(NodeId),
+    Close(NodeId),
+    Shadow(NodeId, ShadowMeta),
+    Raw(&'static str),
+}
+fn push_child_nodes(doc: &Document, container: NodeId, stack: &mut Vec<SerWork>) {
+    for child in doc.children(container).into_iter().rev() {
+        stack.push(SerWork::Node(child));
+    }
+}
 fn serialize_get_html(
     doc: &Document,
     target: NodeId,
@@ -750,46 +761,54 @@ fn serialize_get_html(
     if doc.links(target).is_none() {
         return out;
     }
+    let mut stack = Vec::new();
     if doc.element(target).is_some() {
-        write_serialized_children(doc, target, roots, &mut out);
+        push_serialized_children(doc, target, roots, &mut stack);
     } else {
-        write_child_nodes(doc, target, roots, &mut out);
+        push_child_nodes(doc, target, &mut stack);
+    }
+    while let Some(work) = stack.pop() {
+        match work {
+            SerWork::Raw(text) => out.push_str(text),
+            SerWork::Close(node) => {
+                if let Some(el) = doc.element(node) {
+                    out.push_str("</");
+                    write_element_close_name(doc, el, doc.is_xml(), &mut out);
+                    out.push('>');
+                }
+            }
+            SerWork::Shadow(root, meta) => {
+                write_shadow_root_template(doc, root, meta, &mut out);
+                stack.push(SerWork::Raw("</template>"));
+                push_child_nodes(doc, root, &mut stack);
+            }
+            SerWork::Node(node) => write_serialized_node(doc, node, roots, &mut out, &mut stack),
+        }
     }
     out
 }
 
-fn write_serialized_children(
+fn push_serialized_children(
     doc: &Document,
     node: NodeId,
     roots: &FxHashMap<NodeId, ShadowMeta>,
-    out: &mut String,
+    stack: &mut Vec<SerWork>,
 ) {
     let Some(el) = doc.element(node) else {
-        write_child_nodes(doc, node, roots, out);
+        push_child_nodes(doc, node, stack);
         return;
     };
-    if let Some(root) = doc.attached_shadow_root_id(node)
-        && let Some(meta) = roots.get(&root)
-    {
-        write_shadow_root_template(doc, root, *meta, roots, out);
-    }
     let name: &str = doc.tag_name(el).as_ref();
     let child_parent = if el.ns().is_html() && name == "template" {
         el.template_contents().unwrap_or(node)
     } else {
         node
     };
-    write_child_nodes(doc, child_parent, roots, out);
-}
-
-fn write_child_nodes(
-    doc: &Document,
-    container: NodeId,
-    roots: &FxHashMap<NodeId, ShadowMeta>,
-    out: &mut String,
-) {
-    for child in doc.children(container) {
-        write_serialized_node(doc, child, roots, out);
+    push_child_nodes(doc, child_parent, stack);
+    if let Some(root) = doc.attached_shadow_root_id(node)
+        && let Some(meta) = roots.get(&root)
+    {
+        stack.push(SerWork::Shadow(root, *meta));
     }
 }
 
@@ -798,12 +817,13 @@ fn write_serialized_node(
     node: NodeId,
     roots: &FxHashMap<NodeId, ShadowMeta>,
     out: &mut String,
+    stack: &mut Vec<SerWork>,
 ) {
     let Some(kind) = doc.links(node).map(|links| links.kind) else {
         return;
     };
     match kind {
-        NodeKind::Element => write_serialized_element(doc, node, roots, out),
+        NodeKind::Element => write_serialized_element(doc, node, roots, out, stack),
         NodeKind::Text => {
             let text = doc.text(node).unwrap_or("");
             if text_parent_is_raw(doc, node) {
@@ -829,7 +849,7 @@ fn write_serialized_node(
             }
         }
         NodeKind::Document | NodeKind::ShadowRoot => {
-            write_child_nodes(doc, node, roots, out);
+            push_child_nodes(doc, node, stack);
         }
         NodeKind::DocumentType => {
             if doc.is_xml()
@@ -862,6 +882,7 @@ fn write_serialized_element(
     node: NodeId,
     roots: &FxHashMap<NodeId, ShadowMeta>,
     out: &mut String,
+    stack: &mut Vec<SerWork>,
 ) {
     let Some(el) = doc.element(node) else {
         return;
@@ -891,10 +912,8 @@ fn write_serialized_element(
     if is_void_element(doc, el) {
         return;
     }
-    write_serialized_children(doc, node, roots, out);
-    out.push_str("</");
-    write_element_close_name(doc, el, doc.is_xml(), out);
-    out.push('>');
+    stack.push(SerWork::Close(node));
+    push_serialized_children(doc, node, roots, stack);
 }
 
 fn write_qualified_element_name(
@@ -926,13 +945,7 @@ fn write_element_close_name(
     }
 }
 
-fn write_shadow_root_template(
-    doc: &Document,
-    root: NodeId,
-    meta: ShadowMeta,
-    roots: &FxHashMap<NodeId, ShadowMeta>,
-    out: &mut String,
-) {
+fn write_shadow_root_template(doc: &Document, root: NodeId, meta: ShadowMeta, out: &mut String) {
     let mode = doc
         .shadow_root_data(root)
         .map(|data| data.mode)
@@ -957,8 +970,6 @@ fn write_shadow_root_template(
         out.push_str(" shadowrootclonable=\"\"");
     }
     out.push('>');
-    write_child_nodes(doc, root, roots, out);
-    out.push_str("</template>");
 }
 
 fn canonical_attr_prefix(ns: NamespaceId) -> Option<&'static str> {

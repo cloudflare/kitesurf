@@ -177,7 +177,7 @@ pub(super) fn remove_all_children(
 
 /// Inserts `child` into `parent` before `reference` (or at the end), handling fragments and
 /// notifying observers.
-pub(super) fn dom_insert_before(
+pub(crate) fn dom_insert_before(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     parent: NodeId,

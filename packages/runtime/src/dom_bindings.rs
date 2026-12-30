@@ -43,6 +43,12 @@ mod named_props;
 mod node;
 mod select;
 mod xpath;
+#[cfg(test)]
+mod tests;
+pub(crate) use animations::reset_animations;
+pub(crate) use document_fragments::mark_subtree_scripts_started;
+pub(crate) use mutation::dom_insert_before;
+pub(crate) use node::pre_insert_validity;
 
 pub use event_target::dispatch_event_on;
 pub use install::install;

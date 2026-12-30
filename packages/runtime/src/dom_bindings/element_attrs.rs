@@ -19,7 +19,7 @@ use super::collections::bump_dom_epoch;
 use super::event_target::sync_shadowed_handler_attr;
 use super::helpers::{
     arg, arg_str, bool_of, ext_notify_attribute, global_proto, make_plain_object_with_proto,
-    opt_str, str_of, str_value, this_node,
+    opt_str, str_of, str_value, this_node, throw_dom_exception,
 };
 use super::named_props::sync_named_after_attr;
 
@@ -149,6 +149,15 @@ pub(super) fn element_set_attribute(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = arg(args, 0);
+    let raw = with_js_str(vm, value, |s| s.to_owned());
+    if !super::document_impl::is_valid_attribute_local_name(&raw) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The attribute name is not valid.",
+        ));
+    }
     let local = resolve_local_name(vm, node, value);
     let attr_name = local.to_string();
     let text = str_of(vm, host, arg(args, 1));

@@ -92,7 +92,18 @@ pub(super) fn range_live_normalize_merge(
     }
 }
 
-pub(super) fn normalize_subtree_ranges(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+pub(super) fn normalize_subtree_ranges(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, root: NodeId) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        normalize_node_children(vm, host, node, &mut stack);
+    }
+}
+fn normalize_node_children(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    stack: &mut Vec<NodeId>,
+) {
     let children = with_state(|s| s.page.child_nodes(node));
     let mut prev_text: Option<NodeId> = None;
     for child in children {
@@ -110,8 +121,12 @@ pub(super) fn normalize_subtree_ranges(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
                 continue;
             }
             if let Some(prev) = prev_text {
-                let prev_len =
-                    with_state(|s| s.page.data(prev).map(|d| d.chars().count()).unwrap_or(0));
+                let prev_len = with_state(|s| {
+                    s.page
+                        .data(prev)
+                        .map(|d| d.encode_utf16().count())
+                        .unwrap_or(0)
+                });
                 let prev_old = with_state(|s| s.page.data(prev).map(str::to_owned));
                 let combined = with_state(|s| {
                     let mut out = s.page.data(prev).unwrap_or("").to_owned();
@@ -135,7 +150,7 @@ pub(super) fn normalize_subtree_ranges(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
                 prev_text = Some(child);
             }
         } else {
-            normalize_subtree_ranges(vm, host, child);
+            stack.push(child);
             prev_text = None;
         }
     }

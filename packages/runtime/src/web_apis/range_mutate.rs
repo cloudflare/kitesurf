@@ -4,8 +4,6 @@
 
 //! `Range` insertion, surrounding, contextual fragments, comparison and geometry.
 
-use markup5ever::LocalName;
-use wave_dom::element::NamespaceId;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
@@ -16,13 +14,12 @@ use crate::state::{
 };
 use crate::traits::{WaveGeometry, WaveNode};
 
-use super::helpers::{
-    arg, arg_string, bool_val, node_child_index, this_obj, value_to_number, wrap_node_value,
-};
+use super::helpers::{arg, bool_val, node_child_index, this_obj, value_to_number, wrap_node_value};
 use super::range::{
-    RangeNode, light_parent_node, range_arg_offset, range_bounds, range_common_ancestor_light,
-    range_compare_points, range_node_index, range_node_length, range_node_parent, range_node_type,
-    range_nodes_same_root, unwrap_range_node, webidl_unsigned_short,
+    RangeNode, light_is_inclusive_ancestor, light_parent_node, range_arg_offset, range_bounds,
+    range_common_ancestor_light, range_compare_points, range_node_index, range_node_length,
+    range_node_parent, range_node_type, range_nodes_same_root, unwrap_range_node,
+    webidl_unsigned_short,
 };
 use super::range_ops::range_select_node;
 use super::range_clone::range_extract_contents;
@@ -67,14 +64,6 @@ pub(super) fn range_insert_node(
             ));
         }
     };
-    if sc_node == new_id {
-        return Err(throw_dom_exception(
-            vm,
-            host,
-            "HierarchyRequestError",
-            "Cannot insert a node into itself.",
-        ));
-    }
     let sc_type = with_state(|s| s.page.node_type(sc_node));
     if matches!(sc_type, 7 | 8 | 10) {
         return Err(throw_dom_exception(
@@ -92,19 +81,35 @@ pub(super) fn range_insert_node(
             "Range start text node has no parent.",
         ));
     }
-    with_state_mut(|s| {
-        if s.page.node_type(sc_node) == 3 {
-            if let Some(parent) = s.page.parent_node(sc_node) {
-                let idx = node_child_index(&s.page, parent, sc_node);
-                let reference = s.page.child_nodes(parent).get(idx + 1).copied();
-                let _ = s.page.insert_before(parent, new_id, reference);
-            }
+    if with_state(|s| light_is_inclusive_ancestor(&s.page, new_id, sc_node)) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Cannot insert a node into itself or its ancestor.",
+        ));
+    }
+    let placement = with_state(|s| {
+        if sc_type == 3 {
+            let parent = s.page.parent_node(sc_node)?;
+            let idx = node_child_index(&s.page, parent, sc_node);
+            let reference = s.page.child_nodes(parent).get(idx + 1).copied();
+            Some((parent, reference))
         } else {
             let kids = s.page.child_nodes(sc_node);
-            let reference = kids.get(so).copied();
-            let _ = s.page.insert_before(sc_node, new_id, reference);
+            Some((sc_node, kids.get(so).copied()))
         }
     });
+    let Some((parent, reference)) = placement else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Range start text node has no parent.",
+        ));
+    };
+    crate::dom_bindings::pre_insert_validity(vm, host, parent, new_id, reference)?;
+    crate::dom_bindings::dom_insert_before(vm, host, parent, new_id, reference)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -192,21 +197,6 @@ pub(super) fn range_surround_contents(
     let np_val = wrap_node_value(vm, new_id);
     range_select_node(vm, host, this, &[np_val])?;
     Ok(Value::UNDEFINED)
-}
-
-pub(super) fn range_create_contextual_fragment(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let html = arg_string(vm, host, args, 0)?;
-    let frag = with_state_mut(|s| {
-        s.page
-            .doc
-            .parse_fragment(&html, LocalName::from("body"), NamespaceId::Html, false)
-    });
-    Ok(wrap_node_value(vm, frag))
 }
 
 pub(super) fn range_compare_boundary_points(

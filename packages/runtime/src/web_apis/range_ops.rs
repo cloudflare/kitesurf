@@ -12,7 +12,7 @@ use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use crate::state::{type_error, with_state, with_state_mut};
-use crate::traits::WaveNode;
+use crate::traits::{WaveElement, WaveNode};
 
 use super::helpers::{
     arg, arg_string, bool_val, get_hidden_usize, node_child_index, set_hidden, this_obj, to_bool,
@@ -459,22 +459,51 @@ pub(super) fn range_clone_range(
     Ok(Value::from_object(clone))
 }
 
-pub(super) fn range_create_contextual_fragment_override(
+pub(super) fn range_create_contextual_fragment(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let _range = this_obj(this)?;
+    let range = this_obj(this)?;
     if args.is_empty() {
         return Err(type_error("createContextualFragment requires an argument"));
     }
     let html = arg_string(vm, host, args, 0)?;
+    let (sc, _, _, _) = range_bounds(vm, host, range)?;
+    let context = match sc {
+        RangeNode::Node(node) => with_state(|s| {
+            if s.page.node_type(node) == 1 {
+                Some(node)
+            } else {
+                s.page
+                    .parent_node(node)
+                    .filter(|&parent| s.page.node_type(parent) == 1)
+            }
+        }),
+        RangeNode::Attr(_) => None,
+    };
     let frag = with_state_mut(|s| {
-        let frag =
-            s.page
-                .doc
-                .parse_fragment(&html, LocalName::from("body"), NamespaceId::Html, false);
+        let (local, ns) = match context {
+            Some(node) => {
+                let ns = s.page.namespace(node).unwrap_or(NamespaceId::Html);
+                let mut local = s
+                    .page
+                    .local_name(node)
+                    .cloned()
+                    .unwrap_or_else(|| LocalName::from("body"));
+                let local_text: &str = local.as_ref();
+                if local_text == "html"
+                    && ns.is_html()
+                    && !super::dom_parser::node_is_xml_document(&s.page, node)
+                {
+                    local = LocalName::from("body");
+                }
+                (local, ns)
+            }
+            None => (LocalName::from("body"), NamespaceId::Html),
+        };
+        let frag = s.page.doc.parse_fragment(&html, local, ns, false);
         s.page.fragments.insert(frag);
         frag
     });

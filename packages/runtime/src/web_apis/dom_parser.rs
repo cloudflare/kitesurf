@@ -144,6 +144,7 @@ fn parse_html_doc(
         copy_html_document(&mut s.page.doc, &parsed, doc_node);
         doc_node
     });
+    crate::dom_bindings::mark_subtree_scripts_started(doc_node);
     let url = with_state(|s| s.url.to_string());
     let doc_val = wrap_node_value(vm, doc_node);
     set_doc_metadata(vm, host, doc_val, mime, &url, quirks);
@@ -170,6 +171,7 @@ fn parse_xml_doc(
             }
         }
     });
+    crate::dom_bindings::mark_subtree_scripts_started(doc_node);
     let url = with_state(|s| s.url.to_string());
     let doc_val = wrap_node_value(vm, doc_node);
     if let Ok(Some(proto)) = proto_of_global(vm, host, "XMLDocument") {
@@ -1160,7 +1162,7 @@ fn detach_children(page: &mut WavePage, parent: NodeId) -> Vec<NodeId> {
     old
 }
 
-fn node_is_xml_document(page: &WavePage, node: NodeId) -> bool {
+pub(super) fn node_is_xml_document(page: &WavePage, node: NodeId) -> bool {
     if page.doc.is_xml() {
         return true;
     }
@@ -1970,12 +1972,22 @@ fn set_inner_html_xml(
     with_state(|s| mark_subtree_scripts_started(&s.page, &nodes));
     let target = with_state(|s| inner_html_target(&s.page, node));
     let old = with_state_mut(|s| detach_children(&mut s.page, target));
-    with_state_mut(|s| {
+    let inserted = with_state_mut(|s| {
+        let mut ok = true;
         for &child in &nodes {
-            s.page.append_child(target, child);
+            ok = s.page.append_child(target, child) && ok;
         }
         s.page.doc.mark_node_dirty(target, true, true);
+        ok
     });
+    if !inserted {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Cannot insert this node.",
+        ));
+    }
     finish_replacement(vm, host, target, &nodes, &old, None, None);
     Ok(Value::UNDEFINED)
 }
@@ -2125,12 +2137,22 @@ fn insert_adjacent_xml_nodes(
             (next, Some(node), next)
         }
     });
-    with_state_mut(|s| {
+    let inserted = with_state_mut(|s| {
+        let mut ok = true;
         for &child in nodes {
-            s.page.insert_before(parent, child, reference);
+            ok = s.page.insert_before(parent, child, reference) && ok;
         }
         s.page.doc.mark_node_dirty(parent, true, true);
+        ok
     });
+    if !inserted {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Cannot insert this node.",
+        ));
+    }
     finish_replacement(vm, host, parent, nodes, &[], prev, next);
     crate::run_sync_scripts(vm, host);
     Ok(())
@@ -2200,15 +2222,6 @@ fn element_insert_adjacent_html_override(
 }
 
 fn install_dom_parsing_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    if let Some(range) = with_state(|s| s.protos.range) {
-        install_method(
-            vm,
-            host,
-            range,
-            "createContextualFragment",
-            super::range_ops::range_create_contextual_fragment_override,
-        );
-    }
     if let Some(element) = proto_of_global(vm, host, "Element").ok().flatten() {
         let key = str_value(vm, "innerHTML");
         if let Ok(Some(desc)) =

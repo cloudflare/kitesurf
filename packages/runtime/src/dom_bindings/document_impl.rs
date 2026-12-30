@@ -32,7 +32,7 @@ fn is_restricted_name_char(c: char) -> bool {
 }
 
 /// DOM's relaxed element local-name production (whatwg/dom#1079).
-fn is_valid_element_local_name(name: &str) -> bool {
+pub(super) fn is_valid_element_local_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -44,6 +44,10 @@ fn is_valid_element_local_name(name: &str) -> bool {
         return chars.all(is_restricted_name_char);
     }
     false
+}
+/// Attribute local names reject ASCII whitespace, NUL, `/`, `>` and `=`.
+pub(super) fn is_valid_attribute_local_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|c| is_excluded_name_char(c) || c == '=')
 }
 
 fn is_valid_namespace_prefix(prefix: &str) -> bool {
@@ -166,13 +170,14 @@ pub(super) fn validate_doctype_qualified_name(
 pub(super) fn set_owner_document_recursive(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    node: NodeId,
+    root: NodeId,
     doc_val: Value,
 ) {
-    let val = wrap_node(vm, node);
-    set_internal(vm, host, val, "__ks_owner_document", doc_val);
-    for child in node_children(vm, node) {
-        set_owner_document_recursive(vm, host, child, doc_val);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let val = wrap_node(vm, node);
+        set_internal(vm, host, val, "__ks_owner_document", doc_val);
+        stack.extend(node_children(vm, node));
     }
 }
 

@@ -148,6 +148,10 @@ thread_local! {
     static ANIM: RefCell<AnimRuntime> = RefCell::new(AnimRuntime::default());
 }
 
+pub(crate) fn reset_animations() {
+    ANIM.with(|cell| *cell.borrow_mut() = AnimRuntime::default());
+}
+
 struct KeyframeInput {
     offset: Option<f32>,
     easing: Option<String>,

@@ -560,7 +560,7 @@ fn validate_document_child(
     Ok(())
 }
 
-pub(super) fn pre_insert_validity(
+pub(crate) fn pre_insert_validity(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     parent: NodeId,
@@ -883,88 +883,123 @@ pub(super) fn node_is_same_node(
 }
 
 pub(super) fn nodes_equal(vm: &Vm, a: NodeId, b: NodeId) -> bool {
-    if a == b {
-        return true;
-    }
-    let (kind_a, kind_b) = (node_kind(vm, a), node_kind(vm, b));
-    if kind_a != kind_b {
-        return false;
-    }
-    match kind_a {
-        Some(NodeKind::Text | NodeKind::Comment) => {
-            let da = with_state(|s| s.page.data(a).map(str::to_owned));
-            let db = with_state(|s| s.page.data(b).map(str::to_owned));
-            da == db
+    let mut stack = vec![(a, b)];
+    while let Some((a, b)) = stack.pop() {
+        if a == b {
+            continue;
         }
-        Some(NodeKind::ProcessingInstruction) => {
-            let pa = with_state(|s| {
-                s.page
-                    .doc
-                    .pi_info(a)
-                    .map(|i| (i.target.clone(), i.data.clone()))
-            });
-            let pb = with_state(|s| {
-                s.page
-                    .doc
-                    .pi_info(b)
-                    .map(|i| (i.target.clone(), i.data.clone()))
-            });
-            pa == pb
+        let (kind_a, kind_b) = (node_kind(vm, a), node_kind(vm, b));
+        if kind_a != kind_b {
+            return false;
         }
-        Some(NodeKind::DocumentType) => {
-            let da = with_state(|s| s.page.doc.doctype_info(a).map(|d| d.name.clone()));
-            let db = with_state(|s| s.page.doc.doctype_info(b).map(|d| d.name.clone()));
-            da == db
-        }
-        Some(NodeKind::Element) => {
-            let (name_a, ns_a, attrs_a) = element_signature(vm, a);
-            let (name_b, ns_b, attrs_b) = element_signature(vm, b);
-            if name_a != name_b || ns_a != ns_b || attrs_a != attrs_b {
-                return false;
+        match kind_a {
+            Some(NodeKind::Text | NodeKind::Comment) => {
+                let da = with_state(|s| s.page.data(a).map(str::to_owned));
+                let db = with_state(|s| s.page.data(b).map(str::to_owned));
+                if da != db {
+                    return false;
+                }
             }
-            let ca = node_children(vm, a);
-            let cb = node_children(vm, b);
-            if ca.len() != cb.len() {
-                return false;
+            Some(NodeKind::ProcessingInstruction) => {
+                let pa = with_state(|s| {
+                    s.page
+                        .doc
+                        .pi_info(a)
+                        .map(|i| (i.target.clone(), i.data.clone()))
+                });
+                let pb = with_state(|s| {
+                    s.page
+                        .doc
+                        .pi_info(b)
+                        .map(|i| (i.target.clone(), i.data.clone()))
+                });
+                if pa != pb {
+                    return false;
+                }
             }
-            ca.iter()
-                .zip(cb.iter())
-                .all(|(&x, &y)| nodes_equal(vm, x, y))
-        }
-        Some(NodeKind::Document | NodeKind::ShadowRoot) | None => {
-            let ca = node_children(vm, a);
-            let cb = node_children(vm, b);
-            if ca.len() != cb.len() {
-                return false;
+            Some(NodeKind::DocumentType) => {
+                let da = with_state(|s| {
+                    s.page
+                        .doc
+                        .doctype_info(a)
+                        .map(|d| (d.name.clone(), d.public_id.clone(), d.system_id.clone()))
+                });
+                let db = with_state(|s| {
+                    s.page
+                        .doc
+                        .doctype_info(b)
+                        .map(|d| (d.name.clone(), d.public_id.clone(), d.system_id.clone()))
+                });
+                if da != db {
+                    return false;
+                }
             }
-            ca.iter()
-                .zip(cb.iter())
-                .all(|(&x, &y)| nodes_equal(vm, x, y))
+            _ => {
+                if kind_a == Some(NodeKind::Element) {
+                    let (name_a, ns_a, prefix_a, attrs_a) = element_signature(vm, a);
+                    let (name_b, ns_b, prefix_b, attrs_b) = element_signature(vm, b);
+                    if name_a != name_b
+                        || ns_a != ns_b
+                        || prefix_a != prefix_b
+                        || attrs_a != attrs_b
+                    {
+                        return false;
+                    }
+                }
+                let ca = node_children(vm, a);
+                let cb = node_children(vm, b);
+                if ca.len() != cb.len() {
+                    return false;
+                }
+                stack.extend(ca.into_iter().zip(cb));
+            }
         }
     }
+    true
 }
 
 pub(super) fn element_signature(
     vm: &Vm,
     node: NodeId,
-) -> (String, Option<NamespaceId>, Vec<(String, String)>) {
+) -> (
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<(String, String, String)>,
+) {
     let name = local_name_string(vm, node).unwrap_or_default();
-    let ns = with_state(|s| s.page.namespace(node));
-    let attrs = with_state(|s| {
+    let (ns, prefix, attrs) = with_state(|s| {
+        let ns = s.page.doc.element_namespace(node).map(|n| n.to_string());
+        let prefix = s
+            .page
+            .doc
+            .element(node)
+            .and_then(|el| el.prefix())
+            .map(|p| p.to_string());
         let mut out = Vec::new();
         if let Some(el) = s.page.doc.element(node) {
             let pool = s.page.doc.attr_pool();
             let strings = s.page.doc.strings();
-            for attr in el.attrs(pool) {
+            for (rel, attr) in el.attrs(pool).iter().enumerate() {
+                let slot = el.attr_start + rel as u32;
+                let attr_ns = match attr.name.ns() {
+                    NamespaceId::Custom => pool
+                        .custom_attr_ns(slot)
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                    other => super::element_attrs::namespace_uri_for(other).unwrap_or_default(),
+                };
                 out.push((
                     pool.names.name(attr.name).to_string(),
+                    attr_ns,
                     strings.get(attr.value).to_owned(),
                 ));
             }
         }
-        out
+        out.sort();
+        (ns, prefix, out)
     });
-    (name, ns, attrs)
+    (name, ns, prefix, attrs)
 }
 
 pub(super) fn node_is_equal_node(
@@ -984,7 +1019,14 @@ pub(super) fn node_is_equal_node(
     })
 }
 
-pub(super) fn normalize_subtree(vm: &mut Vm, node: NodeId) {
+pub(super) fn normalize_subtree(vm: &mut Vm, root: NodeId) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        normalize_node_children(vm, node, &mut stack);
+    }
+}
+
+fn normalize_node_children(vm: &mut Vm, node: NodeId, stack: &mut Vec<NodeId>) {
     let mut children = node_children(vm, node);
     // Merge adjacent text nodes and drop empty text nodes.
     let mut i = 0;
@@ -1029,7 +1071,7 @@ pub(super) fn normalize_subtree(vm: &mut Vm, node: NodeId) {
                 continue;
             }
         } else {
-            normalize_subtree(vm, child);
+            stack.push(child);
         }
         i += 1;
     }
@@ -1259,8 +1301,32 @@ fn sync_clonable_roots(
     cloned: NodeId,
     deep: bool,
 ) {
+    let mut stack = vec![(source, cloned, deep)];
+    while let Some((source, cloned, deep)) = stack.pop() {
+        sync_one_clonable(vm, host, source, cloned, deep, &mut stack);
+    }
+}
+
+fn sync_one_clonable(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: NodeId,
+    cloned: NodeId,
+    deep: bool,
+    stack: &mut Vec<(NodeId, NodeId, bool)>,
+) {
     copy_clonable_shadow_root(vm, host, source, cloned);
     copy_form_control_clone_state(vm, host, source, cloned);
+    let is_script = with_state(|s| {
+        s.page.namespace(source).is_some_and(|ns| ns.is_html())
+            && s.page.local_name(source).is_some_and(|name| {
+                let text: &str = name.as_ref();
+                text == "script"
+            })
+    });
+    if is_script && crate::script_started(source) {
+        crate::mark_script_started(cloned);
+    }
     if !deep {
         return;
     }
@@ -1271,16 +1337,15 @@ fn sync_clonable_roots(
         )
     });
     if let (Some(src_template), Some(dst_template)) = (src_template, dst_template) {
-        sync_clonable_children(vm, host, src_template, dst_template);
+        sync_clonable_children(src_template, dst_template, stack);
     }
-    sync_clonable_children(vm, host, source, cloned);
+    sync_clonable_children(source, cloned, stack);
 }
 
 fn sync_clonable_children(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
     source_parent: NodeId,
     cloned_parent: NodeId,
+    stack: &mut Vec<(NodeId, NodeId, bool)>,
 ) {
     let (source_children, cloned_children) = with_state(|s| {
         (
@@ -1292,7 +1357,7 @@ fn sync_clonable_children(
         return;
     }
     for (source, cloned) in source_children.into_iter().zip(cloned_children) {
-        sync_clonable_roots(vm, host, source, cloned, true);
+        stack.push((source, cloned, true));
     }
 }
 
@@ -3186,8 +3251,24 @@ fn range_insert_wrap(
         let right: String = old_data.chars().skip(offset).collect();
         let parent = with_state(|s| s.page.parent_node(sc));
         let Some(parent) = parent else {
-            return Ok(Value::UNDEFINED);
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "HierarchyRequestError",
+                "Range start text node has no parent.",
+            ));
         };
+        if with_state(|s| {
+            new_node == parent
+                || (s.page.first_child(new_node).is_some() && s.page.contains(new_node, parent))
+        }) {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "HierarchyRequestError",
+                "Cannot insert a node into itself or its ancestor.",
+            ));
+        }
         let old_next = with_state(|s| {
             let mut cur = s.page.next_sibling(sc);
             while let Some(c) = cur {

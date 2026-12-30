@@ -88,7 +88,7 @@ fn ensure_seed_source() {
     ONCE.call_once(|| wind::set_seed_source(hash_seed_source));
 }
 
-fn script_started(node: NodeId) -> bool {
+pub(crate) fn script_started(node: NodeId) -> bool {
     SCRIPT_STATE.with(|state| state.borrow().started.contains(&node.raw()))
 }
 
@@ -668,6 +668,7 @@ impl WaveWindEngine {
             s.pending_fetches = Vec::new();
             s.custom_elements = Default::default();
             s.pending_scripts = Vec::new();
+            s.reset_window_named_names();
             s.pending_links = Vec::new();
             s.pending_script_loads = Vec::new();
             s.pending_style_loads = Vec::new();
@@ -695,7 +696,7 @@ impl WaveWindEngine {
         }
         crate::cdp::mutations::clear_mutations();
         crate::dom_bindings::canvas2d::clear_all_canvases();
-        LAST_RECORDED_SCENE.with(|cell| *cell.borrow_mut() = Vec::new());
+        crate::dom_bindings::reset_animations();
     }
 
     /// Navigates to `url_str` with `html`, loads external `<link rel="stylesheet">` and `<script>`

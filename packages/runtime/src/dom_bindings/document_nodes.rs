@@ -46,6 +46,14 @@ pub(super) fn doc_create_element(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let raw = arg_str(vm, host, args, 0);
+    if !super::document_impl::is_valid_element_local_name(&raw) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The element local name is not valid.",
+        ));
+    }
     let main_doc = is_main_doc_this(vm, this);
     let is_xml = !main_doc && get_internal(vm, host, this, "__ks_xml_document").is_some();
     let detached = !main_doc && get_internal(vm, host, this, "__ks_detached_document").is_some();
@@ -516,6 +524,17 @@ pub(super) fn doc_parse_html_unsafe(
     Ok(doc_val)
 }
 
+fn push_parsed_pairs(
+    src: &Document,
+    src_parent: NodeId,
+    dst_parent: NodeId,
+    stack: &mut Vec<(NodeId, NodeId)>,
+) {
+    for child in src.children(src_parent).into_iter().rev() {
+        stack.push((child, dst_parent));
+    }
+}
+
 fn copy_parsed_children(
     dst: &mut Document,
     src: &Document,
@@ -524,9 +543,11 @@ fn copy_parsed_children(
     copied: &mut Vec<NodeId>,
     metas: &mut Vec<(NodeId, NodeId, ShadowMeta)>,
 ) {
-    for child in src.children(src_parent) {
-        if let Some(copied_node) = copy_parsed_node(dst, src, child, copied, metas) {
-            dst.append_child(dst_parent, copied_node);
+    let mut stack = Vec::new();
+    push_parsed_pairs(src, src_parent, dst_parent, &mut stack);
+    while let Some((node, parent)) = stack.pop() {
+        if let Some(copied_node) = copy_parsed_node(dst, src, node, copied, metas, &mut stack) {
+            dst.append_child(parent, copied_node);
         }
     }
 }
@@ -558,6 +579,7 @@ fn copy_parsed_node(
     node: NodeId,
     copied: &mut Vec<NodeId>,
     metas: &mut Vec<(NodeId, NodeId, ShadowMeta)>,
+    stack: &mut Vec<(NodeId, NodeId)>,
 ) -> Option<NodeId> {
     let kind = src.links(node)?.kind;
     let created = match kind {
@@ -588,7 +610,7 @@ fn copy_parsed_node(
                 let dst_contents = dst.create_node(NodeKind::Document);
                 dst.set_template_contents(created, Some(dst_contents));
                 copied.push(dst_contents);
-                copy_parsed_children(dst, src, src_contents, dst_contents, copied, metas);
+                push_parsed_pairs(src, src_contents, dst_contents, stack);
             }
             if let Some(src_shadow) = src.attached_shadow_root_id(node)
                 && let Some(data) = src.shadow_root_data(src_shadow)
@@ -608,10 +630,10 @@ fn copy_parsed_node(
                             imperative: false,
                         },
                     ));
-                    copy_parsed_children(dst, src, src_shadow, dst_shadow, copied, metas);
+                    push_parsed_pairs(src, src_shadow, dst_shadow, stack);
                 }
             }
-            copy_parsed_children(dst, src, node, created, copied, metas);
+            push_parsed_pairs(src, node, created, stack);
             return Some(created);
         }
         NodeKind::Text => dst.create_text(src.text(node).unwrap_or("")),
