@@ -65,6 +65,10 @@ impl Animation {
             .or_else(|| self.start_time.map(|start| (now - start) * self.rate));
         self.timing.compute(local, self.rate)
     }
+
+    pub fn occurrence(&self) -> usize {
+        self.occurrence
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -336,6 +340,41 @@ impl AnimationSet {
             }
             if !sample.animations.is_empty() || !sample.transitions.is_empty() {
                 out.push(sample);
+            }
+        }
+        out
+    }
+
+    /// Progress of script animation `id` on `key` at `now`; None when absent.
+    pub fn script_progress(&self, key: ElementKey, id: u32, now: f64) -> Option<Option<f64>> {
+        let entry = self.entries.get(&key)?;
+        let animation = entry.animations.iter().find(|a| a.id == Some(id))?;
+        Some(animation.computed(now).progress)
+    }
+
+    /// Properties that animations and transitions on `key` apply at `now`.
+    pub fn active_properties(&self, key: ElementKey, now: f64) -> Vec<PropertyId> {
+        let Some(entry) = self.entries.get(&key) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for animation in &entry.animations {
+            if animation.computed(now).progress.is_none() {
+                continue;
+            }
+            for stop in &animation.frames {
+                for (id, _) in &stop.decls {
+                    if !out.contains(id) {
+                        out.push(*id);
+                    }
+                }
+            }
+        }
+        for transition in &entry.transitions {
+            if transition.phase(now) != TransitionPhase::Finished
+                && !out.contains(&transition.property)
+            {
+                out.push(transition.property);
             }
         }
         out

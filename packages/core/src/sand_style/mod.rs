@@ -5,9 +5,11 @@
 //! Sand versions of the core functions that read Stylo. The switch comes later in one commit.
 #![allow(dead_code)]
 
+pub mod animation_events;
 pub mod animations;
 pub mod computed;
 pub mod declarations;
 pub mod fonts;
 pub mod restyled;
 pub mod rules;
+pub mod waapi;

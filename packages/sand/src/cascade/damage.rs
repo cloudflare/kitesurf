@@ -234,9 +234,7 @@ fn ext_property_damage(
             StyleDamage::Layout
         };
     }
-    let paint_only =
-        PAINT_EXT.contains(&name) || PAINT_EXT_GROUPS.iter().any(|group| name.starts_with(group));
-    if paint_only {
+    if is_paint_only(name) {
         StyleDamage::Repaint
     } else {
         StyleDamage::Layout
@@ -262,8 +260,10 @@ const PAINT_EXT: &[&str] = &[
     "-webkit-user-drag",
     "-webkit-user-modify",
     "accent-color",
+    "box-shadow",
     "caret-color",
     "caret-shape",
+    "color",
     "color-interpolation",
     "color-interpolation-filters",
     "color-rendering",
@@ -277,6 +277,7 @@ const PAINT_EXT: &[&str] = &[
     "image-rendering",
     "interactivity",
     "lighting-color",
+    "opacity",
     "paint-order",
     "pointer-events",
     "print-color-adjust",
@@ -286,6 +287,7 @@ const PAINT_EXT: &[&str] = &[
     "stop-opacity",
     "stroke-opacity",
     "text-emphasis-color",
+    "text-shadow",
     "touch-action",
     "user-select",
 ];
@@ -298,6 +300,11 @@ const PAINT_EXT_GROUPS: &[&str] = &[
     "scroll-",
     "transition-",
 ];
+
+/// Whether `name` only repaints; any other property may need layout.
+pub fn is_paint_only(name: &str) -> bool {
+    PAINT_EXT.contains(&name) || PAINT_EXT_GROUPS.iter().any(|group| name.starts_with(group))
+}
 
 #[cfg(test)]
 mod tests;
