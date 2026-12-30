@@ -23,6 +23,8 @@ expect_output=""
 timeout_s="240"
 miri_flags=()
 test_args=()
+extra_srcs=()
+wind_stub=""
 
 while (($# > 0)); do
   case "$1" in
@@ -44,6 +46,8 @@ while (($# > 0)); do
     --miri-flag) miri_flags+=("$2"); shift 2 ;;
     --test-arg) test_args+=("$2"); shift 2 ;;
     --timeout) timeout_s=$2; shift 2 ;;
+    --extra-src) extra_srcs+=("$2"); shift 2 ;;
+    --wind-stub) wind_stub=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -129,6 +133,24 @@ EOF
   if [ -n "$src" ]; then
     src_abs=$(readlink -f "$src")
     cp "$src_abs" "$crate_dir/src/lib.rs"
+    for extra in "${extra_srcs[@]}"; do
+      extra_abs=$(readlink -f "$extra")
+      cp "$extra_abs" "$crate_dir/src/$(basename "$extra_abs")"
+    done
+    if [ -n "$wind_stub" ]; then
+      wind_stub_dir="$work_dir/wind_stub"
+      mkdir -p "$wind_stub_dir/src"
+      cp "$(readlink -f "$wind_stub")" "$wind_stub_dir/src/lib.rs"
+      cat >"$wind_stub_dir/Cargo.toml" <<'EOF'
+[package]
+name = "wind"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+EOF
+    fi
     feat_list=""
     if [ -n "$cargo_features" ]; then
       feat_list=$(printf '%s' "$cargo_features" | awk -F, '{
@@ -147,6 +169,9 @@ path = "src/lib.rs"
 [dependencies]
 talc = { path = "${talc_dir}", default-features = false, features = [${feat_list}] }
 EOF
+    if [ -n "$wind_stub" ]; then
+      printf 'wind = { path = "%s" }\n' "$wind_stub_dir" >>"$crate_dir/Cargo.toml"
+    fi
     manifest_path="$crate_dir/Cargo.toml"
     extra_cargo_args=()
   else

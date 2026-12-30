@@ -29,7 +29,7 @@ mod js;
 mod small_alloc;
 #[cfg(any(target_arch = "wasm32", test))]
 mod talc_heap;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 mod swap_alloc;
 
 // The counting allocator: it is what lets the store know when wasm memory is under pressure,

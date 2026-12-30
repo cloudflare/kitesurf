@@ -171,6 +171,8 @@ def miri_test(
 def miri_talc_test(
         name,
         src = None,
+        srcs = [],
+        wind_stub = None,
         target = "x86_64-unknown-linux-gnu",
         edition = "2021",
         features = "counters",
@@ -218,6 +220,12 @@ def miri_talc_test(
     if src != None:
         args.extend(["--src", "$(rootpath %s)" % src])
         data.append(src)
+    for extra in srcs:
+        args.extend(["--extra-src", "$(rootpath %s)" % extra])
+        data.append(extra)
+    if wind_stub != None:
+        args.extend(["--wind-stub", "$(rootpath %s)" % wind_stub])
+        data.append(wind_stub)
     if expect_output:
         args.extend(["--expect-output", "'%s'" % expect_output])
     for flag in miri_flags:

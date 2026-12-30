@@ -5,10 +5,10 @@
 use super::*;
 use crate::small_alloc::{class_of, is_small, Slabs};
 use std::alloc::{GlobalAlloc, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-static SLAB_HEAP: AtomicUsize = AtomicUsize::new(0);
+static SLAB_HEAP: AtomicPtr<TalcHeap<MockPages>> = AtomicPtr::new(null_mut());
 struct MockPages(*mut u8, usize, usize, usize, bool);
 impl MockPages {
     const TOTAL_PAGES: usize = 32 * 1024 * 1024 / WASM_PAGE;
@@ -67,26 +67,36 @@ impl Drop for MockPages {
 // SAFETY: called only while a TestAlloc holds TEST_LOCK and has published its heap.
 // The heap pointer is valid until TestAlloc::drop clears it before dropping the heap.
 unsafe fn test_alloc_chunk(bytes: usize) -> *mut u8 {
-    let heap = SLAB_HEAP.load(Relaxed) as *mut TalcHeap<MockPages>;
+    let heap = SLAB_HEAP.load(Relaxed);
     // SAFETY: TEST_LOCK keeps the published heap alive and exclusively borrowed.
     // The slab chunk is allocated with the same heap that TestAlloc owns.
     unsafe { (*heap).alloc(crate::small_alloc::chunk_layout(bytes), false) }
 }
 struct TestAlloc {
     slabs: Slabs,
-    heap: Box<TalcHeap<MockPages>>,
+    heap: *mut TalcHeap<MockPages>,
     _guard: MutexGuard<'static, ()>,
 }
 impl TestAlloc {
     fn new(pages: MockPages) -> Self {
         let guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let mut heap = Box::new(TalcHeap::new(pages));
-        SLAB_HEAP.store(&mut *heap as *mut TalcHeap<MockPages> as usize, Relaxed);
+        let heap = Box::into_raw(Box::new(TalcHeap::new(pages)));
+        SLAB_HEAP.store(heap, Relaxed);
         Self {
             slabs: Slabs::new(),
             heap,
             _guard: guard,
         }
+    }
+    fn heap(&self) -> &TalcHeap<MockPages> {
+        // SAFETY: `self.heap` came from `Box::into_raw` and lives until `Drop`.
+        // `_guard` serializes access and no `&mut` is held across calls.
+        unsafe { &*self.heap }
+    }
+    fn heap_mut(&mut self) -> &mut TalcHeap<MockPages> {
+        // SAFETY: `self.heap` is live and uniquely owned by this `TestAlloc`.
+        // `_guard` serializes access and the borrow ends with the returned reference.
+        unsafe { &mut *self.heap }
     }
     fn alloc(&mut self, layout: Layout) -> *mut u8 {
         self.alloc_raw(layout, false)
@@ -106,7 +116,7 @@ impl TestAlloc {
                     }
                     slot
                 }
-                None => self.heap.alloc(layout, zeroed),
+                None => self.heap_mut().alloc(layout, zeroed),
             }
         }
     }
@@ -117,7 +127,7 @@ impl TestAlloc {
             if is_small(layout) {
                 self.slabs.dealloc(ptr, layout);
             } else {
-                self.heap.dealloc(ptr, layout);
+                self.heap_mut().dealloc(ptr, layout);
             }
         }
     }
@@ -128,7 +138,7 @@ impl TestAlloc {
             }
             // SAFETY: `ptr` is live with `layout` and the heap rejects the huge size.
             // On failure the old block stays live and the caller keeps ownership.
-            return unsafe { self.heap.realloc(ptr, layout, new_size) };
+            return unsafe { self.heap_mut().realloc(ptr, layout, new_size) };
         }
         let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
             return null_mut();
@@ -138,7 +148,7 @@ impl TestAlloc {
             (None, None) => {
                 // SAFETY: `ptr` is live with `layout` and both layouts use the heap.
                 // On failure the old block stays live and the caller keeps ownership.
-                unsafe { self.heap.realloc(ptr, layout, new_size) }
+                unsafe { self.heap_mut().realloc(ptr, layout, new_size) }
             }
             _ => {
                 let moved = self.alloc_raw(new_layout, false);
@@ -157,39 +167,45 @@ impl TestAlloc {
 }
 impl Drop for TestAlloc {
     fn drop(&mut self) {
-        SLAB_HEAP.store(0, Relaxed);
+        SLAB_HEAP.store(null_mut(), Relaxed);
+        // SAFETY: `self.heap` came from `Box::into_raw` in `new` and is dropped once.
+        // `SLAB_HEAP` is cleared first so no slab chunk can reach the freed heap.
+        unsafe { drop(Box::from_raw(self.heap)) };
     }
 }
 fn pattern_word(seed: u64) -> u64 {
     seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) ^ 0x5a5a_a5a5_5a5a_a5a5
 }
+fn pattern_page(seed: u64) -> [u8; 16 * 1024] {
+    let mut buf = [0u8; 16 * 1024];
+    buf[..8].copy_from_slice(&pattern_word(seed).to_ne_bytes());
+    let mut filled = 8;
+    while filled < buf.len() {
+        buf.copy_within(..filled, filled);
+        filled *= 2;
+    }
+    buf
+}
 fn fill(ptr: *mut u8, len: usize, seed: u64) {
-    let (word, full) = (pattern_word(seed), len / 8);
-    let bytes = word.to_ne_bytes();
+    let page = pattern_page(seed);
+    let mut offset = 0;
     // SAFETY: `ptr` is a live block of at least `len` bytes from TestAlloc.
-    // The writes cover only that block and stay within its length.
+    // Each copy stays inside `offset..len` without overlapping `page`.
     unsafe {
-        for i in 0..full {
-            (ptr.add(i * 8) as *mut u64).write_unaligned(word);
-        }
-        for (j, &byte) in bytes.iter().enumerate().take(len % 8) {
-            ptr.add(full * 8 + j).write(byte);
+        while offset < len {
+            let take = (len - offset).min(page.len());
+            std::ptr::copy_nonoverlapping(page.as_ptr(), ptr.add(offset), take);
+            offset += take;
         }
     }
 }
 fn check(ptr: *mut u8, len: usize, seed: u64) {
-    let (word, full) = (pattern_word(seed), len / 8);
-    let bytes = word.to_ne_bytes();
+    let page = pattern_page(seed);
     // SAFETY: `ptr` is a live block of at least `len` bytes from TestAlloc.
-    // The reads cover only that block and stay within its length.
-    unsafe {
-        for i in 0..full {
-            let got = (ptr.add(i * 8) as *const u64).read_unaligned();
-            assert_eq!(got, word, "word {i}");
-        }
-        for (j, &byte) in bytes.iter().enumerate().take(len % 8) {
-            assert_eq!(ptr.add(full * 8 + j).read(), byte, "tail {j}");
-        }
+    // Comparing 16 KiB slices checks every byte against the repeated pattern word.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    for (i, chunk) in bytes.chunks(page.len()).enumerate() {
+        assert_eq!(chunk, &page[..chunk.len()], "chunk {i}");
     }
 }
 fn fill_byte(ptr: *mut u8, len: usize, byte: u8) {
@@ -198,17 +214,25 @@ fn fill_byte(ptr: *mut u8, len: usize, byte: u8) {
     unsafe { ptr.write_bytes(byte, len) };
 }
 fn check_zero(ptr: *mut u8, len: usize) {
+    const ZEROS: [u8; 16 * 1024] = [0; 16 * 1024];
     // SAFETY: `ptr` is a live block of at least `len` bytes from TestAlloc.
-    // Reading the block as a byte slice covers only its allocation.
+    // Reading the block in 16 KiB slices checks every byte is initialized and zero.
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    assert!(bytes.iter().all(|&byte| byte == 0));
+    for (i, chunk) in bytes.chunks(ZEROS.len()).enumerate() {
+        assert_eq!(chunk, &ZEROS[..chunk.len()], "zero chunk {i}");
+    }
 }
 fn assert_flush(alloc: &TestAlloc) {
     // SAFETY: `heap` owns a live talc heap span from claim or extend.
     // Reading its allocated span does not mutate any allocator state.
-    let span = unsafe { alloc.heap.0.get_allocated_span(alloc.heap.0.oom_handler.1) };
+    let span = unsafe {
+        alloc
+            .heap()
+            .0
+            .get_allocated_span(alloc.heap().0.oom_handler.1)
+    };
     let (_, alloc_end) = span.get_base_acme().unwrap();
-    let (_, heap_acme) = alloc.heap.0.oom_handler.1.get_base_acme().unwrap();
+    let (_, heap_acme) = alloc.heap().0.oom_handler.1.get_base_acme().unwrap();
     assert_eq!(alloc_end, heap_acme);
 }
 fn check_all(live: &[(*mut u8, Layout, u64)]) {
@@ -271,15 +295,15 @@ fn shrink_and_free_tail_keeps_no_free_bytes_behind_large_block() {
         fill(p, size, seed);
         extras.push((p, l, seed));
     }
-    let calls = alloc.heap.0.oom_handler.0 .3;
+    let calls = alloc.heap().0.oom_handler.0 .3;
     let two = layout(2 * 1024 * 1024, 8);
     assert_eq!(alloc.realloc(ptr, half, two.size()), ptr);
-    assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+    assert_eq!(alloc.heap().0.oom_handler.0 .3, calls);
     check(ptr, half.size(), 21);
     fill(ptr, two.size(), 21);
     assert_flush(&alloc);
     assert_eq!(alloc.realloc(ptr, two, three.size()), ptr);
-    assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+    assert_eq!(alloc.heap().0.oom_handler.0 .3, calls);
     check(ptr, two.size(), 21);
     fill(ptr, three.size(), 21);
     let four = layout(4 * 1024 * 1024, 8);
@@ -287,7 +311,7 @@ fn shrink_and_free_tail_keeps_no_free_bytes_behind_large_block() {
     check(ptr, three.size(), 21);
     fill(ptr, four.size(), 21);
     alloc.dealloc(ptr, four);
-    let calls = alloc.heap.0.oom_handler.0 .3;
+    let calls = alloc.heap().0.oom_handler.0 .3;
     let a = layout(1024 * 1024, 8);
     let p1 = alloc.alloc(a);
     assert!(!p1.is_null());
@@ -295,7 +319,7 @@ fn shrink_and_free_tail_keeps_no_free_bytes_behind_large_block() {
     let p2 = alloc.alloc_zeroed(a);
     assert!(!p2.is_null());
     check_zero(p2, a.size());
-    assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+    assert_eq!(alloc.heap().0.oom_handler.0 .3, calls);
     check(p1, a.size(), 41);
     for (p, l, seed) in extras {
         check(p, l.size(), seed);
@@ -330,10 +354,10 @@ fn realloc_across_256_byte_line_and_failed_grow_preserve_bytes() {
     let small = alloc.realloc(big_ptr, big, 128);
     assert!(!small.is_null());
     check(small, 128, 56);
-    let calls = alloc.heap.0.oom_handler.0 .3;
+    let calls = alloc.heap().0.oom_handler.0 .3;
     let reuse = alloc.alloc(big);
     assert!(!reuse.is_null());
-    assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+    assert_eq!(alloc.heap().0.oom_handler.0 .3, calls);
     fill(reuse, big.size(), 57);
     check(reuse, big.size(), 57);
     alloc.dealloc(small, layout(128, 8));
@@ -346,8 +370,8 @@ fn realloc_across_256_byte_line_and_failed_grow_preserve_bytes() {
     let p_big = alloc.alloc(live_big);
     assert!(!p_big.is_null());
     fill(p_big, live_big.size(), 59);
-    let used = alloc.heap.0.oom_handler.0 .1;
-    alloc.heap.0.oom_handler.0 .2 = used;
+    let used = alloc.heap().0.oom_handler.0 .1;
+    alloc.heap_mut().0.oom_handler.0 .2 = used;
     assert!(alloc
         .realloc(p_small, live_small, 2 * 1024 * 1024)
         .is_null());
@@ -385,7 +409,7 @@ fn pinned_move_copies_before_freeing_and_preserves_every_live_block() {
     let moved_layout = layout(3 * 1024 * 1024, 8);
     fill(moved, moved_layout.size(), 71);
     live.push((moved, moved_layout, 71));
-    let calls = alloc.heap.0.oom_handler.0 .3;
+    let calls = alloc.heap().0.oom_handler.0 .3;
     let tiny = layout(64, 8);
     let slot = alloc.alloc(tiny);
     assert!(!slot.is_null());
@@ -398,7 +422,7 @@ fn pinned_move_copies_before_freeing_and_preserves_every_live_block() {
         fill(p, size, seed);
         live.push((p, l, seed));
     }
-    assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+    assert_eq!(alloc.heap().0.oom_handler.0 .3, calls);
     check_all(&live);
     for (p, l, _) in live {
         alloc.dealloc(p, l);
@@ -415,20 +439,20 @@ fn pinned_move_grows_in_place_without_extra_reserve() {
     let pin = alloc.alloc(pin_layout);
     assert!(!pin.is_null() && (pin as usize) > (tail as usize));
     fill(pin, pin_layout.size(), 112);
-    let before_bytes = alloc.heap.0.oom_handler.0.total_bytes();
+    let before_bytes = alloc.heap().0.oom_handler.0.total_bytes();
     let five = layout(5 * 1024 * 1024, 8);
     let moved = alloc.realloc(tail, tail_layout, five.size());
-    let after_bytes = alloc.heap.0.oom_handler.0.total_bytes();
+    let after_bytes = alloc.heap().0.oom_handler.0.total_bytes();
     assert!(!moved.is_null() && moved != tail && (moved as usize) > (pin as usize));
     assert!(after_bytes - before_bytes <= five.size() + WASM_PAGE);
     assert_flush(&alloc);
     check(moved, tail_layout.size(), 111);
     fill(moved, five.size(), 111);
-    let calls = alloc.heap.0.oom_handler.0 .3;
+    let calls = alloc.heap().0.oom_handler.0 .3;
     let hole_layout = layout(3 * 1024 * 1024, 8);
     let hole = alloc.alloc(hole_layout);
     assert!(!hole.is_null() && (hole as usize) < (pin as usize));
-    assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+    assert_eq!(alloc.heap().0.oom_handler.0 .3, calls);
     fill(hole, hole_layout.size(), 113);
     let six = layout(6 * 1024 * 1024, 8);
     let grown = alloc.realloc(moved, five, six.size());
@@ -477,8 +501,8 @@ fn grow_failure_and_oversized_requests_keep_heap_usable() {
     assert_eq!(regrown, tail);
     check(tail, 1024 * 1024, 95);
     fill(tail, tail_layout.size(), 95);
-    let used = alloc.heap.0.oom_handler.0 .1;
-    alloc.heap.0.oom_handler.0 .2 = used;
+    let used = alloc.heap().0.oom_handler.0 .1;
+    alloc.heap_mut().0.oom_handler.0 .2 = used;
     let moved = alloc.realloc(tail, tail_layout, 3 * 1024 * 1024);
     assert!(!moved.is_null() && moved != tail);
     check(moved, tail_layout.size(), 95);
@@ -548,7 +572,8 @@ fn random_alloc_realloc_free_calloc_preserves_every_byte() {
     let aligns = [1usize, 4, 8, 16, 64, 512, 16384];
     let mut state = 0x1234_5678_9abc_def0u64;
     let mut live: Vec<(*mut u8, Layout, u64)> = Vec::new();
-    for step in 0..3000usize {
+    let steps = if cfg!(miri) { 160usize } else { 3000usize };
+    for step in 0..steps {
         let r = next_rand(&mut state);
         let op = r % 100;
         if live.is_empty() || (op < 45 && live.len() < 64) {
@@ -627,19 +652,19 @@ fn top_block_promotes_slides_shrinks_and_frees_preserving_bytes() {
     check(a3, six.size(), 201);
     check(b1, b1_layout.size(), 202);
     fill(a3, eight.size(), 201);
-    let end_at_eight = alloc.heap.0.oom_handler.0.end_addr();
+    let end_at_eight = alloc.heap().0.oom_handler.0.end_addr();
     let one = layout(1024 * 1024, 8);
     let a4 = alloc.realloc(a3, eight, one.size());
     assert_eq!(a4, a3);
     assert_eq!(
-        alloc.heap.0.oom_handler.4.end as usize,
+        alloc.heap().0.oom_handler.4.end as usize,
         (a4 as usize) + one.size()
     );
     check(a4, one.size(), 201);
     check(b1, b1_layout.size(), 202);
     let a5 = alloc.realloc(a4, one, eight.size());
     assert_eq!(a5, a4);
-    assert_eq!(alloc.heap.0.oom_handler.0.end_addr(), end_at_eight);
+    assert_eq!(alloc.heap().0.oom_handler.0.end_addr(), end_at_eight);
     check(a5, one.size(), 201);
     check(b1, b1_layout.size(), 202);
     alloc.dealloc(a5, eight);
@@ -665,25 +690,25 @@ fn top_block_gap_overflow_claims_above_and_reclaims_old_top() {
     assert!(!temp_big.is_null() && (temp_big as usize) >= (a_top as usize) + 4 * 1024 * 1024);
     let (_, _, _, f1, fm1) = memory_stats();
     assert!(f1 > f0 && fm1 >= 4 * 1024 * 1024);
-    assert!(!alloc.heap.0.oom_handler.4.at_end);
+    assert!(!alloc.heap().0.oom_handler.4.at_end);
     fill(temp_big, temp_layout.size(), 212);
     check(a_top, four.size(), 211);
     alloc.dealloc(temp_big, temp_layout);
-    assert!(alloc.heap.0.oom_handler.4.at_end);
-    let calls = alloc.heap.0.oom_handler.0 .3;
+    assert!(alloc.heap().0.oom_handler.4.at_end);
+    let calls = alloc.heap().0.oom_handler.0 .3;
     let five = layout(5 * 1024 * 1024, 8);
     let a_stay = alloc.realloc(a_top, four, five.size());
     assert_eq!(a_stay, a_top);
-    assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+    assert_eq!(alloc.heap().0.oom_handler.0 .3, calls);
     check(a_stay, four.size(), 211);
     fill(a_stay, five.size(), 211);
-    let top = alloc.heap.0.oom_handler.4;
-    let heap_acme = alloc.heap.0.oom_handler.1.get_base_acme().unwrap().1 as usize;
+    let top = alloc.heap().0.oom_handler.4;
+    let heap_acme = alloc.heap().0.oom_handler.1.get_base_acme().unwrap().1 as usize;
     let gap = (top.base as usize) - heap_acme;
     let big_layout = layout(4 * 1024 * 1024, 8);
     let big = alloc.alloc(big_layout);
     assert!(!big.is_null() && (big as usize) >= (a_stay as usize) + 5 * 1024 * 1024);
-    assert!(!alloc.heap.0.oom_handler.4.at_end);
+    assert!(!alloc.heap().0.oom_handler.4.at_end);
     fill(big, big_layout.size(), 213);
     check(a_stay, five.size(), 211);
     let six = layout(6 * 1024 * 1024, 8);
@@ -692,12 +717,12 @@ fn top_block_gap_overflow_claims_above_and_reclaims_old_top() {
     check(a2, five.size(), 211);
     check(big, big_layout.size(), 213);
     fill(a2, six.size(), 211);
-    let calls = alloc.heap.0.oom_handler.0 .3;
+    let calls = alloc.heap().0.oom_handler.0 .3;
     let reuse_layout = layout(gap + five.size() - 64 * 1024, 8);
     let reuse = alloc.alloc(reuse_layout);
     assert!(
         !reuse.is_null()
-            && alloc.heap.0.oom_handler.0 .3 == calls
+            && alloc.heap().0.oom_handler.0 .3 == calls
             && (reuse as usize) < (big as usize)
     );
     fill(reuse, reuse_layout.size(), 214);
@@ -751,7 +776,7 @@ fn two_tables_grow_in_turn_and_second_promotes_after_first_is_freed() {
     assert!(!b2.is_null());
     check(b2, one.size(), 222);
     fill(b2, two.size(), 222);
-    assert_eq!(alloc.heap.0.oom_handler.4.base, a_top);
+    assert_eq!(alloc.heap().0.oom_handler.4.base, a_top);
     check(a_top, four.size(), 221);
     let five = layout(5 * 1024 * 1024, 8);
     let a5 = alloc.realloc(a_top, four, five.size());
@@ -765,18 +790,18 @@ fn two_tables_grow_in_turn_and_second_promotes_after_first_is_freed() {
     assert!(!b3.is_null());
     check(b3, two.size(), 222);
     fill(b3, three.size(), 222);
-    assert_eq!(alloc.heap.0.oom_handler.4.base, a5);
+    assert_eq!(alloc.heap().0.oom_handler.4.base, a5);
     check(a5, five.size(), 221);
     wind::heap::CELL_TABLE.store(b3 as usize, Relaxed);
     alloc.dealloc(a5, five);
-    assert!(alloc.heap.0.oom_handler.4.base.is_null());
+    assert!(alloc.heap().0.oom_handler.4.base.is_null());
     check(b3, three.size(), 222);
     wind::heap::CELL_TABLE.store(b3 as usize, Relaxed);
     let b4 = alloc.realloc(b3, three, four.size());
     assert!(!b4.is_null());
     check(b4, three.size(), 222);
     fill(b4, four.size(), 222);
-    assert_eq!(alloc.heap.0.oom_handler.4.base, b4);
+    assert_eq!(alloc.heap().0.oom_handler.4.base, b4);
     alloc.dealloc(b4, four);
     wind::heap::clear_cell_table_hint();
 }
@@ -793,7 +818,7 @@ fn small_table_promotes_at_256_kib_and_reuses_mapped_tail() {
     fill(tmp, tmp_layout.size(), 232);
     check(a, small.size(), 231);
     alloc.dealloc(tmp, tmp_layout);
-    let before = alloc.heap.0.oom_handler.0.total_bytes();
+    let before = alloc.heap().0.oom_handler.0.total_bytes();
     wind::heap::CELL_TABLE.store(a as usize, Relaxed);
     let two_fifty_six = layout(256 * 1024, 8);
     let a_top = alloc.realloc(a, small, two_fifty_six.size());
@@ -810,7 +835,7 @@ fn small_table_promotes_at_256_kib_and_reuses_mapped_tail() {
         fill(a_top, next, 231);
         size = next;
     }
-    assert_eq!(alloc.heap.0.oom_handler.0.total_bytes(), before);
+    assert_eq!(alloc.heap().0.oom_handler.0.total_bytes(), before);
     check(a_top, 1024 * 1024, 231);
     alloc.dealloc(a_top, layout(1152 * 1024, 8));
     wind::heap::clear_cell_table_hint();
@@ -905,26 +930,26 @@ fn hi_span_trims_freed_bottom_and_top_extends_in_place() {
     let ast_layout = layout(4 * 1024 * 1024, 8);
     let ast = alloc.alloc(ast_layout);
     assert!(!ast.is_null() && (ast as usize) >= (a_top as usize) + four.size());
-    assert!(!alloc.heap.0.oom_handler.4.at_end);
+    assert!(!alloc.heap().0.oom_handler.4.at_end);
     fill(ast, ast_layout.size(), 252);
     let keep_layout = layout(2 * 1024 * 1024, 8);
     let keep = alloc.alloc(keep_layout);
     assert!(!keep.is_null() && (keep as usize) >= (ast as usize) + ast_layout.size());
     fill(keep, keep_layout.size(), 253);
     alloc.dealloc(ast, ast_layout);
-    assert!(!alloc.heap.0.oom_handler.4.at_end);
+    assert!(!alloc.heap().0.oom_handler.4.at_end);
     let (_, s0, _, _, _) = memory_stats();
-    let calls = alloc.heap.0.oom_handler.0 .3;
+    let calls = alloc.heap().0.oom_handler.0 .3;
     let seven = layout(7 * 1024 * 1024, 8);
     let a2 = alloc.realloc(a_top, four, seven.size());
     assert_eq!(a2, a_top);
     assert_eq!(memory_stats().1, s0);
-    assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+    assert_eq!(alloc.heap().0.oom_handler.0 .3, calls);
     check(a2, four.size(), 251);
     check(keep, keep_layout.size(), 253);
     fill(a2, seven.size(), 251);
     alloc.dealloc(keep, keep_layout);
-    assert!(alloc.heap.0.oom_handler.4.at_end);
+    assert!(alloc.heap().0.oom_handler.4.at_end);
     let nine = layout(9 * 1024 * 1024, 8);
     let a3 = alloc.realloc(a2, seven, nine.size());
     assert!(!a3.is_null());
@@ -941,19 +966,19 @@ fn alloc_zeroed_skips_fresh_and_clears_reuse_shrink_slide_aligned_and_hi_span() 
     assert!(!init.is_null());
     fill_byte(init, init_layout.size(), 0xA5);
     alloc.dealloc(init, init_layout);
-    let s0 = alloc.heap.1;
+    let s0 = alloc.heap().1;
     let four = layout(4 << 20, 8);
     let p = alloc.alloc_zeroed(four);
     assert!(!p.is_null());
     check_zero(p, four.size());
-    assert!(alloc.heap.1 - s0 >= (3 << 20));
+    assert!(alloc.heap().1 - s0 >= (3 << 20));
     fill_byte(p, four.size(), 0x5A);
     alloc.dealloc(p, four);
-    let s1 = alloc.heap.1;
+    let s1 = alloc.heap().1;
     let p2 = alloc.alloc_zeroed(four);
     assert!(!p2.is_null());
     check_zero(p2, four.size());
-    assert_eq!(alloc.heap.1, s1);
+    assert_eq!(alloc.heap().1, s1);
     fill_byte(p2, four.size(), 0x3C);
     alloc.dealloc(p2, four);
     let one = layout(1 << 20, 8);
@@ -971,8 +996,8 @@ fn alloc_zeroed_skips_fresh_and_clears_reuse_shrink_slide_aligned_and_hi_span() 
     let list = alloc.alloc(list_layout);
     assert!(!list.is_null());
     fill_byte(list, list_layout.size(), 0x42);
-    let top_base = alloc.heap.0.oom_handler.4.base as usize;
-    let heap_acme = alloc.heap.0.oom_handler.1.get_base_acme().unwrap().1 as usize;
+    let top_base = alloc.heap().0.oom_handler.4.base as usize;
+    let heap_acme = alloc.heap().0.oom_handler.1.get_base_acme().unwrap().1 as usize;
     let gap = top_base - heap_acme;
     wind::heap::set_room_request(0, 0, gap - 256 * 1024 + 1);
     let two_m16 = layout(two.size() - 16, 8);
@@ -985,7 +1010,7 @@ fn alloc_zeroed_skips_fresh_and_clears_reuse_shrink_slide_aligned_and_hi_span() 
     assert!(!hi.is_null());
     assert!((hi as usize) >= (top3 as usize) + two_m16.size());
     check_zero(hi, hi_layout.size());
-    assert!(alloc.heap.1 > s1);
+    assert!(alloc.heap().1 > s1);
     fill_byte(hi, hi_layout.size(), 0x77);
     alloc.dealloc(hi, hi_layout);
     alloc.dealloc(top3, two_m16);
@@ -1130,7 +1155,11 @@ fn alloc_zeroed_two_grows_clears_first_grow_tag() {
     assert!(tag_addr < p as usize + (4 << 20) - ZERO_GUARD);
     // SAFETY: `tag_addr` lies inside the live block and is word-aligned.
     // Reading it observes talc's first-grow footer before zeroing runs.
-    let tag_word = unsafe { (tag_addr as *const usize).read_unaligned() };
+    let tag_word = unsafe {
+        p.add(tag_addr - p as usize)
+            .cast::<usize>()
+            .read_unaligned()
+    };
     assert_ne!(tag_word, 0);
     // SAFETY: `p` is live for 4 MiB and `fresh_from` is the last grow's pre-grow end.
     // Zeroing verifies the first grow's tag is cleared as part of the guarded prefix.
@@ -1148,7 +1177,7 @@ fn alloc_zeroed_dirty_page_source_clears_everything() {
     let two = layout(2 << 20, 8);
     let p = alloc.alloc_zeroed(two);
     assert!(!p.is_null());
-    assert_eq!(alloc.heap.1, 0);
+    assert_eq!(alloc.heap().1, 0);
     check_zero(p, two.size());
     alloc.dealloc(p, two);
     alloc.dealloc(init, init_layout);
@@ -1165,26 +1194,26 @@ fn shrink_top_tail_is_reused_by_hi_span_without_growing_memory() {
     let top4 = alloc.realloc(top, one, four.size());
     assert!(!top4.is_null() && top4 != top);
     fill_byte(top4, four.size(), 0xDD);
-    let end_at_four = alloc.heap.0.oom_handler.0.end_addr();
+    let end_at_four = alloc.heap().0.oom_handler.0.end_addr();
     let top1 = alloc.realloc(top4, four, one.size());
     assert_eq!(top1, top4);
     assert_eq!(
-        alloc.heap.0.oom_handler.4.end as usize,
+        alloc.heap().0.oom_handler.4.end as usize,
         (top1 as usize) + one.size()
     );
-    let skipped_before = alloc.heap.1;
+    let skipped_before = alloc.heap().1;
     let two = layout(2 << 20, 8);
     let hi = alloc.alloc_zeroed(two);
     assert!(!hi.is_null());
     assert!((hi as usize) >= (top1 as usize) + one.size());
-    assert_eq!(alloc.heap.0.oom_handler.0.end_addr(), end_at_four);
-    assert_eq!(alloc.heap.1, skipped_before);
+    assert_eq!(alloc.heap().0.oom_handler.0.end_addr(), end_at_four);
+    assert_eq!(alloc.heap().1, skipped_before);
     check_zero(hi, two.size());
     alloc.dealloc(hi, two);
-    assert!(alloc.heap.0.oom_handler.4.at_end);
+    assert!(alloc.heap().0.oom_handler.4.at_end);
     let top4_again = alloc.realloc(top1, one, four.size());
     assert_eq!(top4_again, top1);
-    assert_eq!(alloc.heap.0.oom_handler.0.end_addr(), end_at_four);
+    assert_eq!(alloc.heap().0.oom_handler.0.end_addr(), end_at_four);
     alloc.dealloc(top4_again, four);
     assert_eq!(wind::heap::cell_table_hint(), 0);
 }
