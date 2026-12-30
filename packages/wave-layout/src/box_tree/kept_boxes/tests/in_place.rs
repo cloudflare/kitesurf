@@ -397,6 +397,39 @@ fn a_scrolled_box_in_the_text_keeps_its_offset() {
 }
 
 #[test]
+fn text_that_comes_or_goes_matches_a_fresh_page() {
+    let cases = [
+        ("empty style", "#x:empty{height:20px}", "<p id='x'>one</p>"),
+        (
+            "counters",
+            "body{counter-reset:n} #x{counter-increment:n} #x::before{content:counter(n)}",
+            "<p id='x'>one</p>",
+        ),
+        (
+            "auto direction",
+            "#x{width:80px}",
+            "<p id='x' dir='auto'>one</p>",
+        ),
+        (
+            "first letter",
+            "#x::first-letter{font-size:30px;color:red}",
+            "<p id='x'>one</p>",
+        ),
+    ];
+    for (name, css, html) in cases {
+        for edit in [Edit::Set, Edit::Replace] {
+            let mut page = Page::new(css, &format!("{html}<p>after</p>"));
+            let element = page.only("#x");
+            for value in ["", "two", " ", "שלום"] {
+                page.edit(element, edit, value);
+                page.layout();
+                page.assert_same_as_fresh(&format!("{name}: {edit:?} {value:?}"));
+            }
+        }
+    }
+}
+
+#[test]
 fn the_lines_of_older_texts_do_not_pile_up() {
     let mut page = Page::new("", "<p id='x'>text</p><p>after</p>");
     let element = page.only("#x");

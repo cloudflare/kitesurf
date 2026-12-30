@@ -294,7 +294,7 @@ impl LayoutEngine {
             .filter(|&child| Some(child) != summary)
             .collect();
         let fonts = Some(&text.fonts);
-        let new = build_children(&mut self.boxes, doc, fonts, wrapper, &nodes, None);
+        let new = build_children(&mut self.boxes, doc, fonts, wrapper, &nodes, None, true);
         let fit = new.filter(|new| self.built_children_fit(wrapper, new));
         let Some(new) = fit else {
             return false;
@@ -399,7 +399,7 @@ impl LayoutEngine {
         let mut nodes = Vec::new();
         for_each_flat_child(doc, node, |child| nodes.push(child));
         let fonts = Some(&text.fonts);
-        let new = build_children(&mut self.boxes, doc, fonts, box_id, &nodes, None);
+        let new = build_children(&mut self.boxes, doc, fonts, box_id, &nodes, None, true);
         let fit = new.filter(|new| self.built_children_fit(box_id, new));
         let Some(new) = fit else {
             self.restore_auto_skips(&added_skipped, &added_applied);

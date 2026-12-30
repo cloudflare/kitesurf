@@ -70,7 +70,7 @@ impl LayoutEngine {
         if !is_plain_page {
             return InPlaceOutcome::Refused;
         }
-        let Some(mut edits) = Edits::of(doc, dirty, changes) else {
+        let Some(mut edits) = Edits::of(doc, dirty, changes, self) else {
             return InPlaceOutcome::Refused;
         };
         let mut freed: Vec<BoxId> = Vec::new();

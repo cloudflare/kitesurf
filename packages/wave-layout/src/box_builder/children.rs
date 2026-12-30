@@ -37,8 +37,8 @@ pub(crate) fn number_before_first(doc: &Document, list: NodeId) -> Option<i32> {
     Some(start.unwrap_or(1).saturating_sub(1))
 }
 
-/// Build the children `nodes` of a block that also has children of block level next to them, and
-/// do not link them yet. Their items go on in `list` from the number with it.
+/// Build the children `nodes` of a block, and do not link them yet. `has_block` tells of a block
+/// level child beside them that is not among them. Their items go on in `list` from its number.
 pub(crate) fn build_children(
     tree: &mut BoxTree,
     doc: &Document,
@@ -46,6 +46,7 @@ pub(crate) fn build_children(
     block: BoxId,
     nodes: &[NodeId],
     list: Option<(NodeId, i32)>,
+    has_block: bool,
 ) -> Option<NewChildren> {
     let block = *tree.get(block)?;
     let (first_box, first_style) = (tree.box_slots(), tree.style_count());
@@ -61,7 +62,7 @@ pub(crate) fn build_children(
     }
     let children = std::mem::take(&mut builder.child_stack);
     let children = builder.wrap_orphan_table_children(children, block.style_id, block.kind);
-    let boxes = builder.wrap_runs(children, block.style_id, true);
+    let boxes = builder.wrap_runs(children, block.style_id, has_block);
     let new = NewChildren {
         boxes,
         has_loose_items: builder.has_loose_items,
