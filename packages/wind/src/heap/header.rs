@@ -227,24 +227,35 @@ impl super::Heap {
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn alloc_inline_promise_fast(&mut self, proto: Option<ObjectId>) -> ObjectId {
-        let head = self.free_heads[0];
-        if let Some(id) = ObjectId::from_raw(head)
-            && let Some([g0, g1]) = self.cells.get_mut(head as usize..head as usize + 2)
-        {
-            let proto_raw = proto.map_or(0, ObjectId::raw);
-            let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
-            let word3 = u64::from(FLAG_EXTENSIBLE)
-                | (u64::from(ObjectKind::Promise.as_u8()) << 16)
-                | (u64::from(super::promise::PROMISE_INLINE_PENDING) << 32);
+        let granule = if self.free_heads[0] != 0 {
+            self.free_heads[0]
+        } else if self.bump_next[0] + 2 <= self.bump_end[0] {
+            self.bump_next[0]
+        } else {
+            return self.alloc_inline_promise_slow(proto);
+        };
+        let Some(id) = ObjectId::from_raw(granule) else {
+            return self.alloc_inline_promise_slow(proto);
+        };
+        let Some([g0, g1]) = self.cells.get_mut(granule as usize..granule as usize + 2) else {
+            return self.alloc_inline_promise_slow(proto);
+        };
+        if self.free_heads[0] != 0 {
             self.free_heads[0] = g0[0] as u32;
-            *g0 = [word0, 0];
-            *g1 = [0, word3];
-            self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
-            self.alloc_count += 1;
-            self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
-            return id;
+        } else {
+            self.bump_next[0] = granule + 2;
         }
-        self.alloc_inline_promise_slow(proto)
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE)
+            | (u64::from(ObjectKind::Promise.as_u8()) << 16)
+            | (u64::from(super::promise::PROMISE_INLINE_PENDING) << 32);
+        *g0 = [word0, 0];
+        *g1 = [0, word3];
+        self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+        id
     }
 
     #[cfg(not(feature = "gc_zeal"))]
@@ -269,34 +280,45 @@ impl super::Heap {
         promise: ObjectId,
         shortcut: u32,
     ) -> ObjectId {
-        let head = self.free_heads[1];
-        if let Some(id) = ObjectId::from_raw(head)
-            && let Some([g0, g1, g2]) = self.cells.get_mut(head as usize..head as usize + 3)
-        {
-            let proto_raw = proto.map_or(0, ObjectId::raw);
-            let flags = FLAG_EXTENSIBLE
-                | FLAG_CALLABLE
-                | crate::builtins::FLAG_NON_CONSTRUCTIBLE
-                | FLAG_INLINE_RESOLVING;
-            let word0 = u64::from(shape.0) | (u64::from(proto_raw) << 32);
-            let word2 = u64::from(promise.raw()) | (u64::from(shortcut) << 32);
-            let word3 = u64::from(flags)
-                | (u64::from(ObjectKind::NativeFn.as_u8()) << 16)
-                | (u64::from(super::SlabClass::Class1.inline_slots()) << 24)
-                | (u64::from(fn_index) << 32);
+        let granule = if self.free_heads[1] != 0 {
+            self.free_heads[1]
+        } else if self.bump_next[1] + 3 <= self.bump_end[1] {
+            self.bump_next[1]
+        } else {
+            return self.alloc_resolving_fn_slow(shape, proto, fn_index, promise, shortcut);
+        };
+        let Some(id) = ObjectId::from_raw(granule) else {
+            return self.alloc_resolving_fn_slow(shape, proto, fn_index, promise, shortcut);
+        };
+        let Some([g0, g1, g2]) = self.cells.get_mut(granule as usize..granule as usize + 3) else {
+            return self.alloc_resolving_fn_slow(shape, proto, fn_index, promise, shortcut);
+        };
+        if self.free_heads[1] != 0 {
             self.free_heads[1] = g0[0] as u32;
-            *g0 = [word0, 0];
-            *g1 = [word2, word3];
-            *g2 = [
-                crate::value::Value::from_i32(1).to_bits(),
-                crate::value::Value::from_string(crate::value::StringId::EMPTY).to_bits(),
-            ];
-            self.live_bytes += super::SlabClass::Class1.cell_bytes() as usize;
-            self.alloc_count += 1;
-            self.allocs_since_gc[1] = self.allocs_since_gc[1].saturating_add(1);
-            return id;
+        } else {
+            self.bump_next[1] = granule + 3;
         }
-        self.alloc_resolving_fn_slow(shape, proto, fn_index, promise, shortcut)
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let flags = FLAG_EXTENSIBLE
+            | FLAG_CALLABLE
+            | crate::builtins::FLAG_NON_CONSTRUCTIBLE
+            | FLAG_INLINE_RESOLVING;
+        let word0 = u64::from(shape.0) | (u64::from(proto_raw) << 32);
+        let word2 = u64::from(promise.raw()) | (u64::from(shortcut) << 32);
+        let word3 = u64::from(flags)
+            | (u64::from(ObjectKind::NativeFn.as_u8()) << 16)
+            | (u64::from(super::SlabClass::Class1.inline_slots()) << 24)
+            | (u64::from(fn_index) << 32);
+        *g0 = [word0, 0];
+        *g1 = [word2, word3];
+        *g2 = [
+            crate::value::Value::from_i32(1).to_bits(),
+            crate::value::Value::from_string(crate::value::StringId::EMPTY).to_bits(),
+        ];
+        self.live_bytes += super::SlabClass::Class1.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[1] = self.allocs_since_gc[1].saturating_add(1);
+        id
     }
 
     #[cfg(not(feature = "gc_zeal"))]
@@ -338,24 +360,34 @@ impl super::Heap {
         payload: u64,
         aux_u32: u32,
     ) -> ObjectId {
-        let head = self.free_heads[0];
-        if let Some(id) = ObjectId::from_raw(head)
-            && let Some([g0, g1]) = self.cells.get_mut(head as usize..head as usize + 2)
-        {
-            let word0 =
-                u64::from(ShapeId::EMPTY.0) | (u64::from(proto.map_or(0, ObjectId::raw)) << 32);
-            let word3 = u64::from(FLAG_EXTENSIBLE)
-                | (u64::from(kind.as_u8()) << 16)
-                | (u64::from(aux_u32) << 32);
+        let granule = if self.free_heads[0] != 0 {
+            self.free_heads[0]
+        } else if self.bump_next[0] + 2 <= self.bump_end[0] {
+            self.bump_next[0]
+        } else {
+            return self.alloc_c0_payload_slow(kind, proto, payload, aux_u32);
+        };
+        let Some(id) = ObjectId::from_raw(granule) else {
+            return self.alloc_c0_payload_slow(kind, proto, payload, aux_u32);
+        };
+        let Some([g0, g1]) = self.cells.get_mut(granule as usize..granule as usize + 2) else {
+            return self.alloc_c0_payload_slow(kind, proto, payload, aux_u32);
+        };
+        if self.free_heads[0] != 0 {
             self.free_heads[0] = g0[0] as u32;
-            *g0 = [word0, 0];
-            *g1 = [payload, word3];
-            self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
-            self.alloc_count += 1;
-            self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
-            return id;
+        } else {
+            self.bump_next[0] = granule + 2;
         }
-        self.alloc_c0_payload_slow(kind, proto, payload, aux_u32)
+        let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto.map_or(0, ObjectId::raw)) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE)
+            | (u64::from(kind.as_u8()) << 16)
+            | (u64::from(aux_u32) << 32);
+        *g0 = [word0, 0];
+        *g1 = [payload, word3];
+        self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+        id
     }
 
     #[cfg(not(feature = "gc_zeal"))]

@@ -18,11 +18,12 @@ pub(crate) use functions::{
     module_url_resolver, try_outcome,
 };
 pub use jobs::{Job, MicrotaskQueue, drain_microtasks, run_job};
+pub(crate) use jobs::JobQueue;
 pub(crate) use protocol::{is_plain as is_plain_promise, protocol_is_intact};
 pub(crate) use reactions::{await_value, enqueue_reaction, resolve_intrinsic, wait_for};
 pub(crate) use state::{
     new_promise, new_rejected_promise_deferred, new_resolved_promise, reject_from_executor,
-    reject_promise, report_deferred_rejection, resolve_promise,
+    reject_promise, report_deferred_rejection, resolve_promise, settle_fulfilled_inline,
 };
 
 /// Answers a plain `Promise` shortcut call and returns `Value::EMPTY` to fall back.
@@ -39,6 +40,7 @@ pub(crate) fn call_shortcut(
     match kind {
         2 => statics::resolve_shortcut(vm, this, first).to_bits(),
         0 | 1 => reactions::then_shortcut(vm, host, this, first, second, kind == 1).to_bits(),
+        3 => reactions::finally_shortcut(vm, host, this, first).to_bits(),
         _ => Value::EMPTY.to_bits(),
     }
 }

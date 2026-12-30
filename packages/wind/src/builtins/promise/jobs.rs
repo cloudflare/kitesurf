@@ -10,8 +10,10 @@ use alloc::collections::VecDeque;
 use crate::builtins::object::is_callable;
 use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::promise::PROMISE_INLINE_FULFILLED;
-use crate::heap::{ObjectKind, Reaction, ReactionTarget};
+use crate::heap::promise::{
+    PROMISE_INLINE_ADOPT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_PENDING, PROMISE_SPILLED,
+};
+use crate::heap::{FLAG_CLEAN, ObjectKind, Reaction, ReactionTarget};
 use crate::host::RejectionOp;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
@@ -42,6 +44,116 @@ enum Kind {
 // A page that starts many promises at once has a job for each of them in the queue, which grows
 // by doubling. So one more word per job can cost it a megabyte.
 const _: () = assert!(size_of::<Job>() == 32);
+
+const EMPTY_JOB: Job = Job(Kind::Callback(Value::UNDEFINED));
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct JobQueue {
+    buf: alloc::vec::Vec<Job>,
+    head: usize,
+    len: usize,
+}
+
+impl JobQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: alloc::vec::Vec::new(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        if self.len == 0 {
+            self.buf = alloc::vec::Vec::new();
+            self.head = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_back(&mut self, job: Job) {
+        let cap = self.buf.len();
+        if self.len < cap {
+            let slot = (self.head.wrapping_add(self.len)) & (cap - 1);
+            self.buf[slot] = job;
+            self.len += 1;
+            return;
+        }
+        self.push_back_grow(job);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_back_grow(&mut self, job: Job) {
+        let new_cap = (self.buf.len() * 2).max(16);
+        let mut new_buf = alloc::vec![EMPTY_JOB; new_cap];
+        if self.len != 0 {
+            let mask = self.buf.len() - 1;
+            for (i, slot) in new_buf.iter_mut().take(self.len).enumerate() {
+                *slot = self.buf[self.head.wrapping_add(i) & mask];
+            }
+        }
+        new_buf[self.len] = job;
+        self.buf = new_buf;
+        self.head = 0;
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    pub(crate) fn front(&self) -> Option<&Job> {
+        if self.len == 0 {
+            return None;
+        }
+        self.buf.get(self.head & (self.buf.len() - 1))
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn peek_ahead(&self, offset: usize) -> Option<&Job> {
+        if offset >= self.len {
+            return None;
+        }
+        self.buf
+            .get(self.head.wrapping_add(offset) & (self.buf.len() - 1))
+    }
+
+    #[inline(always)]
+    pub(crate) fn pop_front(&mut self) -> Option<Job> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.buf.len() - 1;
+        let job = self.buf[self.head & mask];
+        self.head = self.head.wrapping_add(1);
+        self.len -= 1;
+        Some(job)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Job> {
+        (0..self.len).map(move |i| &self.buf[self.head.wrapping_add(i) & (self.buf.len() - 1)])
+    }
+}
 
 impl Job {
     pub(super) fn react(reaction: Reaction, outcome: Result<Value, Value>) -> Self {
@@ -94,6 +206,11 @@ pub(super) fn enqueue(vm: &mut Vm, host: Host<'_>, job: Job) {
     if !vm.skip_host_microtask && enqueue_host(vm, host, job) {
         return;
     }
+    enqueue_local(vm, job);
+}
+
+#[inline(always)]
+fn enqueue_local(vm: &mut Vm, job: Job) {
     if vm.microtasks.len() == vm.microtasks.capacity() {
         reserve_microtask_room(vm);
     }
@@ -227,6 +344,9 @@ fn drain_slow(vm: &mut Vm, host: Host<'_>, max_steps: usize, guarded: bool) -> R
     if vm.microtasks.is_empty() && vm.microtasks.capacity() > 1024 {
         vm.microtasks.shrink_to_fit();
     }
+    if vm.microtasks.is_empty() && !vm.async_record_pool.is_empty() {
+        crate::vm::clear_async_record_pool(vm);
+    }
     Ok(count)
 }
 
@@ -284,6 +404,37 @@ fn call_then_cold(
 }
 
 #[inline(always)]
+fn settle_fulfilled_drain(vm: &mut Vm, host: Host<'_>, promise: ObjectId, value: Value) {
+    let idx = promise.raw() as usize + 1;
+    let Some(&[payload, word]) = vm.heap.cells.get(idx) else {
+        return;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return;
+    }
+    if tag != PROMISE_SPILLED {
+        let reaction = state::decode_fulfilled_inline_reaction(tag, payload);
+        let mut new_word = (word & 0xFFFF_FFFF) | (u64::from(PROMISE_INLINE_FULFILLED) << 32);
+        if value.is_gc_managed() && word & u64::from(FLAG_CLEAN) != 0 {
+            vm.heap.record_write(promise);
+            new_word &= !u64::from(FLAG_CLEAN);
+        }
+        if let Some(cell) = vm.heap.cells.get_mut(idx) {
+            *cell = [value.to_bits(), new_word];
+        }
+        if let Some(reaction) = reaction {
+            enqueue(vm, host, Job::react(reaction, Ok(value)));
+        }
+        return;
+    }
+    state::settle_fulfilled(vm, host, promise, value);
+}
+
+#[inline(always)]
 fn settle_derived_fast(
     vm: &mut Vm,
     host: Host<'_>,
@@ -297,14 +448,14 @@ fn settle_derived_fast(
         return;
     }
     if !result.is_object() {
-        state::settle_fulfilled(vm, host, promise, result);
+        settle_fulfilled_drain(vm, host, promise, result);
         return;
     }
     if let Some(id) = result.as_object()
         && id != promise
         && crate::vm::lookup_data(vm, id, vm.atom_then).is_some_and(|t| !t.is_object())
     {
-        state::settle_fulfilled(vm, host, promise, result);
+        settle_fulfilled_drain(vm, host, promise, result);
         return;
     }
     resolve_derived_cold(vm, host, promise, result, root_base);
@@ -333,6 +484,7 @@ fn run_react(
     rejected: bool,
     result: Value,
     root_base: usize,
+    cache: &mut crate::vm::ReactionChunkCache,
 ) -> R<()> {
     match reaction {
         Reaction::Adopt(promise) => {
@@ -354,6 +506,7 @@ fn run_react(
                 rejected,
                 result,
                 root_base,
+                cache,
             )?;
         }
         Reaction::Await { frame, promise } => {
@@ -367,6 +520,31 @@ fn run_react(
         Reaction::Element { combinator, index } => {
             vm.charge_one_step()?;
             run_element_job(vm, host, combinator, index, rejected, result, root_base);
+        }
+        Reaction::Finally {
+            on_finally,
+            derived,
+        } => {
+            vm.charge_one_step()?;
+            run_finally_fast(
+                vm, host, on_finally, derived, rejected, result, root_base, cache,
+            )?;
+        }
+        Reaction::DelayAdopt(derived) => {
+            vm.charge_one_step()?;
+            if protocol::protocol_is_intact(vm) {
+                enqueue(
+                    vm,
+                    host,
+                    Job::react(
+                        Reaction::Adopt(derived),
+                        if rejected { Err(result) } else { Ok(result) },
+                    ),
+                );
+            } else {
+                reactions::delay_adopt_slow(vm, host, derived, rejected, result);
+                vm.heap.roots.truncate(root_base);
+            }
         }
     }
     Ok(())
@@ -393,7 +571,20 @@ fn run_handlers_fast(
     rejected: bool,
     result: Value,
     root_base: usize,
+    cache: &mut crate::vm::ReactionChunkCache,
 ) -> R<()> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(Job(Kind::React {
+        reaction: Reaction::Handlers {
+            on_fulfilled: Some(h),
+            ..
+        },
+        ..
+    })) = vm.microtasks.peek_ahead(4)
+        && let Some(cell) = vm.heap.cells.get(h.raw() as usize + 1)
+    {
+        crate::platform::prefetch_read(cell);
+    }
     let (handler, value) = if rejected {
         (on_rejected, result)
     } else {
@@ -416,12 +607,59 @@ fn run_handlers_fast(
         return Ok(());
     };
     vm.root_temp(Value::from_object(derived));
-    let outcome = crate::vm::call_reaction_handler_slot(vm, host, handler, value);
+    let outcome = crate::vm::call_reaction_handler_cached_slot(vm, host, handler, value, cache);
     if vm.is_terminated() {
         vm.heap.roots.truncate(root_base);
         return Err(drain_failure_cold(vm));
     }
     settle_handler_outcome(vm, host, derived, outcome);
+    vm.heap.roots.truncate(root_base);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_finally_fast(
+    vm: &mut Vm,
+    host: Host<'_>,
+    on_finally: ObjectId,
+    derived: ObjectId,
+    rejected: bool,
+    result: Value,
+    root_base: usize,
+    cache: &mut crate::vm::ReactionChunkCache,
+) -> R<()> {
+    vm.root_temp(Value::from_object(derived));
+    if result.is_gc_managed() {
+        vm.root_temp(result);
+    }
+    let outcome = crate::vm::call_reaction_handler_zero_slot(vm, host, on_finally, cache);
+    if vm.is_terminated() {
+        vm.heap.roots.truncate(root_base);
+        return Err(drain_failure_cold(vm));
+    }
+    match outcome {
+        Err(reason) => {
+            if reason.is_gc_managed() {
+                vm.root_temp(reason);
+            }
+            state::reject_promise(vm, host, derived, reason);
+        }
+        Ok(res) => {
+            if !res.is_object() && protocol::protocol_is_intact(vm) {
+                enqueue(
+                    vm,
+                    host,
+                    Job::react(
+                        Reaction::DelayAdopt(derived),
+                        if rejected { Err(result) } else { Ok(result) },
+                    ),
+                );
+            } else {
+                reactions::finish_finally_slow(vm, host, derived, res, rejected, result);
+            }
+        }
+    }
     vm.heap.roots.truncate(root_base);
     Ok(())
 }
@@ -434,7 +672,7 @@ fn settle_handler_outcome(
     outcome: Result<Value, Value>,
 ) {
     match outcome {
-        Ok(res) if !res.is_object() => state::settle_fulfilled(vm, host, derived, res),
+        Ok(res) if !res.is_object() => settle_fulfilled_drain(vm, host, derived, res),
         Ok(res) => settle_object_outcome(vm, host, derived, res),
         Err(reason) => state::reject_promise(vm, host, derived, reason),
     }
@@ -455,7 +693,7 @@ fn settle_object_outcome(vm: &mut Vm, host: Host<'_>, derived: ObjectId, res: Va
         && id != derived
         && crate::vm::lookup_data(vm, id, vm.atom_then).is_some_and(|t| !t.is_object())
     {
-        state::settle_fulfilled(vm, host, derived, res);
+        settle_fulfilled_drain(vm, host, derived, res);
         return;
     }
     vm.root_temp(res);
@@ -557,8 +795,142 @@ fn run_cold_job(vm: &mut Vm, host: Host<'_>, job: Job, root_base: usize) -> R<()
 }
 
 #[inline(never)]
+fn drain_call_then_wave(vm: &mut Vm, count: &mut usize, max_steps: usize) -> R<()> {
+    if !vm.skip_host_microtask || !protocol::protocol_is_intact(vm) {
+        return Ok(());
+    }
+    let Some(proto) = vm.intrinsics.promise.proto else {
+        return Ok(());
+    };
+    let Some(then_id) = vm.intrinsics.promise.then else {
+        return Ok(());
+    };
+    let expected_header = u64::from(ShapeId::EMPTY.0) | (u64::from(proto.raw()) << 32);
+    while *count < max_steps {
+        let Some(front) = vm.microtasks.front() else {
+            break;
+        };
+        let (promise, thenable) = match front.0 {
+            Kind::CallThen {
+                promise,
+                thenable,
+                then,
+            } if then == then_id => (promise, thenable),
+            _ => break,
+        };
+        #[cfg(target_arch = "x86_64")]
+        if let Some(Job(Kind::CallThen {
+            thenable: ahead_id, ..
+        })) = vm.microtasks.peek_ahead(8)
+            && let Some(cell) = vm.heap.cells.get(ahead_id.raw() as usize)
+        {
+            crate::platform::prefetch_read(cell);
+        }
+        let index = thenable.raw() as usize;
+        let (payload, word) = {
+            let Some([first, second]) = vm.heap.cells.get(index..index + 2) else {
+                break;
+            };
+            if first[0] != expected_header
+                || ((second[1] >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8()
+            {
+                break;
+            }
+            let tag = (second[1] >> 32) as u32;
+            if tag != PROMISE_INLINE_FULFILLED && tag != PROMISE_INLINE_PENDING {
+                break;
+            }
+            (second[0], second[1])
+        };
+        let tag = (word >> 32) as u32;
+        vm.charge_one_step()?;
+        let _ = vm.microtasks.pop_front();
+        if tag == PROMISE_INLINE_FULFILLED {
+            enqueue_local(
+                vm,
+                Job::react(Reaction::Adopt(promise), Ok(Value::from_bits(payload))),
+            );
+        } else {
+            if word & u64::from(FLAG_CLEAN) != 0 {
+                vm.heap.record_write(thenable);
+            }
+            let new_word = (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN))
+                | (u64::from(PROMISE_INLINE_ADOPT) << 32);
+            if let Some(cell) = vm.heap.cells.get_mut(index + 1) {
+                *cell = [u64::from(promise.raw()), new_word];
+            }
+        }
+        *count += 1;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn drain_adopt_wave(vm: &mut Vm, count: &mut usize, max_steps: usize) -> R<()> {
+    if !vm.skip_host_microtask {
+        return Ok(());
+    }
+    while *count < max_steps {
+        let Some(front) = vm.microtasks.front() else {
+            break;
+        };
+        let (promise, result) = match front.0 {
+            Kind::React {
+                reaction: Reaction::Adopt(promise),
+                rejected: false,
+                result,
+            } if !result.is_object() => (promise, result),
+            _ => break,
+        };
+        #[cfg(target_arch = "x86_64")]
+        if let Some(Job(Kind::React {
+            reaction: Reaction::Adopt(ahead_p),
+            ..
+        })) = vm.microtasks.peek_ahead(8)
+            && let Some(cell) = vm.heap.cells.get(ahead_p.raw() as usize + 1)
+        {
+            crate::platform::prefetch_read(cell);
+        }
+        let idx = promise.raw() as usize + 1;
+        let (payload, word) = {
+            let Some(&[payload, word]) = vm.heap.cells.get(idx) else {
+                break;
+            };
+            if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+                break;
+            }
+            let tag = (word >> 32) as u32;
+            if tag == PROMISE_SPILLED {
+                break;
+            }
+            (payload, word)
+        };
+        let tag = (word >> 32) as u32;
+        vm.charge_one_step()?;
+        let _ = vm.microtasks.pop_front();
+        if tag != PROMISE_INLINE_FULFILLED {
+            let reaction = state::decode_fulfilled_inline_reaction(tag, payload);
+            let mut new_word = (word & 0xFFFF_FFFF) | (u64::from(PROMISE_INLINE_FULFILLED) << 32);
+            if result.is_gc_managed() && word & u64::from(FLAG_CLEAN) != 0 {
+                vm.heap.record_write(promise);
+                new_word &= !u64::from(FLAG_CLEAN);
+            }
+            if let Some(cell) = vm.heap.cells.get_mut(idx) {
+                *cell = [result.to_bits(), new_word];
+            }
+            if let Some(reaction) = reaction {
+                enqueue_local(vm, Job::react(reaction, Ok(result)));
+            }
+        }
+        *count += 1;
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
     let root_base = vm.heap.roots.len();
+    let mut cache = crate::vm::ReactionChunkCache::EMPTY;
     let mut count = 0usize;
     if max_steps > 0 {
         if vm.pending_error.is_some() {
@@ -573,6 +945,32 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
             break;
         }
         vm.safe_point(host);
+        let is_call_then = matches!(
+            vm.microtasks.front().map(|job| &job.0),
+            Some(Kind::CallThen { .. })
+        );
+        if is_call_then && vm.skip_host_microtask {
+            let before = count;
+            drain_call_then_wave(vm, &mut count, max_steps)?;
+            if count != before {
+                continue;
+            }
+        }
+        let is_adopt = matches!(
+            vm.microtasks.front().map(|job| &job.0),
+            Some(Kind::React {
+                reaction: Reaction::Adopt(_),
+                rejected: false,
+                result,
+            }) if !result.is_object()
+        );
+        if is_adopt && vm.skip_host_microtask {
+            let before = count;
+            drain_adopt_wave(vm, &mut count, max_steps)?;
+            if count != before {
+                continue;
+            }
+        }
         let Some(front) = vm.microtasks.front() else {
             break;
         };
@@ -593,7 +991,7 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
             } => {
                 let (reaction, rejected, result) = (*reaction, *rejected, *result);
                 let _ = vm.microtasks.pop_front();
-                run_react(vm, host, reaction, rejected, result, root_base)?;
+                run_react(vm, host, reaction, rejected, result, root_base, &mut cache)?;
             }
             Kind::Callback(_) | Kind::ReportRejection(_) => {
                 let job = *front;
@@ -608,6 +1006,9 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
     }
     if vm.microtasks.is_empty() && vm.microtasks.capacity() > 1024 {
         vm.microtasks.shrink_to_fit();
+    }
+    if vm.microtasks.is_empty() && !vm.async_record_pool.is_empty() {
+        crate::vm::clear_async_record_pool(vm);
     }
     Ok(count)
 }

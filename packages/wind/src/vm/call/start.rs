@@ -25,6 +25,23 @@ const ROOM: usize = 1024;
 
 pub(super) const CALL_WAYS: u64 = Entry::CALLS | Entry::ASYNC_SYNC;
 
+#[derive(Clone, Copy)]
+pub(crate) struct AsyncChunkEntry {
+    key: u64,
+    entry: Entry,
+    body: usize,
+    code: usize,
+}
+
+impl AsyncChunkEntry {
+    pub(crate) const EMPTY: Self = Self {
+        key: 0,
+        entry: Entry::from_raw(0),
+        body: 0,
+        code: 0,
+    };
+}
+
 /// A function that can run, in the way its frame remembers it.
 #[derive(Clone, Copy)]
 pub(crate) struct Target {
@@ -256,6 +273,49 @@ pub(super) fn find(
 }
 
 #[inline(always)]
+fn find_runs_cached(
+    vm: &mut Vm,
+    closure: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    marks: u16,
+) -> Option<Target> {
+    let raw = chunk.0.get();
+    let slot = (raw as usize) & 15;
+    let evictions = vm.chunks.evictions();
+    let key = (u64::from(evictions) << 32) | u64::from(raw);
+    let cached = vm.async_chunk_cache[slot];
+    if cached.key == key {
+        return target_from_cached(
+            &vm.heap,
+            closure,
+            index,
+            chunk,
+            marks,
+            cached.entry,
+            cached.body,
+            cached.code,
+        );
+    }
+    let target = find(vm, closure, index, chunk, marks, Entry::RUNS)?;
+    if evictions != u32::MAX
+        && vm
+            .chunks
+            .get(chunk)
+            .and_then(|c| c.as_resident())
+            .is_some_and(|b| b.lazy_id().is_none())
+    {
+        vm.async_chunk_cache[slot] = AsyncChunkEntry {
+            key,
+            entry: target.entry,
+            body: target.body,
+            code: target.code,
+        };
+    }
+    Some(target)
+}
+
+#[inline(always)]
 pub(super) fn target_cached_parts(
     chunks: &mut ChunkArena,
     cache: &mut CallCache,
@@ -306,6 +366,39 @@ pub(super) fn target_cached(
     )
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn target_from_cached(
+    heap: &Heap,
+    closure: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    marks: u16,
+    entry: Entry,
+    body: usize,
+    code: usize,
+) -> Option<Target> {
+    let (mut upvals, mut upvals_len) = (0, 0);
+    if entry.has(Entry::CAPTURES) {
+        let list = closure_upval_list(heap, index, marks)?;
+        let captured = heap.upval_lists.slice(list);
+        upvals = captured
+            .as_ptr()
+            .cast::<crate::value::UpvalId>()
+            .expose_provenance();
+        upvals_len = captured.len() as u32;
+    }
+    Some(Target {
+        chunk,
+        closure,
+        entry,
+        body,
+        code,
+        upvals,
+        upvals_len,
+    })
+}
+
 /// Finds a function whose call needs a frame and nothing else. Classes, generators, async
 /// functions, bound functions and everything that is not a closure do more, or throw.
 #[inline(always)]
@@ -331,7 +424,7 @@ pub(crate) fn push_async_inline(
     site: super::CallSite,
     this: Value,
 ) -> bool {
-    let Some(target) = find(vm, callee, index, chunk, marks, Entry::RUNS) else {
+    let Some(target) = find_runs_cached(vm, callee, index, chunk, marks) else {
         return false;
     };
     if let Some(caller) = vm.frames.last_mut() {
@@ -534,7 +627,7 @@ pub(crate) fn push_generator_end(
     flags: u16,
 ) -> Option<u32> {
     let (index, chunk, marks) = closure_parts(vm, closure)?;
-    let target = find(vm, closure, index, chunk, marks, Entry::RESUMES)?;
+    let target = find_runs_cached(vm, closure, index, chunk, marks)?;
     let place = Place {
         pc,
         flags,

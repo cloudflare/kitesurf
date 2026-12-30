@@ -433,17 +433,22 @@ fn resume(
 
 #[inline(never)]
 pub(super) fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
-    let data = vm.heap.generators.get_raw_mut(payload);
-    let list = data.map(|mut data| {
-        data.extra
-            .as_deref_mut()
-            .map(|extra| core::mem::take(&mut extra.saved_upvalues))
-            .unwrap_or_default()
-    });
-    let mut list = list.unwrap_or_default();
-    upvalue::resume_upvalues(vm, base as u32, &list);
-    list.clear();
-    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload)
+    let mut list = vm
+        .heap
+        .generators
+        .slot_mut(payload)
+        .and_then(|data| {
+            Some(core::mem::take(
+                &mut data.extra.as_deref_mut()?.saved_upvalues,
+            ))
+        })
+        .unwrap_or_default();
+    if !list.is_empty() {
+        upvalue::resume_upvalues(vm, base as u32, &list);
+        list.clear();
+    }
+    if list.capacity() != 0
+        && let Some(data) = vm.heap.generators.slot_mut(payload)
         && let Some(extra) = data.extra.as_deref_mut()
     {
         extra.saved_upvalues = list;
@@ -454,27 +459,61 @@ pub(super) fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
 /// `saved`, from `first` on, would only keep values alive that a closure has replaced since.
 #[inline(never)]
 pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: u32) {
-    let data = vm.heap.generators.get_raw_mut(payload);
-    let list = data.map(|mut data| {
-        data.extra
-            .as_deref_mut()
-            .map(|extra| core::mem::take(&mut extra.saved_upvalues))
-            .unwrap_or_default()
-    });
-    let mut list = list.unwrap_or_default();
+    let mut had_extra = false;
+    let mut list = vm
+        .heap
+        .generators
+        .slot_mut(payload)
+        .and_then(|data| {
+            let extra = data.extra.as_deref_mut()?;
+            had_extra = true;
+            Some(core::mem::take(&mut extra.saved_upvalues))
+        })
+        .unwrap_or_default();
+    let before_cap = list.capacity();
     upvalue::suspend_into(vm, reg_base, &mut list);
     if list.is_empty() {
-        return;
-    }
-    let Some(mut data) = vm.heap.generators.get_raw_mut(payload) else {
-        return;
-    };
-    for &(offset, _) in &list {
-        if let Some(copy) = data.saved.get_mut(first + usize::from(offset)) {
-            *copy = Value::UNDEFINED;
+        if had_extra
+            && let Some(data) = vm.heap.generators.slot_mut(payload)
+            && let Some(extra) = data.extra.as_deref_mut()
+        {
+            extra.saved_upvalues = list;
         }
+        return;
     }
-    data.extra_mut().saved_upvalues = list;
+    let after_cap = list.capacity();
+    if had_extra && after_cap == before_cap {
+        if let Some(data) = vm.heap.generators.slot_mut(payload) {
+            for &(offset, _) in &list {
+                if let Some(copy) = data.saved.get_mut(first + usize::from(offset)) {
+                    *copy = Value::UNDEFINED;
+                }
+            }
+            if let Some(extra) = data.extra.as_deref_mut() {
+                extra.saved_upvalues = list;
+            }
+        }
+        vm.heap.generators.note_write(payload);
+        return;
+    }
+    let entry_bytes = core::mem::size_of::<(u16, crate::value::UpvalId)>();
+    let extra_bytes = core::mem::size_of::<crate::heap::data::GenExtra>();
+    let before_extra = if had_extra {
+        extra_bytes + before_cap * entry_bytes
+    } else {
+        0
+    };
+    let after_extra = extra_bytes + after_cap * entry_bytes;
+    vm.heap.generators.mutate_bytes(payload, |data| {
+        for &(offset, _) in &list {
+            if let Some(copy) = data.saved.get_mut(first + usize::from(offset)) {
+                *copy = Value::UNDEFINED;
+            }
+        }
+        data.extra_mut().saved_upvalues = list;
+        ((), Some((before_extra, after_extra)))
+    });
+    vm.heap.generators.note_write(payload);
 }
 
 /// Copies the registers of a running generator to its buffer, along with where it continues.

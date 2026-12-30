@@ -229,6 +229,9 @@ fn empty_placeholder() -> Vm {
         array_iteration: None,
         regs: Vec::new(),
         regs_limit: 0,
+        saved_reg_pool: Vec::new(),
+        async_record_pool: Vec::new(),
+        async_chunk_cache: [super::call::AsyncChunkEntry::EMPTY; 16],
         parked_gen: super::iter::ParkedSlot::empty(),
         frames: Vec::new(),
         cold_frames: Vec::new(),
@@ -255,7 +258,7 @@ fn empty_placeholder() -> Vm {
         host_roots: super::HostRoots::default(),
         #[cfg(feature = "intl")]
         shared_natives: Vec::new(),
-        microtasks: alloc::collections::VecDeque::new(),
+        microtasks: crate::builtins::promise::JobQueue::new(),
         host_microtasks: alloc::collections::VecDeque::new(),
         active_job: None,
         skip_host_microtask: false,

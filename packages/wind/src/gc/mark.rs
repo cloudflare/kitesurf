@@ -18,7 +18,8 @@ use crate::heap::{
 };
 use crate::heap::upval_slab::UpvalSlab;
 use crate::heap::promise::{
-    PROMISE_INLINE_ADOPT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_THEN_FULFILL, PROMISE_SPILLED,
+    PROMISE_INLINE_ADOPT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_PENDING,
+    PROMISE_INLINE_THEN_FULFILL, PROMISE_SPILLED,
 };
 use crate::string::StringArena;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, UpvalId, Value};
@@ -927,6 +928,19 @@ fn scan_marked_object<const FULL: bool>(
     if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_CLOSURE {
         let payload = second[0];
         *visited += 1;
+        if FULL && (word3 & (0xFF << 24)) == 0 && (payload as u32) == 0 {
+            mark_proto_words(
+                marks,
+                &mut work.gray,
+                next,
+                &mut work.last[3],
+                (word0 >> 32) as u32,
+            );
+            if let Some(raw) = core::num::NonZeroU32::new((payload >> 32) as u32) {
+                work.code(crate::value::ChunkId::new(raw));
+            }
+            return None;
+        }
         filtered::scan_closure_fast(
             cells,
             marks,
@@ -947,6 +961,30 @@ fn scan_marked_object<const FULL: bool>(
     if word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_PROMISE {
         let payload = second[0];
         *visited += 1;
+        if FULL {
+            mark_proto_words(
+                marks,
+                &mut work.gray,
+                next,
+                &mut work.last[2],
+                (word0 >> 32) as u32,
+            );
+            let tag = (word3 >> 32) as u32;
+            if tag >= PROMISE_INLINE_THEN_FULFILL {
+                push_obj_raw(marks, &mut work.gray, next, payload as u32);
+                push_obj_raw(marks, &mut work.gray, next, (payload >> 32) as u32);
+                return None;
+            }
+            if tag >= PROMISE_INLINE_ADOPT {
+                push_obj_raw(marks, &mut work.gray, next, payload as u32);
+                return None;
+            }
+            if tag == PROMISE_INLINE_PENDING
+                || (tag == PROMISE_INLINE_FULFILLED && !Value::from_bits(payload).is_gc_managed())
+            {
+                return None;
+            }
+        }
         scan_promise_fast(
             marks,
             str_clean,

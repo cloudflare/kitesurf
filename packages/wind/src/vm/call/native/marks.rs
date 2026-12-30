@@ -296,8 +296,14 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
         Owner::Prototype("ArrayBuffer"),
         &[("byteLength", Shortcut::AB_BYTE_LENGTH)],
     ),
-    (Owner::Prototype("Promise"),
-        &[("then", Shortcut::PROMISE_THEN), ("catch", Shortcut::PROMISE_CATCH)]),
+    (
+        Owner::Prototype("Promise"),
+        &[
+            ("then", Shortcut::PROMISE_THEN),
+            ("catch", Shortcut::PROMISE_CATCH),
+            ("finally", Shortcut::PROMISE_FINALLY),
+        ],
+    ),
     (Owner::Object("Promise"), &[("resolve", Shortcut::PROMISE_RESOLVE)]),
     (Owner::Object("Symbol"), &[("for", Shortcut::SYMBOL_FOR)]),
 ];

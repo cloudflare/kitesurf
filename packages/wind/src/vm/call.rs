@@ -136,7 +136,8 @@ pub(crate) use accessor::{
     enter_prop_set_fast, enter_setter,
 };
 pub(crate) use callback::{
-    ActiveReplace, Callback, InvokeReturn, call_reaction_handler, call_reaction_handler_slot,
+    ActiveReplace, Callback, InvokeReturn, ReactionChunkCache, call_reaction_handler,
+    call_reaction_handler_cached_slot, call_reaction_handler_zero, call_reaction_handler_zero_slot,
     collect_js_iterator, finish_invoked, replace_in_loop, sort_in_loop, trivial_sub_comparator,
     with_callback_dyn, with_microtask_drain,
 };
@@ -149,7 +150,7 @@ pub(crate) use native::{mark_shortcuts, native_getter_magic, raise_regexp_error,
 pub(crate) use rounds::finish_round;
 pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{
-    Place, Target, closure_parts, closure_payload, find_plain, pop_top_frame_fast,
+    AsyncChunkEntry, Place, Target, closure_parts, closure_payload, find_plain, pop_top_frame_fast,
     push_async_generator_end, push_async_inline, push_frame, push_generator, push_generator_end,
     push_suspended, restart_frame,
 };

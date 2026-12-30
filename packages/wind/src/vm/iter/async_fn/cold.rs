@@ -87,24 +87,24 @@ pub(super) fn finish_settled(
     outcome: Result<Value, Value>,
 ) -> ObjectId {
     let (Ok(value) | Err(value)) = outcome;
-    vm.root_temp(value);
+    if value.is_gc_managed() {
+        vm.root_temp(value);
+    }
     let promise = match task {
         Some(Task { record, promise }) => {
-            // Free what the record holds now, before the next collection counts it as in use.
-            // The generator is completed, so dropping its saved values adds no new references.
-            let index = vm.heap.kind_payload_of(record).1;
-            if let Some(mut data) = vm.heap.generators.get_raw_mut_removing(index) {
-                *data = GeneratorData {
-                    state: GeneratorState::Completed,
-                    ..GeneratorData::default()
-                };
-            }
+            recycle_or_complete_record(vm, record);
             promise
         }
         None => new_promise(vm),
     };
     vm.root_temp(Value::from_object(promise));
     if vm.is_terminated() {
+        return promise;
+    }
+    if let Ok(value) = outcome
+        && !value.is_object()
+    {
+        settle_fulfilled_inline(vm, host, promise, value);
         return promise;
     }
     match outcome {

@@ -7,7 +7,11 @@
 
 use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{ObjectKind, Reaction, ReactionTarget};
+use crate::heap::promise::{
+    PROMISE_INLINE_FINALLY, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_PENDING,
+    PROMISE_INLINE_THEN_FULFILL, PROMISE_INLINE_THEN_REJECT,
+};
+use crate::heap::{FLAG_CLEAN, NativeSlots, ObjectKind, Reaction, ReactionTarget};
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, caught_value, get_property, is_callable, resume_async_fn, resume_async_generator};
 
@@ -47,17 +51,127 @@ pub(super) fn then_shortcut(
         (callable_id(vm, first), callable_id(vm, second))
     };
     let derived = state::new_promise(vm);
-    let reaction = Reaction::Handlers {
-        on_fulfilled,
-        on_rejected,
-        target: ReactionTarget::Promise(derived),
-    };
-    if !state::react_to_pending_fast(vm, promise, reaction) {
-        let base = vm.heap.roots.len();
-        vm.root_temp(Value::from_object(derived));
-        state::react_to(vm, host, promise, reaction);
-        vm.heap.roots.truncate(base);
+    let idx = promise.raw() as usize + 1;
+    if let Some(&[payload, word]) = vm.heap.cells.get(idx)
+        && ((word >> 16) & 0xFF) as u8 == ObjectKind::Promise.as_u8()
+    {
+        let tag = (word >> 32) as u32;
+        if tag == PROMISE_INLINE_FULFILLED {
+            let reaction = if on_fulfilled.is_some() {
+                Reaction::Handlers {
+                    on_fulfilled,
+                    on_rejected: None,
+                    target: ReactionTarget::Promise(derived),
+                }
+            } else {
+                Reaction::Adopt(derived)
+            };
+            enqueue(
+                vm,
+                host,
+                Job::react(reaction, Ok(Value::from_bits(payload))),
+            );
+            return Value::from_object(derived);
+        }
+        if tag == PROMISE_INLINE_PENDING {
+            let encoded = match (on_fulfilled, on_rejected) {
+                (on_fulfilled, None) => Some((
+                    PROMISE_INLINE_THEN_FULFILL,
+                    u64::from(on_fulfilled.map_or(0, ObjectId::raw))
+                        | (u64::from(derived.raw()) << 32),
+                )),
+                (None, Some(on_rejected)) => Some((
+                    PROMISE_INLINE_THEN_REJECT,
+                    u64::from(on_rejected.raw()) | (u64::from(derived.raw()) << 32),
+                )),
+                _ => None,
+            };
+            if let Some((new_tag, new_payload)) = encoded {
+                if word & u64::from(FLAG_CLEAN) != 0 {
+                    vm.heap.record_write(promise);
+                }
+                let new_word =
+                    (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN)) | (u64::from(new_tag) << 32);
+                if let Some(cell) = vm.heap.cells.get_mut(idx) {
+                    *cell = [new_payload, new_word];
+                }
+                return Value::from_object(derived);
+            }
+        }
     }
+    let base = vm.heap.roots.len();
+    vm.root_temp(Value::from_object(derived));
+    state::react_to(
+        vm,
+        host,
+        promise,
+        Reaction::Handlers {
+            on_fulfilled,
+            on_rejected,
+            target: ReactionTarget::Promise(derived),
+        },
+    );
+    vm.heap.roots.truncate(base);
+    Value::from_object(derived)
+}
+
+/// `Promise.prototype.finally` shortcut for a plain promise and a callable handler.
+/// Returns `Value::EMPTY` so non-plain or non-callable calls use the general path.
+pub(super) fn finally_shortcut(vm: &mut Vm, host: Host<'_>, this: Value, first: Value) -> Value {
+    let Some(promise) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    if !protocol::is_plain(vm, promise) {
+        return Value::EMPTY;
+    }
+    let Some(on_finally) = callable_id(vm, first) else {
+        return Value::EMPTY;
+    };
+    let derived = state::new_promise(vm);
+    let idx = promise.raw() as usize + 1;
+    if let Some(&[payload, word]) = vm.heap.cells.get(idx)
+        && ((word >> 16) & 0xFF) as u8 == ObjectKind::Promise.as_u8()
+    {
+        let tag = (word >> 32) as u32;
+        if tag == PROMISE_INLINE_FULFILLED {
+            enqueue(
+                vm,
+                host,
+                Job::react(
+                    Reaction::Finally {
+                        on_finally,
+                        derived,
+                    },
+                    Ok(Value::from_bits(payload)),
+                ),
+            );
+            return Value::from_object(derived);
+        }
+        if tag == PROMISE_INLINE_PENDING {
+            if word & u64::from(FLAG_CLEAN) != 0 {
+                vm.heap.record_write(promise);
+            }
+            let new_payload = u64::from(on_finally.raw()) | (u64::from(derived.raw()) << 32);
+            let new_word = (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN))
+                | (u64::from(PROMISE_INLINE_FINALLY) << 32);
+            if let Some(cell) = vm.heap.cells.get_mut(idx) {
+                *cell = [new_payload, new_word];
+            }
+            return Value::from_object(derived);
+        }
+    }
+    let base = vm.heap.roots.len();
+    vm.root_temp(Value::from_object(derived));
+    state::react_to(
+        vm,
+        host,
+        promise,
+        Reaction::Finally {
+            on_finally,
+            derived,
+        },
+    );
+    vm.heap.roots.truncate(base);
     Value::from_object(derived)
 }
 
@@ -153,6 +267,7 @@ pub(crate) fn wait_for(vm: &mut Vm, host: Host<'_>, operand: Value, reaction: Re
 
 /// Enqueues a settled reaction job without allocating an intermediate promise.
 /// Direct `for await` steps use this to deliver values, exhaustion, or rejections.
+#[inline(always)]
 pub(crate) fn enqueue_reaction(
     vm: &mut Vm,
     host: Host<'_>,
@@ -295,6 +410,57 @@ pub(super) fn run(
             combinators::finish_element(vm, host, combinator, index, outcome);
             Ok(())
         }
+        Reaction::Finally {
+            on_finally,
+            derived,
+        } => {
+            let handler_outcome =
+                crate::vm::call_reaction_handler_zero(vm, host, on_finally, guarded);
+            if let Some(error) = vm.terminated_error() {
+                return Err(error);
+            }
+            match handler_outcome {
+                Err(reason) => {
+                    if reason.is_gc_managed() {
+                        vm.root_temp(reason);
+                    }
+                    state::reject_promise(vm, host, derived, reason);
+                }
+                Ok(res) => {
+                    if !res.is_object() && protocol::protocol_is_intact(vm) {
+                        enqueue(vm, host, Job::react(Reaction::DelayAdopt(derived), outcome));
+                    } else {
+                        finish_finally_slow(
+                            vm,
+                            host,
+                            derived,
+                            res,
+                            outcome.is_err(),
+                            match outcome {
+                                Ok(v) | Err(v) => v,
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        Reaction::DelayAdopt(derived) => {
+            if protocol::protocol_is_intact(vm) {
+                enqueue(vm, host, Job::react(Reaction::Adopt(derived), outcome));
+            } else {
+                delay_adopt_slow(
+                    vm,
+                    host,
+                    derived,
+                    outcome.is_err(),
+                    match outcome {
+                        Ok(v) | Err(v) => v,
+                    },
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -333,6 +499,78 @@ pub(super) fn call_then_slow(
     );
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn finish_finally_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    derived: ObjectId,
+    result_val: Value,
+    rejected: bool,
+    original: Value,
+) {
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(derived));
+    vm.root_temp(result_val);
+    vm.root_temp(original);
+    let ctor = protocol::object_value(vm.intrinsics.promise.ctor);
+    let pass_on = super::functions::alloc(
+        vm,
+        NativeSlots::Outcome {
+            value: original,
+            throws: rejected,
+        },
+        0,
+    );
+    vm.root_temp(pass_on);
+    let result = protocol::promise_resolve(vm, host, ctor, result_val).and_then(|resolved| {
+        vm.root_temp(resolved);
+        protocol::invoke_then(vm, host, resolved, &[pass_on])
+    });
+    match result {
+        Ok(val) => {
+            vm.root_temp(val);
+            state::resolve_promise(vm, host, derived, val);
+        }
+        Err(error) => {
+            if !vm.is_terminated() {
+                let reason = crate::vm::caught_value(vm, &error);
+                vm.root_temp(reason);
+                state::reject_promise(vm, host, derived, reason);
+            }
+        }
+    }
+    vm.exit_roots(base);
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn delay_adopt_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    derived: ObjectId,
+    rejected: bool,
+    original: Value,
+) {
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(derived));
+    vm.root_temp(original);
+    let inner = if rejected {
+        state::new_rejected_promise_deferred(vm, original)
+    } else {
+        state::new_fulfilled_promise(vm, original)
+    };
+    vm.root_temp(Value::from_object(inner));
+    if let Some(then_id) = vm.intrinsics.promise.then {
+        call_then_slow(vm, host, derived, inner, then_id);
+    } else if rejected {
+        state::reject_promise(vm, host, derived, original);
+    } else {
+        state::settle_fulfilled(vm, host, derived, original);
+    }
+    vm.exit_roots(base);
+}
+
 pub(super) fn promise_catch(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if let Some(promise) = this.as_object()
         && protocol::is_plain(vm, promise)
@@ -358,6 +596,27 @@ pub(super) fn promise_finally(
             ErrorKind::TypeError,
             "Promise.prototype.finally called on a non-object",
         ));
+    }
+    if let Some(promise) = this.as_object()
+        && protocol::is_plain(vm, promise)
+        && let Some(on_finally) = callable_id(vm, arg(args, 0))
+    {
+        let base = vm.enter_roots();
+        vm.root_temp(this);
+        vm.root_temp(Value::from_object(on_finally));
+        let derived = state::new_promise(vm);
+        vm.root_temp(Value::from_object(derived));
+        state::react_to(
+            vm,
+            host,
+            promise,
+            Reaction::Finally {
+                on_finally,
+                derived,
+            },
+        );
+        vm.exit_roots(base);
+        return Ok(Value::from_object(derived));
     }
     with_roots(vm, |vm| {
         let on_finally = arg(args, 0);

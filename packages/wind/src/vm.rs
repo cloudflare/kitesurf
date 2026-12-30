@@ -10,10 +10,11 @@ mod clone;
 pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
-    Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
-    collect_js_iterator, fast_prototype, find_plain, mark_shortcuts, raise_regexp_error,
-    replace_in_loop, resolve_bound_new_target, sort_in_loop, trivial_sub_comparator,
-    with_callback_dyn, with_microtask_drain,
+    Callback, ReactionChunkCache, bound_function, call_reaction_handler,
+    call_reaction_handler_cached_slot, call_reaction_handler_zero, call_reaction_handler_zero_slot,
+    closure_payload, collect_js_iterator, fast_prototype, find_plain, mark_shortcuts,
+    raise_regexp_error, replace_in_loop, resolve_bound_new_target, sort_in_loop,
+    trivial_sub_comparator, with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use call::{
     call_plain_trap, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
@@ -113,8 +114,8 @@ pub use property::{
 };
 pub(crate) use property::{atom_key_value, typed_array_get};
 pub(crate) use iter::{
-    async_generator_next, async_generator_return, async_generator_throw, resume_async_fn,
-    resume_async_generator, step_property,
+    async_generator_next, async_generator_return, async_generator_throw, clear_async_record_pool,
+    resume_async_fn, resume_async_generator, step_property,
 };
 pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
@@ -383,6 +384,9 @@ pub struct Vm {
     pub(crate) array_iteration: iter::KnownIteration,
     pub(crate) regs: Vec<Value>,
     pub(crate) regs_limit: usize,
+    pub(crate) saved_reg_pool: Vec<Vec<Value>>,
+    pub(crate) async_record_pool: Vec<ObjectId>,
+    pub(crate) async_chunk_cache: [call::AsyncChunkEntry; 16],
     pub(crate) parked_gen: iter::ParkedSlot,
     pub(crate) frames: Vec<CallFrame>,
     pub(crate) cold_frames: Vec<CallFrameCold>,
@@ -418,7 +422,7 @@ pub struct Vm {
     pub(crate) shared_natives: Vec<(NativeFnPtr, Value)>,
     // Jobs belong to the realm, not to its replaceable Promise constructor.
     // A ring buffer reuses drained slots even when jobs continuously enqueue more.
-    pub(crate) microtasks: alloc::collections::VecDeque<crate::builtins::promise::Job>,
+    pub(crate) microtasks: crate::builtins::promise::JobQueue,
     // Jobs accepted by the embedder's queue; its callback pops them in order.
     pub(crate) host_microtasks: alloc::collections::VecDeque<crate::builtins::promise::Job>,
     pub(crate) active_job: Option<crate::builtins::promise::Job>,
@@ -577,6 +581,9 @@ impl Vm {
             array_iteration: None,
             regs: Vec::new(),
             regs_limit: 0,
+            saved_reg_pool: Vec::new(),
+            async_record_pool: Vec::new(),
+            async_chunk_cache: [call::AsyncChunkEntry::EMPTY; 16],
             parked_gen: iter::ParkedSlot::empty(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
@@ -603,7 +610,7 @@ impl Vm {
             host_roots: HostRoots::default(),
             #[cfg(feature = "intl")]
             shared_natives: Vec::new(),
-            microtasks: alloc::collections::VecDeque::new(),
+            microtasks: crate::builtins::promise::JobQueue::new(),
             host_microtasks: alloc::collections::VecDeque::new(),
             active_job: None,
             skip_host_microtask: false,
