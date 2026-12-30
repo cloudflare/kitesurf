@@ -3,7 +3,12 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { comparePair, judgePage, LIMITS } from "./compare.mjs";
 import { decodePng } from "./lib/png.mjs";
@@ -50,6 +55,12 @@ function encodePng(w, h, bpp, fill) {
 }
 
 const solid = (w, h, rgb, bpp = 3) => encodePng(w, h, bpp, () => rgb);
+const texture = (w, h, shift = 0) =>
+  encodePng(w, h, 3, (x, y) => [
+    200 + (x % 2) + shift,
+    200 + (y % 2) + shift,
+    200 + ((x + y) % 2) + shift,
+  ]);
 const el = (depth, tag, id, display, visibility, x, y, w, h) => [
   "e",
   depth,
@@ -64,7 +75,13 @@ const el = (depth, tag, id, display, visibility, x, y, w, h) => [
 ];
 const txt = (depth, text, lineCount, x, y, w, h) => ["t", depth, text, lineCount, x, y, w, h];
 const cloneNodes = (nodes) => nodes.map((node) => [...node]);
-const run = (nodes, png, ok = true) => ({ ok, error: ok ? null : "failed", nodes, png });
+const run = (nodes, png, ok = true, scroll = { w: 1280, h: 720 }) => ({
+  ok,
+  error: ok ? null : "failed",
+  nodes,
+  png,
+  scroll,
+});
 
 const baseNodes = [
   el(0, "html", "", "block", "visible", 0, 0, 1280, 720),
@@ -72,7 +89,16 @@ const baseNodes = [
   el(2, "div", "main", "block", "visible", 0, 0, 100, 50),
   txt(3, "hello", 1, 0, 0, 40, 16),
 ];
-const basePng = solid(40, 40, [255, 255, 255]);
+const basePng = texture(40, 40);
+
+function glyphImage(stroke, aa) {
+  return encodePng(12, 12, 3, (x, y) => {
+    if (y < 2 || y > 9) return [255, 255, 255];
+    if (x === 4) return [stroke, stroke, stroke];
+    if (x === 5) return [aa, aa, aa];
+    return [255, 255, 255];
+  });
+}
 
 test("the cause is the innermost box that resized, not the ancestors it stretched", () => {
   const taller = cloneNodes(baseNodes);
@@ -87,7 +113,15 @@ test("the cause is the innermost box that resized, not the ancestors it stretche
 
 test("LIMITS is frozen with the agreed thresholds", () => {
   assert.equal(Object.isFrozen(LIMITS), true);
-  assert.deepEqual(LIMITS, { boxPx: 1, channel: 48, pixelShare: 0.001 });
+  assert.deepEqual(LIMITS, {
+    boxPx: 1,
+    channel: 3,
+    edgeChannel: 48,
+    edgeContrast: 32,
+    pixelShare: 0.001,
+    flatRegionPx: 64,
+    scrollPx: 1,
+  });
 });
 
 test("decodePng decodes RGB and RGBA images", () => {
@@ -145,8 +179,12 @@ test("a text line count difference is reported", () => {
 });
 
 test("a pixel change over the share limit fails with its bounding box", () => {
-  const pngA = solid(10, 10, [255, 255, 255]);
-  const pngB = encodePng(10, 10, 3, (x, y) => (x === 5 && y === 5 ? [0, 0, 0] : [255, 255, 255]));
+  const pngA = texture(10, 10);
+  const pngB = encodePng(10, 10, 3, (x, y) => {
+    const px = [200 + (x % 2), 200 + (y % 2), 200 + ((x + y) % 2)];
+    if (x === 5 && y === 5) px[0] += 20;
+    return px;
+  });
   const cmp = comparePair(baseNodes, baseNodes, pngA, pngB);
   assert.equal(cmp.equal, false);
   assert.equal(cmp.first.kind, "pixels");
@@ -155,17 +193,261 @@ test("a pixel change over the share limit fails with its bounding box", () => {
   assert.deepEqual(cmp.pixelBox, { x: 5, y: 5, w: 1, h: 1 });
 });
 
-test("antialiasing noise and sub-threshold pixels pass", () => {
-  const pngA = solid(40, 40, [255, 255, 255]);
-  const pngB = encodePng(40, 40, 3, (x, y) => {
-    if (x === 1 && y === 1) return [235, 235, 235];
-    if (x === 30 && y === 30) return [0, 0, 0];
-    return [255, 255, 255];
+test("away from edges a pixel within 3 passes and a difference of 4 fails", () => {
+  const pngA = texture(10, 10);
+  const near = encodePng(10, 10, 3, (x, y) => {
+    const px = [200 + (x % 2), 200 + (y % 2), 200 + ((x + y) % 2)];
+    if (x === 5 && y === 5) px[0] += 3;
+    return px;
+  });
+  const over = encodePng(10, 10, 3, (x, y) => {
+    const px = [200 + (x % 2), 200 + (y % 2), 200 + ((x + y) % 2)];
+    if (x === 5 && y === 5) px[0] += 4;
+    return px;
+  });
+  assert.equal(comparePair(baseNodes, baseNodes, pngA, near).equal, true);
+  const cmp = comparePair(baseNodes, baseNodes, pngA, over);
+  assert.equal(cmp.equal, false);
+  assert.equal(cmp.first.kind, "pixels");
+  assert.equal(cmp.first.x, 5);
+  assert.equal(cmp.first.y, 5);
+});
+
+test("a wrong flat background differing by 48 fails", () => {
+  const pngA = texture(20, 20);
+  const pngB = texture(20, 20, 48);
+  const cmp = comparePair(baseNodes, baseNodes, pngA, pngB);
+  assert.equal(cmp.equal, false);
+  assert.equal(cmp.first.kind, "pixels");
+  assert.equal(cmp.counts.pixels, 400);
+});
+
+test("antialiased text shifted by less than a pixel passes", () => {
+  const pngA = glyphImage(0, 180);
+  const pngB = glyphImage(20, 160);
+  const cmp = comparePair(baseNodes, baseNodes, pngA, pngB);
+  assert.equal(cmp.equal, true);
+  assert.equal(cmp.counts.pixels, 0);
+});
+
+test("edge tolerance needs high contrast in both images", () => {
+  const pngA = glyphImage(0, 180);
+  const pngB = encodePng(12, 12, 3, (x, y) => [128 + (x % 2), 128 + (y % 2), 128]);
+  const cmp = comparePair(baseNodes, baseNodes, pngA, pngB);
+  assert.equal(cmp.equal, false);
+  assert.equal(cmp.first.kind, "pixels");
+});
+
+test("a flat region of 72 connected pixels fails even below the share limit", () => {
+  const pngA = texture(300, 300);
+  const pngB = encodePng(300, 300, 3, (x, y) => {
+    const inside = x >= 10 && x < 19 && y >= 10 && y < 18;
+    const shift = inside ? 4 : 0;
+    return [200 + (x % 2) + shift, 200 + (y % 2) + shift, 200 + ((x + y) % 2) + shift];
   });
   const cmp = comparePair(baseNodes, baseNodes, pngA, pngB);
-  assert.equal(cmp.counts.pixels, 1);
-  assert.equal(cmp.pixelShare, 1 / 1600);
+  assert.equal(cmp.pixelShare, 72 / 90000);
+  assert.equal(cmp.pixelRegion, 72);
+  assert.equal(cmp.equal, false);
+  assert.equal(cmp.first.kind, "pixels");
+});
+
+test("a flat region of exactly 64 connected pixels is allowed below the share limit", () => {
+  const pngA = texture(300, 300);
+  const pngB = encodePng(300, 300, 3, (x, y) => {
+    const inside = x >= 10 && x < 18 && y >= 10 && y < 18;
+    const shift = inside ? 4 : 0;
+    return [200 + (x % 2) + shift, 200 + (y % 2) + shift, 200 + ((x + y) % 2) + shift];
+  });
+  const cmp = comparePair(baseNodes, baseNodes, pngA, pngB);
+  assert.equal(cmp.pixelShare, 64 / 90000);
+  assert.equal(cmp.pixelRegion, 64);
   assert.equal(cmp.equal, true);
+});
+
+test("scroll width and height are compared within 1 px", () => {
+  const png = texture(20, 20);
+  const pass = comparePair(
+    run(baseNodes, png, true, { w: 100, h: 200 }),
+    run(baseNodes, png, true, { w: 101, h: 201 }),
+    png,
+    png,
+  );
+  assert.equal(pass.equal, true);
+  const wide = comparePair(
+    run(baseNodes, png, true, { w: 100, h: 200 }),
+    run(baseNodes, png, true, { w: 102, h: 200 }),
+    png,
+    png,
+  );
+  assert.equal(wide.equal, false);
+  assert.equal(wide.first.kind, "scroll");
+  assert.equal(wide.first.field, "w");
+  assert.equal(wide.first.path, "scroll");
+  const tall = comparePair(
+    run(baseNodes, png, true, { w: 100, h: 200 }),
+    run(baseNodes, png, true, { w: 100, h: 202 }),
+    png,
+    png,
+  );
+  assert.equal(tall.equal, false);
+  assert.equal(tall.first.field, "h");
+});
+
+test("a solid capture fails when Chrome has text or a visible box", () => {
+  const blank = solid(40, 40, [255, 255, 255]);
+  const cmp = comparePair(baseNodes, baseNodes, blank, blank);
+  assert.equal(cmp.equal, false);
+  assert.equal(cmp.blank, true);
+  assert.equal(cmp.first.kind, "blank");
+  assert.equal(cmp.first.path, "capture");
+  const oneSide = comparePair(baseNodes, baseNodes, basePng, blank);
+  assert.equal(oneSide.equal, false);
+  assert.equal(oneSide.blank, true);
+});
+
+test("a solid capture passes when Chrome has no text and no visible box", () => {
+  const blank = solid(40, 40, [255, 255, 255]);
+  const empty = [el(0, "html", "", "block", "visible", 0, 0, 0, 0)];
+  const emptyRun = run(empty, blank, true, { w: 0, h: 0 });
+  const cmp = comparePair(emptyRun, emptyRun, blank, blank);
+  assert.equal(cmp.equal, true);
+  assert.equal(cmp.blank, false);
+  const textOnly = run([txt(0, "hello", 1, 0, 0, 10, 10)], blank, true, { w: 0, h: 0 });
+  assert.equal(comparePair(textOnly, textOnly, blank, blank).equal, false);
+  const boxOnly = run([el(0, "div", "", "block", "visible", 0, 0, 10, 10)], blank, true, {
+    w: 0,
+    h: 0,
+  });
+  assert.equal(comparePair(boxOnly, boxOnly, blank, blank).equal, false);
+});
+
+test("a missing node list fails", () => {
+  const missing = { ok: true, error: null, scroll: { w: 1280, h: 720 }, png: basePng };
+  const cmp = comparePair(baseNodes, missing, basePng, basePng);
+  assert.equal(cmp.equal, false);
+  assert.equal(cmp.first.kind, "missing");
+  assert.equal(cmp.first.field, "nodes");
+  assert.equal(cmp.first.path, "capture");
+  const other = comparePair(missing, baseNodes, basePng, basePng);
+  assert.equal(other.equal, false);
+  assert.equal(other.first.kind, "missing");
+});
+
+test("an incomplete text or box list fails", () => {
+  const badText = cloneNodes(baseNodes);
+  badText[3] = ["t", 3, "", 1, 0, 0, 40, 16];
+  const textCmp = comparePair(baseNodes, badText, basePng, basePng);
+  assert.equal(textCmp.equal, false);
+  assert.equal(textCmp.first.kind, "missing");
+  const badBox = cloneNodes(baseNodes);
+  badBox[2] = ["e", 2, "div", "main", "block", "visible", 0, 0, 100];
+  const boxCmp = comparePair(baseNodes, badBox, basePng, basePng);
+  assert.equal(boxCmp.equal, false);
+  assert.equal(boxCmp.first.kind, "missing");
+});
+
+test("each result carries the page, commit, Chrome version and first place", () => {
+  const archive = {
+    id: "meta-page",
+    userAgent: "Mozilla/5.0 Chrome/159.0.8154.113 Safari/537.36",
+    visibleFeatures: [],
+  };
+  const moved = cloneNodes(baseNodes);
+  moved[2][6] = 10;
+  const result = judgePage({
+    chromeRuns: [run(baseNodes, basePng)],
+    kitesurf: run(moved, basePng),
+    archive,
+    commit: "abc123",
+  });
+  assert.equal(result.id, "meta-page");
+  assert.equal(result.commit, "abc123");
+  assert.equal(result.chromeVersion, "159.0.8154.113");
+  assert.equal(result.first.kind, "moved");
+  assert.equal(result.first.path, "html>body");
+  assert.equal(result.first.tag, "div");
+  const missing = judgePage({
+    chromeRuns: [run(baseNodes, basePng)],
+    kitesurf: null,
+    archive,
+    commit: "abc123",
+  });
+  assert.equal(missing.verdict, "error");
+  assert.equal(missing.id, "meta-page");
+  assert.equal(missing.commit, "abc123");
+  assert.equal(missing.chromeVersion, "159.0.8154.113");
+  assert.ok("first" in missing);
+});
+
+test("a page with missing captures is reported, never left out silently", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compare-test-"));
+  const chromeDir = path.join(tmp, "chrome");
+  const kitesurfDir = path.join(tmp, "kitesurf");
+  fs.mkdirSync(chromeDir);
+  fs.mkdirSync(kitesurfDir);
+  const archiveFile = path.join(tmp, "orphan-page.page.gz");
+  const archive = { v: 1, id: "orphan-page", visibleFeatures: [], responses: [] };
+  fs.writeFileSync(archiveFile, zlib.gzipSync(Buffer.from(JSON.stringify(archive))));
+  const outFile = path.join(tmp, "report.json");
+  const script = fileURLToPath(new URL("./compare.mjs", import.meta.url));
+  const res = spawnSync(
+    process.execPath,
+    [
+      script,
+      "--chrome",
+      chromeDir,
+      "--kitesurf",
+      kitesurfDir,
+      "--archive",
+      archiveFile,
+      "--out",
+      outFile,
+      "--commit",
+      "abc123",
+      "--chrome-version",
+      "159.0.8154.113",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const report = JSON.parse(fs.readFileSync(outFile, "utf8"));
+  assert.equal(report.commit, "abc123");
+  assert.equal(report.chromeVersion, "159.0.8154.113");
+  assert.equal(report.pages.length, 1);
+  const page = report.pages[0];
+  assert.equal(page.id, "orphan-page");
+  assert.equal(page.verdict, "error");
+  assert.equal(page.commit, "abc123");
+  assert.equal(page.chromeVersion, "159.0.8154.113");
+  assert.equal(page.first, null);
+});
+
+test("the gate fails when an archive has no page report", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compare-gate-"));
+  const archiveFile = path.join(tmp, "orphan-page.page.gz");
+  const archive = { v: 1, id: "orphan-page", visibleFeatures: [], responses: [] };
+  fs.writeFileSync(archiveFile, zlib.gzipSync(Buffer.from(JSON.stringify(archive))));
+  const reportFile = path.join(tmp, "report.json");
+  const report = {
+    limits: LIMITS,
+    commit: "abc123",
+    chromeVersion: "159.0.8154.113",
+    expected: 1,
+    archiveCount: 1,
+    totals: { pages: 0, match: 0, differ: 0, unstable: 0, error: 0, outOfScope: 0 },
+    pages: [],
+    groups: [],
+  };
+  fs.writeFileSync(reportFile, JSON.stringify(report));
+  const script = fileURLToPath(new URL("./compare.mjs", import.meta.url));
+  const res = spawnSync(
+    process.execPath,
+    [script, "--gate", "--expect", "1", "--archive", archiveFile, "--report", reportFile],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /orphan-page: missing page report/);
 });
 
 test("unstable Chrome runs are never a match", () => {
@@ -213,4 +495,19 @@ test("matching Kitesurf equals the first Chrome run", () => {
   });
   assert.equal(differ.verdict, "differ");
   assert.equal(differ.first.kind, "moved");
+});
+
+test("a missing screenshot never matches", () => {
+  const cmp = comparePair(baseNodes, baseNodes, basePng, null);
+  assert.equal(cmp.equal, false);
+  assert.equal(cmp.first.kind, "pixels");
+  assert.equal(cmp.pixelShare, 1);
+});
+
+test("an alpha-only change is a difference", () => {
+  const opaque = solid(10, 10, [0, 0, 0, 255], 4);
+  const clear = solid(10, 10, [0, 0, 0, 0], 4);
+  const cmp = comparePair(baseNodes, baseNodes, opaque, clear);
+  assert.equal(cmp.equal, false);
+  assert.equal(cmp.counts.pixels, 100);
 });

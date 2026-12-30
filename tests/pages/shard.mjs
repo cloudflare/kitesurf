@@ -29,6 +29,21 @@ const { values, positionals: files } = parseArgs({
 const out = path.resolve(values.out);
 const runs = Number(values.runs);
 
+async function readChromeVersion() {
+  try {
+    const response = await fetch(`http://127.0.0.1:${CHROME_PORT}/json/version`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!response.ok) return "";
+    const data = await response.json();
+    const browser = typeof data.Browser === "string" ? data.Browser : "";
+    const match = /Chrome\/([\d.]+)/.exec(browser);
+    return match ? match[1] : browser;
+  } catch {
+    return "";
+  }
+}
+
 async function captureInChrome() {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "chrome-"));
   const chrome = await startChrome({
@@ -39,6 +54,11 @@ async function captureInChrome() {
     port: CHROME_PORT,
   });
   try {
+    const version = await readChromeVersion();
+    if (version) {
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, "chrome-version.txt"), `${version}\n`);
+    }
     return await captureAll({ endpoint: chrome.endpoint, files, out, runs });
   } finally {
     await chrome.stop();
