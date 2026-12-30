@@ -449,7 +449,7 @@ fn thirty_nested_percent_svgs_finish() {
 
 #[test]
 fn deeply_nested_svgs_return_a_matrix_without_overflow() {
-    // Box building goes one level deeper per element, and only the wasm stops before the stack ends.
+    // Box building goes one level deeper per element; only the wasm stops before the stack ends.
     let run = std::thread::Builder::new().stack_size(256 << 20).spawn(|| {
         let dom = page("<!DOCTYPE html><style>body { margin: 0 }</style><body></body>");
         let body = query_selector_id(&dom, "body");

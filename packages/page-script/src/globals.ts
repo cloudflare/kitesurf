@@ -10,7 +10,6 @@ import {
   isDomNode,
   pageNodeId,
   wrapXmlDocument,
-  xmlDocumentFromHandle,
 } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";

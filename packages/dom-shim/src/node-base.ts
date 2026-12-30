@@ -183,7 +183,9 @@ const REPLACE_FLAG_OLD_IN_DETACHED_PARENT = 32;
 function notifyConnectedCallbacks(child: NodeBase): void {
   const hook = ksInternals.notifyConnected;
   if (typeof hook === "function") {
-    hook(child);
+    try {
+      hook(child);
+    } catch {}
   }
 }
 
