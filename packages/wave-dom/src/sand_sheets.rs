@@ -192,6 +192,17 @@ impl SandSheets {
         removed
     }
 
+    /// The document's author sheets in cascade order, as their CSS text.
+    pub fn author_stylesheets(&self) -> impl Iterator<Item = &str> {
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.tree == SheetTree::Document)
+            .collect();
+        entries.sort_by_key(|entry| entry.order);
+        entries.into_iter().map(|entry| entry.css.as_ref())
+    }
+
     /// Re-evaluate media for a new viewport; reports whether any sheet's result changed.
     pub fn viewport_changed(&mut self, env: &dyn MediaEnv) -> bool {
         let mut flipped = false;

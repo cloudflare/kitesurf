@@ -476,13 +476,13 @@ pub(crate) fn collect_events(
                      previous: Option<&Tracked>,
                      current: Option<&Tracked>| {
         let Some(current) = current else {
-            retire(out, key, *previous.expect("retire has state"), now);
+            retire(out, key, previous.expect("retire has state"), now);
             return;
         };
         let from = match previous {
             Some(previous) if previous.start_time == current.start_time => Some(previous.phase),
             Some(previous) => {
-                retire(out, key, *previous, now);
+                retire(out, key, previous, now);
                 None
             }
             None => None,
@@ -502,7 +502,7 @@ pub(crate) fn collect_events(
 fn retire(
     out: &mut Vec<TransitionEvent>,
     key: &(NodeId, Option<PseudoElement>, PropertyId),
-    tracked: Tracked,
+    tracked: &Tracked,
     now: f64,
 ) {
     if phase_at(now, tracked.start_time, tracked.duration) == Phase::Finished {

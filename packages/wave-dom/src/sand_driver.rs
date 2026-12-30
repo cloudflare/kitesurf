@@ -508,5 +508,7 @@ fn hidden_elements(doc: &Document, styles: &DocumentStyles) -> FxHashSet<SandNod
     hidden
 }
 
+mod special_styles;
+
 #[cfg(test)]
 mod tests;

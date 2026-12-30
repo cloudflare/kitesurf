@@ -707,6 +707,11 @@ fn validate_background_image(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// The HTML presentational colour validation, exposed for the wave-dom twin.
+pub fn validate_html_color(raw: &str) -> Option<String> {
+    validate_color(raw)
+}
+
 fn validate_color(raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
     if value.is_empty() {
