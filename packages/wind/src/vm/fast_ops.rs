@@ -320,6 +320,15 @@ pub(super) fn loose_eq_fast(vm: &Vm, left: Value, right: Value) -> Option<bool> 
     if left.is_loosely_nullish() || right.is_loosely_nullish() {
         return Some(left.is_loosely_nullish() && right.is_loosely_nullish());
     }
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        if a == b {
+            return Some(true);
+        }
+        if !a.is_gc_managed() && !b.is_gc_managed() {
+            return Some(false);
+        }
+        return None;
+    }
     if left.is_object() && right.is_object() {
         return Some(ops::strict_eq_value(vm, left, right));
     }

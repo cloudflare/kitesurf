@@ -15,11 +15,14 @@ const TEXT_PLACE_MASK: usize = TEXT_PLACES - 1;
 pub(crate) const MAX_CACHED_SHAPE: u32 = 1 << 24;
 const MAX_CACHED_TEXT: u32 = 1 << 28;
 const MAX_CACHED_OFFSET: u16 = 1 << 12;
+pub(crate) const MISSING_OFFSET: u16 = MAX_CACHED_OFFSET - 1;
+const _: () = assert!(crate::shape::MAX_NAMED_SHAPE_PROPS < MISSING_OFFSET);
 const KEY_MASK: u64 = (1u64 << 52) - 1;
 
 struct TextPlaceCache {
     entries: [u64; TEXT_PLACES],
     dirty: bool,
+    missing_guard: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<TextPlaceCache>() <= 4096);
@@ -29,6 +32,7 @@ impl TextPlaceCache {
         Self {
             entries: [0; TEXT_PLACES],
             dirty: false,
+            missing_guard: 0,
         }
     }
 }
@@ -94,7 +98,7 @@ impl TextPlaceSlot {
         if !shape.is_dynamic()
             || shape.0 >= MAX_CACHED_SHAPE
             || text.0 >= MAX_CACHED_TEXT
-            || offset >= MAX_CACHED_OFFSET
+            || offset >= MISSING_OFFSET
         {
             return;
         }
@@ -106,12 +110,53 @@ impl TextPlaceSlot {
         cache.dirty = true;
     }
 
+    #[inline(always)]
+    pub(crate) fn missing_valid(&self, proto_raw: u32, proto_epoch: u32) -> bool {
+        let Some(cache) = self.0.as_deref() else {
+            return false;
+        };
+        proto_raw != 0
+            && cache.missing_guard == ((u64::from(proto_raw) << 32) | u64::from(proto_epoch))
+    }
+
+    /// Caches an absent text key for `(shape, text)` guarded by `(proto_raw, proto_epoch)`.
+    /// Clears prior entries if the guard changes so stale negative entries can never match.
+    #[inline(never)]
+    pub(crate) fn insert_missing(
+        &mut self,
+        shape: ShapeId,
+        text: StringId,
+        proto_raw: u32,
+        proto_epoch: u32,
+    ) {
+        if !shape.is_dynamic()
+            || shape.0 >= MAX_CACHED_SHAPE
+            || text.0 >= MAX_CACHED_TEXT
+            || proto_raw == 0
+        {
+            return;
+        }
+        let Some(cache) = self.0.as_deref_mut() else {
+            return;
+        };
+        let guard = (u64::from(proto_raw) << 32) | u64::from(proto_epoch);
+        if cache.missing_guard != 0 && cache.missing_guard != guard {
+            cache.entries.fill(0);
+        }
+        cache.missing_guard = guard;
+        let packed =
+            u64::from(shape.0) | (u64::from(text.0) << 24) | (u64::from(MISSING_OFFSET) << 52);
+        cache.entries[Self::slot(shape, text)] = packed;
+        cache.dirty = true;
+    }
+
     #[inline]
     pub(crate) fn clear(&mut self) {
         if let Some(cache) = self.0.as_deref_mut()
             && cache.dirty
         {
             cache.entries.fill(0);
+            cache.missing_guard = 0;
             cache.dirty = false;
         }
     }

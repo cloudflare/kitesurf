@@ -158,6 +158,7 @@ impl Vm {
     pub(crate) fn clear_saturated_proto_epochs(&mut self) {
         self.proto_cache.clear();
         self.call_cache.clear_methods();
+        self.heap.strings.text_places.clear();
         super::name_lists::clear_cached(self);
         super::instance_of::clear_proto_caches(self);
         self.heap.regexp_lookups.protocol = None;
