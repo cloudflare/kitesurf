@@ -96,6 +96,7 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `wasm-bindgen-cli-support`   | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/cli-support/`   | registry tarball |
 | `js-sys`                     | `0.3.107`      | `wasm-bindgen/wasm-bindgen`, path `crates/js-sys/`        | registry tarball |
 | `futures-util`               | `0.3.32`       | `rust-lang/futures-rs`, path `futures-util/`              | registry tarball |
+| `talc`                       | `4.4.3`        | `SFBdragon/talc`, path `talc/`                            | registry tarball |
 
 fontique is no longer patched: 0.12 offers every face with the best match's
 attributes, which is what our unicode-range-subset patch did. anyrender_svg is
@@ -194,6 +195,8 @@ One-line orientation (see each series' patches for the full why):
 - **vello_common** — consecutive fills of one gradient share one colour
   lookup table, so the thousands of tiles blitz-paint draws for a
   repeating gradient do not each allocate their own.
+- **talc** — a search for a free block looks at 16 blocks that do not fit and
+  then takes one from a larger bin, instead of walking the whole list.
 - **html5ever** — safe `wasm32 +simd128` data-state scanner, cursor-based
   whole-tag/entity fast path in `states::Data`, zero-copy `FastTreeSink` hooks,
   and deferred formatting-element attribute cloning, speeding up full DOM

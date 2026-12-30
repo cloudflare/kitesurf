@@ -128,6 +128,8 @@ js-sys = { path = "packages/core/target/vendor-patched/js-sys-0.3.107" }
 futures-util = { path = "packages/core/target/vendor-patched/futures-util-0.3.32" }
 # Patched so regex matching takes a step budget and charges VM fuel.
 regress = { path = "packages/core/target/vendor-patched/regress-0.12.0" }
+# Patched so an allocation does not walk a long list of chunks that are slightly too small.
+talc = { path = "packages/core/target/vendor-patched/talc-4.4.3" }
 
 [profile.release]
 opt-level = 3
