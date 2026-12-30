@@ -135,6 +135,7 @@ export function resolveExternalSvgSprites(preScannedUses?: ShimElement[]): Promi
   }
   if (wanted.length === 0) {
     rewriteSpriteUses(uses);
+    return Promise.resolve();
   }
   try {
     console.warn(`[ks-sprites] fetching ${wanted.length} sprite(s): ${wanted.join(", ")}`);
