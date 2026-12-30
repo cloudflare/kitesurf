@@ -40,7 +40,6 @@ pub(crate) fn prepare_namespace(
         let atom = vm.atoms.intern(&name);
         info.local_exports.push((name, atom));
     }
-    vm.heap.keep_alive_until_job_end(value);
     vm.exit_roots(base);
     Ok(info)
 }

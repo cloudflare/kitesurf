@@ -5,15 +5,13 @@
 //! ES module runtime: source, JSON, and text evaluation with live namespace
 //! objects, `import.meta`, and dynamic `import()` helpers.
 mod eval_host;
-use eval_host::{EvalHost, eval_hooks};
+pub use eval_host::error_value;
+use eval_host::{EvalHost, eval_hooks, rejection_failure, settle_import};
 
 use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_into_heap;
 use crate::builtins::object::define_data;
-use crate::builtins::promise::{
-    module_url_resolver, new_rejected_promise_deferred, new_resolved_promise,
-    report_deferred_rejection,
-};
+use crate::builtins::promise::module_url_resolver;
 use crate::builtins::sval;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
@@ -35,8 +33,9 @@ use crate::parser::parse_module_with_proposals;
 use crate::realm::{Intrinsics, Realm};
 use crate::value::{ChunkId, Value};
 use crate::SmallMap;
-use crate::vm::{Vm, get_property};
+use crate::vm::Vm;
 use crate::collections::{FxHashMap, FxHashSet};
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 use alloc::{format, vec};
 use alloc::borrow::ToOwned;
@@ -130,7 +129,7 @@ enum ModuleKind {
     Source(SourceChunks),
     Json,
     Text,
-    Namespace(Value),
+    Namespace(Value, Option<u32>),
 }
 
 #[derive(Clone, Copy)]
@@ -145,9 +144,9 @@ struct PreparedModule {
 
 enum PreparedKind {
     Source(PreparedSource),
-    Json(Value),
-    Text(Value),
-    Namespace(Value),
+    Json(Value, Option<u32>),
+    Text(Value, Option<u32>),
+    Namespace(Value, Option<u32>),
 }
 
 struct PreparedSource {
@@ -165,13 +164,14 @@ pub struct ModuleRuntime {
     graph: ModuleGraph,
     prepared: Prepared,
     modules: Modules,
-    namespaces: SmallMap<ModuleId, Value>,
-    deferred_namespaces: SmallMap<ModuleId, Value>,
+    namespaces: SmallMap<ModuleId, (Value, Option<u32>)>,
+    deferred_namespaces: SmallMap<ModuleId, (Value, Option<u32>)>,
     pub(super) deferred_helpers: Vec<ModuleId>,
     // 0 until the first deferred helper, then a HOST_HANDLE_BIT base.
     pub(super) host_base: u32,
     seed: u32,
-    pending_async: Vec<(ModuleId, Value)>,
+    pending_async: Vec<(ModuleId, Value, Option<u32>)>,
+    error_roots: RefCell<Vec<u32>>,
 }
 
 impl Drop for ModuleRuntime {
@@ -237,6 +237,24 @@ fn predeclare_source(
     Ok((rename, globals))
 }
 
+pub(super) fn push_error_root(vm: &mut Vm, error_roots: &RefCell<Vec<u32>>, value: Value) {
+    if let Some(slot) = vm.add_module_root(value) {
+        error_roots.borrow_mut().push(slot);
+    }
+}
+fn release_prepared_root(vm: &mut Vm, kind: PreparedKind) {
+    match kind {
+        PreparedKind::Source(_) => {}
+        PreparedKind::Json(_, root)
+        | PreparedKind::Text(_, root)
+        | PreparedKind::Namespace(_, root) => vm.remove_module_root(root),
+    }
+}
+fn insert_prepared(vm: &mut Vm, prepared: &mut Prepared, key: ModuleKey, entry: PreparedModule) {
+    if let Some(previous) = prepared.insert(key, entry) {
+        release_prepared_root(vm, previous.kind);
+    }
+}
 fn prepare_module(
     vm: &mut Vm,
     intrinsics: Intrinsics,
@@ -247,10 +265,11 @@ fn prepare_module(
     match (source, mod_type) {
         (ModuleSource::Namespace(value), _) => {
             let info = prepare_namespace(vm, host, value)?;
+            let root = vm.add_module_root(value);
             Ok((
                 info,
                 PreparedModule {
-                    kind: PreparedKind::Namespace(value),
+                    kind: PreparedKind::Namespace(value, root),
                 },
             ))
         }
@@ -263,23 +282,32 @@ fn prepare_module(
                 intrinsics.object_proto,
                 intrinsics.array_proto,
             );
-            vm.exit_roots(base);
-            let value = parsed?;
-            vm.heap.keep_alive_until_job_end(value);
+            let parsed = match parsed {
+                Ok(value) => {
+                    let root = vm.add_module_root(value);
+                    vm.exit_roots(base);
+                    Ok((value, root))
+                }
+                Err(error) => {
+                    vm.exit_roots(base);
+                    Err(error)
+                }
+            };
+            let (value, root) = parsed?;
             Ok((
                 default_module_info(vm),
                 PreparedModule {
-                    kind: PreparedKind::Json(value),
+                    kind: PreparedKind::Json(value, root),
                 },
             ))
         }
         (ModuleSource::Text(text), _) => {
             let value = Value::from_string(vm.heap.strings.intern_str(&text));
-            vm.heap.keep_alive_until_job_end(value);
+            let root = vm.add_module_root(value);
             Ok((
                 default_module_info(vm),
                 PreparedModule {
-                    kind: PreparedKind::Text(value),
+                    kind: PreparedKind::Text(value, root),
                 },
             ))
         }
@@ -331,8 +359,12 @@ impl ModuleLoader for GraphLoader<'_, '_> {
         };
         let (info, prepared) = prepare_module(self.vm, self.intrinsics, mod_type, source, host)?;
         record_module_atoms(self.vm, &info);
-        self.prepared
-            .insert((url.to_owned(), mod_type.map(str::to_owned)), prepared);
+        insert_prepared(
+            self.vm,
+            self.prepared,
+            (url.to_owned(), mod_type.map(str::to_owned)),
+            prepared,
+        );
         Ok(info)
     }
 }
@@ -350,50 +382,6 @@ pub fn take_thrown_value(vm: &mut Vm, error: &JsError) -> Option<Value> {
     vm.take_thrown_value(error)
 }
 
-pub fn error_value(vm: &mut Vm, error: &JsError) -> Value {
-    let value = crate::vm::caught_value(vm, error);
-    vm.heap.keep_alive_until_job_end(value);
-    value
-}
-
-fn promise_from_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    fulfilled: bool,
-) -> Value {
-    let id = if fulfilled {
-        new_resolved_promise(vm, host, value)
-    } else {
-        let id = new_rejected_promise_deferred(vm, value);
-        report_deferred_rejection(vm, host, id);
-        id
-    };
-    let result = Value::from_object(id);
-    vm.heap.keep_alive_until_job_end(result);
-    result
-}
-
-fn settle_import(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, outcome: Res<Value>) -> Value {
-    match outcome {
-        Ok(namespace) => promise_from_value(vm, host, namespace, true),
-        Err(error) => {
-            let reason = error_value(vm, &error);
-            promise_from_value(vm, host, reason, false)
-        }
-    }
-}
-
-fn unroot_promise(vm: &mut Vm, promise: Value) {
-    if let Some(index) = vm
-        .native_objects
-        .iter()
-        .rposition(|v| v.to_bits() == promise.to_bits())
-    {
-        vm.native_objects.remove(index);
-    }
-}
-
 pub fn import_request(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -401,42 +389,6 @@ pub fn import_request(
     options: Value,
 ) -> Res<(String, Option<String>)> {
     crate::module::options::import_request(vm, host, specifier, options)
-}
-
-fn rejection_failure(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, reason: Value) -> EvaluationError {
-    let error = if reason.as_object().is_some() {
-        let name_atom = vm.atoms.intern("name");
-        let message_atom = vm.atoms.intern("message");
-        let name = get_property(vm, host, reason, name_atom)
-            .ok()
-            .and_then(Value::as_string)
-            .map(|id| vm.heap.strings.to_rust_string_lossy(id))
-            .unwrap_or_default();
-        let message = get_property(vm, host, reason, message_atom)
-            .ok()
-            .and_then(Value::as_string)
-            .map(|id| vm.heap.strings.to_rust_string_lossy(id))
-            .unwrap_or_default();
-        let kind = match name.as_str() {
-            "TypeError" => ErrorKind::TypeError,
-            "RangeError" => ErrorKind::RangeError,
-            "ReferenceError" => ErrorKind::ReferenceError,
-            "SyntaxError" => ErrorKind::SyntaxError,
-            "URIError" | "UriError" => ErrorKind::UriError,
-            "EvalError" => ErrorKind::EvalError,
-            "AggregateError" => ErrorKind::AggregateError,
-            _ => ErrorKind::Error,
-        };
-        JsError::new(kind, message)
-    } else if let Some(id) = reason.as_string() {
-        JsError::new(ErrorKind::Error, vm.heap.strings.to_rust_string_lossy(id))
-    } else {
-        JsError::new(ErrorKind::Error, "uncaught exception")
-    };
-    EvaluationError {
-        error,
-        thrown: Some(reason),
-    }
 }
 
 impl ModuleRuntime {
@@ -526,9 +478,19 @@ impl ModuleRuntime {
                     prepare_module(vm, intrinsics, module_type, source, hooks)?
                 };
                 record_module_atoms(vm, &info);
-                let id = self.graph.add_module(url, module_type, info)?;
-                self.prepared
-                    .insert((url.to_owned(), module_type.map(str::to_owned)), prepared);
+                let id = match self.graph.add_module(url, module_type, info) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        release_prepared_root(vm, prepared.kind);
+                        return Err(error);
+                    }
+                };
+                insert_prepared(
+                    vm,
+                    &mut self.prepared,
+                    (url.to_owned(), module_type.map(str::to_owned)),
+                    prepared,
+                );
                 id
             }
         };
@@ -552,6 +514,7 @@ impl ModuleRuntime {
                 intrinsics,
                 &self.graph,
                 &self.modules,
+                &self.error_roots,
                 host,
             );
             let mut eval_host = EvalHost(vm, hooks, &self.modules, &mut self.pending_async);
@@ -573,10 +536,10 @@ impl ModuleRuntime {
             let mut settled: Vec<(ModuleId, Result<(), EvaluationError>)> = Vec::new();
             let mut index = 0;
             while index < self.pending_async.len() {
-                let (module, promise) = self.pending_async[index];
+                let (module, promise, root) = self.pending_async[index];
                 if !promise.is_object() {
                     self.pending_async.remove(index);
-                    unroot_promise(vm, promise);
+                    vm.remove_module_root(root);
                     settled.push((
                         module,
                         Err(EvaluationError::from(JsError::new(
@@ -589,7 +552,7 @@ impl ModuleRuntime {
                 match vm.promise_state(promise) {
                     Some((PromiseState::Fulfilled, _)) => {
                         self.pending_async.remove(index);
-                        unroot_promise(vm, promise);
+                        vm.remove_module_root(root);
                         settled.push((module, Ok(())));
                     }
                     Some((PromiseState::Rejected, reason)) => {
@@ -598,14 +561,15 @@ impl ModuleRuntime {
                             None => &mut crate::DefaultHost,
                         };
                         let failure = rejection_failure(vm, host_ref, reason);
+                        push_error_root(vm, &self.error_roots, reason);
                         self.pending_async.remove(index);
-                        unroot_promise(vm, promise);
+                        vm.remove_module_root(root);
                         settled.push((module, Err(failure)));
                     }
                     Some((PromiseState::Pending, _)) => index += 1,
                     None => {
                         self.pending_async.remove(index);
-                        unroot_promise(vm, promise);
+                        vm.remove_module_root(root);
                         settled.push((
                             module,
                             Err(EvaluationError::from(JsError::new(
@@ -628,6 +592,7 @@ impl ModuleRuntime {
                     intrinsics,
                     &self.graph,
                     &self.modules,
+                    &self.error_roots,
                     host.as_deref_mut(),
                 );
                 let mut eval_host = EvalHost(vm, hooks, &self.modules, &mut self.pending_async);
@@ -645,7 +610,7 @@ impl ModuleRuntime {
             Ok(_) => Ok(ImportProgress::Waiting(
                 self.pending_async
                     .iter()
-                    .map(|&(_, promise)| promise)
+                    .map(|&(_, promise, _)| promise)
                     .collect(),
             )),
         }
@@ -803,20 +768,22 @@ impl ModuleRuntime {
                     self.build_import_meta(vm, seed, id, &key.0)?;
                     ModuleKind::Source(SourceChunks { link, body })
                 }
-                PreparedKind::Json(value) => {
+                PreparedKind::Json(value, root) => {
                     let global = mangle_atom(vm, seed, id, default_atom);
                     vm.declare_global(global, value, true);
+                    vm.remove_module_root(root);
                     ModuleKind::Json
                 }
-                PreparedKind::Text(value) => {
+                PreparedKind::Text(value, root) => {
                     let global = mangle_atom(vm, seed, id, default_atom);
                     vm.declare_global(global, value, true);
+                    vm.remove_module_root(root);
                     ModuleKind::Text
                 }
-                PreparedKind::Namespace(value) => {
+                PreparedKind::Namespace(value, root) => {
                     let exports = self.graph.record(id).info.local_exports.clone();
                     register_live_exports(vm, seed, id, &exports);
-                    ModuleKind::Namespace(value)
+                    ModuleKind::Namespace(value, root)
                 }
             };
             self.modules.insert(id, kind);
@@ -862,7 +829,7 @@ impl ModuleRuntime {
     ) -> Res<()> {
         self.namespace_of(vm, entry, false)?;
         for &id in ids {
-            if let ModuleKind::Namespace(_) = self.modules[&id] {
+            if let ModuleKind::Namespace(_, _) = self.modules[&id] {
                 self.namespace_of(vm, id, false)?;
             }
             let bindings = self.graph.record(id).live_bindings.clone();
@@ -882,6 +849,12 @@ impl ModuleRuntime {
 
     /// Returns a namespace object of a linked module, building re-exported namespaces iteratively.
     fn namespace_of(&mut self, vm: &mut Vm, id: ModuleId, deferred: bool) -> Res<Value> {
+        let base = vm.enter_roots();
+        let result = self.build_namespaces(vm, id, deferred);
+        vm.exit_roots(base);
+        result
+    }
+    fn build_namespaces(&mut self, vm: &mut Vm, id: ModuleId, deferred: bool) -> Res<Value> {
         let mut work = vec![(id, deferred)];
         let mut built: FxHashMap<(ModuleId, bool), Value> = FxHashMap::default();
         let mut entry_value = None;
@@ -889,13 +862,13 @@ impl ModuleRuntime {
             let existing = if cur_deferred {
                 self.deferred_namespaces
                     .get(&cur_id)
-                    .or_else(|| built.get(&(cur_id, true)))
-                    .copied()
+                    .map(|&(v, _)| v)
+                    .or_else(|| built.get(&(cur_id, true)).copied())
             } else {
                 self.namespaces
                     .get(&cur_id)
-                    .or_else(|| built.get(&(cur_id, false)))
-                    .copied()
+                    .map(|&(v, _)| v)
+                    .or_else(|| built.get(&(cur_id, false)).copied())
             };
             if let Some(value) = existing {
                 if cur_id == id && cur_deferred == deferred && entry_value.is_none() {
@@ -911,17 +884,19 @@ impl ModuleRuntime {
                 .ok_or_else(|| internal("module is not linked"))?;
             let mut names = Vec::new();
             let value = match kind {
-                ModuleKind::Namespace(value) => value,
+                ModuleKind::Namespace(value, _) => value,
                 _ => {
                     names = collect_export_names(&self.graph, cur_id)?;
                     if cur_deferred {
                         let helper = self.create_deferred_helper(vm, cur_id)?;
+                        vm.root_temp(helper);
                         build_deferred_namespace(vm, seed, &self.graph, cur_id, &names, helper)?
                     } else {
                         build_namespace(vm, seed, &self.graph, cur_id, &names)?
                     }
                 }
             };
+            vm.root_temp(value);
             built.insert((cur_id, cur_deferred), value);
             if cur_id == id && cur_deferred == deferred && entry_value.is_none() {
                 entry_value = Some(value);
@@ -947,40 +922,79 @@ impl ModuleRuntime {
             }
         }
         for ((module, deferred), value) in built {
+            let root = vm.add_module_root(value);
             let global = if deferred {
-                self.deferred_namespaces.insert(module, value);
+                if let Some((_, old)) = self.deferred_namespaces.insert(module, (value, root)) {
+                    vm.remove_module_root(old);
+                }
                 dns_atom(vm, self.seed, module)
             } else {
-                self.namespaces.insert(module, value);
+                if let Some((_, old)) = self.namespaces.insert(module, (value, root)) {
+                    vm.remove_module_root(old);
+                }
                 ns_atom(vm, self.seed, module)
             };
             vm.declare_global(global, value, true);
         }
         entry_value.ok_or_else(|| internal("module namespace missing"))
     }
-
     fn create_deferred_helper(&mut self, vm: &mut Vm, id: ModuleId) -> Res<Value> {
         let raw = self.push_deferred_helper(id)?;
         let helper = vm.alloc_host_object(HostHandle::new(raw), true);
-        vm.heap.keep_alive_until_job_end(helper);
         Ok(helper)
     }
     fn build_import_meta(&mut self, vm: &mut Vm, seed: u32, id: ModuleId, url: &str) -> Res<Atom> {
-        let mut header = ObjHeader::new(ObjectKind::Ordinary);
-        header.proto = None;
-        let object = vm.rooted_alloc_object(SlabClass::Class2, header);
-        let object_value = Value::from_object(object);
-        vm.heap.keep_alive_until_job_end(object_value);
-        let url_value = sval(vm, url);
-        vm.heap.keep_alive_until_job_end(url_value);
-        let url_atom = vm.atoms.intern("url");
-        let _ = define_data(vm, object, url_atom, url_value, PropertyFlags::DEFAULT)?;
-        let resolve = module_url_resolver(vm, url_value)?;
-        vm.heap.keep_alive_until_job_end(resolve);
-        let resolve_atom = vm.atoms.intern("resolve");
-        let _ = define_data(vm, object, resolve_atom, resolve, PropertyFlags::DEFAULT)?;
-        let global = import_meta_atom(vm, seed, id);
-        vm.declare_global(global, object_value, true);
-        Ok(global)
+        let base = vm.enter_roots();
+        let result = (|| -> Res<Atom> {
+            let mut header = ObjHeader::new(ObjectKind::Ordinary);
+            header.proto = None;
+            let object = vm.rooted_alloc_object(SlabClass::Class2, header);
+            let object_value = Value::from_object(object);
+            vm.root_temp(object_value);
+            let url_value = sval(vm, url);
+            vm.root_temp(url_value);
+            let url_atom = vm.atoms.intern("url");
+            let _ = define_data(vm, object, url_atom, url_value, PropertyFlags::DEFAULT)?;
+            let resolve = module_url_resolver(vm, url_value)?;
+            vm.root_temp(resolve);
+            let resolve_atom = vm.atoms.intern("resolve");
+            let _ = define_data(vm, object, resolve_atom, resolve, PropertyFlags::DEFAULT)?;
+            let global = import_meta_atom(vm, seed, id);
+            vm.declare_global(global, object_value, true);
+            Ok(global)
+        })();
+        vm.exit_roots(base);
+        result
+    }
+    /// Releases all VM GC root slots held by this runtime and resets its module graph.
+    /// Call before dropping a runtime whose `Vm` keeps running to avoid retaining roots.
+    pub fn clear(&mut self, vm: &mut Vm) {
+        for slot in self.error_roots.borrow_mut().drain(..) {
+            vm.remove_module_root(Some(slot));
+        }
+        for (_, prepared) in self.prepared.drain() {
+            release_prepared_root(vm, prepared.kind);
+        }
+        for (_, kind) in self.modules.drain() {
+            if let ModuleKind::Namespace(_, root) = kind {
+                vm.remove_module_root(root);
+            }
+        }
+        for (_, (_, root)) in core::mem::take(&mut self.namespaces) {
+            vm.remove_module_root(root);
+        }
+        for (_, (_, root)) in core::mem::take(&mut self.deferred_namespaces) {
+            vm.remove_module_root(root);
+        }
+        for (_, _, root) in self.pending_async.drain(..) {
+            vm.remove_module_root(root);
+        }
+        self.graph = ModuleGraph::default();
+        self.deferred_helpers.clear();
+        if self.host_base != 0 {
+            free_host_base(self.host_base);
+            self.host_base = 0;
+        }
+        self.seed = 0;
     }
 }

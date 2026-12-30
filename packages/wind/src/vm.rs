@@ -402,6 +402,9 @@ pub struct Vm {
     pub(crate) module_slot_bits: Vec<u64>,
     /// Atoms named by loaded modules, which their graph holds without visiting them.
     pub(crate) module_atoms: Vec<Atom>,
+    /// GC-managed values retained by module runtimes and module records.
+    /// Visited by `visit_data_roots` across young, full, lazy-sweep, and zeal GCs.
+    pub(crate) module_roots: host_roots::ValueRoots,
     pub(crate) source_tables: crate::builtins::error::stack::SourceTables,
     pub(crate) installing_builtins: bool,
     /// Mangled module binding atom -> (namespace global atom, export atom).
@@ -590,6 +593,7 @@ impl Vm {
             hidden_globals: FxHashMap::default(),
             module_slot_bits: Vec::new(),
             module_atoms: Vec::new(),
+            module_roots: host_roots::ValueRoots::default(),
             source_tables: Default::default(),
             installing_builtins: false,
             live_globals: FxHashMap::default(),
@@ -822,6 +826,25 @@ impl Vm {
     /// Roots a temporary value in the current heap root frame.
     pub fn root_temp(&mut self, value: Value) {
         self.heap.roots.push(value);
+    }
+
+    /// Roots a GC-managed value for `ModuleRuntime` and returns its slot.
+    /// Under `gc_zeal`, also mirrors into an open root frame for immediate allocations.
+    pub(crate) fn add_module_root(&mut self, value: Value) -> Option<u32> {
+        let slot = self.module_roots.add(value)?;
+        #[cfg(feature = "gc_zeal")]
+        if self.heap.roots.frame_len() > 0 {
+            self.heap.roots.push(value);
+        }
+        Some(slot)
+    }
+
+    /// Releases a module root slot returned by `add_module_root`.
+    /// Passing `None` is a no-op for primitive values that allocate no slot.
+    pub(crate) fn remove_module_root(&mut self, slot: Option<u32>) {
+        if let Some(slot) = slot {
+            self.module_roots.remove(slot);
+        }
     }
 
     /// Roots the symbol of `atom` so page code cannot free its id before the atom is used.

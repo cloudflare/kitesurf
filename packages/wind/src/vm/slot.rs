@@ -243,6 +243,7 @@ fn empty_placeholder() -> Vm {
         hidden_globals: FxHashMap::default(),
         module_slot_bits: Vec::new(),
         module_atoms: Vec::new(),
+        module_roots: super::host_roots::ValueRoots::default(),
         source_tables: Default::default(),
         installing_builtins: false,
         live_globals: FxHashMap::default(),

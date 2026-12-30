@@ -321,6 +321,9 @@ impl Vm {
         for value in self.host_roots.iter() {
             visit(value);
         }
+        for value in self.module_roots.iter() {
+            visit(value);
+        }
         for job in self.microtasks.iter().chain(&self.host_microtasks) {
             job.visit(visit);
         }

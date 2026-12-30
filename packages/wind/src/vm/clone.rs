@@ -62,6 +62,7 @@ impl Clone for Vm {
             hidden_globals: self.hidden_globals.clone(),
             module_slot_bits: self.module_slot_bits.clone(),
             module_atoms: self.module_atoms.clone(),
+            module_roots: self.module_roots.clone(),
             source_tables: self.source_tables.clone(),
             installing_builtins: self.installing_builtins,
             live_globals: self.live_globals.clone(),

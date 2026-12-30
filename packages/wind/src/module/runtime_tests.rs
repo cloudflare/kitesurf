@@ -32,14 +32,14 @@ pub(super) struct Loader {
 }
 
 impl Loader {
-    fn add(&mut self, spec: &str, mt: Option<&str>, source: ModuleSource) {
+    pub(super) fn add(&mut self, spec: &str, mt: Option<&str>, source: ModuleSource) {
         self.sources
             .insert((spec.to_owned(), mt.map(str::to_owned)), source);
     }
     pub(super) fn source(&mut self, spec: &str, text: &str) {
         self.add(spec, None, ModuleSource::Source(text.to_owned()));
     }
-    fn typed(&mut self, spec: &str, mt: &str, source: ModuleSource) {
+    pub(super) fn typed(&mut self, spec: &str, mt: &str, source: ModuleSource) {
         self.add(spec, Some(mt), source);
     }
     pub(super) fn loads_of(&self, spec: &str) -> usize {
@@ -105,7 +105,7 @@ pub(super) struct TestHost {
     now: Cell<f64>,
     queue: VecDeque<QueuedImport>,
     active: Vec<ActiveImport>,
-    entry: Option<EntryRun>,
+    pub(super) entry: Option<EntryRun>,
     has_prop_calls: Cell<usize>,
     get_prop_calls: Cell<usize>,
     rejections: Cell<usize>,
