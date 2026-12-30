@@ -478,10 +478,7 @@ impl SandStyles {
         node: WaveNodeId,
         pseudo: SandPseudo,
     ) -> Option<ProbedPseudo> {
-        if pseudo.is_eager() {
-            let style = self
-                .styles
-                .pseudo_style_for(node.index() as usize, pseudo)?;
+        if let Some(style) = self.styles.pseudo_style_for(node.index() as usize, pseudo) {
             return Some(ProbedPseudo {
                 style,
                 sets_background: false,

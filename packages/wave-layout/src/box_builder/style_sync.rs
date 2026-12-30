@@ -4,22 +4,17 @@ use std::sync::Arc;
 
 use markup5ever::local_name;
 use rustc_hash::FxHashSet;
-use style::properties::ComputedValues;
-use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
-use style::values::computed::{Appearance, Display as StyloDisplay};
-use style::values::specified::box_::{DisplayInside, DisplayOutside};
-use wave_dom::element::ElementData;
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
 use wave_dom::{Document, NodeId};
 use wave_text::fonts::FontRegistry;
 
 use super::base_select;
-use super::replaced_metadata::{is_checkable, populate_replaced_metadata};
-use super::{default_display_for_element, inline_display_of, is_replaced_tag};
+use super::replaced_metadata::populate_replaced_metadata;
 use crate::box_tree::{BoxKind, BoxMetadata, BoxTree, StyleId};
+use crate::sand_style::{box_inputs, markers};
 use crate::style_extract::{
-    extract_box_style, AlignValue, BorderCollapse, BoxStyle, DisplayMode, FlexDirection, FloatSide,
-    LengthPct, LengthPctAuto, PositionKind, VerticalAlign,
+    AlignValue, BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto, PositionKind,
+    VerticalAlign,
 };
 use crate::BoxId;
 
@@ -66,16 +61,8 @@ fn intern_box_style(tree: &mut BoxTree, key: usize, style: BoxStyle) -> StyleId 
 
 /// Kept out of the recursion over the elements, so deep trees use less stack.
 #[inline(never)]
-pub(super) fn add_element_style(
-    tree: &mut BoxTree,
-    doc: &Document,
-    node: NodeId,
-    el: &ElementData,
-    computed: &ComputedValues,
-) -> StyleId {
-    let style = element_box_style(doc, node, el, computed);
-    // Elements that were styled one at a time have equal styles at other addresses.
-    intern_box_style(tree, computed as *const _ as usize, style)
+pub(super) fn add_element_style(tree: &mut BoxTree, key: usize, style: BoxStyle) -> StyleId {
+    intern_box_style(tree, key, style)
 }
 
 /// The box style of `el`, with what its element or display type changes in the computed style.
@@ -88,25 +75,6 @@ pub(crate) fn apply_native_control_style(style: &mut BoxStyle) {
 
 #[cold]
 #[inline(never)]
-fn apply_ruby_display(
-    doc: &Document,
-    el: &ElementData,
-    computed: &ComputedValues,
-    style: &mut BoxStyle,
-) {
-    let default = default_display_for_element(doc, el);
-    let inside_ruby = computed
-        .flags
-        .contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK);
-    style.display = if default == DisplayMode::Block && inside_ruby {
-        DisplayMode::InlineBlock
-    } else {
-        default
-    };
-}
-
-#[cold]
-#[inline(never)]
 pub(crate) fn button_align_content(style: &mut BoxStyle) {
     style.set_align_content(AlignValue::Center);
     if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
@@ -114,75 +82,22 @@ pub(crate) fn button_align_content(style: &mut BoxStyle) {
     }
 }
 
-fn is_internal_table_or_ruby(display: StyloDisplay) -> bool {
-    matches!(
-        display.outside(),
-        DisplayOutside::InternalTable | DisplayOutside::InternalRuby
-    ) || matches!(display, StyloDisplay::TableCaption)
-}
-
-pub(crate) fn element_box_style(
-    doc: &Document,
-    node: NodeId,
-    el: &ElementData,
-    computed: &ComputedValues,
-) -> BoxStyle {
-    let mut style = extract_box_style(computed);
-    // The native look of a checkbox or radio button leaves no room for padding or a border.
-    if computed.get_box().appearance != Appearance::None && is_checkable(doc, node, el) {
-        apply_native_control_style(&mut style);
-    }
-    let display = *computed.get_box().get_display();
-    if is_replaced_tag(doc, el) && is_internal_table_or_ruby(display) {
-        style.display = DisplayMode::InlineBlock;
-    } else if matches!(
-        display,
-        StyloDisplay::RubyBase | StyloDisplay::RubyBaseContainer | StyloDisplay::RubyTextContainer
-    ) {
-        apply_ruby_display(doc, el, computed, &mut style);
-    }
-    // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
-    if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
-        && style.border_collapse() == BorderCollapse::Collapse
-    {
-        style.set_padding([LengthPct::Px(0.0); 4]);
-    }
-    if display.inside() == DisplayInside::WebkitBox {
-        style.display = DisplayMode::Flex;
-        let flex_direction = match computed.get_xul().slow_clone__moz_box_orient() {
-            BoxOrient::Vertical => FlexDirection::Column,
-            _ => FlexDirection::Row,
-        };
-        style.set_flex_direction(flex_direction);
-    }
-    if style.display == DisplayMode::Inline && el.ns().is_html() {
-        style.display = inline_display_of(doc, el);
-    }
-    // A button that is not a flex or grid container centres its content in the block axis.
-    let flows = !matches!(
-        style.display,
-        DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
-    );
-    if flows && el.ns().is_html() && *doc.tag_name(el) == local_name!("button") {
-        button_align_content(&mut style);
-    }
-    style
-}
-
 fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option<StyleId> {
-    doc.with_computed_style(node, |computed| {
-        let key = computed as *const _ as usize;
-        let style = match doc.element(node) {
-            Some(el) => element_box_style(doc, node, el, computed),
-            None => extract_box_style(computed),
-        };
-        if let Some(existing) = tree.style_id_for_computed(key) {
-            if tree.style_by_id(existing) == &style {
-                return existing;
-            }
+    let sand_style = doc.style_id(node)?;
+    let key = sand_style.0 as usize;
+    let style = {
+        let styles = doc.styles();
+        match doc.element(node) {
+            Some(el) => markers::element_box_style(doc, node, el, &styles.pool, sand_style),
+            None => crate::sand_style::box_style(&styles.pool, sand_style),
         }
-        intern_box_style(tree, key, style)
-    })
+    };
+    if let Some(existing) = tree.style_id_for_computed(key) {
+        if tree.style_by_id(existing) == &style {
+            return Some(existing);
+        }
+    }
+    Some(intern_box_style(tree, key, style))
 }
 
 /// The style of the anonymous block that holds a split inline element's block children.
@@ -278,8 +193,11 @@ fn style_is_list_item(tree: &BoxTree, style_id: StyleId) -> bool {
 }
 
 fn element_is_list_item(doc: &Document, node: NodeId) -> bool {
-    doc.with_computed_style(node, |cv| cv.get_box().display.is_list_item())
-        .unwrap_or(false)
+    let Some(style) = doc.style_id(node) else {
+        return false;
+    };
+    let styles = doc.styles();
+    box_inputs::element_display(&styles.pool, style).1
 }
 
 /// Give layout-dirty boxes their new styles and return the boxes whose style changed, or `None`
@@ -349,12 +267,10 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                     return None;
                 }
                 if tree.skips_auto_children(nid)
-                    && doc
-                        .with_computed_style(nid, |cv| {
-                            *cv.get_content_visibility()
-                                != style::values::computed::ContentVisibility::Auto
-                        })
-                        .unwrap_or(true)
+                    && doc.style_id(nid).map_or(true, |style| {
+                        let styles = doc.styles();
+                        !box_inputs::content_visibility_auto(&styles.pool, style)
+                    })
                 {
                     return None;
                 }

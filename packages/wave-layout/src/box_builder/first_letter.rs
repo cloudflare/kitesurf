@@ -39,7 +39,7 @@ pub(super) struct FirstLetterState {
 impl FirstLetterState {
     pub(super) fn new(doc: &Document) -> Self {
         Self {
-            has_rules: doc.may_have_pseudo_rules(&PseudoElement::FirstLetter),
+            has_rules: doc.has_pseudo_rules(sand::selectors::PseudoElement::FirstLetter),
             ..Self::default()
         }
     }
@@ -82,7 +82,7 @@ impl Builder<'_> {
             kind.is_direct_inline_host()
                 && self
                     .doc
-                    .probe_pseudo_style(node, PseudoElement::FirstLetter)
+                    .pseudo_id(node, sand::selectors::PseudoElement::FirstLetter)
                     .is_some()
         });
         let origin = own.or_else(|| outer.filter(|_| is_block).map(|search| search.origin));
