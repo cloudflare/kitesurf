@@ -15,6 +15,9 @@ use crate::vm::iter::seq::{DenseSeq, SeqCursor};
 
 #[inline]
 pub(super) fn is_sloppy_arguments_shape(vm: &Vm, shape_id: ShapeId) -> bool {
+    if Some(shape_id) == vm.intrinsics.sloppy_arguments_shape {
+        return true;
+    }
     let Some(s2) = vm.heap.shapes.shape(shape_id) else {
         return false;
     };

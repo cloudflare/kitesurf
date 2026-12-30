@@ -38,6 +38,7 @@ use native::Native;
 pub(super) use native::{
     SHORTCUT_DIRECT, SHORTCUT_FN_CALL, SHORTCUT_FN_CALL_NATIVE, SHORTCUT_MAP, is_string_replace,
 };
+pub(in crate::vm) use native::math_min_max_tag;
 pub(super) use native::shortcut_id_of as native_shortcut_id;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";

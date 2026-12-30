@@ -547,12 +547,7 @@ fn construct_collection_fast(
     let slot = caller_base + usize::from(a);
     let mut header = crate::heap::ObjHeader::new(kind);
     header.proto = Some(proto);
-    let class = if kind == ObjectKind::Set {
-        SlabClass::Class1
-    } else {
-        SlabClass::Class0
-    };
-    let id = vm.rooted_alloc_object(class, header);
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
     store_reg(vm, slot, Value::from_object(id));
     PackedResume::same_frame(vm, caller_base, resume_pc)
 }

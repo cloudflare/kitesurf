@@ -6,7 +6,7 @@
 //! Stored in the function header payload so replacing a method drops its shortcut automatically.
 
 use crate::heap::ObjectKind;
-use crate::value::Value;
+use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 use super::super::rounds::Method;
 
@@ -192,6 +192,8 @@ impl Shortcut {
     pub(in crate::vm::call) const SET_ENTRIES_ITER: Self = Self(0xD9);
     pub(in crate::vm::call) const MAP_ITER_NEXT: Self = Self(0xDA);
     pub(in crate::vm::call) const SET_ITER_NEXT: Self = Self(0xDB);
+    pub(in crate::vm::call) const ARRAY_ITER_NEXT: Self = Self(0xDC);
+    pub(in crate::vm::call) const ARRAY_VALUES_ITER: Self = Self(0xDD);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
@@ -211,6 +213,20 @@ impl Shortcut {
     /// and `call::rounds` numbers them after all others.
     pub(in crate::vm::call) const fn round(method: Method) -> Self {
         Self(method.number())
+    }
+}
+
+/// Returns `Some(true)` for `Math.min`, `Some(false)` for `Math.max`, and `None` otherwise,
+/// keeping the shortcut tag check out of the call sites that only need the extreme kind.
+#[inline(always)]
+pub(in crate::vm) fn math_min_max_tag(vm: &Vm, callee: ObjectId) -> Option<bool> {
+    let id = super::shortcut_id_of(vm, callee);
+    if id == Shortcut::MIN.0 {
+        Some(true)
+    } else if id == Shortcut::MAX.0 {
+        Some(false)
+    } else {
+        None
     }
 }
 

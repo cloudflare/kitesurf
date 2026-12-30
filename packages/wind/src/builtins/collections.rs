@@ -32,7 +32,7 @@ use crate::builtins::meta::{
 use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::{R, arg, ctor, err, make_array_owned, method, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{Entry, ObjHeader, ObjectKind, SetData, SlabClass};
+use crate::heap::{Entry, ObjHeader, ObjectKind, SetData};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback_dyn};
@@ -56,17 +56,12 @@ fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
 }
 
 fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
-    let raw = if data.is_empty() && data.entries().is_empty() {
-        0
-    } else {
-        let raw = vm.heap.sets.alloc_raw(data);
-        vm.heap.notice_buffers();
-        raw
-    };
-    let mut header = ObjHeader::new(ObjectKind::Set);
-    header.proto = Some(proto);
-    header.payload = u64::from(raw);
-    Value::from_object(vm.rooted_alloc_object(SlabClass::Class1, header))
+    if data.is_empty() && data.entries().is_empty() {
+        return weak::alloc_payload_object(vm, ObjectKind::Set, proto, 0);
+    }
+    let raw = vm.heap.sets.alloc_raw(data);
+    vm.heap.notice_buffers();
+    weak::alloc_payload_object(vm, ObjectKind::Set, proto, raw)
 }
 
 fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -436,6 +431,7 @@ fn collection_step(vm: &mut Vm, this: Value, iter: IterKind) -> R<Option<Value>>
     Ok(item)
 }
 
+#[inline(never)]
 pub(crate) fn map_iterator_shortcut(vm: &mut Vm, this: Value, offset: u32) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
@@ -448,6 +444,7 @@ pub(crate) fn map_iterator_shortcut(vm: &mut Vm, this: Value, offset: u32) -> Va
     alloc_collection_iterator(vm, this, Value::from_i32(0), proto, kind)
 }
 
+#[inline(never)]
 pub(crate) fn set_iterator_shortcut(vm: &mut Vm, this: Value, offset: u32) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
@@ -460,7 +457,14 @@ pub(crate) fn set_iterator_shortcut(vm: &mut Vm, this: Value, offset: u32) -> Va
     alloc_collection_iterator(vm, this, Value::from_i32(0), proto, kind)
 }
 
-pub(crate) fn empty_foreach_shortcut(vm: &Vm, this: Value, callback: Value, is_map: bool) -> bool {
+#[inline(never)]
+pub(crate) fn empty_foreach_shortcut(vm: &Vm, window: usize, argc: u8, is_map: bool) -> bool {
+    if argc < 1 {
+        return false;
+    }
+    let Some(&[this, callback]) = vm.regs.get(window + 1..window + 3) else {
+        return false;
+    };
     let (Some(this_id), Some(cb_id)) = (this.as_object(), callback.as_object()) else {
         return false;
     };
@@ -484,7 +488,7 @@ pub(crate) fn empty_foreach_shortcut(vm: &Vm, this: Value, callback: Value, is_m
         }
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn iter_next_shortcut(vm: &mut Vm, this: Value, is_map: bool) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;

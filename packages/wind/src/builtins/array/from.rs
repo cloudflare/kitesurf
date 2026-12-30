@@ -98,7 +98,8 @@ pub(crate) fn can_collect_plain(vm: &Vm, items: Value) -> bool {
         || header.shape == crate::value::ShapeId::DICT
         || Some(header.shape) == vm.intrinsics.collection_iterator_shape
         || Some(header.shape) == vm.intrinsics.array_iterator_shape
-        || header.elements.is_some()
+        || Some(header.shape) == vm.intrinsics.sloppy_arguments_shape
+        || vm.heap.elements_of(id).is_some()
 }
 
 /// Handles unmapped `Array.from(items)` for a plain target after `collect_plain` did not

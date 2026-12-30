@@ -32,6 +32,7 @@ pub(in crate::vm) use shortcut::{
     SHORTCUT_DIRECT, SHORTCUT_FN_CALL, SHORTCUT_FN_CALL_NATIVE, SHORTCUT_MAP,
 };
 pub(crate) use shortcut::is_string_replace;
+pub(in crate::vm) use shortcut::math_min_max_tag;
 
 macro_rules! miss {
     ($value:expr) => {
