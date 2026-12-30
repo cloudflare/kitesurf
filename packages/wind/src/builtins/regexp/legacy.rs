@@ -231,6 +231,7 @@ pub(super) fn record_match_only(vm: &mut Vm, input: Sid, start: u32, end: u32) {
     pending.input = input;
     pending.start = start;
     pending.end = end;
+    pending.groups = 0;
 }
 
 fn write_slots(
@@ -303,11 +304,29 @@ pub(super) fn record_scratch(
         record_match_only(vm, input, range.start as u32, range.end as u32);
         return;
     }
+    let Some(elements) = state_elements(vm) else {
+        return;
+    };
+    if let Some(prev) = vm.heap.regexp_lookups.legacy_pending.elements
+        && prev != elements
+    {
+        vm.heap.flush_regexp_legacy();
+    }
     let pair = |r: &Range<usize>| (r.start as u32, r.end as u32);
-    let last = captures.last().and_then(|c| c.as_ref().map(pair));
-    write_slots(vm, input, pair(range), last, captures.len(), |i| {
-        captures[i].as_ref().map(pair)
-    });
+    let groups = captures.len().min(CAPTURE_LIMIT);
+    let pending = &mut vm.heap.regexp_lookups.legacy_pending;
+    pending.elements = Some(elements);
+    pending.input = input;
+    pending.start = range.start as u32;
+    pending.end = range.end as u32;
+    pending.groups = groups as u8;
+    pending.last_paren = captures
+        .last()
+        .and_then(|c| c.as_ref().map(pair))
+        .unwrap_or((0, 0));
+    for (slot, cap) in pending.caps[..groups].iter_mut().zip(captures) {
+        *slot = cap.as_ref().map(pair).unwrap_or((0, 0));
+    }
 }
 
 /// Records legacy statics from pre-copied stack spans after a direct replace loop.
@@ -324,9 +343,25 @@ pub(super) fn record_direct_captures(
         record_match_only(vm, input, whole.0, whole.1);
         return;
     }
-    write_slots(vm, input, whole, last_paren, count, |i| {
-        caps.get(i).copied().flatten()
-    });
+    let Some(elements) = state_elements(vm) else {
+        return;
+    };
+    if let Some(prev) = vm.heap.regexp_lookups.legacy_pending.elements
+        && prev != elements
+    {
+        vm.heap.flush_regexp_legacy();
+    }
+    let groups = count.min(CAPTURE_LIMIT);
+    let pending = &mut vm.heap.regexp_lookups.legacy_pending;
+    pending.elements = Some(elements);
+    pending.input = input;
+    pending.start = whole.0;
+    pending.end = whole.1;
+    pending.groups = groups as u8;
+    pending.last_paren = last_paren.unwrap_or((0, 0));
+    for (index, slot) in pending.caps[..groups].iter_mut().enumerate() {
+        *slot = caps.get(index).copied().flatten().unwrap_or((0, 0));
+    }
 }
 
 pub(super) fn record_scratch_id(

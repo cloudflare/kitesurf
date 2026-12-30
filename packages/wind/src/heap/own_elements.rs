@@ -13,7 +13,7 @@ use crate::value::{ElementsId, Value};
 use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 #[cfg(not(feature = "gc_zeal"))]
 use crate::value::{ObjectId, ShapeId};
-use super::spare_elements::{SPARE_I32_CAP, SPARE_PAIR_CAP, SPARE_QUAD_CAP};
+use super::spare_elements::{SPARE_I32_CAP, SPARE_MATCH_CAP, SPARE_PAIR_CAP, SPARE_QUAD_CAP};
 #[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn packed_i32_slice(kind: Option<&ElementsKind>) -> Option<&[i32]> {
@@ -81,6 +81,8 @@ impl ElementsArena {
                     spares.keep_pair(core::mem::take(data));
                 } else if cap == SPARE_QUAD_CAP && spares.wants_quad(data.len()) {
                     spares.keep_quad(core::mem::take(data));
+                } else if cap == SPARE_MATCH_CAP {
+                    spares.maybe_keep_match(data);
                 }
                 *slot = None;
                 bytes
@@ -306,6 +308,74 @@ impl super::Heap {
         self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
         self.alloc_count += 1;
         self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+        Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
+    pub(crate) fn take_match_elements_buf(&mut self, needed: usize) -> Vec<Value> {
+        self.elements.spares.take_match_buf(needed)
+    }
+
+    /// Allocates a `Class2` match array and its `PackedValues` elements slot in one step.
+    /// Callers guarantee `shape` is the 3-slot match shape and `gc_zeal` is disabled.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_match_array_packed(
+        &mut self,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        start: Value,
+        input: Value,
+        elements: Vec<Value>,
+    ) -> Value {
+        let elem_raw = self.alloc_packed_values_slot(elements);
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(shape.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE)
+            | (u64::from(ObjectKind::Array.as_u8()) << 16)
+            | (u64::from(SlabClass::Class2.inline_slots()) << 24);
+        let index = SlabClass::Class2.index();
+        let head = self.free_heads[index];
+        if let Some(id) = ObjectId::from_raw(head) {
+            let base = head as usize;
+            if let Some([g0, g1, g2, g3]) = self.cells.get_mut(base..base + 4) {
+                self.free_heads[index] = g0[0] as u32;
+                *g0 = [word0, u64::from(elem_raw)];
+                *g1 = [0, word3];
+                *g2 = [start.to_bits(), input.to_bits()];
+                *g3 = [Value::UNDEFINED.to_bits(), Value::UNDEFINED.to_bits()];
+                self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+                return Value::from_object(id);
+            }
+        }
+        self.alloc_match_array_packed_slow(elem_raw, word0, word3, start, input)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_match_array_packed_slow(
+        &mut self,
+        elem_raw: u32,
+        word0: u64,
+        word3: u64,
+        start: Value,
+        input: Value,
+    ) -> Value {
+        let index = SlabClass::Class2.index();
+        let granule = self.take_granule(SlabClass::Class2);
+        let base = granule as usize;
+        self.cells[base] = [word0, u64::from(elem_raw)];
+        self.cells[base + 1] = [0, word3];
+        self.cells[base + 2] = [start.to_bits(), input.to_bits()];
+        self.cells[base + 3] = [Value::UNDEFINED.to_bits(), Value::UNDEFINED.to_bits()];
+        self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
         Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
     }
 

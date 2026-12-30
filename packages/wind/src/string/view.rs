@@ -489,6 +489,113 @@ impl StringArena {
         self.slice(input, start, len as u32)
     }
 
+    /// Materializes match `[0..=N]` strings from a flat ASCII `input` in one pass.
+    /// Short captures reuse static ids or `short_cache`; `<= 64`-byte inputs avoid re-lookups.
+    pub(crate) fn fill_ascii_captures(
+        &mut self,
+        input: StringId,
+        input_len: u32,
+        whole: (u32, u32),
+        captures: &[Option<core::ops::Range<usize>>],
+        out: &mut alloc::vec::Vec<crate::value::Value>,
+    ) {
+        use crate::value::Value;
+        let len_usize = input_len as usize;
+        if len_usize <= 64
+            && let Some(bytes) = self.ascii_bytes(input)
+            && bytes.len() == len_usize
+        {
+            let mut stack = [0u8; 64];
+            stack[..len_usize].copy_from_slice(bytes);
+            let text = &stack[..len_usize];
+            out.push(Value::from_string(
+                self.slice_flat_ascii_64(input, input_len, text, whole.0, whole.1),
+            ));
+            for capture in captures {
+                let val = match capture {
+                    Some(range) => Value::from_string(self.slice_flat_ascii_64(
+                        input,
+                        input_len,
+                        text,
+                        range.start as u32,
+                        range.end as u32,
+                    )),
+                    None => Value::UNDEFINED,
+                };
+                out.push(val);
+            }
+            return;
+        }
+        out.push(Value::from_string(
+            self.slice_ascii_one(input, input_len, whole.0, whole.1),
+        ));
+        for capture in captures {
+            let val = match capture {
+                Some(range) => Value::from_string(self.slice_ascii_one(
+                    input,
+                    input_len,
+                    range.start as u32,
+                    range.end as u32,
+                )),
+                None => Value::UNDEFINED,
+            };
+            out.push(val);
+        }
+    }
+
+    #[inline(always)]
+    fn slice_flat_ascii_64(
+        &mut self,
+        input: StringId,
+        input_len: u32,
+        text: &[u8],
+        start: u32,
+        end: u32,
+    ) -> StringId {
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            return StringId::EMPTY;
+        }
+        if start == 0 && len == input_len {
+            return input;
+        }
+        let s = start as usize;
+        let n = len as usize;
+        if n == 1 {
+            return StringId(u32::from(text[s]) + 1);
+        }
+        if n <= super::short_cache::MAX_LEN {
+            let mut raw = [0u8; 8];
+            raw[0] = n as u8;
+            raw[1..1 + n].copy_from_slice(&text[s..s + n]);
+            return self.intern_short_key(u64::from_le_bytes(raw));
+        }
+        if n <= ascii::SHORT {
+            let mut buf = [0u8; ascii::SHORT];
+            buf[..n].copy_from_slice(&text[s..s + n]);
+            return self.alloc_short_inline(buf, n as u8);
+        }
+        self.alloc_ascii_slice_inline(input, start, len)
+    }
+
+    #[inline(always)]
+    fn slice_ascii_one(
+        &mut self,
+        input: StringId,
+        input_len: u32,
+        start: u32,
+        end: u32,
+    ) -> StringId {
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            return StringId::EMPTY;
+        }
+        if start == 0 && len == input_len {
+            return input;
+        }
+        self.slice(input, start, len)
+    }
+
     /// Returns the ASCII `&str` directly for static and flat ASCII strings without flattening.
     /// Slices of ASCII, shared text and ASCII buffers run out-of-line; others return `None`.
     #[allow(dead_code)]

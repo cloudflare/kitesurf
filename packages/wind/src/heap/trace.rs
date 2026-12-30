@@ -618,17 +618,28 @@ impl Heap {
         let ElementsKind::PackedValues(slots) = &mut *kind else {
             return;
         };
-        let Some(slots) = slots.get_mut(..7) else {
+        let groups = usize::from(pending.groups);
+        let Some(slots) = slots.get_mut(..7 + 2 * groups) else {
             return;
         };
         let input = Value::from_string(pending.input);
         slots[0] = input;
         slots[1] = input;
-        slots[2] = Value::ZERO;
+        if groups == 0 {
+            slots[2] = Value::ZERO;
+            slots[5] = Value::ZERO;
+            slots[6] = Value::ZERO;
+        } else {
+            slots[2] = Value::from_i32(groups as i32);
+            slots[5] = Value::from_i32(pending.last_paren.0 as i32);
+            slots[6] = Value::from_i32(pending.last_paren.1 as i32);
+            for (index, &(start, end)) in pending.caps[..groups].iter().enumerate() {
+                slots[7 + 2 * index] = Value::from_i32(start as i32);
+                slots[7 + 2 * index + 1] = Value::from_i32(end as i32);
+            }
+        }
         slots[3] = Value::from_i32(pending.start as i32);
         slots[4] = Value::from_i32(pending.end as i32);
-        slots[5] = Value::ZERO;
-        slots[6] = Value::ZERO;
     }
 
     /// Passes on what was written since the last collection, and returns the objects among it.
