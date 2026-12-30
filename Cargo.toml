@@ -24,6 +24,7 @@ members = [
   "packages/wave-dom",
   "packages/wave-layout",
   "packages/wave-paint",
+  "packages/runtime",
   "packages/sand",
   "packages/wave-text",
   "packages/renderer-core",

@@ -76,6 +76,7 @@ _CONFIG_PACKAGES = [
     "packages/kitesurf-cli",
     "packages/page-renderer",
     "packages/page-script",
+    "packages/runtime",
     "packages/script-gate",
     "packages/worker-script",
 ]
@@ -154,6 +155,7 @@ js_test(
         "//packages/wave-dom:Cargo.toml",
         "//packages/wave-layout:Cargo.toml",
         "//packages/wave-paint:Cargo.toml",
+        "//packages/runtime:Cargo.toml",
         "//packages/sand:Cargo.toml",
         "//packages/wave-text:Cargo.toml",
         "//scripts/wasm-bindgen:Cargo.toml",

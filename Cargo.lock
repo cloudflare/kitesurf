@@ -1961,6 +1961,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "runtime"
+version = "0.0.1"
+dependencies = [
+ "cssparser",
+ "encoding_rs",
+ "getrandom 0.2.17",
+ "image",
+ "markup5ever",
+ "rustc-hash",
+ "stylo",
+ "stylo_traits",
+ "url",
+ "wave-dom",
+ "wave-layout",
+ "wave-paint",
+ "wave-text",
+ "wind",
+]
+
+[[package]]
 name = "roxmltree"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

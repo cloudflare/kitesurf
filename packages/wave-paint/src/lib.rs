@@ -24,6 +24,7 @@ mod display_list;
 mod form_controls;
 mod fragment;
 mod geometry;
+pub mod ksc0_sink;
 mod markers;
 mod replaced;
 mod sink;

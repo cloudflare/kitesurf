@@ -59,7 +59,10 @@ rust_library(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":cargo_env"],
-    visibility = ["//packages/wind/bench:__pkg__"],
+    visibility = [
+        "//packages/runtime:__pkg__",
+        "//packages/wind/bench:__pkg__",
+    ],
     deps = all_crate_deps(normal = True),
 )
 
