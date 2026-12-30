@@ -464,16 +464,24 @@ impl Heap {
             if let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32) {
                 edges.code(ChunkId::new(raw));
             }
-            if header.flags & FLAG_INLINE_UPVALS != 0
-                && let Some(id) = UpvalListId::from_raw(header.payload as u32)
-            {
-                for upvalue in self
-                    .upval_lists
-                    .slice(id)
-                    .iter()
-                    .filter_map(super::upval_slab::UpvalSlot::try_get)
-                {
-                    edges.upvalue(upvalue);
+            if header.flags & FLAG_INLINE_UPVALS != 0 {
+                if header.flags & crate::builtins::function::FLAG_BOUND != 0 {
+                    if let Some(target) = ObjectId::from_raw(header.payload as u32) {
+                        edges.value(Value::from_object(target));
+                    }
+                    if let Some(&[this_bits, arg0_bits]) = self.cells.get(id.raw() as usize + 2) {
+                        edges.value(Value(this_bits));
+                        edges.value(Value(arg0_bits));
+                    }
+                } else if let Some(id) = UpvalListId::from_raw(header.payload as u32) {
+                    for upvalue in self
+                        .upval_lists
+                        .slice(id)
+                        .iter()
+                        .filter_map(super::upval_slab::UpvalSlot::try_get)
+                    {
+                        edges.upvalue(upvalue);
+                    }
                 }
             }
         }
@@ -560,6 +568,7 @@ impl Heap {
         }
         if header.kind == ObjectKind::Closure {
             if header.flags & FLAG_INLINE_UPVALS != 0
+                && header.flags & crate::builtins::function::FLAG_BOUND == 0
                 && let Some(id) = UpvalListId::from_raw(header.payload as u32)
             {
                 self.upval_lists.free(id);
