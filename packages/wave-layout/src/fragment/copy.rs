@@ -219,6 +219,7 @@ impl FragmentTree {
         }
         if let Some(record) = src.extras_of(src_id) {
             let copy = FragmentExtras {
+                fixed_cb: record.fixed_cb,
                 perspective: record.perspective,
                 field_text: record.field_text.clone(),
                 anchor_link: record

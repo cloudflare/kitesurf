@@ -376,3 +376,86 @@ fn inline_block_hit_skips_pointer_events_none_visibility_hidden_and_transforms()
     assert_eq!(hit(170.0, 5.0), Some(moved));
     assert_eq!(hit(65.0, 5.0), Some(p));
 }
+
+#[test]
+fn fixed_containing_block_properties_clip_fixed_children() {
+    let containing = [
+        "transform:translateX(0px)",
+        "translate:0px",
+        "rotate:0deg",
+        "scale:1",
+        "perspective:400px",
+        "filter:brightness(1)",
+        "backdrop-filter:blur(0px)",
+        "contain:layout",
+        "contain:paint",
+        "will-change:transform",
+        "will-change:filter",
+        "will-change:perspective",
+    ];
+    let hits = |prop: &str, x: f32, y: f32| {
+        let html = format!(
+            "<!doctype html><html><head><style>body{{margin:0}}</style></head><body>\
+             <div id='a' style='position:absolute;left:0;top:0;width:100px;height:100px;overflow:hidden;{prop}'>\
+             <div id='c' style='position:fixed;left:60px;top:20px;width:80px;height:60px'></div></div></body></html>"
+        );
+        let (doc, engine) = layout_html(&html);
+        let c = query_node(&doc, "c");
+        engine.hit_test(point(x, y)).and_then(|h| h.node_id) == Some(c)
+    };
+    for prop in containing {
+        assert!(hits(prop, 80.0, 50.0), "{prop}: inside the clip");
+        assert!(!hits(prop, 130.0, 50.0), "{prop}: outside the clip");
+    }
+    for prop in ["", "will-change:opacity"] {
+        assert!(
+            hits(prop, 130.0, 50.0),
+            "{prop}: fixed child escapes the clip"
+        );
+    }
+}
+
+fn perspective_hit(html: &str, id: &str, x: f32, y: f32) -> bool {
+    let (doc, engine) = layout_html(html);
+    let target = query_node(&doc, id);
+    engine.hit_test(point(x, y)).and_then(|h| h.node_id) == Some(target)
+}
+
+#[test]
+fn perspective_transform_maps_hit_points_like_chrome() {
+    let html = "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+        <div id='p' style='position:absolute;left:0;top:0;width:400px;height:200px'>\
+        <div id='c' style='position:absolute;left:100px;top:50px;width:200px;height:100px;\
+        transform:perspective(400px) rotateY(60deg)'></div></div></body></html>";
+    for (x, y) in [
+        (136.0, 100.0),
+        (241.0, 100.0),
+        (200.0, 50.0),
+        (200.0, 149.0),
+    ] {
+        assert!(perspective_hit(html, "c", x, y), "({x},{y}) should hit #c");
+    }
+    for (x, y) in [
+        (135.0, 100.0),
+        (242.0, 100.0),
+        (200.0, 49.0),
+        (200.0, 150.0),
+    ] {
+        assert!(
+            !perspective_hit(html, "c", x, y),
+            "({x},{y}) should miss #c"
+        );
+    }
+}
+
+#[test]
+fn rotate_y_without_perspective_flattens_hit_points() {
+    let html = "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+        <div id='p' style='position:absolute;left:0;top:0;width:400px;height:200px'>\
+        <div id='c' style='position:absolute;left:100px;top:50px;width:200px;height:100px;\
+        transform:rotateY(60deg)'></div></div></body></html>";
+    assert!(perspective_hit(html, "c", 150.0, 100.0));
+    assert!(perspective_hit(html, "c", 249.0, 100.0));
+    assert!(!perspective_hit(html, "c", 149.0, 100.0));
+    assert!(!perspective_hit(html, "c", 250.0, 100.0));
+}

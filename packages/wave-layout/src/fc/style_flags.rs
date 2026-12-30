@@ -77,5 +77,6 @@ impl<'a> LayoutCtx<'a> {
             fragment.set_fixed_position(fixed);
             fragment.set_inline_level(inline_level);
         }
+        self.fragments.set_fixed_cb(frag_id, style.is_fixed_cb());
     }
 }
