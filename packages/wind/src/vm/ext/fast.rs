@@ -10,8 +10,7 @@ use core::num::NonZeroI32;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, REST_LENGTH_ONLY,
-    REST_MATERIALIZE, decode_bx,
+    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, decode_bx,
 };
 use crate::heap::{
     CompiledHandle, FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED,
@@ -85,7 +84,6 @@ pub(super) fn fast_step(
             let base = vm.top_reg_base();
             new_regexp_in_loop(vm, base, word, payload).then_some(2)
         }
-        ExtOp::RestParams => rest_in_loop(vm, word, payload).then_some(2),
         ExtOp::BitNot => {
             let value = pin.reg(usize::from(payload as u8));
             let int = if value.is_i32() {
@@ -563,35 +561,6 @@ fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool
         }
         if let Some(slot) = vm.regs.get_mut(dst_index) {
             *slot = result;
-        }
-        return true;
-    }
-    false
-}
-
-fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
-    let bx = decode_bx(word);
-    let mode = (bx >> 8) as u8;
-    if mode == 0 {
-        return false;
-    }
-    let Some(frame) = vm.frames.last().copied() else {
-        return false;
-    };
-    let slot = frame.reg_base() as usize + usize::from(bx as u8);
-    if mode == REST_LENGTH_ONLY {
-        let len = frame.argc().saturating_sub(payload as u16) as i32;
-        if let Some(reg) = vm.regs.get_mut(slot) {
-            *reg = Value::from_i32(len);
-        }
-        return true;
-    }
-    if mode == REST_MATERIALIZE {
-        return vm.regs.get(slot).is_some_and(|v| !v.is_undefined());
-    }
-    if frame.argc() <= u16::from(mode) {
-        if let Some(reg) = vm.regs.get_mut(slot) {
-            *reg = Value::UNDEFINED;
         }
         return true;
     }
