@@ -363,14 +363,19 @@ fn division_u64_fast_path_and_large_divisor() {
 
 #[test]
 fn limb_bytes_counts_only_heap_limbs() {
+    let expected_bytes = |n: usize| if n <= INLINE_LIMBS { 0 } else { n * 8 };
     assert_eq!(BigUint::ZERO.limb_bytes(), 0);
     assert_eq!(BigUint::new(vec![1, 2]).limb_bytes(), 0);
     let two_limbs = BigUint::from(1u8) << 32u32;
-    assert_eq!(two_limbs.limb_bytes(), 0);
+    assert_eq!(two_limbs.limb_bytes(), expected_bytes(1));
     let three_limbs = BigUint::from(1u8) << 64u32;
-    assert_eq!(three_limbs.limb_bytes(), 16);
-    let signed = BigInt::from(1u8) << 64u32;
-    assert_eq!(signed.magnitude().limb_bytes(), 16);
+    assert_eq!(three_limbs.limb_bytes(), expected_bytes(2));
+    let max_inline = BigUint::from(1u8) << (64 * (INLINE_LIMBS - 1)) as u32;
+    assert_eq!(max_inline.limb_bytes(), 0);
+    let heap = BigUint::from(1u8) << (64 * INLINE_LIMBS) as u32;
+    assert_eq!(heap.limb_bytes(), (INLINE_LIMBS + 1) * 8);
+    let signed = BigInt::from(1u8) << (64 * INLINE_LIMBS) as u32;
+    assert_eq!(signed.magnitude().limb_bytes(), (INLINE_LIMBS + 1) * 8);
 }
 
 #[test]
@@ -839,45 +844,46 @@ fn bigint_pseudo_mersenne_rem_matches_python() {
 
 #[test]
 fn bigint_exact_sizing_boundaries() {
+    let expected_bytes = |n: usize| if n <= INLINE_LIMBS { 0 } else { n * 8 };
     let sum = biguint_from_limbs(&[u64::MAX, u64::MAX - 1]) + biguint_from_limbs(&[1, 0]);
     assert_eq!(sum.to_u64_digits(), vec![0, u64::MAX]);
-    assert_eq!(sum.limb_bytes(), 16);
+    assert_eq!(sum.limb_bytes(), expected_bytes(2));
     let sum = biguint_from_limbs(&[u64::MAX, u64::MAX]) + biguint_from_limbs(&[1, 0]);
     assert_eq!(sum.to_u64_digits(), vec![0, 0, 1]);
-    assert_eq!(sum.limb_bytes(), 24);
+    assert_eq!(sum.limb_bytes(), expected_bytes(3));
     let sum = biguint_from_limbs(&[u64::MAX, u64::MAX, u64::MAX]) + BigUint::from(1u8);
     assert_eq!(sum.to_u64_digits(), vec![0, 0, 0, 1]);
-    assert_eq!(sum.limb_bytes(), 32);
+    assert_eq!(sum.limb_bytes(), expected_bytes(4));
     let zero = biguint_from_limbs(&[5, 0, 9]) - biguint_from_limbs(&[5, 0, 9]);
     assert_eq!(zero, BigUint::ZERO);
     assert_eq!(zero.limb_bytes(), 0);
     let small = biguint_from_limbs(&[0, 1, 9]) - biguint_from_limbs(&[1, 0, 9]);
     assert_eq!(small, BigUint::from(u64::MAX));
-    assert_eq!(small.limb_bytes(), 0);
+    assert_eq!(small.limb_bytes(), expected_bytes(1));
     let two = biguint_from_limbs(&[0, 2, 9]) - biguint_from_limbs(&[1, 0, 9]);
     assert_eq!(two.to_u64_digits(), vec![u64::MAX, 1]);
-    assert_eq!(two.limb_bytes(), 16);
+    assert_eq!(two.limb_bytes(), expected_bytes(2));
     let no_carry_limbs = [u64::MAX, u32::MAX as u64];
     let no_carry = biguint_from_limbs(&no_carry_limbs) * BigUint::from(u32::MAX);
     assert_eq!(
         no_carry.to_u64_digits(),
         reference_mul(&no_carry_limbs, &[u32::MAX as u64])
     );
-    assert_eq!(no_carry.limb_bytes(), 16);
+    assert_eq!(no_carry.limb_bytes(), expected_bytes(2));
     let carry_limbs = [u64::MAX, 1u64 << 32];
     let carry = biguint_from_limbs(&carry_limbs) * BigUint::from(u32::MAX);
     assert_eq!(
         carry.to_u64_digits(),
         reference_mul(&carry_limbs, &[u32::MAX as u64])
     );
-    assert_eq!(carry.limb_bytes(), 16);
+    assert_eq!(carry.limb_bytes(), expected_bytes(2));
     let square_limbs = [u64::MAX, u32::MAX as u64];
     let square = biguint_from_limbs(&square_limbs) * biguint_from_limbs(&square_limbs);
     assert_eq!(
         square.to_u64_digits(),
         reference_mul(&square_limbs, &square_limbs)
     );
-    assert_eq!(square.limb_bytes(), 24);
+    assert_eq!(square.limb_bytes(), expected_bytes(3));
     assert_eq!(square.to_u64_digits().len(), 3);
     let wider_a = [u64::MAX, 1u64 << 32];
     let wider = biguint_from_limbs(&wider_a) * biguint_from_limbs(&square_limbs);
@@ -885,20 +891,20 @@ fn bigint_exact_sizing_boundaries() {
         wider.to_u64_digits(),
         reference_mul(&wider_a, &square_limbs)
     );
-    assert_eq!(wider.limb_bytes(), 32);
+    assert_eq!(wider.limb_bytes(), expected_bytes(4));
     assert_eq!(wider.to_u64_digits().len(), 4);
     assert_eq!(mul_schoolbook(&[1], &[1]).unwrap(), vec![1]);
     let shift_62 = biguint_from_limbs(&[0, 1]) << 62u32;
-    assert_eq!(shift_62.limb_bytes(), 16);
+    assert_eq!(shift_62.limb_bytes(), expected_bytes(2));
     let shift_63 = biguint_from_limbs(&[0, 1]) << 63u32;
-    assert_eq!(shift_63.limb_bytes(), 16);
+    assert_eq!(shift_63.limb_bytes(), expected_bytes(2));
     let shift_63_carry = biguint_from_limbs(&[0, 2]) << 63u32;
-    assert_eq!(shift_63_carry.limb_bytes(), 24);
+    assert_eq!(shift_63_carry.limb_bytes(), expected_bytes(3));
     let right_1 = biguint_from_limbs(&[u64::MAX, 1]) >> 1u32;
     assert_eq!(right_1, BigUint::from(u64::MAX));
-    assert_eq!(right_1.limb_bytes(), 0);
+    assert_eq!(right_1.limb_bytes(), expected_bytes(1));
     let right_2 = biguint_from_limbs(&[u64::MAX, 2]) >> 1u32;
-    assert_eq!(right_2.limb_bytes(), 16);
+    assert_eq!(right_2.limb_bytes(), expected_bytes(2));
 }
 
 #[test]
@@ -940,4 +946,239 @@ fn schoolbook_stack_mul_and_sqr_match_reference_up_to_10_limbs() {
             assert_eq!(product.limb_bytes(), expected.len() * 8);
         }
     }
+}
+
+#[test]
+fn inline_heap_boundary_transitions_and_canonical_ops() {
+    let expected_bytes = |n: usize| if n <= INLINE_LIMBS { 0 } else { n * 8 };
+
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.0 ^= u64::from(byte);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    let hash_of = |value: &BigUint| {
+        let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
+
+    let canonical_cases: &[&[u64]] = &[
+        &[],
+        &[7],
+        &[1, 2],
+        &[1, 0, 0, 4],
+        &[1, 2, 3, 4, 5, 6],
+        &[1, 2, 3, 4, 5, 6, 7],
+    ];
+    for limbs in canonical_cases {
+        let mut padded = limbs.to_vec();
+        padded.extend_from_slice(&[0, 0]);
+        let from_slice = BigUint::from_u64_slice(&padded);
+        let from_vec = BigUint::from_u64_vec(padded);
+        let mut u32_digits = Vec::with_capacity(limbs.len() * 2 + 2);
+        for &limb in *limbs {
+            u32_digits.push(limb as u32);
+            u32_digits.push((limb >> 32) as u32);
+        }
+        u32_digits.extend_from_slice(&[0, 0]);
+        let from_new = BigUint::new(u32_digits);
+        assert_eq!(from_slice.limb_bytes(), expected_bytes(limbs.len()));
+        assert_eq!(from_slice.to_u64_digits(), limbs.to_vec());
+        for other in [&from_vec, &from_new] {
+            assert_eq!(&from_slice, other);
+            assert_eq!(from_slice.cmp(other), Ordering::Equal);
+            assert_eq!(other.cmp(&from_slice), Ordering::Equal);
+            assert_eq!(other.limb_bytes(), expected_bytes(limbs.len()));
+            assert_eq!(
+                other.iter_u32_digits().collect::<Vec<_>>(),
+                from_slice.iter_u32_digits().collect::<Vec<_>>()
+            );
+            assert_eq!(hash_of(other), hash_of(&from_slice));
+        }
+    }
+
+    let max_inline_limbs = [u64::MAX; INLINE_LIMBS];
+    let max_inline = biguint_from_limbs(&max_inline_limbs);
+    assert_eq!(max_inline.limb_bytes(), 0);
+    let promoted_sum = max_inline.checked_add(&BigUint::ONE).unwrap();
+    let mut sum_digits = vec![0u64; INLINE_LIMBS];
+    sum_digits.push(1);
+    assert_eq!(promoted_sum.to_u64_digits(), sum_digits);
+    assert_eq!(promoted_sum.limb_bytes(), (INLINE_LIMBS + 1) * 8);
+
+    let doubled = max_inline.checked_mul(&BigUint::from(2u64)).unwrap();
+    assert_eq!(
+        doubled.to_u64_digits(),
+        reference_mul(&max_inline_limbs, &[2])
+    );
+    assert_eq!(doubled.limb_bytes(), (INLINE_LIMBS + 1) * 8);
+    let scaled = max_inline.checked_mul(&BigUint::from(u64::MAX)).unwrap();
+    assert_eq!(
+        scaled.to_u64_digits(),
+        reference_mul(&max_inline_limbs, &[u64::MAX])
+    );
+    assert_eq!(scaled.limb_bytes(), (INLINE_LIMBS + 1) * 8);
+
+    let ones = biguint_from_limbs(&[1; INLINE_LIMBS]);
+    let ones_twice = ones.checked_mul(&BigUint::from(2u64)).unwrap();
+    assert_eq!(ones_twice.limb_bytes(), 0);
+    assert_eq!(ones.checked_mul(&BigUint::ZERO).unwrap(), BigUint::ZERO);
+    let ones_once = ones.checked_mul(&BigUint::ONE).unwrap();
+    assert_eq!(ones_once, ones);
+    assert_eq!(ones_once.limb_bytes(), 0);
+
+    let shifted = biguint_from_limbs(&[1, 2, 3, 4, 5, 1]) << 1u32;
+    assert_eq!(shifted.to_u64_digits(), vec![2, 4, 6, 8, 10, 2]);
+    assert_eq!(shifted.limb_bytes(), expected_bytes(6));
+    let shifted_carry = biguint_from_limbs(&[1, 2, 3, 4, 5, 1u64 << 63]) << 1u32;
+    assert_eq!(shifted_carry.to_u64_digits(), vec![2, 4, 6, 8, 10, 0, 1]);
+    assert_eq!(shifted_carry.limb_bytes(), expected_bytes(7));
+    let shifted_word = biguint_from_limbs(&[1, 2]) << 64u32;
+    assert_eq!(shifted_word.to_u64_digits(), vec![0, 1, 2]);
+    assert_eq!(shifted_word.limb_bytes(), expected_bytes(3));
+
+    let mul_cases = [vec![1, 2, 3], vec![u64::MAX; 4]];
+    for a_limbs in &mul_cases {
+        let a = biguint_from_limbs(a_limbs);
+        let sqr = a.checked_sqr().unwrap();
+        let sqr_digits = sqr.to_u64_digits();
+        assert_eq!(sqr_digits, reference_mul(a_limbs, a_limbs));
+        assert_eq!(sqr.limb_bytes(), expected_bytes(sqr_digits.len()));
+        for b_limbs in &mul_cases {
+            let b = biguint_from_limbs(b_limbs);
+            let product = a.checked_mul(&b).unwrap();
+            let digits = product.to_u64_digits();
+            assert_eq!(digits, reference_mul(a_limbs, b_limbs));
+            assert_eq!(product.limb_bytes(), expected_bytes(digits.len()));
+        }
+    }
+
+    let min_heap = BigUint::ONE << (64 * INLINE_LIMBS) as u32;
+    assert_eq!(min_heap.limb_bytes(), (INLINE_LIMBS + 1) * 8);
+    let demoted = min_heap.checked_sub(&BigUint::ONE).unwrap();
+    assert_eq!(demoted, max_inline);
+    assert_eq!(demoted.limb_bytes(), 0);
+    let shr_demoted = min_heap.checked_shr(1).unwrap();
+    assert_eq!(shr_demoted.limb_bytes(), 0);
+    assert_eq!(shr_demoted.bits(), (64 * INLINE_LIMBS) as u64);
+    let shr_word = min_heap.checked_shr(64).unwrap();
+    assert_eq!(shr_word.limb_bytes(), 0);
+    assert_eq!(shr_word.to_u64_digits().len(), INLINE_LIMBS);
+    let over_shift = min_heap
+        .checked_shr((64 * (INLINE_LIMBS + 2)) as u64)
+        .unwrap();
+    assert_eq!(over_shift, BigUint::ZERO);
+    assert_eq!(max_inline.checked_sub(&min_heap), Err(BigIntOverflow));
+    assert_eq!(
+        biguint_from_limbs(&[1, 2, 3]).checked_sub(&biguint_from_limbs(&[2, 2, 3])),
+        Err(BigIntOverflow)
+    );
+
+    let hi_signed = BigInt::from(min_heap.clone());
+    let mask = BigInt::from(max_inline.clone());
+    let masked = hi_signed.checked_bitand(&mask).unwrap();
+    assert_eq!(masked, BigInt::ZERO);
+    assert_eq!(masked.magnitude().limb_bytes(), 0);
+    let masked_small = (&hi_signed + &BigInt::from(0x55u64))
+        .checked_bitand(&mask)
+        .unwrap();
+    assert_eq!(masked_small, BigInt::from(0x55u64));
+    assert_eq!(masked_small.magnitude().limb_bytes(), 0);
+
+    let a = -BigInt::from_u64_slice(Sign::Plus, &[1, 2, 3, 4, 5, 6]);
+    let b = BigInt::from_u64_slice(Sign::Plus, &[u64::MAX, 0, u64::MAX, 0, u64::MAX, 0]);
+    assert_eq!((&a & &b) ^ (&a | &b), &a ^ &b);
+    assert_eq!(!&a, -&a - BigInt::ONE);
+
+    let neg_cases: &[&[u64]] = &[
+        &[9],
+        &[1, 2, 3, 4],
+        &[1, 2, 3, 4, 5, 6],
+        &[1, 2, 3, 4, 5, 6, 7],
+    ];
+    for limbs in neg_cases {
+        for sign in [Sign::Zero, Sign::Plus, Sign::Minus] {
+            let v = BigInt::from_u64_slice(sign, limbs);
+            assert_eq!(-v.clone(), -&v);
+            assert_eq!(
+                (-v.clone()).magnitude().limb_bytes(),
+                v.magnitude().limb_bytes()
+            );
+        }
+    }
+
+    assert_eq!(BigUint::ZERO.multi_limbs(), None);
+    assert_eq!(BigUint::from(u64::MAX).multi_limbs(), None);
+    let multi_cases: &[&[u64]] = &[
+        &[1, 2],
+        &[1, 2, 3, 4],
+        &[1, 2, 3, 4, 5, 6],
+        &[1, 2, 3, 4, 5, 6, 7],
+    ];
+    for limbs in multi_cases {
+        let value = biguint_from_limbs(limbs);
+        assert_eq!(value.multi_limbs(), Some(*limbs));
+    }
+}
+
+#[test]
+fn inline_bigint_heap_accounting_and_gc() {
+    let expected_bytes = |n: usize| if n <= INLINE_LIMBS { 0 } else { n * 8 };
+    let mut heap = crate::heap::Heap::new();
+    let mut hooks = crate::host::NoopHostHooks;
+    let zero_value = BigInt::ZERO;
+    let one_value = BigInt::from_u64_slice(Sign::Plus, &[7]);
+    let four_value = BigInt::from_u64_slice(Sign::Plus, &[1, 2, 3, 4]);
+    let six_value = BigInt::from_u64_slice(Sign::Plus, &[1, 2, 3, 4, 5, 6]);
+    let seven_value = BigInt::from_u64_slice(Sign::Plus, &[1, 2, 3, 4, 5, 6, 7]);
+    let twelve_value = BigInt::from_u64_slice(Sign::Plus, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    let zero_id = heap.alloc_bigint(zero_value.clone());
+    let one_id = heap.alloc_bigint(one_value.clone());
+    let four_id = heap.alloc_bigint(four_value.clone());
+    let six_id = heap.alloc_bigint(six_value.clone());
+    let seven_id = heap.alloc_bigint(seven_value.clone());
+    let twelve_id = heap.alloc_bigint(twelve_value.clone());
+    heap.roots.push(crate::value::Value::from_bigint(six_id));
+    heap.roots.push(crate::value::Value::from_bigint(seven_id));
+    assert_eq!(heap.bigint(six_id), Some(&six_value));
+    assert_eq!(heap.bigint(seven_id), Some(&seven_value));
+    assert_eq!(
+        heap.bigint(six_id).unwrap().magnitude().limb_bytes(),
+        expected_bytes(6)
+    );
+    assert_eq!(
+        heap.bigint(seven_id).unwrap().magnitude().limb_bytes(),
+        expected_bytes(7)
+    );
+    assert!(heap.miscounted().is_empty());
+
+    crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert!(heap.miscounted().is_empty());
+    assert_eq!(heap.bigint(six_id), Some(&six_value));
+    assert_eq!(heap.bigint(seven_id), Some(&seven_value));
+    assert_eq!(
+        heap.bigint(six_id).unwrap().magnitude().limb_bytes(),
+        expected_bytes(6)
+    );
+    assert_eq!(
+        heap.bigint(seven_id).unwrap().magnitude().limb_bytes(),
+        expected_bytes(7)
+    );
+    for id in [zero_id, one_id, four_id, twelve_id] {
+        assert_eq!(heap.bigint(id), None);
+    }
+
+    assert!(heap.roots.pop().is_some());
+    assert!(heap.roots.pop().is_some());
+    crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert!(heap.bigints.is_empty());
+    assert!(heap.miscounted().is_empty());
 }
