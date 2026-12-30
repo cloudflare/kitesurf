@@ -31,9 +31,16 @@ pub(crate) fn is_content_skipped(doc: &Document, node: NodeId) -> bool {
 /// Whether the flat-tree parent of `node` skips it.
 pub(crate) fn is_skipped_by_parent(doc: &Document, node: NodeId) -> bool {
     flat_parent(doc, node).is_some_and(|parent| {
-        skips_own_contents(doc, parent)
+        has_no_box(doc, parent)
+            || skips_own_contents(doc, parent)
             || (is_closed_details(doc, parent) && !is_first_summary_child(doc, parent, node))
     })
+}
+
+/// Whether `node` is a `<noscript>` that gets no box while scripts run.
+pub(crate) fn has_no_box(doc: &Document, node: NodeId) -> bool {
+    doc.element(node)
+        .is_some_and(|el| wave_layout::box_builder::hides_no_box(doc, el))
 }
 
 /// Whether `node` or a flat-tree ancestor is an `auto` element whose contents are skipped now.

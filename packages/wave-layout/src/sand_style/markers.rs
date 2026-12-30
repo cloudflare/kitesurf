@@ -29,7 +29,7 @@ pub fn computed_inline_check(
 ) -> InlineCheck {
     let b = pool.get(style);
     let display = b.display;
-    if display == sc::DisplayMode::None {
+    if display == sc::DisplayMode::None || crate::box_builder::hides_no_box(doc, el) {
         return InlineCheck::Skip;
     }
     let content_visibility = pool.ext_value(b.ext, PropertyId::ContentVisibility);

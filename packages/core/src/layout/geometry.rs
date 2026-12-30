@@ -226,6 +226,12 @@ pub(super) fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
         return false;
     }
     if links.kind == NodeKind::Element {
+        if doc
+            .element(node)
+            .is_some_and(|el| wave_layout::box_builder::hides_no_box(doc, el))
+        {
+            return false;
+        }
         if let Some(style) = doc.style_id(node) {
             let styles = doc.styles();
             if matches!(
@@ -244,13 +250,17 @@ pub(super) fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
 
 fn generates_own_box(doc: &Document, node: NodeId) -> bool {
     match doc.links(node).map(|links| links.kind) {
-        Some(NodeKind::Element) => doc.style_id(node).is_some_and(|style| {
-            let styles = doc.styles();
-            !matches!(
-                styles.pool.get(style).display,
-                sand::computed::DisplayMode::None | sand::computed::DisplayMode::Contents
-            )
-        }),
+        Some(NodeKind::Element) => {
+            !doc.element(node)
+                .is_some_and(|el| wave_layout::box_builder::hides_no_box(doc, el))
+                && doc.style_id(node).is_some_and(|style| {
+                    let styles = doc.styles();
+                    !matches!(
+                        styles.pool.get(style).display,
+                        sand::computed::DisplayMode::None | sand::computed::DisplayMode::Contents
+                    )
+                })
+        }
         Some(NodeKind::Text) | Some(NodeKind::Document) => true,
         _ => false,
     }

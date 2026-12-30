@@ -77,7 +77,7 @@ pub(crate) fn inner_text(
         }
         cur = links.parent;
     }
-    if !connected {
+    if !connected || crate::dom::content_skip::has_no_box(doc, node_id) {
         return None;
     }
     if let Some(name) = doc.element(node_id).map(|e| doc.tag_name(e).clone()) {
@@ -180,7 +180,8 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>, d
     for cid in doc.children(id) {
         // Skipped contents have no rendered text: a closed details keeps only its first
         // summary, and content-visibility: hidden keeps nothing.
-        if crate::dom::content_skip::is_skipped_by_parent(doc, cid)
+        if crate::dom::content_skip::has_no_box(doc, cid)
+            || crate::dom::content_skip::is_skipped_by_parent(doc, cid)
             || crate::dom::content_skip::skips_own_contents(doc, cid)
         {
             continue;
