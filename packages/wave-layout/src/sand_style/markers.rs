@@ -278,7 +278,7 @@ pub fn style_quotes(pool: &StylePool, style: StyleId) -> Quotes {
 }
 
 pub fn element_quotes(styles: &DocumentStyles, pool: &StylePool, node: NodeId) -> Quotes {
-    style_quotes(pool, styles.style_for(node.index()))
+    style_quotes(pool, styles.style_for(node.index() as usize))
 }
 
 pub fn pseudo_quotes(
@@ -288,7 +288,7 @@ pub fn pseudo_quotes(
     pseudo: PseudoElement,
 ) -> Quotes {
     if pseudo.is_eager() {
-        if let Some(style) = styles.pseudo_style_for(node.index(), pseudo) {
+        if let Some(style) = styles.pseudo_style_for(node.index() as usize, pseudo) {
             return style_quotes(pool, style);
         }
     }
@@ -335,7 +335,7 @@ pub fn is_math_container(
     {
         return false;
     }
-    let display = pool.get(styles.style_for(node.index())).display;
+    let display = pool.get(styles.style_for(node.index() as usize)).display;
     display == sc::DisplayMode::Inline
         || matches!(display, sc::DisplayMode::Math | sc::DisplayMode::BlockMath)
 }
@@ -372,8 +372,8 @@ pub(crate) fn marker_style_for(
     author: &mut SandAuthorCounterStyles<'_>,
 ) -> MarkerStyle {
     let style = match pseudo {
-        Some(pseudo) => styles.pseudo_style_for(node.index(), pseudo),
-        None => Some(styles.style_for(node.index())),
+        Some(pseudo) => styles.pseudo_style_for(node.index() as usize, pseudo),
+        None => Some(styles.style_for(node.index() as usize)),
     };
     let Some(style) = style else {
         return marker_style_from_box(fallback);

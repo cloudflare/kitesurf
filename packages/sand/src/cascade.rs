@@ -836,6 +836,11 @@ pub enum DeclaredTree {
     Tree(Option<NodeId>),
 }
 
+fn declaration_sets_page_look(decl: &IndexedDecl, arena: &str) -> bool {
+    decl.sets_page_look(arena)
+        && !matches!(decl.compiled, CompiledValue::Wide(CssWideKeyword::Revert))
+}
+
 pub fn declaring_tree<D: DomView>(
     dom: &D,
     index: &RuleIndex,
@@ -848,11 +853,22 @@ pub fn declaring_tree<D: DomView>(
     let mut r = standalone_resolver(dom, index, env, limits);
     let root = dom.root();
     let node_tree = tree_root(dom, node);
-    let mut best: Option<(CascadeKey, Option<NodeId>, CompiledValue)> = None;
+    let needs_context = !index.scopes.is_empty() || !index.container_queries.is_empty();
+    let context = needs_context.then(|| {
+        let mut styles = r.resolve_whole_document(dom.node_count(), root);
+        let prepared = r.prepare_standalone(node, &mut styles);
+        let parent_style = if pseudo.is_some() {
+            let style = styles.style_for(node.as_usize());
+            r.push_container(node, &styles.pool, style);
+            style
+        } else {
+            prepared.parent_style
+        };
+        (styles, parent_style)
+    });
+    let mut candidates: Vec<(CascadeKey, Option<NodeId>, CompiledValue)> = Vec::new();
     let mut keep = |key: CascadeKey, tree: Option<NodeId>, value: CompiledValue| {
-        if best.is_none_or(|(k, _, _)| key >= k) {
-            best = Some((key, tree, value));
-        }
+        candidates.push((key, tree, value));
     };
     for (idx, rule) in index.rules.iter().enumerate() {
         let p = rule.selector.pseudo_element;
@@ -873,17 +889,33 @@ pub fn declaring_tree<D: DomView>(
         if author && !r.shadow_rule_matches(node, node_tree, rule, rule_tree) {
             continue;
         }
+        if meta.container_query_id().is_some() {
+            let Some((styles, parent_style)) = context.as_ref() else {
+                continue;
+            };
+            if !r.container_matches(meta, *parent_style, &styles.pool) {
+                continue;
+            }
+        }
         let ctx = MatchContext {
             ancestor_filter: Some(AncestorFilter::saturated()),
             document_sheet: rule_tree == root,
             ..Default::default()
         };
-        if !matches_selector_presence_checked(dom, node, &rule.selector, &ctx, &mut r.match_cache) {
-            continue;
-        }
+        let hops = if meta.scope_id().is_some() {
+            let Some(hops) = r.match_rule_selector(node, rule, meta, &ctx) else {
+                continue;
+            };
+            hops
+        } else {
+            if !matches_selector_presence_checked(dom, node, &rule.selector, &ctx, &mut r.match_cache) {
+                continue;
+            }
+            UNSCOPED_HOPS
+        };
         r.ensure_rule_decls(idx);
         let before = r.cache.winners.len();
-        r.push_rule_winners(index, idx, UNSCOPED_HOPS, &mut false);
+        r.push_rule_winners(index, idx, hops, &mut false);
         let tree = (author && rule_tree != root).then_some(rule_tree);
         let ws = &r.cache.winners[before..];
         if let Some(e) = ws.iter().rev().find(|e| e.property == property) {
@@ -891,16 +923,19 @@ pub fn declaring_tree<D: DomView>(
         }
     }
     if pseudo.is_none() {
+        r.cache.hints.clear();
         r.collect_hints(node);
         if r.cache.hints.iter().any(|(p, _)| *p == property) {
             let key = simple_key(Origin::PresentationalHint, false, 0);
             keep(key, None, CompiledValue::Auto);
         }
         if let Some(text) = dom.inline_style(node) {
+            let quirks = r.quirks;
             let base = index.custom_names.len() as u32;
             let (names, arena) = (&mut r.cache.lazy_custom_names, &mut r.cache.decl_arena);
             let mut custom = CustomNameSink::new(names, base, arena);
-            let decls = parse_inline_decls(text, limits, &mut custom, Context::default());
+            let ctx = Context { quirks, ..Context::default() };
+            let decls = parse_inline_decls(text, limits, &mut custom, ctx);
             let tree = Some(node_tree).filter(|&tree| tree != root);
             for (i, decl) in decls.iter().enumerate() {
                 if decl.property != property {
@@ -911,7 +946,24 @@ pub fn declaring_tree<D: DomView>(
             }
         }
     }
+    let mut saw_revert = false;
+    let best = candidates
+        .into_iter()
+        .filter(|(_, _, value)| {
+            let revert = matches!(
+                value,
+                CompiledValue::Wide(
+                    CssWideKeyword::Revert
+                        | CssWideKeyword::RevertLayer
+                        | CssWideKeyword::RevertRule
+                )
+            );
+            saw_revert |= revert;
+            !revert
+        })
+        .max_by_key(|(key, _, _)| *key);
     match best {
+        None if saw_revert => DeclaredTree::Inherited,
         None => DeclaredTree::NotDeclared,
         Some((_, _, CompiledValue::Wide(CssWideKeyword::Inherit | CssWideKeyword::Unset))) => {
             DeclaredTree::Inherited
@@ -2122,7 +2174,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             } else {
                 &index.decl_arena
             };
-            *page_look |= decls.iter().any(|decl| decl.sets_page_look(arena));
+            *page_look |= decls
+                .iter()
+                .any(|decl| declaration_sets_page_look(decl, arena));
         }
         let specificity = meta.specificity;
         let layer_rank = index.layer_rank(meta.layer);
@@ -3971,7 +4025,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 push_winner(&mut self.cache.winners, key, src, decl);
             }
             let arena: &str = &self.cache.decl_arena;
-            page_look |= inline.iter().any(|decl| decl.sets_page_look(arena));
+            page_look |= inline
+                .iter()
+                .any(|decl| declaration_sets_page_look(decl, arena));
         }
         let hints: &[(PropertyId, String)] = if PSEUDO { &[] } else { &self.cache.hints };
         let inline_arena: &str = if PSEUDO { "" } else { &self.cache.decl_arena };

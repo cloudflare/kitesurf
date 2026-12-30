@@ -10,6 +10,7 @@ use sand::computed::DisplayMode as SandDisplay;
 use sand::at_rules::counter_style::CounterStyle as SandCounterStyle;
 use sand::dom::{DefaultFontMetrics, DefaultMediaEnv};
 use sand::limits::StyleLimits;
+use sand::selectors::PseudoElement;
 use style::counter_style::CounterStyle;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wave_dom::sand_dom::{styled_by_both, SandDom};
