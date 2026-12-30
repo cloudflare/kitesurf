@@ -2,7 +2,7 @@ use markup5ever::LocalName;
 use style::properties::{PropertyDeclarationBlock, PropertyId};
 use style::stylesheets::UrlExtraData;
 
-use crate::{Document, NamespaceId, NodeId, ShadowRootMode};
+use crate::{Document, NamespaceId, NodeId, SetAttrOutcome, ShadowRootMode};
 
 fn page(html: &str) -> (Document, NodeId) {
     let doc = Document::from_html(html);
@@ -126,6 +126,21 @@ fn a_selector_in_a_shadow_tree_sees_the_change() {
         let after = colors(&mut doc);
         assert_eq!(after[0], after[1], "{rule}");
     }
+}
+
+#[test]
+fn set_attr_outcome_parses_a_new_style_at_once() {
+    let (mut doc, p) = page("<p>x</p>");
+    let outcome = doc.set_attr_outcome(
+        p,
+        LocalName::from("style"),
+        NamespaceId::None,
+        None,
+        None,
+        "background-image:url(a.png)",
+    );
+    assert_eq!(outcome, SetAttrOutcome::Changed);
+    assert!(doc.element(p).expect("p").inline_style().is_some());
 }
 
 #[test]
