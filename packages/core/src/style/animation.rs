@@ -92,13 +92,14 @@ impl DomHandle {
         local_time: Option<f64>,
         rate: f64,
     ) -> Result<Vec<f64>, JsError> {
-        let timing = parse_timing(timing, easing).map_err(|e| JsError::new(&e))?;
-        let out = crate::style::waapi::computed_timing(&timing, local_time, rate);
+        let timing = crate::sand_style::animations::parse_timing(timing, easing)
+            .map_err(|e| JsError::new(&e))?;
+        let out = crate::sand_style::animations::computed_timing(&timing, local_time, rate);
         let phase = match out.phase {
-            crate::style::waapi::Phase::Before => 0.0,
-            crate::style::waapi::Phase::Active => 1.0,
-            crate::style::waapi::Phase::After => 2.0,
-            crate::style::waapi::Phase::Idle => 3.0,
+            sand::cssom::timing::Phase::Before => 0.0,
+            sand::cssom::timing::Phase::Active => 1.0,
+            sand::cssom::timing::Phase::After => 2.0,
+            sand::cssom::timing::Phase::Idle => 3.0,
         };
         Ok(vec![
             phase,
