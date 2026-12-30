@@ -499,3 +499,26 @@ fn a_huge_circle_has_a_bounded_outline_and_box() {
     assert_eq!(dom.svg_box(id(&dom, "i")), vec![0.0; 4]);
     assert_eq!(dom.svg_outline_length(id(&dom, "i")), 0.0);
 }
+#[test]
+fn inherited_font_size_comes_from_the_svg_tree_like_chrome() {
+    let dom = page(
+        "<!DOCTYPE html><style>body { margin: 0 }</style>\
+         <svg id=s width=400 height=300 font-size=10>\
+         <rect id=r x='2em' width=4 height=4 />\
+         <defs><rect id=dr x='2em' width=4 height=4 /></defs>\
+         <symbol id=sym><rect id=sr x='2em' width=4 height=4 /></symbol>\
+         <foreignObject id=fo width=100 height=100>\
+         <div id=d style='width:2em;height:2em'>x</div></foreignObject>\
+         <rect id=h x='2em' width=4 height=4 style='display:none' />\
+         </svg>",
+    );
+    for name in ["r", "dr", "sr", "h"] {
+        assert_eq!(
+            dom.svg_length(id(&dom, name), "x", "2em"),
+            Some(20.0),
+            "{name}"
+        );
+    }
+    assert_eq!(dom.svg_length(id(&dom, "d"), "width", "2em"), Some(20.0));
+    assert_box(&dom, "r", [20.0, 0.0, 4.0, 4.0]);
+}

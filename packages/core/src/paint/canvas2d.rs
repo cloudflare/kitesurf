@@ -2795,18 +2795,44 @@ fn parse_canvas_color(css: &str) -> Option<AlphaColor<Srgb>> {
 
 fn serialize_legacy_color([r, g, b, a]: [f32; 4]) -> String {
     let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if a >= 1.0 {
+    let alpha = to8(a);
+    if alpha == 255 {
         format!("#{:02x}{:02x}{:02x}", to8(r), to8(g), to8(b))
     } else {
-        let mut alpha = format!("{:.3}", a.clamp(0.0, 1.0));
-        while alpha.ends_with('0') {
-            alpha.pop();
-        }
-        if alpha.ends_with('.') {
-            alpha.pop();
-        }
-        format!("rgba({}, {}, {}, {})", to8(r), to8(g), to8(b), alpha)
+        format!(
+            "rgba({}, {}, {}, {})",
+            to8(r),
+            to8(g),
+            to8(b),
+            serialize_alpha(alpha)
+        )
     }
+}
+
+/// Chrome's canvas alpha text for an 8-bit alpha: two decimals when they round back to the same
+/// byte, and three otherwise.
+fn serialize_alpha(alpha: u8) -> String {
+    let byte = u32::from(alpha);
+    let two = (byte * 200 + 255) / 510;
+    let (value, places) = if (two * 510 + 100) / 200 == byte {
+        (two, 2)
+    } else {
+        ((byte * 2000 + 255) / 510, 3)
+    };
+    let scale = 10u32.pow(places);
+    let mut text = format!(
+        "{}.{:0width$}",
+        value / scale,
+        value % scale,
+        width = places as usize
+    );
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
 }
 
 fn serialize_modern_css_color(css: &str) -> Option<String> {
