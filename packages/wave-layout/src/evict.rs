@@ -72,6 +72,10 @@ pub(super) struct EvictedInlines {
     complex_subtrees: DenseBits,
     /// Fragments with a transformed descendant, which a clipping box scrolls for.
     pub(super) transformed: DenseBits,
+    /// Ids removed from the lists since they were last compacted, so a small removal does not
+    /// scan them; entries stay until half are gone, and only set bits are cleared.
+    gone: DenseBits,
+    gone_ids: Vec<FragmentId>,
 }
 
 /// Push an entry into one banded list, keeping whether it stays sorted.
@@ -80,14 +84,6 @@ fn push_banded(entries: &mut Vec<SimpleEvicted>, unsorted: &mut bool, entry: Sim
         *unsorted = true;
     }
     entries.push(entry);
-}
-
-/// Drop the entries of freed fragments from one banded list.
-fn retain_banded(entries: &mut Vec<SimpleEvicted>, removed: &DenseBits) {
-    if entries.is_empty() {
-        return;
-    }
-    entries.retain(|entry| !removed.contains(entry.id.index()));
 }
 
 /// The first `y` and the greatest `y + height` of one `BAND_BLOCK` of the sorted banded list.
@@ -106,6 +102,7 @@ struct BandQuery<'a> {
     blocks: &'a [BandEnvelope],
     hits: &'a mut Vec<(usize, usize)>,
     complex_ids: &'a DenseBits,
+    gone: &'a DenseBits,
     root_scroll: f32,
     root_band: (f32, f32),
 }
@@ -132,6 +129,9 @@ impl EvictedInlines {
         motion: FrameMotion,
         fragments: &FragmentTree,
     ) {
+        if self.gone.contains(id.index()) {
+            self.compact_gone();
+        }
         let is_partial = matches!(
             fragments.get(id).map(Fragment::payload),
             Some(FragmentPayload::LineRange { .. })
@@ -204,27 +204,41 @@ impl EvictedInlines {
         }
     }
 
+    /// Drop the entries of the ids marked gone from the three lists and clear their bits.
+    fn compact_gone(&mut self) {
+        if self.gone_ids.is_empty() {
+            return;
+        }
+        let gone = &self.gone;
+        self.simple.retain(|entry| !gone.contains(entry.id.index()));
+        self.partials
+            .retain(|entry| !gone.contains(entry.id.index()));
+        self.displaced
+            .retain(|entry| !gone.contains(entry.id.index()));
+        for id in self.gone_ids.drain(..) {
+            self.gone.remove(id.index());
+        }
+        self.band_valid = false;
+    }
+
     /// Forget the fragments of reshaped subtrees. Their ancestors stay in `complex_subtrees`,
     /// which only makes the pruned walk visit them.
     pub(super) fn remove_ids(&mut self, removed: &FxHashSet<FragmentId>) {
         if removed.is_empty() {
             return;
         }
-        // The lists hold the far text of the whole page, so each entry only tests a bit.
-        let mut gone = DenseBits::default();
-        for id in removed {
-            gone.insert(id.index());
-        }
-        retain_banded(&mut self.simple, &gone);
-        self.band_valid = false;
-        self.partials
-            .retain(|entry| !gone.contains(entry.id.index()));
-        self.displaced
-            .retain(|entry| !gone.contains(entry.id.index()));
+        let mut total = self.simple.len() + self.partials.len() + self.displaced.len();
         for &id in removed {
+            if self.gone.insert(id.index()) {
+                self.gone_ids.push(id);
+            }
             self.complex_ids.remove(id.index());
             self.moving_ids.remove(id.index());
             self.scrolled.remove(id.index());
+            if self.gone_ids.len() * 2 >= total {
+                self.compact_gone();
+                total = self.simple.len() + self.partials.len() + self.displaced.len();
+            }
         }
         self.scroll_state.forget(removed);
     }
@@ -243,9 +257,13 @@ impl EvictedInlines {
         self.scroll_state = ScrollState::default();
         self.complex_subtrees.clear();
         self.transformed.clear();
+        for id in self.gone_ids.drain(..) {
+            self.gone.remove(id.index());
+        }
     }
 
     pub(super) fn shrink(&mut self) {
+        self.gone_ids.shrink_to_fit();
         self.simple.shrink_to_fit();
         self.band_prefix.shrink_to_fit();
         self.band_blocks.shrink_to_fit();
@@ -414,19 +432,32 @@ impl LayoutEngine {
             blocks: &cache.band_blocks,
             hits: &mut cache.band_hits,
             complex_ids: &cache.complex_ids,
+            gone: &cache.gone,
             root_scroll,
             root_band,
         };
         self.visit_banded(banded, cut_columns, candidates);
         // Kept rows are rows of the layout, so a displaced entry can be near in either place.
+        let gone = &cache.gone;
         let is_displaced_near = |entry: &&DisplacedEvicted| {
             self.fragments.get(entry.id).is_some_and(|fragment| {
+                if gone.contains(entry.id.index())
+                    || !matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+                {
+                    return false;
+                }
                 let height = height_with_overflow(fragment, &self.fragments);
                 let scroll = root_scroll + (entry.y - entry.row);
                 self.is_near_at(entry.y, height, scroll, root_band)
             })
         };
-        let partials = cache.partials.iter().map(|entry| entry.id);
+        let partials = cache.partials.iter().map(|entry| entry.id).filter(|&id| {
+            !gone.contains(id.index())
+                && self
+                    .fragments
+                    .get(id)
+                    .is_some_and(|fragment| self.partial_lines(id, fragment).is_some())
+        });
         let displaced = cache.displaced.iter().filter(is_displaced_near);
         for id in partials.chain(displaced.map(|entry| entry.id)) {
             let Some(fragment) = self.fragments.get(id) else {
@@ -471,6 +502,7 @@ impl LayoutEngine {
             blocks,
             hits,
             complex_ids,
+            gone,
             root_scroll,
             root_band,
         } = query;
@@ -494,9 +526,15 @@ impl LayoutEngine {
             for entry in &entries[lo..hi] {
                 #[cfg(test)]
                 crate::lookup_steps::record();
+                if gone.contains(entry.id.index()) {
+                    continue;
+                }
                 let Some(fragment) = self.fragments.get(entry.id) else {
                     continue;
                 };
+                if !matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+                    continue;
+                }
                 let height = height_with_overflow(fragment, &self.fragments);
                 let near = intersects_range(entry.y, height, first_row)
                     || intersects_range(entry.y, height, second_row);

@@ -284,6 +284,12 @@ impl FragmentTree {
     /// cold fields together. Returns the freed ids. No `FragmentMark` stays valid.
     pub(crate) fn compact(&mut self, backup: &mut RoundBackup) -> FxHashSet<FragmentId> {
         let mut move_lines = self.line_epoch != self.lines_epoch || self.has_dead_lines();
+        if self.replaced.is_empty() && !move_lines {
+            self.drop_undo_log();
+            self.freed_boxes.clear();
+            self.shrink_text();
+            return FxHashSet::default();
+        }
         let mut moved_rare = self.rare_changed.is_some();
         let replaced = std::mem::take(&mut self.replaced);
         let mut gone = DenseBits::default();

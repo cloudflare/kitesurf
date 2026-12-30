@@ -409,3 +409,30 @@ fn sticky_text_stays_moving_and_matches_a_fresh_page_after_root_scroll() {
         fresh.client_rects(text_node(&fresh_doc, fresh_sticky))
     );
 }
+
+#[test]
+fn a_second_shape_call_in_one_scroll_frame_walks_nothing() {
+    let (doc, mut text, mut engine) = layout_page(&paragraphs(400), true);
+    let height = engine.fragments().viewport().height;
+    engine.set_scroll_and_keep_extent(0.0, 0.0, Some((0.0, height)));
+    engine.ensure_visible_inline_shaped(&doc, &mut text);
+    engine.finish_scroll_frame(None, false);
+    let steps = during(|| engine.ensure_visible_inline_shaped(&doc, &mut text));
+    assert_eq!(steps, 0);
+}
+
+#[test]
+fn a_small_removal_keeps_the_band_index() {
+    let (_, _, mut engine) = layout_page(&paragraphs(400), true);
+    let mut cache = collect(&engine);
+    let (mut cut, mut candidates) = (FxHashSet::default(), Vec::new());
+    engine.collect_cached_candidates(&mut cache, &mut cut, &mut candidates);
+    engine.collect_cached_candidates(&mut cache, &mut cut, &mut candidates);
+    assert!(cache.band_valid, "bands built");
+    let id = cache.simple.last().expect("evicted").id;
+    let mut removed = FxHashSet::default();
+    removed.insert(id);
+    cache.remove_ids(&removed);
+    assert!(cache.band_valid, "one gone entry keeps the bands");
+    assert!(cache.gone.contains(id.index()), "the entry waits");
+}
