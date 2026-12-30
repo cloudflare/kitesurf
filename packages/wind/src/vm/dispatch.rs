@@ -1111,6 +1111,36 @@ impl Vm {
                         pc = pc.wrapping_add((payload & !JUMP_WHEN_TRUE) as usize);
                     }
                 }
+                // Compiled native-only so Wasm `run_u32` keeps its 72-entry dispatch table
+                // and avoids register spills in sibling `CallMethodIc` primitive-method paths.
+                #[cfg(not(target_arch = "wasm32"))]
+                number::InstanceOfJmp => {
+                    let left = pin.reg(usize::from(decode_a(word)));
+                    let right = pin.reg(usize::from(decode_b(word)));
+                    let payload = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    let result = match super::instance_of::instance_of_inline(self, left, right) {
+                        Some(result) => result,
+                        None => {
+                            let ipc_idx = pin.index(ipc);
+                            match with_registers!(
+                                self,
+                                pin,
+                                super::instance_of::instance_of_slow(
+                                    self, host, left, right, ipc_idx
+                                )
+                            ) {
+                                CompareVerdict::Bool(result) => result,
+                                CompareVerdict::Caught => return None,
+                                CompareVerdict::Unhandled => return ENDED,
+                            }
+                        }
+                    };
+                    if result == (payload & JUMP_WHEN_TRUE != 0) {
+                        let delta = super::sign_extend_24(payload) as i32;
+                        jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
+                    }
+                }
                 number::Switch => {
                     let value = pin.reg(usize::from(decode_a(word)));
                     let mask = u32::from(decode_bx(word));
