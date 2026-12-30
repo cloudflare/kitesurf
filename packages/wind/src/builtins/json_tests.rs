@@ -749,3 +749,127 @@ fn stringify_slow_path_guards_reentrant_to_json_and_replacer_depth() {
     "#;
     assert_eq!(eval(valid_nested), r#"{"a":{"b":"{\"ok\":1}"}}"#);
 }
+
+#[test]
+fn stringify_sparse_array_bounds_fuel_and_length() {
+    for source in [
+        "JSON.stringify(new Array(1e8))",
+        "JSON.stringify(new Array(2**32 - 1))",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let error = engine.eval_script(source).expect_err(source);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE, "{source}");
+    }
+    let error = crate::eval_fresh("JSON.stringify(new Array(2**32 - 1))").expect_err("range");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+    let indented = r#"(function () {
+        return JSON.stringify(new Array(2000000), null, 2);
+    })()"#;
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1_000);
+    let error = engine.eval_script(indented).expect_err("indented fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .realm_mut()
+        .vm
+        .heap
+        .strings
+        .set_max_string_units(1000);
+    let error = engine.eval_script(indented).expect_err("indented length");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+    let stop = r#"(function () {
+        var a = [];
+        a[0] = { toJSON: function () { throw new TypeError("stop"); } };
+        a.length = 2**32 - 1;
+        return JSON.stringify(a);
+    })()"#;
+    let error = crate::eval_fresh(stop).expect_err("toJSON stop");
+    assert_eq!(error.kind, ErrorKind::TypeError);
+    assert_eq!(error.message, "stop");
+    let proto = r#"(function () {
+        var a = [];
+        a[3] = "x";
+        Object.defineProperty(Array.prototype, 1, {
+            get: function () { return "g"; },
+            configurable: true
+        });
+        try {
+            return JSON.stringify(a);
+        } finally {
+            delete Array.prototype[1];
+        }
+    })()"#;
+    assert_eq!(eval(proto), r#"[null,"g",null,"x"]"#);
+    let replacer = r#"(function () {
+        var keys = [];
+        var a = new Array(3);
+        a[1] = "x";
+        var r = JSON.stringify(a, function (k, v) { keys.push(k); return v; });
+        return r + "|" + keys.slice(1).join(",");
+    })()"#;
+    assert_eq!(eval(replacer), r#"[null,"x",null]|0,1,2"#);
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1_000);
+    let error = engine
+        .eval_script("JSON.stringify(new Array(1e8), function (k, v) { return v; })")
+        .expect_err("replacer function fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}
+
+#[test]
+fn stringify_sparse_replacer_list_skips_holes_and_bounds_fuel() {
+    let trailing = "let rep = new Array(2**32 - 1); rep[0] = 'a'; \
+        JSON.stringify({ a: 1, b: 2 }, rep)";
+    for fuel in [u64::MAX, 1_000] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(fuel);
+        assert_eq!(
+            engine.eval_script(trailing).expect("trailing replacer"),
+            r#"{"a":1}"#
+        );
+    }
+    let spread = r#"(function () {
+        var rep = new Array(1e5);
+        rep[0] = "a";
+        rep[99999] = "b";
+        return JSON.stringify({ a: 1, b: 2, c: 3 }, rep);
+    })()"#;
+    assert_eq!(eval(spread), r#"{"a":1,"b":2}"#);
+    let proto = r#"(function () {
+        var rep = new Array(5);
+        rep[0] = "a";
+        Array.prototype[2] = "b";
+        try {
+            return JSON.stringify({ a: 1, b: 2, c: 3 }, rep);
+        } finally {
+            delete Array.prototype[2];
+        }
+    })()"#;
+    assert_eq!(eval(proto), r#"{"a":1,"b":2}"#);
+    let proxy = r#"(function () {
+        var rep = new Proxy(new Array(1e8), {});
+        return JSON.stringify({ a: 1 }, rep);
+    })()"#;
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1_000);
+    let error = engine.eval_script(proxy).expect_err("proxy replacer fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    let polluted = r#"(function () {
+        var rep = new Array(1e8);
+        Object.defineProperty(Array.prototype, 1, {
+            get: function () { return "a"; },
+            configurable: true
+        });
+        return JSON.stringify({ a: 1 }, rep);
+    })()"#;
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1_000);
+    let error = engine
+        .eval_script(polluted)
+        .expect_err("polluted replacer fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}
