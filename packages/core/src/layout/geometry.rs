@@ -247,7 +247,7 @@ pub(crate) fn composed_transform_for_node(doc: &WaveDoc, node_id: NodeId) -> Opt
         let mut cur = Some(piece);
         let mut has_transform = false;
         while let Some(piece) = cur {
-            if view.transform(piece).is_some() {
+            if view.has_transform(piece) {
                 has_transform = true;
                 break;
             }

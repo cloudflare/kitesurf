@@ -91,7 +91,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     pub(super) fn prepare_root(&mut self, root: Piece, scratch: &mut PlanScratch) {
-        let transformed = self.view.transform(root).is_some();
+        let transformed = self.view.has_transform(root);
         let in_fixed = self.view.is_fixed_position(root);
         self.record_fragment(root, self.root_origin, None, in_fixed, transformed, scratch);
         let mut head = None;

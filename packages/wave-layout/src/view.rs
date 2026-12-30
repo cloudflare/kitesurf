@@ -520,7 +520,7 @@ impl<'a> LayoutView<'a> {
             skips_contents: fragment.skips_contents(),
             is_sticky: matches!(fragment.payload(), FragmentPayload::Sticky(_)),
             is_anchored: fragment.is_anchored(),
-            transform: self.fragments.transform(id),
+            transform: self.fragments.transform_of(id, fragment).map(|t| t.matrix),
         })
     }
 
@@ -843,6 +843,11 @@ impl<'a> LayoutView<'a> {
     pub fn transform_origin_pct(self, piece: Piece) -> [f32; 2] {
         self.fragment_id(piece)
             .map_or([0.5, 0.5], |id| self.fragments.transform_origin_pct(id))
+    }
+
+    #[inline]
+    pub fn has_transform(self, piece: Piece) -> bool {
+        self.fragment(piece).is_some_and(|f| f.has_transform())
     }
 
     #[inline]

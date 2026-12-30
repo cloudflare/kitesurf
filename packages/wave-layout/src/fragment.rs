@@ -555,6 +555,11 @@ impl Fragment {
         self.flags & FLAG_ANCHORED != 0
     }
 
+    #[inline]
+    pub fn has_transform(&self) -> bool {
+        self.flags & FLAG_HAS_TRANSFORM != 0
+    }
+
     /// Whether this is a block whose children were freed.
     #[inline]
     pub fn is_freed_block(&self) -> bool {
@@ -1472,22 +1477,26 @@ impl FragmentTree {
         !self.transforms.is_empty()
     }
 
-    pub fn transform(&self, id: FragmentId) -> Option<[f32; 6]> {
-        let flags = self.get(id).map_or(u32::MAX, |f| f.flags);
-        if flags & FLAG_HAS_TRANSFORM == 0 {
+    /// The transform record of `id`, testing the flag on the fragment already at hand.
+    #[inline]
+    pub(crate) fn transform_of(&self, id: FragmentId, f: &Fragment) -> Option<&FragmentTransform> {
+        if !f.has_transform() {
             return None;
         }
-        self.transforms.get(&id).map(|transform| transform.matrix)
+        self.transforms.get(&id)
+    }
+
+    pub fn transform(&self, id: FragmentId) -> Option<[f32; 6]> {
+        let fragment = self.get(id)?;
+        self.transform_of(id, fragment).map(|t| t.matrix)
     }
 
     pub fn transform_origin_pct(&self, id: FragmentId) -> [f32; 2] {
-        let flags = self.get(id).map_or(u32::MAX, |f| f.flags);
-        if flags & FLAG_HAS_TRANSFORM == 0 {
+        let Some(fragment) = self.get(id) else {
             return [0.5, 0.5];
-        }
-        self.transforms
-            .get(&id)
-            .map_or([0.5, 0.5], |transform| transform.origin_pct)
+        };
+        self.transform_of(id, fragment)
+            .map_or([0.5, 0.5], |t| t.origin_pct)
     }
 
     pub(crate) fn set_anchor_link(&mut self, id: FragmentId, anchor: FragmentId, axes: u8) {

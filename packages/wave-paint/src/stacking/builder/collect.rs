@@ -27,11 +27,7 @@ impl<'a> PlanBuilder<'a> {
         parent_origin: PhysicalPoint,
         template: PendingFragment,
     ) {
-        let Some(first) = self
-            .view
-            .facts(parent_id)
-            .and_then(|facts| facts.first_child)
-        else {
+        let Some(first) = self.view.first_child(parent_id) else {
             return;
         };
         // Spans are relative to the parent's layout y; its scroll shifts the painted children.
@@ -89,7 +85,7 @@ impl<'a> PlanBuilder<'a> {
         {
             return None;
         }
-        let node = self.view.node(first)?;
+        let node = facts.node?;
         let styles = self.styles?;
         let links = styles.doc.links(node);
         if styles.doc.element(node)?.replaced().is_some()
