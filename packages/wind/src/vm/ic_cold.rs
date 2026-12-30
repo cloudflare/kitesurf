@@ -182,8 +182,10 @@ pub(super) fn add_pic_entry(
     let mut next = cache;
     next.shape = ShapeId::EMPTY;
     if position >= PIC_CAPACITY {
-        let named = u32::from(!is_kind_computed_atom(vm, cache.atom));
-        next.set_slot_aux(0, pack_kind(IcKind::Megamorphic) | (named << 8));
+        let named = !is_kind_computed_atom(vm, cache.atom);
+        let addable = named && vm.atoms.resolve(cache.atom) != Some("__proto__");
+        let meta = u32::from(named) | (u32::from(addable) << 1);
+        next.set_slot_aux(0, pack_kind(IcKind::Megamorphic) | (meta << 8));
         return next;
     }
     // A site often runs while objects are being filled, and sees their final shape last. That is
