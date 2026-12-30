@@ -17,6 +17,18 @@ fn style_of(css: &str) -> (Document, NodeId) {
     (doc, node)
 }
 
+#[test]
+fn a_color_channel_rounds_as_f32_round_does() {
+    let below_half = f32::from_bits(0.5f32.to_bits() - 1) / 255.0;
+    let steps = (0..=65_536u32).map(|step| step as f32 / 65_536.0);
+    let halves = (0..255u32).map(|whole| (whole as f32 + 0.5) / 255.0);
+    let odd = [below_half, -0.0, -1.0, 2.0, f32::NAN, f32::INFINITY];
+    for value in steps.chain(halves).chain(odd) {
+        let expected = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        assert_eq!(channel_to_u8(value), expected, "{value}");
+    }
+}
+
 fn assert_close(actual: f32, expected: f32) {
     assert!(
         (actual - expected).abs() < 1e-3,

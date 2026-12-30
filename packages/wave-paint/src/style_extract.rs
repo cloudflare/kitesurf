@@ -70,19 +70,28 @@ pub(crate) fn gradient_space(space: style::color::ColorSpace) -> GradientSpace {
     }
 }
 
+/// Round a color channel in 0..=1 to 8 bits, with halves up. `f32::round` is a slow library call
+/// on wasm32, and adding 0.5 first would round the largest value below one half up.
+fn channel_to_u8(value: f32) -> u8 {
+    let scaled = value.clamp(0.0, 1.0) * 255.0;
+    let whole = scaled as u8;
+    whole + u8::from(scaled - f32::from(whole) >= 0.5)
+}
+
 /// Convert an absolute Stylo color to sRGB 8-bit RGBA.
 pub fn absolute_to_rgba8(color: &AbsoluteColor) -> Rgba8 {
+    let converted;
     let srgb = if color.color_space == style::color::ColorSpace::Srgb {
-        *color
+        color
     } else {
-        color.to_color_space(style::color::ColorSpace::Srgb)
+        converted = color.to_color_space(style::color::ColorSpace::Srgb);
+        &converted
     };
-    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Rgba8::new(
-        to_u8(srgb.components.0),
-        to_u8(srgb.components.1),
-        to_u8(srgb.components.2),
-        to_u8(srgb.alpha),
+        channel_to_u8(srgb.components.0),
+        channel_to_u8(srgb.components.1),
+        channel_to_u8(srgb.components.2),
+        channel_to_u8(srgb.alpha),
     )
 }
 
@@ -170,10 +179,18 @@ fn nearest_styled_element(
     None
 }
 
+/// The alpha of the background color, which no conversion to sRGB changes.
+fn background_alpha(cv: &ComputedValues) -> u8 {
+    match &cv.get_background().background_color {
+        Color::Absolute(absolute) => channel_to_u8(absolute.alpha),
+        color => resolve_color(color, &current_color(cv)).0[3],
+    }
+}
+
 /// Whether a computed style paints any background color or image.
 pub fn has_background(cv: &ComputedValues) -> bool {
     let bg = cv.get_background();
-    if !resolve_color_in(cv, &bg.background_color).is_transparent() {
+    if background_alpha(cv) != 0 {
         return true;
     }
     bg.background_image
@@ -194,7 +211,7 @@ pub fn has_background_clip_text(cv: &ComputedValues) -> bool {
 /// Whether an opaque border-box background hides anything painted beneath the border shape.
 pub fn background_covers_border_box(cv: &ComputedValues) -> bool {
     let bg = cv.get_background();
-    if resolve_color_in(cv, &bg.background_color).0[3] < 255 {
+    if background_alpha(cv) < 255 {
         return false;
     }
     let lists = background_lists(bg);
