@@ -406,9 +406,10 @@ pub(crate) struct WaveRecordingSink<'a> {
     transforms: smallvec::SmallVec<[Affine; 8]>,
     pending_layer_filter: Option<Arc<anyrender::Filter>>,
     part_stack: Vec<ActivePart>,
-    mask_ancestors: FxHashMap<NodeId, Option<NodeId>>,
-    /// Resolved masks per masked ancestor, valid while this sink records one frame.
-    mask_specs: FxHashMap<NodeId, Option<Rc<MaskSpec>>>,
+    /// Nearest masked ancestor's mask per node, valid while this sink records one frame.
+    part_masks: FxHashMap<NodeId, Option<Rc<MaskSpec>>>,
+    /// The last node asked for its mask and its answer, so its parts skip the map.
+    last_part_mask: Option<(NodeId, Option<Rc<MaskSpec>>)>,
     mask_layer_depth: u32,
     pseudo_depth: u32,
     shaper: Shaper,
@@ -458,8 +459,8 @@ impl<'a> WaveRecordingSink<'a> {
             transforms: smallvec::SmallVec::from_slice(&[Affine::IDENTITY]),
             pending_layer_filter: None,
             part_stack: Vec::new(),
-            mask_ancestors: FxHashMap::default(),
-            mask_specs: FxHashMap::default(),
+            part_masks: FxHashMap::default(),
+            last_part_mask: None,
             mask_layer_depth: 0,
             pseudo_depth: 0,
             shaper: Shaper::new(),
@@ -610,14 +611,25 @@ impl<'a> WaveRecordingSink<'a> {
         self.transforms.last().copied().unwrap_or(Affine::IDENTITY)
     }
 
-    fn masked_ancestor(&mut self, node: NodeId) -> Option<NodeId> {
+    fn part_mask_for(&mut self, node: NodeId) -> Option<Rc<MaskSpec>> {
+        match &self.last_part_mask {
+            Some((last_node, last_mask)) if *last_node == node => return last_mask.clone(),
+            _ => {}
+        }
+        let mask = self.lookup_part_mask(node);
+        self.last_part_mask = Some((node, mask.clone()));
+        mask
+    }
+
+    /// The mask of `node` or its nearest masked ancestor. One walk caches every node it passes.
+    fn lookup_part_mask(&mut self, node: NodeId) -> Option<Rc<MaskSpec>> {
         let doc = self.doc;
         let mut current = Some(node);
         let mut visited: smallvec::SmallVec<[NodeId; 8]> = smallvec::SmallVec::new();
         let mut found = None;
         while let Some(id) = current {
-            if let Some(&cached) = self.mask_ancestors.get(&id) {
-                found = cached;
+            if let Some(cached) = self.part_masks.get(&id) {
+                found = cached.clone();
                 break;
             }
             visited.push(id);
@@ -626,25 +638,15 @@ impl<'a> WaveRecordingSink<'a> {
                 .with_computed_style(id, effects_replaced::has_mask_image)
                 .unwrap_or(false);
             if has_mask {
-                found = Some(id);
+                found = self.compute_part_mask(id).map(Rc::new);
                 break;
             }
             current = doc.links(id).and_then(|links| links.parent);
         }
         for id in visited {
-            self.mask_ancestors.insert(id, found);
+            self.part_masks.insert(id, found.clone());
         }
         found
-    }
-
-    fn part_mask_for(&mut self, node: NodeId) -> Option<Rc<MaskSpec>> {
-        let masked = self.masked_ancestor(node)?;
-        if let Some(cached) = self.mask_specs.get(&masked) {
-            return cached.clone();
-        }
-        let spec = self.compute_part_mask(masked).map(Rc::new);
-        self.mask_specs.insert(masked, spec.clone());
-        spec
     }
 
     /// The mask of one masked ancestor, the same for every descendant part that asks for it.
@@ -3126,5 +3128,31 @@ mod tests {
             stats.count_by_tag[crate::paint::scene_record::TAG_LAYER_FILTER as usize],
             0
         );
+    }
+
+    #[test]
+    fn masked_ancestors_still_mask_descendant_parts() {
+        let css = "body{margin:0}#m{width:40px;height:20px;%MASK}\
+            #c{width:20px;height:10px;background:rgb(255,0,0)}";
+        let tag = crate::paint::scene_record::TAG_PUSH_MASK_LAYER as usize;
+        for (mask, expect_mask) in [
+            ("mask-image:linear-gradient(90deg,#000,transparent)", true),
+            ("", false),
+        ] {
+            let html = format!(
+                "<!doctype html><html><head><style>{}</style></head>\
+                 <body><div id=\"m\"><div id=\"c\"></div></div></body></html>",
+                css.replace("%MASK", mask)
+            );
+            let mut doc = WaveDoc::from_document(Document::from_html(&html), test_fonts());
+            doc.set_viewport(VIEWPORT.width, VIEWPORT.height);
+            doc.resolve_layout(0.0);
+            let mut scene = RecordingScene::for_replay();
+            scene.set_viewport(200, 120, 0, 0);
+            doc.paint_into_recording_scene(&mut scene, VIEWPORT, false);
+            let mut stats = StatsVisitor::default();
+            decode(&scene.finish_framed(), &mut stats).expect("decode");
+            assert_eq!(stats.count_by_tag[tag] != 0, expect_mask, "{mask}");
+        }
     }
 }
