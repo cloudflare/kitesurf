@@ -59,7 +59,7 @@ pub(super) use direct_eval::{
     GlobalLookup, clear_global_identifier, is_global_object, sync_global_write,
 };
 pub(crate) use direct_eval::{indirect_eval, sync_global_definition};
-pub(crate) use global_declarations::define_on_window;
+pub(crate) use global_declarations::{define_on_window, delete_on_window};
 pub use global_declarations::is_language_global;
 
 #[derive(Clone, Copy)]
@@ -602,7 +602,7 @@ fn run_property(
             let atom = atom_or_unhandled(vm, (args.payload >> 8) as u16)?;
             let target = read_reg(vm, base, args.b0());
             let global = is_global_object(vm, target);
-            let deleted = if super::keyed::delete_named(vm, target, atom) {
+            let deleted = if !global && super::keyed::delete_named(vm, target, atom) {
                 true
             } else {
                 property::delete_property(vm, host, target, atom)?
@@ -689,8 +689,8 @@ fn run_scope(
     let reg = args.reg0();
     match op {
         ExtOp::SetGlobalIc => {
-            let result = write_global(vm, host, reg, args.atom16(), instr_pc);
-            Ok(from_op_result(result))
+            let atom = args.atom16();
+            globals::set_global(vm, host, args.arg0, atom, instr_pc, base).map_err(Flow::from)
         }
         ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex => {
             let chunk = chunk_or_unhandled(vm)?;

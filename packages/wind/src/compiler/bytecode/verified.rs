@@ -319,7 +319,7 @@ impl VerifiedChunkBody {
                     (decode_op(prev) == Opcode::SetGlobalSlot && decode_a(prev) == reg)
                         || (decode_op(prev) == Opcode::Ext
                             && decode_a(prev) == ExtOp::SetGlobalIc as u8
-                            && (decode_bx(prev) as u8) == reg)
+                            && decode_bx(prev) == u16::from(reg))
                 }
                 _ => false,
             };
@@ -360,7 +360,7 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloc::boxed::Box;
-    use crate::compiler::bytecode::{Opcode, PicEntry, encode_abx};
+    use crate::compiler::bytecode::{Opcode, PicEntry, SET_GLOBAL_INIT, encode_abx};
 
     #[test]
     fn unverified_body_is_rejected_by_verified_chunk_body() {
@@ -515,6 +515,34 @@ mod tests {
         assert!(body.hold_global_word(1, Opcode::SetGlobalSlot, 1, 7));
         assert!(body.hold_global_word(1, Opcode::SetGlobalSlot, 1, 9));
         assert!(verify_chunk(&body).is_ok());
+        let mut init_raw = ChunkBody {
+            max_regs: 2,
+            code: Box::from([
+                encode_abx(
+                    Opcode::Ext,
+                    ExtOp::SetGlobalIc as u8,
+                    1u16 | SET_GLOBAL_INIT,
+                ),
+                0,
+                encode_abx(Opcode::Return, 1, 0),
+            ]),
+            ..ChunkBody::default()
+        };
+        init_raw.atoms_mut().push(Atom(5));
+        let mut init_body = VerifiedChunkBody::verified_for_test(init_raw);
+        assert!(!init_body.hold_global_word(0, Opcode::SetGlobalSlot, 1, 7));
+        assert!(verify_chunk(&init_body).is_ok());
+        let mut bad_flags = ChunkBody {
+            max_regs: 2,
+            code: Box::from([
+                encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, 2 << 8),
+                0,
+                encode_abx(Opcode::Return, 1, 0),
+            ]),
+            ..ChunkBody::default()
+        };
+        bad_flags.atoms_mut().push(Atom(5));
+        assert!(verify_chunk(&bad_flags).is_err());
     }
 
     #[test]

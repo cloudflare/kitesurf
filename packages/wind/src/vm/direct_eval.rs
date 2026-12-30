@@ -183,14 +183,14 @@ pub(crate) fn declare_global_var(
         }
         return Ok(());
     }
-    if global_declarations::declare_on_window(vm, host, atom)? {
-        return Ok(());
-    }
     let eval_chunk = vm
         .frames
         .last()
         .copied()
         .is_some_and(|f| chunk_named(vm, f.chunk(), "eval"));
+    if global_declarations::declare_on_window(vm, host, atom, function, eval_chunk)? {
+        return Ok(());
+    }
     let flags = if eval_chunk {
         PropertyFlags::DEFAULT
     } else {
@@ -219,24 +219,35 @@ pub(crate) fn declare_global_var(
     vm.declare_global(atom, value, true);
     Ok(())
 }
-/// Stores in a global `let`, `const` or class. Other scripts can name it as well, and only here
-/// do they find out that it is constant or that its own script has not initialized it yet.
+/// Stores in a global `let`, `const` or class. Initialization goes through `init_global_lexical`,
+/// so every assignment reaching here must find an initialized, mutable binding.
 #[optimize(size)]
 fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError> {
-    if vm
-        .global_binding(atom)
-        .is_some_and(|binding| binding.defined)
-    {
-        if is_constant_global(vm, atom) {
-            return Err(property::type_error("Assignment to constant variable."));
-        }
-    } else if !vm.frames.last().is_some_and(|frame| {
-        chunk_named(vm, frame.chunk(), "script") || chunk_named(vm, frame.chunk(), "module")
-    }) {
+    if !vm.global_binding(atom).is_some_and(|b| b.defined) {
         return Err(tdz_error(vm, atom));
+    }
+    if is_constant_global(vm, atom) {
+        return Err(property::type_error("Assignment to constant variable."));
     }
     vm.declare_global(atom, value, true);
     Ok(true)
+}
+/// Initializes a global lexical binding from its declaration, bypassing the assignment TDZ check.
+/// Rejects non-lexical or already-initialized bindings so assignments cannot reuse this path.
+#[optimize(size)]
+pub(crate) fn init_global_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<(), JsError> {
+    if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
+        vm.declare_hidden(atom, value);
+        return Ok(());
+    }
+    if !is_lexical_global(vm, atom) {
+        return Err(property::type_error("Invalid lexical initialization."));
+    }
+    if vm.global_binding(atom).is_some_and(|b| b.defined) {
+        return Err(property::type_error("Assignment to constant variable."));
+    }
+    vm.declare_global(atom, value, true);
+    Ok(())
 }
 #[optimize(size)]
 pub(crate) fn assign_global_identifier(

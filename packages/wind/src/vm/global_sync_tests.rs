@@ -354,3 +354,50 @@ fn page_shadowing_leaves_internal_families_and_page_globals_working() {
         let lexical = 3; [ordinary, defined, lexical].join(",")"#;
     assert_eq!(crate::eval_fresh(control).expect("control"), "1,2,3");
 }
+
+#[test]
+fn global_declaration_configurability_and_cross_script_delete() {
+    let mut engine = Engine::new().expect("engine");
+    let mut run = |source: &str| {
+        engine
+            .eval_script(source)
+            .unwrap_or_else(|error| panic!("{source}: {error}"))
+    };
+    run("var a = 1; function f() { return 1; } 0");
+    let check = run(
+        "(() => { const da = Object.getOwnPropertyDescriptor(globalThis, 'a'); \
+         const df = Object.getOwnPropertyDescriptor(globalThis, 'f'); \
+         const strictDelete = (() => { 'use strict'; try { delete globalThis.a; \
+         return 'no' } catch (e) { return e.name } })(); \
+         return [da.configurable, delete a, delete globalThis.a, strictDelete, a, \
+         df.configurable, delete f, delete globalThis.f, f()].join(); })()",
+    );
+    assert_eq!(check, "false,false,false,TypeError,1,false,false,false,1");
+
+    run("eval('var e = 1'); function re() { return e; } re(); re(); 0");
+    let check = run(
+        "(() => { const d = Object.getOwnPropertyDescriptor(globalThis, 'e'); \
+         const del = delete e; const read = (() => { try { return re() } \
+         catch (err) { return err.name } })(); \
+         return [d.configurable, del, typeof e, read].join(); })()",
+    );
+    assert_eq!(check, "true,true,undefined,ReferenceError");
+
+    run("globalThis.g = 1; function rg() { return g; } rg(); rg(); 0");
+    let check = run("(() => { const del = delete globalThis.g; \
+         const call = (f) => { try { return String(f()) } catch (e) { return e.name } }; \
+         return [del, call(rg), call(() => g)].join(); })()");
+    assert_eq!(check, "true,ReferenceError,ReferenceError");
+
+    run("Object.defineProperty(globalThis, 'x1', \
+         { value: 1, configurable: true, writable: true, enumerable: false }); 0");
+    run("var x1 = 2; 0");
+    let check = run(
+        "(() => { const d = Object.getOwnPropertyDescriptor(globalThis, 'x1'); \
+         const before = [x1, d.enumerable, d.configurable].join(); \
+         const del = delete globalThis.x1; let read; \
+         try { read = x1 } catch (e) { read = e.name } \
+         return [before, del, typeof x1, read].join(); })()",
+    );
+    assert_eq!(check, "2,false,true,true,undefined,ReferenceError");
+}

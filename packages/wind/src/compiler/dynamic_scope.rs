@@ -624,9 +624,18 @@ impl<'a> Compiler<'a> {
                 self.emit_abx(Opcode::SetUpval, value_reg, index, span);
             }
             Resolved::Global => {
+                let init = self.lookup_binding_info(atom).is_some_and(|binding| {
+                    binding.global
+                        && binding.owner == self.cur
+                        && matches!(
+                            binding.kind,
+                            BindingKind::Let | BindingKind::Const | BindingKind::Class
+                        )
+                });
+                let arg0 = u16::from(value_reg) | if init { SET_GLOBAL_INIT } else { 0 };
                 let target = self.global_atom(atom);
                 let idx = self.chunk_atom_idx(target)?;
-                self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, u32::from(idx), span);
+                self.emit_ext(ExtOp::SetGlobalIc, arg0, u32::from(idx), span);
             }
             Resolved::Dynamic { .. } => return Err(dynamic_error()),
         }

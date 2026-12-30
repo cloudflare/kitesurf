@@ -169,8 +169,11 @@ pub(crate) fn object_delete(
         vm.root_temp(target);
         vm.root_atom(atom);
         let result = crate::vm::property_cold::delete_property_raw(vm, host, target, atom)?;
-        if result && vm.global_object == Some(id) {
-            crate::vm::sync_global_definition(vm, id, atom);
+        if result
+            && let Some(global) = vm.global_object
+            && (global == id || vm.heap.header(global).proto == Some(id))
+        {
+            crate::vm::sync_global_definition(vm, global, atom);
         }
         Ok(result)
     })
