@@ -147,10 +147,10 @@ mod iter_gen;
 mod iter_gen_tests;
 pub use iter_gen::plain_array_items;
 pub(crate) use iter_gen::{
-    add_join_window, array_from_const, array_from_registers, array_from_spread, array_from_values,
-    array_from_window, charge_dense_spread, collect_plain, collect_window_values, is_plain_map,
-    is_plain_set, new_array, object_with, short_add_join, short_template, spread_arguments,
-    spread_value, template_concat_window,
+    add_join_window, array_from_const, array_from_direct_shortcut, array_from_registers,
+    array_from_spread, array_from_values, array_from_window, charge_dense_spread, collect_plain,
+    collect_window_values, is_plain_map, is_plain_set, new_array, object_with, short_add_join,
+    short_template, spread_arguments, spread_array_fast, spread_value, template_concat_window,
 };
 
 mod gen_step;

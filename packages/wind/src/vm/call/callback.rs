@@ -29,8 +29,10 @@ use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_i
 
 #[path = "driver.rs"]
 mod driver;
+mod map_iter;
 #[path = "replace.rs"]
 mod replace;
+pub(crate) use map_iter::map_js_iterator;
 pub(crate) use replace::{ActiveReplace, replace_in_loop};
 
 /// A function together with the receiver of all its calls. Built-ins get one from
