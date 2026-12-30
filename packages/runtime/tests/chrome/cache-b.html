@@ -1,0 +1,7 @@
+<!doctype html><html><body><pre id="out"></pre><script>
+(async function(){
+  var r = {defaultType: typeof caches.default};
+  try { var m = await caches.open('t').then(c => c.match('http://example.test/k')); r.match = m ? await m.text() : null; } catch(e) { r.match = 'ERR:' + e.name; }
+  document.getElementById('out').textContent = JSON.stringify(r);
+})();
+</script></body></html>

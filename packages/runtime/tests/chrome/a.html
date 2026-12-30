@@ -1,0 +1,7 @@
+<!doctype html><html><body><script>
+localStorage.setItem('k','A');
+sessionStorage.setItem('s','A');
+document.cookie='c=A; path=/';
+window.__secret='A';
+location.href = location.search.includes('same') ? '/b.html' : 'http://127.0.0.1:18082/b.html';
+</script></body></html>

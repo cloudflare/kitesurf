@@ -772,3 +772,318 @@ fn pump_timers_fires_due_timeouts_without_advancing_far() {
     let fired = engine.eval_js("window.__fired").expect("eval fired");
     assert_eq!(fired, "true");
 }
+
+#[test]
+fn navigation_keeps_page_globals_storage_and_cookie_across_origins() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html_a = r#"<!doctype html><html><body><script>localStorage.setItem('k','A'); sessionStorage.setItem('s','A'); document.cookie='c=A; path=/'; window.__secret='A';</script></body></html>"#;
+    let metrics = engine.load_page("https://a.test/", html_a, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    let html_b = r#"<!doctype html><html><body><p id="p">b</p></body></html>"#;
+    engine.load_page("https://b.test/", html_b, &[], true, false);
+    let out = engine
+        .eval_js(
+            "JSON.stringify({global: typeof window.__secret, local: localStorage.getItem('k'), session: sessionStorage.getItem('s'), cookie: document.cookie})",
+        )
+        .expect("eval");
+    assert_eq!(
+        out,
+        r#"{"global":"string","local":"A","session":"A","cookie":"c=A"}"#
+    );
+}
+
+#[test]
+fn stale_cdp_object_and_node_ids_alias_after_navigation() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html_a = r#"<!doctype html><html><body><div id="a">A</div></body></html>"#;
+    engine.load_page("https://a.test/", html_a, &[], false, false);
+    let response = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"globalThis.__secret_obj = {secret:'A'}; globalThis.__secret_obj","returnByValue":false}"#,
+    );
+    let remote = result_of(&response).get("result").expect("remote object");
+    let object_id = node_str(remote, "objectId").to_owned();
+    assert_eq!(object_id, "obj:1");
+
+    let doc = call(&mut engine, "DOM.getDocument", r#"{"depth":0}"#);
+    let root_id = result_of(&doc)
+        .get("root")
+        .and_then(|root| root.get("nodeId"))
+        .and_then(Json::as_f64)
+        .expect("root id");
+    let query = json_obj(vec![
+        ("nodeId", Json::Number(root_id)),
+        ("selector", Json::String("#a".to_owned())),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "DOM.querySelector", &query);
+    let old_node = result_of(&response)
+        .get("nodeId")
+        .and_then(Json::as_f64)
+        .expect("node id");
+
+    let html_b = r#"<!doctype html><html><body><div id="b">B</div></body></html>"#;
+    engine.load_page("https://b.test/", html_b, &[], false, false);
+
+    let call_params = json_obj(vec![
+        ("objectId", Json::String(object_id)),
+        (
+            "functionDeclaration",
+            Json::String("function(){return this.secret}".to_owned()),
+        ),
+        ("returnByValue", Json::Bool(true)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "Runtime.callFunctionOn", &call_params);
+    let value = result_of(&response)
+        .get("result")
+        .and_then(|result| result.get("value"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert_eq!(value, "A");
+
+    let outer_params = json_obj(vec![("nodeId", Json::Number(old_node))]).to_json_string();
+    let response = call(&mut engine, "DOM.getOuterHTML", &outer_params);
+    let outer = result_of(&response)
+        .get("outerHTML")
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert!(outer.contains("id=\"b\""), "outerHTML: {outer}");
+
+    let tamper = engine
+        .eval_js("__ks_cdp_objs['obj:1'] = {secret:'tampered'}; typeof __ks_cdp_objs")
+        .expect("tamper");
+    assert_eq!(tamper, "object");
+    let response = call(&mut engine, "Runtime.callFunctionOn", &call_params);
+    let value = result_of(&response)
+        .get("result")
+        .and_then(|result| result.get("value"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert_eq!(value, "tampered");
+}
+
+#[test]
+fn node_id_and_raw_object_id_alias_another_engine() {
+    let mut a = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let mut b = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    a.load_page(
+        "https://a.test/",
+        r#"<!doctype html><html><body><div id="a">A</div></body></html>"#,
+        &[],
+        false,
+        false,
+    );
+    b.load_page(
+        "https://b.test/",
+        r#"<!doctype html><html><body><div id="b">B</div></body></html>"#,
+        &[],
+        false,
+        false,
+    );
+    let doc_a = call(&mut a, "DOM.getDocument", r#"{"depth":0}"#);
+    let root_a = result_of(&doc_a)
+        .get("root")
+        .and_then(|root| root.get("nodeId"))
+        .and_then(Json::as_f64)
+        .expect("root id");
+    let query = json_obj(vec![
+        ("nodeId", Json::Number(root_a)),
+        ("selector", Json::String("#a".to_owned())),
+    ])
+    .to_json_string();
+    let response = call(&mut a, "DOM.querySelector", &query);
+    let node_a = result_of(&response)
+        .get("nodeId")
+        .and_then(Json::as_f64)
+        .expect("node id");
+    let outer_params = json_obj(vec![("nodeId", Json::Number(node_a))]).to_json_string();
+    let response = call(&mut b, "DOM.getOuterHTML", &outer_params);
+    let outer = result_of(&response)
+        .get("outerHTML")
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert!(outer.contains("id=\"b\""), "outerHTML: {outer}");
+
+    let eval_a = call(
+        &mut a,
+        "Runtime.evaluate",
+        r#"{"expression":"({secret:'A'})","returnByValue":false}"#,
+    );
+    let eval_b = call(
+        &mut b,
+        "Runtime.evaluate",
+        r#"{"expression":"({secret:'B'})","returnByValue":false}"#,
+    );
+    let id_a = node_str(
+        result_of(&eval_a).get("result").expect("remote object"),
+        "objectId",
+    )
+    .to_owned();
+    let id_b = node_str(
+        result_of(&eval_b).get("result").expect("remote object"),
+        "objectId",
+    )
+    .to_owned();
+    assert_eq!(id_a, id_b);
+    let call_params = json_obj(vec![
+        ("objectId", Json::String(id_a)),
+        (
+            "functionDeclaration",
+            Json::String("function(){return this.secret}".to_owned()),
+        ),
+        ("returnByValue", Json::Bool(true)),
+    ])
+    .to_json_string();
+    let response = call(&mut b, "Runtime.callFunctionOn", &call_params);
+    let value = result_of(&response)
+        .get("result")
+        .and_then(|result| result.get("value"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert_eq!(value, "B");
+}
+
+#[test]
+fn frame_evaluation_reads_parent_globals_and_sandbox_is_unenforced() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = r#"<!doctype html><html><head><title>parent-title</title></head><body><div id="foo">parent-named</div><iframe id="s" sandbox></iframe></body></html>"#;
+    let metrics = engine.load_page("https://parent.test/", html, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    let setup = engine
+        .eval_js("localStorage.setItem('k','parent'); document.cookie='c=parent'; 'ok'")
+        .expect("setup");
+    assert_eq!(setup, "ok");
+    let query = json_obj(vec![("selector", Json::String("#s".to_owned()))]).to_json_string();
+    let response = call(&mut engine, "DOM.querySelector", &query);
+    let iframe_id = result_of(&response)
+        .get("nodeId")
+        .and_then(Json::as_f64)
+        .expect("iframe node id");
+    let install = json_obj(vec![
+        ("frameId", Json::String("frame-1".to_owned())),
+        ("ownerBackendNodeId", Json::Number(iframe_id)),
+        (
+            "html",
+            Json::String(
+                r#"<!doctype html><html><body><div id="bar">frame</div></body></html>"#.to_owned(),
+            ),
+        ),
+        ("url", Json::String("about:srcdoc".to_owned())),
+        ("crossOrigin", Json::Bool(false)),
+        ("failed", Json::Bool(false)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "__ks.installIframeContent", &install);
+    assert_eq!(
+        result_of(&response).get("ok").and_then(Json::as_bool),
+        Some(true)
+    );
+    let frame_params = json_obj(vec![
+        (
+            "expression",
+            Json::String(
+                "JSON.stringify({parentDoc: parent.document.title, named: typeof foo, ownNamed: typeof bar, location: location.href, storage: localStorage.getItem('k'), cookie: document.cookie})"
+                    .to_owned(),
+            ),
+        ),
+        ("frameId", Json::String("frame-1".to_owned())),
+        ("returnByValue", Json::Bool(true)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "Runtime.evaluate", &frame_params);
+    let value = result_of(&response)
+        .get("result")
+        .and_then(|result| result.get("value"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert!(
+        value.contains("\"parentDoc\":\"parent-title\""),
+        "frame eval: {value}"
+    );
+    assert!(
+        value.contains("\"named\":\"object\""),
+        "frame eval: {value}"
+    );
+    assert!(
+        value.contains("\"ownNamed\":\"object\""),
+        "frame eval: {value}"
+    );
+    assert!(
+        value.contains("\"location\":\"https://parent.test/\""),
+        "frame eval: {value}"
+    );
+    assert!(
+        value.contains("\"storage\":\"parent\""),
+        "frame eval: {value}"
+    );
+    assert!(
+        value.contains("\"cookie\":\"c=parent\""),
+        "frame eval: {value}"
+    );
+}
+
+#[test]
+fn post_message_to_iframe_content_window_delivers_to_parent() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = r#"<!doctype html><html><body><iframe id="f"></iframe></body></html>"#;
+    engine.load_page("https://parent.test/", html, &[], false, false);
+    let query = json_obj(vec![("selector", Json::String("#f".to_owned()))]).to_json_string();
+    let response = call(&mut engine, "DOM.querySelector", &query);
+    let iframe_id = result_of(&response)
+        .get("nodeId")
+        .and_then(Json::as_f64)
+        .expect("iframe node id");
+    let install = json_obj(vec![
+        ("frameId", Json::String("frame-1".to_owned())),
+        ("ownerBackendNodeId", Json::Number(iframe_id)),
+        ("html", Json::String(String::new())),
+        ("url", Json::String("https://other.test/".to_owned())),
+        ("crossOrigin", Json::Bool(true)),
+        ("failed", Json::Bool(false)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "__ks.installIframeContent", &install);
+    assert_eq!(
+        result_of(&response).get("ok").and_then(Json::as_bool),
+        Some(true)
+    );
+    engine
+        .eval_js(
+            "window.__got = []; window.addEventListener('message', function(e){ window.__got.push(e.data + ':' + e.origin + ':' + (e.source === window)); }); 'ok'",
+        )
+        .expect("listener");
+    engine
+        .eval_js("document.getElementById('f').contentWindow.postMessage('hi', '*'); 'ok'")
+        .expect("post");
+    let got = engine.eval_js("JSON.stringify(window.__got)").expect("got");
+    assert_eq!(got, r#"["hi:https://parent.test/:true"]"#);
+}
+
+#[test]
+fn window_named_tag_cache_survives_navigation() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    engine.load_page(
+        "https://a.test/",
+        r#"<!doctype html><html><body><iframe name="oldframe"></iframe></body></html>"#,
+        &[],
+        false,
+        false,
+    );
+    assert_eq!(
+        engine.eval_js("'oldframe' in window").expect("eval"),
+        "true"
+    );
+    engine.load_page(
+        "https://b.test/",
+        r#"<!doctype html><html><body><p>b</p></body></html>"#,
+        &[],
+        false,
+        false,
+    );
+    assert_eq!(
+        engine.eval_js("'oldframe' in window").expect("eval"),
+        "true"
+    );
+}

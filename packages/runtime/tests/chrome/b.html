@@ -1,0 +1,4 @@
+<!doctype html><html><body><pre id="out"></pre><script>
+var r = {global: typeof window.__secret, local: localStorage.getItem('k'), session: sessionStorage.getItem('s'), cookie: document.cookie};
+document.getElementById('out').textContent = JSON.stringify(r);
+</script></body></html>

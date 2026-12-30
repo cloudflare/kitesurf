@@ -1,0 +1,30 @@
+<!doctype html><html><body>
+<div id="foo">parent-named</div>
+<iframe id="x" src="http://127.0.0.1:18082/frame-same.html"></iframe>
+<iframe id="s" sandbox="allow-scripts" src="/frame-same.html"></iframe>
+<iframe id="m" src="/frame-same.html"></iframe>
+<pre id="out"></pre>
+<script>
+var out = [];
+function rec(k,v){ out.push(k+'='+v); }
+window.addEventListener('message', function(e){ rec('msg', e.data + ' origin=' + e.origin); });
+setTimeout(function(){
+  var x = document.getElementById('x');
+  rec('x.contentDocument', String(x.contentDocument));
+  try { rec('x.contentWindow.document', String(x.contentWindow.document)); } catch(e){ rec('x.contentWindow.document', 'THROW:'+e.name); }
+  try { rec('x.contentWindow.location.href', x.contentWindow.location.href); } catch(e){ rec('x.contentWindow.location.href', 'THROW:'+e.name); }
+  var s = document.getElementById('s');
+  rec('s.contentDocument', String(s.contentDocument));
+  try { rec('s.contentWindow.document', String(s.contentWindow.document)); } catch(e){ rec('s.contentWindow.document', 'THROW:'+e.name); }
+  var m = document.getElementById('m');
+  rec('m.contentDocument', String(m.contentDocument));
+  try { rec('m.contentWindow.document', String(m.contentWindow.document)); } catch(e){ rec('m.contentWindow.document', 'THROW:'+e.name); }
+  try { rec('m.window.document', String(m.contentWindow.window.document)); } catch(e){ rec('m.window.document', 'THROW:'+e.name); }
+  try { rec('m.contentWindow.foo', String(m.contentWindow.foo)); } catch(e){ rec('m.contentWindow.foo', 'THROW:'+e.name); }
+  try { rec('m.contentWindow.location.href', m.contentWindow.location.href); } catch(e){ rec('m.contentWindow.location.href', 'THROW:'+e.name); }
+  x.contentWindow.postMessage('to-cross', '*');
+  s.contentWindow.postMessage('to-sandbox', '*');
+  m.contentWindow.postMessage('to-same', '*');
+  setTimeout(function(){ document.getElementById('out').textContent = out.join('\n'); }, 800);
+}, 800);
+</script></body></html>

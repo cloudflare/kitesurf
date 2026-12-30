@@ -1,0 +1,9 @@
+<!doctype html><html><body><script>
+(async function(){
+  try {
+    await caches.open('t').then(c => c.put('http://example.test/k', new Response('A')));
+    window.__cacheSet = 'ok';
+  } catch(e) { window.__cacheSet = 'ERR:' + e.name; }
+  location.href = location.search.includes('same') ? '/cache-b.html' : 'http://127.0.0.1:18082/cache-b.html';
+})();
+</script></body></html>

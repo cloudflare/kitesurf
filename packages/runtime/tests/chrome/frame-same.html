@@ -1,0 +1,11 @@
+<!doctype html><html><body><div id="bar">frame</div><script>
+function rep(k,v){ try { parent.postMessage(k+'='+v, '*'); } catch(e){} }
+try { rep('parent.document', String(parent.document)); } catch(e){ rep('parent.document','THROW:'+e.name); }
+try { rep('parent.foo', String(parent.foo)); } catch(e){ rep('parent.foo','THROW:'+e.name); }
+try { rep('parent.localStorage', String(parent.localStorage)); } catch(e){ rep('parent.localStorage','THROW:'+e.name); }
+try { rep('localStorage', String(localStorage)); } catch(e){ rep('localStorage','THROW:'+e.name); }
+try { rep('document.cookie', document.cookie); } catch(e){ rep('document.cookie','THROW:'+e.name); }
+try { rep('typeof foo', typeof foo); } catch(e){ rep('typeof foo','THROW:'+e.name); }
+try { rep('typeof bar', typeof bar); } catch(e){ rep('typeof bar','THROW:'+e.name); }
+window.addEventListener('message', function(e){ rep('gotmsg', JSON.stringify(e.data)+' origin='+e.origin+' sourceIsParent='+(e.source===parent)); });
+</script></body></html>

@@ -1,0 +1,13 @@
+<!doctype html><html><body><pre id="out"></pre><script>
+(async function(){
+  var r = {};
+  try { r.caches = typeof caches; r.defaultType = typeof caches.default; r.openType = typeof caches.open; } catch(e) { r.err = e.name + ':' + e.message; }
+  try {
+    var c = await caches.open('t');
+    await c.put(location.origin + '/k', new Response('A'));
+    var m = await c.match(location.origin + '/k');
+    r.match = m ? await m.text() : null;
+  } catch(e) { r.putErr = e.name + ':' + e.message; }
+  document.getElementById('out').textContent = JSON.stringify(r);
+})();
+</script></body></html>
