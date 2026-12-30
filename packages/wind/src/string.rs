@@ -33,7 +33,7 @@ mod text_places;
 mod view;
 mod wide;
 pub(crate) use wide::{WIDE_PARENT, WideSlice};
-pub(crate) use text_places::MAX_CACHED_SHAPE;
+pub(crate) use text_places::{MAX_CACHED_SHAPE, MISSING_OFFSET};
 #[cfg(test)]
 pub(crate) use text_places::TextPlaceSlot;
 pub(crate) use view::{AsciiSlice, TextView, VIEW_CACHED_LEN};

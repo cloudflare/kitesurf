@@ -245,6 +245,25 @@ pub(super) fn read_text(vm: &mut Vm, object: ObjectId, key: Value, text: StringI
                     .copied()
                     .map_or(Value::EMPTY, Value::from_bits);
             }
+            if offset == crate::string::MISSING_OFFSET {
+                if vm
+                    .heap
+                    .strings
+                    .text_places
+                    .missing_valid((w0 >> 32) as u32, vm.heap.shapes.global_proto_epoch_u32())
+                {
+                    return Value::UNDEFINED;
+                }
+                return read_dynamic_miss(vm, object, g, shape, inline_cap, key, text);
+            }
+            if let Some(buffer) = crate::value::OverflowId::from_raw((w1 >> 32) as u32) {
+                let index = usize::from(offset) - usize::from(inline_cap);
+                debug_assert!(index < buffer.room());
+                return flat
+                    .get(buffer.first() + index)
+                    .copied()
+                    .map_or(Value::EMPTY, Value::from_bits);
+            }
             return read_outside_slot(vm, object, u32::from(offset) - u32::from(inline_cap));
         }
         return read_dynamic_miss(vm, object, g, shape, inline_cap, key, text);
@@ -284,7 +303,24 @@ fn read_dynamic_miss(
         vm.heap.strings.text_places.insert(shape, text, slot.offset);
         return read_slot_fast(vm, object, g, inline_cap, slot.offset);
     }
-    read_slow(vm, object, key)
+    match find(vm, object, key) {
+        Some(Found::Value(value)) => value,
+        Some(Found::Missing) => {
+            if shape.0 < crate::string::MAX_CACHED_SHAPE
+                && let Some(proto_id) = vm.heap.header(object).proto
+                && Some(proto_id) == vm.intrinsics.object_proto
+            {
+                super::ic::watch(vm, proto_id, None);
+                let epoch = vm.fresh_global_proto_epoch_u32();
+                vm.heap
+                    .strings
+                    .text_places
+                    .insert_missing(shape, text, proto_id.raw(), epoch);
+            }
+            Value::UNDEFINED
+        }
+        Some(Found::Computed) | None => Value::EMPTY,
+    }
 }
 
 /// Reads an own dictionary entry out of line so `keyed::read` keeps its small frame on dynamic

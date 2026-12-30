@@ -438,21 +438,39 @@ fn set_elsewhere(
 /// Objects whose kind has rules of its own for new properties are left to the slow path.
 #[inline(always)]
 fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defines: bool) -> bool {
-    let header = vm.heap.header(id);
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
+        return false;
+    };
+    let flags = word3 as u16;
+    let kind = ((word3 >> 16) & 0xFF) as u8;
     let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
-    let plain =
-        header.kind == ObjectKind::Ordinary || (header.kind == ObjectKind::Array && !defines);
-    if header.shape != cache.shape || header.flags & checked != FLAG_EXTENSIBLE || !plain {
+    let plain = kind == ObjectKind::Ordinary as u8 || (kind == ObjectKind::Array as u8 && !defines);
+    if (word0 as u32) != cache.shape.0 || flags & checked != FLAG_EXTENSIBLE || !plain {
         return false;
     }
     if !defines {
-        let proto_raw = header.proto.map_or(0, ObjectId::raw);
+        let proto_raw = (word0 >> 32) as u32;
         if !vm.heap.shapes.is_clean_add_proto(proto_raw) && !may_add_miss(vm, proto_raw, cache.atom)
         {
             return false;
         }
     }
-    if write_own_slot(vm, id, cache.aux_meta() as u16, value).is_err() {
+    let offset = cache.aux_meta() as u16;
+    let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+    if let Some(index) = offset.checked_sub(inline_cap)
+        && let Some(buffer) = crate::value::OverflowId::from_raw((word1 >> 32) as u32)
+        && usize::from(index) < buffer.room()
+    {
+        if flags & FLAG_CLEAN != 0 {
+            vm.heap.record_write(id);
+        }
+        if !vm.heap.set_outside_at(buffer, u32::from(index), value) {
+            return false;
+        }
+        vm.heap.set_shape_admitted(id, ShapeId(cache.slot_or_pic()));
+        return true;
+    }
+    if write_own_slot(vm, id, offset, value).is_err() {
         return false;
     }
     vm.heap.set_shape(id, ShapeId(cache.slot_or_pic()));
