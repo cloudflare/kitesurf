@@ -4,20 +4,21 @@
 
 //! Stacking facts, effect scope guards and form-control reads from a Sand style.
 
+use sand::cascade::DocumentStyles;
 use sand::computed::{BlendMode, DisplayMode, OverflowMode, PositionKind, StyleId, StylePool};
 use sand::properties::ext::ExtValue;
 use sand::properties::PropertyId;
 use wave_dom::{Document, NodeId};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
-use wave_layout::view::{LayoutView, Piece};
+use wave_layout::view::{LayoutView, Piece, Rounded};
 use wave_layout::BoxId;
 
 use super::backgrounds::has_background;
 use super::borders::{computed_border_widths, extract_column_rule, extract_outline};
 use super::effects;
+use super::inline_text::inline_element_has_effects;
 use super::interaction::clip_path;
 use super::masks::{has_border_image_source, has_mask_image};
-use super::tables::{is_separated_borderless_table_part, is_table_style};
 use crate::effects_replaced::{push_effects, ActiveEffectGuard};
 use crate::style_extract::transform_is_singular;
 use crate::PaintSink;
@@ -141,12 +142,10 @@ pub fn compute_style_facts(
         && outline.is_none()
         && effects.box_shadows.is_empty()
         && !has_border_image_source(pool, style)
-        && extract_column_rule(pool, style).is_none()
-        && !has_mask_image(pool, style)
         && clip_path(pool, style).is_none()
         && box_.display != DisplayMode::TableCell
-        && !is_table_style(pool, style)
-        && !is_separated_borderless_table_part(pool, style);
+        && !super::tables::is_table_style(pool, style)
+        && !super::tables::is_separated_borderless_table_part(pool, style);
     if is_plain {
         facts |= FACT_NO_BOX_DECORATION;
     }
@@ -210,6 +209,69 @@ pub fn push_effect_scope<S: PaintSink>(
     } else {
         Some(push_effects(sink, &spec))
     }
+}
+
+pub fn resolve_legacy_clip(
+    pool: &StylePool,
+    style: StyleId,
+    view: LayoutView,
+    id: Piece,
+    origin: PhysicalPoint,
+) -> Option<PhysicalRect> {
+    let clip = pool.ext_value(pool.get(style).ext, PropertyId::Clip);
+    let Some(ExtValue::Func { name: "rect", args }) = clip else {
+        return None;
+    };
+    let ExtValue::List { items, .. } = args.as_ref() else {
+        return None;
+    };
+    let [top, right, bottom, left] = items.as_ref() else {
+        return None;
+    };
+    let resolve = |component: &ExtValue, fallback: f32| match component {
+        ExtValue::Keyword("auto") => Some(fallback),
+        ExtValue::Px(px) => Some(*px),
+        _ => None,
+    };
+    let Rounded(border) = view.border_box(id)?;
+    let left = resolve(left, 0.0)?;
+    let top = resolve(top, 0.0)?;
+    let right = resolve(right, border.width)?.max(left);
+    let bottom = resolve(bottom, border.height)?.max(top);
+    Some(PhysicalRect {
+        x: origin.x + left,
+        y: origin.y + top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+pub fn has_clip_path(pool: &StylePool, style: StyleId) -> bool {
+    clip_path(pool, style).is_some()
+}
+
+pub fn column_box_is_plain(
+    pool: &StylePool,
+    style: StyleId,
+    doc: &Document,
+    border_rect: PhysicalRect,
+) -> bool {
+    let spec = effects::extract_effect_spec_with_border_rect(pool, style, doc, border_rect);
+    let bits = compute_style_facts(pool, style, false, false);
+    bits & FACT_NO_BOX_DECORATION != 0
+        && bits & FACT_REACHES_OUT == 0
+        && spec.backdrop_filters.is_empty()
+        && spec.opacity >= 1.0
+        && spec.blend_mode == crate::BlendModeKind::Normal
+        && !spec.isolation
+        && spec.border_radii.iter().all(|r| *r <= 0.0)
+        && pool.get(style).display == DisplayMode::Block
+}
+
+pub fn inline_ancestor_has_effects(styles: &DocumentStyles, node: NodeId) -> bool {
+    let pool = &styles.pool;
+    let style = styles.style_for(node.index() as usize);
+    pool.paint(pool.get(style).paint).opacity < 1.0 || inline_element_has_effects(pool, style)
 }
 
 #[cfg(test)]

@@ -7,9 +7,12 @@
 pub mod backgrounds;
 pub mod borders;
 pub mod box_styles;
+pub mod canvas;
 pub mod clip_path;
 pub mod effects;
 pub mod filters_text;
+pub mod form_controls;
+pub mod highlight;
 pub mod host_geometry;
 pub mod host_paint;
 pub mod inline_boxes;
