@@ -177,6 +177,15 @@ impl<'a> SandAuthorCounterStyles<'a> {
         is_new.then(|| self.resolve(*scope, name))
     }
 
+    fn describe(&mut self, value: &CounterStyleRef, scope: NodeId) -> Rc<ResolvedStyle> {
+        match value {
+            CounterStyleRef::Name(name) => self.resolve(scope, name),
+            CounterStyleRef::Symbols { system, symbols } => {
+                Rc::new(ResolvedStyle::anonymous(*system, symbols))
+            }
+        }
+    }
+
     /// Add every character that `format` can return for `style`.
     pub(crate) fn add_symbols(
         &mut self,
@@ -184,9 +193,8 @@ impl<'a> SandAuthorCounterStyles<'a> {
         scope: NodeId,
         chars: &mut FxHashSet<char>,
     ) {
-        if let Some(style) = self.find(style, scope) {
-            self.add_described_symbols(&style, chars);
-        }
+        let style = self.describe(style, scope);
+        self.add_described_symbols(&style, chars);
     }
 
     /// Add every character that a marker of `style` can show. The affixes of a fallback style
@@ -197,10 +205,9 @@ impl<'a> SandAuthorCounterStyles<'a> {
         scope: NodeId,
         chars: &mut FxHashSet<char>,
     ) {
-        if let Some(style) = self.find(style, scope) {
-            self.add_described_symbols(&style, chars);
-            chars.extend(style.prefix.chars().chain(style.suffix.chars()));
-        }
+        let style = self.describe(style, scope);
+        self.add_described_symbols(&style, chars);
+        chars.extend(style.prefix.chars().chain(style.suffix.chars()));
     }
 
     fn add_described_symbols(&mut self, style: &Rc<ResolvedStyle>, chars: &mut FxHashSet<char>) {

@@ -93,6 +93,18 @@ impl Document {
             .style_with_parent(self, node, parent, None)
     }
 
+    /// Resolve `node`'s `pseudo` with `parent` as its inheritance parent.
+    pub fn pseudo_id_with_parent(
+        &self,
+        node: NodeId,
+        pseudo: SandPseudo,
+        parent: StyleId,
+    ) -> Option<StyleId> {
+        self.styles
+            .borrow_mut()
+            .cascade_pseudo_style(self, node, pseudo, parent)
+    }
+
     /// Whether any Sand sheet has a rule for `pseudo`.
     pub fn has_pseudo_rules(&self, pseudo: SandPseudo) -> bool {
         self.styles.borrow().has_pseudo_rules(pseudo)

@@ -6,13 +6,18 @@
 //! are requested from them before layout builds the boxes that hold the real text.
 
 use rustc_hash::FxHashSet;
-use style::counter_style::CounterStyle;
-use style::properties::{ComputedValues, LonghandId};
-use style::selector_parser::PseudoElement;
-use style::values::computed::{Image, Quotes};
+use sand::computed::StyleId;
+use sand::properties::PropertyId;
+use sand::selectors::PseudoElement as SandPseudo;
+use style::properties::ComputedValues;
+use style::values::computed::Quotes;
 use wave_dom::{Document, NodeId};
 
 use crate::counters::AuthorCounterStyles;
+use crate::sand_style::counter_styles::parse_counter_style_ref;
+use crate::sand_style::markers::{
+    add_quotes as add_sand_quotes, list_style_type, marker_image_size, ListStyle,
+};
 use crate::style_extract::{BoxStyle, ContentPiece};
 
 /// Reads the markers of one document. It keeps the counter styles it resolved, so that a long
@@ -32,11 +37,11 @@ impl<'a> MarkerChars<'a> {
 
     /// Add what the marker of list item `node` can show, which is nothing if it draws no text.
     /// `content` is the box style of `marker`, which the caller needs for the font anyway.
-    pub fn add(
+    pub fn add_sand(
         &mut self,
         node: NodeId,
-        item: &ComputedValues,
-        marker: &ComputedValues,
+        item: StyleId,
+        marker: Option<StyleId>,
         content: &BoxStyle,
         chars: &mut FxHashSet<char>,
     ) {
@@ -47,8 +52,13 @@ impl<'a> MarkerChars<'a> {
             self.add_list_style(node, item, chars);
             return;
         }
-        let pseudo = Some(PseudoElement::Marker);
-        let scope = self.counter_styles.scope(node, pseudo, LonghandId::Content);
+        let doc = self.doc;
+        let scope =
+            self.counter_styles
+                .sand_scope(node, Some(SandPseudo::Marker), PropertyId::Content);
+        let marker_style = marker.unwrap_or(item);
+        let styles = doc.styles();
+        let pool = &styles.pool;
         for piece in content.content_pieces() {
             match piece {
                 ContentPiece::String(text) => chars.extend(text.chars()),
@@ -63,38 +73,59 @@ impl<'a> MarkerChars<'a> {
                     self.counter_styles.add_symbols(style, scope, chars);
                 }
                 ContentPiece::OpenQuote | ContentPiece::CloseQuote => {
-                    add_quotes(marker.get_quotes(), chars);
+                    add_sand_quotes(pool, marker_style, chars);
                 }
                 ContentPiece::NoOpenQuote | ContentPiece::NoCloseQuote => {}
             }
         }
     }
 
-    fn add_list_style(&mut self, node: NodeId, item: &ComputedValues, chars: &mut FxHashSet<char>) {
-        let list = item.get_list();
-        let has_image = match &list.list_style_image {
-            Image::Url(url) => url
-                .url()
-                .is_some_and(|url| self.doc.marker_image_size(url.as_str()).is_some()),
-            Image::Gradient(_) | Image::Image(_) => true,
-            _ => false,
+    /// The Stylo caller form: it reads the item and marker styles from Sand instead.
+    pub fn add(
+        &mut self,
+        node: NodeId,
+        _item: &ComputedValues,
+        _marker: &ComputedValues,
+        content: &BoxStyle,
+        chars: &mut FxHashSet<char>,
+    ) {
+        let doc = self.doc;
+        let Some(item) = doc.style_id(node) else {
+            return;
+        };
+        let marker = {
+            let styles = doc.styles();
+            styles.pseudo_style_for(node.index() as usize, SandPseudo::Marker)
+        };
+        self.add_sand(node, item, marker, content, chars);
+    }
+
+    fn add_list_style(&mut self, node: NodeId, item: StyleId, chars: &mut FxHashSet<char>) {
+        let doc = self.doc;
+        let (has_image, style) = {
+            let styles = doc.styles();
+            let pool = &styles.pool;
+            (
+                marker_image_size(doc, pool, item).is_some(),
+                list_style_type(pool, item),
+            )
         };
         if has_image {
             return;
         }
-        let style = &list.list_style_type.0;
-        if matches!(style, CounterStyle::None) {
-            return;
+        match style {
+            ListStyle::None => {}
+            ListStyle::Text(text) => {
+                chars.extend(text.chars());
+            }
+            ListStyle::Counter(text) => {
+                let scope = self
+                    .counter_styles
+                    .sand_scope(node, None, PropertyId::ListStyleType);
+                let style = parse_counter_style_ref(&text);
+                self.counter_styles.add_marker_symbols(&style, scope, chars);
+            }
         }
-        if let CounterStyle::String(text) = style {
-            chars.extend(text.0.chars());
-            return;
-        }
-        let scope = self
-            .counter_styles
-            .scope(node, None, LonghandId::ListStyleType);
-        let style = crate::style_extract::counter_style_ref(style);
-        self.counter_styles.add_marker_symbols(&style, scope, chars);
     }
 }
 

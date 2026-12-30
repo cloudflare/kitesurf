@@ -15,7 +15,7 @@ use wave_text::first_letter::{find_first_letter, FirstLetter};
 
 use super::Builder;
 use crate::box_tree::{is_inline_level_box, BoxKind, PseudoSource, StyleId, TextSlice};
-use crate::style_extract::{extract_box_style, FloatSide, PositionKind};
+use crate::style_extract::{FloatSide, PositionKind};
 use crate::BoxId;
 
 /// A block container that still waits for its first letter. `line_start` and `inline_start` are
@@ -182,7 +182,11 @@ impl Builder<'_> {
             pseudo: PseudoElement::FirstLetter,
             parent,
         };
-        let style = extract_box_style(&*source.style(self.doc)?);
+        let style = {
+            let sand_style = source.sand_style_id(self.doc)?;
+            let styles = self.doc.styles();
+            crate::sand_style::box_style(&styles.pool, sand_style)
+        };
         let kind = if style.float == FloatSide::None {
             BoxKind::Inline
         } else {

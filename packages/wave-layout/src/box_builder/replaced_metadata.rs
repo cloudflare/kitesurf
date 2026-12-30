@@ -134,9 +134,7 @@ pub(crate) fn populate_replaced_metadata(
             true
         }
         Some(ReplacedData::Image(image)) => {
-            let zoom = doc
-                .with_computed_style(node, |cv| cv.effective_zoom.value())
-                .unwrap_or(1.0);
+            let zoom = effective_zoom(doc, node).unwrap_or(1.0);
             set_natural_dimensions(
                 meta,
                 image.natural_width * zoom,
@@ -203,7 +201,7 @@ pub(crate) fn populate_replaced_metadata(
         apply_dimension_attr(doc, node, "height", &mut meta.natural_height);
     }
     if el.ns().is_svg() {
-        if let Some(zoom) = doc.with_computed_style(node, |cv| cv.effective_zoom.value()) {
+        if let Some(zoom) = effective_zoom(doc, node) {
             if zoom != 1.0 {
                 meta.natural_width = meta.natural_width.map(|value| value * zoom);
                 meta.natural_height = meta.natural_height.map(|value| value * zoom);
@@ -225,6 +223,12 @@ pub(crate) fn populate_replaced_metadata(
         })
     };
     meta.aspect_ratio = ratio;
+}
+
+fn effective_zoom(doc: &Document, node: NodeId) -> Option<f32> {
+    let style = doc.style_id(node)?;
+    let styles = doc.styles();
+    Some(styles.pool.effective_zoom(style))
 }
 
 fn apply_default_form_control(

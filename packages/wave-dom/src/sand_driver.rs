@@ -135,6 +135,9 @@ impl SandStyles {
             );
             sheets.add_ua_sheet(Arc::from(css), &dom);
         }
+        if doc.is_quirks_mode() {
+            sheets.add_ua_sheet(Arc::from(crate::ua_css::QUIRKS_UA_CSS), &dom);
+        }
         if let Some(rare) = doc.rare_doc.as_deref() {
             for css in &rare.ua_stylesheets {
                 sheets.add_ua_sheet(css.clone(), &dom);
@@ -382,6 +385,13 @@ impl SandStyles {
             self.sheets.set_quirks(quirks);
             self.sheets
                 .add_ua_sheet(Arc::from(crate::ua_css::HTML_UA_CSS), &dom);
+            if doc.scripting() {
+                let css = format!(
+                    "@namespace url(http://www.w3.org/1999/xhtml);\n{}",
+                    crate::ua_css::SCRIPTING_UA_CSS
+                );
+                self.sheets.add_ua_sheet(Arc::from(css), &dom);
+            }
             if quirks {
                 self.sheets
                     .add_ua_sheet(Arc::from(crate::ua_css::QUIRKS_UA_CSS), &dom);

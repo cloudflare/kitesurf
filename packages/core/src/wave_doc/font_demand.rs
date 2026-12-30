@@ -12,6 +12,7 @@ use servo_arc::Arc as ServoArc;
 use style::data::ElementDataRef;
 use style::properties::style_structs::Font;
 use style::properties::ComputedValues;
+use sand::selectors::PseudoElement as SandPseudo;
 use style::selector_parser::PseudoElement;
 use style::values::computed::font::SingleFontFamily;
 use style::values::computed::{Content, ContentItem, FontStyle as StyloFontStyle};
@@ -324,7 +325,7 @@ fn add_marker_demand(
     if !cv.get_box().display.is_list_item() {
         return;
     }
-    let Some((marker, style, demand)) = marker_demand_for_item(dom, id, cv) else {
+    let Some((_marker, style, demand)) = marker_demand_for_item(dom, id, cv) else {
         return;
     };
     let index = match marker_demands
@@ -337,8 +338,15 @@ fn add_marker_demand(
             marker_demands.len() - 1
         }
     };
+    let Some(item) = dom.style_id(id) else {
+        return;
+    };
+    let marker_style = {
+        let styles = dom.styles();
+        styles.pseudo_style_for(id.index() as usize, SandPseudo::Marker)
+    };
     marker_scratch.clear();
-    marker_chars.add(id, cv, &marker, &style, marker_scratch);
+    marker_chars.add_sand(id, item, marker_style, &style, marker_scratch);
     let chars = &mut marker_demands[index].1;
     for &ch in marker_scratch.iter() {
         chars.insert(ch);

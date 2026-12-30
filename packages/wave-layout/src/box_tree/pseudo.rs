@@ -1,7 +1,7 @@
 //! Generated-box bookkeeping for pseudo-elements on the box tree.
 
 use style::selector_parser::PseudoElement;
-use wave_dom::NodeId;
+use wave_dom::{Document, NodeId};
 
 use crate::style_extract::ListStyleType;
 use crate::BoxId;
@@ -19,6 +19,28 @@ pub struct PseudoSource {
 }
 
 impl PseudoSource {
+    /// The Sand style of this pseudo-element, resolving a lazy one on request.
+    pub fn sand_style_id(&self, doc: &Document) -> Option<sand::computed::StyleId> {
+        let pseudo = self.sand_pseudo()?;
+        let Some((node, parent_pseudo)) = self.parent else {
+            return doc
+                .pseudo_id(self.origin, pseudo)
+                .map(|probed| probed.style);
+        };
+        let parent = match parent_pseudo {
+            Some(parent_pseudo) => {
+                let parent = PseudoSource {
+                    origin: node,
+                    pseudo: parent_pseudo,
+                    parent: None,
+                };
+                doc.pseudo_id(node, parent.sand_pseudo()?)?.style
+            }
+            None => doc.style_id(node)?,
+        };
+        doc.pseudo_id_with_parent(self.origin, pseudo, parent)
+    }
+
     /// The Sand name of `pseudo`, or `None` for a pseudo-element whose style Sand does not store.
     pub fn sand_pseudo(&self) -> Option<sand::selectors::PseudoElement> {
         use sand::selectors::PseudoElement as Sand;

@@ -11,6 +11,20 @@ use sand::properties::{property_meta, PropertyId};
 use sand::selectors::PseudoElement;
 use wave_dom::{sand_dom::SandDom, Document, NodeId};
 
+/// The tree that declares `property` for `node` in the document's current rule index.
+pub fn declaring_tree_of(
+    doc: &Document,
+    node: NodeId,
+    pseudo: Option<PseudoElement>,
+    property: PropertyId,
+) -> NodeId {
+    let dom = SandDom::new(doc);
+    let env = sand::cascade::resolve_env(&dom, &sand::dom::DefaultFontMetrics);
+    let index = doc.rule_index();
+    let limits = StyleLimits::default();
+    declaring_tree(doc, &index, node, pseudo, property, env, &limits)
+}
+
 pub fn declaring_tree(
     doc: &Document,
     index: &RuleIndex,

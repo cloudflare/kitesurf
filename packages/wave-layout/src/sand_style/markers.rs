@@ -288,10 +288,15 @@ pub fn pseudo_quotes(
     node: NodeId,
     pseudo: PseudoElement,
 ) -> Quotes {
-    match pseudo_style_id(styles, node, pseudo) {
-        Some(style) => style_quotes(pool, style),
-        None => element_quotes(styles, pool, node),
+    if matches!(
+        pseudo,
+        PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+    ) {
+        if let Some(style) = styles.pseudo_style_for(node.index() as usize, pseudo) {
+            return style_quotes(pool, style);
+        }
     }
+    element_quotes(styles, pool, node)
 }
 
 pub fn pseudo_style(
