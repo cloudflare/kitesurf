@@ -12,4 +12,5 @@ pub mod declarations;
 pub mod fonts;
 pub mod restyled;
 pub mod rules;
+pub mod svg;
 pub mod waapi;

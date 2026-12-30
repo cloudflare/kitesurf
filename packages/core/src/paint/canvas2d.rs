@@ -16,11 +16,6 @@ use kurbo::{
     Shape, Stroke, Vec2,
 };
 use peniko::color::{parse_color, AlphaColor, ColorSpaceTag, PremulRgba8, Srgb};
-use style::color::{
-    AbsoluteColor as StyleAbsoluteColor, ColorFlags as StyleColorFlags,
-    ColorSpace as StyleColorSpace,
-};
-use style_traits::{CssWriter, ToCss as StyleToCss};
 use peniko::{
     BlendMode, ColorStop, ColorStops, Compose, Extend, Fill, Gradient, ImageAlphaType, ImageBrush,
     ImageQuality, ImageSampler, InterpolationAlphaSpace, Mix,
@@ -2757,9 +2752,13 @@ fn is_modern_color_syntax(css: &str) -> bool {
     lower.contains("from ") || lower.contains("from(")
 }
 
-fn parse_modern_css_color(css: &str) -> Option<StyleAbsoluteColor> {
-    let computed = crate::style::values::parse_computed_color(css)?;
-    Some(computed.resolve_to_absolute(&StyleAbsoluteColor::BLACK))
+fn parse_modern_css_color(css: &str) -> Option<sand::values::color::Color> {
+    use sand::values::color::{Color, SpecifiedColor};
+    match wave_paint::sand_style::host_paint::parse_computed_color(css)? {
+        SpecifiedColor::Absolute(color) => Some(color),
+        SpecifiedColor::CurrentColor => Some(Color::BLACK),
+        _ => None,
+    }
 }
 
 /// Canvas gradients interpolate legacy sRGB stops in sRGB. A stop serialized
@@ -2789,9 +2788,9 @@ fn parse_canvas_color(css: &str) -> Option<AlphaColor<Srgb>> {
         }
     }
     let color = parse_modern_css_color(&normalized)?;
-    let srgb = color.to_color_space(StyleColorSpace::Srgb);
-    let [r, g, b, a] = *srgb.raw_components();
-    Some(AlphaColor::new([r, g, b, a]))
+    let srgb = color.convert(sand::values::color::ColorSpace::Srgb);
+    let [r, g, b] = srgb.components;
+    Some(AlphaColor::new([r, g, b, srgb.alpha]))
 }
 
 fn serialize_legacy_color([r, g, b, a]: [f32; 4]) -> String {
@@ -2811,19 +2810,7 @@ fn serialize_legacy_color([r, g, b, a]: [f32; 4]) -> String {
 }
 
 fn serialize_modern_css_color(css: &str) -> Option<String> {
-    let color = parse_modern_css_color(css)?;
-    // Only the legacy syntax flag (set for rgb/hsl/hwb without an origin)
-    // collapses to hex; relative hsl() and other non-legacy values keep the
-    // CSS serialization, which converts them to sRGB for canvas.
-    if color.flags.contains(StyleColorFlags::IS_LEGACY_SRGB) {
-        let srgb = color.into_srgb_legacy();
-        return Some(serialize_legacy_color(*srgb.raw_components()));
-    }
-    let mut out = String::new();
-    color
-        .to_css(&mut CssWriter::new(&mut out))
-        .ok()
-        .map(|_| out)
+    wave_paint::sand_style::host_paint::serialize_modern_css_color(css)
 }
 
 pub fn serialize_css_color(css: &str) -> Option<String> {
@@ -4526,6 +4513,90 @@ mod spec_tests {
             serialize_css_color("rgb(none none none)").as_deref(),
             Some("#000000")
         );
+    }
+
+    fn readback_and_pixel(css: &str) -> Option<(String, [u8; 4])> {
+        let read = serialize_css_color(css)?;
+        let color = parse_canvas_color(css)?;
+        let [r, g, b, a] = color.components;
+        let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Some((read, [to8(r), to8(g), to8(b), to8(a)]))
+    }
+
+    #[test]
+    fn canvas_colors_match_chrome_readback_and_pixels() {
+        let cases: [(&str, &str, [u8; 4]); 25] = [
+            ("red", "#ff0000", [255, 0, 0, 255]),
+            ("rebeccapurple", "#663399", [102, 51, 153, 255]),
+            ("transparent", "rgba(0, 0, 0, 0)", [0, 0, 0, 0]),
+            ("#f008", "rgba(255, 0, 0, 0.533)", [255, 0, 0, 136]),
+            ("#ff0000cc", "rgba(255, 0, 0, 0.8)", [255, 0, 0, 204]),
+            ("rgb(100%, 0%, 0%)", "#ff0000", [255, 0, 0, 255]),
+            ("rgb(100%, 0, 0)", "", [0, 0, 0, 0]),
+            ("rgb(none none none)", "#000000", [0, 0, 0, 255]),
+            (
+                "rgb(0 0 255 / 50%)",
+                "rgba(0, 0, 255, 0.5)",
+                [0, 0, 255, 128],
+            ),
+            ("hsl(120, 100%, 50%)", "#00ff00", [0, 255, 0, 255]),
+            ("hsl(120 80% none)", "#000000", [0, 0, 0, 255]),
+            ("hwb(120 20% 30%)", "#33b333", [51, 179, 51, 255]),
+            ("lab(50% 40 59.5)", "lab(50 40 59.5)", [191, 87, 0, 255]),
+            (
+                "lch(52.2% 72.2 50)",
+                "lch(52.2 72.2 50)",
+                [205, 86, 26, 255],
+            ),
+            (
+                "oklab(59% 0.1 0.1)",
+                "oklab(0.59 0.1 0.1)",
+                [192, 93, 43, 255],
+            ),
+            (
+                "oklch(0.6 0.2 250)",
+                "oklch(0.6 0.2 250)",
+                [0, 129, 241, 255],
+            ),
+            (
+                "color(display-p3 1 0 0)",
+                "color(display-p3 1 0 0)",
+                [255, 0, 0, 255],
+            ),
+            (
+                "color-mix(in srgb, red, blue)",
+                "color(srgb 0.5 0 0.5)",
+                [128, 0, 128, 255],
+            ),
+            ("rgb(from red g r b)", "color(srgb 0 1 0)", [0, 255, 0, 255]),
+            ("hsl(from red h s l)", "color(srgb 1 0 0)", [255, 0, 0, 255]),
+            ("CanvasText", "#000000", [0, 0, 0, 255]),
+            ("currentcolor", "#000000", [0, 0, 0, 255]),
+            ("not-a-color", "", [0, 0, 0, 0]),
+            ("var(--x)", "", [0, 0, 0, 0]),
+            ("light-dark(red, blue)", "", [0, 0, 0, 0]),
+        ];
+        let shadow = serialize_css_color("ThreeDDarkShadow").expect("system color");
+        assert!(shadow.starts_with('#') && shadow.len() == 7, "{shadow}");
+        let mut diffs = Vec::new();
+        for (css, read, px) in cases {
+            if read.is_empty() {
+                let got = serialize_css_color(css);
+                let got_px = parse_canvas_color(css).is_some();
+                if got.is_some() || got_px {
+                    diffs.push(format!("{css}: chrome invalid, got {got:?} {got_px}"));
+                }
+                continue;
+            }
+            let (got_read, got_px) = readback_and_pixel(css).unwrap_or_else(|| panic!("{css}"));
+            if got_read != read {
+                diffs.push(format!("{css} read: chrome {read:?}, got {got_read:?}"));
+            }
+            if got_px != px {
+                diffs.push(format!("{css} pixel: chrome {px:?}, got {got_px:?}"));
+            }
+        }
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
     }
 
     #[test]

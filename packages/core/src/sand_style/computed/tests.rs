@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::DomHandle;
-use sand::cascade::DocumentStyles;
 use sand::properties::PropertyId;
 use wave_dom::sand_dom::styled_by_both;
 
@@ -13,11 +12,11 @@ const HTML: &str = "<!DOCTYPE html><style>#t{color:red;margin-left:4px;width:10p
 <div id=t style=\"position:relative;transform:translateX(1px);display:block\">hi</div>\
 <div id=plain>plain</div>";
 
-fn setup() -> (DomHandle, DocumentStyles, NodeId) {
+fn setup() -> (DomHandle, NodeId) {
     let dom = DomHandle::new(HTML, "https://test.example/");
     dom.set_viewport(800, 600);
     dom.resolve_layout();
-    let (sand_doc, styles) = styled_by_both(HTML);
+    let (sand_doc, _styles) = styled_by_both(HTML);
     let external = dom.query_selector("#t").unwrap() as u32;
     let node = dom.resolve_node_id(external).unwrap();
     let sand_node = sand_doc
@@ -25,7 +24,7 @@ fn setup() -> (DomHandle, DocumentStyles, NodeId) {
         .unwrap()
         .unwrap();
     assert_eq!(sand_node.index(), node.index());
-    (dom, styles, node)
+    (dom, node)
 }
 
 fn entry<'a>(props: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
@@ -36,10 +35,11 @@ fn entry<'a>(props: &'a serde_json::Value, name: &str) -> Option<&'a serde_json:
 }
 
 #[test]
-fn computed_style_value_matches_stylo() {
-    let (dom, styles, node) = setup();
+fn computed_style_value_matches_styled_by_both() {
+    let (dom, node) = setup();
     let external = dom.query_selector("#t").unwrap() as u32;
     let doc = dom.doc.borrow();
+    let styles = doc.dom.styles();
     let cases = [
         "color",
         "display",
@@ -67,10 +67,11 @@ fn computed_style_value_matches_stylo() {
 }
 
 #[test]
-fn computed_props_match_stylo() {
-    let (dom, styles, node) = setup();
+fn computed_props_match_styled_by_both() {
+    let (dom, node) = setup();
     let external = dom.query_selector("#t").unwrap() as u32;
     let doc = dom.doc.borrow();
+    let styles = doc.dom.styles();
     let stylo = serde_json::to_value(dom.computed_props(external).unwrap()).unwrap();
     let sand = serde_json::to_value(computed_props(&doc, node, &styles, None)).unwrap();
     let names = [
@@ -95,12 +96,13 @@ fn computed_props_match_stylo() {
 }
 
 #[test]
-fn computed_pseudo_props_match_stylo() {
-    let (dom, styles, node) = setup();
+fn computed_pseudo_props_match_styled_by_both() {
+    let (dom, node) = setup();
     let external = dom.query_selector("#t").unwrap() as u32;
+    let doc = dom.doc.borrow();
     let stylo =
         serde_json::to_value(dom.computed_pseudo_props(external, "before").unwrap()).unwrap();
-    let sand = serde_json::to_value(computed_pseudo_props(&styles, node, "before")).unwrap();
+    let sand = serde_json::to_value(computed_pseudo_props(&doc.dom, node, "before")).unwrap();
     for name in ["color", "content"] {
         let (stylo_prop, sand_prop) = (entry(&stylo, name), entry(&sand, name));
         assert!(stylo_prop.is_some(), "stylo {name}");
@@ -111,7 +113,7 @@ fn computed_pseudo_props_match_stylo() {
             "{name}"
         );
     }
-    assert!(computed_pseudo_props(&styles, node, "bogus").is_empty());
+    assert!(computed_pseudo_props(&doc.dom, node, "bogus").is_empty());
     assert_eq!(pseudo_element("::Before"), Some(PseudoElement::Before));
 }
 

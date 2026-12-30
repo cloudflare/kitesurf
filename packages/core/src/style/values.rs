@@ -2,36 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Shared CSS color and length token parsing for the core engine.
-
-use style::context::QuirksMode;
-use style::parser::ParserContext;
-use style::stylesheets::{Origin, UrlExtraData};
-use style::values::computed::color::Color as ComputedColor;
-use style::values::specified::color::Color as SpecifiedColor;
-use style_traits::ParsingMode;
-
-/// Parse a standalone `<color>` through Stylo. `currentcolor` stays symbolic.
-pub(crate) fn parse_computed_color(css: &str) -> Option<ComputedColor> {
-    crate::style::cssom::init_style_prefs();
-    let url = url::Url::parse("about:kitesurf-color").ok()?;
-    let url_data = UrlExtraData::from(url);
-    let context = ParserContext::new(
-        Origin::Author,
-        &url_data,
-        None,
-        ParsingMode::DEFAULT,
-        QuirksMode::NoQuirks,
-        Default::default(),
-        None,
-        None,
-        Default::default(),
-    );
-    let mut input = cssparser::Parser::new(css);
-    let color = SpecifiedColor::parse_and_compute(&context, &mut input, None).ok()?;
-    input.expect_exhausted().ok()?;
-    Some(color)
-}
+//! Shared CSS length token parsing for the core engine.
 
 const LENGTH_UNITS: [&str; 15] = [
     "", "px", "in", "cm", "mm", "pt", "pc", "em", "ex", "rem", "%", "vw", "vh", "vmin", "vmax",
@@ -72,40 +43,6 @@ pub(crate) fn parse_length_token(raw: &str) -> Option<(f32, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use style::color::ColorSpace;
-    use style::values::generics::color::GenericColor;
-
-    fn srgb(css: &str) -> Option<[f32; 4]> {
-        let color = parse_computed_color(css)?;
-        let absolute = color.resolve_to_absolute(&style::color::AbsoluteColor::BLACK);
-        Some(*absolute.to_color_space(ColorSpace::Srgb).raw_components())
-    }
-
-    #[test]
-    fn parses_modern_and_legacy_colors() {
-        assert_eq!(srgb("red"), Some([1.0, 0.0, 0.0, 1.0]));
-        assert_eq!(srgb("rgb(0 0 255)"), Some([0.0, 0.0, 1.0, 1.0]));
-        assert_eq!(
-            srgb("color-mix(in srgb, red, blue)"),
-            Some([0.5, 0.0, 0.5, 1.0])
-        );
-        assert!(srgb("oklch(0.6 0.2 250)").is_some());
-        assert!(srgb("rgb(from red g r b)").is_some());
-        assert!(matches!(
-            parse_computed_color("currentcolor"),
-            Some(GenericColor::CurrentColor)
-        ));
-    }
-
-    #[test]
-    fn parses_none_channels_and_rejects_invalid_colors() {
-        assert!(srgb("rgb(none none none)").is_some());
-        assert!(srgb("hsl(120 80% none)").is_some());
-        assert_eq!(srgb("rgb(100%, 0, 0)"), None);
-        assert_eq!(srgb("not-a-color"), None);
-        assert_eq!(srgb("red bogus"), None);
-        assert_eq!(srgb(""), None);
-    }
 
     #[test]
     fn parses_length_units_and_rejects_invalid_tokens() {

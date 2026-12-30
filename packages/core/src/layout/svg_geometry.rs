@@ -313,8 +313,12 @@ impl<'a> Reader<'a> {
     }
 
     fn own_transform(&self, node: NodeId) -> Affine {
-        let style = self.doc.primary_styles(node);
-        if let Some(matrix) = style.as_deref().and_then(css_transform) {
+        let doc = &self.doc.dom;
+        let styles = doc.styles();
+        if let Some(matrix) = doc
+            .style_id(node)
+            .and_then(|style| css_transform(&styles.pool, style))
+        {
             return matrix;
         }
         let list = self.attr(node, "transform").unwrap_or_default();

@@ -2650,6 +2650,23 @@ fn css_sign(v: f64) -> f64 {
     (v > 0.0) as u8 as f64 - (v < 0.0) as u8 as f64
 }
 
+fn css_pow(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() || (y.is_infinite() && x.abs() == 1.0) {
+        return f64::NAN;
+    }
+    x.powf(y)
+}
+
+fn css_log(x: f64, b: f64) -> f64 {
+    if x.is_nan() || b.is_nan() || b == 1.0 || b <= 0.0 {
+        return f64::NAN;
+    }
+    if x == 1.0 {
+        return 0.0;
+    }
+    x.log(b)
+}
+
 type MathFnSpec = (FuncKind, MathOp);
 const MATH_FNS: &[MathFnSpec] = &[
     (FuncKind::Mod, MathOp::Binary(|x, y| Some(css_mod(x, y)))),
@@ -2660,7 +2677,7 @@ const MATH_FNS: &[MathFnSpec] = &[
     (FuncKind::Asin, MathOp::Inverse(f64::asin)),
     (FuncKind::Acos, MathOp::Inverse(f64::acos)),
     (FuncKind::Atan, MathOp::Inverse(f64::atan)),
-    (FuncKind::Pow, MathOp::BinaryNum(|x, y| Some(x.powf(y)))),
+    (FuncKind::Pow, MathOp::BinaryNum(|x, y| Some(css_pow(x, y)))),
     (FuncKind::Sqrt, MathOp::Unary(f64::sqrt)),
     (FuncKind::Exp, MathOp::Unary(f64::exp)),
     (FuncKind::Hypot, MathOp::Hypot),
@@ -2684,7 +2701,9 @@ fn eval_rare_call(kind: FuncKind, args: Vec<Quantity>) -> Option<Quantity> {
         MathOp::Hypot => hypot_quantity(args),
         MathOp::Log => match args.as_slice() {
             [Quantity::Scalar(Dim::Num, x)] => finite_num(x.ln()),
-            [Quantity::Scalar(Dim::Num, x), Quantity::Scalar(Dim::Num, b)] => finite_num(x.log(*b)),
+            [Quantity::Scalar(Dim::Num, x), Quantity::Scalar(Dim::Num, b)] => {
+                finite_num(css_log(*x, *b))
+            }
             _ => None,
         },
     }

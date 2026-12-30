@@ -267,7 +267,7 @@ fn matrices_and_boxes_agree_with_the_rect_that_is_drawn() {
 
 #[test]
 fn lengths_are_in_user_units() {
-    let dom = svg("<svg id=n viewBox='0 0 80 60'><rect id=r /></svg>");
+    let dom = svg("<svg id=n viewBox='0 0 80 60'><rect id=r style='font-size:16px' /></svg>");
     let length = |name: &str, attribute: &str, length: &str| {
         dom.svg_length(id(&dom, name), attribute, length)
     };

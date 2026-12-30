@@ -32,6 +32,10 @@ const WAVY: f64 = 1.5;
 
 /// Parse a standalone `<color>` through Sand. `currentcolor` stays symbolic.
 pub fn parse_computed_color(css: &str) -> Option<SpecifiedColor> {
+    // Standalone parsing has no color scheme, so light-dark() is invalid here.
+    if css.to_ascii_lowercase().contains("light-dark(") {
+        return None;
+    }
     let eval = EvalContext::default();
     let limits = StyleLimits::default();
     let spec = parse_specified_color(css, false, &eval, &limits)?;

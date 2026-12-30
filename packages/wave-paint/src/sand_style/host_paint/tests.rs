@@ -9,6 +9,43 @@ fn with_style(css: &str) -> (Document, DocumentStyles, NodeId) {
     (doc, styles, node)
 }
 
+fn srgb(css: &str) -> Option<[f32; 4]> {
+    let color = match parse_computed_color(css)? {
+        SpecifiedColor::Absolute(color) => color,
+        SpecifiedColor::CurrentColor => Color::BLACK,
+        _ => return None,
+    };
+    let srgb = color.convert(ColorSpace::Srgb);
+    let [r, g, b] = srgb.components;
+    Some([r, g, b, srgb.alpha])
+}
+
+#[test]
+fn parses_modern_and_legacy_colors() {
+    assert_eq!(srgb("red"), Some([1.0, 0.0, 0.0, 1.0]));
+    assert_eq!(srgb("rgb(0 0 255)"), Some([0.0, 0.0, 1.0, 1.0]));
+    assert_eq!(
+        srgb("color-mix(in srgb, red, blue)"),
+        Some([0.5, 0.0, 0.5, 1.0])
+    );
+    assert!(srgb("oklch(0.6 0.2 250)").is_some());
+    assert!(srgb("rgb(from red g r b)").is_some());
+    assert!(matches!(
+        parse_computed_color("currentcolor"),
+        Some(SpecifiedColor::CurrentColor)
+    ));
+}
+
+#[test]
+fn parses_none_channels_and_rejects_invalid_colors() {
+    assert!(srgb("rgb(none none none)").is_some());
+    assert!(srgb("hsl(120 80% none)").is_some());
+    assert_eq!(srgb("rgb(100%, 0, 0)"), None);
+    assert_eq!(srgb("not-a-color"), None);
+    assert_eq!(srgb("red bogus"), None);
+    assert_eq!(srgb(""), None);
+}
+
 #[test]
 fn break_values_match_stylo() {
     let cases = "|break-before: page|break-after: column|break-inside: avoid-page";
