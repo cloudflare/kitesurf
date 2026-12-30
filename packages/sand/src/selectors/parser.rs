@@ -21,6 +21,8 @@ struct ParsedSelector {
     pseudo_element: Option<PseudoElement>,
     /// A second pseudo-element followed the first; the chain matches nothing.
     pseudo_chain: bool,
+    /// Pseudo-classes Chrome accepts after the pseudo-element seen so far.
+    after: Option<AfterPseudo>,
 }
 
 impl ParsedSelector {
@@ -30,8 +32,22 @@ impl ParsedSelector {
             specificity: Specificity::ZERO,
             pseudo_element: None,
             pseudo_chain: false,
+            after: None,
         }
     }
+}
+
+/// Which pseudo-classes Chrome accepts after a pseudo-element, by its name.
+#[derive(Clone, Copy, PartialEq)]
+enum AfterPseudo {
+    /// Only `:is()` and `:where()`, whose arguments this context then empties.
+    None,
+    /// Plus the user action pseudo-classes.
+    UserAction,
+    /// Plus the scrollbar pseudo-classes.
+    Scrollbar,
+    /// Plus every pseudo-class that is not tree structural, logical or scrollbar.
+    Part,
 }
 
 struct Parser<'a> {
@@ -45,6 +61,8 @@ struct Parser<'a> {
     allow_pseudo_element: bool,
     nesting: Option<&'a NestingParent>,
     nesting_leading: bool,
+    /// Set while parsing the `:is()` or `:where()` argument after a pseudo-element.
+    after_pseudo: Option<AfterPseudo>,
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +73,7 @@ struct ListFlags {
     in_has: bool,
     allow_pseudo_element: bool,
     nesting_leading: bool,
+    after_pseudo: Option<AfterPseudo>,
 }
 
 impl ListFlags {
@@ -66,6 +85,7 @@ impl ListFlags {
             in_has: false,
             allow_pseudo_element: true,
             nesting_leading: false,
+            after_pseudo: None,
         }
     }
 
@@ -77,6 +97,7 @@ impl ListFlags {
             in_has,
             allow_pseudo_element: false,
             nesting_leading: false,
+            after_pseudo: None,
         }
     }
 
@@ -88,6 +109,7 @@ impl ListFlags {
             in_has: true,
             allow_pseudo_element: false,
             nesting_leading: false,
+            after_pseudo: None,
         }
     }
 }
@@ -340,6 +362,7 @@ fn finish_selector(parsed: ParsedSelector, nesting: Option<&NestingParent>) -> C
         specificity,
         pseudo_element,
         pseudo_chain,
+        after: _,
     } = parsed;
     let pseudo_element = if pseudo_chain {
         Some(PseudoElement::Never)
@@ -458,6 +481,7 @@ fn parse_list_into(
             allow_pseudo_element: flags.allow_pseudo_element,
             nesting,
             nesting_leading: flags.nesting_leading,
+            after_pseudo: flags.after_pseudo,
         };
         let result = parser.parse_complex(flags.relative);
         match result {
@@ -557,8 +581,8 @@ impl<'a> Parser<'a> {
         }
         let bytes = self.src.as_bytes();
         let start = self.pos;
-        let end = find_outside_groups(bytes, start, b')').ok_or(UnexpectedEnd)?;
-        self.pos = end + 1;
+        let end = find_outside_groups(bytes, start, b')').unwrap_or(self.src.len());
+        self.pos = (end + 1).min(self.src.len());
         self.src.get(start..end).ok_or(UnexpectedEnd)
     }
 
@@ -821,6 +845,9 @@ impl<'a> Parser<'a> {
     fn parse_compound(&mut self, out: &mut ParsedSelector) -> R<()> {
         let mut start = true;
         while let Some(byte) = self.peek() {
+            if self.after_pseudo.is_some() && byte != b':' {
+                break;
+            }
             let pseudo = out.pseudo_element.is_some();
             match byte {
                 b'#' | b'.' if !pseudo => {
@@ -893,6 +920,19 @@ impl<'a> Parser<'a> {
             }
             return self.parse_pseudo_element(name, out);
         }
+        if let Some(group) = self.after_pseudo.or(out.after) {
+            let logical = crate::ascii::eq_ci(name, "is") || crate::ascii::eq_ci(name, "where");
+            if !logical && !after_pseudo_allows(group, name) {
+                return Err(UnexpectedToken);
+            }
+            if logical {
+                let saved = self.after_pseudo.replace(group);
+                let result = self.parse_pseudo_class(name);
+                self.after_pseudo = saved;
+                let (op, spec) = result?;
+                return self.push_op(out, op, spec);
+            }
+        }
         let (op, spec) = self.parse_pseudo_class(name)?;
         self.push_op(out, op, spec)?;
         Ok(())
@@ -906,7 +946,7 @@ impl<'a> Parser<'a> {
             if part.is_empty() {
                 return Err(UnexpectedToken);
             }
-            note_pseudo_element(out, PseudoElement::Part)?;
+            note_pseudo_element(out, PseudoElement::Part, name)?;
             self.push_op(out, SelectorOp::Part(part.into()), Specificity::ZERO)?;
             return Ok(());
         }
@@ -925,7 +965,7 @@ impl<'a> Parser<'a> {
                 return Err(UnexpectedToken);
             }
             let spec = selector.specificity;
-            note_pseudo_element(out, PseudoElement::Slotted)?;
+            note_pseudo_element(out, PseudoElement::Slotted, name)?;
             let list = Arc::new(IsList::new(list.into_boxed_slice()));
             self.push_op(out, SelectorOp::Is(list), spec)?;
             return Ok(());
@@ -934,7 +974,7 @@ impl<'a> Parser<'a> {
             if self.peek() == Some(b'(') && self.take_paren()?.trim_ascii().is_empty() {
                 return Err(UnexpectedToken);
             }
-            note_pseudo_element(out, PseudoElement::Cue)?;
+            note_pseudo_element(out, PseudoElement::Cue, name)?;
             return Ok(());
         }
         let Some((element, functional)) = find_pseudo_element(name) else {
@@ -942,7 +982,7 @@ impl<'a> Parser<'a> {
                 && self.peek() != Some(b'(')
                 && !is_known_pseudo_class_name(name)
             {
-                note_pseudo_element(out, PseudoElement::Never)?;
+                note_pseudo_element(out, PseudoElement::Never, name)?;
                 return Ok(());
             }
             return Err(UnknownPseudoElement);
@@ -954,7 +994,7 @@ impl<'a> Parser<'a> {
         } else if self.peek() == Some(b'(') {
             return Err(UnknownPseudoElement);
         }
-        note_pseudo_element(out, element)?;
+        note_pseudo_element(out, element, name)?;
         Ok(())
     }
 
@@ -1066,8 +1106,10 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         let ident = self.parse_ident_cow()?;
         self.skip_ws();
-        if self.bump() != Some(b')') {
-            return Err(UnexpectedToken);
+        match self.peek() {
+            Some(b')') => self.pos += 1,
+            None => {}
+            _ => return Err(UnexpectedToken),
         }
         let dir = if crate::ascii::eq_ci(&ident, "rtl") {
             Some(true)
@@ -1143,6 +1185,7 @@ impl<'a> Parser<'a> {
         let depth = self.depth.saturating_add(1);
         let flags = ListFlags {
             strict_nested: self.strict_nested,
+            after_pseudo: self.after_pseudo,
             ..ListFlags::nested(forgiving, self.in_has)
         };
         let list = parse_list(content, limits, depth, flags, self.namespaces, self.nesting)?;
@@ -1240,7 +1283,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn note_pseudo_element(out: &mut ParsedSelector, element: PseudoElement) -> R<()> {
+fn note_pseudo_element(out: &mut ParsedSelector, element: PseudoElement, name: &str) -> R<()> {
     if let Some(previous) = out.pseudo_element {
         if !pseudo_element_allowed_after(previous, element) {
             return Err(UnexpectedToken);
@@ -1257,8 +1300,95 @@ fn note_pseudo_element(out: &mut ParsedSelector, element: PseudoElement) -> R<()
         }
     }
     out.pseudo_element = Some(element);
+    out.after = Some(after_pseudo_group(name));
     out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
     Ok(())
+}
+
+/// The pseudo-class set a pseudo-element allows after it, as Chrome parses it.
+fn after_pseudo_group(name: &str) -> AfterPseudo {
+    if crate::ascii::eq_ci(name, "part") || crate::ascii::eq_ci(name, "details-content") {
+        return AfterPseudo::Part;
+    }
+    if crate::ascii::eq_ci(name, "cue") || crate::ascii::eq_ci(name, "file-selector-button") {
+        return AfterPseudo::UserAction;
+    }
+    let Some(head) = name.get(..8) else {
+        return AfterPseudo::None;
+    };
+    if !crate::ascii::eq_ci(head, "-webkit-") {
+        return AfterPseudo::None;
+    }
+    let scrollbar = name
+        .get(8..18)
+        .is_some_and(|tail| crate::ascii::eq_ci(tail, "scrollbar-"));
+    if crate::ascii::eq_ci(name, "-webkit-scrollbar") || scrollbar {
+        AfterPseudo::Scrollbar
+    } else {
+        AfterPseudo::UserAction
+    }
+}
+
+fn name_in(names: &[&str], name: &str) -> bool {
+    names.iter().any(|known| crate::ascii::eq_ci(name, known))
+}
+
+const USER_ACTION_PSEUDOS: &[&str] = &["hover", "active", "focus", "focus-within", "focus-visible"];
+
+const SCROLLBAR_PSEUDOS: &[&str] = &[
+    "current",
+    "decrement",
+    "double-button",
+    "end",
+    "horizontal",
+    "increment",
+    "no-button",
+    "single-button",
+    "start",
+    "vertical",
+];
+
+const SCROLLBAR_EXTRA_PSEUDOS: &[&str] = &[
+    "hover",
+    "active",
+    "disabled",
+    "enabled",
+    "corner-present",
+    "window-inactive",
+];
+
+const PART_DENIED_PSEUDOS: &[&str] = &[
+    "root",
+    "empty",
+    "first-child",
+    "last-child",
+    "only-child",
+    "first-of-type",
+    "last-of-type",
+    "only-of-type",
+    "scope",
+    "not",
+    "has",
+    "host",
+    "host-context",
+];
+
+fn after_pseudo_allows(group: AfterPseudo, name: &str) -> bool {
+    match group {
+        AfterPseudo::None => false,
+        AfterPseudo::UserAction => name_in(USER_ACTION_PSEUDOS, name),
+        AfterPseudo::Scrollbar => {
+            name_in(SCROLLBAR_PSEUDOS, name) || name_in(SCROLLBAR_EXTRA_PSEUDOS, name)
+        }
+        AfterPseudo::Part => {
+            if name_in(PART_DENIED_PSEUDOS, name) || name_in(SCROLLBAR_PSEUDOS, name) {
+                return false;
+            }
+            !name
+                .get(..4)
+                .is_some_and(|head| crate::ascii::eq_ci(head, "nth-"))
+        }
+    }
 }
 
 /// Follows `IsSimpleSelectorValidAfterPseudoElement` for chained pseudo-elements.

@@ -474,6 +474,7 @@ fn pseudo_element_must_be_in_last_compound() {
         ".a::after + b",
         ".a::after b",
         "::after ~ .a",
+        "::before:hover",
     ] {
         assert!(
             parse_selector_list(input, &StyleLimits::default()).is_err(),
@@ -484,7 +485,7 @@ fn pseudo_element_must_be_in_last_compound() {
         ".a > .b::after",
         ".a::after",
         "::slotted(x)::before",
-        "::before:hover",
+        "::part(x):hover",
     ] {
         assert!(compile(input).pseudo_element.is_some(), "{input}");
     }

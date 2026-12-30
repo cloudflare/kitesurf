@@ -296,10 +296,17 @@ fn write_attr(src: &str, tokens: &[Token], namespaces: &NamespaceMap, out: &mut 
     out.push_str(op);
     if op != "=" {
         index += 1;
-        out.push_str(token_text(src, &tokens[index]));
+        let Some(tok) = tokens.get(index) else {
+            out.push(']');
+            return;
+        };
+        out.push_str(token_text(src, tok));
     }
     index = skip_ws(tokens, index + 1);
-    let tok = &tokens[index];
+    let Some(tok) = tokens.get(index) else {
+        out.push(']');
+        return;
+    };
     if matches!(tok.kind, TokenKind::String) {
         write_string_token(src, tok, out);
     } else {

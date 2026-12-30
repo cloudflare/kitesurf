@@ -7,6 +7,7 @@ const TOP: ListFlags = ListFlags {
     in_has: false,
     allow_pseudo_element: true,
     nesting_leading: false,
+    after_pseudo: None,
 };
 
 fn fast_selector_list(input: &str) -> Option<SelectorList> {
@@ -320,10 +321,16 @@ fn backslash_newline_is_not_an_ident_escape() {
 #[test]
 fn compounds_keep_type_first_and_pseudo_element_last() {
     let limits = StyleLimits::default();
-    for bad in [".a*, .b", "[a]div", "div::before.b", "div::before::after"] {
+    for bad in [
+        ".a*, .b",
+        "[a]div",
+        "div::before.b",
+        "div::before::after",
+        "div::before:hover",
+    ] {
         assert!(parse_selector_list(bad, &limits).is_err(), "{bad}");
     }
-    for good in ["div.a", ".a.b", "div::before", "div::before:hover"] {
+    for good in ["div.a", ".a.b", "div::before", "div::part(x):hover"] {
         assert!(parse_selector_list(good, &limits).is_ok(), "{good}");
     }
 }
@@ -333,9 +340,15 @@ fn forgiving_lists_keep_bracketed_parens() {
     let limits = StyleLimits::default();
     let list = parse_selector_list(":is([a=)], .ok)", &limits).unwrap();
     assert_eq!(list.selectors.len(), 1);
-    // The inner `(` opens a block, so `]` does not close the attribute.
-    assert!(parse_selector_list(":is([a=(], .ok)", &limits).is_err());
-    assert!(parse_selector_list(":is([a)", &limits).is_err());
+    // The inner `(` opens a block, so `]` does not close the attribute and the
+    // unclosed block runs to the end of the text, dropping the argument.
+    for empty in [":is([a=(], .ok)", ":is([a)"] {
+        let list = parse_selector_list(empty, &limits).unwrap();
+        let SelectorOp::Is(branches) = &list.selectors[0].ops[0] else {
+            panic!("expected :is() for {empty}");
+        };
+        assert!(branches.is_empty(), "{empty}");
+    }
 }
 
 #[test]
@@ -964,4 +977,96 @@ fn attr_string_accepts_hex_escape_newline_terminator() {
         assert!(parse_selector_list(ok, &limits).is_ok(), "{ok:?}");
     }
     assert!(parse_selector_list("[data-x=\"\n\"]", &limits).is_err());
+}
+
+/// Chrome 159 answers for each selector: querySelector accepts it, and a style
+/// rule with it in a stylesheet is kept.
+const CHROME_SELECTOR_TABLE: &[(&str, bool, usize)] = &[
+    (":is(.x", true, 0),
+    (":is([a)", true, 0),
+    (":not(.x", true, 0),
+    (":nth-child(2n+1", true, 0),
+    (":has(> .x", true, 0),
+    (":lang(en", true, 0),
+    (":host(.x", true, 0),
+    (":dir(rtl", true, 0),
+    (":is(.a, .b", true, 0),
+    (":not(:is(.x", true, 0),
+    (":nth-child(2n+1 of .x", true, 0),
+    (":is(.a .b, .c", true, 0),
+    ("div:has(> :is(.x", true, 0),
+    ("[a", true, 0),
+    ("[class", true, 0),
+    (":is([a=(], .ok)", true, 0),
+    (":is([a=)], .ok)", true, 1),
+    ("div::before:hover", false, 0),
+    ("div::after:hover", false, 0),
+    ("div::marker:hover", false, 0),
+    ("div::placeholder:hover", false, 0),
+    ("div::selection:hover", false, 0),
+    ("div::first-line:hover", false, 0),
+    ("div::backdrop:hover", false, 0),
+    ("div::before:focus", false, 0),
+    ("div::before:active", false, 0),
+    ("div::before:not(.a)", false, 0),
+    ("div::before:first-child", false, 0),
+    ("div::before:has(.a)", false, 0),
+    ("div::before:lang(en)", false, 0),
+    ("div::before:nth-child(2n)", false, 0),
+    ("div::before::after", false, 0),
+    ("div::before:-webkit-any(.a)", false, 0),
+    ("::before:hover", false, 0),
+    ("div::before:hover, .a", false, 0),
+    ("div::slotted(x):hover", false, 0),
+    ("div::part(x):not(.a)", false, 0),
+    ("div::-webkit-scrollbar:focus", false, 0),
+    ("div::part(x):hover", true, 1),
+    ("div::part(x):focus", true, 1),
+    ("div::part(x):is(.a)", true, 1),
+    ("div::-webkit-scrollbar:hover", true, 1),
+    ("div::-webkit-scrollbar-thumb:hover", true, 1),
+    ("div::file-selector-button:hover", true, 1),
+    ("div::file-selector-button:focus", true, 1),
+    ("div::before:is(.a)", true, 1),
+    ("div::before:where(.a)", true, 1),
+    ("div::before:is()", true, 1),
+    ("div::part(x)", true, 1),
+    ("div::before", true, 1),
+    (":is(.a, :bogus)", true, 1),
+    (":not(.a, :bogus)", false, 0),
+    (":is(.a, )", true, 1),
+    (":is()", true, 1),
+    (":not()", false, 0),
+    (":is(> .x)", true, 1),
+    (":host(.x):hover", true, 1),
+];
+
+#[test]
+fn selector_table_matches_chrome() {
+    let limits = StyleLimits::default();
+    for &(selector, accepted, kept) in CHROME_SELECTOR_TABLE {
+        assert_eq!(
+            parse_selector_list(selector, &limits).is_ok(),
+            accepted,
+            "parse {selector}"
+        );
+        let css = format!("{selector} {{ color: rgb(1, 2, 3); }}");
+        let rules = crate::cssom::rule_list::RuleList::parse(&css, &limits);
+        assert_eq!(rules.len(), kept, "rule kept {selector}");
+    }
+}
+
+#[test]
+fn is_after_pseudo_element_keeps_only_allowed_pseudo_classes() {
+    for (input, branches_kept) in [
+        ("div::before:is(.a)", 0),
+        ("div::file-selector-button:is(:hover)", 1),
+        ("div::part(x):is(:hover, .a)", 1),
+    ] {
+        let one = parse_one(input);
+        let SelectorOp::Is(branches) = one.ops.last().expect("op") else {
+            panic!("expected :is() for {input}");
+        };
+        assert_eq!(branches.len(), branches_kept, "{input}");
+    }
 }

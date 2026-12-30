@@ -233,7 +233,8 @@ fn unterminated_selectors_stay_alive() {
     assert!(selector_text_may_match(".present /* open", &p));
     assert!(selector_text_may_match(":not(.present, .missing", &p));
     let status = filter_selector_list_text(".present, .missing:is(.x", &p, &mut out);
-    assert_eq!(status, FilteredSelector::Dead);
+    assert_eq!(status, FilteredSelector::Filtered);
+    assert_eq!(out, ".present");
 }
 
 #[test]

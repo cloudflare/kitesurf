@@ -320,6 +320,10 @@ fn push_escape(raw: &str, i: usize, out: &mut String) -> usize {
         out.push('\u{FFFD}');
         return i;
     };
+    // An escaped line break continues a string on the next line and adds nothing to it.
+    if matches!(b, b'\n' | b'\r' | b'\x0C') {
+        return i + 1 + usize::from(bytes[i..].starts_with(b"\r\n"));
+    }
     if !b.is_ascii_hexdigit() {
         let (ch, len) = char_at(raw, i);
         out.push(ch);
