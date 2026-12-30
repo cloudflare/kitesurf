@@ -57,6 +57,14 @@ pub(crate) fn seed() -> u64 {
     if value != 0 { value } else { init_seed() }
 }
 
+/// Returns the instance seed when it is already initialized, without initializing it.
+/// Build-time preinit uses this to skip per-instance caches instead of reading entropy.
+#[inline(always)]
+pub(crate) fn seed_if_ready() -> Option<u64> {
+    let value = SEED.load(Ordering::Relaxed);
+    (value != 0).then_some(value)
+}
+
 #[cfg(test)]
 pub(crate) fn raw_seed_for_test() -> u64 {
     SEED.load(Ordering::Acquire)

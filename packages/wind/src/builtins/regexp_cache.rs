@@ -435,6 +435,10 @@ impl ValidLiterals {
     }
 
     fn insert(&mut self, pattern: &str, flags: u16) {
+        // Build-time preinit has no runtime seed yet, so it leaves the cache empty for the image.
+        if crate::hash::seed_if_ready().is_none() {
+            return;
+        }
         let map = self.entries.get_or_insert_with(|| {
             SeededHashMap::with_capacity_and_hasher(
                 VALID_LITERALS_INITIAL_SLOTS,

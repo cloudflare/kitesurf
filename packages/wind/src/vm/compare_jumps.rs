@@ -232,11 +232,18 @@ pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u
     let slots = consts
         .get(first as usize..=(first + mask) as usize)
         .unwrap_or(&[]);
+    let seed = match (
+        consts.get(first as usize + mask as usize + 1),
+        consts.get(first as usize + mask as usize + 2),
+    ) {
+        (Some(&low), Some(&high)) => crate::compiler::case_table::decode_table_seed(low, high),
+        _ => vm.heap.strings.seed(),
+    };
     let mut charge = CaseFuel {
         fuel: vm.fuel,
         remainder: vm.work_remainder,
     };
-    let outcome = find_case(&mut vm.heap.strings, slots, value, &mut charge);
+    let outcome = find_case(&mut vm.heap.strings, seed, slots, value, &mut charge);
     vm.fuel = charge.fuel;
     vm.work_remainder = charge.remainder;
     match outcome {

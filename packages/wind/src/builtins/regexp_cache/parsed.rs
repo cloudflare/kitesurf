@@ -9,7 +9,7 @@ use core::cell::RefCell;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::hash::{SeededBuildHasher, SeededHashMap, hash_u16s, seed};
+use crate::hash::{SeededBuildHasher, SeededHashMap, hash_u16s, seed_if_ready};
 use crate::parser::RegExpFlags;
 
 struct ParsedLiteral {
@@ -90,6 +90,10 @@ pub(super) fn remember(
     if units.len() > MAX_SINGLE_UNITS {
         return;
     }
+    // Build-time preinit has no runtime seed yet, so it leaves the cache empty for the image.
+    let Some(seed) = seed_if_ready() else {
+        return;
+    };
     PARSED_LITERALS.with_borrow_mut(|cache| {
         let map = cache.map.get_or_insert_with(|| {
             SeededHashMap::with_capacity_and_hasher(INITIAL_SLOTS, SeededBuildHasher::default())
@@ -100,7 +104,7 @@ pub(super) fn remember(
             map.clear();
             cache.total_units = 0;
         }
-        let key = (hash_u16s(seed(), &units), flags.0);
+        let key = (hash_u16s(seed, &units), flags.0);
         let len = units.len();
         let entry = ParsedLiteral {
             pattern: units.into_boxed_slice(),
@@ -144,9 +148,10 @@ pub(super) fn take(
     pattern: &[u16],
     flags: RegExpFlags,
 ) -> Option<Box<dyn FnOnce() -> Result<regress::Regex, regress::Error>>> {
+    let seed = seed_if_ready()?;
     PARSED_LITERALS.with_borrow_mut(|cache| {
         let map = cache.map.as_mut()?;
-        let key = (hash_u16s(seed(), pattern), flags.0);
+        let key = (hash_u16s(seed, pattern), flags.0);
         let matches = map
             .get(&key)
             .is_some_and(|entry| entry.pattern.as_ref() == pattern);

@@ -104,6 +104,20 @@ impl StringArena {
             .map_or(id.0, |data| data.known_hash_with_seed(self.seed))
     }
 
+    /// The hash a `switch` table laid out with `seed` used for `id`, recomputed when the
+    /// arena has since been re-keyed so preinit tables keep working after `Vm::rekey`.
+    pub(crate) fn known_hash_for_seed(&self, id: StringId, seed: u64) -> u32 {
+        if seed == self.seed || !id.is_gc_managed() {
+            return self.known_hash(id);
+        }
+        if let Some(data) = self.get(id)
+            && let Some((hash, _)) = self.flat_hash(seed, data)
+        {
+            return hash;
+        }
+        self.stream_hash_seeded(seed, id)
+    }
+
     /// Whether two dynamic strings are known to differ without reading them. Names of the same
     /// length are common, and each comparison of their texts leaves the compiled code.
     #[cfg(test)]

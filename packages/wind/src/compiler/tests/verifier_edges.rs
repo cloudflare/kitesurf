@@ -59,7 +59,7 @@ fn switch_tables_reject_backward_jumps() {
     code.push(encode_abx(Opcode::Return, 0, 0));
     let forward = ChunkBody {
         max_regs: 1,
-        consts: vec![Value::from_i32(1)],
+        consts: vec![Value::from_i32(1), Value::from_i32(0), Value::from_i32(0)],
         code: code.into_boxed_slice(),
         ..ChunkBody::default()
     };
@@ -73,7 +73,7 @@ fn switch_tables_reject_backward_jumps() {
     backward_code.push(encode_abx(Opcode::Return, 0, 0));
     let backward = ChunkBody {
         max_regs: 1,
-        consts: vec![Value::from_i32(1)],
+        consts: vec![Value::from_i32(1), Value::from_i32(0), Value::from_i32(0)],
         code: backward_code.into_boxed_slice(),
         ..ChunkBody::default()
     };
