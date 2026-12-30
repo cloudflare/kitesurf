@@ -7,8 +7,8 @@
 use url::Url;
 use wind::error::JsError;
 use wind::host::{HostHooks, PropDesc};
-use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, define_own_property, get_element};
+use wind::value::Value;
+use wind::vm::{Vm, define_own_property};
 
 use crate::state::{
     SameDocNavRecord, install_accessor, install_ctor, install_data, install_method, make_js_array,
@@ -17,9 +17,9 @@ use crate::state::{
 use crate::strings::intern_js_str;
 
 use super::helpers::{
-    arg, arg_string, array_len, get_hidden, get_prop_named, global_object_id, illegal_constructor,
-    is_array_value, json_parse, new_object_with_proto, set_hidden, set_prop_named, str_value,
-    this_obj, value_to_number, value_to_string,
+    arg, arg_string, get_hidden, global_object_id, illegal_constructor, json_parse,
+    new_object_with_proto, set_hidden, set_prop_named, str_value, this_obj, value_to_number,
+    value_to_string,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::dispatch_window_event_value;
@@ -674,72 +674,42 @@ pub(super) fn history_forward(
     history_go_delta(vm, host, 1)
 }
 
-fn ks_seed_history(
+pub(crate) fn seed_history(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let entries = arg(args, 0);
-    let index = value_to_number(vm, host, arg(args, 1))
-        .unwrap_or(0.0)
-        .max(0.0) as usize;
-    let before = value_to_number(vm, host, arg(args, 2))
-        .unwrap_or(0.0)
-        .max(0.0) as usize;
-    let after = value_to_number(vm, host, arg(args, 3))
-        .unwrap_or(0.0)
-        .max(0.0) as usize;
-    let mut stack: Vec<(String, Value)> = Vec::new();
-    if is_array_value(vm, host, entries) {
-        let len = array_len(vm, host, entries);
-        for i in 0..len {
-            let item = get_element(vm, host, entries, Value::from_i32(i as i32))?;
-            let url = get_prop_named(vm, host, item, "url")
-                .ok()
-                .and_then(|v| value_to_string(vm, host, v).ok())
-                .unwrap_or_default();
-            let state_value = get_prop_named(vm, host, item, "state")
-                .ok()
-                .and_then(|v| {
-                    if v.is_string() {
-                        let text = value_to_string(vm, host, v).ok()?;
-                        json_parse(vm, host, &text).ok()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(Value::NULL);
-            stack.push((url, state_value));
-        }
+    seed: &crate::state::HistorySeed,
+) -> Result<(), JsError> {
+    let mut stack: Vec<(String, Value)> = Vec::with_capacity(seed.entries.len());
+    for (url, state_json) in &seed.entries {
+        let state_value = match state_json {
+            Some(text) => json_parse(vm, host, text).unwrap_or(Value::NULL),
+            None => Value::NULL,
+        };
+        stack.push((url.clone(), state_value));
     }
     with_state_mut(|s| {
         if !stack.is_empty() {
             let last = stack.len() - 1;
-            s.history_index = index.min(last);
+            s.history_index = seed.index.min(last);
             s.history_stack = stack;
             if let Ok(url) = Url::parse(&s.history_stack[s.history_index].0) {
                 s.url = url;
             }
         }
-        s.history_before = before;
-        s.history_after = after;
-        s.init_scripts
-            .retain(|script| !script.starts_with("if (typeof __ksSeedHistory ==="));
+        s.history_before = seed.before;
+        s.history_after = seed.after;
     });
-    Ok(Value::UNDEFINED)
+    Ok(())
 }
 
-fn ks_traverse_history(
+pub(crate) fn traverse_history(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let delta = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0) as i64;
-    let url = arg_string(vm, host, args, 1)?;
+    delta: i64,
+    url: &str,
+) -> Result<bool, JsError> {
     if delta == 0 {
-        return Ok(Value::FALSE);
+        return Ok(false);
     }
     let matches = with_state(|s| {
         let target = s.history_index as i64 + delta;
@@ -748,38 +718,13 @@ fn ks_traverse_history(
         }
         s.history_stack
             .get(target as usize)
-            .is_some_and(|(entry_url, _)| entry_url == &url)
+            .is_some_and(|(entry_url, _)| entry_url == url)
     });
     if !matches {
-        return Ok(Value::FALSE);
+        return Ok(false);
     }
     history_go_delta(vm, host, delta)?;
-    Ok(Value::TRUE)
-}
-
-fn ks_set_history_length(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let length = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0);
-    with_state_mut(|s| {
-        s.history_length_override = Some(length.max(0.0) as usize);
-    });
-    Ok(Value::UNDEFINED)
-}
-
-fn install_history_hook(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    global: ObjectId,
-    name: &str,
-    func: wind::vm::NativeFnPtr,
-) {
-    let atom = vm.intern(name);
-    let value = vm.register_native(atom, func);
-    install_data(vm, host, global, name, value, true, false, true);
+    Ok(true)
 }
 
 pub(super) fn install_history(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
@@ -812,14 +757,5 @@ pub(super) fn install_history(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         true,
         true,
         true,
-    );
-    install_history_hook(vm, host, global, "__ksSeedHistory", ks_seed_history);
-    install_history_hook(vm, host, global, "__ksTraverseHistory", ks_traverse_history);
-    install_history_hook(
-        vm,
-        host,
-        global,
-        "__ksSetHistoryLength",
-        ks_set_history_length,
     );
 }

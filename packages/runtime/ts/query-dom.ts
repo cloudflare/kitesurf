@@ -1007,15 +1007,8 @@ function pageBoxJsonReply(session: SessionHost, a: JsonRecord): JsonRecord {
 async function traverseHistoryReply(session: SessionHost, a: JsonRecord): Promise<JsonRecord> {
   const delta = Number(a.delta) || 0;
   const url = typeof a.url === "string" ? a.url : "";
-  const expression =
-    `(function () { return typeof __ksTraverseHistory === "function"` +
-    ` ? __ksTraverseHistory(${delta}, ${JSON.stringify(url)}) === true : false; })()`;
-  const resp = session.wasm.cdp("Runtime.evaluate", {
-    expression,
-    returnByValue: true,
-    awaitPromise: false,
-  });
-  const moved = asRecord(asRecord(resp?.result).result).value === true;
+  const out = session.ksCall("__ks.traverseHistory", { delta, url });
+  const moved = out?.moved === true;
   const href = readLocationHref(session);
   if (href) session.url = href;
   await session.flushHostEvents({ pumpAsync: false });
@@ -1294,11 +1287,7 @@ function queryDomRuntimeMethods(session: SessionHost, method: string, a: JsonRec
       return traverseHistoryReply(session, a);
     case "setHistoryLength": {
       const length = Math.max(0, Number(a.length) || 0);
-      session.wasm.cdp("Runtime.evaluate", {
-        expression: `if (typeof __ksSetHistoryLength === "function") __ksSetHistoryLength(${length});`,
-        returnByValue: true,
-        awaitPromise: false,
-      });
+      session.ksCall("__ks.setHistoryLength", { length });
       return { ok: true };
     }
     case "snapshotMemoryMeta":
