@@ -8,6 +8,8 @@ mod caret;
 mod focus;
 mod keyboard;
 mod mouse;
+#[cfg(test)]
+mod tests;
 
 pub(super) use keyboard::{cdp_input_dispatch_key_event, input_insert_text};
 pub(super) use mouse::cdp_input_dispatch_mouse_event;

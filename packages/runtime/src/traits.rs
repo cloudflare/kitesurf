@@ -69,6 +69,8 @@ pub struct WavePage {
     pub animation_time_s: f64,
     /// Last node set as the document hover target by CDP mouse moves.
     pub hover_node: Option<NodeId>,
+    /// UTF-16 selection inside a surrogate pair, which byte offsets cannot hold.
+    pub text_selection_raw: Option<(NodeId, usize, usize, usize, usize)>,
 }
 
 fn contains_iframe_tag(html: &str) -> bool {
@@ -105,6 +107,7 @@ impl WavePage {
             initial_iframes: rustc_hash::FxHashSet::default(),
             animation_time_s: 0.0,
             hover_node: None,
+            text_selection_raw: None,
         }
     }
 
@@ -118,6 +121,7 @@ impl WavePage {
         self.animation_time_s = 0.0;
         self.has_any_iframe = has_iframe_hint;
         self.initial_iframes.clear();
+        self.text_selection_raw = None;
         if has_iframe_hint {
             let root = self.doc.root();
             self.initial_iframes = self
