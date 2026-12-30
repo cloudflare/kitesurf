@@ -435,3 +435,77 @@ fn eval_reads_private_names_from_enclosing_classes() {
         ),
     ]);
 }
+
+#[test]
+fn eval_and_dynamic_scope_tdz_checks() {
+    check_bodies(&[
+        (
+            r#"function f(){ g(); let x=1; function g(){ return eval("x") } } try{ f() } catch(e){ return e.name }"#,
+            "ReferenceError",
+        ),
+        (
+            r#"with({}){ try{ eval("x") } catch(e){ return e.name } } let x=1"#,
+            "ReferenceError",
+        ),
+        (
+            r#"try{ eval("x = 1") } catch(e){ return e.name } let x=0"#,
+            "ReferenceError",
+        ),
+        (
+            r#"try{ eval("[x] = [1]") } catch(e){ return e.name } let x=0"#,
+            "ReferenceError",
+        ),
+        (
+            r#"try{ eval("for (x of [1]) {}") } catch(e){ return e.name } let x=0"#,
+            "ReferenceError",
+        ),
+        (
+            r#"with({}){ try{ [x] = [1] } catch(e){ return e.name } } let x=0"#,
+            "ReferenceError",
+        ),
+        (
+            r#"with({}){ try{ ({a: x} = {a: 1}) } catch(e){ return e.name } } let x=0"#,
+            "ReferenceError",
+        ),
+        (
+            r#"with({}){ try{ for (x of [1]) {} } catch(e){ return e.name } } let x=0"#,
+            "ReferenceError",
+        ),
+        (
+            r#"with({}){ try{ x += 1 } catch(e){ return e.name } } let x=0"#,
+            "ReferenceError",
+        ),
+        (
+            r#"with({}){ try{ x++ } catch(e){ return e.name } } let x=0"#,
+            "ReferenceError",
+        ),
+        (
+            r#"function f(a = eval("b"), b = 1){} try{ f() } catch(e){ return e.name }"#,
+            "ReferenceError",
+        ),
+        (
+            r#"function f(a = eval("a")){} try{ f() } catch(e){ return e.name }"#,
+            "ReferenceError",
+        ),
+        (
+            r#"switch(1){ case 1: try{ eval("x") } catch(e){ return e.name } break; case 2: let x=1; }"#,
+            "ReferenceError",
+        ),
+        (
+            r#"try{ for (let i = eval("j"), j = 0; i < 1; i++) {} } catch(e){ return e.name }"#,
+            "ReferenceError",
+        ),
+        (
+            r#"try{ for (let x of eval("x")) {} } catch(e){ return e.name }"#,
+            "ReferenceError",
+        ),
+        (
+            r#"try{ try{ throw {b:1} } catch({ a = eval("b"), b }){} } catch(e){ return e.name }"#,
+            "ReferenceError",
+        ),
+        (
+            r#"try{ class A extends eval("A") {} } catch(e){ return e.name }"#,
+            "ReferenceError",
+        ),
+    ]);
+}
