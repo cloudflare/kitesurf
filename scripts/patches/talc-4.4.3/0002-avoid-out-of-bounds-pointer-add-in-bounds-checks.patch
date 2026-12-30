@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Wed, 30 Dec 2026 12:50:05 +0000
+Subject: [PATCH] avoid out-of-bounds pointer add in bounds checks
+
+In get_sufficient_chunk and grow_in_place, talc computed
+aligned_ptr.add(required_size) and ptr.add(new_size) before checking
+whether the result stayed within the heap chunk, which is undefined
+behavior when the offset steps past the end of the backing allocation.
+Running talc's fuzz program under Miri on i686 caught this immediately.
+
+Compute the bounds check in integer arithmetic before forming in-bounds
+pointers, so every previously defined comparison gives the same result
+and sizes near the end of the address space are handled as not fitting.
+---
+ src/talc.rs | 31 ++++++++++++++++++++-----------
+ 1 file changed, 20 insertions(+), 11 deletions(-)
+
+diff --git a/src/talc.rs b/src/talc.rs
+index ebebbef..9404176 100644
+--- a/src/talc.rs
++++ b/src/talc.rs
+@@ -426,12 +426,12 @@ impl<O: OomHandler> Talc<O> {
+
+                     if size >= required_chunk_size {
+                         let base = gap_node_to_base(node_ptr);
+-                        let acme = base.add(size);
+-                        // calculate the lowest aligned pointer above the tag-offset free chunk pointer
+-                        let aligned_ptr = align_up_by(base, align_mask);
++                        let align_offset = (base as usize).wrapping_neg() & align_mask;
+
+                         // if the remaining size is sufficient, remove the chunk from the books and return
+-                        if aligned_ptr.add(required_size) <= acme {
++                        if size - required_size >= align_offset {
++                            let acme = base.add(size);
++                            let aligned_ptr = align_up_by(base, align_mask);
+                             self.deregister_gap(base, bin);
+                             return Some((base, acme, aligned_ptr));
+                         }
+@@ -563,9 +563,15 @@ impl<O: OomHandler> Talc<O> {
+         self.scan_for_errors();
+
+         let old_post_alloc_ptr = align_up(ptr.as_ptr().add(old_layout.size()));
+-        let new_post_alloc_ptr = align_up(ptr.as_ptr().add(new_size));
++        let new_post_alloc_addr = match (ptr.as_ptr() as usize)
++            .checked_add(new_size)
++            .and_then(|end| end.checked_add(ALIGN - 1))
++        {
++            Some(end) => end & !(ALIGN - 1),
++            None => return Err(()),
++        };
+
+-        if old_post_alloc_ptr == new_post_alloc_ptr {
++        if old_post_alloc_ptr as usize == new_post_alloc_addr {
+             // this handles a rare short-circuit, but more helpfully
+             // also guarantees that we'll never need to add padding to
+             // reach minimum chunk size with new_tag_ptr later as
+@@ -580,8 +586,10 @@ impl<O: OomHandler> Talc<O> {
+         let (tag_ptr, tag) = tag_from_alloc_ptr(ptr.as_ptr(), old_layout.size());
+
+         // tag_ptr may be greater where extra free space needed to be reserved
+-        if new_post_alloc_ptr <= tag_ptr {
+-            if new_post_alloc_ptr < tag_ptr {
++        if new_post_alloc_addr <= tag_ptr as usize {
++            if new_post_alloc_addr < tag_ptr as usize {
++                let new_post_alloc_ptr =
++                    ptr.as_ptr().add(new_post_alloc_addr - ptr.as_ptr() as usize);
+                 new_post_alloc_ptr.cast::<*mut u8>().write(tag_ptr);
+             }
+
+@@ -591,8 +599,6 @@ impl<O: OomHandler> Talc<O> {
+             return Ok(ptr);
+         }
+
+-        let new_tag_ptr = new_post_alloc_ptr;
+-
+         let base = tag.chunk_base();
+         let acme = tag_ptr.add(TAG_SIZE);
+
+@@ -605,7 +611,10 @@ impl<O: OomHandler> Talc<O> {
+             let above_size = gap_base_to_size(acme).read();
+             let above_tag_ptr = tag_ptr.add(above_size);
+
+-            if new_tag_ptr <= above_tag_ptr {
++            if new_post_alloc_addr <= above_tag_ptr as usize {
++                let new_post_alloc_ptr =
++                    ptr.as_ptr().add(new_post_alloc_addr - ptr.as_ptr() as usize);
++                let new_tag_ptr = new_post_alloc_ptr;
+                 self.deregister_gap(acme, bin_of_size(above_size));
+
+                 // finally, determine if the remainder of the free block is big enough

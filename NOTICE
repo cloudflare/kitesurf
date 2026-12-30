@@ -191,6 +191,12 @@ Arm optimized-routines double-precision pow
     licenses/MIT-Arm-optimized-routines.txt and the Apache 2.0 text is in
     LICENSE.
 
+Talc fuzz harness adaptation
+  - packages/core/tests/talc_fuzz.rs adapts the randomized allocator action
+    harness from https://github.com/SFBdragon/talc at commit a7a0516ca
+    (`fuzz/fuzz_targets/fuzz_talc.rs`). Copyright (c) 2023 Shaun Beautement.
+    MIT License, see licenses/MIT-talc-4.4.3.txt.
+
 Patched Rust crates (scripts/patches/)
   - The patch series modifies upstream crates from crates.io, including
     blitz, stylo, parley, fontique, taffy, selectors, usvg, vello_cpu,

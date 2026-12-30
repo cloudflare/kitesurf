@@ -196,7 +196,8 @@ One-line orientation (see each series' patches for the full why):
   lookup table, so the thousands of tiles blitz-paint draws for a
   repeating gradient do not each allocate their own.
 - **talc** — a search for a free block looks at 16 blocks that do not fit and
-  then takes one from a larger bin, instead of walking the whole list.
+  then takes one from a larger bin, instead of walking the whole list. Bounds are
+  compared as sizes before a pointer is formed, so none points past the memory.
 - **html5ever** — safe `wasm32 +simd128` data-state scanner, cursor-based
   whole-tag/entity fast path in `states::Data`, zero-copy `FastTreeSink` hooks,
   and deferred formatting-element attribute cloning, speeding up full DOM

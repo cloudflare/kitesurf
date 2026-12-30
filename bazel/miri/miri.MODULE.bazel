@@ -12,6 +12,14 @@ miri_patched_crate(
     version = "0.12.0",
 )
 
+miri_patched_crate(
+    name = "miri_talc",
+    crate = "talc",
+    patches_marker = "//scripts:patches/README.md",
+    sha256 = "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
+    version = "4.4.3",
+)
+
 miri_wind_vendor = use_repo_rule("//bazel/miri:repo.bzl", "miri_wind_vendor")
 miri_wind_vendor(
     name = "miri_wind_vendor",

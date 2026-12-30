@@ -20,6 +20,7 @@ exports_files(
     ],
     visibility = ["//packages/wind/bench:__pkg__"],
 )
+exports_files(["tests/talc_fuzz.rs"], visibility = ["//packages/wind/miri:__pkg__"])
 
 cargo_toml_env_vars(
     name = "cargo_env",
@@ -156,6 +157,14 @@ rust_test(
 )
 
 rust_test(
+    name = "talc_fuzz_test",
+    srcs = ["tests/talc_fuzz.rs"],
+    edition = "2021",
+    exec_properties = RUST,
+    deps = ["@crates//:talc"],
+)
+
+rust_test(
     name = "taffy_test",
     crate = "@crates__taffy-0.16.1//:taffy",
     # rust_test does not inherit the library's features. taffy_tree adds the TaffyTree that the
@@ -200,6 +209,7 @@ test_suite(
         ":svg_cache_test",
         ":taffy_cache_test",
         ":taffy_test",
+        ":talc_fuzz_test",
         ":vello_common_test",
         ":vello_cpu_fallback_test",
     ],
@@ -243,5 +253,6 @@ rust_lint_tests(
         "kitesurf_core_memprof",
         "svg_cache_test",
         "taffy_cache_test",
+        "talc_fuzz_test",
     ],
 )
