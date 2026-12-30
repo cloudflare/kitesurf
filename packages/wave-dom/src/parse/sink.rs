@@ -120,6 +120,13 @@ impl Deref for SinkDocShared<'_> {
     }
 }
 
+/// One tree change a streaming parse reports between two feeds, in source order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParseEvent {
+    Element(NodeId),
+    StyleClosed(NodeId),
+}
+
 /// `html5ever` and `xml5ever` tree sink writing directly into a [`Document`]. One concrete type
 /// serves document and fragment parses so the parser is monomorphized once.
 pub struct WaveTreeSink {
@@ -127,6 +134,7 @@ pub struct WaveTreeSink {
     root_override: Option<NodeId>,
     declarative_templates: RefCell<Vec<NodeId>>,
     has_templates: Cell<bool>,
+    events: RefCell<Vec<ParseEvent>>,
 }
 
 impl WaveTreeSink {
@@ -137,6 +145,7 @@ impl WaveTreeSink {
             root_override: None,
             declarative_templates: RefCell::new(Vec::new()),
             has_templates: Cell::new(false),
+            events: RefCell::new(Vec::new()),
         }
     }
 
@@ -155,6 +164,7 @@ impl WaveTreeSink {
             root_override: Some(root),
             declarative_templates: RefCell::new(Vec::new()),
             has_templates: Cell::new(false),
+            events: RefCell::new(Vec::new()),
         };
         (sink, restore)
     }
@@ -172,6 +182,25 @@ impl WaveTreeSink {
         let mut slot = self.doc.borrow_mut();
         let doc = slot.as_mut().expect("parse document is live");
         f(&mut **doc)
+    }
+
+    /// Store the live document between feeds of a stream that owns it outside the sink.
+    pub(super) fn put_document(&self, doc: Document) {
+        *self.doc.borrow_mut() = Some(Box::new(doc));
+    }
+
+    /// Take the live document back between feeds.
+    pub(super) fn take_document(&self) -> Document {
+        let doc = self
+            .doc
+            .borrow_mut()
+            .take()
+            .expect("parse document is live");
+        *doc
+    }
+
+    pub(super) fn take_events(&self) -> Vec<ParseEvent> {
+        std::mem::take(&mut *self.events.borrow_mut())
     }
 }
 pub(super) struct ParsedAttrName {
@@ -348,6 +377,7 @@ impl TreeSink for WaveTreeSink {
             let contents = doc.create_node(NodeKind::Document);
             doc.set_template_contents(id, Some(contents));
         }
+        self.events.borrow_mut().push(ParseEvent::Element(id));
         WaveHandle {
             id,
             ns: name.ns,
@@ -422,6 +452,7 @@ impl TreeSink for WaveTreeSink {
         };
         let tag = doc.html_tag(node.id);
         let is_option = tag == Some(&local_name!("option"));
+        let is_style = tag == Some(&local_name!("style"));
         let is_template = !doc.is_xml() && tag == Some(&local_name!("template"));
         if is_template {
             if self.root_override.is_none()
@@ -448,6 +479,11 @@ impl TreeSink for WaveTreeSink {
             }
         }
         finish_style(doc, node.id);
+        if is_style {
+            self.events
+                .borrow_mut()
+                .push(ParseEvent::StyleClosed(node.id));
+        }
         doc.finish_control_parse(node.id);
         if is_option {
             on_option_closed(doc, node.id);
@@ -601,6 +637,7 @@ impl FastTreeSink for WaveTreeSink {
             }
             id
         };
+        self.events.borrow_mut().push(ParseEvent::Element(id));
         WaveHandle {
             id,
             ns: ns!(html),

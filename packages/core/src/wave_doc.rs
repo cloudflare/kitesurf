@@ -54,6 +54,16 @@ use crate::resources::net::{
 
 const DEFAULT_BASE_URL: &str = "https://kitesurf.local/";
 const MAX_IMAGE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(test)]
+thread_local! {
+    static FETCH_LOG: std::cell::RefCell<Vec<(String, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_fetch(url: &str, kind: &'static str) {
+    FETCH_LOG.with(|log| log.borrow_mut().push((url.to_owned(), kind)));
+}
 const MAX_IMAGE_DECODE_BYTES: u64 = MAX_IMAGE_RGBA_BYTES * 2;
 const DEFAULT_DECODE_MAX_DIM: u32 = 600;
 /// Margin beyond each viewport edge (in CSS pixels) within which `loading="lazy"` images load.
@@ -273,12 +283,14 @@ fn resolve_document_url(base_url: &str) -> Url {
         .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("static URL must parse"))
 }
 
-/// A document parse fed in pieces of UTF-8, so that the source never has to be in wasm memory
-/// whole. It becomes a [`WaveDoc`] when the last piece has been fed.
+/// A document parse fed in UTF-8 pieces whose live [`WaveDoc`] requests resources as they arrive.
 pub struct DocumentStream {
+    doc: WaveDoc,
     stream: wave_dom::parse::ParseStream,
-    dark: bool,
+    spare: Option<Document>,
     default_style: Option<String>,
+    open_styles: Vec<NodeId>,
+    pending: Vec<NodeId>,
 }
 
 impl DocumentStream {
@@ -290,22 +302,33 @@ impl DocumentStream {
         width: u32,
         height: u32,
         dark: bool,
+        fonts: FontRegistry,
+        net_provider: Arc<KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        dims_only_images: bool,
     ) -> Self {
         let viewport = Viewport {
             width: width.max(1) as f32,
             height: height.max(1) as f32,
             hidpi_scale: 1.0,
         };
-        let stream = wave_dom::parse::ParseStream::new(
+        let mut stream = wave_dom::parse::ParseStream::new(
             resolve_document_url(base_url),
             viewport,
             scripting,
             xml,
         );
+        let dom = stream.take_document();
+        let mut doc =
+            WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
+        doc.dom.set_color_scheme(dark);
         Self {
+            doc,
             stream,
-            dark,
+            spare: None,
             default_style: None,
+            open_styles: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -316,26 +339,93 @@ impl DocumentStream {
 
     /// Feed the next bytes of the source, which may end inside a character.
     pub fn feed(&mut self, bytes: &[u8]) {
+        let mut spare = self.spare.take().unwrap_or_else(Document::new);
+        std::mem::swap(&mut self.doc.dom, &mut spare);
+        self.stream.put_document(spare);
         self.stream.feed(bytes);
+        let live = self.stream.take_document();
+        self.spare = Some(std::mem::replace(&mut self.doc.dom, live));
+        let events = self.stream.take_events();
+        self.apply_events(events);
+        self.retry_pending();
     }
 
-    /// Finish the parse, set the viewport, and enqueue initial subresources.
-    pub fn finish(
-        self,
-        fonts: FontRegistry,
-        net_provider: Arc<KitesurfNetProvider>,
-        pending_redraw: Arc<AtomicBool>,
-        dims_only_images: bool,
-    ) -> WaveDoc {
-        let mut dom = self.stream.finish();
-        dom.apply_initial_default_style(self.default_style.as_deref());
-        let mut doc =
-            WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
-        doc.dom.set_color_scheme(self.dark);
-        doc.scan_initial_resources();
-        doc.handle_messages();
-        doc
+    /// Resolve styles and lay out what the parse has built so far, keeping an open style inert.
+    pub fn layout_partial(&mut self, now: f64) {
+        self.retry_pending();
+        let held = self.doc.dom.hold_pending_styles(&self.open_styles);
+        self.doc.resolve_layout(now);
+        self.doc.dom.restore_pending_styles(held);
     }
+
+    /// Finish the parse and request whatever resources the last feed added.
+    pub fn finish(mut self) -> WaveDoc {
+        let mut spare = self.spare.take().unwrap_or_else(Document::new);
+        std::mem::swap(&mut self.doc.dom, &mut spare);
+        self.stream.put_document(spare);
+        let live = self.stream.finish();
+        self.doc.dom = live;
+        self.retry_pending();
+        self.doc.dom.refresh_base_url();
+        self.doc
+            .dom
+            .apply_initial_default_style(self.default_style.as_deref());
+        self.doc.queue_font_faces_from_document();
+        self.doc.last_font_face_style_epoch = self.doc.dom.style_text_epoch();
+        self.doc.handle_messages();
+        self.doc
+    }
+
+    fn apply_events(&mut self, events: Vec<wave_dom::parse::ParseEvent>) {
+        for event in events {
+            match event {
+                wave_dom::parse::ParseEvent::Element(id) => {
+                    if is_html_style(&self.doc.dom, id) {
+                        self.open_styles.push(id);
+                    }
+                    if self.doc.dom.is_in_document(id) {
+                        self.doc.scan_parsed_element(id);
+                    } else if is_parse_candidate(&self.doc.dom, id) {
+                        self.pending.push(id);
+                    }
+                }
+                wave_dom::parse::ParseEvent::StyleClosed(id) => {
+                    self.open_styles.retain(|&style| style != id);
+                    self.doc.queue_owner_font_faces(id);
+                }
+            }
+        }
+    }
+
+    fn retry_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        for id in pending {
+            if self.doc.dom.links(id).is_none() {
+                continue;
+            }
+            if self.doc.dom.is_in_document(id) {
+                self.doc.scan_parsed_element(id);
+            } else {
+                self.pending.push(id);
+            }
+        }
+    }
+}
+
+fn is_html_style(dom: &Document, node: NodeId) -> bool {
+    dom.html_tag(node).is_some_and(|tag| &**tag == "style")
+}
+
+fn is_parse_candidate(dom: &Document, node: NodeId) -> bool {
+    let Some(tag) = dom.html_tag(node) else {
+        return dom
+            .element(node)
+            .is_some_and(|el| el.ns().is_svg() && &**dom.tag_name(el) == "image");
+    };
+    matches!(&**tag, "link" | "img" | "base" | "meta" | "source")
 }
 
 /// Engine container bridging the wave crates to the recording paint scene.
@@ -3234,8 +3324,51 @@ impl WaveDoc {
             font_family,
             font_descriptors,
         });
+        #[cfg(test)]
+        record_fetch(&url, kind);
         if let Some(provider) = self.net_provider.as_ref() {
             provider.fetch(0, request, handler);
+        }
+    }
+
+    /// Request the resources of one element that a streaming parse just added.
+    fn scan_parsed_element(&mut self, node: NodeId) {
+        if !self.dom.is_in_document(node) {
+            return;
+        }
+        let Some(el) = self.dom.element(node) else {
+            return;
+        };
+        let html = el.ns().is_html();
+        let svg = el.ns().is_svg();
+        let name = self.dom.tag_name(el).clone();
+        if html {
+            match &*name {
+                "base" => self.dom.refresh_base_url(),
+                "meta" => self.dom.note_inserted_meta(node),
+                "link" => self.scan_link_node(node),
+                "img" => self.scan_img_node(node),
+                "source" => self.reload_picture_for_source(node),
+                _ => {}
+            }
+        } else if svg && &*name == "image" {
+            let Some(root) = inline_svg_root(&self.dom, node) else {
+                return;
+            };
+            if !is_inline_svg_root(&self.dom, root) {
+                return;
+            }
+            let href = self
+                .dom
+                .attr(node, &local_name!("href"))
+                .or_else(|| {
+                    self.dom
+                        .attr_ns(node, NamespaceId::XLink, &local_name!("href"))
+                })
+                .map(str::to_string);
+            if let Some(href) = href {
+                self.request_svg_image_url(root, &href);
+            }
         }
     }
 
@@ -3741,6 +3874,28 @@ impl WaveDoc {
             }
         }
         drop(guard);
+        self.add_font_faces(faces);
+    }
+
+    fn queue_owner_font_faces(&mut self, owner: NodeId) {
+        let text = self.dom.text_content(owner);
+        let declares = text
+            .as_bytes()
+            .windows(10)
+            .any(|bytes| bytes.eq_ignore_ascii_case(b"@font-face"));
+        if !declares {
+            return;
+        }
+        let mut faces = Vec::new();
+        self.dom.for_each_owner_font_face(owner, |descriptors| {
+            if let Some(face) = pending_font_face_from_descriptors(descriptors) {
+                faces.push(face);
+            }
+        });
+        self.add_font_faces(faces);
+    }
+
+    fn add_font_faces(&mut self, faces: Vec<PendingFontFace>) {
         let mut has_new = false;
         for face in faces {
             let key = face.key();
@@ -5240,6 +5395,130 @@ mod tests {
         assert!(log.has(node(5, 2)));
         assert!(log.has(node(5, 3)));
         assert!(!log.has(node(5, 4)));
+    }
+
+    fn stream_variant(
+        html: &str,
+        sizes: &[usize],
+        partial: bool,
+    ) -> (String, Vec<String>, Vec<Option<[i64; 4]>>) {
+        FETCH_LOG.with(|log| log.borrow_mut().clear());
+        let mut stream = DocumentStream::open(
+            "https://stream.test/",
+            true,
+            false,
+            800,
+            600,
+            false,
+            FontRegistry::new(),
+            Arc::new(KitesurfNetProvider::new()),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let bytes = html.as_bytes();
+        let mut at = 0;
+        let mut index = 0;
+        while at < bytes.len() {
+            let wanted = sizes
+                .get(index % sizes.len())
+                .copied()
+                .unwrap_or(bytes.len());
+            let end = (at + wanted.max(1)).min(bytes.len());
+            stream.feed(&bytes[at..end]);
+            at = end;
+            index += 1;
+            if partial && at < bytes.len() {
+                stream.layout_partial(0.0);
+            }
+        }
+        let mut doc = stream.finish();
+        let dom = doc.dom.inner_html(doc.dom.root());
+        let requests = FETCH_LOG.with(|log| {
+            log.borrow_mut()
+                .drain(..)
+                .map(|(url, kind)| format!("{kind} {url}"))
+                .collect()
+        });
+        doc.resolve_layout(0.0);
+        let mut rects = Vec::new();
+        for (id, links) in doc.dom.iter_nodes() {
+            if links.kind != NodeKind::Element {
+                continue;
+            }
+            let rect = doc.layout.bounding_client_rect(id).map(|rect| {
+                let round = |value: f32| (value * 1000.0).round() as i64;
+                [
+                    round(rect.x),
+                    round(rect.y),
+                    round(rect.width),
+                    round(rect.height),
+                ]
+            });
+            rects.push(rect);
+        }
+        (dom, requests, rects)
+    }
+
+    const STREAM_PAGE: &str = concat!(
+        "<!doctype html><html><head><link rel=stylesheet href=/a.css>",
+        "<style>p{color:rgb(1,2,3)} @font-face{font-family:F;src:url(/f.woff2)}</style>",
+        "</head><body><p id=p>caf\u{e9} \u{4e2d}\u{6587} \u{1f600}</p>",
+        "<img src=/a.png><svg viewBox='0 0 10 10'><image href=/b.png/></svg>",
+        "<table>foster<tr><td>cell</td></tr></table>",
+        "<p><b>bold <i>italic</p> tail</p></body></html>"
+    );
+
+    #[test]
+    fn streaming_chunks_match_one_shot_dom_resources_and_rects() {
+        let one = stream_variant(STREAM_PAGE, &[STREAM_PAGE.len()], false);
+        let bytes = stream_variant(STREAM_PAGE, &[1], false);
+        let random = stream_variant(STREAM_PAGE, &[1, 2, 5, 3, 11, 7, 4, 13, 2, 9], false);
+        assert_eq!(bytes.0, one.0, "1-byte DOM");
+        assert_eq!(random.0, one.0, "random DOM");
+        assert_eq!(bytes.1, one.1, "1-byte resources");
+        assert_eq!(random.1, one.1, "random resources");
+        assert_eq!(bytes.2, one.2, "1-byte rects");
+        assert_eq!(random.2, one.2, "random rects");
+        let partial = stream_variant(STREAM_PAGE, &[3, 7, 2, 11, 5], true);
+        assert_eq!(partial.0, one.0, "partial DOM");
+        assert_eq!(partial.1, one.1, "partial resources");
+        assert_eq!(partial.2, one.2, "partial rects");
+    }
+
+    #[test]
+    fn an_open_style_waits_for_its_end_tag_during_partial_layout() {
+        let mut stream = DocumentStream::open(
+            "https://stream.test/",
+            false,
+            false,
+            800,
+            600,
+            false,
+            FontRegistry::new(),
+            Arc::new(KitesurfNetProvider::new()),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        stream.feed(b"<!doctype html><html><head><style>@font-face{font-family:F;src:url(/f.woff2)}p{color:rgb(1,2,3)}");
+        stream.layout_partial(0.0);
+        assert!(
+            stream.doc.declared_font_faces.is_empty(),
+            "an open style must not parse"
+        );
+        stream.feed(b"</style></head><body><p id=p>x</p></body></html>");
+        assert_eq!(stream.doc.declared_font_faces.len(), 1);
+        let mut doc = stream.finish();
+        doc.resolve_layout(0.0);
+        let paragraph = doc.dom.get_element_by_id("p").expect("paragraph");
+        let color = *doc
+            .dom
+            .computed_style(paragraph)
+            .expect("style")
+            .get_color();
+        assert_eq!(
+            color,
+            style::color::AbsoluteColor::srgb_legacy(1, 2, 3, 1.0)
+        );
     }
 
     #[test]

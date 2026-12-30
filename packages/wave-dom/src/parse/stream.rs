@@ -17,7 +17,7 @@ use html5ever::{ParseOpts, TokenizerResult};
 use crate::{Document, InlineStyleCache, NodeId, Viewport};
 
 use super::entry::{finish_parsed, html_parse_opts, parse_document_base, xml_parse_opts};
-use super::sink::{WaveHandle, WaveTreeSink};
+use super::sink::{ParseEvent, WaveHandle, WaveTreeSink};
 use super::tokenizer::{SharedSink, SharedTokenizer, shared_tokenizer};
 
 pub(super) struct HtmlParser {
@@ -176,6 +176,29 @@ impl StreamParser {
         }
     }
 
+    fn sink(&mut self) -> &WaveTreeSink {
+        match self {
+            StreamParser::Html(parser) => parser
+                .tokenizer
+                .sink
+                .tree_sink()
+                .expect("document parser has a tree sink"),
+            StreamParser::Xml(parser) => &parser.tokenizer.sink.sink,
+        }
+    }
+
+    fn put_document(&mut self, doc: Document) {
+        self.sink().put_document(doc);
+    }
+
+    fn take_document(&mut self) -> Document {
+        self.sink().take_document()
+    }
+
+    fn take_events(&mut self) -> Vec<ParseEvent> {
+        self.sink().take_events()
+    }
+
     /// Feed a chunk and stop at the first `</script>` end tag it completes.
     fn process_paused(&mut self, text: StrTendril) -> Option<NodeId> {
         match self {
@@ -234,6 +257,21 @@ impl ParseStream {
     /// work finish does (styles, template shadows, dirty controls) are not applied yet.
     pub fn with_document<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
         self.parser.with_document(f)
+    }
+
+    /// Take the live document out of the parser while the caller owns it between feeds.
+    pub fn take_document(&mut self) -> Document {
+        self.parser.take_document()
+    }
+
+    /// Give the live document back to the parser for the next feed.
+    pub fn put_document(&mut self, doc: Document) {
+        self.parser.put_document(doc);
+    }
+
+    /// Take the element and closed-style events of the feeds since the last call.
+    pub fn take_events(&mut self) -> Vec<ParseEvent> {
+        self.parser.take_events()
     }
 
     /// Feed bytes and pause at the first `</script>` end tag the chunk completes, returning its
@@ -351,6 +389,55 @@ fn open_parser(is_xml: bool, doc: Document, scripting: bool) -> StreamParser {
             sink,
             html_parse_opts(scripting),
         )))
+    }
+}
+
+impl Document {
+    /// Remove the pending sheet entries of `open` while a resolve runs, so a `<style>` still
+    /// receiving text is not applied before its end tag. Returns them to restore afterwards.
+    pub fn hold_pending_styles(&mut self, open: &[NodeId]) -> Vec<NodeId> {
+        let Some(rare) = self.rare_doc.as_mut() else {
+            return Vec::new();
+        };
+        let pending = &mut rare.pending_style_elements;
+        let mut held = Vec::new();
+        let mut index = 0;
+        while index < pending.len() {
+            if open.contains(&pending[index]) {
+                held.push(pending.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        held
+    }
+
+    /// Put back the entries that [`Document::hold_pending_styles`] took out.
+    pub fn restore_pending_styles(&mut self, held: Vec<NodeId>) {
+        if !held.is_empty() {
+            self.rare_doc_mut().pending_style_elements.extend(held);
+        }
+    }
+
+    /// Call `f` with the `@font-face` descriptors of the sheets owned by `owner`.
+    pub fn for_each_owner_font_face(
+        &self,
+        owner: NodeId,
+        mut f: impl FnMut(&style::font_face::Descriptors),
+    ) {
+        let guard = self.shared_lock.read();
+        for entry in &self.author_stylesheets {
+            if entry.owner != Some(owner) || entry.disabled {
+                continue;
+            }
+            let contents = entry.sheet.contents.read_with(&guard);
+            for rule in contents.rules(&guard) {
+                if let style::stylesheets::CssRule::FontFace(rule) = rule {
+                    let rule = rule.read_with(&guard);
+                    f(&rule.descriptors);
+                }
+            }
+        }
     }
 }
 

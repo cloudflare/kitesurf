@@ -17,7 +17,7 @@ pub use entry::{
     parse_html_owned_deferred, parse_html_parts_deferred, parse_with_options, parse_xml,
 };
 pub(crate) use selectedcontent::{subtree_contains_selectedcontent, sync_selectedcontent};
-pub use sink::{DocRestore, WaveHandle, WaveTreeSink};
+pub use sink::{DocRestore, ParseEvent, WaveHandle, WaveTreeSink};
 pub use stream::ParseStream;
 pub use tokenizer::{CoreTokenHandler, SharedSink, SharedTokenizer, shared_tokenizer};
 
