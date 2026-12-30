@@ -986,6 +986,8 @@ pub struct DomParse {
     stream: Option<crate::wave_doc::DocumentStream>,
     resolved_base: String,
     scripting: bool,
+    net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
+    pending_redraw: Arc<AtomicBool>,
 }
 
 // wasm-bindgen requires this marker for exported receivers. The stream owns its document and
@@ -1010,6 +1012,9 @@ impl DomParse {
             .filter(|&h| h > 0)
             .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
         let resolved_base = DomHandle::resolve_base_url(base_url);
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
         let stream = crate::wave_doc::DocumentStream::open(
             &resolved_base,
             scripting,
@@ -1017,11 +1022,17 @@ impl DomParse {
             vw,
             vh,
             emulated_color_scheme(),
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            renderer_mode(),
         );
         DomParse {
             stream: Some(stream),
             resolved_base,
             scripting,
+            net_provider,
+            pending_redraw,
         }
     }
 
@@ -1042,25 +1053,25 @@ impl DomParse {
         stream.feed(bytes);
     }
 
+    /// Resolve styles and lay out what the parse has built so far.
+    #[wasm_bindgen(js_name = "layoutPartial")]
+    pub fn layout_partial(&mut self) {
+        let Some(stream) = self.stream.as_mut() else {
+            panic!("[DomParse] layoutPartial called after finish");
+        };
+        stream.layout_partial(0.0);
+    }
+
     /// Finish the parse and return the document handle. The parse is consumed.
     pub fn finish(&mut self) -> DomHandle {
         let Some(stream) = self.stream.take() else {
             panic!("[DomParse] finish called twice");
         };
-        let fonts = crate::resources::fonts::clone_wave_font_registry();
-        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
-        let pending_redraw = Arc::new(AtomicBool::new(false));
-        let doc = stream.finish(
-            fonts,
-            net_provider.clone(),
-            pending_redraw.clone(),
-            renderer_mode(),
-        );
         DomHandle::finish_build_doc(
-            doc,
+            stream.finish(),
             self.resolved_base.clone(),
-            net_provider,
-            pending_redraw,
+            self.net_provider.clone(),
+            self.pending_redraw.clone(),
             self.scripting,
         )
     }
