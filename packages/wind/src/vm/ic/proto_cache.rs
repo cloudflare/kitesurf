@@ -25,7 +25,7 @@ use super::index_cache::{INDEX_CHAINS, Indices};
 
 #[path = "proto_additions.rs"]
 mod additions;
-pub(crate) use additions::inherited_allows_addition;
+pub(crate) use additions::{ensure_clean_add_proto, inherited_allows_addition};
 const INDEX_BITS: u32 = 12;
 /// The prototype, shape and addition sets share one hash and this many entries each.
 pub(super) const SET_BITS: u32 = 11;
