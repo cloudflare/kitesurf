@@ -1,0 +1,53 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library")
+load("//bazel:checks.bzl", "node_test")
+load(":defs.bzl", "page_shards")
+
+genrule(
+    name = "commit",
+    outs = ["commit.txt"],
+    cmd = "git rev-parse HEAD > $@",
+    local = 1,
+    tags = ["manual"],
+)
+
+js_library(
+    name = "capture",
+    srcs = glob(["lib/*.mjs"]) + ["capture.mjs"],
+)
+
+js_binary(
+    name = "shard",
+    data = [
+        ":capture",
+        "//packages/engine-server:pkg",
+    ],
+    entry_point = "shard.mjs",
+)
+
+js_binary(
+    name = "compare",
+    data = [":capture"],
+    entry_point = "compare.mjs",
+)
+
+node_test(
+    name = "compare_test",
+    args = ["compare.test.mjs"],
+    data = [
+        "compare.test.mjs",
+        "compare.mjs",
+        ":capture",
+    ],
+)
+
+# Recordings are other people's pages, so they stay out of git: link the recorder's output here.
+page_shards(
+    name = "pages",
+    archives = glob(["archives/*.page.gz"], allow_empty = True),
+)
+
+page_shards(
+    name = "smoke_pages",
+    archives = ["archives/smoke.page.gz"],
+    gate = "smoke_gate",
+)

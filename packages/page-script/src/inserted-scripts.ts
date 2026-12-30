@@ -347,6 +347,11 @@ function fetchGatedModuleBody(
   moduleFetchNonces.set(url, attributes.nonce);
   const inline = takeInlineModuleSource(url);
   if (inline !== undefined) return Promise.resolve({ source: inline, moduleType: "javascript" });
+  const prefetched = attributes.parser ? parserModulePrefetch.get(url) : undefined;
+  if (prefetched) {
+    parserModulePrefetch.delete(url);
+    return prefetched;
+  }
   let pending = moduleBodyInflight.get(key);
   if (!pending) {
     pending = fetchGatedModuleBodyOnce(url, attributes, expectedModuleType)
@@ -389,6 +394,18 @@ async function fetchBlobModuleBody(
 }
 
 const moduleBodyInflight = new Map<string, Promise<GatedModuleBody>>();
+const parserModulePrefetch = new Map<string, Promise<GatedModuleBody>>();
+
+export function prefetchParserModuleSource(url: string, referrer?: string): Promise<void> {
+  const pending = fetchGatedModuleBody(url, referrer, undefined);
+  parserModulePrefetch.set(url, pending);
+  return pending.then(
+    () => undefined,
+    () => {
+      parserModulePrefetch.delete(url);
+    },
+  );
+}
 
 async function fetchGatedModuleBodyOnce(
   url: string,
@@ -401,7 +418,7 @@ async function fetchGatedModuleBodyOnce(
   // source cannot slip past the gate, but reporting it again would duplicate the violation.
   if (!attributes.parser) reportOnly(pre);
   if (!pre.allowed) {
-    reportBlocked(pre);
+    if (!attributes.parser) reportBlocked(pre);
     throw new Error(pre.message ?? "module blocked by policy");
   }
   const redirects = attributes.parser ? parserRedirectGate(meta) : insertedRedirectGate(meta);
