@@ -59,11 +59,13 @@ pub(crate) fn enter_prop_get_fast(
     let kind = ((g1[1] >> 16) & 0xFF) as u32;
     let aux = slot_aux as u32;
     if kind != ObjectKind::Ordinary as u32 && kind != ObjectKind::DomNode as u32 {
-        if !can_have_accessor(aux) && kind != ObjectKind::Proxy as u32 {
+        if kind == ObjectKind::Proxy as u32 {
+            return enter_proxy_get(vm, obj, g1[0] as u32, ic_index, dest, resume_pc);
+        }
+        if !can_have_accessor(aux) {
             return AccessorEnter::MISS;
         }
-        let meta = u32::from(dest) | (u32::from(ic_index) << 16) | (kind << 24);
-        return enter_prop_get_unusual(vm, obj, slot_aux, g1[0] as u32, meta, resume_pc);
+        return enter_prop_other(vm, ic_index, slot_aux, id, obj, None, dest, resume_pc);
     }
     let word0 = g0[0];
     let shape = word0 as u32;
@@ -151,12 +153,22 @@ pub(crate) fn enter_prop_set_fast(
     let kind = ((g1[1] >> 16) & 0xFF) as u32;
     let aux = slot_aux as u32;
     if kind != ObjectKind::Ordinary as u32 && kind != ObjectKind::DomNode as u32 {
-        if !can_have_accessor(aux) && kind != ObjectKind::Proxy as u32 {
+        if kind == ObjectKind::Proxy as u32 {
+            return enter_proxy_set(vm, target_val, g1[0] as u32, ic_index, value, resume_pc);
+        }
+        if !can_have_accessor(aux) {
             return AccessorEnter::MISS;
         }
-        let payload_meta =
-            u64::from(g1[0] as u32) | (u64::from(ic_index) << 32) | (u64::from(kind) << 40);
-        return enter_prop_set_unusual(vm, target_val, value, slot_aux, payload_meta, resume_pc);
+        return enter_prop_other(
+            vm,
+            ic_index,
+            slot_aux,
+            id,
+            target_val,
+            Some(value),
+            NO_RESULT,
+            resume_pc,
+        );
     }
     if !can_have_accessor(aux) {
         return AccessorEnter::MISS;
@@ -229,25 +241,6 @@ pub(crate) fn enter_prop_set_fast(
         resume_pc,
         true,
     )
-}
-/// Dispatches non-ordinary, non-proxy receivers to `enter_prop_other` when the IC can hit.
-/// Callers already checked that `slot_aux` can hold an accessor before reaching this helper.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn enter_prop_non_ordinary(
-    vm: &mut Vm,
-    ic_index: u8,
-    slot_aux: u64,
-    obj: Value,
-    argument: Option<Value>,
-    dest: u16,
-    resume_pc: u32,
-) -> AccessorEnter {
-    let Some(id) = obj.as_object() else {
-        return AccessorEnter::MISS;
-    };
-    enter_prop_other(vm, ic_index, slot_aux, id, obj, argument, dest, resume_pc)
 }
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -836,22 +829,17 @@ fn enter_target_known(
         }
     }
 }
-/// Enters a proxy `get` trap directly, or delegates other non-ordinary receivers off line.
-/// Keeping `kind == Proxy` out of `enter_prop_get_fast` avoids a `br_table` on ordinary paths.
+/// Enters a proxy `get` trap directly from `enter_prop_get_fast` in six register arguments.
+/// Keeps trap lookup and frame setup out of line without re-testing the receiver kind.
 #[inline(never)]
-fn enter_prop_get_unusual(
+fn enter_proxy_get(
     vm: &mut Vm,
     proxy: Value,
-    slot_aux: u64,
     payload: u32,
-    meta: u32,
+    ic_index: u8,
+    dest: u16,
     resume_pc: u32,
 ) -> AccessorEnter {
-    let dest = meta as u16;
-    let ic_index = (meta >> 16) as u8;
-    if (meta >> 24) != ObjectKind::Proxy as u32 {
-        return enter_prop_non_ordinary(vm, ic_index, slot_aux, proxy, None, dest, resume_pc);
-    }
     let atom = crate::vm::dispatch_cold::active_ic(vm, ic_index).atom;
     if is_private_atom(atom) {
         return AccessorEnter::MISS;
@@ -905,30 +893,17 @@ fn enter_prop_get_unusual(
     }
     AccessorEnter::resume(PackedResume::some(Resume::at_code(vm, &frame, target.code)))
 }
-/// Enters a proxy `set` trap directly, or delegates other non-ordinary receivers off line.
-/// Keeping `kind == Proxy` out of `enter_prop_set_fast` avoids a `br_table` on ordinary paths.
+/// Enters a proxy `set` trap directly from `enter_prop_set_fast` in six register arguments.
+/// Keeps trap lookup and frame setup out of line without re-testing the receiver kind.
 #[inline(never)]
-fn enter_prop_set_unusual(
+fn enter_proxy_set(
     vm: &mut Vm,
     proxy: Value,
+    payload: u32,
+    ic_index: u8,
     value: Value,
-    slot_aux: u64,
-    payload_meta: u64,
     resume_pc: u32,
 ) -> AccessorEnter {
-    let ic_index = (payload_meta >> 32) as u8;
-    if (payload_meta >> 40) != ObjectKind::Proxy as u64 {
-        return enter_prop_non_ordinary(
-            vm,
-            ic_index,
-            slot_aux,
-            proxy,
-            Some(value),
-            NO_RESULT,
-            resume_pc,
-        );
-    }
-    let payload = payload_meta as u32;
     let atom = crate::vm::dispatch_cold::active_ic(vm, ic_index).atom;
     if is_private_atom(atom) {
         return AccessorEnter::MISS;
