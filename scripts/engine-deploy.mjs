@@ -36,6 +36,19 @@ function wranglerFrom(dir) {
   };
 }
 
+// True when the bundled dist carries packages/runtime's page runtime modules.
+function hasRuntimeBundle(dir) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (hasRuntimeBundle(full)) return true;
+    } else if (entry.name.endsWith("runtime_worker.glue.js") || entry.name === "runtime.wasm") {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Runfiles nest links into bazel-out, also to directories. Follow every one and write plain,
 // writable files, so wrangler's state and any later chmod stay out of Bazel's outputs.
 function copyTree(source, target) {
@@ -67,7 +80,14 @@ export async function stageDeploy(engineDir, out) {
   const flat = { ...rawConfig, main: "index.js", no_bundle: true, find_additional_modules: true };
   delete flat.$schema;
   delete flat.env;
+  if (flat.vars?.KITESURF_RUNTIME)
+    throw new Error("KITESURF_RUNTIME is a local-only switch and cannot be deployed");
   flat.assets = { ...rawConfig.assets, directory: "../assets" };
+  if (hasRuntimeBundle(worker))
+    throw new Error(
+      "this engine dist includes the local-only page runtime; deploy a build without " +
+        "--//packages/engine:bundle_runtime",
+    );
   // A --config=devtools build ships the frontend; point the inspector routes at it unless the
   // config names one. A `--var KITESURF_INSPECTOR_BASE_URL:<url>` argument still wins.
   const inspector = join(assets, "inspector");
@@ -97,6 +117,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const preview = process.argv[2] === "--preview";
     const command = preview ? ["versions", "upload"] : ["deploy"];
     const rest = process.argv.slice(preview ? 3 : 2);
+    if (rest.some((arg) => arg === "KITESURF_RUNTIME" || arg.startsWith("KITESURF_RUNTIME:")))
+      throw new Error("KITESURF_RUNTIME is a local-only switch and cannot be deployed");
     const args = [staged.wrangler, ...command, "--config", "wrangler.json", ...rest];
     // `bazel run` sets BUILD_ID, which wrangler's CI detection reads as Jenkins. Wrangler would
     // then refuse to prompt, for example to pick one of several accounts.

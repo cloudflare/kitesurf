@@ -246,10 +246,14 @@ js_run_binary(
 genrule(
     name = "dist_wasm",
     srcs = [":runtime_wasm"],
-    outs = ["dist/runtime.wasm"],
+    outs = ["dist/runtime.wasm", "dist/runtime.wasm.d.ts"],
     cmd = """
         mkdir -p $(@D)/dist
         cp $(location :runtime_wasm) $(location dist/runtime.wasm)
+        cat > $(location dist/runtime.wasm.d.ts) <<'EOF'
+declare const wasmModule: WebAssembly.Module;
+export default wasmModule;
+EOF
     """,
     visibility = ["//visibility:public"],
 )

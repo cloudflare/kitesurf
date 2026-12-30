@@ -31,6 +31,9 @@
     // run on V8 instead of Wind. It needs the engine's `experimental` flag, which the Docker image
     // and the Miniflare launcher add; `pnpm run dev` does not, and Cloudflare rejects the flag.
     "KITESURF_NATIVE_EVAL": "",
+    // "wind" runs the local packages/runtime page isolate instead of the V8 page script. It is
+    // off by default, needs a --//packages/engine:bundle_runtime build, and deploy refuses it.
+    "KITESURF_RUNTIME": "",
     "KITESURF_DISABLE_PARTIAL_RASTER": "",
     "KITESURF_PAGE_CPU_MS_CAP": "",
     "KITESURF_PAGE_WALL_MS_CAP": "",
@@ -70,6 +73,7 @@
         "KITESURF_VERSION": "dev",
         "KITESURF_RESOURCE_DRAIN_QUIET_TURNS": "5",
         "KITESURF_NATIVE_EVAL": "",
+        "KITESURF_RUNTIME": "",
         "KITESURF_DISABLE_PARTIAL_RASTER": "",
         "KITESURF_PAGE_CPU_MS_CAP": "",
         "KITESURF_PAGE_WALL_MS_CAP": "",

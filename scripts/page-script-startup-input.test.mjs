@@ -81,6 +81,10 @@ const engine = execute(
       dropStashedPageModules: () => {},
       stashPageModules: () => "test-modules-id",
     }),
+    "./runtime-assets.ts": dependency({
+      RUNTIME_PAGE_SCRIPT_SOURCE: null,
+      RUNTIME_WASM_MODULE: null,
+    }),
     "./outbound.ts": dependency({
       assetCacheRetainedBytes: () => cachedFonts.size,
       getCachedAssetByteLength: (path) => cachedFonts.get(path)?.byteLength,
