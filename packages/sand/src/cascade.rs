@@ -260,6 +260,17 @@ impl DocumentStyles {
         std::mem::take(&mut self.font_metrics_used)
     }
 
+    /// Clears the stored styles of a node that left the document.
+    pub fn release_node(&mut self, node_idx: usize) {
+        if let Some(slot) = self.node_styles.get_mut(node_idx) {
+            *slot = StyleId::INITIAL;
+        }
+        self.pseudo_styles
+            .retain(|&(owner, _), _| owner as usize != node_idx);
+        self.lazy_pseudos
+            .retain(|&(owner, _), _| owner as usize != node_idx);
+    }
+
     /// True when a restyle was interrupted by a panic. The styles are then incomplete and must
     /// not be painted; the next restyle rebuilds the whole document.
     pub fn is_interrupted(&self) -> bool {

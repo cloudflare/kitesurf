@@ -10,6 +10,7 @@ use std::sync::Arc;
 use sand::at_rules::counter_style::CounterStyle;
 use sand::at_rules::font_face::FontFace;
 use sand::cascade::at_rule_index::AtRuleValue;
+use sand::cssom::animation::KeyframesRule;
 use sand::dom::MediaEnv;
 use sand::limits::StyleLimits;
 use sand::syntax::{parse_stylesheet, Rule};
@@ -97,6 +98,33 @@ impl SandSheets {
         tree: NodeId,
     ) -> Option<CounterStyle> {
         self.counter_style_in(doc, name, tree).cloned()
+    }
+
+    pub fn keyframes_rule(
+        &self,
+        doc: &Document,
+        name: &str,
+        scope: NodeId,
+    ) -> Option<&KeyframesRule> {
+        let mut tree = scope_tree(doc, scope);
+        loop {
+            let mut found = None;
+            for rule in self.index.keyframes() {
+                if self.sheet_tree_node(doc, rule.sheet_slot) != Some(tree) {
+                    continue;
+                }
+                if let AtRuleValue::Keyframes(keyframes) = rule.value {
+                    if keyframes.name == name {
+                        found = Some(keyframes);
+                    }
+                }
+            }
+            if let Some(rule) = found {
+                return Some(rule);
+            }
+            let host = doc.shadow_root_data(tree)?.host;
+            tree = doc.containing_shadow_root_id(host).unwrap_or(doc.root());
+        }
     }
 
     /// Collect every `@font-face` rule in effect in the document tree, in cascade order.

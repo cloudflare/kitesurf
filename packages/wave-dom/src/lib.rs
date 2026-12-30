@@ -47,6 +47,7 @@ pub mod sand_inline;
 pub mod sand_media;
 pub mod sand_query;
 pub mod sand_sheets;
+pub mod sand_driver;
 mod selector_features;
 mod selectors;
 pub mod serialize;

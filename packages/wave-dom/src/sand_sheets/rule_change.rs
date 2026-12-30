@@ -20,7 +20,7 @@ use sand::syntax::{parse_stylesheet, Rule as SyntaxRule};
 use crate::linked_rules::SheetSource;
 use crate::NodeId;
 
-use super::{SandSheets, SheetKey};
+use super::{SandSheets, SheetKey, SheetSpec};
 
 const MAX_JUDGED_DEPTH: usize = 64;
 
@@ -265,11 +265,17 @@ impl SandSheets {
         change: &RuleChange,
         animated: impl Fn(&str) -> bool,
     ) -> bool {
-        if self.full_restyle {
-            return false;
-        }
+        !self.full_restyle
+            && self.rules_are_local(change.added.iter().chain(&change.removed), &animated)
+    }
+
+    fn rules_are_local<'r>(
+        &self,
+        rules: impl Iterator<Item = &'r CssRule>,
+        animated: &impl Fn(&str) -> bool,
+    ) -> bool {
         let mut keyframes = Vec::new();
-        for rule in change.added.iter().chain(&change.removed) {
+        for rule in rules {
             if let CssRule::At {
                 kind: AtRuleKind::Keyframes,
                 prelude,
@@ -283,6 +289,36 @@ impl SandSheets {
             }
         }
         keyframes.is_empty() || !keyframes.iter().any(|name| animated(name))
+    }
+
+    /// Adds a new sheet; reports the selectors to restyle when its rules are local.
+    pub(crate) fn add_local_sheet(
+        &mut self,
+        spec: SheetSpec<'_>,
+        env: &dyn MediaEnv,
+        animated: impl Fn(&str) -> bool,
+    ) -> (SheetKey, AppliedRuleChange) {
+        let css = spec.css.clone();
+        let parsed = parsed_rules(&css, &self.limits);
+        let rules: Vec<CssRule> = parsed
+            .as_ref()
+            .map_or_else(Vec::new, |list| rule_iter(list).cloned().collect());
+        let had_full = self.full_restyle;
+        let is_local = !had_full && self.rules_are_local(rules.iter(), &animated);
+        let page_wide = rules.iter().any(has_page_wide_rules);
+        let changed = parsed.is_some() && !rules.is_empty();
+        let changed_selectors = report_changed_rules(&rules, &[], &self.limits);
+        let key = self.add_sheet(spec, env);
+        if is_local && !page_wide {
+            self.full_restyle = false;
+        }
+        let outcome = AppliedRuleChange {
+            is_local,
+            page_wide,
+            changed,
+            changed_selectors,
+        };
+        (key, outcome)
     }
 
     pub(crate) fn apply_rule_change(

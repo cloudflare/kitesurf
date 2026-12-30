@@ -92,7 +92,7 @@ fn counter_style_lookup_matches_stylo_across_trees() {
     let mut doc = Document::from_html(html);
     let sh = shadow_of(&mut doc);
     let shadow_css = "@counter-style one { system: cyclic; symbols: s } @counter-style inner { system: cyclic; symbols: t }";
-    doc.add_shadow_stylesheet(sh, shadow_css);
+    doc.set_inner_html(sh, &format!("<style>{shadow_css}</style>"));
     doc.resolve_styles();
     let (mut sheets, _) = sheets_of(&doc);
     let spec = SheetSpec {
