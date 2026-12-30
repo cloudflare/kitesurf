@@ -8,9 +8,10 @@ use wave_layout::child_index::branchless_partition_point;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 use wave_layout::FragmentId;
 use crate::box_styles::BoxStyles;
+use super::stylo::FACT_HAS_OUTLINE;
 use super::{
-    compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_HAS_OUTLINE,
-    FACT_REACHES_OUT, PLAN_STYLE_CACHE_ENTRIES,
+    compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_REACHES_OUT,
+    PLAN_STYLE_CACHE_ENTRIES,
 };
 
 const INDEX_CHILD_THRESHOLD: usize = 4;

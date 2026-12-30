@@ -591,6 +591,65 @@ fn a_first_letter_rule_elsewhere_keeps_other_lists_in_place() {
     page.assert_same_as_fresh("an insert in a child block");
 }
 
+/// A far away first-letter rule lets a list stay in place, and a refusal beside it comes before
+/// the list lays out a block, so the pass that follows does that work only once.
+#[test]
+fn a_refusal_does_not_lay_out_a_list_first() {
+    let css = ".drop::first-letter{font-size:20px}";
+    let body = "<div id='list'><p class='row'>one</p><p class='row'>two</p></div>\
+                <div class='drop'></div>";
+    let mut page = Page::new(css, body);
+    let rows = page.select(".row");
+    page.doc.remove_node(rows[0]);
+    page.edit(rows[1], Edit::Set, "changed");
+    let list = page.only("#list");
+    let new = page.create("p", "row", "three");
+    assert!(page.doc.append_child(list, new));
+    let drop = page.only(".drop");
+    let new = page.create("p", "row", "four");
+    assert!(page.doc.append_child(drop, new));
+    let (builds, laid_out) = page.work_of_layout();
+    LAID_OUT.with(|count| count.set(0));
+    let _fresh = page.fresh_layout();
+    let fresh_laid_out = LAID_OUT.with(std::cell::Cell::get);
+    assert_eq!(builds, 1, "the refusal needs a pass");
+    assert_eq!(
+        laid_out, fresh_laid_out,
+        "no block is laid out before the refusal"
+    );
+    page.assert_same_as_fresh("a refusal beside a list");
+}
+
+/// A rule on the block whose children change always needs a pass.
+#[test]
+fn a_change_in_a_first_letter_block_matches_a_fresh_page() {
+    let css = ".drop::first-letter{font-size:20px}";
+    let body = "<div class='drop'><p class='row'>one</p><p class='row'>two</p></div>";
+    let mut page = Page::new(css, body);
+    let rows = page.select(".row");
+    page.doc.remove_node(rows[0]);
+    let new = page.create("p", "row", "three");
+    assert!(page.doc.insert_before(rows[1], new));
+    let (builds, _) = page.work_of_layout();
+    assert_eq!(builds, 1, "a change in the first-letter block needs a pass");
+    page.assert_same_as_fresh("a change in a first-letter block");
+}
+
+/// Without pseudo rules the same changes stay in place.
+#[test]
+fn a_change_without_pseudo_rules_stays_in_place() {
+    let body = "<div id='list'><p class='row'>one</p><p class='row'>two</p></div>";
+    let mut page = Page::new("", body);
+    let rows = page.select(".row");
+    page.doc.remove_node(rows[0]);
+    let list = page.only("#list");
+    let new = page.create("p", "row", "three");
+    assert!(page.doc.append_child(list, new));
+    let (builds, _) = page.work_of_layout();
+    assert_eq!(builds, 0, "a plain list stays in place");
+    page.assert_same_as_fresh("a plain list");
+}
+
 /// The containers that a log mostly has around it ask for more than its height, and each of them in
 /// another way.
 #[test]

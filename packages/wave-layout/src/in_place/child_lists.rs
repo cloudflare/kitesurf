@@ -250,12 +250,12 @@ impl LayoutEngine {
         edits: &mut Edits<'_>,
     ) -> bool {
         let doc = edits.doc;
-        let has_far_rules = [PseudoElement::FirstLetter, PseudoElement::FirstLine]
-            .iter()
-            .any(|pseudo| doc.may_have_pseudo_rules(pseudo));
-        if self.is_full_of_dropped() {
+        // First-line styles come from a pass, so a page with one cannot lay out in place.
+        if doc.may_have_pseudo_rules(&PseudoElement::FirstLine) || self.is_full_of_dropped() {
             return false;
         }
+        let has_far_rules = doc.may_have_pseudo_rules(&PseudoElement::FirstLetter);
+        let mut changes = Vec::with_capacity(edits.changes.len());
         for change in std::mem::take(&mut edits.changes) {
             let is_done = matches!(
                 change.place,
@@ -268,6 +268,15 @@ impl LayoutEngine {
             if has_far_rules && has_pseudo_around(doc, change.parent) {
                 return false;
             }
+            changes.push(change);
+        }
+        // Refuse any list that cannot stay in place before the first one lays out a block.
+        for &change in &changes {
+            if self.refuses_before_boxes(doc, edits, change) {
+                return false;
+            }
+        }
+        for change in changes {
             if self.lay_out_gap(text, edits, change).is_none() {
                 return false;
             }
@@ -275,27 +284,22 @@ impl LayoutEngine {
         true
     }
 
-    /// Whether a new box or one in it has a `::first-line` style. Only a pass collects those.
-    fn new_has_first_line(&self, doc: &Document, boxes: &[BoxId]) -> bool {
-        if !doc.may_have_pseudo_rules(&PseudoElement::FirstLine) {
-            return false;
-        }
-        let mut stack = boxes.to_vec();
-        while let Some(id) = stack.pop() {
-            let has_style = self
-                .boxes
-                .get(id)
-                .and_then(|node| node.node_id)
-                .is_some_and(|node| {
-                    doc.probe_pseudo_style(node, PseudoElement::FirstLine)
-                        .is_some()
-                });
-            if has_style {
-                return true;
-            }
-            stack.extend(self.boxes.children(id));
-        }
-        false
+    /// Whether a change is refused without building its boxes. The checks on the new boxes run
+    /// in `lay_out_gap`, after every list here has passed.
+    fn refuses_before_boxes(&self, doc: &Document, edits: &Edits<'_>, change: ChildChange) -> bool {
+        let Some((block, _)) = self.block_of(doc, change.parent) else {
+            return true;
+        };
+        let Some(gap) = edits.gap_at(change.place, |node| self.child_block(block, node)) else {
+            return true;
+        };
+        let is_inline_dom = self
+            .boxes
+            .get(block)
+            .is_some_and(|node| node.is_inline_dom_direct());
+        is_inline_dom
+            || !self.is_every_question_known(block)
+            || self.boxes_in_gap(block, gap).is_none()
     }
 
     /// Dropped boxes and fragments keep their memory until a pass, so there must not be more of
@@ -337,9 +341,6 @@ impl LayoutEngine {
         let goes_on_in = own_list.zip(number);
         let fonts = Some(&text.fonts);
         let new = build_children(&mut self.boxes, doc, fonts, block, &gap.nodes, goes_on_in)?;
-        if self.new_has_first_line(doc, &new.boxes) {
-            return None;
-        }
         for node in &gap.nodes {
             edits.rebuilt.remove(node);
         }
