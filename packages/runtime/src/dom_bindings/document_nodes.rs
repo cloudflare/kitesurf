@@ -1071,11 +1071,13 @@ fn execute_inline_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             s.current_script = Some(node);
             s.pending_scripts.retain(|queued| *queued != node);
         });
-        let result = vm.eval_source_named(host, &code, Some("<inline>"));
-        with_state_mut(|s| s.current_script = None);
-        if let Err(err) = result {
-            with_state_mut(|s| s.errors.push(format!("<inline>: {err:?}")));
+        if crate::script_gate::inline_script_allowed(node, &code) {
+            let result = vm.eval_source_named(host, &code, Some("<inline>"));
+            if let Err(err) = result {
+                with_state_mut(|s| s.errors.push(format!("<inline>: {err:?}")));
+            }
         }
+        with_state_mut(|s| s.current_script = None);
     }
     let _ = crate::web_apis::drain_timers_and_microtasks(vm, host, 256, false, 0.0);
 }

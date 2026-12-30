@@ -76,6 +76,7 @@ export interface WasmExports {
 
 export interface WasmRuntime {
   resetWasmHostBridge(): void;
+  setDocumentGate(gate: unknown): void;
   init(width: number, height: number): boolean;
   preload(url: string, status: number, contentType: string, body: Uint8Array | string): void;
   loadPage(url: string, html: string, runScripts: boolean, paint: boolean): LoadPageResult;

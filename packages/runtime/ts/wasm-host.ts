@@ -13,6 +13,7 @@ import {
   textEncoder,
 } from "./constants.ts";
 import { errorMessage } from "./http.ts";
+import { decideDocumentGate, type DocumentGatePolicy } from "./script-gate.ts";
 import { matchBakedWasmByBytes } from "./wasm-registry.ts";
 import type {
   AllocStats,
@@ -55,6 +56,9 @@ interface HostRequest {
   tagId?: number;
   payload?: unknown[];
   traceStack?: boolean;
+  kind?: string;
+  body?: string;
+  nonce?: string | null;
 }
 
 interface CbResult {
@@ -106,6 +110,27 @@ const wasmExceptionCtor = (): WasmExceptionCtor =>
 
 const readSymbolProp = (target: object, key: symbol): unknown => Reflect.get(target, key);
 
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+function readDocumentGate(value: unknown): DocumentGatePolicy | null {
+  if (!value || typeof value !== "object") return null;
+  const gate = value as Record<string, unknown>;
+  const policies = gate.policies;
+  if (!policies || typeof policies !== "object") return null;
+  const lists = policies as Record<string, unknown>;
+  if (!isStringArray(lists.enforced) || !isStringArray(lists.reportOnly)) return null;
+  if (typeof gate.documentUrl !== "string" || typeof gate.sandboxScripts !== "boolean")
+    return null;
+  if (typeof gate.scriptExecutionDisabled !== "boolean") return null;
+  return {
+    documentUrl: gate.documentUrl,
+    policies: { enforced: lists.enforced, reportOnly: lists.reportOnly },
+    sandboxScripts: gate.sandboxScripts,
+    scriptExecutionDisabled: gate.scriptExecutionDisabled,
+  };
+}
+
 const isAllZeroWords = (words: Uint32Array): boolean => {
   for (let i = 0; i < words.length; i++) {
     if (words[i] !== 0) return false;
@@ -131,7 +156,9 @@ export function createWasm(): WasmRuntime {
   const hostU32 = new Uint32Array(hostF64.buffer);
 
   let lastNumFallback: JsonRecord | null = null;
+  let documentGate: DocumentGatePolicy | null = null;
   const resetWasmHostBridge = (): void => {
+    documentGate = null;
     wasmHandles.clear();
     wasmObjToId = new WeakMap<object, number>();
     wasmNextId = 1;
@@ -511,6 +538,18 @@ export function createWasm(): WasmRuntime {
     }
   };
 
+  const runScriptGateOp = (req: HostRequest): JsonRecord | undefined => {
+    if (req.op !== "script_gate") return undefined;
+    const reply = decideDocumentGate(
+      documentGate,
+      typeof req.kind === "string" ? req.kind : "",
+      typeof req.body === "string" ? req.body : "",
+      typeof req.nonce === "string" ? req.nonce : null,
+    );
+    if (reply.allowed) return { ok: true, allowed: true };
+    return { ok: true, allowed: false, message: reply.message ?? "Refused to execute script." };
+  };
+
   const dispatchHostOp = (req: HostRequest, binPtr: number, binLen: number): JsonRecord => {
     const reply =
       runModuleOp(req, binPtr, binLen) ??
@@ -519,7 +558,8 @@ export function createWasm(): WasmRuntime {
       runMemoryOp(req, binPtr, binLen) ??
       runTableOp(req) ??
       runGlobalOp(req) ??
-      runExceptionOp(req);
+      runExceptionOp(req) ??
+      runScriptGateOp(req);
     if (reply !== undefined) return reply;
     return { ok: false, errKind: "TypeError", message: "unknown wasm op: " + String(req.op) };
   };
@@ -689,6 +729,9 @@ export function createWasm(): WasmRuntime {
   };
   return {
     resetWasmHostBridge,
+    setDocumentGate(gate: unknown): void {
+      documentGate = readDocumentGate(gate);
+    },
     init(width: number, height: number): boolean {
         return ex.rt_init(width, height) === 0;
     },

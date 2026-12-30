@@ -101,7 +101,7 @@ fn hand_over<'a, R>(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn invoke_host_raw(req: &str, bin: &mut [u8]) -> Option<String> {
+pub(crate) fn invoke_host_raw(req: &str, bin: &mut [u8]) -> Option<String> {
     let mut out_pair = [0u32; 2];
     let ok = unsafe {
         rt_wasm_host_call(
@@ -128,14 +128,15 @@ fn invoke_host_raw(req: &str, bin: &mut [u8]) -> Option<String> {
 
 #[cfg(all(not(target_arch = "wasm32"), test))]
 thread_local! {
-    static TEST_HOST_RAW: RefCell<Option<Rc<dyn Fn(&str, &mut [u8]) -> Option<String>>>> =
+    pub(crate) static TEST_HOST_RAW:
+        RefCell<Option<Rc<dyn Fn(&str, &mut [u8]) -> Option<String>>>> =
         const { RefCell::new(None) };
     static TEST_HOST_NUM: RefCell<Option<Rc<dyn Fn(u32, u32, [f64; 4]) -> (u32, f64)>>> =
         const { RefCell::new(None) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn invoke_host_raw(req: &str, bin: &mut [u8]) -> Option<String> {
+pub(crate) fn invoke_host_raw(req: &str, bin: &mut [u8]) -> Option<String> {
     #[cfg(test)]
     {
         let hook = TEST_HOST_RAW.with(|cell| cell.borrow().clone());

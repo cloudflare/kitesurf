@@ -11,6 +11,7 @@ use wind::value::Value;
 use wind::vm::{Vm, is_callable};
 
 use crate::events::TargetKey;
+use crate::script_gate::compile_event_handler;
 use crate::state::{WaveWindState, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
@@ -26,15 +27,6 @@ use super::event_dispatch::{
 use super::range::{range_live_insert_node, range_live_pre_remove, range_live_remove_node};
 use super::node_iterator::node_iterator_pre_remove;
 use super::dom_exception::throw_dom_exception;
-
-pub(super) fn compile_event_handler(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    body: &str,
-) -> Option<Value> {
-    let source = format!("(function(event){{{body}}})");
-    vm.eval_source(&source, host).ok()
-}
 
 macro_rules! body_window_handler_pair {
     ($get:ident, $set:ident, $event:literal, $attr:literal) => {

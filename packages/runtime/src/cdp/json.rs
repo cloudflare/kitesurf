@@ -5,7 +5,7 @@
 //! Minimal JSON codec and CDP response envelope helpers for `cdp`.
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Number(f64),
@@ -15,7 +15,7 @@ pub(super) enum Json {
 }
 
 impl Json {
-    pub(super) fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(entries) => entries
                 .iter()
@@ -25,7 +25,7 @@ impl Json {
         }
     }
 
-    pub(super) fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(value) => Some(value),
             _ => None,
@@ -52,7 +52,7 @@ impl Json {
         }
     }
 
-    pub(super) fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(value) => Some(*value),
             _ => None,
@@ -107,7 +107,7 @@ pub(super) fn json_obj(pairs: Vec<(&str, Json)>) -> Json {
     )
 }
 
-pub(super) fn json_quote(input: &str) -> String {
+pub(crate) fn json_quote(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
     out.push('"');
     for ch in input.chars() {
@@ -366,7 +366,7 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-pub(super) fn parse_json(input: &str) -> Result<Json, String> {
+pub(crate) fn parse_json(input: &str) -> Result<Json, String> {
     let mut parser = JsonParser::new(input);
     let value = parser.parse_value()?;
     parser.skip_ws();

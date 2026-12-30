@@ -25,13 +25,19 @@ use super::platform::PERF_CLOCK_STEP_MS;
 // ---------------------------------------------------------------------------
 
 pub(super) fn timer_schedule(
-    _vm: &mut Vm,
+    vm: &mut Vm,
     delay: f64,
     interval: Option<f64>,
     callback: Value,
     args: Vec<Value>,
     is_raf: bool,
 ) -> Value {
+    if let Some(sid) = callback.as_string() {
+        let source = vm.heap.string_lossy(sid).unwrap_or_default();
+        if !crate::script_gate::allowed(crate::script_gate::TIMER, &source, None) {
+            return Value::from_u32(0);
+        }
+    }
     if is_raf {
         tick_animations();
     }
@@ -400,7 +406,11 @@ pub fn drain_timers_and_microtasks(
             vm.call_value(entry.callback, this_val, &call_args, host)
         } else if let Some(sid) = entry.callback.as_string() {
             let source = vm.heap.string_lossy(sid).unwrap_or_default();
-            vm.eval_source(&source, host)
+            if crate::script_gate::allowed(crate::script_gate::TIMER, &source, None) {
+                vm.eval_source(&source, host)
+            } else {
+                Ok(Value::UNDEFINED)
+            }
         } else {
             Ok(Value::UNDEFINED)
         };

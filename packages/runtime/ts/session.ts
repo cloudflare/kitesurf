@@ -747,6 +747,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
   }
 
   private configureNavigateOptions(o: JsonRecord): void {
+    this.wasm.setDocumentGate(o.documentGate);
     this.scriptExecutionDisabled =
       o.scriptExecutionDisabled === true || this.scriptExecutionDisabled;
     this.cookies = typeof o.cookies === "string" ? o.cookies : this.cookies;

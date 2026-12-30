@@ -442,8 +442,7 @@ fn install_compiled_window_handler(
     atom: Atom,
     body: &str,
 ) {
-    let source = format!("(function(event){{{body}}})");
-    if let Ok(func) = vm.eval_source(&source, host) {
+    if let Some(func) = crate::script_gate::compile_event_handler(vm, host, body) {
         with_state_mut(|s| s.events.set_inline_handler(TargetKey::Window, atom, func));
     }
 }

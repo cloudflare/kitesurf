@@ -386,6 +386,9 @@ pub(crate) fn dynamic_function_ctor(
             vm.root_temp(value);
         }
         let (raw_source, body_open) = build_function_source(vm, host, args, kind)?;
+        if let Some(message) = host.dynamic_code_refusal("function", &raw_source) {
+            return Err(err(ErrorKind::EvalError, &message));
+        }
         vm.collect_if_due(host, raw_source.len());
         // Omit the name from the wrapper so the body never sees an inner `anonymous` binding.
         // `anonymous_source` and `inferred_name` supply `toString` and `name` lazily instead.
