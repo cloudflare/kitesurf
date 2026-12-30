@@ -6579,6 +6579,40 @@ fn root_element_display_adjustments() {
 }
 
 #[test]
+fn inline_box_with_other_writing_mode_becomes_inline_block() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let html = element(
+        &mut dom,
+        root,
+        "html",
+        &[("style", "writing-mode:vertical-rl")],
+    );
+    let body = element(
+        &mut dom,
+        html,
+        "body",
+        &[("style", "display:inline;writing-mode:horizontal-tb")],
+    );
+    let same = element(
+        &mut dom,
+        body,
+        "span",
+        &[("style", "writing-mode:horizontal-tb")],
+    );
+    let other = element(
+        &mut dom,
+        body,
+        "span",
+        &[("style", "writing-mode:vertical-lr")],
+    );
+    let styles = resolve(&dom, "", &[]);
+    assert_eq!(computed(&styles, body).display, DisplayMode::InlineBlock);
+    assert_eq!(computed(&styles, same).display, DisplayMode::Inline);
+    assert_eq!(computed(&styles, other).display, DisplayMode::InlineBlock);
+}
+
+#[test]
 fn contents_becomes_none_on_replaced_and_form_elements() {
     let mut dom = TestDom::new();
     let root = dom.root();

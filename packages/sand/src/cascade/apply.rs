@@ -369,22 +369,30 @@ fn is_font_unit(unit: &str, units: &mut FontUnits) {
 }
 
 /// Finds the font-relative units a declaration value uses.
-fn scan_font_units(text: &str, limits: &StyleLimits) -> FontUnits {
+fn scan_font_units(prop: PropertyId, text: &str, limits: &StyleLimits) -> FontUnits {
     let mut units = FontUnits::default();
-    if !crate::cascade::contains_font_relative_unit(text) {
+    if prop != PropertyId::FontSizeAdjust && !crate::cascade::contains_font_relative_unit(text) {
         return units;
     }
     with_tokens(text, limits, |tokens| {
         for token in tokens {
-            if let TokenKind::Dimension {
-                unit_start,
-                unit_end,
-                ..
-            } = token.kind
-            {
-                if let Some(unit) = text.get(unit_start as usize..unit_end as usize) {
-                    is_font_unit(unit, &mut units);
+            match token.kind {
+                TokenKind::Dimension {
+                    unit_start,
+                    unit_end,
+                    ..
+                } => {
+                    if let Some(unit) = text.get(unit_start as usize..unit_end as usize) {
+                        is_font_unit(unit, &mut units);
+                    }
                 }
+                TokenKind::Ident if prop == PropertyId::FontSizeAdjust => {
+                    let ident = crate::syntax::unescape_css(token.span.slice(text));
+                    if crate::ascii::eq_ci(&ident, "from-font") {
+                        units.element = true;
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -921,6 +929,11 @@ impl<'s> ApplyState<'s> {
             self.box_style.writing_mode = self.parent_facts.writing_mode();
             self.box_style.text_orientation = self.parent_facts.text_orientation();
         }
+        if self.box_style.display == DisplayMode::Inline
+            && self.box_style.writing_mode != self.parent_facts.writing_mode()
+        {
+            self.box_style.display = DisplayMode::InlineBlock;
+        }
         self.adjust_webkit_box(pool);
         if self.box_style.paint.0 != 0 || touched {
             let (border_none, outline_width) = {
@@ -1075,7 +1088,11 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
     if page_look {
         state.box_style.flags |= FLAG_PAGE_LOOK;
     }
-    if env.font_relative {
+    let needs_font_metrics = env.font_relative
+        || winners
+            .iter()
+            .any(|entry| entry.property == PropertyId::FontSizeAdjust);
+    if needs_font_metrics {
         state = state.with_metrics(MetricsCtx {
             fonts: env.fonts,
             used,
@@ -2199,8 +2216,8 @@ fn decide_main_raw<'a>(
         return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
     let mut env = env;
-    let line_ratio = if env.font_relative {
-        let units = scan_font_units(trimmed, limits);
+    let line_ratio = if env.font_relative || physical == PropertyId::FontSizeAdjust {
+        let units = scan_font_units(physical, trimmed, limits);
         state.fill_metrics(&mut env, pool, units, false)
     } else {
         1.2
@@ -2258,8 +2275,8 @@ fn decide_early_entry<'a>(
         return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
     let mut env = env;
-    let line_ratio = if env.font_relative {
-        let units = scan_font_units(trimmed, limits);
+    let line_ratio = if env.font_relative || physical == PropertyId::FontSizeAdjust {
+        let units = scan_font_units(physical, trimmed, limits);
         let parent_font = physical == PropertyId::FontSize;
         state.fill_metrics(&mut env, pool, units, parent_font)
     } else {
@@ -3390,7 +3407,7 @@ fn apply_custom_pass<'a>(
                 .reg
                 .is_some_and(|reg| reg.syntax.needs_length_context())
             {
-                units.merge(scan_font_units(choice.raw, limits));
+                units.merge(scan_font_units(PropertyId::Custom, choice.raw, limits));
             }
         }
         line_ratio = state.fill_metrics(&mut env, pool, units, false);
