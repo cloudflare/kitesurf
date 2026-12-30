@@ -18,6 +18,7 @@ use super::property::write_own_slot;
 
 mod accessors;
 mod index_cache;
+mod mega;
 mod proto_cache;
 #[cfg(test)]
 mod addition_tests;
@@ -430,7 +431,8 @@ fn set_elsewhere(
         // Only a site for a name that no kind of object treats differently has this bit.
         // A definition can also change what kind of property it is, so it stays out.
         let named = kind == IcKind::Megamorphic as u32 && cache.aux_meta() != 0;
-        named && !defines && overwrite_by_name(vm, id, cache.atom, value)
+        let can_add = cache.aux_meta() & 2 != 0;
+        named && !defines && mega::write_by_name(vm, id, cache.atom, value, can_add)
     }
 }
 
@@ -498,22 +500,6 @@ fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, valu
     }
     entry.value = value;
     true
-}
-
-/// Overwrites an ordinary property at a site that has met too many shapes to remember them.
-/// An assignment to the global object also has to reach the binding of that name.
-fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.flags & FLAG_IS_PROTO != 0 || is_global(vm, id)
-    {
-        return false;
-    }
-    match place(vm, header.shape, atom) {
-        Some(slot) if slot.flags.is_writable() && !slot.flags.is_accessor() => {
-            write_own_slot(vm, id, slot.offset, value).is_ok()
-        }
-        _ => false,
-    }
 }
 
 #[inline(always)]
