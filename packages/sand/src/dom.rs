@@ -293,6 +293,10 @@ pub trait DomView {
         false
     }
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str>;
+    /// Attribute lookup for selector matching: names fold case in HTML documents.
+    fn selector_attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
+        self.attr_value(node, name)
+    }
     fn has_attr(&self, node: NodeId, name: &str) -> bool {
         self.attr_value(node, name).is_some()
     }

@@ -629,9 +629,10 @@ impl<'a> Parser<'a> {
         while let Some(ch) = self.peek_char() {
             if ch == '\\' {
                 self.pos += 1;
-                match self.peek_char() {
-                    Some(next) if !matches!(next, '\n' | '\r' | '\u{c}') => {}
-                    _ => return Err(UnexpectedToken),
+                if let Some(next) = self.peek_char() {
+                    if matches!(next, '\n' | '\r' | '\u{c}') {
+                        return Err(UnexpectedToken);
+                    }
                 }
                 self.scan_escape();
                 escaped = true;
@@ -676,7 +677,10 @@ impl<'a> Parser<'a> {
         let quote = char::from(self.bump().ok_or(UnexpectedEnd)?);
         let start = self.pos;
         loop {
-            let ch = self.peek_char().ok_or(UnexpectedEnd)?;
+            let Some(ch) = self.peek_char() else {
+                let raw = self.src.get(start..self.pos).ok_or(UnexpectedEnd)?;
+                return Ok(crate::syntax::unescape_css(raw).into_owned());
+            };
             if ch == quote {
                 let raw = self.src.get(start..self.pos).ok_or(UnexpectedEnd)?;
                 self.pos += ch.len_utf8();
@@ -711,19 +715,21 @@ impl<'a> Parser<'a> {
             case_insensitive: false,
         };
         if self.peek() != Some(b']') {
-            attr.op = match self.peek() {
-                Some(b'=') => {
+            let Some(byte) = self.peek() else {
+                return Ok(attr);
+            };
+            attr.op = match byte {
+                b'=' => {
                     self.pos += 1;
                     AttrOp::Exact
                 }
-                Some(prefix) => {
+                prefix => {
                     let found = ATTR_OPS
                         .iter()
                         .find(|(p, _)| *p == prefix && self.peek_at(1) == Some(b'='));
                     self.pos += 2;
                     found.map(|(_, op)| *op).ok_or(UnexpectedToken)?
                 }
-                None => return Err(UnexpectedEnd),
             };
             self.skip_ws();
             let value = match self.peek() {
@@ -737,7 +743,7 @@ impl<'a> Parser<'a> {
             attr.case_insensitive = flag == Some(b'i');
             self.skip_ws();
         }
-        if self.bump() != Some(b']') {
+        if self.bump().is_some_and(|byte| byte != b']') {
             return Err(UnexpectedToken);
         }
         Ok(attr)
@@ -1773,6 +1779,13 @@ impl NamespaceMap {
         }
     }
 
+    pub(crate) fn has_default(&self) -> bool {
+        self.default.is_some()
+    }
+
+    pub(crate) fn prefix_is_default(&self, prefix: &str) -> bool {
+        self.default.is_some() && self.resolve_prefix(prefix) == self.default
+    }
     pub(crate) fn declare(&mut self, prelude: &str) {
         let (prefix, url) = split_namespace_decl(prelude);
         let ns = namespace_id_for_url(url);

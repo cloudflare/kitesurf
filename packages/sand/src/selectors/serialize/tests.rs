@@ -43,7 +43,11 @@ fn serializes_canonical_selector_text_and_round_trips() {
         (":lang(en)", ":lang(en)"),
         (":dir(rtl)", ":dir(rtl)"),
         ("ns|a", "ns|a"),
-        ("*|*", "*|*"),
+        ("*|a", "a"),
+        ("|a", "|a"),
+        ("*|*", "*"),
+        ("[|attr]", "[attr]"),
+        ("[*|attr]", "[*|attr]"),
         ("*.a", ".a"),
         (".a\\:b", ".a\\:b"),
         (".\\31 a", ".\\31 a"),
@@ -51,9 +55,34 @@ fn serializes_canonical_selector_text_and_round_trips() {
     ];
     for (input, expected) in cases {
         parse_selector_list_with_namespaces(input, &limits, &namespaces).expect(input);
-        let text = serialize_selector_list(input);
+        let text = serialize_selector_list_with_namespaces(input, &namespaces);
         assert_eq!(text, expected, "{input}");
         parse_selector_list_with_namespaces(&text, &limits, &namespaces).expect(&text);
-        assert_eq!(serialize_selector_list(&text), text, "{input}");
+        assert_eq!(
+            serialize_selector_list_with_namespaces(&text, &namespaces),
+            text,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn namespace_prefixes_follow_the_default_namespace() {
+    let namespaces = NamespaceMap::from_declarations(
+        Some("urn:ns"),
+        &[("ns".to_string(), "urn:ns".to_string())],
+    );
+    let cases = [
+        ("*|a", "*|a"),
+        ("*|*", "*|*"),
+        ("ns|a", "a"),
+        ("|a", "|a"),
+        ("[ns|attr]", "[ns|attr]"),
+        ("[|attr]", "[attr]"),
+        ("[ *|attr ]", "[*|attr]"),
+    ];
+    for (input, expected) in cases {
+        let text = serialize_selector_list_with_namespaces(input, &namespaces);
+        assert_eq!(text, expected, "{input}");
     }
 }

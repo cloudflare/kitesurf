@@ -19,6 +19,12 @@ use crate::{Document, NodeId, NodeKind};
 
 const SELECTOR_CACHE_CAP: usize = 256;
 const PARSE_ERROR: &str = "the selector could not be parsed";
+const EMPTY_SELECTOR_ERROR: &str = "The provided selector is empty.";
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Parse a selector list for DOM queries.
 pub fn try_parse_selector_list(doc: &Document, selector: &str) -> Result<SelectorList, String> {
@@ -37,6 +43,11 @@ pub fn try_parse_selector_list(doc: &Document, selector: &str) -> Result<Selecto
 }
 
 fn parse_selector(selector: &str) -> Result<SelectorList, String> {
+    #[cfg(test)]
+    PARSE_COUNT.with(|count| count.set(count.get() + 1));
+    if selector.is_empty() {
+        return Err(EMPTY_SELECTOR_ERROR.to_owned());
+    }
     parse_selector_list(selector, &StyleLimits::default()).map_err(|_| PARSE_ERROR.to_owned())
 }
 
@@ -48,6 +59,9 @@ pub fn try_parse_selector_list_with_namespaces(
     prefixes: &[(String, String)],
 ) -> Result<SelectorList, String> {
     let namespaces = sand::selectors::NamespaceMap::from_declarations(default_namespace, prefixes);
+    if input.is_empty() {
+        return Err(EMPTY_SELECTOR_ERROR.to_owned());
+    }
     sand::selectors::parse_selector_list_with_namespaces(
         input,
         &StyleLimits::default(),

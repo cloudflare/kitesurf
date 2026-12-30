@@ -13,7 +13,6 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::thread::LocalKey;
 
 use markup5ever::{local_name, ns, LocalName as M5LocalName, Namespace as M5Namespace};
@@ -90,7 +89,8 @@ use crate::element::{
 };
 use crate::simple_query::{is_plain_ident, SimpleQuery};
 use crate::text_buf::{bytes_eq, bytes_eq_ignore_ascii_case};
-use crate::{establishes_fixed_cb, Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
+type SelectorList = ::selectors::parser::SelectorList<SelectorImpl>;
+use crate::{establishes_fixed_cb, Damage, Document, NodeId, NodeKind, SelectorImpl};
 use crate::{NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY};
 
 static NS_ALL: [M5Namespace; 7] = [
@@ -3306,54 +3306,11 @@ pub fn with_computed_style<R>(
 
 /// Parse a selector list for DOM queries.
 pub fn try_parse_selector_list(doc: &Document, selector: &str) -> Result<SelectorList, String> {
-    let Some(rare) = doc.rare_doc.as_deref() else {
-        return parse_selector_list(doc, selector);
-    };
-    if let Some(found) = rare.selector_cache.borrow().get(selector) {
-        return Ok(found.clone());
-    }
-    let parsed = parse_selector_list(doc, selector)?;
-    let mut cache = rare.selector_cache.borrow_mut();
-    if cache.len() < SELECTOR_CACHE_CAP {
-        cache.insert(Arc::from(selector), parsed.clone());
-    }
-    Ok(parsed)
+    parse_selector_list(doc, selector)
 }
-
-const SELECTOR_CACHE_CAP: usize = 256;
 
 fn parse_selector_list(doc: &Document, selector: &str) -> Result<SelectorList, String> {
     SelectorParser::parse_author_origin_no_namespace(selector, &doc.url_extra_data)
-        .map_err(|_| "the selector could not be parsed".to_owned())
-}
-
-/// Parse a selector list against an explicit namespace map.
-pub fn try_parse_selector_list_with_namespaces(
-    doc: &Document,
-    input: &str,
-    default_namespace: Option<&str>,
-    prefixes: &[(String, String)],
-) -> Result<SelectorList, String> {
-    use cssparser::Parser as CssParser;
-    use selectors::parser::ParseRelative;
-    use style::stylesheets::{Namespaces, Origin};
-    use style::{Namespace, Prefix};
-    let mut namespaces = Namespaces {
-        default: default_namespace.map(Namespace::from),
-        ..Default::default()
-    };
-    for (prefix, url) in prefixes {
-        namespaces
-            .prefixes
-            .insert(Prefix::from(prefix.as_str()), Namespace::from(url.as_str()));
-    }
-    let parser = SelectorParser {
-        stylesheet_origin: Origin::Author,
-        namespaces: &namespaces,
-        url_data: &doc.url_extra_data,
-        for_supports_rule: false,
-    };
-    SelectorList::parse(&parser, &mut CssParser::new(input), ParseRelative::No)
         .map_err(|_| "the selector could not be parsed".to_owned())
 }
 

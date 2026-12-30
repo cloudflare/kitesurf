@@ -10,19 +10,28 @@ use crate::limits::StyleLimits;
 use crate::properties::ext::value::{serialize_identifier, serialize_string};
 use crate::syntax::{tokenize, unescape_css, Token, TokenKind};
 
-use super::{AnPlusB, PseudoClass, SelectorOp};
+use super::{AnPlusB, NamespaceMap, PseudoClass, SelectorOp};
 
-/// Canonical CSS text of a selector list.
+/// Canonical CSS text of a selector list, with no namespaces declared.
 pub fn serialize_selector_list(src: &str) -> String {
+    serialize_selector_list_with_namespaces(src, &NamespaceMap::default())
+}
+
+/// Canonical CSS text of a selector list against a sheet's declared namespaces.
+pub fn serialize_selector_list_with_namespaces(src: &str, namespaces: &NamespaceMap) -> String {
     let mut out = String::new();
-    write_selector_list(src, &mut out);
+    write_selector_list_with_namespaces(src, namespaces, &mut out);
     out
 }
 
-/// Writes a selector list as CSSOM serializes it.
+/// Writes a selector list as CSSOM serializes it, with no namespaces declared.
 pub fn write_selector_list(src: &str, out: &mut String) {
+    write_selector_list_with_namespaces(src, &NamespaceMap::default(), out);
+}
+
+fn write_selector_list_with_namespaces(src: &str, namespaces: &NamespaceMap, out: &mut String) {
     let tokens = tokens_of(src);
-    write_list(src, &tokens, out);
+    write_list(src, &tokens, namespaces, out);
 }
 
 /// Canonical CSS text of one complex selector.
@@ -35,7 +44,7 @@ pub fn serialize_selector(src: &str) -> String {
 /// Writes one complex selector as CSSOM serializes it.
 pub fn write_selector(src: &str, out: &mut String) {
     let tokens = tokens_of(src);
-    write_complex(src, &tokens, out);
+    write_complex(src, &tokens, &NamespaceMap::default(), out);
 }
 
 fn tokens_of(src: &str) -> Vec<Token> {
@@ -69,7 +78,7 @@ fn skip_ws(tokens: &[Token], mut index: usize) -> usize {
     index
 }
 
-fn write_list(src: &str, tokens: &[Token], out: &mut String) {
+fn write_list(src: &str, tokens: &[Token], namespaces: &NamespaceMap, out: &mut String) {
     let mut start = 0;
     let mut depth = 0usize;
     for (index, tok) in tokens.iter().enumerate() {
@@ -77,14 +86,14 @@ fn write_list(src: &str, tokens: &[Token], out: &mut String) {
             TokenKind::Function | TokenKind::LParen | TokenKind::LBracket => depth += 1,
             TokenKind::RParen | TokenKind::RBracket => depth = depth.saturating_sub(1),
             TokenKind::Comma if depth == 0 => {
-                write_complex(src, trim_ws(&tokens[start..index]), out);
+                write_complex(src, trim_ws(&tokens[start..index]), namespaces, out);
                 out.push_str(", ");
                 start = index + 1;
             }
             _ => {}
         }
     }
-    write_complex(src, trim_ws(&tokens[start..]), out);
+    write_complex(src, trim_ws(&tokens[start..]), namespaces, out);
 }
 
 fn is_combinator(tok: &Token) -> Option<&'static str> {
@@ -112,7 +121,7 @@ fn compound_end(tokens: &[Token], start: usize) -> usize {
     index
 }
 
-fn write_complex(src: &str, tokens: &[Token], out: &mut String) {
+fn write_complex(src: &str, tokens: &[Token], namespaces: &NamespaceMap, out: &mut String) {
     let tokens = trim_ws(tokens);
     let mut index = 0;
     let mut pending: Option<&'static str> = None;
@@ -142,12 +151,12 @@ fn write_complex(src: &str, tokens: &[Token], out: &mut String) {
             out.push(' ');
         }
         first = false;
-        write_compound(src, &tokens[index..end], out);
+        write_compound(src, &tokens[index..end], namespaces, out);
         index = end;
     }
 }
 
-fn write_compound(src: &str, tokens: &[Token], out: &mut String) {
+fn write_compound(src: &str, tokens: &[Token], namespaces: &NamespaceMap, out: &mut String) {
     let mut index = 0;
     while index < tokens.len() {
         let tok = &tokens[index];
@@ -168,12 +177,12 @@ fn write_compound(src: &str, tokens: &[Token], out: &mut String) {
             }
             TokenKind::LBracket => {
                 let close = closing(tokens, index, TokenKind::RBracket);
-                write_attr(src, &tokens[index + 1..close], out);
+                write_attr(src, &tokens[index + 1..close], namespaces, out);
                 index = close + 1;
             }
-            TokenKind::Colon => index = write_pseudo(src, tokens, index, out),
+            TokenKind::Colon => index = write_pseudo(src, tokens, index, namespaces, out),
             TokenKind::Ident | TokenKind::Delim('*') | TokenKind::Delim('|') => {
-                index = write_type(src, tokens, index, out);
+                index = write_type(src, tokens, index, namespaces, out);
             }
             _ => {
                 out.push_str(token_text(src, tok));
@@ -193,15 +202,26 @@ fn write_string_token(src: &str, tok: &Token, out: &mut String) {
     serialize_string(&unescape_css(inner), out);
 }
 
-fn write_prefix(src: &str, tokens: &[Token], index: usize, out: &mut String) -> (usize, bool) {
+fn write_prefix(
+    src: &str,
+    tokens: &[Token],
+    index: usize,
+    namespaces: &NamespaceMap,
+    attr: bool,
+    out: &mut String,
+) -> (usize, bool) {
     let next = tokens.get(index + 1).map(|tok| tok.kind);
     match tokens.get(index).map(|tok| tok.kind) {
         Some(TokenKind::Delim('|')) => {
-            out.push('|');
+            if !attr {
+                out.push('|');
+            }
             (index + 1, true)
         }
         Some(TokenKind::Delim('*')) if next == Some(TokenKind::Delim('|')) => {
-            out.push_str("*|");
+            if attr || namespaces.has_default() {
+                out.push_str("*|");
+            }
             (index + 2, true)
         }
         Some(TokenKind::Ident)
@@ -211,16 +231,25 @@ fn write_prefix(src: &str, tokens: &[Token], index: usize, out: &mut String) -> 
                     Some(TokenKind::Ident | TokenKind::Delim('*'))
                 ) =>
         {
-            write_ident(src, &tokens[index], out);
-            out.push('|');
+            let prefix = unescape_css(token_text(src, &tokens[index]));
+            if attr || !namespaces.prefix_is_default(&prefix) {
+                write_ident(src, &tokens[index], out);
+                out.push('|');
+            }
             (index + 2, true)
         }
         _ => (index, false),
     }
 }
 
-fn write_type(src: &str, tokens: &[Token], index: usize, out: &mut String) -> usize {
-    let (index, prefixed) = write_prefix(src, tokens, index, out);
+fn write_type(
+    src: &str,
+    tokens: &[Token],
+    index: usize,
+    namespaces: &NamespaceMap,
+    out: &mut String,
+) -> usize {
+    let (index, prefixed) = write_prefix(src, tokens, index, namespaces, false, out);
     let tok = &tokens[index];
     if matches!(tok.kind, TokenKind::Delim('*')) {
         if prefixed || index + 1 == tokens.len() {
@@ -250,10 +279,10 @@ fn closing(tokens: &[Token], open: usize, close: TokenKind) -> usize {
     tokens.len()
 }
 
-fn write_attr(src: &str, tokens: &[Token], out: &mut String) {
+fn write_attr(src: &str, tokens: &[Token], namespaces: &NamespaceMap, out: &mut String) {
     let tokens = trim_ws(tokens);
     out.push('[');
-    let (mut index, _) = write_prefix(src, tokens, 0, out);
+    let (mut index, _) = write_prefix(src, tokens, 0, namespaces, true, out);
     if let Some(tok) = tokens.get(index) {
         write_ident(src, tok, out);
         index += 1;
@@ -287,7 +316,13 @@ fn write_attr(src: &str, tokens: &[Token], out: &mut String) {
     out.push(']');
 }
 
-fn write_pseudo(src: &str, tokens: &[Token], index: usize, out: &mut String) -> usize {
+fn write_pseudo(
+    src: &str,
+    tokens: &[Token],
+    index: usize,
+    namespaces: &NamespaceMap,
+    out: &mut String,
+) -> usize {
     let mut cursor = index + 1;
     let double = matches!(
         tokens.get(cursor).map(|tok| tok.kind),
@@ -328,9 +363,9 @@ fn write_pseudo(src: &str, tokens: &[Token], index: usize, out: &mut String) -> 
         )
     };
     if list {
-        write_list(src, inner, out);
+        write_list(src, inner, namespaces, out);
     } else if !double && name.starts_with("nth-") {
-        write_nth(src, inner, out);
+        write_nth(src, inner, namespaces, out);
     } else {
         write_generic(src, inner, out);
     }
@@ -359,7 +394,7 @@ fn write_generic(src: &str, tokens: &[Token], out: &mut String) {
     }
 }
 
-fn write_nth(src: &str, tokens: &[Token], out: &mut String) {
+fn write_nth(src: &str, tokens: &[Token], namespaces: &NamespaceMap, out: &mut String) {
     let tokens = trim_ws(tokens);
     let of_at = tokens.iter().position(|tok| {
         matches!(tok.kind, TokenKind::Ident)
@@ -373,7 +408,7 @@ fn write_nth(src: &str, tokens: &[Token], out: &mut String) {
     }
     if let Some(index) = of_at {
         out.push_str(" of ");
-        write_list(src, trim_ws(&tokens[index + 1..]), out);
+        write_list(src, trim_ws(&tokens[index + 1..]), namespaces, out);
     }
 }
 

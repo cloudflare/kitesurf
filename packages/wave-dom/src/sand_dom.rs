@@ -62,6 +62,18 @@ impl<'a> SandDom<'a> {
                 .then(|| self.doc.strings().get(attr.value))
         })
     }
+
+    /// Attribute lookup for selectors: names fold case in HTML documents.
+    fn selector_attr<'b>(&'b self, el: &ElementData, name: &str) -> Option<&'b str> {
+        let pool = self.doc.attr_pool();
+        let fold = !self.doc.is_xml();
+        pool.attrs(el).iter().find_map(|attr| {
+            let local: &str = pool.names.name(attr.name);
+            let is_same = local == name || (fold && local.eq_ignore_ascii_case(name));
+            (is_same && attr.name.ns() == crate::NamespaceId::None)
+                .then(|| self.doc.strings().get(attr.value))
+        })
+    }
 }
 
 /// A defined state of `dir`, as the attribute gives it.
@@ -271,6 +283,10 @@ impl DomView for SandDom<'_> {
         self.element(node)
             .and_then(|el| self.element_attr(el, name))
     }
+    fn selector_attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
+        self.element(node)
+            .and_then(|el| self.selector_attr(el, name))
+    }
     fn has_any_attr_matching(&self, node: NodeId, mut pred: impl FnMut(&str) -> bool) -> bool {
         let Some(el) = self.element(node) else {
             return false;
@@ -310,7 +326,26 @@ impl DomView for SandDom<'_> {
         self.doc.base_url().join(url).ok().map(String::from)
     }
     fn lang_value(&self, node: NodeId) -> Option<&str> {
-        self.attr_value(node, "lang")
+        let el = self.element(node)?;
+        let accepts = matches!(
+            el.ns(),
+            crate::NamespaceId::Html | crate::NamespaceId::Svg | crate::NamespaceId::MathMl
+        );
+        let pool = self.doc.attr_pool();
+        let mut plain = None;
+        for attr in pool.attrs(el) {
+            let local: &str = pool.names.name(attr.name);
+            if local != "lang" {
+                continue;
+            }
+            if attr.name.ns() == crate::NamespaceId::Xml {
+                return Some(self.doc.strings().get(attr.value));
+            }
+            if attr.name.ns() == crate::NamespaceId::None && accepts {
+                plain = Some(self.doc.strings().get(attr.value));
+            }
+        }
+        plain
     }
     fn has_part(&self, node: NodeId, part: &str) -> bool {
         let Some(el) = self.element(node) else {

@@ -42,6 +42,9 @@ const SELECTORS: &[&str] = &[
     ":scope",
     ":scope > div",
     ":scope div",
+    ":host",
+    ":host(div)",
+    ":not(:host)",
     ":checked",
     ":disabled",
     ":hover",
@@ -141,6 +144,32 @@ fn connected_nodes(doc: &Document) -> Vec<NodeId> {
 }
 
 #[test]
+fn namespace_selector_lists_parse_and_match() {
+    let doc = Document::from_html(
+        "<!doctype html><body><svg><circle id=c></circle></svg><p id=p></p></body>",
+    );
+    let prefixes = [("svg".to_owned(), "http://www.w3.org/2000/svg".to_owned())];
+    let list = super::try_parse_selector_list_with_namespaces(&doc, "svg|circle", None, &prefixes)
+        .expect("prefixed selector");
+    let circle = doc.get_element_by_id("c").expect("circle");
+    assert_eq!(
+        super::query_selector_all_in_raw(&doc, doc.root(), &list),
+        vec![circle]
+    );
+    assert!(super::try_parse_selector_list_with_namespaces(
+        &doc,
+        "missing|circle",
+        None,
+        &prefixes
+    )
+    .is_err());
+    assert_eq!(
+        super::try_parse_selector_list(&doc, "div[").unwrap_err(),
+        "the selector could not be parsed"
+    );
+}
+
+#[test]
 fn sand_selector_queries_match_stylo() {
     for fixture in fixtures() {
         let doc = &fixture.doc;
@@ -171,6 +200,16 @@ fn sand_selector_queries_match_stylo() {
                     stylo_bridge::query_selector_all(doc, scope, selector),
                     "querySelectorAll {selector:?} scope {scope:?}"
                 );
+                assert_eq!(
+                    doc.query_selector(scope, selector),
+                    stylo_bridge::query_selector(doc, scope, selector),
+                    "Document::querySelector {selector:?} scope {scope:?}"
+                );
+                assert_eq!(
+                    doc.query_selector_all(scope, selector),
+                    stylo_bridge::query_selector_all(doc, scope, selector),
+                    "Document::querySelectorAll {selector:?} scope {scope:?}"
+                );
             }
             for &node in &nodes {
                 assert_eq!(
@@ -186,4 +225,108 @@ fn sand_selector_queries_match_stylo() {
             }
         }
     }
+}
+
+#[test]
+fn chrome_selector_validity_is_pinned() {
+    let doc = Document::from_html(
+        "<!doctype html><body><div attr class=x><span id=s></span></div></body>",
+    );
+    // Chrome accepts these in querySelector and matches.
+    let valid = [
+        "::before",
+        ":is(.a, !!)",
+        ":is(.a, :unknown-foo)",
+        ":is()",
+        ":nth-child(2n of .a)",
+        ":host",
+        ":host(.a)",
+        ":host-context(.a)",
+        ":state(x)",
+        ":-webkit-any(.a)",
+        "::-webkit-scrollbar",
+        "[attr",
+        "[attr='x",
+        "[attr=x",
+        "[attr=x ",
+        "[attr=x i",
+        "a\\",
+        ".a\\",
+        "#a\\",
+        "[attr=\\",
+        "[attr=x\\",
+        ".\\31 23",
+        "#\\31 23",
+        "div\\2e a",
+        ":scope > a",
+    ];
+    for selector in valid {
+        assert!(
+            try_parse_selector_list(&doc, selector).is_ok(),
+            "{selector}"
+        );
+    }
+    // Chrome rejects these with a SyntaxError; only the empty selector has its own message.
+    let invalid = [
+        ":has(:has(.a))",
+        "> a",
+        "a,",
+        "a,,b",
+        "[attr=",
+        "[",
+        ":not(.x, !!)",
+        ":has(!!)",
+        ":-webkit-any(!!)",
+        "div:not(",
+        "::slotted(",
+    ];
+    for selector in invalid {
+        assert_eq!(
+            try_parse_selector_list(&doc, selector).unwrap_err(),
+            "the selector could not be parsed",
+            "{selector}"
+        );
+    }
+    assert_eq!(
+        try_parse_selector_list(&doc, "").unwrap_err(),
+        "The provided selector is empty."
+    );
+    let div = doc.query_selector(doc.root(), "div").unwrap().unwrap();
+    assert!(!super::matches_selector(&doc, div, "::before").unwrap());
+    assert!(!super::matches_selector(&doc, div, ":host").unwrap());
+}
+
+#[test]
+fn selector_cache_reuses_parses_and_stays_bounded() {
+    let doc = Document::from_html("<!doctype html><body><p></p></body>");
+    let parses = || super::PARSE_COUNT.with(|count| count.get());
+    let start = parses();
+    try_parse_selector_list(&doc, "div[data-x]").expect("valid");
+    try_parse_selector_list(&doc, "div[data-x]").expect("valid");
+    assert_eq!(parses(), start + 1, "second query reuses the cached parse");
+    for index in 0..super::SELECTOR_CACHE_CAP + 8 {
+        let selector = format!("div[data-x=\"{index}\"]");
+        try_parse_selector_list(&doc, &selector).expect("valid");
+    }
+    let cache_len = doc
+        .rare_doc
+        .as_deref()
+        .expect("rare doc")
+        .sand_selector_cache
+        .borrow()
+        .len();
+    assert_eq!(cache_len, super::SELECTOR_CACHE_CAP);
+    let filled = parses();
+    try_parse_selector_list(&doc, "div[data-x]").expect("valid");
+    assert_eq!(
+        parses(),
+        filled,
+        "an entry kept in the full cache is reused"
+    );
+    try_parse_selector_list(&doc, "span[data-y]").expect("valid");
+    assert_eq!(
+        parses(),
+        filled + 1,
+        "a full cache still parses new selectors"
+    );
 }

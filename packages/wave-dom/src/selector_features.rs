@@ -5,11 +5,11 @@
 //! Which selectors of a sheet let a change of one element restyle others that are not inside it.
 //! A change without a snapshot has to mark those by hand.
 
-use selectors::parser::{AnPlusB, Combinator, Component, NthType, RelativeSelector};
+use selectors::parser::{AnPlusB, Combinator, Component, NthType, RelativeSelector, SelectorList};
 use selectors::visitor::SelectorVisitor;
 use style::stylesheets::{AllRules, CssRule, CustomMediaMap, Stylesheet};
 
-use crate::{Document, SelectorImpl, SelectorList};
+use crate::{Document, SelectorImpl};
 
 /// How close to the end of its siblings an element has to be for a selector to tell it from those
 /// before it. 0 stands for no selector that counts from there, and `u32::MAX` for any distance.
@@ -113,7 +113,7 @@ impl SelectorVisitor for SelectorFeatures {
 }
 
 impl SelectorFeatures {
-    fn add(&mut self, selectors: &SelectorList) {
+    fn add(&mut self, selectors: &SelectorList<SelectorImpl>) {
         for selector in selectors.slice() {
             selector.visit(self);
             if self.is_saturated() {

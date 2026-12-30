@@ -125,8 +125,8 @@ use style_device::{
 };
 use style_elements::is_style_element;
 
-/// Selector list parsed with this crate's Stylo selector implementation.
-pub type SelectorList = ::selectors::parser::SelectorList<SelectorImpl>;
+/// Selector list parsed by Sand for DOM queries.
+pub type SelectorList = sand::selectors::SelectorList;
 
 thread_local! {
     static LIVE_INPUT_VALUE_IN_STYLE: Cell<bool> = const { Cell::new(false) };
@@ -698,8 +698,7 @@ pub(crate) struct RareDocumentData {
     pub background_attachment_changed: bool,
     pub has_unstyled_change: bool,
     pub has_unplaced_change: bool,
-    /// Parsed selectors for `matches_selector` and `closest`, bounded to a few hundred entries.
-    pub selector_cache: RefCell<FxHashMap<Arc<str>, SelectorList>>,
+    /// Parsed selectors for DOM queries, bounded to a few hundred entries.
     pub(crate) sand_selector_cache: RefCell<FxHashMap<Arc<str>, sand::selectors::SelectorList>>,
     /// Offscreen `content-visibility: auto` containers whose descendants Stylo skips.
     pub style_skipped: FxHashSet<NodeId>,

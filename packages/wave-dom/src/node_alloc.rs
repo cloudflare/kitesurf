@@ -160,7 +160,6 @@ impl Document {
 
     pub(super) fn clear_selector_cache(&self) {
         if let Some(rare) = self.rare_doc.as_deref() {
-            rare.selector_cache.borrow_mut().clear();
             rare.sand_selector_cache.borrow_mut().clear();
         }
     }

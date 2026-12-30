@@ -1,6 +1,6 @@
 //! Document selector feature flags and the selector query wrappers.
 use crate::Document;
-use crate::stylo_bridge;
+use crate::sand_query;
 use crate::{NodeId, SelectorList};
 
 impl Document {
@@ -54,7 +54,7 @@ impl Document {
     }
     /// Parse a selector list for DOM queries.
     pub fn try_parse_selector_list(&self, selector: &str) -> Result<SelectorList, String> {
-        stylo_bridge::try_parse_selector_list(self, selector)
+        sand_query::try_parse_selector_list(self, selector)
     }
 
     /// Parse a selector list against an explicit namespace map.
@@ -64,7 +64,7 @@ impl Document {
         default_ns: Option<&str>,
         prefixes: &[(String, String)],
     ) -> Result<SelectorList, String> {
-        stylo_bridge::try_parse_selector_list_with_namespaces(self, selector, default_ns, prefixes)
+        sand_query::try_parse_selector_list_with_namespaces(self, selector, default_ns, prefixes)
     }
 
     /// Query the first descendant of `scope` matching a parsed selector list.
@@ -73,7 +73,7 @@ impl Document {
         scope: NodeId,
         selector_list: &SelectorList,
     ) -> Option<NodeId> {
-        stylo_bridge::query_selector_in_raw(self, scope, selector_list)
+        sand_query::query_selector_in_raw(self, scope, selector_list)
     }
 
     /// Query every descendant of `scope` matching a parsed selector list.
@@ -82,26 +82,26 @@ impl Document {
         scope: NodeId,
         selector_list: &SelectorList,
     ) -> Vec<NodeId> {
-        stylo_bridge::query_selector_all_in_raw(self, scope, selector_list)
+        sand_query::query_selector_all_in_raw(self, scope, selector_list)
     }
 
     /// Whether `node` matches a parsed selector list.
     pub fn matches_selector_raw(&self, node: NodeId, selector_list: &SelectorList) -> bool {
-        stylo_bridge::matches_selector_raw(self, node, selector_list)
+        sand_query::matches_selector_raw(self, node, selector_list)
     }
 
     /// Find the closest matching element at or above `node`.
     pub fn closest_raw(&self, node: NodeId, selector_list: &SelectorList) -> Option<NodeId> {
-        stylo_bridge::closest_raw(self, node, selector_list)
+        sand_query::closest_raw(self, node, selector_list)
     }
 
     /// Find the first element matching a CSS selector list under `scope`.
     pub fn query_selector(&self, scope: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
-        stylo_bridge::query_selector(self, scope, selector)
+        sand_query::query_selector(self, scope, selector)
     }
 
     /// Find all elements matching a CSS selector list under `scope`.
     pub fn query_selector_all(&self, scope: NodeId, selector: &str) -> Result<Vec<NodeId>, String> {
-        stylo_bridge::query_selector_all(self, scope, selector)
+        sand_query::query_selector_all(self, scope, selector)
     }
 }
