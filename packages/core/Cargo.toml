@@ -9,9 +9,6 @@ description = "Wasm core for kitesurf: DOM data plane + Stylo + Wave render."
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-unicode-width = "0.2"
-# UAX #29 grapheme clusters for terminal cell layout.
-unicode-segmentation = "1"
 # Stylo (Servo/Firefox CSS engine). Used directly by `style/cssom.rs` for
 # stylesheet parsing exposed to JS, and indirectly by `wave-dom` for cascade
 # and computed styles. Pinned to 0.25 to match the workspace crates.
@@ -100,6 +97,9 @@ pdf = ["dep:krilla"]
 fdeflate = { workspace = true }
 jpeg-encoder = { workspace = true }
 png = { workspace = true }
+unicode-width = "0.2"
+# UAX #29 grapheme clusters for terminal cell layout.
+unicode-segmentation = "1"
 
 # [profile.*] lives in the workspace root Cargo.toml — cargo only
 # honors profiles there. Note: this crate's panic=unwind (so the DOM survives a panic) now
