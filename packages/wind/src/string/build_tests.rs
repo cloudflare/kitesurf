@@ -1222,6 +1222,22 @@ fn fast_flat_slice_and_left_static_concat_preserve_semantics() {
     let head = StringId(1 + u32::from(b'A'));
     let joined = arena.concat(head, cut).expect("static left concat");
     assert_eq!(arena.to_rust_string_lossy(joined), "Alpha");
+    let sentence =
+        arena.intern_str("Contact ann@example.com or +1 (555) 010-9999 before 2024-03-15.");
+    let word = arena.slice(sentence, 0, 7);
+    assert_eq!(arena.to_rust_string_lossy(word), "Contact");
+    assert!(matches!(
+        arena.get(word),
+        Some(JsStringData::Slice { parent, .. }) if *parent == sentence
+    ));
+    assert_eq!(arena.slice(sentence, 0, 63), sentence);
+    let long = arena.intern_str(&"a".repeat(80));
+    let short_from_long = arena.slice(long, 5, 6);
+    assert_eq!(arena.to_rust_string_lossy(short_from_long), "aaaaaa");
+    assert!(matches!(
+        arena.get(short_from_long),
+        Some(JsStringData::AsciiShort { .. })
+    ));
     let source = r#"(() => {
         const cases = ["alpha", "\u00e9cole", "\u03b1\u03b2\u03b3", "\u{1F600}a", ""];
         return cases.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join("|");

@@ -1341,3 +1341,51 @@ fn unary_plus_and_number_fast_paths_cover_all_edge_cases() {
         assert_eq!(err.kind, crate::error::ErrorKind::RangeError, "{source}");
     }
 }
+
+#[test]
+fn unary_plus_date_fast_path_and_fallbacks() {
+    let script = r#"(() => {
+        const d = new Date(1710510300000);
+        let ok = true;
+        for (let i = 0; i < 20; i++) ok = ok && +d === 1710510300000;
+        const epoch = Object.is(+new Date(0), 0);
+        const nan = Number.isNaN(+new Date(NaN));
+        class SubDate extends Date { valueOf() { return 42; } }
+        const sub = +new SubDate(1000) === 42;
+        const ownValueOf = new Date(1000);
+        ownValueOf.valueOf = () => 77;
+        const ownVal = +ownValueOf === 77;
+        const ownPrim = new Date(1000);
+        Object.defineProperty(ownPrim, Symbol.toPrimitive, {
+            value: () => 88,
+            configurable: true,
+        });
+        const ownPrimOk = +ownPrim === 88;
+        const protoVal = Date.prototype.valueOf;
+        Date.prototype.valueOf = function () { return 99; };
+        const mutatedVal = +d === 99;
+        Date.prototype.valueOf = protoVal;
+        const protoPrim = Date.prototype[Symbol.toPrimitive];
+        Object.defineProperty(Date.prototype, Symbol.toPrimitive, {
+            value: function (hint) { return hint === "number" ? 123 : 456; },
+            configurable: true,
+        });
+        const mutatedPrim = +d === 123;
+        Object.defineProperty(Date.prototype, Symbol.toPrimitive, {
+            value: protoPrim,
+            configurable: true,
+        });
+        const restored = +d === 1710510300000;
+        const plain = +({ valueOf() { return 5; } }) === 5;
+        let symErr = false;
+        try { +Symbol(); } catch (e) { symErr = e instanceof TypeError; }
+        let bigErr = false;
+        try { +1n; } catch (e) { bigErr = e instanceof TypeError; }
+        return [ok, epoch, nan, sub, ownVal, ownPrimOk, mutatedVal, mutatedPrim,
+            restored, plain, symErr, bigErr].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("unary plus date fast path"),
+        "true|true|true|true|true|true|true|true|true|true|true|true"
+    );
+}

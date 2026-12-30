@@ -442,10 +442,9 @@ impl StringArena {
             return Some(parent);
         }
         if clamped > 1
-            && clamped as usize <= ascii::SHORT
-            && let Some(bytes) = data.ascii_bytes()
-            && let Some(bytes) = bytes.get(start as usize..start as usize + clamped as usize)
-            && let Some(short) = JsStringData::short_ascii(bytes)
+            && let JsStringData::AsciiShort { bytes, .. } = data
+            && let Some(sub) = bytes.get(start as usize..start as usize + clamped as usize)
+            && let Some(short) = JsStringData::short_ascii(sub)
         {
             return Some(self.alloc_data(short));
         }
@@ -457,6 +456,14 @@ impl StringArena {
             let wide = data.is_wide_flag();
             let slice = JsStringData::slice(parent, start, clamped, ascii, wide);
             return Some(self.alloc_data(slice));
+        }
+        if clamped > 1
+            && clamped as usize <= ascii::SHORT
+            && let Some(bytes) = data.ascii_bytes()
+            && let Some(bytes) = bytes.get(start as usize..start as usize + clamped as usize)
+            && let Some(short) = JsStringData::short_ascii(bytes)
+        {
+            return Some(self.alloc_data(short));
         }
         None
     }

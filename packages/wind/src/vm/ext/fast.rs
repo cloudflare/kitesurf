@@ -134,12 +134,15 @@ pub(super) fn fast_step(
     }
 }
 
-/// Out-of-line unary `+` conversion for non-numeric primitives and short decimal strings.
-/// Keeping `scan_short_decimal` out of `vm::ext::exec` avoids frame bloat on other ext ops.
+/// Out-of-line unary `+` for strings, clean Dates, and non-numeric primitives.
+/// Keeps decimal scanning and Date checks out of `vm::ext::exec` so other ext ops stay compact.
 #[inline(never)]
-fn pos_non_number_fast(vm: &Vm, val: Value) -> Option<Value> {
+fn pos_non_number_fast(vm: &mut Vm, val: Value) -> Option<Value> {
     if let Some(id) = val.as_string() {
         return crate::vm::call::parse_string_number_strict(&vm.heap.strings, id);
+    }
+    if val.is_object() {
+        return ops::date_time_number_fast(vm, val).map(Value::from_number);
     }
     if let Some(flag) = val.as_bool() {
         return Some(Value::from_i32(i32::from(flag)));
