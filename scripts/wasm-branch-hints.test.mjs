@@ -302,6 +302,9 @@ test("non-cold dispatch calls are not deferred", () => {
 
 const STRICT_CALLEES = [
   ["extExec", "wind[deadbeef]::vm::ext::exec"],
+  ["newClosureFastSlot", "wind[deadbeef]::vm::upvalue::create::new_closure_fast_slot"],
+  ["newConstArrayFast", "wind[deadbeef]::vm::ext::fast::new_const_array_fast"],
+  ["newArrayDirect", "wind[deadbeef]::vm::ext::fast::new_array_direct"],
   ["stepArrayIter", "wind[deadbeef]::vm::iter::builtin::fast::step_array_iter"],
   ["stepObjectIter", "wind[deadbeef]::vm::iter::resume::object::step_object_iter"],
   ["forInFast", "wind[deadbeef]::vm::iter::for_in::for_in_fast"],

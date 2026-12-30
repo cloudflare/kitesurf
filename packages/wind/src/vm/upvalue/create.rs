@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use alloc::vec;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, decode_bx};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, FLAG_INLINE_UPVALS, ObjectKind, SlabClass, UpvalListId};
 use crate::heap::upval_slab::UpvalSlot;
@@ -22,63 +22,47 @@ use crate::value::{ChunkId, ObjectId, UpvalId, Value};
 use super::{OpenUpvalue, capture_upvalue_in, closure_home};
 use crate::vm::Vm;
 use crate::vm::call::closure_payload;
-use crate::vm::dispatch_cold::Pin;
 
-/// Runs `ExtOp::NewClosure` in the interpreter loop without going through `ext::exec`.
-/// Returns `false` when the closure carries a dynamic scope or its chunk is not resident.
+/// Allocates a closure directly from `ext_arm!` without entering `vm::ext::exec`.
+/// Returns `Value::EMPTY` on evicted or out-of-range chunks so `ext::cold_step` takes over.
 #[inline(always)]
-pub(in crate::vm) fn new_closure_in_loop(
-    vm: &mut Vm,
-    pin: Pin,
-    reg_base: usize,
-    word: u32,
-    payload: u32,
-) -> bool {
-    let Ok(child_index) = u16::try_from(payload) else {
-        return false;
-    };
-    let Some(&chunk) = pin.body(vm).child_chunks().get(usize::from(child_index)) else {
-        return false;
-    };
-    create_closure_to_reg(vm, reg_base as u32, decode_bx(word) as u8, chunk)
-}
-
-#[inline(always)]
-fn create_closure_to_reg(vm: &mut Vm, reg_base: u32, reg: u8, chunk: ChunkId) -> bool {
+pub(in crate::vm) fn new_closure_fast(vm: &mut Vm, payload: u32) -> Value {
     if core::ptr::eq(&*vm, crate::vm::slot::addr()) {
-        create_closure_to_reg_slot(vm, reg_base, reg, chunk)
+        new_closure_fast_slot(vm, payload)
     } else {
-        create_closure_to_reg_slow(vm, reg_base, reg, chunk)
+        new_closure_fast_slow(vm, payload)
     }
 }
 
 #[inline(never)]
-fn create_closure_to_reg_slot(vm: &mut Vm, reg_base: u32, reg: u8, chunk: ChunkId) -> bool {
-    create_closure_to_reg_body(vm, reg_base, reg, chunk, true)
+fn new_closure_fast_slot(vm: &mut Vm, payload: u32) -> Value {
+    new_closure_fast_body(vm, payload, true)
 }
 
 #[cold]
 #[inline(never)]
 #[optimize(size)]
-fn create_closure_to_reg_slow(vm: &mut Vm, reg_base: u32, reg: u8, chunk: ChunkId) -> bool {
-    create_closure_to_reg_body(vm, reg_base, reg, chunk, false)
+fn new_closure_fast_slow(vm: &mut Vm, payload: u32) -> Value {
+    new_closure_fast_body(vm, payload, false)
 }
 
 #[inline(always)]
-fn create_closure_to_reg_body(
-    vm: &mut Vm,
-    reg_base: u32,
-    reg: u8,
-    chunk: ChunkId,
-    use_many_slot: bool,
-) -> bool {
-    let Some(closure) = create_closure_for_body(vm, reg_base, None, chunk, use_many_slot) else {
-        return false;
+fn new_closure_fast_body(vm: &mut Vm, payload: u32, use_many_slot: bool) -> Value {
+    let Ok(child_index) = u16::try_from(payload) else {
+        return Value::EMPTY;
     };
-    if let Some(slot) = vm.regs.get_mut(reg_base as usize + usize::from(reg)) {
-        *slot = Value::from_object(closure);
-    }
-    true
+    let Some(&chunk) = crate::vm::dispatch_cold::active_chunk_body(vm)
+        .child_chunks()
+        .get(usize::from(child_index))
+    else {
+        return Value::EMPTY;
+    };
+    let Some(frame) = vm.frames.last() else {
+        return Value::EMPTY;
+    };
+    let reg_base = frame.reg_base();
+    create_closure_for_body(vm, reg_base, None, chunk, use_many_slot)
+        .map_or(Value::EMPTY, Value::from_object)
 }
 
 /// Creates a closure for child chunk `child_index` of the active chunk.
