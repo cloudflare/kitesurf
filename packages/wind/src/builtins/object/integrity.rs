@@ -130,6 +130,26 @@ fn restrict_in_shape(
         && vm.global_object != Some(id)
         && crate::vm::property::change_attributes(vm, id, restrict)
 }
+fn freeze_in_shape(vm: &mut Vm, id: ObjectId) -> bool {
+    let mut h = vm.heap.header(id);
+    if !matches!(
+        h.kind,
+        ObjectKind::Ordinary | ObjectKind::Closure | ObjectKind::NativeFn
+    ) || h.elements.is_some()
+        || vm.global_object == Some(id)
+    {
+        return false;
+    }
+    let Some(shape) = vm.heap.shapes.frozen_shape(h.shape) else {
+        return false;
+    };
+    if shape == crate::value::ShapeId::DICT {
+        return false;
+    }
+    h.shape = shape;
+    vm.heap.set_header(id, &h);
+    true
+}
 fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal: bool) -> R<Value> {
     let Some(id) = target.as_object() else {
         return Ok(target);
@@ -240,7 +260,12 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
             };
             PropertyFlags(old.0 & kept)
         };
-        if !restrict_in_shape(vm, id, restrict) {
+        let restricted = if freeze {
+            freeze_in_shape(vm, id)
+        } else {
+            restrict_in_shape(vm, id, restrict)
+        };
+        if !restricted {
             materialize_elements(vm, id)?;
             convert_dict(vm, id)?;
             let raw = vm.heap.header(id).aux;
@@ -265,6 +290,42 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
     }
     Ok(target)
 }
+/// Fast path for `Object.freeze(x)` on primitives and plain shaped objects without elements.
+/// Reuses `ShapeTable::frozen_shape` to skip closure/string completion and shape walks.
+#[inline(never)]
+pub(crate) fn freeze_shortcut(vm: &mut Vm, argc: usize, first: Value) -> Value {
+    if argc == 0 {
+        return Value::UNDEFINED;
+    }
+    let Some(id) = first.as_object() else {
+        return first;
+    };
+    let mut h = vm.heap.header(id);
+    if h.kind != ObjectKind::Ordinary
+        || h.elements.is_some()
+        || vm.global_object == Some(id)
+        || (h.shape != crate::value::ShapeId::EMPTY && !h.shape.is_dynamic())
+    {
+        return Value::EMPTY;
+    }
+    if h.shape != crate::value::ShapeId::EMPTY {
+        let Some(next) = vm.heap.shapes.frozen_shape(h.shape) else {
+            return Value::EMPTY;
+        };
+        if next == crate::value::ShapeId::DICT {
+            return Value::EMPTY;
+        }
+        h.shape = next;
+    }
+    let was_proto = h.flags & crate::heap::FLAG_IS_PROTO != 0;
+    h.flags = (h.flags & !FLAG_EXTENSIBLE) | FLAG_SEALED | FLAG_FROZEN;
+    vm.heap.set_header(id, &h);
+    if was_proto {
+        vm.heap.shapes.bump_proto_for_object(id);
+    }
+    first
+}
+
 pub(super) fn object_prevent_extensions(
     vm: &mut Vm,
     host: Host<'_>,

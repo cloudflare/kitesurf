@@ -997,7 +997,7 @@ pub(crate) use imp::{
     str_idx,
 };
 pub use imp::property_key_atom;
-pub(crate) use integrity::typed_array_prevent_extensions_blocked;
+pub(crate) use integrity::{freeze_shortcut, typed_array_prevent_extensions_blocked};
 #[path = "array_length.rs"]
 pub(crate) mod array_length;
 #[cfg(test)]

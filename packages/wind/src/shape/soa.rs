@@ -11,6 +11,8 @@ use super::{SHAPE_ALL_CONFIGURABLE, SHAPE_ALL_PLAIN_DATA};
 use crate::atom::Atom;
 use crate::value::ShapeId;
 
+pub(super) const UNSET_SHAPE: u32 = u32::MAX;
+
 /// Hot fields of one shape node: parent link, added property, and cached flags.
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeHot {
@@ -28,6 +30,7 @@ pub type Shape = ShapeHot;
 #[derive(Debug)]
 pub(super) struct ShapeCold {
     pub(super) computed_branches: u16,
+    pub(super) freeze_shape: u32,
     pub(super) transitions: Transitions,
     pub(super) lookup: Option<Box<ShapeLookup>>,
 }
@@ -77,6 +80,7 @@ impl ShapeCold {
     pub(super) fn reserved() -> Self {
         Self {
             computed_branches: 0,
+            freeze_shape: UNSET_SHAPE,
             transitions: Transitions::None,
             lookup: None,
         }
@@ -90,6 +94,7 @@ impl Clone for ShapeCold {
     fn clone(&self) -> Self {
         Self {
             computed_branches: self.computed_branches,
+            freeze_shape: self.freeze_shape,
             transitions: self.transitions.clone(),
             lookup: self.lookup.clone(),
         }

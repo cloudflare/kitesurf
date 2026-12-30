@@ -802,6 +802,7 @@ impl ShapeTable {
         });
         self.cold.push(ShapeCold {
             computed_branches: 0,
+            freeze_shape: soa::UNSET_SHAPE,
             transitions: Transitions::None,
             lookup,
         });
@@ -880,6 +881,45 @@ impl ShapeTable {
             if next == ShapeId::DICT {
                 return Some(ShapeId::DICT);
             }
+        }
+        Some(next)
+    }
+
+    /// Returns the frozen shape for `shape`, remembering the transition on `ShapeCold`.
+    /// Avoids collecting names and re-probing transition tables on repeated `Object.freeze`.
+    #[inline]
+    pub(crate) fn frozen_shape(&mut self, shape: ShapeId) -> Option<ShapeId> {
+        if shape == ShapeId::EMPTY {
+            return Some(ShapeId::EMPTY);
+        }
+        if !shape.is_dynamic() {
+            return None;
+        }
+        let cached = self.cold.get(shape.0 as usize)?.freeze_shape;
+        if cached != soa::UNSET_SHAPE {
+            return Some(ShapeId(cached));
+        }
+        self.frozen_shape_miss(shape)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn frozen_shape_miss(&mut self, shape: ShapeId) -> Option<ShapeId> {
+        let next = self.with_attributes(shape, |atom, old| {
+            if crate::vm::is_private_atom(atom) {
+                return old;
+            }
+            let kept = if old.is_accessor() {
+                !PropertyFlags::CONFIGURABLE.0
+            } else {
+                !(PropertyFlags::CONFIGURABLE.0 | PropertyFlags::WRITABLE.0)
+            };
+            PropertyFlags(old.0 & kept)
+        })?;
+        if next != ShapeId::DICT
+            && let Some(cold) = self.cold.get_mut(shape.0 as usize)
+        {
+            cold.freeze_shape = next.0;
         }
         Some(next)
     }
