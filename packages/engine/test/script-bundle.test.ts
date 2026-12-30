@@ -547,4 +547,102 @@ describe("buildScriptBundle source-map line positions", () => {
       expect(previousSource, marker).toBe(index);
     });
   });
+
+  it("maps lines accurately across run() and interleaved deferSteps[]", () => {
+    const bodies = [
+      "globalThis.__r0();\nvar a = 1;\n",
+      "globalThis.__d0();\nlet b = 2;\n",
+      "globalThis.__d1();\nconst c = 3;\n",
+    ];
+    const descriptors = [
+      classic(bodies[0]!),
+      module_("export const m0 = 1;"),
+      classic("", { src: "https://cdn.test/d0.js", defer: true, prefetchedSource: bodies[1]! }),
+      module_("export const m1 = 2;"),
+      classic("", { src: "https://cdn.test/d1.js", defer: true, prefetchedSource: bodies[2]! }),
+    ];
+    const cache = new Map();
+    for (const d of descriptors) {
+      const source = d.src ? d.prefetchedSource : d.body;
+      if (typeof source === "string") analyzeClassicSource(cache, source);
+    }
+    const bundle = buildScriptBundle(descriptors, { analysisCache: cache });
+    expect(bundle.deferAfterModule).toEqual({ 0: 0, 1: 1 });
+    const lines = bundle.classicRegularSource!.split("\n");
+    const { mappings, sources } = decodeMap(bundle.classicRegularSourceMapURL!);
+
+    expect(sources).toEqual(["inline#0", "https://cdn.test/d0.js", "https://cdn.test/d1.js"]);
+    let previousSource = 0;
+    bodies.forEach((body, index) => {
+      const marker = body.split("\n")[0]!;
+      const generated = lines.findIndex((line) => line === marker);
+      expect(generated, marker).toBeGreaterThanOrEqual(0);
+      const entry = mappings[generated] ?? "";
+      expect(entry.length, marker).toBeGreaterThan(0);
+      const delta = decodeFields(entry)[1] ?? 0;
+      previousSource += delta;
+      expect(previousSource, marker).toBe(index);
+    });
+  });
+});
+
+describe("buildScriptBundle defer/module interleaving", () => {
+  it("stays on the single-bundle fast path when no defer script follows a non-async module", () => {
+    const onlyDeferBeforeModule = buildScriptBundle([
+      classic("globalThis.r = 1;"),
+      classic("", { src: "/d.js", defer: true, prefetchedSource: "globalThis.d = 1;" }),
+      module_("globalThis.m = 1;"),
+    ]);
+    expect(onlyDeferBeforeModule.deferAfterModule).toEqual({});
+    expect(onlyDeferBeforeModule.classicRegularSource).not.toContain("deferSteps");
+
+    const deferAfterAsyncModule = buildScriptBundle([
+      module_("globalThis.am = 1;", { async: true }),
+      classic("", { src: "/d.js", defer: true, prefetchedSource: "globalThis.d = 1;" }),
+    ]);
+    expect(deferAfterAsyncModule.deferAfterModule).toEqual({});
+    expect(deferAfterAsyncModule.classicRegularSource).not.toContain("deferSteps");
+  });
+
+  it("splits defer scripts into deferSteps keyed by the preceding module index", () => {
+    const bundle = buildScriptBundle([
+      classic("", { src: "/d0.js", defer: true, prefetchedSource: "globalThis.d0 = 1;" }),
+      module_("globalThis.m0 = 1;"),
+      classic("", { src: "/d1.js", defer: true, prefetchedSource: "globalThis.d1 = 1;" }),
+      classic("", { src: "/d2.js", defer: true, prefetchedSource: "globalThis.d2 = 1;" }),
+      module_("", { src: "/missing.mjs", prefetchError: "HTTP 404", scriptDomIndex: 4 }),
+      classic("", { src: "/d3.js", defer: true, prefetchedSource: "globalThis.d3 = 1;" }),
+    ]);
+    expect(bundle.moduleScriptUrls).toHaveLength(2);
+    expect(bundle.moduleLoadErrors[1]).toMatchObject({ src: "/missing.mjs", domIndex: 4 });
+    expect(bundle.deferAfterModule).toEqual({ 0: 0, 1: 1 });
+    expect(bundle.classicRegularSource).toContain("deferSteps");
+    expect(bundle.classicRegularSource).toContain("globalThis.d0 = 1;");
+    expect(bundle.classicRegularSource).toContain("globalThis.d1 = 1;");
+    expect(bundle.classicRegularSource).toContain("globalThis.d2 = 1;");
+    expect(bundle.classicRegularSource).toContain("globalThis.d3 = 1;");
+  });
+
+  it.each([false, true])(
+    "primed analysis cache matches unprimed in interleaved mode (cdpDebug=%s)",
+    (cdpDebug) => {
+      const descriptors: ParentScriptDescriptor[] = [
+        classic("let a = 1;\nglobalThis.r = a;"),
+        module_("globalThis.m0 = 1;"),
+        classic("", {
+          src: "/d1.js",
+          defer: true,
+          prefetchedSource: "let b = 2;\nglobalThis.d1 = b;",
+        }),
+      ];
+      const cache = new Map();
+      for (const d of descriptors) {
+        const source = d.src ? d.prefetchedSource : d.body;
+        if (typeof source === "string" && source.length > 0) analyzeClassicSource(cache, source);
+      }
+      const primed = buildScriptBundle(descriptors, { cdpDebug, analysisCache: cache });
+      const unprimed = buildScriptBundle(descriptors, { cdpDebug });
+      expect(primed).toEqual(unprimed);
+    },
+  );
 });

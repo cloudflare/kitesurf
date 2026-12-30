@@ -79,6 +79,7 @@ import {
   startupModuleScriptCount,
   startupModuleScriptUrls,
   startupModuleLoadErrors,
+  startupDeferAfterModule,
   startupPixelFree,
   startupScriptDescriptors,
   startupUserAgent,
@@ -3917,11 +3918,14 @@ async function runPreNavBucket(
   }
 }
 
+type ClassicDeferStep = () => Promise<void>;
+
 async function runClassicRegularBucket(
   bundleExec: string[],
   scriptStartedAt: number,
   nowMs: () => number,
-) {
+): Promise<readonly ClassicDeferStep[]> {
+  let deferSteps: readonly ClassicDeferStep[] = [];
   try {
     const mod = await import("./__ks_user_classic_regular.js");
     bundleExec.push(
@@ -3931,11 +3935,15 @@ async function runClassicRegularBucket(
         JSON.stringify(Object.keys((mod && mod.default) || {})) +
         ")",
     );
+    const rawDeferSteps = (mod && mod.default && mod.default.deferSteps) || mod.deferSteps;
+    if (Array.isArray(rawDeferSteps)) {
+      deferSteps = rawDeferSteps;
+    }
     const run = (mod && mod.default && mod.default.run) || mod.run;
     if (typeof run !== "function") {
       bundleExec.push("classic:no-run-export");
       console.error("[kitesurf] classic regular bucket: no run() export", Object.keys(mod || {}));
-      return;
+      return deferSteps;
     }
     if (startupCdpDebug) {
       const CLASSIC_RUN_SOURCE_PREVIEW_CHARS = 80;
@@ -3951,7 +3959,7 @@ async function runClassicRegularBucket(
     await run();
     if (!startupCdpDebug) {
       bundleExec.push("classic:run-ok(ms=" + Math.round(nowMs() - scriptStartedAt) + ")");
-      return;
+      return deferSteps;
     }
     const diag: Partial<BundleDiag> = getInternalState().bundleDiag || {};
     const entered = !!diag.entered;
@@ -3986,6 +3994,53 @@ async function runClassicRegularBucket(
       text: "Uncaught",
     });
     console.error("[kitesurf] classic regular bucket threw: " + detail);
+  }
+  return deferSteps;
+}
+
+async function runClassicDeferStep(
+  step: ClassicDeferStep,
+  stepIndex: number,
+  bundleExec: string[],
+): Promise<void> {
+  try {
+    await step();
+  } catch (error) {
+    const CLASSIC_BUCKET_ERROR_DETAIL_CHARS = 200;
+    const detail = classicBucketErrorDetail(error);
+    bundleExec.push(
+      "defer[" + stepIndex + "]:threw(" + detail.slice(0, CLASSIC_BUCKET_ERROR_DETAIL_CHARS) + ")",
+    );
+    pushException(error, {
+      scriptId: "bundle:classic-regular",
+      url: "/__ks_user_classic_regular.js",
+      text: "Uncaught",
+    });
+    console.error("[kitesurf] classic defer step " + stepIndex + " threw: " + detail);
+  }
+}
+
+async function runInterleavedDeferStep(
+  deferSteps: readonly ClassicDeferStep[],
+  deferStepIndex: number,
+  pendingImports: Array<Promise<void>>,
+  hasMoreModules: boolean,
+  bundleExec: string[],
+): Promise<void> {
+  drainInitShims();
+  drainDeferParked();
+  if (pendingImports.length > 0) {
+    await NativePromise.race([
+      NativePromise.all(pendingImports.splice(0)),
+      nativeSleep(TLA_SETTLE_BUDGET_MS),
+    ]);
+  }
+  const step = deferSteps[deferStepIndex];
+  if (typeof step === "function") {
+    await runClassicDeferStep(step, deferStepIndex, bundleExec);
+  }
+  if (hasMoreModules) {
+    installInitShims();
   }
 }
 
@@ -4903,6 +4958,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         await runPreNavBucket(bundleExec, nowMs(), nowMs);
       }
     } else if (useBundle) {
+      let deferSteps: readonly ClassicDeferStep[] = [];
       if (startupHasClassicRegular) {
         bundleExec.push("classic:start");
         const scriptStartedAt = nowMs();
@@ -4911,7 +4967,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             getInternalState().bundleDiag = null;
           } catch {}
         }
-        await runClassicRegularBucket(bundleExec, scriptStartedAt, nowMs);
+        deferSteps = await runClassicRegularBucket(bundleExec, scriptStartedAt, nowMs);
       } else {
         bundleExec.push("classic:skipped(no-bundle)");
       }
@@ -4974,12 +5030,24 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               );
             },
           );
+        const runDeferAfter = async (moduleIndex: number): Promise<void> => {
+          const deferStepIndex = startupDeferAfterModule?.[moduleIndex];
+          if (deferStepIndex === undefined) return;
+          await runInterleavedDeferStep(
+            deferSteps,
+            deferStepIndex,
+            pendingImports,
+            moduleIndex + 1 < startupModuleScriptCount,
+            bundleExec,
+          );
+        };
         for (let moduleIndex = 0; moduleIndex < startupModuleScriptCount; moduleIndex++) {
           const loadError = startupModuleLoadErrors?.[moduleIndex];
           if (loadError) {
             dispatchModuleLoadError(loadError, parserScripts);
             moduleSuccessCount++;
             await NativePromise.resolve();
+            await runDeferAfter(moduleIndex);
             continue;
           }
           const moduleUrl = startupModuleScriptUrls[moduleIndex] ?? "";
@@ -5002,6 +5070,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             installInitShims();
             pendingImports.push(moduleImport);
           }
+          await runDeferAfter(moduleIndex);
         }
         if (pendingImports.length > 0) {
           drainInitShims();

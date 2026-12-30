@@ -10,6 +10,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { prefetchExternalScripts } from "../src/eval/prefetch-scripts.ts";
 
 const hoisted = vi.hoisted(() => ({
+  evalImpl: null as null | ((source: string) => void),
   importImpl: null as null | ((url: string, base: string) => Promise<unknown>),
 }));
 
@@ -17,7 +18,9 @@ vi.mock("../../page-script/src/wasm-glue.js", () => ({
   __setBridgeFetchResource: () => {},
   initSync: () => {},
   ks_bridge_install_desc_helpers: () => {},
-  ks_eval_page: () => {},
+  ks_eval_page: (source: string) => {
+    if (hoisted.evalImpl) hoisted.evalImpl(source);
+  },
   ks_import: (url: string, base: string) =>
     hoisted.importImpl ? hoisted.importImpl(url, base) : Promise.resolve(),
   DomHandle: class {
@@ -72,6 +75,7 @@ beforeAll(async () => {
 }, 30_000);
 
 beforeEach(() => {
+  hoisted.evalImpl = null;
   hoisted.importImpl = null;
   state.pageUrl = PAGE;
   state.documentUrl = PAGE;
@@ -353,5 +357,62 @@ describe("parser module refusals", () => {
     await scripts.runModulePhase(planOf([script]));
 
     expect(warns.filter((warning) => warning.includes("[Report Only]")).length).toBe(1);
+  });
+});
+
+describe("legacy plan defer and module order", () => {
+  it("runs classics first, then deferred classics and modules in document order", async () => {
+    const order: string[] = [];
+    globalThis.fetch = (async (input: any) => {
+      const url = typeof input === "string" ? input : input.url;
+      return new Response(`/* ${url} */`, {
+        status: 200,
+        headers: { "content-type": "text/javascript", "x-kitesurf-cors": "clean" },
+      });
+    }) as typeof fetch;
+    trusted.captureTrustedFetch();
+    hoisted.evalImpl = (source: string) => {
+      const match = /\/\* (https:\/\/[^ ]+) \*\//.exec(source);
+      order.push("classic:" + (match?.[1] ?? "unknown"));
+    };
+    hoisted.importImpl = async (url: string) => {
+      order.push("module:" + url);
+    };
+
+    const d1 = { ...classic("/d1.js"), defer: true, nodeId: 10 };
+    const m1 = moduleScript("/m1.js", 2);
+    const r1 = { ...classic("/r1.js"), nodeId: 1 };
+    const d2 = { ...classic("/d2.js"), defer: true, nodeId: 20 };
+    const m2 = moduleScript("/m2.js", 5);
+    const plan = scripts.planScripts([d1, m1, r1, d2, m2]);
+
+    expect(plan.regular.map((s: any) => s.src)).toEqual(["/r1.js"]);
+    expect(plan.postParse.map((s: any) => s.src)).toEqual(["/d1.js", "/m1.js", "/d2.js", "/m2.js"]);
+
+    state.resolveNodeId = (id: number) => ({
+      dispatchEvent: (event: any) => {
+        order.push(`event:${id}:${event.type}`);
+        return true;
+      },
+    });
+    stateModule.ksEventCtors.Event = class {
+      type: string;
+      constructor(type: string) {
+        this.type = type;
+      }
+    };
+
+    await scripts.runRegularPhase(plan);
+    await scripts.runModulePhase(plan);
+    expect(order).toEqual([
+      "classic:https://page.test/r1.js",
+      "event:1:load",
+      "classic:https://page.test/d1.js",
+      "event:10:load",
+      "module:https://page.test/m1.js",
+      "classic:https://page.test/d2.js",
+      "event:20:load",
+      "module:https://page.test/m2.js",
+    ]);
   });
 });

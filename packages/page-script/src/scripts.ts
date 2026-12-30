@@ -51,6 +51,8 @@ export interface ScriptPlan {
   deferred: ScriptDescriptor[];
   async_: ScriptDescriptor[];
   modules: ScriptDescriptor[];
+  // Deferred classic and module scripts in document order; executed together post-parse.
+  postParse?: ScriptDescriptor[];
   // Keyed by descriptor: two elements with one URL may differ in nonce, integrity or CORS.
   sourceCache: Map<ScriptDescriptor, Promise<FetchResult>>;
 }
@@ -200,15 +202,18 @@ export function planScripts(scripts: ScriptDescriptor[]): ScriptPlan {
   const deferred: ScriptDescriptor[] = [];
   const async_: ScriptDescriptor[] = [];
   const modules: ScriptDescriptor[] = [];
+  const postParse: ScriptDescriptor[] = [];
   for (const script of scripts) {
     if (script.kind === "module") {
       modules.push(script);
+      postParse.push(script);
       continue;
     }
     if (script.async && script.src) {
       async_.push(script);
     } else if (script.defer && script.src) {
       deferred.push(script);
+      postParse.push(script);
     } else {
       regular.push(script);
     }
@@ -245,7 +250,7 @@ export function planScripts(scripts: ScriptDescriptor[]): ScriptPlan {
     if (script.kind !== "module") startFetch(script, url);
   }
 
-  return { regular, deferred, async_, modules, sourceCache };
+  return { regular, deferred, async_, modules, postParse, sourceCache };
 }
 
 // The legacy plan runs in the document it scanned, so the scanned node id names the element.
@@ -256,6 +261,27 @@ function fireScriptLifecycle(script: ScriptDescriptor, ok: boolean): void {
     element = state.resolveNodeId(script.nodeId);
   } catch {}
   dispatchLifecycle(element, ok ? "load" : "error", { bubbles: false, cancelable: false });
+}
+
+async function runDeferredClassic(plan: ScriptPlan, script: ScriptDescriptor): Promise<void> {
+  const url = script._resolvedUrl;
+  if (!url) {
+    fireScriptLifecycle(script, false);
+    return;
+  }
+  const fetchResult = await plan.sourceCache.get(script);
+  if (!fetchResult || !fetchResult.ok) {
+    console.error(
+      "[kitesurf] deferred <script src> fetch failed for " +
+        url +
+        ": " +
+        fetchErrorDetail(fetchResult),
+    );
+    fireScriptLifecycle(script, false);
+    return;
+  }
+  await runOneClassic(fetchResult.source, url);
+  fireScriptLifecycle(script, true);
 }
 
 export async function runRegularPhase(plan: ScriptPlan): Promise<void> {
@@ -287,25 +313,10 @@ export async function runRegularPhase(plan: ScriptPlan): Promise<void> {
       else reportBlocked(pre);
     }
   }
-  for (const script of plan.deferred) {
-    const url = script._resolvedUrl;
-    if (!url) {
-      fireScriptLifecycle(script, false);
-      continue;
+  if (!plan.postParse) {
+    for (const script of plan.deferred) {
+      await runDeferredClassic(plan, script);
     }
-    const fetchResult = await plan.sourceCache.get(script);
-    if (!fetchResult || !fetchResult.ok) {
-      console.error(
-        "[kitesurf] deferred <script src> fetch failed for " +
-          url +
-          ": " +
-          fetchErrorDetail(fetchResult),
-      );
-      fireScriptLifecycle(script, false);
-      continue;
-    }
-    await runOneClassic(fetchResult.source, url);
-    fireScriptLifecycle(script, true);
   }
 }
 
@@ -388,66 +399,75 @@ function inlineModuleUrl(baseUrl: string): string {
   return url.toString();
 }
 
-export async function runModulePhase(plan: ScriptPlan): Promise<void> {
-  // HTML evaluates parser-inserted modules in document order.
-  for (const script of plan.modules) {
-    const url = script.src ? (script._resolvedUrl ?? null) : null;
-    const source = script.src ? "" : script.body || "";
-    if (script.src && !url) {
-      console.error("[kitesurf] cannot resolve module <script src>: " + String(script.src));
-      continue;
-    }
-    if (!script.src && !source.trim()) continue;
-    // A parser module passes the parser gate, not the insert gate: 'strict-dynamic' does not
-    // admit it, and an inline body is checked before it is registered under an inline URL.
-    const pre = await parserScriptAllowed({
-      url,
+async function runOneModule(script: ScriptDescriptor): Promise<void> {
+  const url = script.src ? (script._resolvedUrl ?? null) : null;
+  const source = script.src ? "" : script.body || "";
+  if (script.src && !url) {
+    console.error("[kitesurf] cannot resolve module <script src>: " + String(script.src));
+    return;
+  }
+  if (!script.src && !source.trim()) return;
+  // A parser module passes the parser gate, not the insert gate: 'strict-dynamic' does not
+  // admit it, and an inline body is checked before it is registered under an inline URL.
+  const pre = await parserScriptAllowed({
+    url,
+    nonce: script.nonce,
+    integrity: script.integrity,
+    module: true,
+    ...(url === null ? { body: source } : {}),
+  });
+  reportOnly(pre);
+  if (!pre.allowed) {
+    reportBlocked(pre);
+    fireScriptLifecycle(script, false);
+    return;
+  }
+  let moduleUrl: string;
+  if (url) {
+    moduleUrl = url;
+    setEntryModuleGateAttributes(url, {
       nonce: script.nonce,
       integrity: script.integrity,
-      module: true,
-      ...(url === null ? { body: source } : {}),
+      parser: true,
     });
-    reportOnly(pre);
-    if (!pre.allowed) {
-      reportBlocked(pre);
-      fireScriptLifecycle(script, false);
-      continue;
-    }
-    let moduleUrl: string;
-    if (url) {
-      moduleUrl = url;
-      setEntryModuleGateAttributes(url, {
-        nonce: script.nonce,
-        integrity: script.integrity,
-        parser: true,
-      });
-    } else {
-      try {
-        moduleUrl = inlineModuleUrl(state.pageUrl || "about:blank");
-      } catch {
-        console.error("[kitesurf] cannot address inline module for " + state.pageUrl);
-        continue;
-      }
-      inlineModuleSources.set(moduleUrl, source);
-      // No integrity for inline source, but its imports inherit its nonce.
-      setEntryModuleGateAttributes(moduleUrl, {
-        nonce: script.nonce,
-        integrity: null,
-        parser: true,
-      });
-    }
+  } else {
     try {
-      await ks_import(moduleUrl, state.pageUrl || "about:blank");
-    } catch (err) {
-      console.error("[" + (script.src ? moduleUrl : "<inline-module>") + "]", err);
-      // A refused fetch (CSP, integrity, MIME) fails the element, as runRegularPhase does for
-      // classics. A module that throws while evaluating still fires load in a browser, so the
-      // event follows the gate's failed URLs, not the rejection text the page can write.
-      const reason = err instanceof Error ? err.message : String(err);
-      if (importHitFailedFetch(reason)) fireScriptLifecycle(script, false);
-    } finally {
-      inlineModuleSources.delete(moduleUrl);
-      clearEntryModuleGateAttributes(moduleUrl);
+      moduleUrl = inlineModuleUrl(state.pageUrl || "about:blank");
+    } catch {
+      console.error("[kitesurf] cannot address inline module for " + state.pageUrl);
+      return;
+    }
+    inlineModuleSources.set(moduleUrl, source);
+    // No integrity for inline source, but its imports inherit its nonce.
+    setEntryModuleGateAttributes(moduleUrl, {
+      nonce: script.nonce,
+      integrity: null,
+      parser: true,
+    });
+  }
+  try {
+    await ks_import(moduleUrl, state.pageUrl || "about:blank");
+  } catch (err) {
+    console.error("[" + (script.src ? moduleUrl : "<inline-module>") + "]", err);
+    // A refused fetch (CSP, integrity, MIME) fails the element, as runRegularPhase does for
+    // classics. A module that throws while evaluating still fires load in a browser, so the
+    // event follows the gate's failed URLs, not the rejection text the page can write.
+    const reason = err instanceof Error ? err.message : String(err);
+    if (importHitFailedFetch(reason)) fireScriptLifecycle(script, false);
+  } finally {
+    inlineModuleSources.delete(moduleUrl);
+    clearEntryModuleGateAttributes(moduleUrl);
+  }
+}
+
+export async function runModulePhase(plan: ScriptPlan): Promise<void> {
+  // HTML evaluates parser-inserted deferred classic and module scripts in document order.
+  const postParse = plan.postParse ?? plan.modules;
+  for (const script of postParse) {
+    if (script.kind === "module") {
+      await runOneModule(script);
+    } else {
+      await runDeferredClassic(plan, script);
     }
   }
 }

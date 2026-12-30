@@ -440,6 +440,7 @@ export function getOrCreatePageScript({
   const moduleScriptUrls = scriptBundle ? scriptBundle.moduleScriptUrls : [];
   const moduleScriptCount = moduleScriptUrls.length;
   const moduleLoadErrors = scriptBundle ? scriptBundle.moduleLoadErrors : {};
+  const deferAfterModule = scriptBundle ? scriptBundle.deferAfterModule : {};
   // A baked JSON record's namespace is only trustworthy for an import that asks for JSON.
   const jsonModuleUrls = scriptBundle
     ? Object.entries(scriptBundle.additionalModules)
@@ -514,6 +515,7 @@ export const hasClassicAsync = ${JSON.stringify(hasClassicAsync)};
 export const moduleScriptCount = ${JSON.stringify(moduleScriptCount)};
 export const moduleScriptUrls = ${JSON.stringify(moduleScriptUrls)};
 export const moduleLoadErrors = ${JSON.stringify(moduleLoadErrors)};
+export const deferAfterModule = ${JSON.stringify(deferAfterModule)};
 export const jsonModuleUrls = ${JSON.stringify(jsonModuleUrls)};
 export const cdpDebug = ${JSON.stringify(cdpDebug)};
 export const lagWatchdog = ${JSON.stringify(lagWatchdog)};
