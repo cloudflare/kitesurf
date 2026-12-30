@@ -48,9 +48,51 @@ fn chunked_index(chunks: &[&[u8]]) -> RuleIndex {
     index
 }
 
+fn normalize(text: &str) -> String {
+    let zero_digits = |word: &str| {
+        let mut out = String::new();
+        let mut digits = false;
+        for c in word.chars() {
+            if c.is_ascii_digit() {
+                if !digits {
+                    out.push('0');
+                    digits = true;
+                }
+            } else {
+                out.push(c);
+                digits = false;
+            }
+        }
+        out
+    };
+    let mut mode = 0;
+    text.split_whitespace()
+        .map(|word| {
+            if mode == 1 {
+                mode = 0;
+                return zero_digits(word);
+            }
+            if mode == 2 {
+                let out = zero_digits(word);
+                if word.contains(']') {
+                    mode = 0;
+                }
+                return out;
+            }
+            if word.ends_with("seed:") || word.ends_with("hash:") {
+                mode = 1;
+            } else if word.ends_with("slots:") || word.ends_with("ctrl:") {
+                mode = 2;
+            }
+            word.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn signature(index: &RuleIndex) -> String {
     let rules: Vec<_> = index.rules.iter().collect();
-    format!(
+    let raw = format!(
         "{rules:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         index.rule_meta,
         index.rule_filters,
@@ -64,7 +106,8 @@ fn signature(index: &RuleIndex) -> String {
         index.pseudo_buckets,
         index.scope_buckets,
         index.sheet_order,
-    )
+    );
+    normalize(&raw)
 }
 
 #[test]

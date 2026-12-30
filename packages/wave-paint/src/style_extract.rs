@@ -808,6 +808,7 @@ fn resolve_lp_f64(lp: &LengthPercentage, basis: f32) -> f64 {
     f64::from(lp.resolve(Length::new(basis.max(0.0))).px())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_svg_arc(
     path: &mut BezPath,
     from: (f64, f64),
@@ -851,7 +852,10 @@ fn clip_path_shape(path: BezPath, fill: FillRule) -> Option<ClipShape> {
         PathEl::CurveTo(a, b, p) => ok(*a) && ok(*b) && ok(*p),
         PathEl::ClosePath => true,
     });
-    in_range.then(|| match fill {
+    if !in_range {
+        return None;
+    }
+    Some(match fill {
         FillRule::Nonzero => ClipShape::Path(path),
         FillRule::Evenodd => ClipShape::EvenOddPath(path),
     })
@@ -1653,6 +1657,7 @@ pub(crate) struct LayerGeometry {
 
 /// Which box of the element a layer uses for its origin or clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum BoxKind {
     BorderBox,
     PaddingBox,

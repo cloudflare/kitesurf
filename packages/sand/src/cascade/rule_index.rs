@@ -1640,7 +1640,7 @@ enum StateRelation {
 }
 
 impl StateRelation {
-    fn from_combinator(self, comb: Combinator) -> Self {
+    fn with_combinator(self, comb: Combinator) -> Self {
         match comb {
             Combinator::Descendant | Combinator::Child => Self::Descendant,
             Combinator::SubsequentSibling => Self::Siblings,
@@ -1709,7 +1709,7 @@ fn collect_state_ops(
     for op in ops {
         let scope = forced.unwrap_or_else(|| relation.scope());
         match op {
-            SelectorOp::Combinator(comb) => relation = relation.from_combinator(*comb),
+            SelectorOp::Combinator(comb) => relation = relation.with_combinator(*comb),
             SelectorOp::Pseudo(PseudoClass::State(state)) => record_state_scope(map, *state, scope),
             SelectorOp::Pseudo(PseudoClass::AnyLink) => {
                 record_state_scope(map, ElementState::LINK.union(ElementState::VISITED), scope)

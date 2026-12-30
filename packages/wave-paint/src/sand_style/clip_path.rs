@@ -145,6 +145,7 @@ fn resolve_ellipse_radius(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_svg_arc(
     path: &mut BezPath,
     from: (f64, f64),
@@ -188,7 +189,10 @@ fn clip_path_shape(path: BezPath, fill: FillRule) -> Option<ClipShape> {
         PathEl::CurveTo(a, b, p) => ok(*a) && ok(*b) && ok(*p),
         PathEl::ClosePath => true,
     });
-    in_range.then(|| match fill {
+    if !in_range {
+        return None;
+    }
+    Some(match fill {
         FillRule::Nonzero => ClipShape::Path(path),
         FillRule::Evenodd => ClipShape::EvenOddPath(path),
     })
@@ -384,7 +388,7 @@ fn commands_to_clip(
             ShapeCommand::Arc(abs, x, y, rx, ry, cw, large, rotate) => {
                 let end = endpoint(pool, *abs, *x, *y, rect, current);
                 let (rx, ry) = arc_radii(pool, *rx, *ry, diagonal, is_path);
-                let zero = rx == 0.0 && ry.map_or(true, |value| value == 0.0);
+                let zero = rx == 0.0 && ry.is_none_or(|value| value == 0.0);
                 if is_path && zero {
                     let hx = resolve_length(pool, *x, rect.width);
                     let vy = resolve_length(pool, *y, rect.height);

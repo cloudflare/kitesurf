@@ -19,13 +19,17 @@ fn sheets_of(doc: &Document) -> (SandSheets, Vec<SheetKey>) {
     let mut sheets = SandSheets::new();
     let mut keys = Vec::new();
     for owned in collect_author_sheets(doc) {
-        let tree = match owned.owner {
+        let owner = owned.owner.map(|node| {
+            let generation = doc.node_slot_generation(node.0).expect("slot generation");
+            NodeId::from_parts(node.0, generation).expect("node id")
+        });
+        let tree = match owner {
             Some(node) => SheetTree::Shadow(node),
             None => SheetTree::Document,
         };
         let spec = SheetSpec {
             css: Arc::from(owned.css),
-            owner: owned.owner,
+            owner,
             tree,
             media: None,
             disabled: false,
@@ -90,7 +94,16 @@ fn counter_style_lookup_matches_stylo_across_trees() {
     let shadow_css = "@counter-style one { system: cyclic; symbols: s } @counter-style inner { system: cyclic; symbols: t }";
     doc.add_shadow_stylesheet(sh, shadow_css);
     doc.resolve_styles();
-    let (sheets, _) = sheets_of(&doc);
+    let (mut sheets, _) = sheets_of(&doc);
+    let spec = SheetSpec {
+        css: Arc::from(shadow_css),
+        owner: Some(sh),
+        tree: SheetTree::Shadow(sh),
+        media: None,
+        disabled: false,
+    };
+    sheets.add_sheet(spec, &DefaultMediaEnv::default());
+    sheets.publish();
     for name in ["one", "two", "inner", "missing"] {
         for scope in [doc.root(), sh] {
             let atom = Atom::from(name);

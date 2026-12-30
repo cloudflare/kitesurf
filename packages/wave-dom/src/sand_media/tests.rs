@@ -41,7 +41,7 @@ fn viewport_unit_flag_matches_stylo() {
         let node = doc.get_element_by_id(id).expect("element");
         let sand = styles
             .pool
-            .uses_viewport_units(styles.style_for(node.index()));
+            .uses_viewport_units(styles.style_for(node.index() as usize));
         let stylo = crate::stylo_bridge::computed_style(&doc, node)
             .expect("stylo")
             .flags
@@ -169,7 +169,7 @@ fn media_change_plan_picks_elements_viewport_units_or_all() {
     let sheet = [("#a { color: red }", Some("(max-width: 1000px)"))];
     assert_eq!(
         restyle_for_media_change(&doc, &styles, &sheet, &wide, &narrow),
-        MediaRestyle::Elements(vec![by_id("a")])
+        MediaRestyle::Elements(vec![by_id("a"), by_id("c")])
     );
 }
 

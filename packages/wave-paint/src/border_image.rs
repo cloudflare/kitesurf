@@ -453,11 +453,8 @@ pub(crate) fn resolve_border_image(
         Image::None => return None,
         Image::Url(url) => {
             let url_str = url.url().map(|u| u.as_str()).unwrap_or("");
-            let Some((hash, natural_width, natural_height)) =
-                provider.and_then(|p| node.and_then(|n| p.background_image(n, url_str)))
-            else {
-                return None;
-            };
+            let (hash, natural_width, natural_height) =
+                provider.and_then(|p| node.and_then(|n| p.background_image(n, url_str)))?;
             if non_positive(natural_width) || non_positive(natural_height) {
                 return None;
             }

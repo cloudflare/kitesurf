@@ -238,11 +238,9 @@ impl<'a> PlanBuilder<'a> {
                 continue;
             }
             let visible = self.is_visible(child, facts, origin, transformed, &mut scratch.state);
-            if !visible {
-                if !has_children || self.clips_both_axes(child, &mut scratch.state) {
-                    plan.culled_count += 1;
-                    continue;
-                }
+            if !visible && (!has_children || self.clips_both_axes(child, &mut scratch.state)) {
+                plan.culled_count += 1;
+                continue;
             }
             let legacy_clip = self.legacy_clip_for(child, origin, scratch);
             if legacy_clip.is_some_and(rect_is_empty) {

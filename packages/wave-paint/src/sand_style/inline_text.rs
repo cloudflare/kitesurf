@@ -52,7 +52,7 @@ fn run_cull_reach(pool: &StylePool, style: StyleId, font_size_px: f32) -> f32 {
     reach
 }
 
-pub fn text_run_cull_reach(
+pub(crate) fn text_run_cull_reach(
     ctx: &bt::LinePaintContext<'_>,
     styles: &DocumentStyles,
     doc: &Document,
@@ -97,7 +97,7 @@ fn decoration_reach(pool: &StylePool, style: StyleId, target: PhysicalRect) -> f
     reach.max(b.top.max(b.right).max(b.bottom).max(b.left))
 }
 
-pub fn decoration_cull_reach(
+pub(crate) fn decoration_cull_reach(
     ctx: &bt::LinePaintContext<'_>,
     styles: &DocumentStyles,
     doc: &Document,
@@ -160,11 +160,17 @@ pub fn inline_element_has_effects(pool: &StylePool, style: StyleId) -> bool {
 
 pub fn is_inline_level_style(pool: &StylePool, style: StyleId) -> bool {
     use DisplayMode as D;
-    match pool.get(style).display {
-        D::Inline | D::InlineBlock | D::InlineFlex | D::InlineGrid => true,
-        D::InlineTable | D::InlineListItem | D::InlineFlowRootListItem | D::Ruby => true,
-        _ => false,
-    }
+    matches!(
+        pool.get(style).display,
+        D::Inline
+            | D::InlineBlock
+            | D::InlineFlex
+            | D::InlineGrid
+            | D::InlineTable
+            | D::InlineListItem
+            | D::InlineFlowRootListItem
+            | D::Ruby
+    )
 }
 
 pub fn inline_axis(pool: &StylePool, style: StyleId) -> (WritingMode, Direction) {
@@ -314,12 +320,17 @@ pub fn is_decoration_boundary(
 
 pub fn is_item_container(pool: &StylePool, style: StyleId) -> bool {
     use DisplayMode as D;
-    match pool.get(style).display {
-        D::Flex | D::InlineFlex | D::Grid | D::InlineGrid => true,
-        D::FlowRoot | D::FlowRootListItem => true,
-        D::InlineFlowRootListItem | D::InlineBlock => true,
-        _ => false,
-    }
+    matches!(
+        pool.get(style).display,
+        D::Flex
+            | D::InlineFlex
+            | D::Grid
+            | D::InlineGrid
+            | D::FlowRoot
+            | D::FlowRootListItem
+            | D::InlineFlowRootListItem
+            | D::InlineBlock
+    )
 }
 
 pub fn generated_text_fill(pool: &StylePool, style: StyleId) -> Rgba8 {

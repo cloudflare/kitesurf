@@ -455,19 +455,26 @@ pub(crate) fn write_lp(value: LengthPct, out: &mut String) {
     }
 }
 
+fn write_sum_item(item: &CalcNode, out: &mut String, sub_neg: bool) {
+    match item {
+        CalcNode::Linear { px, pct } => write_calc_linear(*px, *pct, out),
+        _ => write_calc_node_mode(item, out, sub_neg),
+    }
+}
+
 fn write_sum_items(items: &[CalcNode], out: &mut String, sub_neg: bool) {
     for (i, item) in items.iter().enumerate() {
         if i == 0 {
-            write_calc_node_mode(item, out, sub_neg);
+            write_sum_item(item, out, sub_neg);
             continue;
         }
         if !sub_neg {
             out.push_str(" + ");
-            write_calc_node_mode(item, out, sub_neg);
+            write_sum_item(item, out, sub_neg);
             continue;
         }
         let mut text = String::new();
-        write_calc_node_mode(item, &mut text, sub_neg);
+        write_sum_item(item, &mut text, sub_neg);
         if let Some(rest) = text.strip_prefix('-') {
             out.push_str(" - ");
             out.push_str(rest.trim_start());

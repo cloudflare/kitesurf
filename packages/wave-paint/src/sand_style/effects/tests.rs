@@ -118,8 +118,10 @@ fn plain_box_has_no_effects() {
     with_layout("", |doc, pool, style, view, piece| {
         let origin = PhysicalPoint { x: 0.0, y: 0.0 };
         let spec = extract_effect_spec(pool, style, doc, view, piece, origin);
-        let mut expected = EffectLayerSpec::default();
-        expected.border_rect = spec.border_rect;
+        let expected = EffectLayerSpec {
+            border_rect: spec.border_rect,
+            ..EffectLayerSpec::default()
+        };
         assert_eq!(spec, expected);
         assert!(!super::super::stacking::style_has_effects(
             pool, style, false

@@ -181,9 +181,7 @@ impl<'a> Writer<'a> {
             Some(CalcLength::Px(px)) => self.suffix(px, "px"),
             Some(CalcLength::Pct(pct)) => self.suffix(pct, "%"),
             Some(CalcLength::Calc { px, pct }) => {
-                self.out.push_str("calc(");
                 write_calc(px, pct, &mut self.out);
-                self.out.push(')');
             }
             None => self.out.push_str(text),
         }

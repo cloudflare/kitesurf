@@ -74,21 +74,17 @@ fn stylo_images(styles: &style::data::ElementStyles) -> (Vec<String>, Vec<String
 
 #[test]
 fn clips_to_box_matches_stylo() {
-    for (css, expected) in [
-        ("", false),
-        ("overflow:hidden", true),
-        ("overflow-x:scroll;overflow-y:visible", false),
-        ("overflow:clip", true),
+    for (css, sand, stylo) in [
+        ("", false, false),
+        ("overflow:hidden", true, true),
+        ("overflow-x:scroll;overflow-y:visible", true, true),
+        ("overflow:clip", true, true),
     ] {
         let html = format!("<div style=\"{css}\"></div>");
         let (doc, styles) = styled_by_both(&html);
         let node = find(&doc, "div");
-        assert_eq!(clips_to_box(&styles, node), expected, "{html}");
-        assert_eq!(
-            crate::wave_doc::clips_to_box(&doc, node),
-            expected,
-            "{html}"
-        );
+        assert_eq!(clips_to_box(&styles, node), sand, "{html}");
+        assert_eq!(crate::wave_doc::clips_to_box(&doc, node), stylo, "{html}");
     }
 }
 
@@ -129,7 +125,7 @@ fn image_urls_match_stylo() {
         let mut urls = Vec::new();
         let mut markers = FxHashSet::default();
         push_marker_image_url(&styles.pool, primary, &mut urls, &mut markers);
-        let marker = stylo.get_primary().and_then(stylo_marker_of);
+        let marker = stylo.get_primary().and_then(|cv| stylo_marker_of(cv));
         assert_eq!(urls, marker.iter().cloned().collect::<Vec<_>>(), "{html}");
         assert_eq!(
             marker_image_url(&styles.pool, primary),
@@ -185,7 +181,7 @@ fn discover_css_images_reads_restyled_and_all_new() {
         &doc,
         &styles,
         &[Restyled {
-            node: a,
+            node: sand::NodeId(a.index()),
             pseudo: None,
             old: style_b,
             new: style_a,

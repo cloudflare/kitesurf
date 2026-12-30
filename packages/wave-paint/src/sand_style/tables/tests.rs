@@ -116,7 +116,7 @@ fn text_field_style_reads_match_stylo() {
         let html = format!("<input style=\"{css}\">");
         let (styles, style, cv) = styled(&html, "input");
         let pool = &styles.pool;
-        let label = format!("{css}");
+        let label = css;
         assert_eq!(
             draws_native_box(pool, Some(style)),
             crate::draws_native_box(Some(&cv)),

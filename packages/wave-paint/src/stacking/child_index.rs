@@ -169,6 +169,19 @@ impl ChildIndex {
     }
 }
 
+fn widen_spans(spans: &mut [(Piece, f32, f32)], k: usize, span: (f32, f32)) -> bool {
+    if spans[k].1 <= span.0 && spans[k].2 >= span.1 {
+        return true;
+    }
+    for s in &mut spans[..=k] {
+        s.1 = s.1.min(span.0);
+    }
+    for s in &mut spans[k..] {
+        s.2 = s.2.max(span.1);
+    }
+    false
+}
+
 impl PlanStyleCache {
     /// Index the subtrees in `stale` again, keep the rest and widen their ancestors' bands.
     /// The index goes when `stale` is `None`.
@@ -220,17 +233,11 @@ impl PlanStyleCache {
                     if place.is_ok() {
                         break;
                     }
-                    if span.0.is_finite() && span.1.is_finite() {
-                        if parent_index.spans[k].1 <= span.0 && parent_index.spans[k].2 >= span.1 {
-                            break;
-                        }
-                        for s in &mut parent_index.spans[..=k] {
-                            s.1 = s.1.min(span.0);
-                        }
-                        for s in &mut parent_index.spans[k..] {
-                            s.2 = s.2.max(span.1);
-                        }
-                    } else if let Err(at) = place {
+                    let finite = span.0.is_finite() && span.1.is_finite();
+                    if finite && widen_spans(&mut parent_index.spans, k, span) {
+                        break;
+                    }
+                    if let (false, Err(at)) = (finite, place) {
                         let mut unbounded = parent_index.unbounded.to_vec();
                         unbounded.insert(at, slot);
                         parent_index.unbounded = unbounded.into_boxed_slice();

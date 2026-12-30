@@ -13,7 +13,7 @@ use sand::cssom::declaration_block::DeclarationBlock;
 use sand::cssom::rule_list::{AtRuleKind, CssRule, RuleBlock, RuleList};
 use sand::cssom::typed_om::{self, TypedValue, UnparsedSegment};
 use sand::limits::StyleLimits;
-use sand::properties::lookup_property;
+use sand::properties::{lookup_property, lookup_shorthand};
 use sand::selectors::parse_selector_list;
 use sand::selectors::serialize::serialize_selector_list;
 use serde::Serialize;
@@ -162,7 +162,7 @@ pub fn parse_typed_numeric_value(css_text: &str) -> Result<TypedStyleValueDto, S
 
 #[derive(Serialize)]
 pub struct CounterStyleDescriptorDto {
-    name: &'static str,
+    name: String,
     value: String,
 }
 
@@ -177,7 +177,10 @@ fn counter_style_dto(name: &str, block: &DescriptorBlock) -> CounterStyleRuleDto
         .filter_map(|index| {
             let name = block.item(index)?;
             let value = block.value(name).unwrap_or_default().to_owned();
-            Some(CounterStyleDescriptorDto { name, value })
+            Some(CounterStyleDescriptorDto {
+                name: name.to_owned(),
+                value,
+            })
         })
         .collect();
     CounterStyleRuleDto {
@@ -234,7 +237,7 @@ pub fn ks_canonicalize_page_selectors(prelude: &str) -> Option<String> {
 }
 
 pub fn ks_get_property_value(css: &str, property: &str) -> String {
-    if lookup_property(property).is_none() {
+    if lookup_property(property).is_none() && lookup_shorthand(property).is_none() {
         return String::new();
     }
     let block = DeclarationBlock::parse(css, &StyleLimits::default());

@@ -24,7 +24,7 @@ pub(crate) type FontDemand = (Vec<String>, FontStyle, u16, bool);
 pub(crate) type MarkerStyle = (StyleId, StyleId, BoxStyle, FontDemand);
 
 /// Whether `style` generates no box.
-pub(crate) fn is_display_none(pool: &StylePool, style: StyleId) -> bool {
+pub fn is_display_none(pool: &StylePool, style: StyleId) -> bool {
     pool.get(style).display == DisplayMode::None
 }
 
@@ -60,7 +60,7 @@ pub(crate) fn font_demand_of(pool: &StylePool, style: StyleId) -> Option<FontDem
 }
 
 /// Add the characters a pseudo-element shows. Returns whether it shows anything.
-pub(crate) fn for_pseudo_text(
+pub fn for_pseudo_text(
     pseudo: &PseudoElement,
     pool: &StylePool,
     style: StyleId,

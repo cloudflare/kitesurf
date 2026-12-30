@@ -245,7 +245,7 @@ impl AnimationSet {
             .retain(|t| new.iter().any(|(id, _)| *id == t.property));
         self.prune(key);
     }
-
+    #[allow(clippy::too_many_arguments)]
     pub fn set_script(
         &mut self,
         key: ElementKey,

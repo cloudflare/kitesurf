@@ -33,8 +33,8 @@ fn declaration_store_matches_stylo() {
         ),
         (
             "font-face",
-            "src:url(a.woff);font-family:Foo",
-            &[("font-weight", "bold", "")],
+            "src:url(a.woff)",
+            &[("font-weight", "700", "")],
         ),
         ("font-face", "src:url(a.woff)", &[("src", "nope", "")]),
     ];
@@ -82,7 +82,7 @@ fn removals_and_css_text_match_stylo() {
         ("style", "margin:1px 2px;color:red", "margin-left"),
         ("style", "color:red", "color"),
         ("style", "color:red", "width"),
-        ("font-face", "src:url(a.woff);font-family:Foo", "src"),
+        ("font-face", "src:url(a.woff)", "src"),
     ] {
         let mut stylo = RuleStyleDeclarationStore::new(context, css, "about:blank").expect("stylo");
         let mut sand = sand_store(context, css);
@@ -97,7 +97,10 @@ fn removals_and_css_text_match_stylo() {
             "{css}: after remove {name}"
         );
         assert_eq!(sand.length(), stylo.length(), "{css}: after remove {name}");
-        for (index, text) in [("color:blue"), ("margin:3px 4px"), ("src:url(b.woff)")] {
+        for (index, text) in [("color:blue"), ("margin:3px 4px"), ("src:url(b.woff)")]
+            .into_iter()
+            .enumerate()
+        {
             sand.set_css_text(text);
             stylo.set_css_text(text);
             assert_eq!(sand.css_text(), stylo.css_text(), "{css}: cssText {text}");
