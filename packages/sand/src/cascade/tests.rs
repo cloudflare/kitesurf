@@ -6859,3 +6859,23 @@ fn state_pseudo_class_after_a_pseudo_element() {
         Some("rgb(255, 0, 0)")
     );
 }
+
+#[test]
+fn initial_pseudo_style_inherits_and_resets_layout() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let parent = element(
+        &mut dom,
+        root,
+        "div",
+        &[("style", "color: rgb(1, 2, 3); display: block")],
+    );
+    let mut styles = resolve(&dom, "", &[]);
+    let parent_style = styles.style_for(parent.as_usize());
+    let style = styles.initial_pseudo_style(parent_style);
+    let text = |prop: &str| styles.pool.serialize_property(style, prop);
+    assert_eq!(text("color").as_deref(), Some("rgb(1, 2, 3)"));
+    assert_eq!(text("display").as_deref(), Some("inline"));
+    assert_eq!(text("content").as_deref(), Some("none"));
+    assert_eq!(text("width").as_deref(), Some("auto"));
+}

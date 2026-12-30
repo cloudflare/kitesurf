@@ -101,7 +101,7 @@ pub fn computed_pseudo_props(doc: &Document, node: NodeId, pseudo: &str) -> Vec<
     if element_styles(doc, node).is_none() {
         return Vec::new();
     }
-    let Some(probed) = doc.pseudo_id(node, pseudo) else {
+    let Some(probed) = doc.pseudo_id_or_initial(node, pseudo) else {
         return Vec::new();
     };
     let styles = doc.styles();

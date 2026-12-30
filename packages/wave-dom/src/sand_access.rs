@@ -43,6 +43,27 @@ impl Document {
             .probe_pseudo_style(self, node, pseudo)
     }
 
+    /// The Sand pseudo style, or the pseudo's initial style inheriting from its element.
+    pub fn pseudo_id_or_initial(&self, node: NodeId, pseudo: SandPseudo) -> Option<ProbedPseudo> {
+        if self.element(node).is_none() {
+            return None;
+        }
+        let mut styles = self.styles.borrow_mut();
+        if let Some(probed) = styles.probe_pseudo_style(self, node, pseudo) {
+            return Some(probed);
+        }
+        let parent = styles.style_of(node);
+        if parent == StyleId::INITIAL {
+            return None;
+        }
+        let style = styles.document_styles_mut().initial_pseudo_style(parent);
+        Some(ProbedPseudo {
+            style,
+            sets_background: false,
+            sets_color: false,
+        })
+    }
+
     /// Resolve `node`'s style with `parent` as its inheritance parent.
     pub fn style_id_with_parent(&self, node: NodeId, parent: StyleId) -> Option<StyleId> {
         self.styles

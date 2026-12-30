@@ -627,3 +627,25 @@ fn huge_grid_repeat_serializes_compact() {
     )]);
     assert_eq!(fmt_grid_tracks(&pool, &list, &[]), "repeat(10000000, 10px)");
 }
+
+#[test]
+fn content_none_serializes_as_none() {
+    use crate::cascade::resolve_document;
+    use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
+    let mut dom = TestDom::new();
+    let none = dom.create_element("div");
+    dom.set_attr(none, "style", "content: none");
+    dom.append_child(dom.root(), none);
+    let normal = dom.create_element("div");
+    dom.set_attr(normal, "style", "content: normal");
+    dom.append_child(dom.root(), normal);
+    let (media, config) = (DefaultMediaEnv::default(), crate::SandConfig::default());
+    let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[]);
+    let get = |node: crate::dom::NodeId, prop: &str| {
+        styles
+            .pool
+            .serialize_property(styles.style_for(node.as_usize()), prop)
+    };
+    assert_eq!(get(none, "content").as_deref(), Some("none"));
+    assert_eq!(get(normal, "content").as_deref(), Some("normal"));
+}

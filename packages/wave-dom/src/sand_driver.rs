@@ -79,6 +79,11 @@ impl SandStyles {
         &self.styles
     }
 
+    /// The driver's view of the pool and stored styles for a new temporary style.
+    pub fn document_styles_mut(&mut self) -> &mut DocumentStyles {
+        &mut self.styles
+    }
+
     fn build_sheets(doc: &Document) -> SandSheets {
         let dom = SandDom::new(doc);
         let mut sheets = SandSheets::new();
