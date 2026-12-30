@@ -16,8 +16,9 @@ use crate::state::{
 };
 
 use super::helpers::{
-    arg, arg_string, define_prop, get_prop_named, get_prop_str, json_parse, json_stringify,
-    new_object_with_proto, proto_of_global, set_prop_named, str_value, this_obj,
+    arg, arg_string, define_hidden, define_prop, get_hidden_value, get_prop_named, get_prop_str,
+    json_parse, json_stringify, new_object_with_proto, proto_of_global, set_prop_named, str_value,
+    this_obj,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::dispatch_object_event;
@@ -39,7 +40,7 @@ fn worker_id_of(
     host: &mut dyn HostHooks<Vm>,
     obj: ObjectId,
 ) -> Result<Option<u32>, JsError> {
-    let value = get_prop_named(vm, host, Value::from_object(obj), "__ks_worker_id")?;
+    let value = get_hidden_value(vm, host, Value::from_object(obj), "__ks_worker_id")?;
     let id = value.as_f64().map(|n| n as u32).filter(|id| *id > 0);
     Ok(id)
 }
@@ -141,7 +142,7 @@ pub(super) fn worker_ctor(
             .push(WorkerOutboundEvent::Create { worker_id: id, url });
         id
     });
-    define_prop(vm, host, obj, "__ks_worker_id", Value::from_u32(worker_id));
+    define_hidden(vm, host, obj, "__ks_worker_id", Value::from_u32(worker_id));
     record_worker_name(vm, host, worker_id, &name);
     Ok(Value::from_object(obj))
 }

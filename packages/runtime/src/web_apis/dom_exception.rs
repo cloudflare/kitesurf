@@ -18,9 +18,10 @@ use crate::traits::WaveNode;
 use super::event_dispatch::dispatch_object_event;
 use super::event_init::create_event_obj;
 use super::helpers::{
-    arg, arg_string, array_len, define_prop, define_str_prop, get_prop_bool, get_prop_named,
-    global_value, illegal_constructor, install_symbol_data, new_object_with_proto, proto_of_global,
-    set_prop_named, str_value, this_obj, to_bool, value_to_number, value_to_string,
+    arg, arg_string, array_len, define_hidden, define_prop, define_str_prop, get_hidden_value,
+    get_prop_bool, get_prop_named, global_value, illegal_constructor, install_symbol_data,
+    new_object_with_proto, proto_of_global, set_prop_named, str_value, this_obj, to_bool,
+    value_to_number, value_to_string,
 };
 use super::timers::timer_schedule;
 
@@ -201,12 +202,12 @@ fn add_signal_dependent(
     let Some(source_obj) = source.as_object() else {
         return Ok(());
     };
-    let existing = get_prop_named(vm, host, source, "__ks_dependents")?;
+    let existing = get_hidden_value(vm, host, source, "__ks_dependents")?;
     let list = if existing.is_object() {
         existing
     } else {
         let list = make_js_array(vm, host, &[], None);
-        define_prop(vm, host, source_obj, "__ks_dependents", list);
+        define_hidden(vm, host, source_obj, "__ks_dependents", list);
         list
     };
     let len = array_len(vm, host, list);
@@ -220,7 +221,7 @@ fn propagate_dependents(
     signal: Value,
     reason: Value,
 ) -> Result<(), JsError> {
-    let dependents = get_prop_named(vm, host, signal, "__ks_dependents")?;
+    let dependents = get_hidden_value(vm, host, signal, "__ks_dependents")?;
     if !dependents.is_object() {
         return Ok(());
     }
@@ -260,7 +261,7 @@ fn iframe_window_connected(
         return true;
     }
     let host_el =
-        get_prop_named(vm, host, iframe_window, "__ks_iframe_host").unwrap_or(Value::UNDEFINED);
+        get_hidden_value(vm, host, iframe_window, "__ks_iframe_host").unwrap_or(Value::UNDEFINED);
     let Some(node) = WaveWindState::unwrap_node(vm, host_el) else {
         return true;
     };
@@ -296,7 +297,7 @@ pub(super) fn abort_signal_static_timeout(
         0.0
     };
     let iframe_window = if this.is_object() {
-        get_prop_named(vm, host, this, "__ks_iframe_window")
+        get_hidden_value(vm, host, this, "__ks_iframe_window")
             .ok()
             .filter(|value| value.is_object())
     } else {
@@ -429,10 +430,8 @@ pub(super) fn install_abort(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 }
 
 fn iframe_window_proto(vm: &mut Vm) -> Option<ObjectId> {
-    let atom = vm.intern("__ks_iframe_window_proto");
-    vm.global_binding(atom)
-        .map(|binding| binding.value)
-        .and_then(|value| value.as_object())
+    let atom = vm.private_atom("__ks_iframe_window_proto");
+    vm.hidden_global(atom).and_then(Value::as_object)
 }
 
 fn iframe_abort_signal_get(
@@ -442,7 +441,7 @@ fn iframe_abort_signal_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     if this.is_object()
-        && let Ok(existing) = get_prop_named(vm, host, this, "__ks_iframe_abort_signal")
+        && let Ok(existing) = get_hidden_value(vm, host, this, "__ks_iframe_abort_signal")
         && existing.is_object()
     {
         return Ok(existing);
@@ -468,9 +467,9 @@ fn iframe_abort_signal_get(
     install_method(vm, host, ctor_id, "abort", abort_signal_static_abort);
     install_method(vm, host, ctor_id, "timeout", abort_signal_static_timeout);
     install_method(vm, host, ctor_id, "any", abort_signal_static_any);
-    define_prop(vm, host, ctor_id, "__ks_iframe_window", this);
+    define_hidden(vm, host, ctor_id, "__ks_iframe_window", this);
     if let Some(this_obj) = this.as_object() {
-        define_prop(vm, host, this_obj, "__ks_iframe_abort_signal", ctor);
+        define_hidden(vm, host, this_obj, "__ks_iframe_abort_signal", ctor);
     }
     Ok(ctor)
 }

@@ -90,31 +90,6 @@ pub(super) fn own_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Entry> {
 pub(super) fn find_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
     own_private(vm, id, atom).map(|_| id)
 }
-pub(super) fn find_hidden(
-    vm: &mut Vm,
-    id: ObjectId,
-    atom: Atom,
-) -> Result<Option<ObjectId>, JsError> {
-    let mut cur = Some(id);
-    while let Some(o) = cur {
-        let h = vm.heap.header(o);
-        if h.kind == ObjectKind::Proxy {
-            let Some(p) = vm.heap.proxies.get_raw(h.payload as u32) else {
-                return Ok(None);
-            };
-            if p.revoked {
-                return Ok(None);
-            }
-            cur = p.target.as_object();
-            continue;
-        }
-        if own_private(vm, o, atom).is_some() {
-            return Ok(Some(o));
-        }
-        cur = h.proto;
-    }
-    Ok(None)
-}
 pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Value {
     if offset < u16::from(header.inline_cap) {
         return vm.heap.inline_value(id, offset as u8);

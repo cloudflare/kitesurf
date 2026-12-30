@@ -139,21 +139,21 @@ pub(super) fn get_symbol_prop(
     obj: Value,
     key: &str,
 ) -> Value {
-    let sym = wind::builtins::symbol::symbol_for_key(vm, key);
-    let atom = Atom::from_symbol(sym);
+    let atom = vm.private_atom(key);
     wind::vm::get_property(vm, host, obj, atom).unwrap_or(Value::UNDEFINED)
 }
 
 pub(super) fn set_symbol_prop(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     obj: Value,
     key: &str,
     value: Value,
 ) {
-    let key_val = symbol_key_value(vm, key);
-    let desc = PropDesc::data(value, true, false, true);
-    let _ = wind::vm::define_own_property(vm, host, obj, key_val, &desc);
+    if let Some(id) = obj.as_object() {
+        let atom = vm.private_atom(key);
+        let _ = wind::vm::define_hidden_slot(vm, id, atom, value);
+    }
 }
 
 pub(super) fn named_list_array(
@@ -313,16 +313,13 @@ pub(super) fn collection_getter_value(
     idx: u16,
     func: MagicNativeFnPtr,
 ) -> Value {
-    let atom = vm.intern(cache_key);
-    let existing = vm
-        .global_binding(atom)
-        .map(|b| b.value)
-        .filter(|v| v.is_object());
+    let atom = vm.private_atom(cache_key);
+    let existing = vm.hidden_global(atom).filter(|v| v.is_object());
     let arr = match existing {
         Some(v) => v,
         None => {
             let v = make_js_array(vm, host, &[], None);
-            vm.declare_global(atom, v, true);
+            vm.declare_hidden(atom, v);
             v
         }
     };
@@ -830,11 +827,9 @@ fn js_to_prop_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: Value) -> Pro
 }
 
 fn collection_handler(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-    let key = vm.intern("__ks_collection_handler");
-    if let Some(binding) = vm.global_binding(key)
-        && binding.value.is_object()
-    {
-        return Ok(binding.value);
+    let key = vm.private_atom("__ks_collection_handler");
+    if let Some(handler) = vm.hidden_global(key).filter(|v| v.is_object()) {
+        return Ok(handler);
     }
     let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
     header.proto = None;
@@ -854,7 +849,7 @@ fn collection_handler(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value
         install_data(vm, host, id, name, function, true, false, true);
     }
     let handler = Value::from_object(id);
-    vm.declare_global(key, handler, true);
+    vm.declare_hidden(key, handler);
     Ok(handler)
 }
 

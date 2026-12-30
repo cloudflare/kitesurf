@@ -111,6 +111,7 @@ pub use property::{
     delete_property, get_element, get_own_property_desc, get_property, has_property,
     own_enumerable_keys, set_element, set_property,
 };
+pub use property_cold::define_hidden_slot;
 pub(crate) use property::{atom_key_value, typed_array_get};
 pub(crate) use iter::{
     async_generator_next, async_generator_return, async_generator_throw, resume_async_fn,
@@ -638,6 +639,19 @@ impl Vm {
     /// Interns a source identifier into an atom.
     pub fn intern(&mut self, name: &str) -> Atom {
         self.atoms.intern(name)
+    }
+
+    /// Returns the hidden private atom for `name`: the same atom for one name in this VM.
+    pub fn private_atom(&mut self, name: &str) -> Atom {
+        let key = if name.starts_with('\0') {
+            alloc::string::String::from(name)
+        } else {
+            alloc::format!("\0{name}")
+        };
+        let raw = self.atoms.intern(&key);
+        Atom::from_symbol(crate::value::SymbolId(
+            raw.0 | call_cold::PRIVATE_SYMBOL_BIT,
+        ))
     }
 
     /// Registers a compiled chunk and returns its id. The caller can run it at any time, so it

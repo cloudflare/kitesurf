@@ -217,9 +217,7 @@ pub(crate) fn handle_wasm_invoke_cb(
         std::str::from_utf8(bytes).unwrap_or("[]")
     };
     let (vm, host) = unsafe { (&mut *active.vm, &mut *active.host) };
-    let global = Value::from_object(global_object_id(vm));
-    let cb_fn = get_prop_named(vm, host, global, "__ksWasmInvokeCb")
-        .unwrap_or_else(|_| global_value(vm, "__ksWasmInvokeCb"));
+    let cb_fn = crate::state::hooks_get(vm, host, "wasmInvokeCb");
     let result_json = if is_callable(vm, cb_fn) {
         let id_val = Value::from_u32(cb_id);
         let args_val = str_value(vm, args_json);
@@ -257,18 +255,30 @@ pub(crate) fn handle_wasm_invoke_cb(
 }
 
 pub(super) fn install_webassembly(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let global = global_object_id(vm);
-    install_method(vm, host, global, "__ksWasmHostCall", wasm_host_call_native);
-    install_method(vm, host, global, "__ksWasmCallNum", wasm_call_num_native);
-    install_method(vm, host, global, "__ksWasmMemRead", wasm_mem_read_native);
-    let _ = vm.eval_source(WEBASSEMBLY_JS, host);
+    let host_atom = vm.intern("wasmHostCall");
+    let host_call = vm.register_native(host_atom, wasm_host_call_native);
+    crate::state::hooks_set(vm, host, "wasmHostCall", host_call);
+    let num_atom = vm.intern("wasmCallNum");
+    let call_num = vm.register_native(num_atom, wasm_call_num_native);
+    crate::state::hooks_set(vm, host, "wasmCallNum", call_num);
+    let read_atom = vm.intern("wasmMemRead");
+    let mem_read = vm.register_native(read_atom, wasm_mem_read_native);
+    crate::state::hooks_set(vm, host, "wasmMemRead", mem_read);
+    let hooks = crate::state::hooks_object(vm);
+    let global = vm
+        .global_object
+        .map(Value::from_object)
+        .unwrap_or(Value::UNDEFINED);
+    if let Ok(func) = vm.eval_source(WEBASSEMBLY_JS, host) {
+        let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], host);
+    }
 }
 
-const WEBASSEMBLY_JS: &str = r##"(function(g){
+const WEBASSEMBLY_JS: &str = r##"(function(g, ks){
 "use strict";
-var hostCall = g.__ksWasmHostCall;
-var hostCallNum = g.__ksWasmCallNum;
-var hostMemRead = g.__ksWasmMemRead;
+var hostCall = ks.wasmHostCall;
+var hostCallNum = ks.wasmCallNum;
+var hostMemRead = ks.wasmMemRead;
 if (typeof hostCall !== "function") return;
 
 var defProp = g.Object.defineProperty;
@@ -576,7 +586,7 @@ function makeHostError(res) {
   return new g.Error(res.message || "WebAssembly error");
 }
 
-g.__ksWasmInvokeCb = function(cbId, argsJson) {
+ks.wasmInvokeCb = function(cbId, argsJson) {
   var fn = cbList[cbId];
   if (typeof fn !== "function") {
     return JSON.stringify({ ok: false, errKind: "TypeError", message: "imported function missing" });
@@ -1059,4 +1069,4 @@ if (symTag) {
 }
 
 defProp(g, "WebAssembly", { value: WA, writable: true, enumerable: false, configurable: true });
-})(globalThis);"##;
+})"##;

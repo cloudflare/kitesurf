@@ -128,14 +128,12 @@ fn lazy_spec(code: u16) -> Option<(&'static str, LazyKind)> {
 }
 
 fn typed_om_ready(vm: &mut Vm) -> bool {
-    let atom = vm.intern("__ks_typed_om_ready");
-    vm.global_binding(atom).is_some()
+    crate::state::private_global(vm, "__ks_typed_om_ready").is_some()
 }
 
 fn lazy_meta_scan_active(vm: &mut Vm) -> bool {
-    let atom = vm.intern("__ks_lazy_meta_scan");
-    vm.global_binding(atom)
-        .is_some_and(|binding| binding.value.as_bool() == Some(true))
+    crate::state::private_global(vm, "__ks_lazy_meta_scan")
+        .is_some_and(|value| value.as_bool() == Some(true))
 }
 
 fn typed_om_placeholder_fn(
@@ -148,13 +146,12 @@ fn typed_om_placeholder_fn(
 }
 
 fn typed_om_placeholder(vm: &mut Vm) -> Value {
-    let marker = vm.intern("__ks_typed_om_placeholder");
-    if let Some(binding) = vm.global_binding(marker) {
-        return binding.value;
+    if let Some(value) = crate::state::private_global(vm, "__ks_typed_om_placeholder") {
+        return value;
     }
     let atom = vm.intern("CSSStyleValue");
     let placeholder = vm.register_native(atom, typed_om_placeholder_fn);
-    vm.declare_global(marker, placeholder, true);
+    crate::state::declare_private_global(vm, "__ks_typed_om_placeholder", placeholder);
     placeholder
 }
 
@@ -165,34 +162,27 @@ fn ensure_typed_om(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsEr
     let Some(global) = vm.global_object else {
         return Ok(());
     };
-    install_method(
-        vm,
+    let style_atom = vm.intern("parseStyle");
+    let parse_style = vm.register_native(style_atom, js_parse_style);
+    crate::state::hooks_set(vm, host, "parseStyle", parse_style);
+    let numeric_atom = vm.intern("parseNumeric");
+    let parse_numeric = vm.register_native(numeric_atom, js_parse_numeric);
+    crate::state::hooks_set(vm, host, "parseNumeric", parse_numeric);
+    let canon_atom = vm.intern("canonicalize");
+    let canonicalize = vm.register_native(canon_atom, js_canonicalize);
+    crate::state::hooks_set(vm, host, "canonicalize", canonicalize);
+    let hooks = crate::state::hooks_object(vm);
+    let func = vm.eval_source(TYPED_OM_JS, host)?;
+    vm.call_value(
+        func,
+        Value::UNDEFINED,
+        &[Value::from_object(global), hooks],
         host,
-        global,
-        "__ks_typed_om_parse_style",
-        js_parse_style,
-    );
-    install_method(
-        vm,
-        host,
-        global,
-        "__ks_typed_om_parse_numeric",
-        js_parse_numeric,
-    );
-    install_method(
-        vm,
-        host,
-        global,
-        "__ks_typed_om_canonicalize",
-        js_canonicalize,
-    );
-    vm.eval_source(TYPED_OM_JS, host)?;
-    let ready = vm.intern("__ks_typed_om_ready");
-    vm.declare_global(ready, Value::TRUE, true);
-    let scan = vm.intern("__ks_lazy_meta_scan");
-    vm.declare_global(scan, Value::TRUE, true);
+    )?;
+    crate::state::declare_private_global(vm, "__ks_typed_om_ready", Value::TRUE);
+    crate::state::declare_private_global(vm, "__ks_lazy_meta_scan", Value::TRUE);
     crate::idl::apply_webidl_metadata(vm, host);
-    vm.declare_global(scan, Value::FALSE, true);
+    crate::state::declare_private_global(vm, "__ks_lazy_meta_scan", Value::FALSE);
     Ok(())
 }
 
@@ -762,8 +752,23 @@ fn canonicalize_inline_style_count(css: &str) -> usize {
     count
 }
 
-const TYPED_OM_JS: &str = r##"(function(g){
+const TYPED_OM_JS: &str = r##"(function(g, ks){
 "use strict";
+var slotGet = ks.slotGet, slotSet = ks.slotSet, slotHas = ks.slotHas, slotDelete = ks.slotDelete;
+function slotMap(name) {
+  return {
+    get: function(o) { return slotGet(o, name); },
+    set: function(o, v) { slotSet(o, name, v); },
+    has: function(o) { return slotHas(o, name); },
+    "delete": function(o) { return slotDelete(o, name); }
+  };
+}
+var objectCreate = g.Object.create, objectKeys = g.Object.keys, arraySort = g.Array.prototype.sort;
+function stringSet(values) {
+  var o = objectCreate(null);
+  for (var i = 0; i < values.length; i++) o["$" + values[i]] = true;
+  return { has: function(v) { return o["$" + v] === true; } };
+}
 var isProtoOf = Object.prototype.isPrototypeOf;
 var NUMERIC_TYPES = ["length", "angle", "time", "frequency", "resolution", "flex", "percent"];
 var UNIT_TYPES = {
@@ -1015,19 +1020,24 @@ class CSSNumericValue extends CSSStyleValue {
   toSum() {
     var unitValues = Array.prototype.slice.call(arguments);
     var units = unitValues.map(function (value) { return normalizeUnit(value); });
-    if (new Set(units).size !== units.length) {
-      throw new DOMException("Duplicate units", "SyntaxError");
+    for (var ui = 0; ui < units.length; ui++) {
+      for (var uj = ui + 1; uj < units.length; uj++) {
+        if (units[ui] === units[uj]) throw new DOMException("Duplicate units", "SyntaxError");
+      }
     }
     var terms = sumTerms(this);
     if (!units.length) {
-      var totals = new Map();
+      var totals = objectCreate(null), totalKeys = [];
       for (var i = 0; i < terms.length; i++) {
         var term = terms[i];
         var unit = canonicalUnit(term.unit);
         var value = unit === term.unit ? term.value : term.to(unit).value;
-        totals.set(unit, (totals.get(unit) || 0) + value);
+        if (totals["$" + unit] === undefined) totalKeys[totalKeys.length] = unit;
+        totals["$" + unit] = (totals["$" + unit] || 0) + value;
       }
-      var entries = Array.from(totals).sort(function (a, b) { return a[0].localeCompare(b[0]); });
+      var entries = [];
+      for (var ti = 0; ti < totalKeys.length; ti++) entries[entries.length] = [totalKeys[ti], totals["$" + totalKeys[ti]]];
+      entries.sort(function (a, b) { return a[0].localeCompare(b[0]); });
       return new CSSMathSum(...entries.map(function (entry) {
         return new CSSUnitValue(entry[1], entry[0]);
       }));
@@ -1432,11 +1442,12 @@ function numericEquals(a, b) {
   return a === b;
 }
 function atomsEqual(a, b) {
-  var keys = new Set(Object.keys(a).concat(Object.keys(b)));
+  var keys = objectKeys(a).concat(objectKeys(b));
   var all = true;
-  keys.forEach(function (key) {
+  for (var i = 0; i < keys.length; i++) {
+    var key = keys[i];
     if ((a[key] || 0) !== (b[key] || 0)) all = false;
-  });
+  }
   return all;
 }
 function evaluateNumeric(value) {
@@ -1616,7 +1627,7 @@ var PINNED_NAMED_COLORS = {
   transparent: [0, 0, 0, 0],
   white: [255, 255, 255]
 };
-var CSS_COLOR_KEYWORDS = new Set(
+var CSS_COLOR_KEYWORDS = stringSet(
   ("aliceblue antiquewhite aqua aquamarine azure beige bisque blanchedalmond blueviolet brown " +
     "burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue " +
     "darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen " +
@@ -1635,7 +1646,7 @@ var CSS_COLOR_KEYWORDS = new Set(
     "silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle " +
     "tomato turquoise violet wheat whitesmoke yellow yellowgreen").split(/\s+/)
 );
-var CSS_SYSTEM_COLOR_KEYWORDS = new Set(
+var CSS_SYSTEM_COLOR_KEYWORDS = stringSet(
   ("accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext " +
     "field fieldtext graytext highlight highlighttext linktext mark marktext selecteditem " +
     "selecteditemtext visitedtext").split(/\s+/)
@@ -2092,7 +2103,7 @@ function serializeTransformNumeric(value) {
   return String(value);
 }
 
-var matrixStates = new WeakMap();
+var matrixStates = slotMap("__ks_matrixStates");
 function matrixState(matrix) {
   var state = matrixStates.get(matrix);
   if (!state) throw new TypeError("Illegal invocation");
@@ -2771,7 +2782,7 @@ function transformComponentFromDto(value) {
   }
 }
 
-var transformComponents = new WeakMap();
+var transformComponents = slotMap("__ks_transformComponents");
 function componentsFor(value) {
   var components = transformComponents.get(value);
   if (!components) throw new TypeError("Illegal invocation");
@@ -2864,8 +2875,8 @@ function callTypedParser(name, first, second) {
   try {
     var raw =
       name === "parseTypedNumericValue"
-        ? g.__ks_typed_om_parse_numeric(first)
-        : g.__ks_typed_om_parse_style(first, second || "");
+        ? ks.parseNumeric(first)
+        : ks.parseStyle(first, second || "");
     if (raw == null) return null;
     return JSON.parse(raw);
   } catch (e) {
@@ -2971,7 +2982,7 @@ function reifyTypedList(property, cssText) {
 function canonicalizeInlineStyle(css) {
   var count = 0;
   try {
-    count = Number(g.__ks_typed_om_canonicalize(css)) || 0;
+    count = Number(ks.canonicalize(css)) || 0;
   } catch (e) {
     count = 0;
   }
@@ -2983,25 +2994,25 @@ function normalizeProperty(name) {
   var property = String(name);
   return property.startsWith("--") ? property : property.toLowerCase();
 }
-var supportedPropertyCache = new Map();
+var supportedPropertyCache = objectCreate(null);
 function assertSupportedProperty(property) {
   if (property.startsWith("--")) return;
-  var supported = supportedPropertyCache.get(property);
+  var key = "$" + property, supported = supportedPropertyCache[key];
   if (supported === undefined) {
     supported = canonicalizeInlineStyle(property + ": initial").length > 0;
-    supportedPropertyCache.set(property, supported);
+    supportedPropertyCache[key] = supported;
   }
   if (!supported) throw new TypeError("Unsupported property: " + property);
 }
 
-var IMAGE_PROPERTIES = new Set([
+var IMAGE_PROPERTIES = stringSet([
   "background-image",
   "border-image-source",
   "list-style-image",
   "mask-image",
   "shape-outside"
 ]);
-var LIST_VALUED_PROPERTIES = new Set([
+var LIST_VALUED_PROPERTIES = stringSet([
   "animation-composition",
   "animation-delay",
   "animation-direction",
@@ -3189,12 +3200,12 @@ class StylePropertyMapReadOnly {
   _entries() {
     var declaration = this._declaration();
     var entries = [];
-    var seen = new Set();
+    var seen = objectCreate(null);
     if (typeof declaration.item === "function" && typeof declaration.length === "number") {
       for (var i = 0; i < declaration.length; i++) {
         var property = declaration.item(i);
-        if (!property || seen.has(property)) continue;
-        seen.add(property);
+        if (!property || seen["$" + property]) continue;
+        seen["$" + property] = true;
         var values = this.getAll(property);
         if (values.length) entries.push([property, values]);
       }
@@ -3226,12 +3237,12 @@ class StylePropertyMapReadOnly {
 class StylePropertyMap extends StylePropertyMapReadOnly {
   constructor(declaration) {
     super(declaration);
-    this._associatedValues = new Map();
+    this._associatedValues = objectCreate(null);
   }
   get(propertyName) {
     var property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
-    var associated = this._associatedValues.get(property);
+    var associated = this._associatedValues["$" + property];
     if (
       associated &&
       this._declaration().getPropertyValue(property) === associated.declarationValue
@@ -3240,7 +3251,7 @@ class StylePropertyMap extends StylePropertyMapReadOnly {
       value._associatedProperty = property;
       return value;
     }
-    this._associatedValues.delete(property);
+    delete this._associatedValues["$" + property];
     return super.get(property);
   }
   set(propertyName, ...values) {
@@ -3342,12 +3353,12 @@ class StylePropertyMap extends StylePropertyMapReadOnly {
     }
     if (!written) throw new TypeError("Invalid value for " + property);
     if (storedAssociated) {
-      this._associatedValues.set(property, {
+      this._associatedValues["$" + property] = {
         declarationValue: written,
         value: storedAssociated
-      });
+      };
     } else {
-      this._associatedValues.delete(property);
+      delete this._associatedValues["$" + property];
     }
   }
   append(propertyName, ...values) {
@@ -3395,12 +3406,12 @@ class StylePropertyMap extends StylePropertyMapReadOnly {
   delete(propertyName) {
     var property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
-    this._associatedValues.delete(property);
+    delete this._associatedValues["$" + property];
     var declaration = this._declaration();
     if (typeof declaration.removeProperty === "function") declaration.removeProperty(property);
   }
   clear() {
-    this._associatedValues.clear();
+    this._associatedValues = objectCreate(null);
     var declaration = this._declaration();
     declaration.cssText = "";
   }
@@ -3950,9 +3961,9 @@ installGlobal("SVGMatrix", DOMMatrix);
 installGlobal("WebKitCSSMatrix", DOMMatrix);
 installGlobal("SVGPoint", DOMPoint);
 
-var attributeStyleMaps = new WeakMap();
-var computedStyleMaps = new WeakMap();
-var ruleStyleMaps = new WeakMap();
+var attributeStyleMaps = slotMap("__ks_attributeStyleMaps");
+var computedStyleMaps = slotMap("__ks_computedStyleMaps");
+var ruleStyleMaps = slotMap("__ks_ruleStyleMaps");
 var elementProto = g.Element && g.Element.prototype;
 if (elementProto) {
   Object.defineProperty(elementProto, "attributeStyleMap", {
@@ -4038,4 +4049,4 @@ if (cssNamespace) {
     })(factoryUnits[ui]);
   }
 }
-})(globalThis);"##;
+})"##;

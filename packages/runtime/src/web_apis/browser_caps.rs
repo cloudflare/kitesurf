@@ -9,11 +9,15 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 
-const BROWSER_CAPS_JS: &str = r##"(function(g) {
+const BROWSER_CAPS_JS: &str = r##"(function(g, ks) {
 "use strict";
-if (g.__ks_browser_caps) return;
+if (ks.browserCaps) return;
+var slotGet = ks.slotGet, slotSet = ks.slotSet, slotHas = ks.slotHas;
 var O = g.Object, defineProperty = O.defineProperty, create = O.create;
-var P = g.Promise, resolve = function(v) { return P.resolve(v); }, reject = function(e) { return P.reject(e); };
+var P = g.Promise, applyFn = g.Reflect.apply;
+var promiseResolve = P.resolve, promiseReject = P.reject, promiseAll = P.all, promiseThen = P.prototype.then;
+var resolve = function(v) { return applyFn(promiseResolve, P, [v]); }, reject = function(e) { return applyFn(promiseReject, P, [e]); };
+function thenAll(list, onF) { return applyFn(promiseThen, applyFn(promiseAll, P, [list]), [onF]); }
 var typeError = function(msg) { return new g.TypeError(msg); };
 var domError = function(name, msg) {
   if (typeof g.DOMException === "function") return new g.DOMException(msg, name);
@@ -36,7 +40,7 @@ var fire = function(target, type, init) {
   var ev = makeEvent(type, init);
   try { if (target && typeof target.dispatchEvent === "function") target.dispatchEvent(ev); } catch (e) {}
   var h = target["on" + type];
-  if (typeof h === "function") { try { h.call(target, ev); } catch (e2) {} }
+  if (typeof h === "function") { try { applyFn(h, target, [ev]); } catch (e2) {} }
   return ev; };
 var nav = g.navigator;
 var setNav = function(name, value) { if (nav && nav[name] === undefined) defProp(nav, name, value); };
@@ -48,18 +52,18 @@ defMethod(ClipboardProto, "readText", function() { return resolve(clipText); });
 function ClipboardItem(items) {
   if (items === null || typeof items !== "object") throw typeError("Failed to construct 'ClipboardItem': items is required.");
   var map = {}; for (var k in items) map[k] = items[k];
-  defProp(this, "__ks_items", map); defProp(this, "presentationStyle", "unspecified");
+  slotSet(this, "__ks_items", map); defProp(this, "presentationStyle", "unspecified");
   defineProperty(this, "types", { value: O.keys(map), enumerable: true, configurable: true }); }
 var ClipboardItemProto = makeClass("ClipboardItem", ClipboardItem);
 defMethod(ClipboardItemProto, "getType", function(type) {
-  var map = this && this.__ks_items, key = String(type);
+  var map = this && slotGet(this, "__ks_items"), key = String(type);
   if (!map || !(key in map)) return reject(domError("NotFoundError", "The type is not found."));
   return resolve(map[key]); });
 var itemText = function(it) {
   if (!it || typeof it.getType !== "function") return resolve("");
-  try { return resolve(it.getType("text/plain")).then(function(b) {
-    if (b && typeof b.text === "function") return resolve(b.text()).then(function(t) { return String(t); });
-    return b === undefined ? "" : String(b); }); } catch (e) { return resolve(""); } };
+  try { return applyFn(promiseThen, resolve(it.getType("text/plain")), [function(b) {
+    if (b && typeof b.text === "function") return applyFn(promiseThen, resolve(b.text()), [function(t) { return String(t); }]);
+    return b === undefined ? "" : String(b); }]); } catch (e) { return resolve(""); } };
 defMethod(ClipboardProto, "write", function(items) {
   if (!items || typeof items.length !== "number") return reject(typeError("The items argument is not a sequence."));
   var list = [], jobs = [];
@@ -68,7 +72,7 @@ defMethod(ClipboardProto, "write", function(items) {
     list.push(it);
     jobs.push(types.indexOf("text/plain") !== -1 ? itemText(it) : resolve(""));
   }
-  return P.all(jobs).then(function(texts) {
+  return thenAll(jobs, function(texts) {
     if (texts.length > 0 && texts[0] !== undefined) clipText = texts[0];
     clipItems = list;
     return undefined;
@@ -171,7 +175,7 @@ var finishLock = function(name, req, failed, value) {
 var startLock = function(name, req) {
   var result;
   try { result = req.cb(makeLock(req.name, req.mode)); } catch (e) { finishLock(name, req, true, e); return; }
-  resolve(result).then(function(v) { finishLock(name, req, false, v); }, function(e) { finishLock(name, req, true, e); });
+  applyFn(promiseThen, resolve(result), [function(v) { finishLock(name, req, false, v); }, function(e) { finishLock(name, req, true, e); }]);
 };
 var grantLocks = function(name) {
   var q = lockQueues[name];
@@ -187,7 +191,7 @@ defMethod(LockManagerProto, "request", function(name, options, callback) {
   var lockName = String(name), opts = options || {}, mode = opts.mode === "shared" ? "shared" : "exclusive";
   return new P(function(res, rej) {
     if (opts.ifAvailable && !canGrant(lockName, mode)) {
-      resolve(null).then(function() { try { res(callback(null)); } catch (e) { rej(e); } }); return;
+      applyFn(promiseThen, resolve(null), [function() { try { res(callback(null)); } catch (e) { rej(e); } }]); return;
     }
     var req = { name: lockName, mode: mode, cb: callback, resolve: res, reject: rej };
     (lockQueues[lockName] || (lockQueues[lockName] = [])).push(req); grantLocks(lockName);
@@ -317,7 +321,7 @@ var resolveKey = function(request) {
 function Cache() {}
 var CacheProto = makeClass("Cache", Cache);
 var cacheFind = function(cache, request, options) {
-  var key = resolveKey(request), entries = cache.__ks_entries, order = cache.__ks_order;
+  var key = resolveKey(request), entries = slotGet(cache, "__ks_entries"), order = slotGet(cache, "__ks_order");
   if (entries[key] !== undefined) return entries[key];
   if (options && options.ignoreSearch) {
     var base = key.split("?")[0];
@@ -330,7 +334,7 @@ defMethod(CacheProto, "match", function(request, options) {
   return resolve(found === undefined ? undefined : cloneResponse(found));
 });
 defMethod(CacheProto, "matchAll", function(request, options) {
-  var out = [], entries = this.__ks_entries, order = this.__ks_order;
+  var out = [], entries = slotGet(this, "__ks_entries"), order = slotGet(this, "__ks_order");
   if (request === undefined) {
     for (var i = 0; i < order.length; i++) out.push(cloneResponse(entries[order[i]]));
     return resolve(out);
@@ -342,8 +346,8 @@ defMethod(CacheProto, "matchAll", function(request, options) {
   return resolve(out);
 });
 defMethod(CacheProto, "put", function(request, response) {
-  var key = resolveKey(request), entries = this.__ks_entries;
-  if (entries[key] === undefined) this.__ks_order.push(key);
+  var key = resolveKey(request), entries = slotGet(this, "__ks_entries"), order = slotGet(this, "__ks_order");
+  if (entries[key] === undefined) order[order.length] = key;
   entries[key] = response;
   return resolve(undefined);
 });
@@ -351,10 +355,10 @@ defMethod(CacheProto, "add", function(request) { return this.put(request, plainR
 defMethod(CacheProto, "addAll", function(requests) {
   var self = this, jobs = [];
   for (var i = 0; requests && i < requests.length; i++) jobs.push(self.add(requests[i]));
-  return P.all(jobs).then(function() { return undefined; });
+  return thenAll(jobs, function() { return undefined; });
 });
 defMethod(CacheProto, "delete", function(request, options) {
-  var key = resolveKey(request), entries = this.__ks_entries, order = this.__ks_order;
+  var key = resolveKey(request), entries = slotGet(this, "__ks_entries"), order = slotGet(this, "__ks_order");
   if (entries[key] === undefined && options && options.ignoreSearch) {
     var base = key.split("?")[0];
     for (var i = 0; i < order.length; i++) if (order[i].split("?")[0] === base) { key = order[i]; break; }
@@ -366,7 +370,7 @@ defMethod(CacheProto, "delete", function(request, options) {
   return resolve(true);
 });
 defMethod(CacheProto, "keys", function() {
-  var order = this.__ks_order, out = [];
+  var order = slotGet(this, "__ks_order"), out = [];
   for (var i = 0; i < order.length; i++) {
     if (typeof g.Request === "function") { try { out.push(new g.Request(order[i])); continue; } catch (e) {} }
     out.push({ url: order[i], method: "GET" });
@@ -377,7 +381,7 @@ function CacheStorage() {}
 var CacheStorageProto = makeClass("CacheStorage", CacheStorage);
 var newCache = function(name) {
   var cache = create(CacheProto);
-  defProp(cache, "__ks_name", name); defProp(cache, "__ks_entries", create(null)); defProp(cache, "__ks_order", []);
+  slotSet(cache, "__ks_name", name); slotSet(cache, "__ks_entries", create(null)); slotSet(cache, "__ks_order", []);
   return cache;
 };
 defMethod(CacheStorageProto, "open", function(name) {
@@ -463,7 +467,7 @@ var fireCookieChange = function(init) {
   var ev = new CookieChangeEvent("change", init);
   try { cookieStoreRef.dispatchEvent(ev); } catch (e) {}
   var handler = cookieStoreRef.onchange;
-  if (typeof handler === "function") { try { handler.call(cookieStoreRef, ev); } catch (e2) {} }
+  if (typeof handler === "function") { try { applyFn(handler, cookieStoreRef, [ev]); } catch (e2) {} }
 };
 var writeCookieString = function(str) {
   if (!g.document) return;
@@ -519,7 +523,7 @@ defMethod(CookieStoreProto, "delete", function(arg) {
 });
 setGlobal("cookieStore", cookieStoreRef);
 
-defineProperty(g, "__ks_browser_caps", { value: true, writable: true, configurable: true });
+ks.browserCaps = true;
 return true;
 })"##;
 
@@ -527,5 +531,6 @@ pub(super) fn install_browser_caps(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gl
     let Ok(setup) = vm.eval_source(BROWSER_CAPS_JS, host) else {
         return;
     };
-    let _ = vm.call_value(setup, global, &[global], host);
+    let hooks = crate::state::hooks_object(vm);
+    let _ = vm.call_value(setup, global, &[global, hooks], host);
 }

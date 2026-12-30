@@ -923,10 +923,8 @@ fn install_storage_event_override(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 // ---------------------------------------------------------------------------
 
 fn hidden_proto_id(vm: &mut Vm, name: &str) -> Option<ObjectId> {
-    let atom = vm.intern(name);
-    vm.global_binding(atom)
-        .map(|binding| binding.value)
-        .and_then(|value| value.as_object())
+    let atom = vm.private_atom(name);
+    vm.hidden_global(atom).and_then(Value::as_object)
 }
 
 fn iframe_local_storage_get(

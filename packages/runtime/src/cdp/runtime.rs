@@ -47,22 +47,18 @@ fn new_plain_object(vm: &mut Vm) -> Value {
 }
 
 fn ensure_store(vm: &mut Vm) -> Value {
-    let atom = vm.intern(STORE_GLOBAL);
-    if let Some(binding) = vm.global_binding(atom)
-        && binding.value.is_object()
-    {
-        return binding.value;
+    let atom = vm.private_atom(STORE_GLOBAL);
+    if let Some(value) = vm.hidden_global(atom).filter(|value| value.is_object()) {
+        return value;
     }
     let store = new_plain_object(vm);
-    vm.declare_global(atom, store, true);
+    vm.declare_hidden(atom, store);
     store
 }
 
 fn lookup_store(vm: &mut Vm) -> Option<Value> {
-    let atom = vm.intern(STORE_GLOBAL);
-    vm.global_binding(atom)
-        .map(|binding| binding.value)
-        .filter(|value| (*value).is_object())
+    let atom = vm.private_atom(STORE_GLOBAL);
+    vm.hidden_global(atom).filter(|value| value.is_object())
 }
 
 pub(super) fn store_remote_object(vm: &mut Vm, host: &mut WaveWindHost, val: Value) -> String {

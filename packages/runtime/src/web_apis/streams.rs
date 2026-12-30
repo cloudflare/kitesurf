@@ -14,7 +14,7 @@ use crate::strings::intern_js_str;
 
 use super::encoding::read_bytes_value;
 use super::headers::bytes_to_uint8_array;
-use super::helpers::{arg, arg_string, define_prop, global_object_id};
+use super::helpers::{arg, arg_string, define_hidden, global_object_id};
 
 const LAZY_SET_BIT: u16 = 0x8000;
 const MAKE_BYTE_STREAM_INDEX: u16 = 13;
@@ -40,38 +40,39 @@ const STREAM_GLOBAL_NAMES: &[&str] = &[
 ];
 
 fn streams_ready(vm: &mut Vm) -> bool {
-    let atom = vm.intern("__ks_streams_ready");
-    vm.global_binding(atom).is_some()
+    crate::state::private_global(vm, "__ks_streams_ready").is_some()
 }
 
 fn lazy_meta_scan_active(vm: &mut Vm) -> bool {
-    let atom = vm.intern("__ks_lazy_meta_scan");
-    vm.global_binding(atom)
-        .is_some_and(|binding| binding.value.as_bool() == Some(true))
+    crate::state::private_global(vm, "__ks_lazy_meta_scan")
+        .is_some_and(|value| value.as_bool() == Some(true))
 }
 
 fn install_compression_natives(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let global = global_object_id(vm);
-    let compress_atom = vm.intern("__ks_compress");
+    let compress_atom = vm.intern("compress");
     let compress_fn = vm.register_native(compress_atom, streams_compress_native);
-    define_prop(vm, host, global, "__ks_compress", compress_fn);
-    let decompress_atom = vm.intern("__ks_decompress");
+    crate::state::hooks_set(vm, host, "compress", compress_fn);
+    let decompress_atom = vm.intern("decompress");
     let decompress_fn = vm.register_native(decompress_atom, streams_decompress_native);
-    define_prop(vm, host, global, "__ks_decompress", decompress_fn);
+    crate::state::hooks_set(vm, host, "decompress", decompress_fn);
 }
 
-fn ensure_streams_installed(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+pub(super) fn ensure_streams_installed(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+) -> Result<(), JsError> {
     if streams_ready(vm) {
         return Ok(());
     }
     install_compression_natives(vm, host);
-    vm.eval_source(STREAMS_JS, host)?;
-    let scan = vm.intern("__ks_lazy_meta_scan");
-    vm.declare_global(scan, Value::TRUE, true);
+    let hooks = crate::state::hooks_object(vm);
+    let global = Value::from_object(global_object_id(vm));
+    let func = vm.eval_source(STREAMS_JS, host)?;
+    vm.call_value(func, Value::UNDEFINED, &[global, hooks], host)?;
+    crate::state::declare_private_global(vm, "__ks_lazy_meta_scan", Value::TRUE);
     crate::idl::apply_webidl_metadata(vm, host);
-    vm.declare_global(scan, Value::FALSE, true);
-    let ready = vm.intern("__ks_streams_ready");
-    vm.declare_global(ready, Value::TRUE, true);
+    crate::state::declare_private_global(vm, "__ks_lazy_meta_scan", Value::FALSE);
+    crate::state::declare_private_global(vm, "__ks_streams_ready", Value::TRUE);
     Ok(())
 }
 
@@ -85,13 +86,12 @@ fn streams_placeholder_fn(
 }
 
 fn stream_placeholder(vm: &mut Vm) -> Value {
-    let marker = vm.intern("__ks_streams_placeholder");
-    if let Some(binding) = vm.global_binding(marker) {
-        return binding.value;
+    if let Some(value) = crate::state::private_global(vm, "__ks_streams_placeholder") {
+        return value;
     }
     let atom = vm.intern("Streams");
     let placeholder = vm.register_native(atom, streams_placeholder_fn);
-    vm.declare_global(marker, placeholder, true);
+    crate::state::declare_private_global(vm, "__ks_streams_placeholder", placeholder);
     placeholder
 }
 
@@ -170,46 +170,99 @@ pub(super) fn install_streams(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let Some(global) = vm.global_object else {
         return;
     };
+    let hooks = crate::state::hooks_object(vm);
+    if let Ok(func) = vm.eval_source(STREAM_INTRINSICS_JS, host) {
+        let _ = vm.call_value(
+            func,
+            Value::UNDEFINED,
+            &[Value::from_object(global), hooks],
+            host,
+        );
+    }
     for (index, name) in STREAM_GLOBAL_NAMES.iter().enumerate() {
+        if name.starts_with("__ks_") {
+            continue;
+        }
         install_lazy_stream_property(vm, host, global, name, index as u16);
     }
 }
 
-const STREAMS_JS: &str = r#"(function(g){
+const STREAM_INTRINSICS_JS: &str = r#"(function(g, ks){
+ks.streamObject = g.Object;
+ks.streamTypeError = g.TypeError;
+ks.streamRangeError = g.RangeError;
+ks.streamNumber = g.Number;
+ks.streamString = g.String;
+ks.streamPromise = g.Promise;
+ks.streamPromiseResolve = g.Promise.resolve;
+ks.streamPromiseReject = g.Promise.reject;
+ks.streamPromiseThen = g.Promise.prototype.then;
+ks.streamReflectApply = g.Reflect.apply;
+ks.streamReflectConstruct = g.Reflect.construct;
+ks.streamSymbol = g.Symbol;
+ks.streamSymbolAsyncIterator = g.Symbol.asyncIterator;
+ks.streamSymbolIterator = g.Symbol.iterator;
+ks.streamSymbolToStringTag = g.Symbol.toStringTag;
+ks.streamDefineProperty = g.Object.defineProperty;
+ks.streamObjectCreate = g.Object.create;
+ks.streamGetPrototypeOf = g.Object.getPrototypeOf;
+ks.streamArrayBuffer = g.ArrayBuffer;
+ks.streamSharedArrayBuffer = g.SharedArrayBuffer;
+ks.streamArrayBufferIsView = g.ArrayBuffer.isView;
+ks.streamArrayBufferTransfer = g.ArrayBuffer.prototype.transfer;
+ks.streamUint8Array = g.Uint8Array;
+ks.streamDataView = g.DataView;
+ks.streamAbortController = g.AbortController;
+ks.streamAbort = g.AbortController && g.AbortController.prototype.abort;
+ks.streamMath = g.Math;
+ks.streamMathMin = g.Math.min;
+ks.streamMathFloor = g.Math.floor;
+ks.streamMathCeil = g.Math.ceil;
+})"#;
+
+const STREAMS_JS: &str = r#"(function(g, ks){
 "use strict";
 
-var ObjectCtor = g.Object;
-var TypeErrorCtor = g.TypeError;
-var RangeErrorCtor = g.RangeError;
-var NumberCtor = g.Number;
-var StringCtor = g.String;
-var PromiseCtor = g.Promise;
-var PromiseResolve = PromiseCtor.resolve;
-var PromiseReject = PromiseCtor.reject;
-var PromiseThen = PromiseCtor.prototype.then;
-var ReflectApply = g.Reflect.apply;
-var ReflectConstruct = g.Reflect.construct;
-var SymbolCtor = g.Symbol;
-var symbolAsyncIterator = SymbolCtor.asyncIterator;
-var symbolIterator = SymbolCtor.iterator;
-var symbolToStringTag = SymbolCtor.toStringTag;
-var WeakMapCtor = g.WeakMap;
-var wmGet = WeakMapCtor.prototype.get;
-var wmSet = WeakMapCtor.prototype.set;
-var defineProperty = ObjectCtor.defineProperty;
-var objectCreate = ObjectCtor.create;
-var objectGetPrototypeOf = ObjectCtor.getPrototypeOf;
-var ArrayBufferCtor = g.ArrayBuffer;
-var SharedArrayBufferCtor = g.SharedArrayBuffer;
-var arrayBufferIsView = ArrayBufferCtor.isView;
-var arrayBufferTransfer = ArrayBufferCtor.prototype.transfer;
-var Uint8ArrayCtor = g.Uint8Array;
-var DataViewCtor = g.DataView;
-var AbortControllerCtor = g.AbortController;
-var abortControllerAbort = AbortControllerCtor && AbortControllerCtor.prototype.abort;
-var MathMin = Math.min;
-var MathFloor = Math.floor;
-var MathCeil = Math.ceil;
+var ObjectCtor = ks.streamObject;
+var TypeErrorCtor = ks.streamTypeError;
+var RangeErrorCtor = ks.streamRangeError;
+var NumberCtor = ks.streamNumber;
+var StringCtor = ks.streamString;
+var PromiseCtor = ks.streamPromise;
+var PromiseResolve = ks.streamPromiseResolve;
+var PromiseReject = ks.streamPromiseReject;
+var PromiseThen = ks.streamPromiseThen;
+var ReflectApply = ks.streamReflectApply;
+var ReflectConstruct = ks.streamReflectConstruct;
+var SymbolCtor = ks.streamSymbol;
+var symbolAsyncIterator = ks.streamSymbolAsyncIterator;
+var symbolIterator = ks.streamSymbolIterator;
+var symbolToStringTag = ks.streamSymbolToStringTag;
+var slotGet = ks.slotGet, slotSet = ks.slotSet, slotHas = ks.slotHas, slotDelete = ks.slotDelete;
+var stateMapSeq = 0;
+function slotMap(name) {
+  return {
+    get: function(o) { return slotGet(o, name); },
+    set: function(o, v) { slotSet(o, name, v); },
+    has: function(o) { return slotHas(o, name); },
+    "delete": function(o) { return slotDelete(o, name); }
+  };
+}
+var defineProperty = ks.streamDefineProperty;
+var objectCreate = ks.streamObjectCreate;
+var objectGetPrototypeOf = ks.streamGetPrototypeOf;
+var ArrayBufferCtor = ks.streamArrayBuffer;
+var SharedArrayBufferCtor = ks.streamSharedArrayBuffer;
+var arrayBufferIsView = ks.streamArrayBufferIsView;
+var arrayBufferTransfer = ks.streamArrayBufferTransfer;
+var Uint8ArrayCtor = ks.streamUint8Array;
+var DataViewCtor = ks.streamDataView;
+var AbortControllerCtor = ks.streamAbortController;
+var abortControllerAbort = ks.streamAbort;
+var MathCtor = ks.streamMath;
+var MathMin = ks.streamMathMin;
+var MathFloor = ks.streamMathFloor;
+var MathCeil = ks.streamMathCeil;
 
 function noop() {}
 function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
@@ -253,9 +306,9 @@ function waitAllSettled(promises) {
     }
   });
 }
-function makeStateMap() { return new WeakMapCtor(); }
-function mapGet(map, obj) { if (!isObject(obj)) return undefined; return apply(wmGet, map, [obj]); }
-function mapSet(map, obj, state) { apply(wmSet, map, [obj, state]); }
+function makeStateMap() { return slotMap("__ks_streamState" + (++stateMapSeq)); }
+function mapGet(map, obj) { if (!isObject(obj)) return undefined; return map.get(obj); }
+function mapSet(map, obj, state) { map.set(obj, state); }
 function requireState(map, obj, what) {
   var st = mapGet(map, obj);
   if (!st) throw typeError("Illegal invocation: " + what);
@@ -296,8 +349,8 @@ var compressionStreamStates = makeStateMap();
 var decompressionStreamStates = makeStateMap();
 var sharedWasmBuffers = makeStateMap();
 var sharedWasmPatchInstalled = false;
-var compressNative = g.__ks_compress;
-var decompressNative = g.__ks_decompress;
+var compressNative = ks.compress;
+var decompressNative = ks.decompress;
 var byobRequestStates = makeStateMap();
 var asyncIteratorStates = makeStateMap();
 
@@ -343,8 +396,8 @@ var byteLengthSizeHolder = { size(chunk) { return chunk.byteLength; } };
 var countSizeFunction = countSizeHolder.size;
 var byteLengthSizeFunction = byteLengthSizeHolder.size;
 
-var countHWM = new WeakMapCtor();
-var byteLengthHWM = new WeakMapCtor();
+var countHWM = makeStateMap();
+var byteLengthHWM = makeStateMap();
 function CountQueuingStrategy(init) {
   if (!(this instanceof CountQueuingStrategy)) throw typeError("Constructor requires 'new'");
   if (!isObject(init)) throw typeError("QueuingStrategyInit is not an object");
@@ -385,7 +438,6 @@ function initReadableState(obj) {
 function newReadableStreamObject() {
   var obj = objectCreate(ReadableStream.prototype);
   var st = initReadableState(obj);
-  defHidden(obj, "__ks_readable_stream", true);
   return st;
 }
 function rsIsLocked(st) { return st.reader !== undefined; }
@@ -1107,7 +1159,6 @@ function ReadableStream(underlyingSource, strategy) {
   var strategyInfo = readStrategy(strategy);
   var sourceDict = readUnderlyingSourceDict(underlyingSource);
   var st = initReadableState(this);
-  defHidden(this, "__ks_readable_stream", true);
   if (sourceDict.type === "bytes") {
     if (strategyInfo.hasSize) throw rangeError("Readable byte streams do not support size");
     var hwm = validateHighWaterMark(strategyInfo.hwmVal, 0);
@@ -3110,7 +3161,7 @@ defProp(ReadableStream.prototype, symbolAsyncIterator, {
 defProp(ReadableStream.prototype, symbolToStringTag, {
   value: "ReadableStream", writable: false, enumerable: false, configurable: true
 });
-defHiddenMethod(ReadableStream.prototype, "__ks_drainBytes", function() {
+slotSet(ReadableStream.prototype, "__ks_drainBytes", function() {
   return drainReadableBytesSync(this);
 });
 defProp(ReadableStream, "from", {
@@ -3142,8 +3193,7 @@ installGlobalCtor("TextDecoderStream", TextDecoderStream, 0);
 installGlobalCtor("CompressionStream", CompressionStream, 1);
 installGlobalCtor("DecompressionStream", DecompressionStream, 1);
 
-defProp(g, "__ks_makeByteStream", {
-  value: function __ks_makeByteStream(bytes) {
+ks.makeByteStream = function(bytes) {
     var data = new Uint8ArrayCtor(bytes);
     return new ReadableStream({
       type: "bytes",
@@ -3156,10 +3206,8 @@ defProp(g, "__ks_makeByteStream", {
         c.close();
       }
     });
-  },
-  writable: true, enumerable: true, configurable: true
-});
-})(globalThis);"#;
+  };
+})"#;
 
 const BROTLI_CUSTOM_MAGIC: &[u8] = b"KSBR\x01";
 const DEFLATE_LEN_BASE: [u16; 29] = [

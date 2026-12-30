@@ -4722,11 +4722,10 @@ wind_interface! {
 }
 
 pub(super) fn install_late_tag_extras(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let ready = vm.intern("__ks_late_extras_ready");
-    if vm.global_binding(ready).is_some() {
+    if crate::state::private_global(vm, "__ks_late_extras_ready").is_some() {
         return;
     }
-    vm.declare_global(ready, Value::TRUE, true);
+    crate::state::declare_private_global(vm, "__ks_late_extras_ready", Value::TRUE);
     let protos = with_state(|s| {
         (
             s.protos.tag_protos.get("fieldset").copied(),

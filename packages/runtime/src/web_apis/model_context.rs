@@ -6,20 +6,33 @@
 //! Implemented as an in-realm script so WebIDL dictionaries, promises and events match the page.
 
 use wind::host::HostHooks;
+use wind::value::Value;
 use wind::vm::Vm;
 
-const MODEL_CONTEXT_JS: &str = r##"(function(g) {
+const MODEL_CONTEXT_JS: &str = r##"(function(g, ks) {
 "use strict";
-if (g.__ks_model_context_installed) return;
-try { Object.defineProperty(g, "__ks_model_context_installed", { value: true, writable: false, enumerable: false, configurable: false }); }
-catch (e) { g.__ks_model_context_installed = true; }
+var slotGet = ks.slotGet, slotSet = ks.slotSet, slotHas = ks.slotHas, slotDelete = ks.slotDelete;
+var applyFn = g.Reflect.apply;
+var PromiseCtor = g.Promise, promiseResolve = PromiseCtor.resolve, promiseThen = PromiseCtor.prototype.then;
 var O = g.Object, defineProperty = O.defineProperty, getOwnPropertyDescriptor = O.getOwnPropertyDescriptor;
-var hasOwn = function(o, k) { return O.prototype.hasOwnProperty.call(o, k); };
-var contexts = new WeakMap();
-var docContexts = new WeakMap();
-var toolSlots = new WeakMap();
-var handlers = new WeakMap();
-var activeForms = new WeakMap();
+var hasOwnProperty = O.prototype.hasOwnProperty;
+var hasOwn = function(o, k) { return applyFn(hasOwnProperty, o, [k]); };
+function slotMap(name) {
+  return {
+    get: function(o) { return slotGet(o, name); },
+    set: function(o, v) { slotSet(o, name, v); },
+    has: function(o) { return slotHas(o, name); },
+    "delete": function(o) { return slotDelete(o, name); }
+  };
+}
+function thenResolved(v, onF, onR) {
+  return applyFn(promiseThen, applyFn(promiseResolve, PromiseCtor, [v]), [onF, onR]);
+}
+var contexts = slotMap("__ks_mcContext");
+var docContexts = slotMap("__ks_mcDocContext");
+var toolSlots = slotMap("__ks_mcToolSlots");
+var handlers = slotMap("__ks_mcHandlers");
+var activeForms = slotMap("__ks_mcActiveForms");
 var NAME_OK = /^[A-Za-z0-9_.\-]+$/;
 var MAX_NAME = 128;
 var MAX_HOPS = 10000;
@@ -87,7 +100,7 @@ function setupInterface(ctor, proto, name, length, parentProto) {
     if (sym) defineProperty(proto, sym, { value: name, writable: false, enumerable: false, configurable: true });
   } catch (e) {}
 }
-function microtask(fn) { g.Promise.resolve().then(fn); }
+function microtask(fn) { thenResolved(undefined, fn); }
 function queueTask(fn) { g.setTimeout(fn, 0); }
 
 function connectedTo(node, root) {
@@ -334,7 +347,7 @@ function setEventHandler(ctx, type, value) {
   if (handler && typeof ctx.addEventListener === "function") {
     var wrapper = function(ev) {
       var current = map[type];
-      if (typeof current === "function") return current.call(ctx, ev);
+      if (typeof current === "function") return applyFn(current, ctx, [ev]);
       return null;
     };
     map[key] = wrapper;
@@ -347,7 +360,7 @@ function dispatchAt(ctx, ev) {
 function dispatchToolChange(ctx) {
   var ev;
   try { ev = new g.Event("toolchange", {}); } catch (e) { return; }
-  try { ev.__ks_isTrusted = true; } catch (e) {}
+  slotSet(ev, "__ks_isTrusted", true);
   dispatchAt(ctx, ev);
 }
 function notifyChanged(ctx) {
@@ -397,7 +410,7 @@ function dispatchToolEvent(ctx, type, toolName) {
   var Ctor = type === "toolactivated" ? ToolActivatedEvent : ToolCancelEvent;
   var ev;
   try { ev = new Ctor(type, { toolName: toolName }); } catch (e) { return; }
-  try { ev.__ks_isTrusted = true; } catch (e) {}
+  slotSet(ev, "__ks_isTrusted", true);
   dispatchAt(ctx, ev);
 }
 
@@ -453,7 +466,7 @@ function runExecution(targetCtx, toolName, exec, args, signal) {
       try { pending = exec(args, { signal: execController.signal }); }
       catch (err) { pending = g.Promise.reject(err); }
       dispatchToolEvent(targetCtx, "toolactivated", toolName);
-      g.Promise.resolve(pending).then(
+      thenResolved(pending,
         function(value) {
           callbackSettled = true;
           if (settled) return;
@@ -467,7 +480,7 @@ function runExecution(targetCtx, toolName, exec, args, signal) {
         function(err) {
           callbackSettled = true;
           if (settled) return;
-          if (err && isObjectLike(err) && err.__ks_declarativeCancel) {
+          if (err && isObjectLike(err) && slotGet(err, "__ks_declarativeCancel")) {
             settled = true;
             detach();
             reject(err);
@@ -777,7 +790,7 @@ function dispatchToolSubmit(form) {
   } catch (e) {
     ev = new g.Event("submit", { bubbles: true, cancelable: true });
   }
-  try { defineProperty(ev, "__ks_agentInvoked", { value: true, writable: true, enumerable: false, configurable: true }); } catch (e) {}
+  slotSet(ev, "__ks_agentInvoked", true);
   try { defineProperty(ev, "agentInvoked", { value: true, writable: false, enumerable: true, configurable: true }); } catch (e) {}
   if (submitter) {
     try { defineProperty(ev, "submitter", { value: submitter, writable: true, enumerable: true, configurable: true }); } catch (e) {}
@@ -787,7 +800,8 @@ function dispatchToolSubmit(form) {
   if (notCanceled) {
     try { if (typeof form.submit === "function") form.submit(); } catch (e) {}
   }
-  if (ev && ev.__ks_responded) return ev.__ks_responded;
+  var respondedValue = ev ? slotGet(ev, "__ks_responded") : undefined;
+  if (respondedValue) return respondedValue;
   return "";
 }
 function makeDeclarativeExec(ctx, st, entry) {
@@ -814,7 +828,7 @@ function makeDeclarativeExec(ctx, st, entry) {
         };
         if (autoSignal.aborted === true) { onAbort(); return; }
         try { autoSignal.addEventListener("abort", onAbort); } catch (e) {}
-        g.Promise.resolve(submitted).then(
+        thenResolved(submitted,
           function(value) { if (settled) return; settled = true; cleanup(); resolve(value); },
           function(err) { if (settled) return; settled = true; cleanup(); reject(err); }
         );
@@ -840,14 +854,14 @@ function makeDeclarativeExec(ctx, st, entry) {
       var cancel = function() {
         cleanup();
         var err = domError("AbortError", "the declarative tool was unregistered");
-        err.__ks_declarativeCancel = true;
+        slotSet(err, "__ks_declarativeCancel", true);
         reject(err);
       };
       pending.cancels.push(cancel);
       onSubmit = function(ev) {
         cleanup();
-        var responded = ev && ev.__ks_responded;
-        if (responded) g.Promise.resolve(responded).then(resolve, reject);
+        var responded = ev && slotGet(ev, "__ks_responded");
+        if (responded) thenResolved(responded, resolve, reject);
         else resolve("");
       };
       try {
@@ -1064,7 +1078,7 @@ if (g.SubmitEvent && g.SubmitEvent.prototype) {
   try {
     if (typeof g.SubmitEvent.prototype.respondWith !== "function") {
       defineProperty(g.SubmitEvent.prototype, "respondWith", {
-        value: function respondWith(value) { this.__ks_responded = g.Promise.resolve(value); },
+        value: function respondWith(value) { slotSet(this, "__ks_responded", applyFn(promiseResolve, PromiseCtor, [value])); },
         writable: true, enumerable: false, configurable: true
       });
     }
@@ -1087,7 +1101,7 @@ if (g.Element && g.Element.prototype && typeof g.Element.prototype.matches === "
         return !!form && activeForms.get(form) === true;
       }
     }
-    return origMatches.call(this, selector);
+    return applyFn(origMatches, this, [selector]);
   };
   setFunctionMeta(patchedMatches, "matches", 1);
   try {
@@ -1099,8 +1113,7 @@ if (g.Element && g.Element.prototype && typeof g.Element.prototype.matches === "
     });
   } catch (e) {}
 }
-})(globalThis);
-"##;
+})"##;
 
 const MODEL_CONTEXT_RELINK_JS: &str = r##"(function(g) {
 "use strict";
@@ -1118,6 +1131,16 @@ fn relink_model_context_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 }
 
 pub(super) fn install_model_context(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let _ = vm.eval_source(MODEL_CONTEXT_JS, host);
+    if crate::state::private_global(vm, "__ks_model_context_installed").is_none() {
+        crate::state::declare_private_global(vm, "__ks_model_context_installed", Value::TRUE);
+        let hooks = crate::state::hooks_object(vm);
+        let global = vm
+            .global_object
+            .map(Value::from_object)
+            .unwrap_or(Value::UNDEFINED);
+        if let Ok(func) = vm.eval_source(MODEL_CONTEXT_JS, host) {
+            let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], host);
+        }
+    }
     crate::register_late_install(relink_model_context_events);
 }

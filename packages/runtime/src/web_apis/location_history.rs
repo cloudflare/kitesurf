@@ -725,7 +725,7 @@ fn ks_seed_history(
         s.history_before = before;
         s.history_after = after;
         s.init_scripts
-            .retain(|script| !script.starts_with("if (typeof __ksSeedHistory ==="));
+            .retain(|script| !script.starts_with("__ksHistorySeed:"));
     });
     Ok(Value::UNDEFINED)
 }
@@ -773,13 +773,28 @@ fn ks_set_history_length(
 fn install_history_hook(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    global: ObjectId,
+    _global: ObjectId,
     name: &str,
     func: wind::vm::NativeFnPtr,
 ) {
     let atom = vm.intern(name);
     let value = vm.register_native(atom, func);
-    install_data(vm, host, global, name, value, true, false, true);
+    crate::state::hooks_set(vm, host, name, value);
+}
+
+fn ks_seed_history_json(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let text = arg_string(vm, host, args, 0)?;
+    let parsed = super::helpers::json_parse(vm, host, &text)?;
+    let entries = get_prop_named(vm, host, parsed, "entries").unwrap_or(Value::UNDEFINED);
+    let index = get_prop_named(vm, host, parsed, "index").unwrap_or(Value::UNDEFINED);
+    let before = get_prop_named(vm, host, parsed, "before").unwrap_or(Value::UNDEFINED);
+    let after = get_prop_named(vm, host, parsed, "after").unwrap_or(Value::UNDEFINED);
+    ks_seed_history(vm, host, Value::UNDEFINED, &[entries, index, before, after])
 }
 
 pub(super) fn install_history(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
@@ -813,13 +828,7 @@ pub(super) fn install_history(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         true,
         true,
     );
-    install_history_hook(vm, host, global, "__ksSeedHistory", ks_seed_history);
-    install_history_hook(vm, host, global, "__ksTraverseHistory", ks_traverse_history);
-    install_history_hook(
-        vm,
-        host,
-        global,
-        "__ksSetHistoryLength",
-        ks_set_history_length,
-    );
+    install_history_hook(vm, host, global, "seedHistory", ks_seed_history_json);
+    install_history_hook(vm, host, global, "traverseHistory", ks_traverse_history);
+    install_history_hook(vm, host, global, "setHistoryLength", ks_set_history_length);
 }

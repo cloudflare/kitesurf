@@ -478,6 +478,6 @@ pub fn sync_named_properties(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     }
     bump_dom_epoch();
     set_internal(vm, host, doc_val, "__ks_named_synced", Value::TRUE);
-    let dirty_atom = vm.intern("__ks_named_dirty");
+    let dirty_atom = vm.private_atom("__ks_named_dirty");
     let _ = wind::vm::delete_property(vm, host, doc_val, dirty_atom);
 }

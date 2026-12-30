@@ -167,7 +167,7 @@ pub(super) fn window_name_getter(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let value = get_global_prop(vm, host, "__ks_window_name")?;
+    let value = crate::state::private_global(vm, "__ks_window_name").unwrap_or(Value::UNDEFINED);
     if value.is_undefined() {
         Ok(str_value(vm, ""))
     } else {
@@ -183,9 +183,7 @@ pub(super) fn window_name_setter(
 ) -> Result<Value, JsError> {
     let text = arg_string(vm, host, args, 0)?;
     let value = str_value(vm, &text);
-    let global = global_object_id(vm);
-    let atom = vm.intern("__ks_window_name");
-    let _ = set_property(vm, host, Value::from_object(global), atom, value, false);
+    crate::state::declare_private_global(vm, "__ks_window_name", value);
     Ok(Value::UNDEFINED)
 }
 

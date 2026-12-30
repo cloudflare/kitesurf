@@ -16,18 +16,26 @@ pub(super) fn install_viewport_navigation(
     let Ok(setup) = vm.eval_source(VIEWPORT_NAVIGATION_JS, host) else {
         return;
     };
-    let _ = vm.call_value(setup, global, &[global], host);
+    let hooks = crate::state::hooks_object(vm);
+    let _ = vm.call_value(setup, global, &[global, hooks], host);
 }
 
-const VIEWPORT_NAVIGATION_JS: &str = r##"(function(g){
+const VIEWPORT_NAVIGATION_JS: &str = r##"(function(g, ks){
 "use strict";
-if (g.__ks_viewport_nav_ready) return;
+if (ks.viewportNavReady) return;
+var slotGet = ks.slotGet, slotSet = ks.slotSet;
 var defProp = g.Object.defineProperty, objectCreate = g.Object.create, PromiseCtor = g.Promise;
+var objectKeys = g.Object.keys, applyFn = g.Reflect.apply;
+var promiseThen = PromiseCtor.prototype.then, promiseResolve = PromiseCtor.resolve, promiseReject = PromiseCtor.reject;
 var EventTargetProto = (g.EventTarget && g.EventTarget.prototype) || g.Object.prototype;
 var EventProto = (g.Event && g.Event.prototype) || g.Object.prototype;
 function installGlobal(n, v, e) { try { defProp(g, n, { value: v, writable: true, enumerable: !!e, configurable: true }); } catch (x) { try { g[n] = v; } catch (y) {} } }
-function setField(o, n, v) { try { defProp(o, n, { value: v, writable: true, enumerable: false, configurable: true }); } catch (x) { o[n] = v; } }
-function fillFields(o, fields) { for (var k in fields) setField(o, k, fields[k]); return o; }
+function setField(o, n, v) { slotSet(o, n, v); }
+function fillFields(o, fields) {
+  var keys = objectKeys(fields);
+  for (var i = 0; i < keys.length; i++) setField(o, keys[i], fields[keys[i]]);
+  return o;
+}
 function setupProto(c, p, t) {
   c.prototype = objectCreate(p);
   try { defProp(c.prototype, "constructor", { value: c, writable: true, configurable: true }); } catch (x) {}
@@ -38,20 +46,20 @@ function defineMethod(p, n, f) {
   defProp(p, n, { value: f, writable: true, configurable: true });
   try { if (f.name !== n) defProp(f, "name", { value: n, configurable: true }); } catch (x) {}
 }
-function fieldGetter(p, n, f, d) { defineGetter(p, n, function() { var v = this[f]; return v === undefined ? d : v; }); }
-function boolGetter(p, n, f) { defineGetter(p, n, function() { return !!this[f]; }); }
+function fieldGetter(p, n, f, d) { defineGetter(p, n, function() { var v = slotGet(this, f); return v === undefined ? d : v; }); }
+function boolGetter(p, n, f) { defineGetter(p, n, function() { return !!slotGet(this, f); }); }
 function defineHandler(p, prop, ev) {
   var hk = "__ks_handler_" + prop, wk = "__ks_listener_" + prop;
   defProp(p, prop, { enumerable: true, configurable: true,
-    get: function() { var h = this[hk]; return h === undefined ? null : h; },
+    get: function() { var h = slotGet(this, hk); return h === undefined ? null : h; },
     set: function(v) {
-      var old = this[wk];
+      var old = slotGet(this, wk);
       if (old && typeof this.removeEventListener === "function") try { this.removeEventListener(ev, old); } catch (x) {}
       setField(this, wk, null);
       var h = typeof v === "function" ? v : null;
       setField(this, hk, h);
       if (!h || typeof this.addEventListener !== "function") return;
-      var w = function(e) { return h.call(this, e); };
+      var w = function(e) { return applyFn(h, this, [e]); };
       setField(this, wk, w);
       try { this.addEventListener(ev, w); } catch (x) { setField(this, wk, null); }
     } });
@@ -96,9 +104,9 @@ var visualViewport = objectCreate(VisualViewport.prototype);
 installGlobal("VisualViewport", VisualViewport, false); installGlobal("visualViewport", visualViewport, true);
 function ScreenOrientation() { throw new g.TypeError("Illegal constructor"); }
 setupProto(ScreenOrientation, EventTargetProto, "ScreenOrientation");
-defineGetter(ScreenOrientation.prototype, "type", function() { var v = this.__ks_type; return typeof v === "string" ? v : "landscape-primary"; });
-defineGetter(ScreenOrientation.prototype, "angle", function() { var n = Number(this.__ks_angle); return n === n ? n : 0; });
-function lockScreenOrientation(orientation) { return PromiseCtor.resolve(undefined); }
+defineGetter(ScreenOrientation.prototype, "type", function() { var v = slotGet(this, "__ks_type"); return typeof v === "string" ? v : "landscape-primary"; });
+defineGetter(ScreenOrientation.prototype, "angle", function() { var n = Number(slotGet(this, "__ks_angle")); return n === n ? n : 0; });
+function lockScreenOrientation(orientation) { return applyFn(promiseResolve, PromiseCtor, [undefined]); }
 function unlockScreenOrientation() { return undefined; }
 defineMethod(ScreenOrientation.prototype, "lock", lockScreenOrientation); defineMethod(ScreenOrientation.prototype, "unlock", unlockScreenOrientation);
 defineHandler(ScreenOrientation.prototype, "onchange", "change"); installGlobal("ScreenOrientation", ScreenOrientation, false);
@@ -122,12 +130,12 @@ function scheduleTimer(cb, ms) { return typeof g.setTimeout === "function" ? g.s
 function Scheduler() { throw new g.TypeError("Illegal constructor"); }
 setupProto(Scheduler, g.Object.prototype, "Scheduler");
 function postTask(callback) {
-  if (typeof callback !== "function") return PromiseCtor.reject(new g.TypeError("Scheduler.postTask: callback is not a function"));
+  if (typeof callback !== "function") return applyFn(promiseReject, PromiseCtor, [new g.TypeError("Scheduler.postTask: callback is not a function")]);
   var options = arguments.length > 1 ? arguments[1] : undefined;
   if (!options || (typeof options !== "object" && typeof options !== "function")) options = {};
   var priority = options.priority, delay = options.delay, signal = options.signal;
-  if (priority !== undefined && !isPriority(String(priority))) return PromiseCtor.reject(new g.TypeError("Scheduler.postTask: invalid priority '" + String(priority) + "'"));
-  if (signal && signal.aborted) return PromiseCtor.reject(signal.reason);
+  if (priority !== undefined && !isPriority(String(priority))) return applyFn(promiseReject, PromiseCtor, [new g.TypeError("Scheduler.postTask: invalid priority '" + String(priority) + "'")]);
+  if (signal && signal.aborted) return applyFn(promiseReject, PromiseCtor, [signal.reason]);
   var ms = Math.max(0, Number(delay) || 0);
   return new PromiseCtor(function(resolve, reject) {
     var run = function() { try { resolve(callback()); } catch (err) { reject(err); } };
@@ -146,7 +154,7 @@ var scheduler = objectCreate(Scheduler.prototype); installGlobal("Scheduler", Sc
 function TaskSignal() { throw new g.TypeError("Illegal constructor"); }
 var AbortSignalProto = (g.AbortSignal && g.AbortSignal.prototype) || EventTargetProto;
 setupProto(TaskSignal, AbortSignalProto, "TaskSignal");
-defineGetter(TaskSignal.prototype, "priority", function() { var v = this.__ks_priority; return isPriority(v) ? v : "user-visible"; });
+defineGetter(TaskSignal.prototype, "priority", function() { var v = slotGet(this, "__ks_priority"); return isPriority(v) ? v : "user-visible"; });
 defineHandler(TaskSignal.prototype, "onprioritychange", "prioritychange"); installGlobal("TaskSignal", TaskSignal, false);
 function TaskController() {
   if (!(this instanceof TaskController)) throw new g.TypeError("Failed to construct 'TaskController': Please use the 'new' operator.");
@@ -158,12 +166,12 @@ function TaskController() {
 }
 var AbortControllerProto = (g.AbortController && g.AbortController.prototype) || g.Object.prototype;
 setupProto(TaskController, AbortControllerProto, "TaskController");
-defineGetter(TaskController.prototype, "signal", function() { var s = this.__ks_signal; return s === undefined ? null : s; });
+defineGetter(TaskController.prototype, "signal", function() { var s = slotGet(this, "__ks_signal"); return s === undefined ? null : s; });
 function setTaskPriority(priority) {
   if (arguments.length < 1) throw new g.TypeError("Failed to execute 'setPriority' on 'TaskController': 1 argument required, but only 0 present.");
-  var signal = this && this.__ks_signal; if (!signal) throw new g.TypeError("Illegal invocation");
+  var signal = this && slotGet(this, "__ks_signal"); if (!signal) throw new g.TypeError("Illegal invocation");
   var next = String(priority); if (!isPriority(next)) throw new g.TypeError("Invalid priority: " + next);
-  var prev = isPriority(signal.__ks_priority) ? signal.__ks_priority : "user-visible";
+  var prev = isPriority(slotGet(signal, "__ks_priority")) ? slotGet(signal, "__ks_priority") : "user-visible";
   if (prev === next) return undefined;
   setField(signal, "__ks_priority", next);
   var event = makeEvent("prioritychange", false, false);
@@ -197,7 +205,7 @@ function makeDestination(url, key, id, index, sameDoc, state) {
   return fillFields(objectCreate(NavigationDestination.prototype), { "__ks_url": url, "__ks_key": key,
     "__ks_id": id, "__ks_index": index, "__ks_sameDocument": sameDoc !== false, "__ks_state": state });
 }
-function destinationFromEntry(e) { return makeDestination(e.__ks_url, e.__ks_key, e.__ks_id, e.__ks_index, e.__ks_sameDocument, e.__ks_state); }
+function destinationFromEntry(e) { return makeDestination(slotGet(e, "__ks_url"), slotGet(e, "__ks_key"), slotGet(e, "__ks_id"), slotGet(e, "__ks_index"), slotGet(e, "__ks_sameDocument"), slotGet(e, "__ks_state")); }
 function makeActivation(from, entry, type) {
   return fillFields(objectCreate(NavigationActivation.prototype), { "__ks_from": from === undefined ? null : from,
     "__ks_entry": entry === undefined ? null : entry, "__ks_navigationType": type || "push" });
@@ -235,70 +243,70 @@ function makeCurrentEntryChangeEvent(type, opts) {
 function createNavState() {
   var st = { entries: [], index: 0, docId: "ks-id-1", keySeq: 0, transition: null, activation: null };
   var entry = createEntry(st, currentHref(), nextKey(st), st.docId, undefined, true);
-  entry.__ks_index = 0;
-  st.entries.push(entry);
+  slotSet(entry, "__ks_index", 0);
+  st.entries[st.entries.length] = entry;
   st.activation = makeActivation(null, entry, "push");
   return st;
 }
-function navStateOf(nav) { if (!nav || !nav.__ks_state) throw new g.TypeError("Illegal invocation"); return nav.__ks_state; }
+function navStateOf(nav) { var st = nav ? slotGet(nav, "__ks_state") : undefined; if (!st) throw new g.TypeError("Illegal invocation"); return st; }
 function fireEntryDispose(entry) { try { if (typeof entry.dispatchEvent === "function") entry.dispatchEvent(makeEvent("dispose", false, false)); } catch (x) {} }
 function syncNavigation(nav) {
   var st = navStateOf(nav), href = currentHref(), cur = st.entries[st.index];
-  if (cur && cur.__ks_url === href) return st;
-  for (var i = 0; i < st.entries.length; i++) if (st.entries[i].__ks_url === href) { st.index = i; return st; }
+  if (cur && slotGet(cur, "__ks_url") === href) return st;
+  for (var i = 0; i < st.entries.length; i++) if (slotGet(st.entries[i], "__ks_url") === href) { st.index = i; return st; }
   var length = 1;
   try { length = Number(g.history.length) || 1; } catch (x) {}
   if (length <= 1) {
-    for (var j = 0; j < st.entries.length; j++) st.entries[j].__ks_index = -1;
+    for (var j = 0; j < st.entries.length; j++) slotSet(st.entries[j], "__ks_index", -1);
     var fresh = createEntry(st, href, nextKey(st), st.docId, undefined, true);
-    fresh.__ks_index = 0;
+    slotSet(fresh, "__ks_index", 0);
     st.entries = [fresh]; st.index = 0;
     st.activation = makeActivation(null, fresh, "push");
     st.transition = null;
   } else {
     if (st.index < st.entries.length - 1) {
-      for (var k = st.index + 1; k < st.entries.length; k++) st.entries[k].__ks_index = -1;
+      for (var k = st.index + 1; k < st.entries.length; k++) slotSet(st.entries[k], "__ks_index", -1);
       st.entries.length = st.index + 1;
     }
     var pushed = createEntry(st, href, nextKey(st), st.docId, undefined, true);
-    st.entries.push(pushed); st.index = st.entries.length - 1; pushed.__ks_index = st.index;
+    st.entries[st.entries.length] = pushed; st.index = st.entries.length - 1; slotSet(pushed, "__ks_index", st.index);
   }
   return st;
 }
 function historyStateValue(v) { return v === undefined ? null : v; }
 function applyPush(st, dest) {
-  try { g.history.pushState(historyStateValue(dest.__ks_state), "", dest.__ks_url); } catch (x) {}
+  try { g.history.pushState(historyStateValue(slotGet(dest, "__ks_state")), "", slotGet(dest, "__ks_url")); } catch (x) {}
   if (st.index < st.entries.length - 1) {
-    for (var i = st.index + 1; i < st.entries.length; i++) { st.entries[i].__ks_index = -1; fireEntryDispose(st.entries[i]); }
+    for (var i = st.index + 1; i < st.entries.length; i++) { slotSet(st.entries[i], "__ks_index", -1); fireEntryDispose(st.entries[i]); }
     st.entries.length = st.index + 1;
   }
-  var entry = createEntry(st, dest.__ks_url, dest.__ks_key, dest.__ks_id, dest.__ks_state, dest.__ks_sameDocument);
-  st.entries.push(entry); st.index = st.entries.length - 1; entry.__ks_index = st.index;
+  var entry = createEntry(st, slotGet(dest, "__ks_url"), slotGet(dest, "__ks_key"), slotGet(dest, "__ks_id"), slotGet(dest, "__ks_state"), slotGet(dest, "__ks_sameDocument"));
+  st.entries[st.entries.length] = entry; st.index = st.entries.length - 1; slotSet(entry, "__ks_index", st.index);
   return entry;
 }
 function applyReplace(st, dest) {
-  try { g.history.replaceState(historyStateValue(dest.__ks_state), "", dest.__ks_url); } catch (x) {}
+  try { g.history.replaceState(historyStateValue(slotGet(dest, "__ks_state")), "", slotGet(dest, "__ks_url")); } catch (x) {}
   var old = st.entries[st.index] || null;
-  var entry = createEntry(st, dest.__ks_url, dest.__ks_key, dest.__ks_id, dest.__ks_state, dest.__ks_sameDocument);
-  entry.__ks_index = st.index;
-  if (old) { st.entries[st.index] = entry; old.__ks_index = -1; fireEntryDispose(old); } else { st.entries.push(entry); st.index = st.entries.length - 1; }
+  var entry = createEntry(st, slotGet(dest, "__ks_url"), slotGet(dest, "__ks_key"), slotGet(dest, "__ks_id"), slotGet(dest, "__ks_state"), slotGet(dest, "__ks_sameDocument"));
+  slotSet(entry, "__ks_index", st.index);
+  if (old) { st.entries[st.index] = entry; slotSet(old, "__ks_index", -1); fireEntryDispose(old); } else { st.entries[st.entries.length] = entry; st.index = st.entries.length - 1; }
   return entry;
 }
 function applyReload(st, dest) {
   var entry = st.entries[st.index] || null;
   if (entry) {
-    if (dest.__ks_state !== undefined) { entry.__ks_state = dest.__ks_state; try { g.history.replaceState(dest.__ks_state, ""); } catch (x) {} }
-    setField(entry, "__ks_url", dest.__ks_url);
+    if (slotGet(dest, "__ks_state") !== undefined) { slotSet(entry, "__ks_state", slotGet(dest, "__ks_state")); try { g.history.replaceState(slotGet(dest, "__ks_state"), ""); } catch (x) {} }
+    setField(entry, "__ks_url", slotGet(dest, "__ks_url"));
   }
   return entry;
 }
 function applyTraverse(st, dest) {
   var target = null;
-  for (var i = 0; i < st.entries.length; i++) if (st.entries[i].__ks_key === dest.__ks_key) { target = st.entries[i]; break; }
+  for (var i = 0; i < st.entries.length; i++) if (slotGet(st.entries[i], "__ks_key") === slotGet(dest, "__ks_key")) { target = st.entries[i]; break; }
   if (!target) return st.entries[st.index] || null;
-  var delta = target.__ks_index - st.index; st.index = target.__ks_index;
+  var delta = slotGet(target, "__ks_index") - st.index; st.index = slotGet(target, "__ks_index");
   if (delta !== 0) { try { g.history.go(delta); } catch (x) {} }
-  if (currentHref() !== target.__ks_url) { try { g.location.href = target.__ks_url; } catch (x) {} }
+  if (currentHref() !== slotGet(target, "__ks_url")) { try { g.location.href = slotGet(target, "__ks_url"); } catch (x) {} }
   return target;
 }
 function dispatchNavigationError(nav, error) {
@@ -306,13 +314,13 @@ function dispatchNavigationError(nav, error) {
   try { defProp(ev, "error", { value: error, enumerable: true, configurable: true }); } catch (x) {}
   try { nav.dispatchEvent(ev); } catch (x) {}
 }
-function earlyErrorResult(reason) { var p = PromiseCtor.reject(reason); return { committed: p, finished: p }; }
+function earlyErrorResult(reason) { var p = applyFn(promiseReject, PromiseCtor, [reason]); return { committed: p, finished: p }; }
 function runNavigation(nav, config, apply) {
   var st = navStateOf(nav), fromEntry = st.entries[st.index] || null, destination = config.destination;
   var committedDeferred = deferred(), finishedDeferred = deferred();
   st.transition = makeTransition(config.navigationType, fromEntry, destination,
-    committedDeferred.promise.then(function() { return undefined; }),
-    finishedDeferred.promise.then(function() { return undefined; }));
+    applyFn(promiseThen, committedDeferred.promise, [function() { return undefined; }]),
+    applyFn(promiseThen, finishedDeferred.promise, [function() { return undefined; }]));
   var controller = createAbortController();
   var event = makeNavigateEvent("navigate", { bubbles: false, cancelable: config.cancelable !== false,
     composed: false, navigationType: config.navigationType, destination: destination,
@@ -321,7 +329,7 @@ function runNavigation(nav, config, apply) {
     formData: null, downloadRequest: null, info: config.info,
     hasUAVisualTransition: false, sourceElement: null });
   nav.dispatchEvent(event);
-  if (event.defaultPrevented && !event.__ks_intercepted) {
+  if (event.defaultPrevented && !slotGet(event, "__ks_intercepted")) {
     var error = domException("AbortError", "Navigation was aborted.");
     if (controller && typeof controller.abort === "function") { try { controller.abort(error); } catch (x) {} }
     st.transition = null; dispatchNavigationError(nav, error);
@@ -338,12 +346,16 @@ function runNavigation(nav, config, apply) {
   st.transition = null; finishedDeferred.resolve(entry);
   return { committed: committedDeferred.promise, finished: finishedDeferred.promise };
 }
-function entries() { var st = syncNavigation(this); return st.entries.slice(); }
+function entries() {
+  var st = syncNavigation(this), src = st.entries, out = [];
+  for (var i = 0; i < src.length; i++) out[i] = src[i];
+  return out;
+}
 function navigate(url) {
   if (arguments.length < 1) throw new g.TypeError("Failed to execute 'navigate' on 'Navigation': 1 argument required, but only 0 present.");
   var nav = this, st = syncNavigation(nav);
   var options = arguments.length > 1 && arguments[1] !== undefined && arguments[1] !== null ? arguments[1] : {};
-  var cur = st.entries[st.index] || null, base = cur ? cur.__ks_url : currentHref();
+  var cur = st.entries[st.index] || null, base = cur ? slotGet(cur, "__ks_url") : currentHref();
   var targetUrl = resolveUrl(url, base);
   if (targetUrl === null) return earlyErrorResult(domException("SyntaxError", "Failed to parse URL."));
   var behavior = options.history;
@@ -359,15 +371,15 @@ function reload() {
   var nav = this, st = syncNavigation(nav), cur = st.entries[st.index] || null;
   if (!cur) return earlyErrorResult(domException("InvalidStateError", "No current entry."));
   var options = arguments.length > 0 && arguments[0] !== undefined && arguments[0] !== null ? arguments[0] : {};
-  var stateValue = options.state !== undefined ? options.state : cur.__ks_state;
-  var destination = makeDestination(cur.__ks_url, cur.__ks_key, cur.__ks_id, st.index, true, stateValue);
+  var stateValue = options.state !== undefined ? options.state : slotGet(cur, "__ks_state");
+  var destination = makeDestination(slotGet(cur, "__ks_url"), slotGet(cur, "__ks_key"), slotGet(cur, "__ks_id"), st.index, true, stateValue);
   return runNavigation(nav, { navigationType: "reload", destination: destination, info: options.info, hashChange: false }, applyReload);
 }
 function traverseIndex(nav, st, targetIndex, options) {
   var target = st.entries[targetIndex], from = st.entries[st.index] || null;
   if (!target) return earlyErrorResult(domException("InvalidStateError", "No such entry."));
   return runNavigation(nav, { navigationType: "traverse", destination: destinationFromEntry(target),
-    info: options && options.info, hashChange: isHashChange(from ? from.__ks_url : currentHref(), target.__ks_url) }, applyTraverse);
+    info: options && options.info, hashChange: isHashChange(from ? slotGet(from, "__ks_url") : currentHref(), slotGet(target, "__ks_url")) }, applyTraverse);
 }
 function back() {
   var nav = this, st = syncNavigation(nav);
@@ -380,9 +392,9 @@ function forward() {
 function traverseTo(key) {
   if (arguments.length < 1) throw new g.TypeError("Failed to execute 'traverseTo' on 'Navigation': 1 argument required, but only 0 present.");
   var nav = this, st = syncNavigation(nav), text = String(key), targetIndex = -1;
-  for (var i = 0; i < st.entries.length; i++) if (st.entries[i].__ks_key === text) { targetIndex = i; break; }
+  for (var i = 0; i < st.entries.length; i++) if (slotGet(st.entries[i], "__ks_key") === text) { targetIndex = i; break; }
   if (targetIndex < 0) return earlyErrorResult(domException("InvalidStateError", "No entry with key '" + text + "'."));
-  if (targetIndex === st.index) { var p = PromiseCtor.resolve(st.entries[st.index]); return { committed: p, finished: p }; }
+  if (targetIndex === st.index) { var p = applyFn(promiseResolve, PromiseCtor, [st.entries[st.index]]); return { committed: p, finished: p }; }
   return traverseIndex(nav, st, targetIndex, arguments[1]);
 }
 function updateCurrentEntry(options) {
@@ -391,7 +403,7 @@ function updateCurrentEntry(options) {
   if (opts.state === undefined) throw new g.TypeError("Failed to execute 'updateCurrentEntry' on 'Navigation': required member state is undefined.");
   var cur = st.entries[st.index] || null;
   if (!cur) return undefined;
-  cur.__ks_state = opts.state;
+  slotSet(cur, "__ks_state", opts.state);
   try { g.history.replaceState(opts.state, ""); } catch (x) {}
   nav.dispatchEvent(makeCurrentEntryChangeEvent("currententrychange", { bubbles: false, cancelable: false, navigationType: null, from: cur }));
 }
@@ -409,12 +421,12 @@ defineHandler(Navigation.prototype, "onnavigateerror", "navigateerror"); defineH
 fieldGetter(NavigationHistoryEntry.prototype, "url", "__ks_url", null); fieldGetter(NavigationHistoryEntry.prototype, "key", "__ks_key", "");
 fieldGetter(NavigationHistoryEntry.prototype, "id", "__ks_id", ""); fieldGetter(NavigationHistoryEntry.prototype, "index", "__ks_index", -1);
 boolGetter(NavigationHistoryEntry.prototype, "sameDocument", "__ks_sameDocument");
-function entryGetState() { return cloneState(this.__ks_state); }
+function entryGetState() { return cloneState(slotGet(this, "__ks_state")); }
 defineMethod(NavigationHistoryEntry.prototype, "getState", entryGetState); defineHandler(NavigationHistoryEntry.prototype, "ondispose", "dispose");
 fieldGetter(NavigationDestination.prototype, "url", "__ks_url", ""); fieldGetter(NavigationDestination.prototype, "key", "__ks_key", "");
 fieldGetter(NavigationDestination.prototype, "id", "__ks_id", ""); fieldGetter(NavigationDestination.prototype, "index", "__ks_index", -1);
 boolGetter(NavigationDestination.prototype, "sameDocument", "__ks_sameDocument");
-function destinationGetState() { return cloneState(this.__ks_state); }
+function destinationGetState() { return cloneState(slotGet(this, "__ks_state")); }
 defineMethod(NavigationDestination.prototype, "getState", destinationGetState);
 fieldGetter(NavigationActivation.prototype, "from", "__ks_from", null); fieldGetter(NavigationActivation.prototype, "entry", "__ks_entry", null);
 fieldGetter(NavigationActivation.prototype, "navigationType", "__ks_navigationType", "");
@@ -440,5 +452,5 @@ installGlobal("NavigationActivation", NavigationActivation, false); installGloba
 installGlobal("NavigationDestination", NavigationDestination, false); installGlobal("NavigateEvent", NavigateEvent, false);
 installGlobal("NavigationCurrentEntryChangeEvent", NavigationCurrentEntryChangeEvent, false);
 installGlobal("navigation", navigation, true);
-setField(g, "__ks_viewport_nav_ready", true);
+ks.viewportNavReady = true;
 })"##;

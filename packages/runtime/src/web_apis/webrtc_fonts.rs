@@ -8,15 +8,18 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 
-const WEBRTC_FONTS_JS: &str = r##"(function(g) {
+const WEBRTC_FONTS_JS: &str = r##"(function(g, ks) {
 "use strict";
-if (g.__ks_webrtc_fonts) return true;
+if (ks.webrtcFonts) return true;
+var slotGet = ks.slotGet, slotSet = ks.slotSet;
 var O = g.Object, defineProperty = O.defineProperty, create = O.create;
-var P = g.Promise, resolve = function(v) { return P.resolve(v); };
+var P = g.Promise, applyFn = g.Reflect.apply, promiseResolve = P.resolve;
+var resolve = function(v) { return applyFn(promiseResolve, P, [v]); };
 var defProp = function(o, k, v) { defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true }); };
 var defGet = function(o, k, fn) { defineProperty(o, k, { get: fn, enumerable: true, configurable: true }); };
 var defMethod = function(o, k, fn) { defineProperty(o, k, { value: fn, writable: true, enumerable: false, configurable: true }); };
-var hidden = function(o, k, v) { defineProperty(o, k, { value: v, writable: true, configurable: true }); };
+var hidden = function(o, k, v) { slotSet(o, k, v); };
+var copyList = function(list) { var out = []; for (var i = 0; i < list.length; i++) out[i] = list[i]; return out; };
 var ETProto = (g.EventTarget && g.EventTarget.prototype) || O.prototype, hasET = ETProto !== O.prototype;
 var EventProto = (g.Event && g.Event.prototype) || O.prototype, symIter = g.Symbol && g.Symbol.iterator;
 var domError = function(name, msg) {
@@ -56,7 +59,7 @@ var fire = function(target, type, init) {
     try { target.dispatchEvent(ev); return ev; } catch (e) {}
   }
   var h = target["on" + type];
-  if (typeof h === "function") { try { h.call(target, ev); } catch (e2) {} }
+  if (typeof h === "function") { try { applyFn(h, target, [ev]); } catch (e2) {} }
   return ev;
 };
 var makeIter = function(list) {
@@ -78,16 +81,16 @@ var installConstants = function(ctor, proto, entries) {
   for (var i = 0; i < entries.length; i += 2) { defProp(ctor, entries[i], entries[i + 1]); defProp(proto, entries[i], entries[i + 1]); }
 };
 var installSetProto = function(proto) {
-  defMethod(proto, "add", function(value) { var items = this.__ks_items; for (var i = 0; i < items.length; i++) if (items[i] === value) return this; items.push(value); return this; });
-  defMethod(proto, "delete", function(value) { var items = this.__ks_items; for (var i = 0; i < items.length; i++) if (items[i] === value) { items.splice(i, 1); return true; } return false; });
-  defMethod(proto, "clear", function() { this.__ks_items.length = 0; });
-  defMethod(proto, "has", function(value) { var items = this.__ks_items; for (var i = 0; i < items.length; i++) if (items[i] === value) return true; return false; });
-  defMethod(proto, "forEach", function(cb, thisArg) { if (typeof cb !== "function") throw new g.TypeError("callback is not a function"); var items = this.__ks_items.slice(); for (var i = 0; i < items.length; i++) cb.call(thisArg, items[i], items[i], this); });
-  var valuesFn = function() { return makeIter(this.__ks_items.slice()); };
+  defMethod(proto, "add", function(value) { var items = slotGet(this, "__ks_items"); for (var i = 0; i < items.length; i++) if (items[i] === value) return this; items[items.length] = value; return this; });
+  defMethod(proto, "delete", function(value) { var items = slotGet(this, "__ks_items"); for (var i = 0; i < items.length; i++) if (items[i] === value) { for (var j = i + 1; j < items.length; j++) items[j - 1] = items[j]; items.length = items.length - 1; return true; } return false; });
+  defMethod(proto, "clear", function() { slotGet(this, "__ks_items").length = 0; });
+  defMethod(proto, "has", function(value) { var items = slotGet(this, "__ks_items"); for (var i = 0; i < items.length; i++) if (items[i] === value) return true; return false; });
+  defMethod(proto, "forEach", function(cb, thisArg) { if (typeof cb !== "function") throw new g.TypeError("callback is not a function"); var items = copyList(slotGet(this, "__ks_items")); for (var i = 0; i < items.length; i++) applyFn(cb, thisArg, [items[i], items[i], this]); });
+  var valuesFn = function() { return makeIter(copyList(slotGet(this, "__ks_items"))); };
   defMethod(proto, "values", valuesFn); defMethod(proto, "keys", valuesFn);
-  defMethod(proto, "entries", function() { var items = this.__ks_items, pairs = []; for (var i = 0; i < items.length; i++) pairs.push([items[i], items[i]]); return makeIter(pairs); });
+  defMethod(proto, "entries", function() { var items = slotGet(this, "__ks_items"), pairs = []; for (var i = 0; i < items.length; i++) pairs[i] = [items[i], items[i]]; return makeIter(pairs); });
   if (symIter) defMethod(proto, symIter, valuesFn);
-  defGet(proto, "size", function() { return this.__ks_items.length; });
+  defGet(proto, "size", function() { return slotGet(this, "__ks_items").length; });
 };
 
 // FontFace and FontFaceSet (document.fonts)
@@ -113,7 +116,7 @@ function FontFace(family, source, descriptors) {
 }
 var FontFaceProto = create(O.prototype);
 makeClass("FontFace", FontFace, FontFaceProto);
-defMethod(FontFaceProto, "load", function() { this.status = "loaded"; this.__ks_source = null; return resolve(this); });
+defMethod(FontFaceProto, "load", function() { this.status = "loaded"; slotSet(this, "__ks_source", null); return resolve(this); });
 defGet(FontFaceProto, "loaded", function() { return this.load(); });
 
 var initFontFaceSet = function(set) {
@@ -302,49 +305,49 @@ defMethod(TrackProto, "getConstraints", function() { return {}; });
 defMethod(TrackProto, "applyConstraints", function() { return resolve(undefined); });
 var filterKind = function(tracks, kind) {
   var out = [];
-  for (var i = 0; i < tracks.length; i++) if (tracks[i] && tracks[i].kind === kind) out.push(tracks[i]);
+  for (var i = 0; i < tracks.length; i++) if (tracks[i] && tracks[i].kind === kind) out[out.length] = tracks[i];
   return out;
 };
 function MediaStream(initOrTracks) {
   setProps(this, ["id", "ms-" + (++streamSeq), "active", true, "onaddtrack", null, "onremovetrack", null]);
   var tracks = [];
   if (Array.isArray(initOrTracks)) {
-    for (var i = 0; i < initOrTracks.length; i++) if (initOrTracks[i]) tracks.push(initOrTracks[i]);
+    for (var i = 0; i < initOrTracks.length; i++) if (initOrTracks[i]) tracks[tracks.length] = initOrTracks[i];
   } else if (initOrTracks && typeof initOrTracks.getTracks === "function") {
     var list = initOrTracks.getTracks();
     for (var j = 0; j < list.length; j++) {
       var t = list[j];
       if (!t) continue;
-      try { tracks.push(typeof t.clone === "function" ? t.clone() : t); } catch (e) { tracks.push(t); }
+      try { tracks[tracks.length] = typeof t.clone === "function" ? t.clone() : t; } catch (e) { tracks[tracks.length] = t; }
     }
   }
   hidden(this, "__ks_tracks", tracks);
 }
 var StreamProto = makeClass("MediaStream", MediaStream, makeETProto());
-defMethod(StreamProto, "getTracks", function() { return this.__ks_tracks.slice(); });
-defMethod(StreamProto, "getAudioTracks", function() { return filterKind(this.__ks_tracks, "audio"); });
-defMethod(StreamProto, "getVideoTracks", function() { return filterKind(this.__ks_tracks, "video"); });
+defMethod(StreamProto, "getTracks", function() { return copyList(slotGet(this, "__ks_tracks")); });
+defMethod(StreamProto, "getAudioTracks", function() { return filterKind(slotGet(this, "__ks_tracks"), "audio"); });
+defMethod(StreamProto, "getVideoTracks", function() { return filterKind(slotGet(this, "__ks_tracks"), "video"); });
 defMethod(StreamProto, "getTrackById", function(id) {
-  var tracks = this.__ks_tracks, want = String(id);
+  var tracks = slotGet(this, "__ks_tracks"), want = String(id);
   for (var i = 0; i < tracks.length; i++) if (tracks[i] && tracks[i].id === want) return tracks[i];
   return null;
 });
 defMethod(StreamProto, "addTrack", function(track) {
   if (!track) return;
-  var tracks = this.__ks_tracks;
+  var tracks = slotGet(this, "__ks_tracks");
   for (var i = 0; i < tracks.length; i++) if (tracks[i] === track) return;
-  tracks.push(track);
+  tracks[tracks.length] = track;
 });
 defMethod(StreamProto, "removeTrack", function(track) {
-  var tracks = this.__ks_tracks, out = [];
-  for (var i = 0; i < tracks.length; i++) if (tracks[i] !== track) out.push(tracks[i]);
-  this.__ks_tracks = out;
+  var tracks = slotGet(this, "__ks_tracks"), out = [];
+  for (var i = 0; i < tracks.length; i++) if (tracks[i] !== track) out[out.length] = tracks[i];
+  slotSet(this, "__ks_tracks", out);
 });
 defMethod(StreamProto, "clone", function() {
-  var tracks = this.__ks_tracks, out = [];
+  var tracks = slotGet(this, "__ks_tracks"), out = [];
   for (var i = 0; i < tracks.length; i++) {
     var t = tracks[i];
-    try { out.push(t && typeof t.clone === "function" ? t.clone() : t); } catch (e) { out.push(t); }
+    try { out[out.length] = t && typeof t.clone === "function" ? t.clone() : t; } catch (e) { out[out.length] = t; }
   }
   return new MediaStream(out);
 });
@@ -373,7 +376,7 @@ defMethod(TimeRangesProto, "end", function() { return 0; });
 // Highlight, HighlightRegistry and CSS.highlights
 function Highlight() {
   var items = [];
-  for (var i = 0; i < arguments.length; i++) items.push(arguments[i]);
+  for (var i = 0; i < arguments.length; i++) items[items.length] = arguments[i];
   hidden(this, "__ks_items", items);
   setProps(this, ["priority", 0, "type", "highlight"]);
 }
@@ -382,49 +385,49 @@ installSetProto(HighlightProto);
 function HighlightRegistry() { hidden(this, "__ks_items", []); }
 var RegistryProto = makeClass("HighlightRegistry", HighlightRegistry, create(O.prototype));
 defMethod(RegistryProto, "set", function(name, value) {
-  var key = String(name), items = this.__ks_items;
+  var key = String(name), items = slotGet(this, "__ks_items");
   for (var i = 0; i < items.length; i++) if (items[i][0] === key) { items[i][1] = value; return this; }
-  items.push([key, value]); return this;
+  items[items.length] = [key, value]; return this;
 });
 defMethod(RegistryProto, "get", function(name) {
-  var key = String(name), items = this.__ks_items;
+  var key = String(name), items = slotGet(this, "__ks_items");
   for (var i = 0; i < items.length; i++) if (items[i][0] === key) return items[i][1];
   return undefined;
 });
 defMethod(RegistryProto, "delete", function(name) {
-  var key = String(name), items = this.__ks_items;
-  for (var i = 0; i < items.length; i++) if (items[i][0] === key) { items.splice(i, 1); return true; }
+  var key = String(name), items = slotGet(this, "__ks_items");
+  for (var i = 0; i < items.length; i++) if (items[i][0] === key) { for (var j = i + 1; j < items.length; j++) items[j - 1] = items[j]; items.length = items.length - 1; return true; }
   return false;
 });
-defMethod(RegistryProto, "clear", function() { this.__ks_items.length = 0; });
+defMethod(RegistryProto, "clear", function() { slotGet(this, "__ks_items").length = 0; });
 defMethod(RegistryProto, "has", function(name) {
-  var key = String(name), items = this.__ks_items;
+  var key = String(name), items = slotGet(this, "__ks_items");
   for (var i = 0; i < items.length; i++) if (items[i][0] === key) return true;
   return false;
 });
 defMethod(RegistryProto, "forEach", function(cb, thisArg) {
   if (typeof cb !== "function") throw new g.TypeError("callback is not a function");
-  var items = this.__ks_items.slice();
-  for (var i = 0; i < items.length; i++) cb.call(thisArg, items[i][1], items[i][0], this);
+  var items = copyList(slotGet(this, "__ks_items"));
+  for (var i = 0; i < items.length; i++) applyFn(cb, thisArg, [items[i][1], items[i][0], this]);
 });
 defMethod(RegistryProto, "keys", function() {
-  var items = this.__ks_items, out = [];
-  for (var i = 0; i < items.length; i++) out.push(items[i][0]);
+  var items = slotGet(this, "__ks_items"), out = [];
+  for (var i = 0; i < items.length; i++) out[out.length] = items[i][0];
   return makeIter(out);
 });
 defMethod(RegistryProto, "values", function() {
-  var items = this.__ks_items, out = [];
-  for (var i = 0; i < items.length; i++) out.push(items[i][1]);
+  var items = slotGet(this, "__ks_items"), out = [];
+  for (var i = 0; i < items.length; i++) out[out.length] = items[i][1];
   return makeIter(out);
 });
 var registryEntries = function() {
-  var items = this.__ks_items, out = [];
-  for (var i = 0; i < items.length; i++) out.push([items[i][0], items[i][1]]);
+  var items = slotGet(this, "__ks_items"), out = [];
+  for (var i = 0; i < items.length; i++) out[out.length] = [items[i][0], items[i][1]];
   return makeIter(out);
 };
 defMethod(RegistryProto, "entries", registryEntries);
 if (symIter) defMethod(RegistryProto, symIter, registryEntries);
-defGet(RegistryProto, "size", function() { return this.__ks_items.length; });
+defGet(RegistryProto, "size", function() { return slotGet(this, "__ks_items").length; });
 
 try {
   var css = g.CSS;
@@ -433,7 +436,7 @@ try {
     if (typeof css.registerProperty !== "function") defMethod(css, "registerProperty", function() { return undefined; });
   }
 } catch (e) {}
-defineProperty(g, "__ks_webrtc_fonts", { value: true, writable: true, configurable: true });
+ks.webrtcFonts = true;
 return true;
 })"##;
 
@@ -442,5 +445,6 @@ pub(super) fn install_webrtc_fonts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gl
     let Ok(setup) = vm.eval_source(WEBRTC_FONTS_JS, host) else {
         return;
     };
-    let _ = vm.call_value(setup, global, &[global], host);
+    let hooks = crate::state::hooks_object(vm);
+    let _ = vm.call_value(setup, global, &[global, hooks], host);
 }

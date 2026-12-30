@@ -897,46 +897,4 @@ pub(super) fn install_headers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_data(vm, host, iter_proto, "next", next_fn, true, true, true);
     install_symbol_method(vm, host, iter_proto, "iterator", iter_self);
     let _ = registry_set(vm, host, "headersIterProto", Value::from_object(iter_proto));
-    crate::register_late_install(install_request_no_cors_marker);
 }
-
-fn install_request_no_cors_marker(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let _ = vm.eval_source(REQUEST_NO_CORS_WRAPPER_JS, host);
-}
-
-const REQUEST_NO_CORS_WRAPPER_JS: &str = r#"(function(g){
-var Orig = g.Request;
-if (typeof Orig !== "function" || Orig.__ks_no_cors_wrapped) { return; }
-function KsRequest(input, init) {
-  if (!(this instanceof KsRequest)) {
-    throw new TypeError("Failed to construct 'Request': Please use the 'new' operator");
-  }
-  var r = new Orig(input, init);
-  try {
-    if (r && r.mode === "no-cors" && r.headers) {
-      Object.defineProperty(r.headers, "__ks_no_cors_guard", {
-        value: true, configurable: true
-      });
-    }
-  } catch (e) {}
-  return r;
-}
-KsRequest.prototype = Orig.prototype;
-try {
-  Object.defineProperty(Orig.prototype, "constructor", {
-    value: KsRequest, writable: true, configurable: true
-  });
-} catch (e) {}
-Object.defineProperty(KsRequest, "name", { value: "Request", configurable: true });
-Object.defineProperty(KsRequest, "length", { value: Orig.length, configurable: true });
-var names = Object.getOwnPropertyNames(Orig);
-for (var i = 0; i < names.length; i++) {
-  var k = names[i];
-  if (k === "prototype" || k === "length" || k === "name") { continue; }
-  try {
-    Object.defineProperty(KsRequest, k, Object.getOwnPropertyDescriptor(Orig, k));
-  } catch (e) {}
-}
-Object.defineProperty(KsRequest, "__ks_no_cors_wrapped", { value: true });
-g.Request = KsRequest;
-})(globalThis);"#;

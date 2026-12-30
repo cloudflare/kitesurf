@@ -22,9 +22,10 @@ use crate::wind_interface;
 
 use super::dom_exception::throw_dom_exception;
 use super::helpers::{
-    arg, arg_string, define_prop, define_str_prop, get_prop_bool, get_prop_named, new_object_proto,
-    opt_string, proto_of_global, registry_get, registry_set, str_value, unwrap_node_arg,
-    wrap_node_value,
+    arg, arg_string, define_hidden, define_hidden_str, define_prop, define_str_prop,
+    get_hidden_value,
+    get_prop_bool, get_prop_named, new_object_proto, opt_string, proto_of_global, registry_get,
+    registry_set, str_value, to_bool, unwrap_node_arg, wrap_node_value,
 };
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -71,8 +72,8 @@ fn set_doc_metadata(
     let Some(obj) = doc_val.as_object() else {
         return;
     };
-    define_prop(vm, host, obj, "__ks_detached_document", Value::TRUE);
-    define_str_prop(vm, host, obj, "__ks_content_type", mime);
+    define_hidden(vm, host, obj, "__ks_detached_document", Value::TRUE);
+    define_hidden_str(vm, host, obj, "__ks_content_type", mime);
     define_str_prop(vm, host, obj, "URL", url);
     define_str_prop(vm, host, obj, "documentURI", url);
     define_str_prop(vm, host, obj, "baseURI", url);
@@ -119,7 +120,7 @@ fn stamp_owner_document(
     while let Some(node) = stack.pop() {
         let val = wrap_node_value(vm, node);
         if let Some(obj) = val.as_object() {
-            define_prop(vm, host, obj, "__ks_owner_document", doc_val);
+            define_hidden(vm, host, obj, "__ks_owner_document", doc_val);
         }
         let kids = with_state(|s| s.page.doc.children(node));
         stack.extend(kids);
@@ -177,7 +178,7 @@ fn parse_xml_doc(
     }
     set_doc_metadata(vm, host, doc_val, mime, &url, false);
     if let Some(obj) = doc_val.as_object() {
-        define_prop(vm, host, obj, "__ks_xml_document", Value::TRUE);
+        define_hidden(vm, host, obj, "__ks_xml_document", Value::TRUE);
     }
     set_doc_root_prop(vm, host, doc_val, Some(root));
     stamp_owner_document(vm, host, doc_node, doc_val);
@@ -1814,19 +1815,20 @@ fn document_create_element_ns_override(
     let val = wrap_node_value(vm, node);
     if ns_id != NamespaceId::Html && ns_id != NamespaceId::Svg {
         let proto = if ns_id == NamespaceId::MathMl {
-            let atom = vm.intern("__ks_mathml_element_proto");
-            vm.global_binding(atom)
-                .and_then(|binding| binding.value.as_object())
+            let atom = vm.private_atom("__ks_mathml_element_proto");
+            vm.hidden_global(atom).and_then(Value::as_object)
         } else {
             None
         };
         let proto = proto.or(proto_of_global(vm, host, "Element")?);
         set_proto_direct(vm, val, proto);
     }
-    if get_prop_bool(vm, host, this, "__ks_detached_document")
+    if get_hidden_value(vm, host, this, "__ks_detached_document")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false)
         && let Some(obj) = val.as_object()
     {
-        define_prop(vm, host, obj, "__ks_owner_document", this);
+        define_hidden(vm, host, obj, "__ks_owner_document", this);
     }
     Ok(val)
 }

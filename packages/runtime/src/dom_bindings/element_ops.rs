@@ -1802,7 +1802,7 @@ pub(super) fn element_release_pointer_capture(
         .and_then(|v| v.as_i32())
         .unwrap_or(id);
     if current == id {
-        let key = vm.intern("__ks_pointer_capture");
+        let key = vm.private_atom("__ks_pointer_capture");
         let _ = wind::vm::delete_property(vm, host, this, key)?;
     }
     Ok(Value::UNDEFINED)

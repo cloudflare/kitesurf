@@ -94,18 +94,14 @@ thread_local! {
     static COMPAT_READY: Cell<bool> = const { Cell::new(false) };
 }
 
-const MATCH_MEDIA_PATCH: &str = r#"(function () {
-  var g = globalThis;
-  if (g.__ksMatchMediaPatched) return true;
+const MATCH_MEDIA_PATCH: &str = r#"(function (g, ks) {
   var orig = g.matchMedia;
   if (typeof orig !== "function") return false;
-  g.__ksMatchMediaPatched = true;
-  if (typeof g.__ksDarkScheme !== "boolean") g.__ksDarkScheme = false;
   var re = /\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)/gi;
   g.matchMedia = function (query) {
     var text = String(query == null ? "" : query);
     if (text.toLowerCase().indexOf("prefers-color-scheme") >= 0) {
-      var dark = !!g.__ksDarkScheme;
+      var dark = !!ks.darkScheme;
       text = text.replace(re, function (_, value) {
         var wantDark = String(value).toLowerCase() === "dark";
         var ok = wantDark === dark;
@@ -115,15 +111,15 @@ const MATCH_MEDIA_PATCH: &str = r#"(function () {
     return orig.call(g, text);
   };
   return true;
-})()"#;
+})"#;
 
-const COMPAT_SCRIPT: &str = r#"(function () {
-  var g = globalThis;
+const COMPAT_SCRIPT: &str = r#"(function (g, ks) {
+  var slotGet = ks.slotGet, slotSet = ks.slotSet, slotHas = ks.slotHas;
   function patchQuery(proto) {
-    if (!proto || proto.__ksQueryPatched) return;
+    if (!proto || slotHas(proto, "__ks_compatPatched")) return;
     var origAll = proto.querySelectorAll;
     if (typeof origAll !== "function") return;
-    proto.__ksQueryPatched = true;
+    slotSet(proto, "__ks_compatPatched", true);
     function inTemplate(node, scope) {
       var p = node && node.parentNode;
       while (p && p !== scope) {
@@ -160,12 +156,12 @@ const COMPAT_SCRIPT: &str = r#"(function () {
     patchQuery(g.ShadowRoot && g.ShadowRoot.prototype);
   } catch (e) {}
   function wrapBuiltins(b) {
-    if (!b || typeof b.setTimeout !== "function" || b.__ksCompat) return b;
+    if (!b || typeof b.setTimeout !== "function" || slotHas(b, "__ksCompat")) return b;
     var origSet = b.setTimeout;
     var origClear = typeof b.clearTimeout === "function" ? b.clearTimeout : null;
     var tokens = {};
     var seq = 0;
-    b.__ksCompat = true;
+    slotSet(b, "__ksCompat", true);
     b.setTimeout = function (fn, delay) {
       var ms = Number(delay) || 0;
       var ready = !g.document || g.document.readyState === "complete";
@@ -213,7 +209,7 @@ const COMPAT_SCRIPT: &str = r#"(function () {
   } catch (e) {
     try { if (g.builtins) wrapBuiltins(g.builtins); } catch (e2) {}
   }
-})()"#;
+})"#;
 
 fn page_tag(page: &WavePage, node: NodeId) -> String {
     page.local_name(node)
@@ -633,12 +629,21 @@ fn ensure_page_compat(engine: &mut crate::WaveWindEngine, dark: bool) {
     let vm = &mut engine.realm.vm;
     if !COMPAT_READY.with(Cell::get) {
         install_compat_accessors(vm, &mut host);
-        let _ = vm.eval_source(MATCH_MEDIA_PATCH, &mut host);
-        let _ = vm.eval_source(COMPAT_SCRIPT, &mut host);
+        let hooks = crate::state::hooks_object(vm);
+        let global = vm
+            .global_object
+            .map(Value::from_object)
+            .unwrap_or(Value::UNDEFINED);
+        if let Ok(func) = vm.eval_source(MATCH_MEDIA_PATCH, &mut host) {
+            let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], &mut host);
+        }
+        if let Ok(func) = vm.eval_source(COMPAT_SCRIPT, &mut host) {
+            let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], &mut host);
+        }
         COMPAT_READY.with(|cell| cell.set(true));
     }
-    let source = format!("globalThis.__ksDarkScheme = {dark}; true");
-    let _ = vm.eval_source(&source, &mut host);
+    let dark_value = if dark { Value::TRUE } else { Value::FALSE };
+    crate::state::hooks_set(vm, &mut host, "darkScheme", dark_value);
 }
 
 fn apply_persisted_media(engine: &mut crate::WaveWindEngine) {
@@ -1721,12 +1726,16 @@ fn dispatch_doc_scroll(vm: &mut Vm, host: &mut WaveWindHost) {
 
 fn dispatch_node_scroll(vm: &mut Vm, host: &mut WaveWindHost, node: NodeId, x: f64, y: f64) {
     let target = host.state.borrow_mut().wrap_node(vm, node);
-    let left = vm.intern("__ks_scroll_left");
+    let left = vm.private_atom("__ks_scroll_left");
     let left_value = wind::value::Value::from_number(x);
-    let _ = wind::vm::set_property(vm, host, target, left, left_value, false);
-    let top = vm.intern("__ks_scroll_top");
+    if let Some(id) = target.as_object() {
+        let _ = wind::vm::define_hidden_slot(vm, id, left, left_value);
+    }
+    let top = vm.private_atom("__ks_scroll_top");
     let top_value = wind::value::Value::from_number(y);
-    let _ = wind::vm::set_property(vm, host, target, top, top_value, false);
+    if let Some(id) = target.as_object() {
+        let _ = wind::vm::define_hidden_slot(vm, id, top, top_value);
+    }
     let event = crate::web_apis::create_event_obj(vm, host, "Event", "scroll", false, false);
     let _ = crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(node), target, event);
 }

@@ -10,20 +10,23 @@ use wind::vm::Vm;
 use crate::state::install_method;
 
 pub(super) fn install_observable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let global = super::helpers::global_object_id(vm);
-    install_method(
-        vm,
-        host,
-        global,
-        "__ksPseudoKindAtPoint",
-        super::event_core::pseudo_kind_at_point,
-    );
-    let _ = vm.eval_source(OBSERVABLE_JS, host);
+    let atom = vm.intern("pseudoKindAtPoint");
+    let func = vm.register_native(atom, super::event_core::pseudo_kind_at_point);
+    crate::state::hooks_set(vm, host, "pseudoKindAtPoint", func);
+    let hooks = crate::state::hooks_object(vm);
+    let global = vm
+        .global_object
+        .map(wind::value::Value::from_object)
+        .unwrap_or(wind::value::Value::UNDEFINED);
+    if let Ok(setup) = vm.eval_source(OBSERVABLE_JS, host) {
+        let _ = vm.call_value(setup, wind::value::Value::UNDEFINED, &[global, hooks], host);
+    }
     super::event_dispatch::install_event_listener_spec_overrides(vm, host);
 }
 
-const OBSERVABLE_JS: &str = r#"(function(g){
+const OBSERVABLE_JS: &str = r#"(function(g, ks){
 "use strict";
+var slotGet = ks.slotGet, slotSet = ks.slotSet;
 
 function isObject(v) {
   return v !== null && (typeof v === "object" || typeof v === "function");
@@ -1199,7 +1202,8 @@ g.Subscriber = Subscriber;
     configurable: true,
     enumerable: true,
     get: function() {
-      if (this.__ks_pseudoTarget !== undefined) return this.__ks_pseudoTarget;
+      var stored = slotGet(this, "__ks_pseudoTarget");
+      if (stored !== undefined) return stored;
       if (this.isTrusted !== true) return null;
       var type = String(this.type || "");
       if (type === "mousemove" || type === "wheel") return null;
@@ -1208,8 +1212,8 @@ g.Subscriber = Subscriber;
       if (typeof x !== "number" || typeof y !== "number") return null;
       var kind = null;
       try {
-        if (typeof g.__ksPseudoKindAtPoint === "function") {
-          kind = g.__ksPseudoKindAtPoint(x, y);
+        if (typeof ks.pseudoKindAtPoint === "function") {
+          kind = ks.pseudoKindAtPoint(x, y);
         }
       } catch (e) { kind = null; }
       if (kind === "::before" || kind === "::after" || kind === "::marker") {
@@ -1219,12 +1223,7 @@ g.Subscriber = Subscriber;
       return null;
     },
     set: function(value) {
-      Object.defineProperty(this, "__ks_pseudoTarget", {
-        value: value,
-        writable: true,
-        configurable: true,
-        enumerable: false
-      });
+      slotSet(this, "__ks_pseudoTarget", value);
     }
   });
   function WrapperMouseEvent(type, init) {
@@ -1264,4 +1263,4 @@ g.Subscriber = Subscriber;
   } catch (e) {}
   g.MouseEvent = WrapperMouseEvent;
 })();
-})(globalThis);"#;
+})"#;

@@ -182,12 +182,13 @@ pub(super) fn define_prop(
 
 pub(super) fn define_hidden(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     target: ObjectId,
     name: &str,
     value: Value,
 ) {
-    install_data(vm, host, target, name, value, true, false, true);
+    let atom = vm.private_atom(name);
+    let _ = wind::vm::define_hidden_slot(vm, target, atom, value);
 }
 
 pub(super) fn define_str_prop(
@@ -218,8 +219,18 @@ pub(super) fn get_hidden(
     target: ObjectId,
     name: &str,
 ) -> Result<Value, JsError> {
-    let atom = vm.intern(name);
+    let atom = vm.private_atom(name);
     get_property(vm, host, Value::from_object(target), atom)
+}
+
+pub(super) fn get_hidden_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    name: &str,
+) -> Result<Value, JsError> {
+    let atom = vm.private_atom(name);
+    get_property(vm, host, target, atom)
 }
 
 pub(super) fn set_hidden(
@@ -229,8 +240,9 @@ pub(super) fn set_hidden(
     name: &str,
     value: Value,
 ) -> Result<(), JsError> {
-    let atom = vm.intern(name);
-    set_property(vm, host, Value::from_object(target), atom, value, false)?;
+    let atom = vm.private_atom(name);
+    wind::vm::define_hidden_slot(vm, target, atom, value)?;
+    let _ = host;
     Ok(())
 }
 
@@ -409,25 +421,16 @@ pub(super) fn array_len(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
 pub(super) const REGISTRY_KEY: &str = "__ks_webapis";
 
 pub(super) fn registry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<ObjectId, JsError> {
-    let global = global_object_id(vm);
-    let value = get_prop_named(vm, host, Value::from_object(global), REGISTRY_KEY)?;
-    if let Some(id) = value.as_object() {
+    let atom = vm.private_atom(REGISTRY_KEY);
+    if let Some(id) = vm.hidden_global(atom).and_then(Value::as_object) {
         return Ok(id);
     }
     let id = {
         let __p = vm.intrinsics.object_proto;
         new_object_with_proto(vm, __p)
     };
-    install_data(
-        vm,
-        host,
-        global,
-        REGISTRY_KEY,
-        Value::from_object(id),
-        false,
-        false,
-        true,
-    );
+    vm.declare_hidden(atom, Value::from_object(id));
+    let _ = host;
     Ok(id)
 }
 

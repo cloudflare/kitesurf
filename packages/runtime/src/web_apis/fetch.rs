@@ -393,7 +393,7 @@ pub(super) fn body_value_parts(
     value: Value,
 ) -> Result<(Vec<u8>, Option<String>), JsError> {
     if let Some(id) = value.as_object() {
-        if get_prop_bool(vm, host, value, "__ks_readable_stream") {
+        if is_readable_stream(vm, host, value) {
             return Err(type_error("ReadableStream request body is not supported"));
         }
         if is_form_data(vm, host, value) {
@@ -620,6 +620,9 @@ pub(super) fn request_ctor(
         return Err(type_error("Request with GET/HEAD method cannot have body"));
     }
     let headers = filter_request_headers(vm, host, headers)?;
+    if mode == "no-cors" {
+        define_hidden(vm, host, headers, "__ks_no_cors_guard", Value::TRUE);
+    }
     let resolved = with_state(|s| {
         s.resolve_url(&url)
             .map(|u| u.to_string())
@@ -903,19 +906,29 @@ fn new_response_object(
     Ok(obj)
 }
 
+fn is_readable_stream(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> bool {
+    let check = crate::state::hooks_get(vm, host, "isReadableStream");
+    if !is_callable(vm, check) {
+        return false;
+    }
+    vm.call_value(check, Value::UNDEFINED, &[value], host)
+        .map(|v| to_bool(vm, v))
+        .unwrap_or(false)
+}
+
 pub(super) fn drain_stream_body(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<Option<Vec<u8>>, JsError> {
-    if !value.is_object() || !get_prop_bool(vm, host, value, "__ks_readable_stream") {
+    if !value.is_object() || !is_readable_stream(vm, host, value) {
         return Ok(None);
     }
-    let drain = get_prop_named(vm, host, value, "__ks_drainBytes")?;
+    let drain = crate::state::hooks_get(vm, host, "drainStream");
     if !is_callable(vm, drain) {
         return Err(type_error("ReadableStream body is not supported"));
     }
-    let bytes = vm.call_value(drain, value, &[], host)?;
+    let bytes = vm.call_value(drain, Value::UNDEFINED, &[value], host)?;
     Ok(Some(value_to_bytes(vm, host, bytes)?))
 }
 
@@ -1001,7 +1014,11 @@ fn body_stream_value(
     if !bytes.is_object() {
         bytes = bytes_to_uint8_array(vm, host, &[]);
     }
-    let maker = get_global_prop(vm, host, "__ks_makeByteStream")?;
+    let mut maker = crate::state::hooks_get(vm, host, "makeByteStream");
+    if !is_callable(vm, maker) {
+        super::streams::ensure_streams_installed(vm, host)?;
+        maker = crate::state::hooks_get(vm, host, "makeByteStream");
+    }
     if !is_callable(vm, maker) {
         return Ok(Value::NULL);
     }
@@ -1459,16 +1476,24 @@ pub(super) fn response_formdata(
     formdata_promise(vm, host, &bytes, &content_type)
 }
 
-const FETCH_HELPERS_JS: &str = r#"(function(g){
+const FETCH_HELPERS_JS: &str = r#"(function(g, ks){
+var slotGet=ks.slotGet, slotSet=ks.slotSet, slotHas=ks.slotHas, slotDelete=ks.slotDelete;
+var applyFn=g.Reflect.apply, PromiseCtor=g.Promise;
+var promiseThen=PromiseCtor.prototype.then, promiseResolve=PromiseCtor.resolve, promiseReject=PromiseCtor.reject;
+var defineProperty=g.Object.defineProperty;
+var streamDrains={
+  get:function(o){return slotGet(o,"__ks_streamDrain");},
+  set:function(o,v){slotSet(o,"__ks_streamDrain",v);},
+  has:function(o){return slotHas(o,"__ks_streamDrain");}
+};
 function ReadableStream(source){
 if(!(this instanceof ReadableStream)){throw new TypeError("Failed to construct 'ReadableStream'");}
 var src=source||{};var queue=[];var closed=false;var errored=false;var errorValue;
 var locked=false;var self=this;
-Object.defineProperty(self,"__ks_readable_stream",{value:true});
 var controller={enqueue:function(c){if(!closed&&!errored){queue.push(c);}},
 close:function(){closed=true;},error:function(e){errored=true;errorValue=e;},desiredSize:1};
 try{if(typeof src.start==="function"){src.start(controller);}}catch(e){errored=true;errorValue=e;}
-function readOnce(){return new Promise(function(resolve,reject){
+function readOnce(){return new PromiseCtor(function(resolve,reject){
 if(errored){reject(errorValue);return;}
 if(queue.length>0){resolve({value:queue.shift(),done:false});return;}
 if(!closed&&typeof src.pull==="function"){
@@ -1479,10 +1504,10 @@ resolve({value:undefined,done:true});});}
 self.getReader=function(){if(locked){throw new TypeError("ReadableStream is locked");}
 locked=true;return{read:function(){return readOnce();},
 releaseLock:function(){locked=false;},cancel:function(reason){locked=false;return self.cancel(reason);}};};
-self.cancel=function(reason){if(locked){return Promise.reject(new TypeError("ReadableStream is locked"));}
+self.cancel=function(reason){if(locked){return applyFn(promiseReject,PromiseCtor,[new TypeError("ReadableStream is locked")]);}
 closed=true;queue.length=0;
-if(typeof src.cancel==="function"){try{return Promise.resolve(src.cancel(reason));}catch(e){return Promise.reject(e);}}
-return Promise.resolve();};
+if(typeof src.cancel==="function"){try{return applyFn(promiseResolve,PromiseCtor,[src.cancel(reason)]);}catch(e){return applyFn(promiseReject,PromiseCtor,[e]);}}
+return applyFn(promiseResolve,PromiseCtor,[undefined]);};
 function appendChunk(out,chunk){
 if(chunk&&typeof chunk.byteLength==="number"&&chunk.buffer){
 var v=new Uint8Array(chunk.buffer,chunk.byteOffset||0,chunk.byteLength);
@@ -1491,7 +1516,7 @@ return;}
 if(chunk instanceof ArrayBuffer){var a=new Uint8Array(chunk);
 for(var j=0;j<a.length;j++){out.push(a[j]);}return;}
 throw new TypeError("Chunk is not a Uint8Array");}
-Object.defineProperty(self,"__ks_drainBytes",{value:function(){
+var drainBytes=function(){
 if(locked){throw new TypeError("ReadableStream is locked");}
 locked=true;var out=[];var guard=0;
 try{
@@ -1504,7 +1529,8 @@ if(queue.length===0&&!closed&&!errored){break;}}
 if(errored){throw errorValue;}
 while(queue.length>0){appendChunk(out,queue.shift());}
 }finally{locked=false;}
-return out;}});
+return out;};
+streamDrains.set(self,drainBytes);
 self.tee=function(){if(locked){throw new TypeError("ReadableStream is locked");}
 var chunks=[];var guard=0;
 while(!closed&&!errored&&guard<65536){
@@ -1522,24 +1548,26 @@ return [branch(),branch()];};
 self.pipeTo=function(dest){
 var reader=self.getReader();
 var writer=dest&&typeof dest.getWriter==="function"?dest.getWriter():null;
-function pump(){return reader.read().then(function(r){
-if(r.done){return writer?Promise.resolve(writer.close()):undefined;}
+function pump(){return applyFn(promiseThen,reader.read(),[function(r){
+if(r.done){return writer?applyFn(promiseResolve,PromiseCtor,[writer.close()]):undefined;}
 if(!writer){return pump();}
-return Promise.resolve(writer.write(r.value)).then(pump);});}
+return applyFn(promiseThen,applyFn(promiseResolve,PromiseCtor,[writer.write(r.value)]),[pump]);}]);}
 return pump();};
-Object.defineProperty(self,"locked",{get:function(){return locked;}});
+defineProperty(self,"locked",{get:function(){return locked;}});
 }
 g.ReadableStream=ReadableStream;
-g.__ks_makeByteStream=function(bytes){
+ks.isReadableStream=function(v){return streamDrains.has(v);};
+ks.drainStream=function(v){var d=streamDrains.get(v);return d?d():undefined;};
+ks.makeByteStream=function(bytes){
 var data=new Uint8Array(bytes);
 return new ReadableStream({start:function(c){
 if(data.length===0){c.close();return;}
 var size=data.length>1?Math.ceil(data.length/2):data.length;
 for(var i=0;i<data.length;i+=size){c.enqueue(data.slice(i,i+size));}
 c.close();}});};
-g.__ks_fetch_then=function(finish,promise,type,url,credentials,method){
-return promise.then(function(response){return finish(response,type,url,credentials,method);});};
-})(globalThis);"#;
+ks.fetchThen=function(finish,promise,type,url,credentials,method){
+return applyFn(promiseThen,promise,[function(response){return finish(response,type,url,credentials,method);}]);};
+})"#;
 
 fn finalize_opaque_response(
     vm: &mut Vm,
@@ -1612,15 +1640,14 @@ pub(super) fn install_response(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, ctor, "error", response_static_error);
     install_method(vm, host, ctor, "redirect", response_static_redirect);
     install_accessor(vm, host, proto, "body", Some(response_body_get), None);
-    let global = global_object_id(vm);
-    install_method(
-        vm,
-        host,
-        global,
-        "__ks_fetch_finalize",
-        fetch_finalize_response,
-    );
-    let _ = vm.eval_source(FETCH_HELPERS_JS, host);
+    let finalize_atom = vm.intern("fetchFinalize");
+    let finalize = vm.register_native(finalize_atom, fetch_finalize_response);
+    crate::state::hooks_set(vm, host, "fetchFinalize", finalize);
+    let hooks = crate::state::hooks_object(vm);
+    let global = Value::from_object(global_object_id(vm));
+    if let Ok(func) = vm.eval_source(FETCH_HELPERS_JS, host) {
+        let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], host);
+    }
 }
 
 const PENDING_PROMISE_JS: &str = "(function(){var resolve, reject; var promise = new Promise(function(res, rej){ resolve = res; reject = rej; }); return [promise, resolve, reject];})()";
@@ -1969,8 +1996,8 @@ fn wrap_async_fetch_promise(
     credentials_include: bool,
     method: &str,
 ) -> Result<Value, JsError> {
-    let helper = get_global_prop(vm, host, "__ks_fetch_then")?;
-    let finalize = get_global_prop(vm, host, "__ks_fetch_finalize")?;
+    let helper = crate::state::hooks_get(vm, host, "fetchThen");
+    let finalize = crate::state::hooks_get(vm, host, "fetchFinalize");
     if !is_callable(vm, helper) || !is_callable(vm, finalize) {
         return Ok(promise);
     }

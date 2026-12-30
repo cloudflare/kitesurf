@@ -1616,6 +1616,124 @@ pub fn install_data(
     let _ = wind::vm::define_own_property(vm, host, Value::from_object(target), key, &desc);
 }
 
+/// Stores engine-private global state that page scripts cannot name or enumerate.
+pub fn declare_private_global(vm: &mut Vm, name: &str, value: Value) {
+    let atom = vm.private_atom(name);
+    vm.declare_hidden(atom, value);
+}
+
+/// Reads engine-private global state stored with `declare_private_global`.
+pub fn private_global(vm: &mut Vm, name: &str) -> Option<Value> {
+    let atom = vm.private_atom(name);
+    vm.hidden_global(atom)
+}
+
+/// Returns the unreachable object that carries engine hooks and state shared with JS closures.
+pub fn hooks_object(vm: &mut Vm) -> Value {
+    if let Some(value) = private_global(vm, "__ks_hooks") {
+        return value;
+    }
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = None;
+    let id = vm.heap.alloc_object(SlabClass::Class2, header);
+    let value = Value::from_object(id);
+    declare_private_global(vm, "__ks_hooks", value);
+    for (name, func) in [
+        ("slotGet", js_hidden_slot_get as NativeFnPtr),
+        ("slotSet", js_hidden_slot_set as NativeFnPtr),
+        ("slotHas", js_hidden_slot_has as NativeFnPtr),
+        ("slotDelete", js_hidden_slot_delete as NativeFnPtr),
+    ] {
+        let atom = vm.intern(name);
+        let native = vm.register_native(atom, func);
+        let _ = wind::vm::define_hidden_slot(vm, id, atom, native);
+    }
+    value
+}
+
+fn hidden_slot_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> Atom {
+    let name = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let text = crate::binding_macros::js_to_string(vm, host, name).unwrap_or_default();
+    vm.private_atom(&text)
+}
+
+fn js_hidden_slot_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(id) = args.first().copied().and_then(Value::as_object) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let atom = hidden_slot_atom(vm, host, args);
+    Ok(wind::vm::get_property(vm, host, Value::from_object(id), atom).unwrap_or(Value::UNDEFINED))
+}
+
+fn js_hidden_slot_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(id) = args.first().copied().and_then(Value::as_object) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let atom = hidden_slot_atom(vm, host, args);
+    let value = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let _ = wind::vm::define_hidden_slot(vm, id, atom, value);
+    Ok(Value::UNDEFINED)
+}
+
+fn js_hidden_slot_has(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(id) = args.first().copied().and_then(Value::as_object) else {
+        return Ok(Value::FALSE);
+    };
+    let atom = hidden_slot_atom(vm, host, args);
+    let present = wind::vm::get_property(vm, host, Value::from_object(id), atom)
+        .map(|value| !value.is_undefined())
+        .unwrap_or(false);
+    Ok(if present { Value::TRUE } else { Value::FALSE })
+}
+
+fn js_hidden_slot_delete(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(id) = args.first().copied().and_then(Value::as_object) else {
+        return Ok(Value::FALSE);
+    };
+    let atom = hidden_slot_atom(vm, host, args);
+    let present = wind::vm::get_property(vm, host, Value::from_object(id), atom)
+        .map(|value| !value.is_undefined())
+        .unwrap_or(false);
+    let _ = wind::vm::define_hidden_slot(vm, id, atom, Value::UNDEFINED);
+    Ok(if present { Value::TRUE } else { Value::FALSE })
+}
+
+pub fn hooks_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: &str) -> Value {
+    let hooks = hooks_object(vm);
+    let key_value = intern_js_str(vm, key);
+    match wind::vm::get_own_property_desc(vm, host, hooks, key_value) {
+        Ok(Some(desc)) if !desc.is_accessor() => desc.value.unwrap_or(Value::UNDEFINED),
+        _ => Value::UNDEFINED,
+    }
+}
+
+pub fn hooks_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: &str, value: Value) {
+    let hooks = hooks_object(vm);
+    let key_value = intern_js_str(vm, key);
+    let desc = PropDesc::data(value, true, true, true);
+    let _ = wind::vm::define_own_property(vm, host, hooks, key_value, &desc);
+}
+
 /// Defines a constructor function on the global object wired to `proto` (`ctor.prototype = proto`
 /// and `proto.constructor = ctor`).
 #[inline(never)]

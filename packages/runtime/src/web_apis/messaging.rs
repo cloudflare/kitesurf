@@ -25,7 +25,7 @@ use super::encoding::{make_uint8_array, read_bytes_value};
 use super::dom_exception::throw_dom_exception;
 use super::helpers::{
     arg, arg_string, array_len, define_hidden, define_prop, define_str_prop, get_hidden,
-    get_hidden_string, get_prop_named, global_object_id, global_object_value, global_value,
+    get_hidden_string, get_hidden_value, get_prop_named, global_object_id, global_object_value, global_value,
     illegal_constructor, new_object_with_proto, proto_of_global, registry_get, registry_set,
     set_hidden, set_prop_named, str_value, this_obj, to_bool, unwrap_node_arg, value_to_string,
 };
@@ -546,7 +546,7 @@ fn iframe_window_origin(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) 
     if !this.is_object() {
         return None;
     }
-    let host_el = get_prop_named(vm, host, this, "__ks_iframe_host").ok()?;
+    let host_el = get_hidden_value(vm, host, this, "__ks_iframe_host").ok()?;
     if !host_el.is_object() {
         return None;
     }
@@ -1148,16 +1148,8 @@ pub(super) fn bc_channels(
         return Ok(None);
     }
     let array = make_js_array(vm, host, &[], None);
-    install_data(
-        vm,
-        host,
-        global,
-        "__ks_bc_channels",
-        array,
-        true,
-        false,
-        true,
-    );
+    let atom = vm.private_atom("__ks_bc_channels");
+    let _ = wind::vm::define_hidden_slot(vm, global, atom, array);
     Ok(Some(array))
 }
 

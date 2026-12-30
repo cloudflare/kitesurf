@@ -326,12 +326,13 @@ pub(super) fn get_symbol_property(
 
 pub(super) fn install_hidden(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     target: ObjectId,
     name: &str,
     value: Value,
 ) {
-    install_data(vm, host, target, name, value, true, false, true);
+    let atom = vm.private_atom(name);
+    let _ = wind::vm::define_hidden_slot(vm, target, atom, value);
 }
 
 pub(super) fn get_hidden_value(
@@ -340,7 +341,8 @@ pub(super) fn get_hidden_value(
     target: ObjectId,
     name: &str,
 ) -> Value {
-    get_prop_named(vm, host, Value::from_object(target), name).unwrap_or(Value::UNDEFINED)
+    let atom = vm.private_atom(name);
+    wind::vm::get_property(vm, host, Value::from_object(target), atom).unwrap_or(Value::UNDEFINED)
 }
 
 pub(super) fn hidden_text(
@@ -486,24 +488,13 @@ pub(super) fn throw_dom_exception(
 }
 
 pub(super) fn cssom_registry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Option<ObjectId> {
-    let global = global_object_value(vm)?;
-    if let Ok(value) = get_prop_named(vm, host, global, "__ks_cssom_registry")
-        && let Some(id) = value.as_object()
-    {
+    let atom = vm.private_atom("__ks_cssom_registry");
+    if let Some(id) = vm.hidden_global(atom).and_then(Value::as_object) {
         return Some(id);
     }
     let reg = alloc_plain(vm);
-    let global_id = global.as_object()?;
-    install_data(
-        vm,
-        host,
-        global_id,
-        "__ks_cssom_registry",
-        Value::from_object(reg),
-        true,
-        false,
-        true,
-    );
+    vm.declare_hidden(atom, Value::from_object(reg));
+    let _ = host;
     Some(reg)
 }
 

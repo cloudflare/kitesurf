@@ -49,23 +49,23 @@ const WS_PROTOCOL: &str = "__ks_ws_protocol";
 const WS_READY_STATE: &str = "__ks_ws_ready_state";
 const WS_BINARY_TYPE: &str = "__ks_ws_binary_type";
 
-const CRYPTO_HELPERS_JS: &str = r#"(function(g){
-  var pending = new Map();
-  g.__ks_crypto_pending = pending;
-  g.__ks_crypto_new_promise = function(id) {
+const CRYPTO_HELPERS_JS: &str = r#"(function(g, ks){
+  var PromiseCtor = g.Promise, objectCreate = g.Object.create;
+  var pending = objectCreate(null);
+  ks.cryptoNewPromise = function(id) {
     var resolve, reject;
-    var promise = new Promise(function(res, rej) { resolve = res; reject = rej; });
-    pending.set(id, { promise: promise, resolve: resolve, reject: reject });
+    var promise = new PromiseCtor(function(res, rej) { resolve = res; reject = rej; });
+    pending["$" + id] = { promise: promise, resolve: resolve, reject: reject };
     return promise;
   };
-  g.__ks_crypto_settle = function(id, ok, value) {
-    var entry = pending.get(id);
+  ks.cryptoSettle = function(id, ok, value) {
+    var key = "$" + id, entry = pending[key];
     if (!entry) return false;
-    pending.delete(id);
+    delete pending[key];
     if (ok) entry.resolve(value); else entry.reject(value);
     return true;
   };
-})(globalThis);"#;
+})"#;
 
 /// Installs `crypto.subtle`, `CryptoKey` and the bridged `WebSocket` API.
 pub(super) fn install_subtle_ws(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, global: Value) {
@@ -223,7 +223,7 @@ fn subtle_queue(
         });
         id
     });
-    let helper = get_global_prop(vm, host, CRYPTO_NEW_PROMISE_GLOBAL)?;
+    let helper = crate::state::hooks_get(vm, host, "cryptoNewPromise");
     if !is_callable(vm, helper) {
         return Err(type_error("crypto.subtle is unavailable"));
     }
@@ -561,12 +561,23 @@ fn ctor_proto(
 }
 
 fn install_crypto_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let _ = vm.eval_source(CRYPTO_HELPERS_JS, host);
+    let hooks = crate::state::hooks_object(vm);
+    let global = vm
+        .global_object
+        .map(Value::from_object)
+        .unwrap_or(Value::UNDEFINED);
+    if let Ok(func) = vm.eval_source(CRYPTO_HELPERS_JS, host) {
+        let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], host);
+    }
 }
 
-fn install_delivery_hooks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, global: ObjectId) {
-    install_method(vm, host, global, DELIVER_CRYPTO_GLOBAL, crypto_deliver_hook);
-    install_method(vm, host, global, DELIVER_WS_GLOBAL, ws_deliver_hook);
+fn install_delivery_hooks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _global: ObjectId) {
+    let crypto_atom = vm.intern("deliverCrypto");
+    let crypto = vm.register_native(crypto_atom, crypto_deliver_hook);
+    crate::state::hooks_set(vm, host, "deliverCrypto", crypto);
+    let ws_atom = vm.intern("deliverWs");
+    let ws = vm.register_native(ws_atom, ws_deliver_hook);
+    crate::state::hooks_set(vm, host, "deliverWs", ws);
 }
 
 fn payload_text(vm: &Vm, value: Value) -> String {
@@ -604,7 +615,7 @@ fn crypto_deliver_hook(
     } else {
         decode_crypto_error(vm, host, payload)?
     };
-    let helper = get_global_prop(vm, host, CRYPTO_SETTLE_GLOBAL)?;
+    let helper = crate::state::hooks_get(vm, host, "cryptoSettle");
     if is_callable(vm, helper) {
         let _ = vm.call_value(
             helper,

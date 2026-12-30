@@ -60,10 +60,14 @@ pub(super) fn form_store(
 }
 
 fn patch_page_globals(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if crate::state::private_global(vm, "__ks_form_globals_patched").is_some() {
+        return;
+    }
+    crate::state::declare_private_global(vm, "__ks_form_globals_patched", Value::TRUE);
     let script = r#"
 (function(){
   var O = globalThis.Date;
-  if (O && !O.__ksDatePatched) {
+  if (O) {
     function D() {
       var a = arguments;
       if (!(this instanceof D)) return new O(D.now()).toString();
@@ -81,11 +85,10 @@ fn patch_page_globals(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     D.parse = O.parse;
     D.UTC = O.UTC;
     try { Object.defineProperty(D, "name", { value: "Date", configurable: true }); } catch (e) {}
-    Object.defineProperty(D, "__ksDatePatched", { value: true });
     globalThis.Date = D;
   }
   var F = globalThis.File;
-  if (F && !F.__ksFilePatched) {
+  if (F) {
     function F2(parts, name, options) {
       var opts = options;
       if (opts === undefined || opts === null) {
@@ -100,7 +103,6 @@ fn patch_page_globals(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     }
     F2.prototype = F.prototype;
     try { Object.defineProperty(F2, "name", { value: "File", configurable: true }); } catch (e) {}
-    Object.defineProperty(F2, "__ksFilePatched", { value: true });
     globalThis.File = F2;
   }
 })()

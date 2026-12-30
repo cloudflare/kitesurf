@@ -1614,20 +1614,28 @@ wind_interface! {
     }
 }
 
-const SELECTION_PATCH_JS: &str = r##"(function(g) {
+const SELECTION_PATCH_JS: &str = r##"(function(g, ks) {
 "use strict";
-if (g.__ks_selection_patch_installed) return;
-try { Object.defineProperty(g, "__ks_selection_patch_installed", { value: true, writable: false, enumerable: false, configurable: false }); }
-catch (e) { g.__ks_selection_patch_installed = true; }
+var slotGet = ks.slotGet, slotSet = ks.slotSet, slotHas = ks.slotHas, slotDelete = ks.slotDelete;
+var applyFn = g.Reflect.apply;
 var O = g.Object, defineProperty = O.defineProperty, gopd = O.getOwnPropertyDescriptor;
-var hasOwn = function(o, k) { return O.prototype.hasOwnProperty.call(o, k); };
+var hasOwnProperty = O.prototype.hasOwnProperty;
+var hasOwn = function(o, k) { return applyFn(hasOwnProperty, o, [k]); };
+function slotMap(name) {
+  return {
+    get: function(o) { return slotGet(o, name); },
+    set: function(o, v) { slotSet(o, name, v); },
+    has: function(o) { return slotHas(o, name); },
+    "delete": function(o) { return slotDelete(o, name); }
+  };
+}
 function setMeta(fn, name, len) {
   try { defineProperty(fn, "length", { value: len, writable: false, enumerable: false, configurable: true }); } catch (e) {}
   try { defineProperty(fn, "name", { value: name, writable: false, enumerable: false, configurable: true }); } catch (e) {}
   return fn;
 }
 function isSelection(o) {
-  return o !== null && typeof o === "object" && hasOwn(o, "__ks_ranges");
+  return o !== null && typeof o === "object" && slotHas(o, "__ks_ranges");
 }
 function isShadowRoot(v) {
   try { return v !== null && typeof v === "object" && v.nodeType === 11 && !!v.host; } catch (e) { return false; }
@@ -1751,10 +1759,11 @@ function toULong(value) {
   if (n < 0) n += 4294967296;
   return n;
 }
-var selState = new WeakMap();
+var selState = slotMap("__ks_selState");
+function getRanges(sel) { return slotGet(sel, "__ks_ranges"); }
 function hasSelectionRange(sel) {
   try {
-    var arr = sel && sel.__ks_ranges;
+    var arr = getRanges(sel);
     return !!(arr && arr.length > 0);
   } catch (e) { return false; }
 }
@@ -1763,7 +1772,7 @@ function activeState(sel) {
   return selState.get(sel) || null;
 }
 function setBackward(sel, backward) {
-  try { sel.__ks_backward = backward ? true : false; } catch (e) {}
+  slotSet(sel, "__ks_backward", backward ? true : false);
 }
 function legacyCollapsed(st) {
   return st.legacyStartNode === st.legacyEndNode && st.legacyStartOffset === st.legacyEndOffset;
@@ -1791,7 +1800,7 @@ function readRangeEndpoints(range) {
 }
 function snapshotSelection(sel) {
   if (!hasSelectionRange(sel)) return null;
-  try { return readRangeEndpoints(sel.__ks_ranges[0]); } catch (e) { return null; }
+  try { return readRangeEndpoints(getRanges(sel)[0]); } catch (e) { return null; }
 }
 function samePoints(a, b) {
   return !!a && !!b && a.startNode === b.startNode && a.startOffset === b.startOffset
@@ -1862,7 +1871,7 @@ function storeFromRange(sel, range, backwardHint) {
 }
 function clearRangeSelection(sel) {
   try {
-    var arr = sel.__ks_ranges;
+    var arr = getRanges(sel);
     if (arr) arr.length = 0;
   } catch (e) {}
   selState.delete(sel);
@@ -1891,7 +1900,7 @@ function selectedSelectionForRange(range) {
   try { sel = typeof g.getSelection === "function" ? g.getSelection() : null; } catch (e) { return null; }
   if (!sel || !isSelection(sel)) return null;
   var arr = null;
-  try { arr = sel.__ks_ranges; } catch (e) { return null; }
+  try { arr = getRanges(sel); } catch (e) { return null; }
   if (!arr || arr.length === 0 || arr[0] !== range) return null;
   return sel;
 }
@@ -1906,7 +1915,7 @@ function syncRangeMutation(sel, range, kind) {
   var st = selState.get(sel);
   if (!st) {
     var backward = false;
-    try { backward = !!sel.__ks_backward; } catch (e) { backward = false; }
+    try { backward = !!slotGet(sel, "__ks_backward"); } catch (e) { backward = false; }
     st = {
       startNode: pts.startNode,
       startOffset: pts.startOffset,
@@ -1991,7 +2000,7 @@ if (selProto) {
         var st = activeState(this);
         if (st && (st.legacyFromRange
             || composedRootOf(st.startNode) === composedRootOf(st.endNode))) {
-          return orig.call(this);
+          return applyFn(orig, this, []);
         }
         if (st) {
           if (name === "anchorNode") return st.backward ? st.legacyEndNode : st.legacyStartNode;
@@ -2003,7 +2012,7 @@ if (selProto) {
           if (name === "type") return legacyCollapsed(st) ? "Caret" : "Range";
           if (name === "direction") return st.backward ? "backward" : "forward";
         }
-        return orig.call(this);
+        return applyFn(orig, this, []);
       };
       setMeta(wrapped, "get " + name, 0);
       defineProperty(selProto, name, { get: wrapped, enumerable: true, configurable: true });
@@ -2023,7 +2032,7 @@ if (selProto) {
       var orig = desc.value;
       var wrapped = function() {
         if (!isSelection(this)) throw new g.TypeError("Illegal invocation");
-        return orig.apply(this, arguments);
+        return applyFn(orig, this, arguments);
       };
       setMeta(wrapped, name, length);
       defineProperty(selProto, name, { value: wrapped, writable: true, enumerable: true, configurable: true });
@@ -2044,7 +2053,7 @@ if (selProto) {
   var nativeGetRangeAt = selProto.getRangeAt;
   if (brandSetBaseAndExtent) {
     defineSelMethod("setBaseAndExtent", 4, function setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
-      var result = brandSetBaseAndExtent.apply(this, arguments);
+      var result = applyFn(brandSetBaseAndExtent, this, arguments);
       if (isInDocument(anchorNode) && isInDocument(focusNode)) {
         storeComposed(this, anchorNode, toULong(anchorOffset), focusNode, toULong(focusOffset));
       }
@@ -2053,14 +2062,14 @@ if (selProto) {
   }
   if (brandRemoveAllRanges) {
     defineSelMethod("removeAllRanges", 0, function removeAllRanges() {
-      var result = brandRemoveAllRanges.apply(this, arguments);
+      var result = applyFn(brandRemoveAllRanges, this, arguments);
       selState.delete(this);
       return result;
     });
   }
   if (brandEmpty) {
     defineSelMethod("empty", 0, function empty() {
-      var result = brandEmpty.apply(this, arguments);
+      var result = applyFn(brandEmpty, this, arguments);
       selState.delete(this);
       return result;
     });
@@ -2068,8 +2077,8 @@ if (selProto) {
   if (brandAddRange) {
     defineSelMethod("addRange", 1, function addRange(range) {
       var had = hasSelectionRange(this);
-      var result = brandAddRange.apply(this, arguments);
-      if (!had && this.__ks_ranges && this.__ks_ranges[0] === range) {
+      var result = applyFn(brandAddRange, this, arguments);
+      if (!had && getRanges(this) && getRanges(this)[0] === range) {
         storeFromRange(this, range, false);
       }
       return result;
@@ -2077,7 +2086,7 @@ if (selProto) {
   }
   if (brandRemoveRange) {
     defineSelMethod("removeRange", 1, function removeRange(range) {
-      var result = brandRemoveRange.apply(this, arguments);
+      var result = applyFn(brandRemoveRange, this, arguments);
       if (!hasSelectionRange(this)) selState.delete(this);
       return result;
     });
@@ -2086,14 +2095,14 @@ if (selProto) {
     defineSelMethod("collapse", 1, function collapse(node, offset) {
       var before = snapshotSelection(this);
       var oldState = selState.get(this);
-      var result = brandCollapse.apply(this, arguments);
+      var result = applyFn(brandCollapse, this, arguments);
       if (!hasSelectionRange(this)) {
         selState.delete(this);
         return result;
       }
       var after = snapshotSelection(this);
       if (before && samePoints(before, after) && oldState) return result;
-      storeFromRange(this, this.__ks_ranges[0], false);
+      storeFromRange(this, getRanges(this)[0], false);
       return result;
     });
   }
@@ -2101,29 +2110,29 @@ if (selProto) {
     defineSelMethod("setPosition", 1, function setPosition(node, offset) {
       var before = snapshotSelection(this);
       var oldState = selState.get(this);
-      var result = brandSetPosition.apply(this, arguments);
+      var result = applyFn(brandSetPosition, this, arguments);
       if (!hasSelectionRange(this)) {
         selState.delete(this);
         return result;
       }
       var after = snapshotSelection(this);
       if (before && samePoints(before, after) && oldState) return result;
-      storeFromRange(this, this.__ks_ranges[0], false);
+      storeFromRange(this, getRanges(this)[0], false);
       return result;
     });
   }
   if (brandCollapseToStart) {
     defineSelMethod("collapseToStart", 0, function collapseToStart() {
-      var result = brandCollapseToStart.apply(this, arguments);
-      if (hasSelectionRange(this)) storeFromRange(this, this.__ks_ranges[0], false);
+      var result = applyFn(brandCollapseToStart, this, arguments);
+      if (hasSelectionRange(this)) storeFromRange(this, getRanges(this)[0], false);
       else selState.delete(this);
       return result;
     });
   }
   if (brandCollapseToEnd) {
     defineSelMethod("collapseToEnd", 0, function collapseToEnd() {
-      var result = brandCollapseToEnd.apply(this, arguments);
-      if (hasSelectionRange(this)) storeFromRange(this, this.__ks_ranges[0], false);
+      var result = applyFn(brandCollapseToEnd, this, arguments);
+      if (hasSelectionRange(this)) storeFromRange(this, getRanges(this)[0], false);
       else selState.delete(this);
       return result;
     });
@@ -2133,8 +2142,8 @@ if (selProto) {
       var before = snapshotSelection(this);
       var oldState = selState.get(this);
       var oldBackward = false;
-      try { oldBackward = !!this.__ks_backward; } catch (e) { oldBackward = false; }
-      var result = brandExtend.apply(this, arguments);
+      try { oldBackward = !!slotGet(this, "__ks_backward"); } catch (e) { oldBackward = false; }
+      var result = applyFn(brandExtend, this, arguments);
       if (!hasSelectionRange(this)) {
         selState.delete(this);
         return result;
@@ -2154,7 +2163,7 @@ if (selProto) {
         anchorOffset = after.startOffset;
       }
       if (anchorNode && composedRootOf(anchorNode) !== composedRootOf(node)) {
-        try { if (brandCollapse) brandCollapse.apply(this, [node, toULong(offset)]); } catch (e) {}
+        try { if (brandCollapse) applyFn(brandCollapse, this, [node, toULong(offset)]); } catch (e) {}
         storeComposed(this, node, toULong(offset), node, toULong(offset));
         return result;
       }
@@ -2164,8 +2173,8 @@ if (selProto) {
   }
   if (brandSelectAllChildren) {
     defineSelMethod("selectAllChildren", 1, function selectAllChildren(node) {
-      var result = brandSelectAllChildren.apply(this, arguments);
-      if (hasSelectionRange(this)) storeFromRange(this, this.__ks_ranges[0], false);
+      var result = applyFn(brandSelectAllChildren, this, arguments);
+      if (hasSelectionRange(this)) storeFromRange(this, getRanges(this)[0], false);
       else selState.delete(this);
       return result;
     });
@@ -2173,9 +2182,9 @@ if (selProto) {
   if (brandDeleteFromDocument) {
     defineSelMethod("deleteFromDocument", 0, function deleteFromDocument() {
       var oldState = selState.get(this);
-      var result = brandDeleteFromDocument.apply(this, arguments);
+      var result = applyFn(brandDeleteFromDocument, this, arguments);
       if (hasSelectionRange(this)) {
-        storeFromRange(this, this.__ks_ranges[0], oldState ? oldState.backward : false);
+        storeFromRange(this, getRanges(this)[0], oldState ? oldState.backward : false);
       } else {
         selState.delete(this);
       }
@@ -2194,7 +2203,7 @@ if (selProto) {
           return makeCollapsedRange(st.legacyStartNode, st.legacyStartOffset);
         }
       }
-      return nativeGetRangeAt.apply(this, arguments);
+      return applyFn(nativeGetRangeAt, this, arguments);
     });
   }
   defineSelMethod("getComposedRanges", 0, function getComposedRanges(options) {
@@ -2203,7 +2212,7 @@ if (selProto) {
     var st = activeState(this);
     if (!st && hasSelectionRange(this)) {
       try {
-        storeFromRange(this, this.__ks_ranges[0], false);
+        storeFromRange(this, getRanges(this)[0], false);
         st = selState.get(this);
       } catch (e) { st = null; }
     }
@@ -2246,7 +2255,7 @@ if (rangeProto) {
       var origLength = typeof orig.length === "number" ? orig.length : 0;
       var wrapped = function() {
         var sel = selectedSelectionForRange(this);
-        var result = orig.apply(this, arguments);
+        var result = applyFn(orig, this, arguments);
         if (sel) syncRangeMutation(sel, this, kind);
         return result;
       };
@@ -2270,7 +2279,7 @@ if (rangeProto) {
       var origSet = desc.set;
       var wrapped = function(value) {
         var sel = selectedSelectionForRange(this);
-        var result = origSet.call(this, value);
+        var result = applyFn(origSet, this, [value]);
         if (sel) syncRangeMutation(sel, this, kind);
         return result;
       };
@@ -2293,7 +2302,7 @@ if (docProto) {
     var orig = desc.value;
     var wrapped = function getSelection() {
       if (!(this instanceof g.Document)) throw new g.TypeError("Illegal invocation");
-      return orig.call(this);
+      return applyFn(orig, this, []);
     };
     setMeta(wrapped, "getSelection", 0);
     defineProperty(docProto, "getSelection", { value: wrapped, writable: true, enumerable: true, configurable: true });
@@ -2306,14 +2315,14 @@ if (typeof g.getSelection === "function") {
       if (this !== undefined && this !== null && this !== g && this !== g.window && this !== g.self) {
         throw new g.TypeError("Illegal invocation");
       }
-      return orig.call(g);
+      return applyFn(orig, g, []);
     };
     setMeta(wrapped, "getSelection", 0);
     try { defineProperty(g, "getSelection", { value: wrapped, writable: true, enumerable: true, configurable: true }); } catch (e) {}
   })();
 }
 
-var handlerAttrStore = new WeakMap();
+var handlerAttrStore = slotMap("__ks_handlerAttrStore");
 function checkBrand(receiver, ctor) {
   if (!ctor || receiver === null || receiver === undefined) throw new g.TypeError("Illegal invocation");
   var ok = false;
@@ -2338,13 +2347,13 @@ function installEventHandlerAttr(proto, type, ctor, isGlobal) {
     var origSet = existing.set;
     getter = function() {
       var target = bindTarget(this);
-      return origGet.call(target);
+      return applyFn(origGet, target, []);
     };
     setMeta(getter, "get " + name, 0);
     if (typeof origSet === "function") {
       setter = function(value) {
         var target = bindTarget(this);
-        return origSet.call(target, value);
+        return applyFn(origSet, target, [value]);
       };
       setMeta(setter, "set " + name, 1);
     }
@@ -2368,7 +2377,7 @@ function installEventHandlerAttr(proto, type, ctor, isGlobal) {
       if (handler && typeof target.addEventListener === "function") {
         var wrapper = function(ev) {
           var current = map["h:" + type];
-          if (typeof current === "function") return current.call(target, ev);
+          if (typeof current === "function") return applyFn(current, target, [ev]);
           return null;
         };
         map[key] = wrapper;
@@ -2387,7 +2396,7 @@ installEventHandlerAttr(g.HTMLElement && g.HTMLElement.prototype, "selectstart",
 installEventHandlerAttr(g, "selectionchange", null, true);
 installEventHandlerAttr(g, "selectstart", null, true);
 
-var pendingSelectionChange = new WeakMap();
+var pendingSelectionChange = slotMap("__ks_pendingSelectionChange");
 function scheduleControlSelectionChange(el) {
   if (!el || (typeof el !== "object" && typeof el !== "function")) return;
   if (pendingSelectionChange.get(el) === true) return;
@@ -2418,10 +2427,10 @@ function patchTextControl(proto) {
   var dirSet = dirDesc && dirDesc.set;
   function readState(el) {
     try {
-      var s = startGet.call(el);
+      var s = applyFn(startGet, el, []);
       if (s === null || s === undefined) return null;
-      var e = endGet ? endGet.call(el) : null;
-      var d = dirGet ? dirGet.call(el) : null;
+      var e = endGet ? applyFn(endGet, el, []) : null;
+      var d = dirGet ? applyFn(dirGet, el, []) : null;
       return [s, e, d];
     } catch (err) { return null; }
   }
@@ -2435,7 +2444,7 @@ function patchTextControl(proto) {
   if (startGet && startSet) {
     var newStartSet = function selectionStart(value) {
       var before = readState(this);
-      var result = startSet.call(this, value);
+      var result = applyFn(startSet, this, [value]);
       fireIfChanged(this, before);
       return result;
     };
@@ -2445,7 +2454,7 @@ function patchTextControl(proto) {
   if (endGet && endSet) {
     var newEndSet = function selectionEnd(value) {
       var before = readState(this);
-      var result = endSet.call(this, value);
+      var result = applyFn(endSet, this, [value]);
       fireIfChanged(this, before);
       return result;
     };
@@ -2455,7 +2464,7 @@ function patchTextControl(proto) {
   if (dirGet && dirSet) {
     var newDirSet = function selectionDirection(value) {
       var before = readState(this);
-      var result = dirSet.call(this, value);
+      var result = applyFn(dirSet, this, [value]);
       fireIfChanged(this, before);
       return result;
     };
@@ -2471,7 +2480,7 @@ function patchTextControl(proto) {
       var orig = desc.value;
       var wrapped = function() {
         var before = readState(this);
-        var result = orig.apply(this, arguments);
+        var result = applyFn(orig, this, arguments);
         fireIfChanged(this, before);
         return result;
       };
@@ -2500,11 +2509,21 @@ try {
     }, true);
   }
 } catch (e) {}
-})(globalThis);
-"##;
+})"##;
 
 fn install_selection_patch(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let _ = vm.eval_source(SELECTION_PATCH_JS, host);
+    if crate::state::private_global(vm, "__ks_selection_patch_installed").is_some() {
+        return;
+    }
+    crate::state::declare_private_global(vm, "__ks_selection_patch_installed", Value::TRUE);
+    let hooks = crate::state::hooks_object(vm);
+    let global = vm
+        .global_object
+        .map(Value::from_object)
+        .unwrap_or(Value::UNDEFINED);
+    if let Ok(func) = vm.eval_source(SELECTION_PATCH_JS, host) {
+        let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], host);
+    }
 }
 
 pub(super) fn install_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {

@@ -193,7 +193,8 @@ fn new_headers_object(
         flat.push(intern_js_str(vm, value));
     }
     let array = make_js_array(vm, host, &flat, None);
-    install_data(vm, host, obj, "__ks_entries", array, true, false, true);
+    let atom = vm.private_atom("__ks_entries");
+    let _ = wind::vm::define_hidden_slot(vm, obj, atom, array);
     Ok(obj)
 }
 
@@ -272,16 +273,10 @@ fn new_response_object(
     install_data(vm, host, obj, "type", default_val, true, false, true);
     install_data(vm, host, obj, "bodyUsed", Value::FALSE, true, false, true);
     let body_array = response_body_value(vm, host, body);
-    install_data(
-        vm,
-        host,
-        obj,
-        "__ks_body_bytes",
-        body_array,
-        true,
-        false,
-        true,
-    );
+    let body_atom = vm.private_atom("__ks_body_bytes");
+    let _ = wind::vm::define_hidden_slot(vm, obj, body_atom, body_array);
+    let null_atom = vm.private_atom("__ks_body_null");
+    let _ = wind::vm::define_hidden_slot(vm, obj, null_atom, Value::FALSE);
     Ok(obj)
 }
 
@@ -648,8 +643,8 @@ pub(super) fn cdp_deliver_worker_event(
 }
 
 const XHR_DELIVER_GC_BYTES: usize = 16 * 1024;
-const CRYPTO_RESULT_HOOK: &str = "__ks_deliver_crypto_result";
-const WS_EVENT_HOOK: &str = "__ks_deliver_ws_event";
+const CRYPTO_RESULT_HOOK: &str = "deliverCrypto";
+const WS_EVENT_HOOK: &str = "deliverWs";
 
 fn global_prop_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> Value {
     let Some(global) = vm.global_object else {
@@ -665,7 +660,7 @@ fn invoke_page_delivery_hook(engine: &mut crate::WaveWindEngine, hook_name: &str
     let mut host = WaveWindHost::new(Rc::clone(&state));
     let _guard = StateGuard::enter(&state);
     let vm = &mut engine.realm.vm;
-    let hook = global_prop_value(vm, &mut host, hook_name);
+    let hook = crate::state::hooks_get(vm, &mut host, hook_name);
     if is_callable(vm, hook) {
         let arg = intern_js_str(vm, &payload);
         let result = vm.with_rooted([hook, arg], |vm| {
@@ -1617,7 +1612,7 @@ fn history_seed_script(history: &Json) -> String {
     let before = history.get("before").and_then(Json::as_u32).unwrap_or(0);
     let after = history.get("after").and_then(Json::as_u32).unwrap_or(0);
     format!(
-        "if (typeof __ksSeedHistory === 'function') __ksSeedHistory({}, {}, {}, {});",
+        "__ksHistorySeed:{{\"entries\":{},\"index\":{},\"before\":{},\"after\":{}}}",
         entries.to_json_string(),
         index,
         before,

@@ -58,26 +58,24 @@ const EDITING_BIND_JS: &str = r##"(function(factory, doc) {
 })"##;
 
 fn editing_factory(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-    let atom = vm.intern("__ks_editing_factory");
-    if let Some(binding) = vm.global_binding(atom)
-        && is_callable(vm, binding.value)
+    if let Some(value) = crate::state::private_global(vm, "__ks_editing_factory")
+        && is_callable(vm, value)
     {
-        return Ok(binding.value);
+        return Ok(value);
     }
     let factory = vm.eval_source(EDITING_FACTORY_JS, host)?;
-    vm.declare_global(atom, factory, true);
+    crate::state::declare_private_global(vm, "__ks_editing_factory", factory);
     Ok(factory)
 }
 
 fn editing_binder(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-    let atom = vm.intern("__ks_editing_binder");
-    if let Some(binding) = vm.global_binding(atom)
-        && is_callable(vm, binding.value)
+    if let Some(value) = crate::state::private_global(vm, "__ks_editing_binder")
+        && is_callable(vm, value)
     {
-        return Ok(binding.value);
+        return Ok(value);
     }
     let binder = vm.eval_source(EDITING_BIND_JS, host)?;
-    vm.declare_global(atom, binder, true);
+    crate::state::declare_private_global(vm, "__ks_editing_binder", binder);
     Ok(binder)
 }
 

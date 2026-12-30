@@ -240,7 +240,11 @@ fn blob_stream_value(
     helper: &str,
 ) -> Result<Value, JsError> {
     let bytes = blob_bytes_of(vm, host, this)?;
-    let maker = get_global_prop(vm, host, helper)?;
+    let mut maker = crate::state::hooks_get(vm, host, helper);
+    if !is_callable(vm, maker) && helper == "makeByteStream" {
+        super::streams::ensure_streams_installed(vm, host)?;
+        maker = crate::state::hooks_get(vm, host, helper);
+    }
     if !is_callable(vm, maker) {
         return Err(type_error("ReadableStream is not supported"));
     }
@@ -325,7 +329,7 @@ impl BlobIdl for BlobBinding<'_> {
 
     fn stream(&self) -> Result<Value, JsError> {
         self.ctx
-            .with(|vm, host| blob_stream_value(vm, host, self.this, "__ks_makeByteStream"))
+            .with(|vm, host| blob_stream_value(vm, host, self.this, "makeByteStream"))
     }
 
     fn text(&self) -> Result<Value, JsError> {
@@ -353,7 +357,7 @@ impl BlobIdl for BlobBinding<'_> {
 
     fn textStream(&self) -> Result<Value, JsError> {
         self.ctx
-            .with(|vm, host| blob_stream_value(vm, host, self.this, "__ks_makeTextStream"))
+            .with(|vm, host| blob_stream_value(vm, host, self.this, "makeTextStream"))
     }
 
     fn bytes(&self) -> Result<Value, JsError> {
@@ -500,14 +504,14 @@ wind_interface! {
     }
 }
 
-const BLOB_STREAM_HELPERS_JS: &str = r#"(function(g){
-g.__ks_makeTextStream=function(bytes){
+const BLOB_STREAM_HELPERS_JS: &str = r#"(function(g, ks){
+ks.makeTextStream=function(bytes){
 var text=new TextDecoder().decode(new Uint8Array(bytes));
 return new g.ReadableStream({start:function(c){
 if(text.length>0){c.enqueue(text);}
 c.close();
 }});};
-})(globalThis);"#;
+})"#;
 
 pub(super) fn install_blob(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let blob_proto = make_proto(vm, None);
@@ -519,7 +523,14 @@ pub(super) fn install_blob(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             define_str_prop(vm, host, ctor_id, "name", name);
         }
     }
-    let _ = vm.eval_source(BLOB_STREAM_HELPERS_JS, host);
+    let hooks = crate::state::hooks_object(vm);
+    let global = vm
+        .global_object
+        .map(Value::from_object)
+        .unwrap_or(Value::UNDEFINED);
+    if let Ok(func) = vm.eval_source(BLOB_STREAM_HELPERS_JS, host) {
+        let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], host);
+    }
     if let Some(url_ctor) = global_value(vm, "URL").as_object() {
         install_method(
             vm,

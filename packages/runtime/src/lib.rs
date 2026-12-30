@@ -327,8 +327,7 @@ fn js_mutation_record_ctor(
 fn install_mutation_record(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     install_ctor(vm, host, "MutationRecord", proto, js_mutation_record_ctor);
-    let atom = vm.intern("__ks_mutation_record_proto");
-    vm.declare_global(atom, Value::from_object(proto), true);
+    crate::state::declare_private_global(vm, "__ks_mutation_record_proto", Value::from_object(proto));
 }
 
 fn event_object_to_string(
@@ -400,7 +399,7 @@ fn js_event_is_trusted_get(
     let Some(obj) = this.as_object() else {
         return Err(type_error("Illegal invocation"));
     };
-    let atom = vm.intern("__ks_isTrusted");
+    let atom = vm.private_atom("__ks_isTrusted");
     let flag = wind::vm::get_property(vm, host, Value::from_object(obj), atom)?;
     if flag.is_undefined() {
         return Ok(Value::FALSE);
@@ -409,15 +408,14 @@ fn js_event_is_trusted_get(
 }
 
 fn event_is_trusted_getter_value(vm: &mut Vm) -> Value {
-    let atom = vm.intern("__ks_event_is_trusted_getter");
-    if let Some(binding) = vm.global_binding(atom)
-        && binding.value.is_object()
+    if let Some(value) = crate::state::private_global(vm, "__ks_event_is_trusted_getter")
+        && value.is_object()
     {
-        return binding.value;
+        return value;
     }
     let name_atom = vm.intern("get isTrusted");
     let func = vm.register_native(name_atom, js_event_is_trusted_get);
-    vm.declare_global(atom, func, true);
+    crate::state::declare_private_global(vm, "__ks_event_is_trusted_getter", func);
     func
 }
 
@@ -966,6 +964,19 @@ impl WaveWindEngine {
     fn run_init_scripts(&mut self, host: &mut WaveWindHost) {
         let scripts = self.state.borrow().init_scripts.clone();
         for (index, script) in scripts.iter().enumerate() {
+            if let Some(json) = script.strip_prefix("__ksHistorySeed:") {
+                let hook = crate::state::hooks_get(&mut self.realm.vm, host, "seedHistory");
+                if wind::vm::is_callable(&self.realm.vm, hook) {
+                    let arg = crate::strings::intern_js_str(&mut self.realm.vm, json);
+                    let _ = self.realm.vm.call_value(
+                        hook,
+                        wind::value::Value::UNDEFINED,
+                        &[arg],
+                        host,
+                    );
+                }
+                continue;
+            }
             let name = format!("<init-{index}>");
             if let Err(err) = self.realm.vm.eval_source_named(host, script, Some(&name)) {
                 self.state
@@ -2224,5 +2235,364 @@ setTimeout(function(){ window.__shortFired = true; }, 10);
             )
             .expect("getContext");
         assert_eq!(result, "null,null");
+    }
+
+    #[test]
+    fn private_event_and_headers_names_are_inert() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><div id="p"><div id="c"></div></div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var hit = [];
+                    var p = document.getElementById('p');
+                    var c = document.getElementById('c');
+                    c.addEventListener('x', function(){ hit.push('c'); });
+                    p.addEventListener('x', function(){ hit.push('p'); });
+                    var e = new Event('x', {bubbles:true});
+                    e.__ks_stopPropagation = true;
+                    e.__ks_stopImmediatePropagation = true;
+                    c.dispatchEvent(e);
+                    var r = new Response('ok', {headers:{'x-a':'1'}});
+                    delete r.headers.__ks_response_guard;
+                    r.headers.set('set-cookie', 'x=1');
+                    return hit.join(',') + '|' + String(r.headers.get('set-cookie'));
+                })()"#,
+            )
+            .expect("inert names");
+        assert_eq!(result, "c,p|null");
+    }
+
+    #[test]
+    fn private_registry_globals_and_prototype_pollution_are_inert() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var before = [typeof window.__ks_webapis, typeof window.__ks_cssom_registry, typeof window.__ks_cdp_objs].join(',');
+                    window.__ks_webapis = {bogus:true};
+                    window.__ks_cssom_registry = {bogus:true};
+                    window.__ks_cdp_objs = {bogus:true};
+                    Object.prototype.__ks_detached_document = 1;
+                    var el = document.createElement('div');
+                    el.style.color = 'red';
+                    var ok = el.ownerDocument === document && el.style.color === 'red';
+                    delete Object.prototype.__ks_detached_document;
+                    return before + '|' + ok;
+                })()"#,
+            )
+            .expect("inert globals");
+        assert_eq!(result, "undefined,undefined,undefined|true");
+    }
+
+    #[test]
+    fn private_slots_are_hidden_from_enumeration_and_proxies() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><div id="e"></div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var bad = [];
+                    function check(label, o) {
+                        function scan(keys) {
+                            for (var i = 0; i < keys.length; i++) {
+                                var n = typeof keys[i] === 'string' ? keys[i] : String(keys[i]);
+                                if (n.indexOf('__ks') === 0 || n.indexOf('__rt') === 0) bad.push(label + ':' + n);
+                            }
+                        }
+                        scan(Object.keys(o));
+                        scan(Object.getOwnPropertyNames(o));
+                        scan(Object.getOwnPropertySymbols(o));
+                        scan(Reflect.ownKeys(o));
+                        for (var k in o) scan([k]);
+                        try { var j = JSON.parse(JSON.stringify(o)); } catch (e) {}
+                        try { var a = Object.assign({}, o); scan(Object.keys(a)); } catch (e) {}
+                        try { var s = Object.assign({}, {...o}); scan(Object.keys(s)); } catch (e) {}
+                        try {
+                            var c = structuredClone(o);
+                            if (c && typeof c === 'object') {
+                                scan(Object.keys(c));
+                                scan(Object.getOwnPropertyNames(c));
+                                scan(Reflect.ownKeys(c));
+                            }
+                        } catch (e) {}
+                        var traps = {
+                            get: function(t, k) { return t[k]; },
+                            set: function(t, k, v) { t[k] = v; return true; },
+                            has: function(t, k) { return k in t; },
+                            ownKeys: function(t) { return Reflect.ownKeys(t); },
+                            getOwnPropertyDescriptor: function(t, k) { return Reflect.getOwnPropertyDescriptor(t, k); },
+                            defineProperty: function(t, k, d) { return Reflect.defineProperty(t, k, d); },
+                            deleteProperty: function(t, k) { return Reflect.deleteProperty(t, k); },
+                            getPrototypeOf: function(t) { return Reflect.getPrototypeOf(t); },
+                            isExtensible: function(t) { return Reflect.isExtensible(t); },
+                            preventExtensions: function(t) { return Reflect.preventExtensions(t); }
+                        };
+                        try {
+                            var p = new Proxy(o, traps);
+                            scan(Reflect.ownKeys(p));
+                            scan(Object.getOwnPropertyNames(p));
+                            scan(Object.keys(p));
+                        } catch (e) {}
+                    }
+                    var el = document.getElementById('e');
+                    var ev = new Event('x');
+                    var req = new Request('https://example.test/');
+                    var headers = new Headers({'x-a':'1'});
+                    var stream = new ReadableStream({start: function(c){ c.enqueue('a'); c.close(); }});
+                    var fd = new FormData(); fd.append('a', 'b');
+                    check('window', window);
+                    check('document', document);
+                    check('element', el);
+                    check('event', ev);
+                    check('request', req);
+                    check('headers', headers);
+                    check('stream', stream);
+                    check('formdata', fd);
+                    return bad.length ? bad.join(',') : 'ok';
+                })()"#,
+            )
+            .expect("hidden slots");
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn private_slots_survive_frozen_objects() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var h = new Headers({'x-a':'1'});
+                    Object.freeze(h);
+                    h.set('x-b', '2');
+                    var fd = new FormData();
+                    Object.freeze(fd);
+                    fd.append('k', 'v');
+                    var e = new Event('z');
+                    Object.freeze(e);
+                    var hits = 0;
+                    var t = document.createElement('div');
+                    t.addEventListener('z', function(){ hits++; });
+                    t.dispatchEvent(e);
+                    return h.get('x-a') + ',' + h.get('x-b') + ',' + fd.get('k') + ',' + hits;
+                })()"#,
+            )
+            .expect("frozen objects");
+        assert_eq!(result, "1,2,v,1");
+    }
+
+    #[test]
+    fn window_reachable_objects_have_no_private_own_names() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><div id="d"></div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var seen = new Set();
+                    var queue = [[window, 'window']];
+                    function seed(label, value) {
+                        if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+                            queue.push([value, label]);
+                        }
+                    }
+                    seed('document', document);
+                    seed('element', document.getElementById('d'));
+                    seed('request', new Request('https://example.test/'));
+                    seed('response', new Response('ok'));
+                    seed('headers', new Headers({'x-a':'1'}));
+                    seed('blob', new Blob(['x']));
+                    seed('stream', new ReadableStream({start: function(c){ c.close(); }}));
+                    seed('range', document.createRange());
+                    seed('selection', document.getSelection());
+                    seed('event', new Event('x'));
+                    seed('port', new MessageChannel().port1);
+                    seed('observer', new MutationObserver(function(){}));
+                    var frame = document.createElement('iframe');
+                    document.body.appendChild(frame);
+                    seed('iframe-window', frame.contentWindow);
+                    var bad = [];
+                    var count = 0;
+                    while (queue.length && count < 20000) {
+                        var item = queue.shift();
+                        var o = item[0], path = item[1];
+                        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) continue;
+                        if (seen.has(o)) continue;
+                        seen.add(o);
+                        count++;
+                        var keys = [];
+                        try { keys = Reflect.ownKeys(o); } catch (e) { keys = []; }
+                        for (var i = 0; i < keys.length; i++) {
+                            var k = keys[i];
+                            var n = typeof k === 'string' ? k : String(k);
+                            if (n.indexOf('__ks') === 0 || n.indexOf('__rt') === 0) {
+                                bad.push(path + '.' + n);
+                                break;
+                            }
+                            var d;
+                            try { d = Object.getOwnPropertyDescriptor(o, k); } catch (e) { continue; }
+                            if (!d) continue;
+                            if ('value' in d && d.value && (typeof d.value === 'object' || typeof d.value === 'function')) {
+                                queue.push([d.value, path + '.' + n]);
+                            }
+                            if (typeof d.get === 'function') queue.push([d.get, path + '.get:' + n]);
+                            if (typeof d.set === 'function') queue.push([d.set, path + '.set:' + n]);
+                        }
+                        var proto;
+                        try { proto = Object.getPrototypeOf(o); } catch (e) { proto = null; }
+                        if (proto) queue.push([proto, path + '.__proto__']);
+                    }
+                    return bad.length ? bad.join(',') : 'ok:' + count;
+                })()"#,
+            )
+            .expect("walk");
+        assert!(
+            result.starts_with("ok:"),
+            "private own names reachable from window: {result}"
+        );
+    }
+
+    #[test]
+    fn attack_replaced_weakset_has_does_not_disable_no_cors_guard() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var origHas = WeakSet.prototype.has, origAdd = WeakSet.prototype.add;
+                    WeakSet.prototype.has = function(){ return false; };
+                    WeakSet.prototype.add = function(){ return this; };
+                    var r = new Request('https://example.test/', {mode:'no-cors'});
+                    r.headers.set('x-evil', '1');
+                    r.headers.set('accept', 'text/plain');
+                    var out = String(r.headers.get('x-evil')) + '|' + String(r.headers.get('accept'));
+                    WeakSet.prototype.has = origHas; WeakSet.prototype.add = origAdd;
+                    return out;
+                })()"#,
+            )
+            .expect("weakset attack");
+        assert_eq!(result, "null|text/plain");
+    }
+
+    #[test]
+    fn attack_replaced_weakmap_methods_do_not_leak_stream_state() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let started = engine
+            .eval_js(
+                r#"(function(){
+                    window.__wmStolen = [];
+                    WeakMap.prototype.set = function(k, v){ window.__wmStolen.push([this, k, v]); return this; };
+                    WeakMap.prototype.get = function(k){ window.__wmStolen.push([this, k]); return undefined; };
+                    WeakMap.prototype.has = function(k){ window.__wmStolen.push([this, k]); return false; };
+                    var s = new ReadableStream({start: function(c){ c.enqueue('hi'); c.close(); }});
+                    var reader = s.getReader();
+                    window.__wmResult = 'pending';
+                    reader.read().then(function(r){ window.__wmResult = r.value + '|' + r.done; }, function(e){ window.__wmResult = 'err:' + e; });
+                    return 'ok';
+                })()"#,
+            )
+            .expect("weakmap attack");
+        assert_eq!(started, "ok");
+        let result = engine
+            .eval_js("String(window.__wmResult) + '|' + String(window.__wmStolen.length)")
+            .expect("weakmap result");
+        assert_eq!(result, "hi|false|0");
+    }
+
+    #[test]
+    fn attack_object_prototype_hook_accessor_is_not_used() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><div id="d"></div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    window.__hookStolen = 'none';
+                    window.__hookRead = 'none';
+                    Object.defineProperty(Object.prototype, "hasIntersectionObservers", {
+                        configurable: true,
+                        get: function(){ window.__hookRead = 'get'; return true; },
+                        set: function(v){ window.__hookStolen = 'set'; }
+                    });
+                    var o = new IntersectionObserver(function(){});
+                    o.observe(document.getElementById('d'));
+                    setTimeout(function(){}, 0);
+                    return 'ok';
+                })()"#,
+            )
+            .expect("hook attack");
+        assert_eq!(result, "ok");
+        let result = engine
+            .eval_js("String(window.__hookStolen) + '|' + String(window.__hookRead)")
+            .expect("hook result");
+        assert_eq!(result, "none|none");
+    }
+
+    #[test]
+    fn attack_replaced_promise_then_does_not_expose_fetch_internals() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        engine.state.borrow_mut().async_fetch_enabled = true;
+        let started = engine
+            .eval_js(
+                r#"(function(){
+                    window.__thenCalled = 0;
+                    Promise.prototype.then = function(){ window.__thenCalled++; return this; };
+                    window.__fetchPromise = fetch('https://example.test/api/data');
+                    return 'ok';
+                })()"#,
+            )
+            .expect("then attack");
+        assert_eq!(started, "ok");
+        let result = engine
+            .eval_js("String(window.__thenCalled)")
+            .expect("then result");
+        assert_eq!(result, "0");
+    }
+
+    #[test]
+    fn control_untouched_builtins_keep_features_working() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let started = engine
+            .eval_js(
+                r#"(function(){
+                    var r = new Request('https://example.test/', {mode:'no-cors'});
+                    r.headers.set('accept', 'text/plain');
+                    r.headers.set('x-evil', '1');
+                    var s = new ReadableStream({start: function(c){ c.enqueue('hi'); c.close(); }});
+                    var reader = s.getReader();
+                    window.__control = 'pending';
+                    reader.read().then(function(x){
+                        window.__control = String(r.headers.get('accept')) + '|' + String(r.headers.get('x-evil')) + '|' + x.value + ',' + x.done;
+                    });
+                    return 'ok';
+                })()"#,
+            )
+            .expect("control");
+        assert_eq!(started, "ok");
+        let result = engine.eval_js("String(window.__control)").expect("control result");
+        assert_eq!(result, "text/plain|null|hi,false");
     }
 }

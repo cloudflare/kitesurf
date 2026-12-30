@@ -18,9 +18,9 @@ use crate::value::{ObjectId, ShapeId, Value};
 use super::Vm;
 use super::property_errors;
 use super::property::{
-    MISSING, array_length, atom_key_value, bump_proto_if_needed, current_array_length,
-    canonical_numeric_index, find_hidden, is_callable, is_integer_indexed, own_private,
-    read_own_slot, read_shaped_accessor, shape_has_prop, type_error, typed_array_get_with_host,
+    array_length, atom_key_value, bump_proto_if_needed, current_array_length,
+    canonical_numeric_index, is_callable, is_integer_indexed, own_private, read_own_slot,
+    read_shaped_accessor, shape_has_prop, type_error, typed_array_get_with_host,
     typed_numeric_index_valid, typed_view, write_own_slot,
 };
 pub(crate) fn is_proxy_object(header: ObjHeader) -> bool {
@@ -72,22 +72,12 @@ pub(super) fn get_hidden_private(
     recv: Value,
     atom: Atom,
 ) -> Result<Value, JsError> {
-    let by_recv = if recv.is_empty() {
-        None
-    } else if let Some(id) = recv.as_object() {
-        find_hidden(vm, id, atom)?
-    } else {
-        None
-    };
-    let owner = by_recv.or_else(|| {
-        let frame = vm.frames.last().copied()?;
-        let proto = super::call::fast_prototype(vm, frame.closure(), vm.atom_prototype)??;
-        own_private(vm, proto, atom).map(|_| proto)
-    });
-    let Some(owner) = owner else {
+    let Some(id) = recv.as_object() else {
         return Ok(Value::UNDEFINED);
     };
-    let (flags, value, _) = own_private(vm, owner, atom).unwrap_or(MISSING);
+    let Some((flags, value, _)) = own_private(vm, id, atom) else {
+        return Ok(Value::UNDEFINED);
+    };
     if flags.is_accessor() && is_callable(vm, value) {
         return vm.call_value_weighted(value, recv, &[], host, ACCESSOR_STACK_WEIGHT);
     }
@@ -105,7 +95,7 @@ pub(super) fn private_dict_mut(
         .ok_or_else(|| type_error("invalid dict"))
 }
 /// Inserts or updates an internal hidden slot, ignoring extensibility and integrity flags.
-pub(crate) fn define_hidden_slot(
+pub fn define_hidden_slot(
     vm: &mut Vm,
     id: ObjectId,
     atom: Atom,

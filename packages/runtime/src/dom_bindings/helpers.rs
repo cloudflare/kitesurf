@@ -342,14 +342,16 @@ pub(super) fn get_prop_str(
 /// Stores an internal non-enumerable property on a JS object (used for per-reflector state).
 pub(super) fn set_internal(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     obj: Value,
     name: &str,
     value: Value,
 ) {
-    let key = intern_js_str(vm, name);
-    let desc = PropDesc::data(value, true, false, true);
-    let _ = wind::vm::define_own_property(vm, host, obj, key, &desc);
+    let Some(id) = obj.as_object() else {
+        return;
+    };
+    let atom = vm.private_atom(name);
+    let _ = wind::vm::define_hidden_slot(vm, id, atom, value);
 }
 
 pub(super) fn get_internal(
@@ -358,7 +360,9 @@ pub(super) fn get_internal(
     obj: Value,
     name: &str,
 ) -> Option<Value> {
-    get_prop(vm, host, obj, name)
+    let id = obj.as_object()?;
+    let atom = vm.private_atom(name);
+    wind::vm::get_property(vm, host, Value::from_object(id), atom)
         .ok()
         .filter(|v| !v.is_undefined())
 }
@@ -369,15 +373,13 @@ pub(super) fn this_node(vm: &Vm, this: Value) -> Result<NodeId, JsError> {
 
 /// Stores a prototype id in Wind's GC-rooted hidden globals (thread-local ids go stale on GC).
 pub(super) fn declare_hidden_proto(vm: &mut Vm, name: &str, proto: ObjectId) {
-    let atom = vm.intern(name);
-    vm.declare_global(atom, Value::from_object(proto), true);
+    let atom = vm.private_atom(name);
+    vm.declare_hidden(atom, Value::from_object(proto));
 }
 
 pub(super) fn hidden_proto(vm: &mut Vm, name: &str) -> Option<ObjectId> {
-    let atom = vm.intern(name);
-    vm.global_binding(atom)
-        .map(|binding| binding.value)
-        .and_then(|value| value.as_object())
+    let atom = vm.private_atom(name);
+    vm.hidden_global(atom).and_then(Value::as_object)
 }
 
 pub(super) fn set_reflector_proto(vm: &mut Vm, val: Value, proto: Option<ObjectId>) {

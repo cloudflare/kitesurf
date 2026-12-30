@@ -167,11 +167,7 @@ pub(super) fn js_intersection_observer_observe(
             .or_default()
             .foreign_document = foreign;
     });
-    let global = vm
-        .global_object
-        .map_or(Value::UNDEFINED, Value::from_object);
-    let atom = vm.intern("__ksHasIntersectionObservers");
-    let _ = wind::vm::set_property(vm, host, global, atom, Value::TRUE, false);
+    crate::state::hooks_set(vm, host, "hasIntersectionObservers", Value::TRUE);
     Ok(Value::UNDEFINED)
 }
 

@@ -187,20 +187,13 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         intersection_proto,
         js_intersection_observer_ctor,
     );
-    install_method(
-        vm,
-        host,
-        intersection_ctor,
-        "__ksFlushObservers",
-        js_intersection_observer_flush,
-    );
-    install_method(
-        vm,
-        host,
-        intersection_ctor,
-        "__ksBoundingRect",
-        js_svg_bounding_rect,
-    );
+    let flush_atom = vm.intern("flushIntersectionObservers");
+    let flush_fn = vm.register_native(flush_atom, js_intersection_observer_flush);
+    crate::state::hooks_set(vm, host, "flushIntersectionObservers", flush_fn);
+    let rect_atom = vm.intern("boundingRect");
+    let rect_fn = vm.register_native(rect_atom, js_svg_bounding_rect);
+    crate::state::hooks_set(vm, host, "boundingRect", rect_fn);
+    let _ = intersection_ctor;
 
     // IntersectionObserverEntry.prototype: `intersectionRatio` and `isIntersecting` are
     // feature-detected by Next.js's bundled intersection-observer polyfill.
@@ -232,7 +225,19 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     );
 
     // PerformanceObserver: JS implementation with buffered entries and entry lists.
-    let _ = vm.eval_source(PERFORMANCE_OBSERVER_JS, host);
+    let hooks = crate::state::hooks_object(vm);
+    if let Ok(func) = vm.eval_source(PERFORMANCE_OBSERVER_JS, host) {
+        let global = vm
+            .global_object
+            .map(wind::value::Value::from_object)
+            .unwrap_or(wind::value::Value::UNDEFINED);
+        let _ = vm.call_value(
+            func,
+            wind::value::Value::UNDEFINED,
+            &[global, hooks],
+            host,
+        );
+    }
 
     // ReportingObserver.prototype
     install_method(vm, host, reporting_proto, "observe", js_noop_observe);
@@ -254,21 +259,33 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 }
 
 fn install_intersection_frame_hook(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let _ = vm.eval_source(INTERSECTION_FRAME_HOOK_JS, host);
+    let hooks = crate::state::hooks_object(vm);
+    let global = vm
+        .global_object
+        .map(wind::value::Value::from_object)
+        .unwrap_or(wind::value::Value::UNDEFINED);
+    if let Ok(func) = vm.eval_source(INTERSECTION_FRAME_HOOK_JS, host) {
+        let _ = vm.call_value(
+            func,
+            wind::value::Value::UNDEFINED,
+            &[global, hooks],
+            host,
+        );
+    }
 }
 
-const INTERSECTION_FRAME_HOOK_JS: &str = r#"(function(g){
+const INTERSECTION_FRAME_HOOK_JS: &str = r#"(function(g, ks){
 "use strict";
-var io = g.IntersectionObserver;
+var flushing = false;
 function flush() {
-  if (!io || typeof io.__ksFlushObservers !== "function") return;
-  if (!g.__ksHasIntersectionObservers) return;
-  if (g.__ksFlushingIntersection) return;
-  g.__ksFlushingIntersection = true;
+  if (typeof ks.flushIntersectionObservers !== "function") return;
+  if (!ks.hasIntersectionObservers) return;
+  if (flushing) return;
+  flushing = true;
   try {
-    g.__ksHasIntersectionObservers = !!io.__ksFlushObservers();
+    ks.hasIntersectionObservers = !!ks.flushIntersectionObservers();
   } catch (e) {}
-  finally { g.__ksFlushingIntersection = false; }
+  finally { flushing = false; }
 }
 var nativeRaf = g.requestAnimationFrame;
 if (typeof nativeRaf === "function") {
@@ -306,20 +323,20 @@ function wrapTimer(name) {
 wrapTimer("setTimeout");
 wrapTimer("setInterval");
 var elementCtor = g.Element;
-if (elementCtor && elementCtor.prototype && io && typeof io.__ksBoundingRect === "function") {
+if (elementCtor && elementCtor.prototype && typeof ks.boundingRect === "function") {
   var nativeRect = elementCtor.prototype.getBoundingClientRect;
   if (typeof nativeRect === "function") {
     elementCtor.prototype.getBoundingClientRect = function getBoundingClientRect() {
       if (this && this.namespaceURI === "http://www.w3.org/2000/svg") {
-        return io.__ksBoundingRect(this);
+        return ks.boundingRect(this);
       }
       return nativeRect.call(this);
     };
   }
 }
-})(globalThis);"#;
+})"#;
 
-const PERFORMANCE_OBSERVER_JS: &str = r#"(function(g){
+const PERFORMANCE_OBSERVER_JS: &str = r#"(function(g, ks){
 "use strict";
 var observers = [];
 function schedule(observer) {
@@ -436,7 +453,7 @@ PerformanceObserver.prototype.takeRecords = function takeRecords() {
 PerformanceObserver.supportedEntryTypes = ["mark", "measure", "navigation", "resource", "paint"];
 g.PerformanceObserver = PerformanceObserver;
 g.PerformanceObserverEntryList = PerformanceObserverEntryList;
-g.__ksNotifyPerformanceEntry = function(entry) {
+ks.notifyPerformanceEntry = function(entry) {
   if (!entry) return;
   var type = String(entry.entryType);
   for (var i = observers.length - 1; i >= 0; i--) {
@@ -447,4 +464,4 @@ g.__ksNotifyPerformanceEntry = function(entry) {
     }
   }
 };
-})(globalThis);"#;
+})"#;

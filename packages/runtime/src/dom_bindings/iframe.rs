@@ -501,14 +501,14 @@ iframe_location_getter!(iframe_location_hash_get, "hash");
 iframe_location_getter!(iframe_location_origin_get, "origin");
 
 fn iframe_nav_callback(vm: &mut Vm) -> Value {
-    let atom = vm.intern("__ks_iframe_nav_cb");
-    if let Some(binding) = vm.global_binding(atom)
-        && binding.value.is_object()
+    if let Some(value) = crate::state::private_global(vm, "__ks_iframe_nav_cb")
+        && value.is_object()
     {
-        return binding.value;
+        return value;
     }
+    let atom = vm.intern("__ks_iframe_nav_cb");
     let cb = vm.register_native(atom, iframe_dispatch_load_cb);
-    vm.declare_global(atom, cb, true);
+    crate::state::declare_private_global(vm, "__ks_iframe_nav_cb", cb);
     cb
 }
 

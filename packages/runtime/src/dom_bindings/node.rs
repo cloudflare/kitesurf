@@ -359,12 +359,14 @@ fn invalidate_style_for_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: No
     let Some(global) = vm.global_object else {
         return;
     };
-    let Ok(registry) = get_prop(vm, host, Value::from_object(global), "__ks_webapis") else {
+    let registry_atom = vm.private_atom("__ks_webapis");
+    let Some(registry) = vm.hidden_global(registry_atom) else {
         return;
     };
     if !registry.is_object() {
         return;
     }
+    let _ = global;
     let key = vm.intern(&format!("node_sheet_{}", node.raw()));
     let _ = wind::vm::delete_property(vm, host, registry, key);
 }
@@ -1943,11 +1945,10 @@ fn hc_js_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: Value) -> PropDesc
 }
 
 fn hc_handler(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-    let key = vm.intern("__ks_hc_handler");
-    if let Some(binding) = vm.global_binding(key)
-        && binding.value.is_object()
+    if let Some(value) = crate::state::private_global(vm, "__ks_hc_handler")
+        && value.is_object()
     {
-        return Ok(binding.value);
+        return Ok(value);
     }
     let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
     header.proto = None;
@@ -1967,7 +1968,7 @@ fn hc_handler(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsErro
         install_data(vm, host, id, name, function, true, false, true);
     }
     let handler = Value::from_object(id);
-    vm.declare_global(key, handler, true);
+    crate::state::declare_private_global(vm, "__ks_hc_handler", handler);
     Ok(handler)
 }
 
@@ -2007,7 +2008,8 @@ fn hc_item_method(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let target = get_prop(vm, host, this, "__ks_col_target")?;
+    let target = get_internal(vm, host, this, "__ks_col_target")
+        .ok_or_else(|| type_error("Illegal invocation"))?;
     if get_internal(vm, host, target, "__ks_hc_kind").is_none() {
         return super::collections::list_item(vm, host, this, args);
     }
@@ -2027,7 +2029,8 @@ fn hc_named_item_method(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let target = get_prop(vm, host, this, "__ks_col_target")?;
+    let target = get_internal(vm, host, this, "__ks_col_target")
+        .ok_or_else(|| type_error("Illegal invocation"))?;
     if get_internal(vm, host, target, "__ks_hc_kind").is_none() {
         return super::collections::list_named_item(vm, host, this, args);
     }
@@ -2512,10 +2515,7 @@ fn create_ns_element(
 }
 
 fn original_hidden(vm: &mut Vm, name: &str) -> Value {
-    let atom = vm.intern(name);
-    vm.global_binding(atom)
-        .map(|b| b.value)
-        .unwrap_or(Value::UNDEFINED)
+    crate::state::private_global(vm, name).unwrap_or(Value::UNDEFINED)
 }
 
 fn call_original_hidden(
@@ -2803,15 +2803,14 @@ fn attr_accessor_value(
     key: &str,
     func: NativeFnPtr,
 ) -> Value {
-    let atom = vm.intern(key);
-    if let Some(binding) = vm.global_binding(atom)
-        && binding.value.is_object()
+    if let Some(value) = crate::state::private_global(vm, key)
+        && value.is_object()
     {
-        return binding.value;
+        return value;
     }
     let name_atom = vm.intern(key);
     let value = vm.register_native(name_atom, func);
-    vm.declare_global(atom, value, true);
+    crate::state::declare_private_global(vm, key, value);
     value
 }
 
@@ -2880,7 +2879,7 @@ pub(super) fn element_attributes_fixed(
     let proxy = super::collections::element_attributes_collection(vm, host, this, args)?;
     let length_value = get_prop(vm, host, proxy, "length")?;
     let len = length_value.as_f64().unwrap_or(0.0).max(0.0) as u32;
-    let target = get_prop(vm, host, proxy, "__ks_col_target").unwrap_or(Value::UNDEFINED);
+    let target = get_internal(vm, host, proxy, "__ks_col_target").unwrap_or(Value::UNDEFINED);
     if target.is_object() {
         let epoch = current_dom_epoch() as f64;
         if get_internal(vm, host, target, "__ks_col_attrs_epoch").and_then(|v| v.as_f64())
@@ -3696,8 +3695,7 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             ("replaceChildren", "__ks_orig_element_replace_children"),
         ] {
             if let Ok(existing) = get_prop(vm, host, Value::from_object(element), name) {
-                let atom = vm.intern(key);
-                vm.declare_global(atom, existing, true);
+                crate::state::declare_private_global(vm, key, existing);
             }
         }
         install_method(vm, host, element, "append", parent_append_guarded);
@@ -3718,11 +3716,10 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                 ("prepend", "__ks_orig_fragment_prepend"),
                 ("replaceChildren", "__ks_orig_fragment_replace_children"),
             ] {
-                let atom = vm.intern(key);
-                if vm.global_binding(atom).is_none()
+                if crate::state::private_global(vm, key).is_none()
                     && let Ok(existing) = get_prop(vm, host, Value::from_object(proto), name)
                 {
-                    vm.declare_global(atom, existing, true);
+                    crate::state::declare_private_global(vm, key, existing);
                 }
             }
             install_method(vm, host, proto, "append", parent_append_guarded);
@@ -3814,8 +3811,7 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     }
     if let Some(node_proto) = with_state(|s| s.protos.node) {
         if let Ok(existing) = get_prop(vm, host, Value::from_object(node_proto), "replaceChild") {
-            let atom = vm.intern("__ks_hc_orig_replace_child");
-            vm.declare_global(atom, existing, true);
+            crate::state::declare_private_global(vm, "__ks_hc_orig_replace_child", existing);
         }
         install_method(
             vm,
@@ -3879,8 +3875,7 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             ),
         ] {
             if let Ok(existing) = get_prop(vm, host, Value::from_object(range), method) {
-                let atom = vm.intern(key);
-                vm.declare_global(atom, existing, true);
+                crate::state::declare_private_global(vm, key, existing);
             }
             install_method(vm, host, range, method, wrapper);
         }

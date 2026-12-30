@@ -13,21 +13,20 @@ pub(super) fn install_indexed_db(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, glob
         return;
     };
     if wind::vm::is_callable(vm, setup) {
-        let _ = vm.call_value(setup, global, &[global], host);
+        let hooks = crate::state::hooks_object(vm);
+        let _ = vm.call_value(setup, global, &[global, hooks], host);
     }
 }
 
-const IDB_JS: &str = r##"(function(g){
+const IDB_JS: &str = r##"(function(g, ks){
 "use strict";
 
-var dbMap = g.__ks_idb_dbs;
+var dbMap = ks.idbDbs;
 if (!dbMap) {
   dbMap = Object.create(null);
-  try {
-    Object.defineProperty(g, "__ks_idb_dbs", { value: dbMap, configurable: true, writable: true });
-  } catch (e) { g.__ks_idb_dbs = dbMap; }
+  ks.idbDbs = dbMap;
 }
-if (g.__ks_idb_ready && g.indexedDB && g.IDBFactory) return;
+if (ks.idbReady && g.indexedDB && g.IDBFactory) return;
 
 var EventTargetProto = (g.EventTarget && g.EventTarget.prototype) || g.Object.prototype;
 var PromiseCtor = g.Promise;
@@ -1441,6 +1440,6 @@ installGlobal("IDBCursor", IDBCursor);
 installGlobal("IDBCursorWithValue", IDBCursorWithValue);
 installGlobal("IDBKeyRange", IDBKeyRange);
 installGlobal("IDBVersionChangeEvent", IDBVersionChangeEvent);
-g.__ks_idb_ready = true;
+ks.idbReady = true;
 })
 "##;

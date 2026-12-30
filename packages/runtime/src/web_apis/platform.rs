@@ -89,10 +89,7 @@ fn next_perf_time() -> f64 {
 }
 
 fn notify_performance_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, entry: Value) {
-    let global = Value::from_object(global_object_id(vm));
-    let Ok(hook) = get_prop_named(vm, host, global, "__ksNotifyPerformanceEntry") else {
-        return;
-    };
+    let hook = crate::state::hooks_get(vm, host, "notifyPerformanceEntry");
     if is_callable(vm, hook) {
         let _ = vm.call_value(hook, Value::UNDEFINED, &[entry], host);
     }

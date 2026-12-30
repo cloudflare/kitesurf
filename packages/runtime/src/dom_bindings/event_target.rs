@@ -19,7 +19,8 @@ use crate::state::{
 use crate::traits::WaveElement;
 
 use super::helpers::{
-    arg, arg_str, bool_of, get_prop, get_prop_bool, global_proto, set_prop, str_of, wrap_node,
+    arg, arg_str, bool_of, get_internal, get_prop, get_prop_bool, global_proto, set_internal,
+    set_prop, str_of, wrap_node,
 };
 use super::install::DomProtos;
 
@@ -133,7 +134,12 @@ pub(super) fn event_flag(
     names: &[&str],
 ) -> bool {
     for name in names {
-        if let Ok(v) = get_prop(vm, host, event, name)
+        let v = if name.starts_with("__ks") {
+            get_internal(vm, host, event, name)
+        } else {
+            get_prop(vm, host, event, name).ok()
+        };
+        if let Some(v) = v
             && !v.is_undefined()
             && bool_of(vm, v)
         {
@@ -227,6 +233,10 @@ pub(super) fn set_event_field(
     name: &str,
     value: Value,
 ) {
+    if name.starts_with("__ks") {
+        set_internal(vm, host, event, name, value);
+        return;
+    }
     let _ = set_prop(vm, host, event, name, value);
 }
 
@@ -925,11 +935,20 @@ fn install_late_event_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             install_global_pairs(vm, host, proto);
         }
     }
-    let _ = vm.eval_source(PASSIVE_SHIM_JS, host);
+    let hooks = crate::state::hooks_object(vm);
+    let global = vm
+        .global_object
+        .map(Value::from_object)
+        .unwrap_or(Value::UNDEFINED);
+    if let Ok(func) = vm.eval_source(PASSIVE_SHIM_JS, host) {
+        let _ = vm.call_value(func, Value::UNDEFINED, &[global, hooks], host);
+    }
 }
 
-const PASSIVE_SHIM_JS: &str = r#"(function(g) {
+const PASSIVE_SHIM_JS: &str = r#"(function(g, ks) {
 "use strict";
+var slotGet = ks.slotGet, slotSet = ks.slotSet, slotHas = ks.slotHas, slotDelete = ks.slotDelete;
+var applyFn = g.Reflect.apply;
 var et = g.EventTarget && g.EventTarget.prototype;
 var ev = g.Event && g.Event.prototype;
 if (!et || !ev) return;
@@ -940,11 +959,20 @@ var passiveEvent = null;
 if (typeof origPrevent === "function") {
   ev.preventDefault = function() {
     if (this && this === passiveEvent) return;
-    return origPrevent.call(this);
+    return applyFn(origPrevent, this, []);
   };
 }
 var passiveTypes = { touchstart: true, touchmove: true, wheel: true, mousewheel: true };
-var wrapperStore = new WeakMap();
+var evtMapSeq = 0;
+function slotMap(name) {
+  return {
+    get: function(o) { return slotGet(o, name); },
+    set: function(o, v) { slotSet(o, name, v); },
+    has: function(o) { return slotHas(o, name); },
+    "delete": function(o) { return slotDelete(o, name); }
+  };
+}
+var wrapperStore = slotMap("__ks_evtWrapper");
 function isPassiveTarget(target) {
   if (target === g || target === g.window) return true;
   var doc = g.document;
@@ -967,7 +995,7 @@ function callCallback(callback, self, event) {
   var prev = passiveEvent;
   passiveEvent = event;
   try {
-    return callback.call(self, event);
+    return applyFn(callback, self, [event]);
   } finally {
     passiveEvent = prev;
   }
@@ -978,7 +1006,7 @@ function keyFor(type, capture) {
 function wrapperFor(target, type, callback, capture) {
   var targetMap = wrapperStore.get(target);
   if (!targetMap) {
-    targetMap = new WeakMap();
+    targetMap = slotMap("__ks_evtTarget" + (++evtMapSeq));
     wrapperStore.set(target, targetMap);
   }
   var callbackMap = targetMap.get(callback);
@@ -1011,18 +1039,18 @@ function makeAdd(origAdd) {
     if (typeof type === "string" && typeof callback === "function"
         && shouldBePassive(type, this, options)) {
       var wrapper = wrapperFor(this, type, callback, optionsCapture(options));
-      return origAdd.call(this, type, wrapper, options);
+      return applyFn(origAdd, this, [type, wrapper, options]);
     }
-    return origAdd.call(this, type, callback, options);
+    return applyFn(origAdd, this, [type, callback, options]);
   };
 }
 function makeRemove(origRemove) {
   return function(type, callback, options) {
     if (typeof type === "string" && typeof callback === "function") {
       var wrapper = dropWrapper(this, type, callback, optionsCapture(options));
-      if (wrapper) return origRemove.call(this, type, wrapper, options);
+      if (wrapper) return applyFn(origRemove, this, [type, wrapper, options]);
     }
-    return origRemove.call(this, type, callback, options);
+    return applyFn(origRemove, this, [type, callback, options]);
   };
 }
 if (typeof origAdd === "function") {
@@ -1037,7 +1065,7 @@ if (typeof origRemove === "function") {
     g.removeEventListener = makeRemove(g.removeEventListener);
   }
 }
-})(globalThis);"#;
+})"#;
 
 pub(super) fn install_event_target_proto(
     vm: &mut Vm,

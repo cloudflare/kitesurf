@@ -357,9 +357,7 @@ pub fn notify_character_data(target: NodeId, old_value: Option<String>) {
 }
 
 fn mutation_record_proto(vm: &mut Vm) -> Option<ObjectId> {
-    let atom = vm.intern("__ks_mutation_record_proto");
-    vm.global_binding(atom)
-        .and_then(|binding| binding.value.as_object())
+    crate::state::private_global(vm, "__ks_mutation_record_proto").and_then(Value::as_object)
 }
 
 fn build_mutation_record(
