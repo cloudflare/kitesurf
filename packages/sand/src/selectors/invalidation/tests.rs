@@ -221,3 +221,14 @@ fn inserted_subtree_without_inner_feature_marks_nothing() {
     let found = marks(css, &dom, inserted, Change::Subtree);
     assert!(found.is_empty(), "{found:?}");
 }
+
+#[test]
+fn empty_children_change_marks_only_a_non_host() {
+    let css = "div:empty { display: flex }";
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let div = dom.create_element("div");
+    dom.append_child(root, div);
+    let found = marks(css, &dom, div, Change::Children);
+    assert_eq!(found, vec![(div, DirtyMark::SelfOnly)]);
+}
