@@ -43,10 +43,10 @@ use wind::realm::Realm;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use crate::events::{EventRegistry, TargetKey};
+use crate::events::TargetKey;
 use crate::state::{
-    StateGuard, TimerQueue, WaveWindHost, WaveWindState, install_ctor, install_data, make_proto,
-    type_error, with_state, with_state_mut,
+    StateGuard, WaveWindHost, WaveWindState, install_ctor, install_data, make_proto, type_error,
+    with_state, with_state_mut,
 };
 use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode, WavePage};
 
@@ -696,50 +696,12 @@ impl WaveWindEngine {
             .is_some_and(|r| r.status == status && r.content_type == content_type && r.body == body)
     }
 
-    /// Drops the previous page's DOM and per-page state so a new load starts clean.
+    /// Sets the one document's URL and history; a session loads a single page.
     fn reset_page_state(&mut self, url_str: &str) {
         clear_started_scripts();
         {
             let mut s = self.state.borrow_mut();
-            let viewport = s.page.doc.viewport();
-            s.page = WavePage::new(viewport.width, viewport.height);
-            s.page.doc.set_viewport(viewport);
             s.url = parse_page_url(url_str);
-            s.ready_state = "loading";
-            s.reflectors.clear();
-            s.host_objs.clear_node_caches();
-            s.events = EventRegistry::default();
-            s.timers = TimerQueue::default();
-            s.strings.clear_interned_cache();
-            s.console_logs = Vec::new();
-            s.console_entries = Vec::new();
-            s.cookie_writes = Vec::new();
-            s.binding_calls = Vec::new();
-            s.pending_fetches = Vec::new();
-            s.custom_elements = Default::default();
-            s.pending_scripts = Vec::new();
-            s.pending_links = Vec::new();
-            s.pending_script_loads = Vec::new();
-            s.pending_style_loads = Vec::new();
-            s.pending_image_loads = Vec::new();
-            s.dispatched_image_loads = Default::default();
-            s.pending_style_hrefs = Vec::new();
-            s.handled_style_nodes = Default::default();
-            s.same_doc_navigations = Vec::new();
-            s.pending_history_traversals = Vec::new();
-            s.pending_xhrs = Vec::new();
-            s.workers = Default::default();
-            s.worker_events = Vec::new();
-            s.pending_crypto = Vec::new();
-            s.ws_events = Vec::new();
-            s.ws_connections = Default::default();
-            s.pointer_lock_element = None;
-            s.last_mouse_pos = None;
-            s.document_reopened = false;
-            s.deferred_dom_ready = false;
-            s.observers = Default::default();
-            s.resources.begin_page();
-            s.errors = Vec::new();
             s.history_stack = vec![(s.url.to_string(), Value::NULL)];
             s.history_index = 0;
         }
@@ -2361,6 +2323,7 @@ setTimeout(function(){ window.__shortFired = true; }, 10);
             )
             .expect("blob url");
         assert_eq!(result, "true,true,true,true");
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
         let metrics = engine.load_page("about:blank", html, &[], false, false);
         assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
         let result = engine

@@ -135,7 +135,7 @@ describe("document gate", () => {
     expect(fetches()).toBe(1);
   });
 
-  it("hands the gate stub beside outbound and refuses it after the next navigation", async () => {
+  it("hands the gate stub beside outbound and refuses it after the session closes", async () => {
     const { external } = outbound();
     const sandboxOutbound = createSandboxOutboundOverride(exports, env, external);
     const handed: { gate?: OpenSessionInit["gate"] } = {};
@@ -176,11 +176,22 @@ describe("document gate", () => {
     const initGate = handed.gate;
     if (!initGate) throw new Error("gate stub was not handed over");
     expect(await initGate.request(handlerRequest("req-1"))).toMatchObject({ allowed: true });
-    await s.navigate("<p>second</p>", PAGE);
+    s.close();
     expect(await initGate.request(handlerRequest("req-2"))).toMatchObject({
       requestId: "req-2",
       allowed: false,
     });
+    const nextGate = createSessionGate({ sandboxOutbound });
+    nextGate.setDocumentGate(documentGate);
+    const next = openPageScriptRpcSession(entrypoint, {
+      gate: nextGate,
+      outbound: async () => new Response(""),
+    });
+    await next.navigate("<p>second</p>", PAGE);
+    const nextInitGate = handed.gate;
+    if (!nextInitGate) throw new Error("second gate stub was not handed over");
+    expect(await nextInitGate.request(handlerRequest("req-3"))).toMatchObject({ allowed: true });
+    next.close();
   });
 
   it("cannot install another document's gate on a revoked stub", async () => {

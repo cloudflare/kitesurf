@@ -75,7 +75,6 @@ export interface WasmExports {
 }
 
 export interface WasmRuntime {
-  resetWasmHostBridge(): void;
   setDocumentGate(gate: unknown): void;
   init(width: number, height: number): boolean;
   preload(url: string, status: number, contentType: string, body: Uint8Array | string): void;
@@ -215,7 +214,6 @@ export interface SessionHost extends OutboundSession, CryptoKeySession {
   pendingUpstream: Array<{ event: string; params: unknown }>;
   wsSockets: Map<number, WebSocket>;
   wsCloseRequests: Map<number, { code?: number; reason?: string }>;
-  pageEpoch: number;
   hostFlushScheduled: boolean;
   pendingDocumentReopened: boolean;
   loadGatePending: boolean;
@@ -302,7 +300,9 @@ export interface SessionHost extends OutboundSession, CryptoKeySession {
   installIframeContent(params: JsonRecord): Promise<JsonRecord>;
   iframeInstallsSettled(): Promise<JsonRecord>;
   releaseDeferredLoadInner(): Promise<boolean>;
-  fetchFrameDocument(url: string): Promise<{ html: string; finalUrl: string; status: number } | null>;
+  fetchFrameDocument(
+    url: string,
+  ): Promise<{ html: string; finalUrl: string; status: number } | null>;
   installAttachedFrame(frame: JsonRecord): Promise<void>;
   trackBackgroundPreload(promise: Promise<unknown>): void;
   trackBackgroundScriptLoad(item: JsonRecord): boolean;

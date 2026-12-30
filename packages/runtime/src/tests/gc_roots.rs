@@ -221,7 +221,7 @@ fn resize_observer_entries_survive_a_collection_between_targets() {
 }
 
 #[test]
-fn canvas_gradient_and_pattern_values_survive_collections_and_page_reset() {
+fn canvas_gradient_and_pattern_values_survive_collections_across_engines() {
     let mut engine = engine_with_gc();
     load_engine(
         &mut engine,
@@ -241,6 +241,7 @@ fn canvas_gradient_and_pattern_values_survive_collections_and_page_reset() {
         )
         .expect("eval");
     assert_eq!(out, "function:p");
+    let mut engine = engine_with_gc();
     load_engine(&mut engine, "<p>reset</p>");
     let after = engine.eval_js("1 + 1").expect("eval after reset");
     assert_eq!(after, "2");

@@ -112,7 +112,6 @@ export class PageScriptRpcSession implements PageScriptStub {
   private outboundBodiesCancelled = false;
   private upstreamHandler: UpstreamEventHandler | null = null;
   private gate: SessionGate | null;
-  private navigated = false;
 
   constructor(entrypoint: RpcSessionEntrypoint, opts: PageScriptRpcSessionOptions = {}) {
     this.entrypoint = entrypoint;
@@ -423,8 +422,6 @@ export class PageScriptRpcSession implements PageScriptStub {
     url: Parameters<PageScriptStub["navigate"]>[1],
     opts?: Parameters<PageScriptStub["navigate"]>[2],
   ): ReturnType<PageScriptStub["navigate"]> {
-    if (this.navigated) this.revokeGate();
-    this.navigated = true;
     // Free the document's bytes here once sent, not at the next GC.
     const release = typeof html === "string" ? undefined : () => releaseNavigateSource(html);
     return this.call("navigate", { html, url, opts }, 30_000, release);

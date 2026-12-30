@@ -197,7 +197,10 @@ function absorbFrameEvent(
   return 1;
 }
 
-function absorbFrameEvents(session: SessionHost, events: JsonRecord): {
+function absorbFrameEvents(
+  session: SessionHost,
+  events: JsonRecord,
+): {
   attachedFrames: JsonRecord[];
   count: number;
 } {
@@ -638,16 +641,19 @@ function failPageSocket(session: SessionHost, id: number, message: string): void
   session.wsCloseRequests.delete(id);
   session.wsSockets.delete(id);
   deliverPageSocketEvent(session, { id, kind: "error" }, true);
-  deliverPageSocketEvent(session, { id, kind: "close", code: 1006, reason: "", wasClean: false }, true);
+  deliverPageSocketEvent(
+    session,
+    { id, kind: "close", code: 1006, reason: "", wasClean: false },
+    true,
+  );
 }
 
 async function handlePageSocketMessage(
   session: SessionHost,
   id: number,
   raw: unknown,
-  epoch: number,
 ): Promise<void> {
-  if (session.closed || epoch !== session.pageEpoch) return;
+  if (session.closed) return;
   let data: unknown = raw;
   const blobLike =
     data !== null &&
@@ -661,7 +667,7 @@ async function handlePageSocketMessage(
     } catch {
       return;
     }
-    if (session.closed || epoch !== session.pageEpoch) return;
+    if (session.closed) return;
   }
   if (typeof data === "string") {
     deliverPageSocketEvent(session, { id, kind: "message", text: data }, true);
@@ -682,22 +688,17 @@ async function handlePageSocketMessage(
   }
 }
 
-function attachPageSocketListeners(
-  session: SessionHost,
-  id: number,
-  socket: WebSocket,
-  epoch: number,
-): void {
+function attachPageSocketListeners(session: SessionHost, id: number, socket: WebSocket): void {
   let delivery: Promise<void> = Promise.resolve();
   const enqueue = (task: () => Promise<void> | void): void => {
     delivery = delivery.then(task).catch(() => {});
   };
-  const stale = (): boolean => session.closed || epoch !== session.pageEpoch;
+  const stale = (): boolean => session.closed;
   socket.addEventListener("message", (event: MessageEvent) => {
     const raw: unknown = event?.data;
     enqueue(() => {
       if (stale()) return undefined;
-      return handlePageSocketMessage(session, id, raw, epoch);
+      return handlePageSocketMessage(session, id, raw);
     });
   });
   socket.addEventListener("error", () => {
@@ -720,7 +721,6 @@ function attachPageSocketListeners(
 async function connectPageSocket(session: SessionHost, item: JsonRecord): Promise<void> {
   const id = Number(item.id) || 0;
   if (!id) return;
-  const epoch = session.pageEpoch;
   const rawUrl = stringValue(item.url);
   const protocols = Array.isArray(item.protocols)
     ? item.protocols.map(String).filter((value) => value.length > 0)
@@ -745,7 +745,7 @@ async function connectPageSocket(session: SessionHost, item: JsonRecord): Promis
       failPageSocket(session, id, "WebSocket upgrade failed: HTTP " + (response?.status ?? "?"));
       return;
     }
-    if (session.closed || epoch !== session.pageEpoch) {
+    if (session.closed) {
       closeRejectedSocket(socket);
       return;
     }
@@ -755,7 +755,7 @@ async function connectPageSocket(session: SessionHost, item: JsonRecord): Promis
     } catch {}
     socket.accept();
     session.wsSockets.set(id, socket);
-    attachPageSocketListeners(session, id, socket, epoch);
+    attachPageSocketListeners(session, id, socket);
     const pendingClose = session.wsCloseRequests.get(id);
     if (pendingClose) session.wsCloseRequests.delete(id);
     deliverPageSocketEvent(session, { id, kind: "open", protocol }, true);
@@ -804,14 +804,15 @@ function closePageSocket(session: SessionHost, item: JsonRecord): void {
   try {
     socket.close(code, reason);
   } catch {
-    deliverPageSocketEvent(session, { id, kind: "close", code: 1006, reason: "", wasClean: false }, true);
+    deliverPageSocketEvent(
+      session,
+      { id, kind: "close", code: 1006, reason: "", wasClean: false },
+      true,
+    );
   }
 }
 
-export async function handleWsEvents(
-  session: SessionHost,
-  events: JsonRecord[],
-): Promise<void> {
+export async function handleWsEvents(session: SessionHost, events: JsonRecord[]): Promise<void> {
   for (const item of events) {
     if (!isRecord(item)) continue;
     const kind = typeof item.kind === "string" ? item.kind : "";
@@ -836,8 +837,7 @@ export function closePageSockets(session: SessionHost): void {
 function readWorkerName(session: SessionHost, workerId: number): string {
   try {
     const resp = session.wasm.cdp("Runtime.evaluate", {
-      expression:
-        `(globalThis.__ksWorkerNames && globalThis.__ksWorkerNames[${workerId}]) || ""`,
+      expression: `(globalThis.__ksWorkerNames && globalThis.__ksWorkerNames[${workerId}]) || ""`,
       returnByValue: true,
       awaitPromise: false,
       skipDrain: true,
@@ -1038,10 +1038,7 @@ async function deliverWorkerPostMessage(
   } catch {}
 }
 
-function readReopenedScriptAttrs(
-  session: SessionHost,
-  nodeId: number,
-): ReopenedScriptAttrs | null {
+function readReopenedScriptAttrs(session: SessionHost, nodeId: number): ReopenedScriptAttrs | null {
   let attrs: unknown[] = [];
   try {
     const result = session.wasm.cdp("DOM.getAttributes", { nodeId });
@@ -1056,7 +1053,10 @@ function readReopenedScriptAttrs(
   for (let i = 0; i + 1 < attrs.length; i += 2) {
     const name = String(attrs[i]).toLowerCase();
     if (name === "src") src = decodeHtmlAttr(String(attrs[i + 1]));
-    else if (name === "type") type = String(attrs[i + 1]).trim().toLowerCase();
+    else if (name === "type")
+      type = String(attrs[i + 1])
+        .trim()
+        .toLowerCase();
     else if (name === "nomodule") nomodule = true;
   }
   return { src, type, nomodule };
@@ -1219,11 +1219,7 @@ async function fetchPendingScriptLoadPayload(
   if (url) session.scriptLoadUrls.add(url);
   const corsMode = isModule || crossOrigin ? "cors" : "no-cors";
   const credentials =
-    crossOrigin === "use-credentials"
-      ? "include"
-      : corsMode === "cors"
-        ? "same-origin"
-        : "include";
+    crossOrigin === "use-credentials" ? "include" : corsMode === "cors" ? "same-origin" : "include";
   const headers: HeaderPair[] = [
     ["x-kitesurf-resource-type", "Script"],
     ["x-kitesurf-allow-cross-origin", "1"],
@@ -1409,8 +1405,7 @@ function emitFormSubmitEvents(session: SessionHost, formSubmits: string[]): void
     const params: JsonRecord = { url: data.url };
     if (typeof data.postData === "string") {
       params.postData = data.postData;
-      params.postContentType =
-        typeof data.postContentType === "string" ? data.postContentType : "";
+      params.postContentType = typeof data.postContentType === "string" ? data.postContentType : "";
     }
     session.emitUpstream("kitesurf.formSubmitNavigate", params);
   }
@@ -1435,9 +1430,7 @@ async function deliverLoadBatch(
   let fetchedScripts: ScriptLoadPayload[] = [];
   try {
     const tasks: Promise<unknown>[] = [
-      Promise.all(
-        inlineScriptLoads.map((item) => fetchPendingScriptLoadPayload(session, item)),
-      ),
+      Promise.all(inlineScriptLoads.map((item) => fetchPendingScriptLoadPayload(session, item))),
     ];
     for (const item of pendingStyleLoads) {
       tasks.push(deliverPendingStyleLoad(session, item));
@@ -1478,9 +1471,7 @@ async function processPendingLoads(session: SessionHost, events: JsonRecord): Pr
     return false;
   }
   const hasInline =
-    inlineScriptLoads.length > 0 ||
-    pendingStyleLoads.length > 0 ||
-    pendingImageLoads.length > 0;
+    inlineScriptLoads.length > 0 || pendingStyleLoads.length > 0 || pendingImageLoads.length > 0;
   if (hasInline) {
     await deliverLoadBatch(session, inlineScriptLoads, pendingStyleLoads, pendingImageLoads);
   }
@@ -1521,10 +1512,7 @@ async function processPendingFetches(
 ): Promise<boolean> {
   const pending = recordArray(events.pendingFetches);
   if (pending.length === 0) return false;
-  const capMs = capForDeadline(
-    session.initialNavigateFlush || pumpAsync ? 8000 : 1500,
-    deadlineMs,
-  );
+  const capMs = capForDeadline(session.initialNavigateFlush || pumpAsync ? 8000 : 1500, deadlineMs);
   const inlineFetches: JsonRecord[] = [];
   for (const item of pending) {
     if (session.initialNavigateFlush && isCrossOriginItem(session, item)) {
@@ -1608,10 +1596,7 @@ async function processPendingWsEvents(
 ): Promise<boolean> {
   const pending = recordArray(events.pendingWsEvents);
   if (pending.length === 0) return false;
-  const capMs = capForDeadline(
-    session.initialNavigateFlush || pumpAsync ? 8000 : 1500,
-    deadlineMs,
-  );
+  const capMs = capForDeadline(session.initialNavigateFlush || pumpAsync ? 8000 : 1500, deadlineMs);
   const timeout = new Promise<void>((resolve) => setTimeout(resolve, capMs));
   await Promise.race([handleWsEvents(session, pending).catch(() => {}), timeout]);
   return true;

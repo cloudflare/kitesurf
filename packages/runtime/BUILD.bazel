@@ -304,6 +304,15 @@ node_test(
     ],
 )
 
+node_test(
+    name = "session_test",
+    args = ["--experimental-test-module-mocks", "ts/session.test.ts"],
+    data = [
+        ":worker_srcs",
+        "//packages/script-gate:pkg",
+    ],
+)
+
 rust_test(
     name = "runtime_test",
     srcs = glob(["src/**/*.rs"]),

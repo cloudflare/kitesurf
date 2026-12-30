@@ -155,15 +155,6 @@ export function createWasm(): WasmRuntime {
 
   let lastNumFallback: JsonRecord | null = null;
   let documentGate: DocumentGatePolicy | null = null;
-  const resetWasmHostBridge = (): void => {
-    documentGate = null;
-    wasmHandles.clear();
-    wasmObjToId = new WeakMap<object, number>();
-    wasmNextId = 1;
-    wasmRefSentinels.clear();
-    wasmCbWrappers.clear();
-    lastNumFallback = null;
-  };
 
   const hostKindOf = (v: unknown): string => {
     if (typeof v === "function") return "function";
@@ -752,7 +743,6 @@ export function createWasm(): WasmRuntime {
     }
   };
   return {
-    resetWasmHostBridge,
     setDocumentGate(gate: unknown): void {
       documentGate = readDocumentGate(gate);
     },
