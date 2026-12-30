@@ -4,12 +4,14 @@
 
 //! Extended ES2025 `Array.prototype` methods, iterators, and change-by-copy APIs.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
 use super::format::{array_to_locale_string, array_to_string};
 use super::ops;
+use super::sparse::{append_dense_kind, dense_concat_info};
 use super::*;
 use crate::platform::math;
 
@@ -412,6 +414,9 @@ impl RootedList {
             RootedStorage::Local(_) => self.spill_to_heap(vm, value)?,
             RootedStorage::Heap { elements, .. } => elements,
         };
+        if matches!(vm.heap.elements.get(dst_id), Some(ElementsKind::Sparse(_))) {
+            return super::sparse::append_dense_to_sparse(vm, dst_id, src_id);
+        }
         let mut taken = take_heap_elements(vm, dst_id)?;
         let result = vm
             .heap
@@ -420,6 +425,79 @@ impl RootedList {
             .is_some_and(|kind| append_dense_kind(kind, &mut taken));
         put_heap_elements(vm, dst_id, taken)?;
         Ok(result)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extend_sparse(&mut self, vm: &mut Vm, item: Value, len: u64, next: &mut u64) -> R<bool> {
+        let Some((_, src_id)) = super::sparse::plain_sparse_elements(vm, item) else {
+            return Ok(false);
+        };
+        let final_len = (*next)
+            .checked_add(len)
+            .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
+        if final_len > u64::from(u32::MAX) {
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
+        }
+        let entry_count = match vm.heap.elements.get(src_id) {
+            Some(ElementsKind::Sparse(map)) => map.len() as u64,
+            _ => return Ok(false),
+        };
+        vm.charge_work(entry_count.saturating_mul(2 * ELEMENT_ACCESS_WORK))?;
+        let root_slot = self.root_slot;
+        let mut replacement = None;
+        match &mut self.storage {
+            RootedStorage::Local(values) => {
+                let map =
+                    super::sparse::sparse_from_values(final_len as u32, core::mem::take(values));
+                let array = crate::vm::new_array(vm, ElementsKind::Sparse(Box::new(map)));
+                vm.heap.roots.set(root_slot, array);
+                let elements = array
+                    .as_object()
+                    .and_then(|id| vm.heap.elements_of(id))
+                    .ok_or_else(|| err(ErrorKind::InternalError, "rooted list has no elements"))?;
+                replacement = Some((array, elements));
+            }
+            RootedStorage::Heap { elements, .. } => {
+                let dst = *elements;
+                let mut kind = vm.heap.elements.get_mut(dst).ok_or_else(|| {
+                    err(ErrorKind::InternalError, "rooted list lost its elements")
+                })?;
+                match &mut *kind {
+                    ElementsKind::PackedValues(data) => {
+                        let map = super::sparse::sparse_from_values(
+                            final_len as u32,
+                            core::mem::take(data),
+                        );
+                        *kind = ElementsKind::Sparse(Box::new(map));
+                    }
+                    ElementsKind::Sparse(_) => {}
+                    _ => {
+                        return Err(err(
+                            ErrorKind::InternalError,
+                            "rooted list changed its elements",
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((array, elements)) = replacement {
+            self.storage = RootedStorage::Heap { array, elements };
+        }
+        let dst_id = match self.storage {
+            RootedStorage::Heap { elements, .. } => elements,
+            RootedStorage::Local(_) => return Ok(false),
+        };
+        super::sparse::copy_sparse_into_sparse(
+            vm,
+            dst_id,
+            src_id,
+            *next as u32,
+            len,
+            final_len as u32,
+        )?;
+        *next = final_len;
+        Ok(true)
     }
 
     fn into_array(self, vm: &mut Vm) -> R<Value> {
@@ -440,14 +518,27 @@ fn push_heap_elements(vm: &mut Vm, elements: ElementsId, value: Value) -> R<()> 
             "rooted list lost its elements",
         ));
     };
-    let ElementsKind::PackedValues(data) = &mut *kind else {
-        return Err(err(
+    match &mut *kind {
+        ElementsKind::PackedValues(data) => {
+            data.push(value);
+            Ok(())
+        }
+        ElementsKind::Sparse(map) => {
+            let pos = map.length();
+            if pos == u32::MAX {
+                return Err(err(ErrorKind::RangeError, "Invalid array length"));
+            }
+            if !value.is_empty() {
+                map.insert(pos, value);
+            }
+            map.set_length(pos + 1);
+            Ok(())
+        }
+        _ => Err(err(
             ErrorKind::InternalError,
             "rooted list changed its elements",
-        ));
-    };
-    data.push(value);
-    Ok(())
+        )),
+    }
 }
 
 fn take_heap_elements(vm: &mut Vm, elements: ElementsId) -> R<Vec<Value>> {
@@ -751,26 +842,6 @@ fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     })
 }
 
-#[inline]
-pub(super) fn append_dense_kind(kind: &ElementsKind, out: &mut Vec<Value>) -> bool {
-    match kind {
-        ElementsKind::PackedValues(data) => out.extend_from_slice(data),
-        ElementsKind::PackedI32(data) => {
-            out.extend(data.iter().map(|&value| Value::from_i32(value)));
-        }
-        ElementsKind::PackedF64(data) => {
-            out.extend(data.iter().map(|&value| Value::from_f64(value)));
-        }
-        ElementsKind::InlineI32 { len, data } => {
-            let items = ElementsKind::inline_i32_slice(*len, data);
-            out.extend(items.iter().map(|&value| Value::from_i32(value)));
-        }
-        ElementsKind::InlineValue(value) if !value.is_empty() => out.push(*value),
-        _ => return false,
-    }
-    true
-}
-
 fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if let Some(result) = super::concat::slice_plain(vm, this, args) {
         return result;
@@ -864,54 +935,28 @@ fn concat_item_into(
         return Ok(());
     }
     if target.is_none() && values.extend_dense(vm, item, len)? {
+        vm.charge_work(len)?;
         *next = next
             .checked_add(len)
             .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
         return Ok(());
+    }
+    if super::sparse::is_sparse_array(&vm.heap, item) {
+        let done = match target {
+            None => values.extend_sparse(vm, item, len, next)?,
+            Some(result) => {
+                super::sparse::concat_sparse_species(vm, host, item, len, result, next)?
+            }
+        };
+        if done {
+            return Ok(());
+        }
     }
     for index in 0..len {
         let value = present_at(vm, host, item, index)?;
         concat_store(vm, host, target, values, next, value)?;
     }
     Ok(())
-}
-
-/// Identifies a hole-free dense array matching `len` and whether any element is GC-managed,
-/// so `RootedList` checks the source once and stays local for non-GC values.
-fn dense_concat_info(vm: &Vm, item: Value, len: u64) -> Option<(ElementsId, bool)> {
-    let id = item.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
-        return None;
-    }
-    let elements = header.elements?;
-    let kind = vm.heap.elements.get(elements)?;
-    if u64::from(kind.len()) != len {
-        return None;
-    }
-    let has_gc = match kind {
-        ElementsKind::PackedValues(data) => {
-            let mut gc = false;
-            for &val in data {
-                if val.is_empty() {
-                    return None;
-                }
-                gc |= val.is_gc_managed();
-            }
-            gc
-        }
-        ElementsKind::InlineValue(val) => {
-            if val.is_empty() {
-                return None;
-            }
-            val.is_gc_managed()
-        }
-        ElementsKind::Sparse(_) | ElementsKind::Empty => return None,
-        ElementsKind::PackedI32(_)
-        | ElementsKind::PackedF64(_)
-        | ElementsKind::InlineI32 { .. } => false,
-    };
-    Some((elements, has_gc))
 }
 
 fn array_concat(

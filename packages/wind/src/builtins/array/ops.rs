@@ -126,6 +126,10 @@ fn write_join_parts(
         .as_object()
         .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Array);
     let mut index = 0;
+    if dense.is_some() && len > 1 && separator.len() != 0 {
+        sparse::check_join_separator_bound(vm, out.len(), len, separator.len())?;
+    }
+    let mut try_sparse = dense.is_some() && sparse::is_sparse_array(&vm.heap, target);
     while index < len {
         if let Some(id) = dense {
             let (next, work) = join::push_dense_run(&vm.heap, id, index, len, separator, out);
@@ -136,6 +140,14 @@ fn write_join_parts(
             if next != index {
                 index = next;
                 continue;
+            }
+            if try_sparse {
+                let next = sparse::write_sparse_join(vm, host, target, index, len, separator, out)?;
+                if next != index {
+                    index = next;
+                    continue;
+                }
+                try_sparse = false;
             }
         }
         let written = out.len();

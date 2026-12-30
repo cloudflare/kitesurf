@@ -7,7 +7,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::array::is_array_value;
+use super::array::{is_array_value, sparse};
 use crate::collections::SeededHashSet;
 
 use super::json_codec::{
@@ -28,7 +28,8 @@ use crate::shape::PropertyFlags;
 use crate::string::ChunkCursor;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{
-    Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
+    ELEMENT_ACCESS_WORK, Vm, delete_property, get_element, get_own_property_desc, get_property,
+    ops, own_enumerable_keys,
 };
 
 #[path = "json_revive.rs"]
@@ -352,7 +353,142 @@ fn enter_stringify_guard(vm: &mut Vm) -> R<crate::vm::NativeCallGuard<'_>> {
     crate::vm::NativeCallGuard::enter_weighted(vm, 0)
         .ok_or_else(|| err(ErrorKind::RangeError, "Maximum call stack size exceeded"))
 }
-
+const COMPACT_NULL_CHUNK: &[u8] =
+    b",null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null";
+/// Bounds `count` JSON `"null"` hole slots against the string unit ceiling and VM fuel,
+/// returning `FuelExhausted` or `RangeError` before allocating unbounded output.
+pub(crate) fn check_json_sparse_holes_budget(
+    vm: &mut Vm,
+    count: u64,
+    first_is_zero: bool,
+    indented: bool,
+) -> R<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let min_units = u128::from(count)
+        .saturating_mul(if indented { 7 } else { 5 })
+        .saturating_sub(u128::from(first_is_zero));
+    let max_units = u64::from(vm.heap.strings.max_string_units());
+    if min_units > u128::from(max_units) {
+        vm.charge_work(max_units)?;
+        return Err(crate::string::invalid_string_length());
+    }
+    vm.charge_work(min_units as u64)
+}
+/// Validates and emits `count` JSON `"null"` array hole slots starting at `start_index`,
+/// charging fuel upfront and writing compact holes in chunks without per-hole lookups.
+#[cold]
+#[inline(never)]
+pub(crate) fn write_json_sparse_holes(
+    vm: &mut Vm,
+    out: &mut JsonBuf,
+    indent: &Indent<'_>,
+    depth: usize,
+    start_index: u64,
+    count: u64,
+) -> R<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let indented = !indent.is_empty();
+    let first_is_zero = start_index == 0;
+    check_json_sparse_holes_budget(vm, count, first_is_zero, indented)?;
+    out.check_js()?;
+    if !indented {
+        return write_compact_null_holes(out, first_is_zero, count);
+    }
+    for offset in 0..count {
+        indent.member_separator(out, first_is_zero && offset == 0, depth);
+        out.push_ascii(b"null");
+        out.check_js()?;
+        if offset & 63 == 63 {
+            vm.charge_work(64)?;
+        }
+    }
+    Ok(())
+}
+fn write_compact_null_holes(out: &mut JsonBuf, first_is_zero: bool, mut remaining: u64) -> R<()> {
+    if first_is_zero {
+        out.push_ascii(b"null");
+        remaining -= 1;
+    }
+    while remaining >= 16 {
+        out.push_ascii(COMPACT_NULL_CHUNK);
+        out.check_js()?;
+        remaining -= 16;
+    }
+    while remaining > 0 {
+        out.push_ascii(b",null");
+        remaining -= 1;
+    }
+    out.check_js()
+}
+fn push_replacer_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    item: Value,
+    iter_mark: usize,
+    seen: &mut SeededHashSet<Atom>,
+    list: &mut Vec<Value>,
+) -> R<()> {
+    vm.root_temp(item);
+    let key = if item.is_string() {
+        item
+    } else if item.is_number()
+        || (item.is_object()
+            && (super::number::boxed_string_id(vm, item).is_some()
+                || super::number::boxed_number_value(vm, item).is_some()))
+    {
+        Value::from_string(to_str(vm, host, item)?)
+    } else {
+        vm.heap.roots.truncate(iter_mark);
+        return Ok(());
+    };
+    let sid = key.as_string().expect("replacer key is a string");
+    let atom = crate::vm::ops::string_to_atom(vm, sid);
+    if !seen.insert(atom) {
+        vm.heap.roots.truncate(iter_mark);
+        return Ok(());
+    }
+    vm.heap.roots.truncate(iter_mark);
+    vm.root_temp(key);
+    list.push(key);
+    Ok(())
+}
+#[cold]
+#[inline(never)]
+fn build_sparse_property_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    replacer: Value,
+    start: u64,
+    length: u64,
+    seen: &mut SeededHashSet<Atom>,
+    list: &mut Vec<Value>,
+) -> R<u64> {
+    let Some((_, elements)) = sparse::plain_sparse_elements(vm, replacer) else {
+        return Ok(start);
+    };
+    let work = ELEMENT_ACCESS_WORK;
+    let Some(keys) = sparse::collect_sparse_keys(vm, elements, start, length, work)? else {
+        return Ok(start);
+    };
+    for key in keys {
+        let Some(item) = vm.heap.elements.get_elem(elements, key) else {
+            continue;
+        };
+        if item.is_empty() {
+            continue;
+        }
+        let iter_mark = vm.heap.roots.len();
+        push_replacer_item(vm, host, item, iter_mark, seen, list)?;
+        if item.is_object() {
+            return Ok(u64::from(key) + 1);
+        }
+    }
+    Ok(length)
+}
 #[optimize(size)]
 fn build_property_list(
     vm: &mut Vm,
@@ -365,35 +501,24 @@ fn build_property_list(
     let length = length_of(vm, host, replacer)?;
     let mut list: Vec<Value> = Vec::new();
     let mut seen: SeededHashSet<Atom> = SeededHashSet::default();
-    for index in 0..length {
-        let iter_mark = vm.heap.roots.len();
-        let item = get_element(vm, host, replacer, Value::from_number(index as f64))?;
-        vm.root_temp(item);
-        let key = if item.is_string() {
-            item
-        } else if item.is_number()
-            || (item.is_object()
-                && (super::number::boxed_string_id(vm, item).is_some()
-                    || super::number::boxed_number_value(vm, item).is_some()))
-        {
-            Value::from_string(to_str(vm, host, item)?)
-        } else {
-            vm.heap.roots.truncate(iter_mark);
-            continue;
-        };
-        let Some(sid) = key.as_string() else {
-            vm.heap.roots.truncate(iter_mark);
-            continue;
-        };
-        let atom = crate::vm::ops::string_to_atom(vm, sid);
-        if seen.contains(&atom) {
-            vm.heap.roots.truncate(iter_mark);
-            continue;
+    let mut index = 0u64;
+    let mut try_sparse = sparse::is_sparse_array(&vm.heap, replacer);
+    while index < length {
+        if try_sparse {
+            let next = build_sparse_property_list(
+                vm, host, replacer, index, length, &mut seen, &mut list,
+            )?;
+            if next != index {
+                index = next;
+                continue;
+            }
+            try_sparse = false;
         }
-        seen.insert(atom);
-        vm.heap.roots.truncate(iter_mark);
-        vm.root_temp(key);
-        list.push(key);
+        let iter_mark = vm.heap.roots.len();
+        vm.charge_work(ELEMENT_ACCESS_WORK)?;
+        let item = get_element(vm, host, replacer, Value::from_number(index as f64))?;
+        push_replacer_item(vm, host, item, iter_mark, &mut seen, &mut list)?;
+        index += 1;
     }
     Ok(Some(list))
 }
@@ -502,6 +627,55 @@ impl StringifyState<'_> {
         }
         Ok(())
     }
+    #[cold]
+    #[inline(never)]
+    fn write_sparse_array_run(
+        &mut self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        value: Value,
+        start: u64,
+        length: u64,
+        depth: usize,
+    ) -> R<u64> {
+        let Some((_, elements)) = sparse::plain_sparse_elements(vm, value) else {
+            return Ok(start);
+        };
+        let work = ELEMENT_ACCESS_WORK;
+        let Some(keys) = sparse::collect_sparse_keys(vm, elements, start, length, work)? else {
+            return Ok(start);
+        };
+        let roots = vm.heap.roots.len();
+        let mut cursor = start;
+        for key in keys {
+            let k = u64::from(key);
+            write_json_sparse_holes(vm, &mut self.out, &self.indent, depth, cursor, k - cursor)?;
+            vm.heap.roots.truncate(roots);
+            vm.charge_work(ELEMENT_ACCESS_WORK)?;
+            self.out.check_js()?;
+            self.indent.member_separator(&mut self.out, k == 0, depth);
+            let elem = vm.heap.elements.get_elem(elements, key);
+            let may_mutate = elem.is_some_and(|elem| elem.is_object() || elem.is_bigint());
+            let mut buf = [0u8; 20];
+            let key = sval(vm, format_u64(k, &mut buf));
+            vm.root_temp(key);
+            match resolve_property(vm, host, self, key, value, depth + 1)? {
+                Some(property) => self.write_resolved(property, vm, host, depth + 1)?,
+                None => self.out.push_ascii(b"null"),
+            }
+            self.out.check_js()?;
+            cursor = k + 1;
+            if may_mutate {
+                vm.heap.roots.truncate(roots);
+                return Ok(cursor);
+            }
+        }
+        let out = &mut self.out;
+        let indent = &self.indent;
+        write_json_sparse_holes(vm, out, indent, depth, cursor, length - cursor)?;
+        vm.heap.roots.truncate(roots);
+        Ok(length)
+    }
     #[optimize(size)]
     fn write_array(
         &mut self,
@@ -513,9 +687,20 @@ impl StringifyState<'_> {
         let length = length_of(vm, host, value)?;
         self.out.push_ascii_byte(b'[');
         let loop_roots = vm.heap.roots.len();
-        for index in 0..length {
+        let mut index = 0u64;
+        let mut try_sparse = self.replacer.is_none() && sparse::is_sparse_array(&vm.heap, value);
+        while index < length {
+            if try_sparse {
+                let next = self.write_sparse_array_run(vm, host, value, index, length, depth)?;
+                if next != index {
+                    index = next;
+                    continue;
+                }
+                try_sparse = false;
+            }
             vm.heap.roots.truncate(loop_roots);
-            vm.charge_work(1)?;
+            vm.charge_work(ELEMENT_ACCESS_WORK)?;
+            self.out.check_js()?;
             self.indent
                 .member_separator(&mut self.out, index == 0, depth);
             let mut buf = [0u8; 20];
@@ -525,6 +710,8 @@ impl StringifyState<'_> {
                 Some(property) => self.write_resolved(property, vm, host, depth + 1)?,
                 None => self.out.push_ascii(b"null"),
             }
+            self.out.check_js()?;
+            index += 1;
         }
         vm.heap.roots.truncate(loop_roots);
         if length > 0 {

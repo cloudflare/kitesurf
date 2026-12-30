@@ -13,6 +13,7 @@ mod generic;
 mod iter_slots;
 pub(crate) mod join;
 mod ops;
+pub(crate) mod sparse;
 use alloc::format;
 use alloc::boxed::Box;
 
@@ -30,6 +31,8 @@ mod host_tests;
 mod ops_tests;
 #[cfg(test)]
 mod sort_tests;
+#[cfg(test)]
+mod sparse_tests;
 
 use super::array_ops;
 use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
