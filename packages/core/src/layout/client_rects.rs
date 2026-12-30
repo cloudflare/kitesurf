@@ -138,11 +138,12 @@ impl DomHandle {
         end_id: u32,
         end_offset: u32,
     ) -> Option<Vec<f32>> {
-        self.read_rects(|dom, doc| {
-            let ends = dom
-                .resolve_node_id(start_id)
-                .zip(dom.resolve_node_id(end_id));
-            ends.map_or_else(Vec::new, |(start, end)| {
+        let start = self.resolve_node_id(start_id);
+        let end = self.resolve_node_id(end_id);
+        self.materialize_skipped_ancestors(start);
+        self.materialize_skipped_ancestors(end);
+        self.read_rects(|_, doc| {
+            start.zip(end).map_or_else(Vec::new, |(start, end)| {
                 let start = (start, start_offset as usize);
                 range_rects(doc, start, (end, end_offset as usize))
             })

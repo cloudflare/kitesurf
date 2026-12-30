@@ -408,7 +408,7 @@ fn emit_line_items(
         }
         reset_trailing_line_ws_levels(
             &s.collapsed_buf,
-            style.direction == Direction::Rtl,
+            plan.base_rtl,
             &s.line_ranges,
             &mut s.levels,
         );

@@ -458,9 +458,17 @@ impl<'a> LayoutView<'a> {
     /// Whether the piece holds lines that are shaped on demand rather than kept shaped.
     #[inline]
     pub fn is_evicted_inline(self, piece: Piece) -> bool {
-        self.fragment(piece).is_some_and(|fragment| {
-            matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
-        })
+        let Some(id) = self.fragment_id(piece) else {
+            return false;
+        };
+        let Some(fragment) = self.fragments.get(id) else {
+            return false;
+        };
+        match fragment.payload() {
+            FragmentPayload::EvictedInline { .. } => true,
+            FragmentPayload::LineRange { .. } => self.fragments.partial_lines(id).is_some(),
+            _ => false,
+        }
     }
 
     #[inline]

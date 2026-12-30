@@ -362,3 +362,71 @@ fn shaping_inside_a_scrolled_box_matches_a_page_without_eviction() {
     page.engine.scroll_mut().set(port, top);
     page.assert_matches_page_without_eviction(&body);
 }
+
+#[test]
+fn reading_the_middle_of_a_trimmed_giant_inline_lays_its_lines_out_again() {
+    let words = "aaaa ".repeat(4000);
+    let html = format!(
+        "<!doctype html><html><head><style>body{{margin:0}} #spacer{{height:5000px}} #p{{margin:0;width:200px;font:16px/16px monospace}}</style></head><body><div id=spacer></div><p id=p>{words}</p></body></html>"
+    );
+    let mut doc = Document::from_html(&html);
+    doc.resolve_styles();
+    let mut text = TextContext::new();
+    let mut engine = LayoutEngine::new();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    let p = doc
+        .query_selector(doc.root(), "#p")
+        .expect("selector")
+        .expect("p");
+    let id = *engine
+        .fragments()
+        .fragments_for_node(p)
+        .first()
+        .expect("p fragment");
+    engine.set_page_scroll(0.0, 5000.0);
+    assert!(
+        engine.ensure_visible_inline_shaped(&doc, &mut text) > 0,
+        "reshape"
+    );
+    assert!(matches!(
+        engine.fragments().get(id).expect("p").payload(),
+        FragmentPayload::LineRange { .. }
+    ));
+    assert!(
+        engine.fragments().partial_lines(id).is_some(),
+        "middle lines dropped"
+    );
+    let is_evicted = engine.with_view(&doc, |view| view.is_evicted_inline(view.piece(id)));
+    assert!(is_evicted, "partial text is shaped on demand");
+    assert!(
+        engine.ensure_inline_shaped(&doc, &mut text, id),
+        "a read reshapes it"
+    );
+    let t = doc.links(p).and_then(|l| l.first_child()).expect("text");
+    let rects = engine.text_rects(&doc, &text, t, 10000..10004);
+    assert!(!rects.is_empty(), "rects in the middle of the text");
+    assert!(
+        rects[0].width > 0.0 && rects[0].height > 0.0,
+        "{:?}",
+        rects[0]
+    );
+    // Negative control: short text has all its lines and needs no reshape.
+    let short = "<!doctype html><html><head><style>body{margin:0} #p{margin:0;width:200px;font:16px/16px monospace}</style></head><body><p id=p>short text</p></body></html>";
+    let mut doc = Document::from_html(short);
+    doc.resolve_styles();
+    let mut text = TextContext::new();
+    let mut engine = LayoutEngine::new();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    let p = doc
+        .query_selector(doc.root(), "#p")
+        .expect("selector")
+        .expect("p");
+    let id = *engine
+        .fragments()
+        .fragments_for_node(p)
+        .first()
+        .expect("p fragment");
+    assert!(!engine.with_view(&doc, |view| view.is_evicted_inline(view.piece(id))));
+    let t = doc.links(p).and_then(|l| l.first_child()).expect("text");
+    assert!(!engine.text_rects(&doc, &text, t, 0..5).is_empty());
+}

@@ -235,3 +235,39 @@ fn a_range_in_svg_text_has_the_rect_of_the_text() {
     assert!(text.len() == 1 && text[0][2] > 0.0, "{text:?}");
     assert_rects(&page.range((&[0, 0], 0), (&[0, 0], 3)), &text, "its text");
 }
+
+#[test]
+fn a_range_in_a_skipped_auto_box_has_the_same_rects_as_its_client_rects() {
+    let html = "<!DOCTYPE html><style>body { margin: 0; font: 20px/30px monospace }\
+        #spacer { height: 5000px }\
+        #box { content-visibility: auto; contain-intrinsic-size: auto 40px; width: 100px }\
+        #hidden { content-visibility: hidden; width: 100px }</style>\
+        <p id=before>before</p><div id=spacer></div><div id=box>hello</div>\
+        <div id=hidden>hello</div>";
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let box_id = query_selector_id(&dom, "#box");
+    let text = dom.child_ids(box_id)[0];
+    let range = dom.range_rects(text, 0, text, 5).expect("range rects");
+    assert_eq!(range.len(), 4, "one rect for the skipped text: {range:?}");
+    assert!(
+        range[2] > 0.0 && range[3] > 0.0 && range[1] >= 5000.0,
+        "{range:?}"
+    );
+    let before = dom.child_ids(query_selector_id(&dom, "#before"))[0];
+    let across = dom.range_rects(before, 0, text, 4).expect("range rects");
+    assert_eq!(
+        across.len(),
+        12,
+        "before, spacer and the skipped text: {across:?}"
+    );
+    assert!(across[10] > 0.0 && across[11] > 0.0, "{across:?}");
+    let hidden = dom.child_ids(query_selector_id(&dom, "#hidden"))[0];
+    let hidden_range = dom.range_rects(hidden, 0, hidden, 5).expect("range rects");
+    assert_eq!(hidden_range.len(), 4, "content-visibility:hidden control");
+    assert!(
+        hidden_range[2] > 0.0 && hidden_range[3] > 0.0,
+        "{hidden_range:?}"
+    );
+}
