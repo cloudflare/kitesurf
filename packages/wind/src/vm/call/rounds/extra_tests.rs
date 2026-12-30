@@ -2,13 +2,24 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 
+use crate::error::JsError;
 use crate::eval_fresh;
+use crate::host::HostHooks;
+use crate::value::Value;
+use crate::vm::{NativeFnPtr, Vm};
+use crate::{ElementsKind, Engine};
 
 fn check(source: &str, expected: &str) {
     let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
     assert_eq!(actual, expected, "{source}");
+}
+
+fn run(engine: &mut Engine, source: &str) -> String {
+    engine
+        .eval_script(source)
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
 #[test]
@@ -328,4 +339,220 @@ fn array_from_mutated_set_iterator_bypasses_shortcut() {
         "#,
         "99|100",
     );
+}
+
+#[test]
+fn array_from_typed_dense_results_handle_sizes_promotions_and_slow_paths() {
+    fn kind_of(engine: &mut Engine, source: &str) -> Option<ElementsKind> {
+        let list = engine.eval_value(source).expect(source).as_object();
+        let heap = &engine.realm().vm.heap;
+        list.and_then(|id| heap.elements_of(id))
+            .and_then(|elements| heap.elements.get(elements))
+            .cloned()
+    }
+
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        run(&mut engine, "Array.from({ length: 0 }, (_, i) => i).length"),
+        "0"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(kind_of(&mut engine, "Array.from({ length: 0 }, (_, i) => i)").is_none());
+    }
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(&mut engine, "Array.from({ length: 1 }, (_, i) => i + 7)"),
+            Some(ElementsKind::InlineI32 {
+                len: 1,
+                data: [7, 0, 0]
+            })
+        ));
+    }
+    assert_eq!(
+        run(&mut engine, "Array.from({ length: 1 }, () => 'x').join('')"),
+        "x"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(&mut engine, "Array.from({ length: 1 }, () => 'x')"),
+            Some(ElementsKind::InlineValue(_))
+        ));
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const r = Array.from({ length: 1 }, () => undefined); return (0 in r) + ':' + r[0]; })()"
+        ),
+        "true:undefined"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 1 }, () => undefined)"
+            ),
+            Some(ElementsKind::InlineValue(v)) if v == Value::UNDEFINED
+        ));
+    }
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(&mut engine, "Array.from({ length: 3 }, (_, i) => i)"),
+            Some(ElementsKind::InlineI32 {
+                len: 3,
+                data: [0, 1, 2]
+            })
+        ));
+    }
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(&mut engine, "Array.from({ length: 16 }, (_, k) => k)"),
+            Some(ElementsKind::PackedI32(data))
+                if data.len() == 16 && data[0] == 0 && data[15] == 15
+        ));
+    }
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 8 }, (_, i) => i + 0.5)"
+            ),
+            Some(ElementsKind::PackedF64(data))
+                if data.len() == 8 && data[0] == 0.5 && data[7] == 7.5
+        ));
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const r = Array.from({ length: 5 }, (_, i) => (i === 2 ? -0 : i)); return Object.is(r[2], -0) + ':' + r.join(','); })()"
+        ),
+        "true:0,1,0,3,4"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 5 }, (_, i) => (i === 2 ? -0 : i))"
+            ),
+            Some(ElementsKind::PackedF64(_))
+        ));
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 5 }, (_, i) => (i === 2 ? 'two' : i)).join(',')"
+        ),
+        "0,1,two,3,4"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 5 }, (_, i) => (i === 2 ? 'two' : i))"
+            ),
+            Some(ElementsKind::PackedValues(data)) if data.len() == 5
+        ));
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 5 }, (_, i) => (i === 3 ? { k: i } : i + 0.5)).map((v) => typeof v === 'object' ? v.k : v).join(',')"
+        ),
+        "0.5,1.5,2.5,3,4.5"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 5 }, (_, i) => (i === 3 ? { k: i } : i + 0.5))"
+            ),
+            Some(ElementsKind::PackedValues(data)) if data.len() == 5
+        ));
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const r = Array.from({ length: 6 }, () => undefined); return r.length + ':' + [0,1,2,3,4,5].map((i) => i in r ? 1 : 0).join(''); })()"
+        ),
+        "6:111111"
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 6 }, (v, k, extra) => k + (extra === undefined ? 10 : 0)).join(',')"
+        ),
+        "10,11,12,13,14,15"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 6 }, (v, k, extra) => k + (extra === undefined ? 10 : 0))"
+            ),
+            Some(ElementsKind::PackedI32(data)) if data == [10, 11, 12, 13, 14, 15]
+        ));
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 5 }, (v, k, extra) => (k === 3 ? String(extra) : k)).join(',')"
+        ),
+        "0,1,2,undefined,4"
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const o = { length: 6 }; return Array.from(o, (v, k) => { if (k === 1) o[3] = 99; return v === undefined ? k : v; }).join(','); })()"
+        ),
+        "0,1,2,99,4,5"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "(() => { const o = { length: 6 }; return Array.from(o, (v, k) => { if (k === 1) o[3] = 99; return v === undefined ? k : v; }); })()"
+            ),
+            Some(ElementsKind::PackedI32(data)) if data == [0, 1, 2, 99, 4, 5]
+        ));
+    }
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn array_from_typed_results_survive_mid_loop_gc_with_exact_accounting() {
+    fn full(
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        vm.collect_garbage(host);
+        Ok(Value::UNDEFINED)
+    }
+    fn engine_with(functions: &[(&str, NativeFnPtr)]) -> Engine {
+        let mut engine = Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        for &(name, function) in functions {
+            let atom = vm.intern(name);
+            let value = vm.register_native(atom, function);
+            vm.declare_global(atom, value, true);
+        }
+        engine
+    }
+
+    let mut engine = engine_with(&[("full", full)]);
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 16 }, (_, i) => { if (i === 2 || i === 6 || i === 10) full(); return i < 5 ? i : { v: 'o' + i }; }).map((e) => typeof e === 'object' ? e.v : e).join(',')"
+        ),
+        "0,1,2,3,4,o5,o6,o7,o8,o9,o10,o11,o12,o13,o14,o15"
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 16 }, (_, i) => { if (i % 3 === 1) full(); return { v: 'p' + i }; }).map((o) => o.v).join(',')"
+        ),
+        "p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15"
+    );
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
 }

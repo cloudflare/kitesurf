@@ -707,21 +707,6 @@ impl ElementsArena {
         self.slots.get_raw_mut(raw)
     }
 
-    /// As `get_mut_same_bytes`, for a change that stores nothing but `value` at `index`. It can
-    /// also fill a hole, which `overwrite` leaves to its caller.
-    #[inline(always)]
-    pub(crate) fn get_mut_storing_at(
-        &mut self,
-        id: ElementsId,
-        index: u32,
-        value: Value,
-    ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
-        self.assert_mutable(id);
-        self.bump_layout_epoch();
-        self.slots
-            .get_raw_mut_storing_at(id.raw(), index as usize, value)
-    }
-
     /// As `get_mut_same_bytes`, for a change that only takes the last element away.
     #[inline(always)]
     pub(crate) fn get_mut_to_pop(

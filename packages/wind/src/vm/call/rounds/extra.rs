@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::atom::Atom;
-use crate::builtins::array_with_len;
+use crate::builtins::charge_dense_growth;
 use crate::builtins::collections::keyed;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
@@ -18,8 +18,9 @@ use crate::vm::{CallOutcome, Vm, plain_object};
 
 use super::super::fail_call;
 use super::{
-    ELEMENT, METHOD, POSITION, RESULT, SOURCE, STATE, Method, charge_round, complete,
-    finish_step_test, next, pack_state, state, write_argc_of, write_args,
+    ELEMENT, END, METHOD, POSITION, SOURCE, STATE, Method, charge_round, complete,
+    enter_fast_round, finish_array_from_store, finish_step_test, next, pack_params_epoch,
+    pack_state, state, write_argc_of, write_args, write_indexed_args,
 };
 
 const ARRAY_FROM_EPOCH_MASK: u64 = (1u64 << 47) - 1;
@@ -159,7 +160,7 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some(window) = (reg_base as usize).checked_sub(STATE) else {
         return false;
     };
-    let Some((rounds, next_fuel)) = super::fast_round_fuel(vm) else {
+    let Some(rounds) = enter_fast_round(vm) else {
         return false;
     };
     let Some(tail) = vm.regs.get_mut(window..) else {
@@ -177,6 +178,13 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         return false;
     }
     if packed & super::FLAG_ENTRIES != 0 {
+        let next_fuel = if vm.fuel == u64::MAX {
+            None
+        } else if vm.fuel <= 1 {
+            return false;
+        } else {
+            Some(vm.fuel - 1)
+        };
         let payload = st[ELEMENT].to_bits() as u32;
         let cursor = st[POSITION].to_bits();
         let (val, key, next_cursor) = if packed & super::FLAG_MAP_ENTRY != 0 {
@@ -226,25 +234,14 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     }
     vm.tier_up.rounds = rounds;
     st[METHOD] = Value::from_bits(packed + 1);
-    let result = st[RESULT];
-    write_args(
-        args,
-        write_argc,
-        elem,
-        Value::from_i32(next_pos as i32),
-        source,
-    );
+    let result_elems = (st[END].to_bits() >> 16) as u32;
+    write_indexed_args(st, args, write_argc, elem, next_pos);
     finish_step_test(vm, window, write_argc);
     let index = next_pos - 1;
-    let elements = result.as_object().and_then(|id| vm.heap.elements_of(id));
-    if let Some(elements) = elements
-        && let Some(mut kind) = vm.heap.elements.get_mut_storing_at(elements, index, value)
-        && let ElementsKind::PackedValues(values) = &mut *kind
-        && let Some(slot) = values.get_mut(index as usize)
-    {
-        *slot = value;
+    if vm.heap.elements.push_round_i32(result_elems, index, value) {
+        return true;
     }
-    true
+    finish_array_from_store(vm, reg_base, value)
 }
 
 #[inline(always)]
@@ -403,15 +400,14 @@ pub(super) fn start_array_from(
     }
     let length = len_i32 as u32;
     if length == 0 {
-        return array_with_len(vm, 0)
-            .map_or(Value::EMPTY, |value| value)
-            .to_bits();
+        return crate::vm::new_array(vm, ElementsKind::Empty).to_bits();
     }
     let saved_shape = header.shape.0;
     let has_proto = u64::from(header.proto.is_some());
-    let Ok(result) = array_with_len(vm, length) else {
+    if length > 1024 && charge_dense_growth(vm, u64::from(length)).is_err() {
         return Value::EMPTY.to_bits();
-    };
+    }
+    let result = crate::vm::new_array(vm, ElementsKind::Empty);
     let saved_pos =
         (vm.heap.shapes.global_proto_epoch() & ARRAY_FROM_EPOCH_MASK) | (has_proto << 47);
     let params = entry.parameters();
@@ -431,7 +427,7 @@ pub(super) fn start_array_from(
         callback,
         this,
         Value::from_bits(saved_pos),
-        Value::from_i32(params.min(usize::from(u16::MAX)) as i32),
+        pack_params_epoch(params, 0),
         result,
         Value::from_bits(u64::from(saved_shape)),
     ];
