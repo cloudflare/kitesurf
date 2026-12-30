@@ -159,6 +159,7 @@ impl Document {
     /// Restyle the elements that `rules` match. The stylist reads its sheets again here and not
     /// before the next style resolution, so that later changes are judged by the new rules.
     pub(crate) fn restyle_flipped(&mut self, rules: &FlippedRules) {
+        self.note_sand_sheets_changed();
         let guard = self.shared_lock.read();
         self.stylist.flush(&StylesheetGuards::same(&guard));
         drop(guard);

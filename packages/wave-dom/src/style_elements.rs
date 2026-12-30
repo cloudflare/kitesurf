@@ -8,7 +8,7 @@ use crate::sheets::sheet_has_page_wide_rules;
 use crate::{
     AllowImportRules, Arc, AuthorSheetEntry, Damage, Document, DocumentStyleSheet,
     InlineStyleCache, KnownRules, NodeId, NodeKind, Origin, PreparsedStylesheet, Rc, RefCell,
-    ServoArc, Stylesheet, TextSpan, Url,
+    ServoArc, ShadowSheetEntry, Stylesheet, TextSpan, Url,
 };
 use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
@@ -69,6 +69,7 @@ impl Document {
             return;
         }
         self.bump_style_text_epoch();
+        self.note_sand_sheets_changed();
         if !self.style_element_applies(node) {
             self.remove_stylesheet_for_node(node);
             return;
@@ -168,6 +169,8 @@ impl Document {
         self.remove_parsed_stylesheet(node);
         let entry = AuthorSheetEntry {
             sheet,
+            css: Arc::from(""),
+            base_url: None,
             owner: Some(node),
             media,
             disabled,
@@ -313,9 +316,11 @@ impl Document {
             drop(source);
             self.apply_rule_change(change);
             self.trim_style_text(node);
+            self.note_sand_sheets_changed();
             return;
         }
         let linked_rules::SheetSource { css, media, base } = source;
+        let original_css: Arc<str> = Arc::from(&*css);
         // An edit leaves a linked sheet what it was: disabled or not, and in the document's list
         // even if the link is in a shadow tree.
         let linked = self.linked_sheet(node);
@@ -372,6 +377,10 @@ impl Document {
             };
             hashed_rules.or_else(|| KnownRules::hashed(sheet_text, &sheet))
         };
+        let css_text: Arc<str> = match &buffered {
+            Some((source, range)) => Arc::from(&source[range.clone()]),
+            None => original_css,
+        };
         drop(css);
         // The sheet reads these spans later, so an edit of the text must not change them.
         if let Some(KnownRules::Written(spans)) = &rule_texts {
@@ -390,6 +399,8 @@ impl Document {
             let page_wide = old_page_wide || sheet_has_page_wide_rules(&sheet);
             let entry = AuthorSheetEntry {
                 sheet: sheet.clone(),
+                css: css_text.clone(),
+                base_url: base.clone(),
                 owner: Some(node),
                 media: None,
                 disabled: is_disabled,
@@ -400,7 +411,14 @@ impl Document {
             };
             let is_local =
                 !is_disabled && !replaced && media.is_none() && self.is_local_sheet(&entry);
-            if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
+            if self.insert_shadow_sheet_for_style(
+                shadow,
+                node,
+                sheet,
+                features,
+                css_text,
+                media.as_deref(),
+            ) {
                 self.set_element_has_stylesheet(node, true);
             }
             self.restyle_for_sheet(is_local, page_wide);
@@ -410,6 +428,8 @@ impl Document {
         let page_wide = sheet_has_page_wide_rules(&sheet);
         let entry = AuthorSheetEntry {
             sheet,
+            css: css_text,
+            base_url: base.clone(),
             owner: Some(node),
             media,
             disabled: is_disabled,
@@ -503,6 +523,8 @@ impl Document {
         node: NodeId,
         arc: ServoArc<Stylesheet>,
         features: SelectorFeatures,
+        css: Arc<str>,
+        media: Option<&str>,
     ) -> bool {
         let Some(payload) = self.shadow_payload_idx(shadow) else {
             return false;
@@ -539,6 +561,16 @@ impl Document {
         data.sheet_owners.insert(insert_at, (Some(node), sheet));
         data.author_styles_dirty = true;
         drop(guard);
+        let list = self.shadow_sheet_entries.entry(shadow).or_default();
+        let at = insert_at.min(list.len());
+        list.insert(
+            at,
+            ShadowSheetEntry {
+                css,
+                media: media.map(str::to_owned),
+            },
+        );
+        self.note_sand_sheets_changed();
         self.note_shadow_features(shadow, Some(node), features);
         true
     }

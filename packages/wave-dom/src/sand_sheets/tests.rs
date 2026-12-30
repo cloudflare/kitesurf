@@ -15,6 +15,7 @@ fn spec(css: &str) -> SheetSpec<'_> {
         tree: SheetTree::Document,
         media: None,
         disabled: false,
+        base: None,
     }
 }
 

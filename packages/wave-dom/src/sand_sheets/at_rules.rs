@@ -156,6 +156,7 @@ impl SandSheets {
             tree: SheetTree::Document,
             media,
             disabled,
+            base: None,
         };
         self.insert_sheet(at, spec, env)
     }

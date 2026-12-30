@@ -985,6 +985,7 @@ impl RuleIndex {
         Some(slot)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_sheet(
         &mut self,
         position: usize,
@@ -993,11 +994,20 @@ impl RuleIndex {
         owner: Option<NodeId>,
         media: &dyn MediaEnv,
         limits: &StyleLimits,
+        quirks: bool,
+        resolve_url: Option<UrlResolver<'_>>,
     ) -> Option<u16> {
         let slot = self.new_sheet(origin, owner)?;
         let pos = position.min(self.sheet_order.len());
         self.sheet_order.insert(pos, slot);
-        self.parse_into(slot, css, media, limits, None, Context::default());
+        self.parse_into(
+            slot,
+            css,
+            media,
+            limits,
+            None,
+            Context::new(quirks, resolve_url, None),
+        );
         Some(slot)
     }
 

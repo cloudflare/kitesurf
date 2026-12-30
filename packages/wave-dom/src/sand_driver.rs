@@ -14,7 +14,7 @@ use markup5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sand::animation_set::AnimationSet;
 use sand::cascade::changes::{Reach, Restyled};
-use sand::cascade::{resolve_env, DocumentStyles};
+use sand::cascade::{resolve_env, DocumentStyles, ProbedPseudo};
 use sand::computed::{StyleId, StylePool};
 use sand::dom::{DefaultFontMetrics, ElementState as SandState, NodeId as SandNodeId};
 use sand::limits::StyleLimits;
@@ -23,10 +23,10 @@ use sand::selectors::invalidation::{Change as SandChange, DirtyMark};
 use sand::selectors::{matches_selector_list, MatchContext, PseudoElement as SandPseudo, SelectorList};
 
 use crate::linked_rules::SheetSource;
-use crate::sand_dom::{collect_author_sheets, SandDom};
+use crate::sand_dom::SandDom;
 use crate::sand_sheets::rule_change::AppliedRuleChange;
 use crate::sand_sheets::{SandSheets, SheetKey, SheetSpec, SheetTree};
-use crate::{Document, NodeId as WaveNodeId, Viewport};
+use crate::{Document, NodeId as WaveNodeId, NodeKind, Viewport};
 
 /// Styles of one document, driven by incremental DOM marks.
 pub struct SandStyles {
@@ -35,46 +35,97 @@ pub struct SandStyles {
     marks: Vec<(SandNodeId, Reach)>,
     released: Vec<(SandNodeId, usize)>,
     unstyled: FxHashSet<SandNodeId>,
-    hidden: FxHashSet<SandNodeId>,
     last_report: Vec<Restyled>,
     animations: AnimationSet,
     last_viewport: Option<Viewport>,
     full: bool,
     styled_once: bool,
+    sheets_dirty: bool,
+    last_quirks: bool,
 }
 
 impl SandStyles {
-    /// Builds the driver and its sheets from the document's current style elements.
-    pub fn new(doc: &Document) -> Self {
-        let dom = SandDom::new(doc);
-        let mut sheets = SandSheets::new();
-        for owned in collect_author_sheets(doc) {
-            let tree = owned
-                .owner
-                .and_then(|shadow| doc.shadow_root_data(shadow).map(|data| data.host))
-                .map_or(SheetTree::Document, SheetTree::Shadow);
-            let spec = SheetSpec {
-                css: Arc::from(owned.css.as_str()),
-                owner: owned.owner,
-                tree,
-                media: owned.media.as_deref(),
-                disabled: false,
-            };
-            sheets.add_sheet(spec, &dom);
-        }
+    /// A driver with no sheets yet; the first resolve reads the document's sheets.
+    pub fn empty() -> Self {
         Self {
-            sheets,
             styles: DocumentStyles::default(),
+            sheets: SandSheets::new(),
             marks: Vec::new(),
             released: Vec::new(),
             unstyled: FxHashSet::default(),
-            hidden: FxHashSet::default(),
             last_report: Vec::new(),
             animations: AnimationSet::default(),
-            last_viewport: Some(doc.viewport()),
+            last_viewport: None,
             full: false,
             styled_once: false,
+            sheets_dirty: true,
+            last_quirks: false,
         }
+    }
+
+    /// Builds the driver and its sheets from the document's current style elements.
+    pub fn new(doc: &Document) -> Self {
+        Self {
+            sheets: Self::build_sheets(doc),
+            last_viewport: Some(doc.viewport()),
+            sheets_dirty: false,
+            last_quirks: doc.is_quirks_mode(),
+            ..Self::empty()
+        }
+    }
+
+    /// The driver's view of the pool and stored styles.
+    pub fn document_styles(&self) -> &DocumentStyles {
+        &self.styles
+    }
+
+    fn build_sheets(doc: &Document) -> SandSheets {
+        let dom = SandDom::new(doc);
+        let mut sheets = SandSheets::new();
+        sheets.set_quirks(doc.is_quirks_mode());
+        sheets.add_ua_sheet(Arc::from(crate::ua_css::HTML_UA_CSS), &dom);
+        if doc.is_quirks_mode() {
+            sheets.add_ua_sheet(Arc::from(crate::ua_css::QUIRKS_UA_CSS), &dom);
+        }
+        for entry in &doc.author_stylesheets {
+            let spec = SheetSpec {
+                css: entry.css.clone(),
+                owner: entry.owner,
+                tree: SheetTree::Document,
+                media: entry.media.as_deref(),
+                disabled: entry.disabled,
+                base: entry.base_url.as_ref(),
+            };
+            sheets.add_sheet(spec, &dom);
+        }
+        for (node, links) in doc.iter_nodes() {
+            if links.kind != NodeKind::ShadowRoot {
+                continue;
+            }
+            let Some(data) = doc.shadow_root_data(node) else {
+                continue;
+            };
+            let Some(texts) = doc.shadow_sheet_entries.get(&node) else {
+                continue;
+            };
+            for ((owner, sheet), text) in data.sheet_owners.iter().zip(texts) {
+                let spec = SheetSpec {
+                    css: text.css.clone(),
+                    owner: (*owner).or(Some(node)),
+                    tree: SheetTree::Shadow(data.host),
+                    media: text.media.as_deref(),
+                    disabled: sheet.0.disabled(),
+                    base: None,
+                };
+                sheets.add_sheet(spec, &dom);
+            }
+        }
+        sheets
+    }
+
+    /// Notes that the document's author sheets changed, to be read on the next resolve.
+    pub fn note_sheets_changed(&mut self) {
+        self.sheets_dirty = true;
     }
 
     /// Marks one element alone or its whole subtree for the next resolve.
@@ -260,7 +311,16 @@ impl SandStyles {
     pub fn resolve(&mut self, doc: &Document, now: f64) {
         let dom = SandDom::new(doc);
         let viewport = doc.viewport();
-        let resized = self.last_viewport != Some(viewport);
+        let quirks = doc.is_quirks_mode();
+        let rebuilt = self.sheets_dirty || quirks != self.last_quirks;
+        if rebuilt {
+            self.sheets = Self::build_sheets(doc);
+            self.sheets_dirty = false;
+            self.last_quirks = quirks;
+            self.last_viewport = Some(viewport);
+            self.full = true;
+        }
+        let resized = !rebuilt && self.last_viewport != Some(viewport);
         if resized {
             self.sheets.viewport_changed(&dom);
             self.last_viewport = Some(viewport);
@@ -307,7 +367,6 @@ impl SandStyles {
         for id in reused {
             self.unstyled.remove(&id);
         }
-        self.hidden = hidden_elements(doc, &self.styles);
     }
 
     fn update_animations(&mut self, doc: &Document, now: f64, prev_len: usize) {
@@ -316,7 +375,7 @@ impl SandStyles {
         let sheets = &self.sheets;
         let animations = &mut self.animations;
         let unstyled = &self.unstyled;
-        let hidden = &self.hidden;
+        let report = &self.last_report;
         let update_css = |animations: &mut AnimationSet,
                           key: (SandNodeId, Option<SandPseudo>),
                           values: &sand::computed::ExtStyle| {
@@ -342,7 +401,11 @@ impl SandStyles {
             if !styled_before {
                 continue;
             }
-            if hidden.contains(&entry.node) || crate::sand_damage::display_is_none(pool, entry.old)
+            if crate::sand_damage::display_is_none(pool, entry.old) {
+                continue;
+            }
+            if has_transition(pool, entry.new)
+                && !was_rendered_before(doc, pool, styles, report, entry.node)
             {
                 continue;
             }
@@ -404,8 +467,26 @@ impl SandStyles {
         node: WaveNodeId,
         pseudo: SandPseudo,
     ) -> Option<StyleId> {
+        self.probe_pseudo_style(doc, node, pseudo)
+            .map(|probed| probed.style)
+    }
+
+    /// The pseudo style of `node`, reading eager ones and probing the rest on request.
+    pub fn probe_pseudo_style(
+        &mut self,
+        doc: &Document,
+        node: WaveNodeId,
+        pseudo: SandPseudo,
+    ) -> Option<ProbedPseudo> {
         if pseudo.is_eager() {
-            return self.styles.pseudo_style_for(node.index() as usize, pseudo);
+            let style = self
+                .styles
+                .pseudo_style_for(node.index() as usize, pseudo)?;
+            return Some(ProbedPseudo {
+                style,
+                sets_background: false,
+                sets_color: false,
+            });
         }
         let dom = SandDom::new(doc);
         let env = resolve_env(&dom, &DefaultFontMetrics);
@@ -413,7 +494,11 @@ impl SandStyles {
         let index = self.sheets.index();
         self.styles
             .probe_pseudo(&dom, index, SandNodeId(node.index()), pseudo, env, &limits)
-            .map(|probed| probed.style)
+    }
+
+    /// Whether any sheet in the index has a rule for `pseudo`.
+    pub fn has_pseudo_rules(&self, pseudo: SandPseudo) -> bool {
+        self.sheets.index().may_have_pseudo_rules(pseudo)
     }
 
     pub fn release_node(&mut self, node: WaveNodeId) {
@@ -469,6 +554,7 @@ fn sheet_spec<'a>(doc: &'a Document, node: WaveNodeId, css: Arc<str>) -> SheetSp
         tree,
         media: media_attr(doc, node),
         disabled: false,
+        base: None,
     };
     spec
 }
@@ -493,28 +579,43 @@ fn note(_counter: usize) {
     COUNTERS.with(|counts| counts[_counter].set(counts[_counter].get() + 1));
 }
 
-fn hidden_elements(doc: &Document, styles: &DocumentStyles) -> FxHashSet<SandNodeId> {
-    let mut hidden = FxHashSet::default();
-    let mut stack = vec![(doc.root(), false)];
-    while let Some((parent, parent_hidden)) = stack.pop() {
-        for node in doc.children(parent) {
-            let mut child_hidden = parent_hidden;
-            if doc.element(node).is_some() {
-                let style = styles.style_for(node.index() as usize);
-                if crate::sand_damage::display_is_none(&styles.pool, style) {
-                    child_hidden = true;
-                }
-                if child_hidden {
-                    hidden.insert(SandNodeId(node.index()));
-                }
+fn has_transition(pool: &StylePool, style: StyleId) -> bool {
+    let ext = pool.ext_style(pool.get(style).ext);
+    ext.0
+        .iter()
+        .any(|(id, _)| property_meta(*id).name().starts_with("transition"))
+}
+
+/// Whether `node` had rendered ancestors before this resolve, reading their old styles.
+fn was_rendered_before(
+    doc: &Document,
+    pool: &StylePool,
+    styles: &DocumentStyles,
+    report: &[Restyled],
+    node: SandNodeId,
+) -> bool {
+    let Some(generation) = doc.node_slot_generation(node.0) else {
+        return true;
+    };
+    let Some(mut current) = WaveNodeId::from_parts(node.0, generation) else {
+        return true;
+    };
+    while let Some(parent) = crate::flat_tree::flat_parent(doc, current) {
+        if doc.element(parent).is_some() {
+            let old = report
+                .iter()
+                .find(|entry| entry.pseudo.is_none() && entry.node == SandNodeId(parent.index()))
+                .map_or_else(
+                    || styles.style_for(parent.index() as usize),
+                    |entry| entry.old,
+                );
+            if crate::sand_damage::display_is_none(pool, old) {
+                return false;
             }
-            if let Some(shadow) = doc.attached_shadow_root_id(node) {
-                stack.push((shadow, child_hidden));
-            }
-            stack.push((node, child_hidden));
         }
+        current = parent;
     }
-    hidden
+    true
 }
 
 mod special_styles;

@@ -29,6 +29,7 @@ fn sheets_of(doc: &Document) -> (SandSheets, Vec<SheetKey>) {
             tree,
             media: None,
             disabled: false,
+            base: None,
         };
         keys.push(sheets.add_sheet(spec, &media));
     }
@@ -97,6 +98,7 @@ fn counter_style_lookup_matches_stylo_across_trees() {
         tree: SheetTree::Shadow(sh),
         media: None,
         disabled: false,
+        base: None,
     };
     sheets.add_sheet(spec, &DefaultMediaEnv::default());
     sheets.publish();

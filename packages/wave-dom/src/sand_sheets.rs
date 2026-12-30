@@ -8,13 +8,14 @@
 
 use std::sync::Arc;
 
-use sand::cascade::rule_index::{Origin, RuleIndex};
+use sand::cascade::rule_index::{Origin, RuleIndex, UrlResolver};
 use sand::conditional::eval_media_query_list;
 use sand::dom::MediaEnv;
 use sand::limits::StyleLimits;
 use sand::NodeId as SandNodeId;
 
 use crate::NodeId;
+use crate::Url;
 
 /// Gap between order keys, so a sheet inserted between two others needs no renumber.
 const ORDER_STEP: u64 = 1 << 32;
@@ -37,6 +38,7 @@ pub struct SheetSpec<'a> {
     pub tree: SheetTree,
     pub media: Option<&'a str>,
     pub disabled: bool,
+    pub base: Option<&'a Url>,
 }
 
 struct SheetEntry {
@@ -47,6 +49,7 @@ struct SheetEntry {
     media: Option<String>,
     disabled: bool,
     css: Arc<str>,
+    base: Option<Url>,
     slot: Option<u16>,
     kept_rules: usize,
 }
@@ -58,6 +61,8 @@ pub struct SandSheets {
     next_key: u32,
     next_order: u64,
     limits: StyleLimits,
+    quirks: bool,
+    ua_sheets: usize,
     dirty: bool,
     full_restyle: bool,
 }
@@ -67,8 +72,34 @@ impl SandSheets {
         Self::default()
     }
 
+    /// Set whether author sheets are parsed in quirks mode.
+    pub fn set_quirks(&mut self, quirks: bool) {
+        self.quirks = quirks;
+    }
+
     pub fn index(&self) -> &RuleIndex {
         &self.index
+    }
+
+    /// Insert a UA sheet in front of the author sheets; it holds no author entry.
+    pub fn add_ua_sheet(&mut self, css: Arc<str>, env: &dyn MediaEnv) -> bool {
+        let position = self.ua_sheets;
+        let slot = self.index.insert_sheet(
+            position,
+            &css,
+            Origin::UserAgent,
+            None,
+            env,
+            &self.limits,
+            false,
+            None,
+        );
+        if slot.is_none() {
+            return false;
+        }
+        self.ua_sheets += 1;
+        self.note_change();
+        true
     }
 
     pub fn add_sheet(&mut self, spec: SheetSpec<'_>, env: &dyn MediaEnv) -> SheetKey {
@@ -88,6 +119,7 @@ impl SandSheets {
             media: spec.media.map(str::to_owned),
             disabled: spec.disabled,
             css: spec.css,
+            base: spec.base.cloned(),
             slot: None,
             kept_rules: 0,
         });
@@ -170,6 +202,7 @@ impl SandSheets {
             tree,
             media: None,
             disabled: false,
+            base: None,
         };
         Some(self.insert_sheet(at, spec, env))
     }
@@ -270,17 +303,32 @@ impl SandSheets {
             return false;
         }
         let entry = &self.entries[idx];
-        let (order, css) = (entry.order, entry.css.clone());
+        let (order, css, base) = (entry.order, entry.css.clone(), entry.base.clone());
         let owner = entry.owner.map(|node| SandNodeId(node.index()));
-        let position = self
-            .entries
-            .iter()
-            .filter(|other| other.slot.is_some() && other.order < order)
-            .count();
+        let position = self.ua_sheets
+            + self
+                .entries
+                .iter()
+                .filter(|other| other.slot.is_some() && other.order < order)
+                .count();
         let before = self.index.rules.len();
-        let slot =
-            self.index
-                .insert_sheet(position, &css, Origin::Author, owner, env, &self.limits);
+        let resolve = |url: &str| base.as_ref()?.join(url).ok().map(String::from);
+        let resolve_url: Option<UrlResolver<'_>> = if base.is_some() {
+            let resolver: UrlResolver<'_> = &resolve;
+            Some(resolver)
+        } else {
+            None
+        };
+        let slot = self.index.insert_sheet(
+            position,
+            &css,
+            Origin::Author,
+            owner,
+            env,
+            &self.limits,
+            self.quirks,
+            resolve_url,
+        );
         let added = self.index.rules.len() - before;
         let entry = &mut self.entries[idx];
         entry.slot = slot;

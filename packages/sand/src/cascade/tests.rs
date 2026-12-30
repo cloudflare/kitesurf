@@ -5930,7 +5930,16 @@ fn incremental_sheet_edits_match_fresh_builds() {
                 .filter(|&prev| perm.iter().position(|&x| x == prev).unwrap_or(0) < target)
                 .count();
             assert!(index
-                .insert_sheet(pos, css, Origin::Author, None, &media, &config.limits)
+                .insert_sheet(
+                    pos,
+                    css,
+                    Origin::Author,
+                    None,
+                    &media,
+                    &config.limits,
+                    false,
+                    None
+                )
                 .is_some());
         }
         index.publish();

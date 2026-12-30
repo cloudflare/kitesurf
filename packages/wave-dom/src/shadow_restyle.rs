@@ -49,6 +49,7 @@ impl Document {
         if dirty.is_empty() {
             return;
         }
+        self.note_sand_sheets_changed();
         let device = make_stylo_device(
             self.viewport,
             self.quirks_mode,

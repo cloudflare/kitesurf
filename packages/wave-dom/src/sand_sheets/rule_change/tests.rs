@@ -19,6 +19,7 @@ fn spec(css: &str, owner: Option<NodeId>) -> SheetSpec<'_> {
         tree: SheetTree::Document,
         media: None,
         disabled: false,
+        base: None,
     }
 }
 

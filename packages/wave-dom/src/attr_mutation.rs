@@ -224,6 +224,13 @@ impl Document {
             AttrOp::Set(value) => Some(value),
             AttrOp::Remove { .. } => None,
         };
+        let old_named_attr = if ns == NamespaceId::None
+            && (local == &local_name!("class") || local == &local_name!("id"))
+        {
+            self.attr(node, local).map(str::to_owned)
+        } else {
+            None
+        };
         let exact_custom = match op {
             AttrOp::Set(_) => ns == NamespaceId::Custom,
             AttrOp::Remove { exact_custom } => exact_custom,
@@ -357,6 +364,20 @@ impl Document {
             self.follow_attributes(node);
         }
         self.refresh_element_state(node);
+        if ns == NamespaceId::None && local == &local_name!("class") {
+            let before = old_named_attr.as_deref();
+            self.styles
+                .borrow_mut()
+                .note_class_change(self, node, before, new_value);
+        } else if ns == NamespaceId::None && local == &local_name!("id") {
+            let before = old_named_attr.as_deref();
+            self.styles
+                .borrow_mut()
+                .note_id_change(self, node, before, new_value);
+        } else {
+            let name: &str = &**local;
+            self.styles.borrow_mut().note_attr_change(self, node, name);
+        }
         self.mark_attr_dirty(
             node,
             is_in_doc,

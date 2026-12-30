@@ -219,6 +219,7 @@ fn shadow_slots_and_pseudo_match() {
             "<style>::slotted(span){color:red} slot{display:block}</style><slot id=sl name=s></slot>",
         );
         doc.flush_slot_assignments();
+        doc.settle_style_elements();
         shadows.push(shadow);
     }
     doc_s.resolve_styles();
@@ -570,6 +571,7 @@ fn shadow_tree_uses_its_own_keyframes() {
         "<style>@keyframes k{from{opacity:0}to{opacity:1}} #t{animation:k 1s linear}</style>\
             <div id=t></div>",
     );
+    doc.settle_style_elements();
     let mut sand = SandStyles::new(&doc);
     sand.resolve(&doc, 0.0);
     let t = doc

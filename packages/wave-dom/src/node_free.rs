@@ -53,6 +53,7 @@ impl Document {
             let Some(links) = self.links(node).cloned() else {
                 continue;
             };
+            self.styles.borrow_mut().release_node(node);
             if links.kind == NodeKind::Element {
                 self.remove_stylesheet_for_node(node);
             }
