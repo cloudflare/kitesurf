@@ -526,6 +526,104 @@ fn switch_declarations_used_in_one_case_are_not_checked() {
 }
 
 #[test]
+fn shared_local_left_operand_is_snapshotted_before_side_effects() {
+    check_both_compilers(&[
+        (
+            concat!(
+                "let x=1, r=[], o={get p(){ if(this.f) this.f(); return 10 }}; ",
+                "for(let i=0;i<2;i++){ x+=o.p; r.push(x); o.f=()=>{x=100} } ",
+                "return r.join()"
+            ),
+            "11,21",
+        ),
+        (
+            concat!(
+                "let x=1, r=[], o={get p(){ if(this.f) this.f(); return 10 }}; ",
+                "for(let i=0;i<2;i++){ r.push([x+o.p,x-o.p,x*o.p,x<o.p,x===o.p].join(':')); ",
+                "o.f=()=>{x=50} } return r.join('|')"
+            ),
+            "11:-9:10:true:false|11:40:500:false:false",
+        ),
+        (
+            concat!(
+                "let x=1, o={get p(){ this.f(); return 10 }}; o.f=mutate; let a=x+o.p; ",
+                "function mutate(){ x=100 } return a+','+x"
+            ),
+            "11,100",
+        ),
+        (
+            concat!(
+                "function f(x,o){ o.args=arguments; let a=x+o.p; return a+','+x } ",
+                "return f(1,{get p(){ this.args[0]=100; return 10 }})"
+            ),
+            "11,100",
+        ),
+        (
+            concat!(
+                "let x=1, o={get p(){ this.f(); return 10 }}; o.f=eval('()=>{x=100}'); ",
+                "let a=x+o.p; return a+','+x"
+            ),
+            "11,100",
+        ),
+        (
+            concat!(
+                "let x=2, r=[], o={valueOf(){ if(this.f) this.f(); return 3 }}; ",
+                "for(let i=0;i<2;i++){ r.push([x+o*2,x<o+0].join(':')); x+=+o; ",
+                "r.push(x); o.f=()=>{x=100} } return r.join('|')"
+            ),
+            "8:true|5|11:false|103",
+        ),
+        (
+            concat!(
+                "let x=1, fn, r=[]; const p=new Proxy({},{get(){ if(fn) fn(); return 7 }}); ",
+                "for(let i=0;i<2;i++){ x+=p.k; r.push(x); fn=()=>{x=40} } return r.join()"
+            ),
+            "8,15",
+        ),
+        (
+            concat!(
+                "let x=1, r=[], o={get p(){ if(this.f) this.f(); return 10 }}; ",
+                "for(let i=0;i<2;i++){ r.push(x<o.p?'lt':'ge',x===o.p?'eq':'ne'); ",
+                "o.f=()=>{x=10} } return r.join()"
+            ),
+            "lt,ne,lt,eq",
+        ),
+        (
+            concat!(
+                "let a=[1,2], orig=a, i=0, r=[], o={get p(){ if(this.f) this.f(); return 5 }}; ",
+                "for(let k=0;k<2;k++){ a[i]=o.p; r.push(orig.join(',')+'/'+a.join(',')); ",
+                "o.f=()=>{a=[9,9];i=1} } return r.join('|')"
+            ),
+            "5,2/5,2|5,2/9,9",
+        ),
+        (
+            concat!(
+                "let x=1, r=[], o={get p(){ if(this.f) this.f(); return 10 }}; ",
+                "for(let i=0;i<2;i++){ r.push((++x)+o.p,(x=5)+o.p); o.f=()=>{x=100} } ",
+                "return r.join()"
+            ),
+            "12,15,16,15",
+        ),
+        (
+            concat!(
+                "let x=2, y=0, z=null, r=[], o={get p(){ if(this.f) this.f(); return 3 }}; ",
+                "for(let i=0;i<2;i++){ x**=o.p; y||=o.p; z??=o.p; r.push(x+':'+y+':'+z); ",
+                "o.f=()=>{x=9;y=9;z=9} } return r.join('|')"
+            ),
+            "8:3:3|512:9:9",
+        ),
+        (
+            concat!(
+                "let x='a', r=[], o={get p(){ const s=this; return {toString(){ ",
+                "if(s.f) s.f(); return 'b' }} }}; for(let i=0;i<2;i++){ x+=o.p+''; ",
+                "r.push(x); o.f=()=>{x='Z'} } return r.join()"
+            ),
+            "ab,abb",
+        ),
+    ]);
+}
+
+#[test]
 fn writes_check_that_the_declaration_has_run() {
     let cases = [
         (

@@ -14,21 +14,23 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::{AstArena, BinaryOp, ExprId, ExprKind, MemberProp};
 
 impl Compiler<'_> {
-    /// Whether evaluating `right` can change the local that `left` names. Any code that runs,
-    /// even a getter or `valueOf`, can assign a local that a closure has captured.
+    /// Whether evaluating `right` can change the local that `left` names. Any non-inert expression
+    /// can run user code (getter, `valueOf`, proxy) that mutates a non-private local.
     pub(crate) fn may_change_local(
         &mut self,
         left: ExprId,
         right: ExprId,
     ) -> Result<bool, JsError> {
+        if right.is_none() {
+            return Ok(false);
+        }
         let Some(atom) = named_result(self.arena, left) else {
             return Ok(false);
         };
-        let shared = !self.local_is_private(atom);
-        if shared && self.local_binding(atom).is_some_and(|b| b.captured) {
+        if !self.local_is_private(atom) {
             return Ok(self.const_expr_value(right).is_none() && !self.is_inert(right)?);
         }
-        may_assign(self.arena, right, atom, shared)
+        may_assign(self.arena, right, atom)
     }
 
     /// Whether evaluating `value` runs no user code and cannot throw: a global or `with` name may
@@ -82,10 +84,10 @@ fn named_result(arena: &AstArena, expr: ExprId) -> Option<Atom> {
     }
 }
 
-/// Whether `expr` may assign the local `name`, directly or through a call. A closure over the
-/// local can be created after this code is compiled, so a call counts for every `shared` local.
+/// Whether `expr` may directly assign the private local `name`. Because no closure, `eval`, or
+/// mapped `arguments` can reach `name`, calls and property reads only matter for their subparts.
 #[optimize(size)]
-fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Result<bool, JsError> {
+fn may_assign(arena: &AstArena, expr: ExprId, name: Atom) -> Result<bool, JsError> {
     if expr.is_none() {
         return Ok(false);
     }
@@ -95,7 +97,7 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Resul
     loop {
         match &arena.expr(cur).kind {
             ExprKind::Assign { target, value, .. } => {
-                if assigns(arena, *target, name, shared)? {
+                if assigns(arena, *target, name)? {
                     return Ok(true);
                 }
                 if !value.is_none() {
@@ -104,18 +106,18 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Resul
                 }
             }
             ExprKind::Update { arg, .. } => {
-                if assigns(arena, *arg, name, shared)? {
+                if assigns(arena, *arg, name)? {
                     return Ok(true);
                 }
             }
-            ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } if !shared => {
+            ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
                 pending.extend_from_slice(arena.expr_items(*args));
                 if !callee.is_none() {
                     cur = *callee;
                     continue;
                 }
             }
-            ExprKind::Spread { arg } if !shared => {
+            ExprKind::Spread { arg } => {
                 if !arg.is_none() {
                     cur = *arg;
                     continue;
@@ -193,10 +195,10 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Resul
     }
 }
 
-fn assigns(arena: &AstArena, target: ExprId, name: Atom, shared: bool) -> Result<bool, JsError> {
+fn assigns(arena: &AstArena, target: ExprId, name: Atom) -> Result<bool, JsError> {
     let target = unwrap_paren(arena, target);
     match arena.expr(target).kind {
         ExprKind::Identifier(atom) => Ok(atom == name),
-        _ => may_assign(arena, target, name, shared),
+        _ => may_assign(arena, target, name),
     }
 }
