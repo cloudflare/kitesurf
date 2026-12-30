@@ -57,3 +57,48 @@ fn registered_dictionaries_match_baked_and_rules_hold() {
     }
     assert!(!register_line_dictionary("Latn", vec![1, 2, 3]));
 }
+
+#[test]
+fn configured_breaks_match_dictionary_segmenter_for_six_scripts() {
+    use crate::bidi_segment::{line_break_opportunities_configured, LineBreakConfig};
+
+    let mut options = LineBreakOptions::default();
+    options.strictness = Some(icu_segmenter::options::LineBreakStrictness::Normal);
+    options.word_option = Some(icu_segmenter::options::LineBreakWordOption::Normal);
+    for (tag, seed) in [
+        ("Thai", "ภาษาไทยเป็นภาษาที่สวยงาม"),
+        ("Laoo", "ພາສາລາວງາມຫຼາຍ"),
+        ("Khmr", "ភាសាខ្មែរស្រស់ស្អាត"),
+        ("Mymr", "မြန်မာဘာသာစကားလှသည်"),
+    ] {
+        register_line_dictionary(tag, dictionary_bytes(tag));
+        let text = seed.repeat(4);
+        let expected: Vec<u32> = LineSegmenter::new_dictionary(options)
+            .segment_str(&text)
+            .filter(|&offset| offset > 0 && offset < text.len())
+            .map(|offset| offset as u32)
+            .collect();
+        let mut breaks = Vec::new();
+        line_break_opportunities_configured(&text, false, LineBreakConfig::default(), &mut breaks);
+        let offsets: Vec<u32> = breaks.iter().map(|item| item.byte_offset).collect();
+        assert_eq!(offsets, expected, "{tag} breaks");
+    }
+    let locale = icu_locale_core::langid!("ja");
+    options.content_locale = Some(&locale);
+    let expected = LineSegmenter::new_dictionary(options);
+    let cfg = LineBreakConfig {
+        ja_zh_locale: true,
+        ..LineBreakConfig::default()
+    };
+    for text in ["日本語の文章です。", "中文文本测试。"] {
+        let expected: Vec<u32> = expected
+            .segment_str(text)
+            .filter(|&offset| offset > 0 && offset < text.len())
+            .map(|offset| offset as u32)
+            .collect();
+        let mut breaks = Vec::new();
+        line_break_opportunities_configured(text, false, cfg, &mut breaks);
+        let offsets: Vec<u32> = breaks.iter().map(|item| item.byte_offset).collect();
+        assert_eq!(offsets, expected, "{text:?} breaks");
+    }
+}

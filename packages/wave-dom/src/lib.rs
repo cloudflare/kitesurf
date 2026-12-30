@@ -33,6 +33,7 @@ mod node_free;
 pub mod parse;
 mod pools;
 mod presentational_hints;
+#[cfg(test)]
 pub mod range_pool;
 mod recascade;
 #[cfg(test)]
@@ -528,9 +529,6 @@ pub struct DocTypeData {
     pub public_id: String,
     pub system_id: String,
 }
-
-/// Legacy alias for [`DocTypeData`].
-pub type DocType = DocTypeData;
 
 /// Stored processing instruction target and data.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

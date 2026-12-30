@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 30 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Drop the unused icu_segmenter LSTM feature
+
+Stylo only uses GraphemeClusterSegmenter, which needs compiled_data. Requesting auto enables the LSTM model and its data in every wasm build that includes stylo.
+---
+ Cargo.toml      | 1 -
+ Cargo.toml.orig | 2 +-
+ 2 files changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -110,10 +110,9 @@
+ [dependencies.icu_segmenter]
+ version = ">= 1.5, <= 2.*"
+ features = [
+-    "auto",
+     "compiled_data",
+ ]
+ default-features = false
+ 
+ [dependencies.indexmap]
+ version = "2"
+ features = ["std"]
+diff --git a/Cargo.toml.orig b/Cargo.toml.orig
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -65,7 +65,7 @@
+ euclid = "0.22"
+ rustc-hash = "2.1.1"
+ hashbrown = "0.17"
+-icu_segmenter = { version = ">= 1.5, <= 2.*", default-features = false, features = ["auto", "compiled_data"] }
++icu_segmenter = { version = ">= 1.5, <= 2.*", default-features = false, features = ["compiled_data"] }
+ indexmap = {version = "2", features = ["std"]}
+ itertools = "0.14"
+ itoa = "1.0"

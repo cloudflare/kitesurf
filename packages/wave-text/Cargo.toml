@@ -10,7 +10,7 @@ icu_collections = { version = "2.4", features = ["alloc"] }
 icu_locale_core = "2.4"
 icu_properties = "2.4"
 icu_provider = "2.4"
-icu_segmenter = "2.4"
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 linebender_resource_handle = "0.1"
 rustc-hash = "2"
 skrifa = { workspace = true }
