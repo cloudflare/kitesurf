@@ -790,6 +790,12 @@ impl Vm {
                 number::KeepArguments => {
                     let op = Reg2::decode(word);
                     let a = op.a();
+                    if let Some(frame) = self.frames.last()
+                        && frame.argc() <= u16::from(op.b())
+                    {
+                        pin.set_reg(usize::from(a), Value::UNDEFINED);
+                        continue;
+                    }
                     apply_op_result!(
                         self,
                         pin,
