@@ -4,7 +4,7 @@
 
 // Handles child-frame document loads and rasterization in separate PageScript isolates.
 
-import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
+import type { DocumentGate, NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
 import type { DocumentHistory } from "@kitesurf/jsrpc-types/shared";
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
@@ -43,7 +43,7 @@ import { MAX_DOCUMENT_BYTES, readCappedBytes, readCappedText } from "../read-cap
 import { localTraceParentProps } from "../tracing-local.ts";
 import { schemefulSite } from "../public-suffix.ts";
 import { scanDocument, type DocScan } from "../wasm.ts";
-import { documentBaseUrl } from "./script-gate.ts";
+import { buildChildDocumentGate, documentBaseUrl } from "./script-gate.ts";
 import { committedOriginOfUrl, embeddingPolicyVerdict, isXhtmlType } from "@kitesurf/script-gate";
 import { modulePreloadSeeds } from "./walk-module-graph.ts";
 
@@ -107,6 +107,7 @@ export interface PrespawnedFrame {
   defaultStyle?: string;
   // The terminal document's policy; the frame's isolate has no baked startup policy.
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
+  documentGate?: DocumentGate;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
   source?: NavigateSourceScan | undefined;
   docScan?: DocScan | undefined;
@@ -423,6 +424,14 @@ export async function prespawnFrameIsolate(
     cspReportOnlyHeaders: cspReportOnly ? [cspReportOnly] : [],
     metaCsp,
   };
+  const documentGate = await buildChildDocumentGate({
+    documentUrl: finalUrl,
+    frameId: args.frameId,
+    sources: { csp, cspReportOnly, scan: docScan },
+    sandbox,
+    scriptExecutionDisabled: args.scriptExecutionDisabled === true,
+    embedderOrigin: args.parentOrigin,
+  });
 
   if (originOfFrameUrl(finalUrl) !== pageOrigin) {
     await discardFrameIsolate(stub, warmup, "oopif doc redirected cross-origin");
@@ -449,6 +458,7 @@ export async function prespawnFrameIsolate(
     attachUpstreamHandler(stub, args, finalUrl);
     warmup = prepareFrameIsolate(stub, args);
   }
+  stub.setDocumentGate?.(documentGate);
 
   return {
     ok: true,
@@ -458,6 +468,7 @@ export async function prespawnFrameIsolate(
     contentType: docKind === "html" ? contentType : "",
     ...(docKind === "html" && defaultStyle ? { defaultStyle } : {}),
     scriptPolicy,
+    documentGate,
     modulePreloadPins,
     source,
     docScan,
@@ -475,7 +486,7 @@ export async function navigatePrespawnedFrame(
   pre: PrespawnedFrame,
   args: RenderFrameArgs,
 ): Promise<NavigatedFrame | RenderFrameError> {
-  const { stub, html, finalUrl, contentType, scriptPolicy } = pre;
+  const { stub, html, finalUrl, contentType, scriptPolicy, documentGate } = pre;
   try {
     await pre.warmup;
     const viewport = frameViewport(args.viewport);
@@ -491,6 +502,7 @@ export async function navigatePrespawnedFrame(
       ...(contentType ? { contentType } : {}),
       ...(pre.defaultStyle ? { defaultStyle: pre.defaultStyle } : {}),
       scriptPolicy,
+      ...(documentGate ? { documentGate } : {}),
       modulePreloadPins: pre.modulePreloadPins,
       ...(viewport
         ? {

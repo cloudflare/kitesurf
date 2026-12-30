@@ -73,10 +73,12 @@ import { prefetchExternalScripts } from "../eval/prefetch-scripts.ts";
 import {
   applyImportMapGate,
   applyPreFetchScriptGate,
+  buildDocumentGate,
   documentBaseUrl,
   documentGateContext,
   learnedScriptGate,
   resolveScriptUrl,
+  scriptGateDecisions,
 } from "../eval/script-gate.ts";
 import {
   clampViewport,
@@ -256,6 +258,7 @@ import type { ScriptBundle } from "../eval/script-bundle.ts";
 import type { ParentScriptDescriptor, DocScan } from "../wasm.ts";
 import type {
   IframeDoctype,
+  ImportMapDecision,
   LoadCompletion,
   NavigateOptions,
   ReceivedUpstreamParams,
@@ -2755,6 +2758,7 @@ async function pushNavigateToPageScriptInner(
   const raBakeStart = ctx.analytics.now();
   const scriptExecutionDisabled = target.scriptExecutionDisabled;
   let scriptDescriptors: ParentScriptDescriptor[] = [];
+  let importMapDecisions: ImportMapDecision[] = [];
   let scriptBundle: ScriptBundle | null = null;
   let wasmBake: WasmBake | null = null;
   let stylesheetPrefetch: PrefetchedStylesheets | null = null;
@@ -3085,6 +3089,7 @@ async function pushNavigateToPageScriptInner(
       );
     }
     scriptDescriptors = walkResult.descriptors;
+    importMapDecisions = await importMapsPromise;
     scriptBundle = traceSpan(ctx.env.HOST_TRACER, "navigate.build_bundle", () =>
       buildScriptBundle(scriptDescriptors, {
         cdpDebug: ctx.browser.cdpDebug,
@@ -3270,6 +3275,16 @@ async function pushNavigateToPageScriptInner(
     earlyStylesheetPrefetch?.cancel();
     return { console: consoleAcc };
   }
+  const scriptDecisions = scriptGateDecisions(scriptDescriptors, scriptBaseUrl);
+  const documentGate = buildDocumentGate({
+    documentUrl: url,
+    frameId: target.frameId,
+    sources: { csp: target.docCsp, cspReportOnly: target.docCspReportOnly, scan: docScan },
+    scriptExecutionDisabled,
+    parserScripts: scriptDecisions.parserScripts,
+    importMaps: importMapDecisions,
+    resources: scriptDecisions.resources,
+  });
   const raInitTimings: PageScriptInitTimings = {};
   let pendingPageScript: ReturnType<typeof getOrCreatePageScript> | null;
   try {
@@ -3312,6 +3327,7 @@ async function pushNavigateToPageScriptInner(
           capOverrides: ctx.browser.isolateCapOverrides,
           sandboxOutbound: ctx.browser.sandboxOutbound,
           prefetchedStylesheets: stylesheetPrefetch,
+          documentGate,
         }),
       { generation },
     );
@@ -3432,6 +3448,7 @@ async function pushNavigateToPageScriptInner(
             : {}),
           crossOriginIsolated: target.crossOriginIsolated,
           ...(history ? { history, navigationType: target.historyNavigation } : {}),
+          documentGate,
           // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
           scriptPolicy: {
             cspHeaders: target.docCsp ? [target.docCsp] : [],

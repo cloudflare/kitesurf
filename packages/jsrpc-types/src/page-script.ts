@@ -501,6 +501,7 @@ export type RetainedPageScriptSessionStub = Rpc.Stub<RetainedPageScriptSessionTa
 export interface ReceivedSessionInit {
   upstream?: Rpc.Stub<OpenSessionInit["upstream"]>;
   outbound?: Rpc.Stub<NonNullable<OpenSessionInit["outbound"]>>;
+  gate?: Rpc.Stub<NonNullable<OpenSessionInit["gate"]>>;
 }
 
 export type PageScriptEntrypoint = PageScriptSession & {
@@ -651,4 +652,5 @@ export type SessionOutbound = (request: SessionOutboundRequest) => Promise<Respo
 export interface OpenSessionInit {
   upstream: (message: UpstreamMessage) => void;
   outbound?: SessionOutbound;
+  gate?: { request(request: GateRequest): Promise<GateReply> };
 }

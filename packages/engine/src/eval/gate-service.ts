@@ -116,6 +116,23 @@ export function createGateService(options: GateServiceOptions): GateService {
     let url: string | null = null;
     if (request.url !== null) { url = resolveUrl(request.url, gate.baseUrl);
       if (url === null) return refused(request.requestId, "url", `Invalid script URL '${request.url}'.`); }
+    if (request.parserOrdinal !== undefined) {
+      const decision = gate.parserScripts[request.parserOrdinal];
+      if (!decision) return refused(request.requestId, "ordinal", "Unknown parser script.");
+      if (!decision.allowed) {
+        return refused(request.requestId, decision.reason ?? "csp",
+          decision.message ?? "Script blocked.", decision.reportOnly);
+      }
+      if ((decision.url ?? null) !== url) {
+        return refused(request.requestId, "url", "Parser script URL does not match the document.");
+      }
+      if (decision.body !== undefined || url === null) {
+        return { requestId: request.requestId, allowed: true,
+          ...(decision.body === undefined ? {} : { body: decision.body }),
+          ...(decision.moduleType === undefined ? {} : { moduleType: decision.moduleType }),
+          ...(decision.reportOnly === undefined ? {} : { reportOnly: decision.reportOnly }) };
+      }
+    }
     const gateReq = { url, integrity: request.integrity, nonce: request.nonce,
       runtimeInserted: request.runtimeInserted, module: request.module };
     const expected = request.expectedModuleType === undefined ? {} : { expectedModuleType: request.expectedModuleType };
@@ -250,4 +267,30 @@ export function createGateService(options: GateServiceOptions): GateService {
     used.add(key);
     return decide(request);
   } };
+}
+export interface SessionGate {
+  request(request: GateRequest): Promise<GateReply>;
+  setDocumentGate(gate: DocumentGate): void;
+  revoke(): void;
+}
+function inactiveGate(request: GateRequest, reason: string, message: string): GateReply {
+  const requestId = typeof request?.requestId === "string" ? request.requestId : "";
+  return refused(requestId, reason, message);
+}
+/** One document's gate stub, revoked when its navigation ends so it cannot serve another. */
+export function createSessionGate(options: Omit<GateServiceOptions, "gate">): SessionGate {
+  let service: GateService | null = null;
+  let active = true;
+  return {
+    async request(request) {
+      if (!active) return inactiveGate(request, "navigation", "The document gate is no longer active.");
+      if (!service) return inactiveGate(request, "gate", "No document gate is installed.");
+      return service.handle(request);
+    },
+    setDocumentGate(gate) {
+      if (!active) return;
+      service = createGateService({ ...options, gate });
+    },
+    revoke() { active = false; service = null; },
+  };
 }

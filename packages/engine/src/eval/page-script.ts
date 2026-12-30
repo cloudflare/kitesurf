@@ -14,6 +14,7 @@ import { plannedStartupFontPaths } from "@kitesurf/page-script/source-scan";
 import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type {
+  DocumentGate,
   PageScriptEntrypoint,
   PageScriptEntrypointStub,
   PageScriptSession,
@@ -23,6 +24,7 @@ import type {
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { PrefetchedStylesheets } from "./prefetch-stylesheets.ts";
+import { createSessionGate } from "./gate-service.ts";
 
 export type UpstreamEventHandler = (
   event: UpstreamEventName,
@@ -67,6 +69,8 @@ import {
 export interface PageScriptStub extends PageScriptSession {
   /** Identity this isolate stamps into its Runtime handles and compiled-script ids. */
   isolateStamp?: string;
+  /** Installs the child document's gate after its response and scan are known. */
+  setDocumentGate?(gate: DocumentGate): void;
   close?(reason?: string): void;
   killIsolate?(reason?: string, opts?: { atOnce?: boolean }): Promise<unknown> | void;
   setUpstreamEventHandler?(handler: UpstreamEventHandler | null): void;
@@ -370,6 +374,7 @@ interface GetOrCreatePageScriptOptions {
   capOverrides: PageIsolateCapOverrides | undefined;
   sandboxOutbound: SandboxOutboundOverride;
   prefetchedStylesheets?: PrefetchedStylesheets | null;
+  documentGate?: DocumentGate;
   /** Extra modules and the host class name for this isolate (EngineHost.pageIsolate). */
   pageIsolate?: { modules?: Record<string, string>; hostClassName?: string };
 }
@@ -392,6 +397,7 @@ export function getOrCreatePageScript({
   capOverrides,
   sandboxOutbound,
   prefetchedStylesheets,
+  documentGate,
   pageIsolate,
 }: GetOrCreatePageScriptOptions): PageScriptStub {
   const cx = ctx as CtxWithExports;
@@ -670,9 +676,18 @@ export const manifest = ${JSON.stringify(wasmBake ? wasmBake.manifest : {})};
         outboundHandle.cancelBodies(reason);
       }
     : outboundHandle.cancelBodies;
+  const gate = createSessionGate({
+    sandboxOutbound,
+    connectionId: key.connectionId,
+    mainFrameId: key.frameId ?? key.targetId,
+    extraHeaders,
+    cookieKey: key.cookieKey ?? "",
+  });
+  if (documentGate) gate.setDocumentGate(documentGate);
   const session = openPageScriptRpcSession(entrypoint, {
     now: makeWallClock(env),
     outbound,
+    gate,
     cancelOutboundBodies,
     wallCapMs: caps.wallMs > 0 ? caps.wallMs : undefined,
     scriptName: name,

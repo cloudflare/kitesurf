@@ -5,6 +5,9 @@
 // Adapts PageScript RPC calls with per-call timeouts and bounded teardown.
 
 import type {
+  DocumentGate,
+  GateReply,
+  GateRequest,
   KeyEventInit,
   LoadCompletion,
   MouseEventInit,
@@ -23,6 +26,7 @@ import type {
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
 import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { PageScriptStub, UpstreamEventHandler } from "./page-script.ts";
+import type { SessionGate } from "./gate-service.ts";
 import { releaseNavigateSource } from "@kitesurf/page-script/source-scan";
 import { noteIsolateKillRequested } from "./isolate-kill-registry.ts";
 import { isIsolateGoneError, notifyIsolateLimit } from "./limit-registry.ts";
@@ -43,6 +47,7 @@ export interface RpcSessionEntrypoint {
 export interface PageScriptRpcSessionOptions {
   defaultTimeoutMs?: number;
   outbound?: SessionOutbound;
+  gate?: SessionGate;
   /** Ends the response bodies this session's outbound is still streaming into the page. */
   cancelOutboundBodies?: (reason?: string) => void;
   wrapOpen?: (open: () => Promise<RpcSessionCallable>) => Promise<RpcSessionCallable>;
@@ -106,6 +111,8 @@ export class PageScriptRpcSession implements PageScriptStub {
   private cancelOutboundBodies?: (reason?: string) => void;
   private outboundBodiesCancelled = false;
   private upstreamHandler: UpstreamEventHandler | null = null;
+  private gate: SessionGate | null;
+  private navigated = false;
 
   constructor(entrypoint: RpcSessionEntrypoint, opts: PageScriptRpcSessionOptions = {}) {
     this.entrypoint = entrypoint;
@@ -114,6 +121,7 @@ export class PageScriptRpcSession implements PageScriptStub {
     this.cancelOutboundBodies = opts.cancelOutboundBodies;
     this.now = opts.now ?? (() => Date.now());
     this.scriptName = opts.scriptName ?? null;
+    this.gate = opts.gate ?? null;
     const wallCapMs = opts.wallCapMs ?? 0;
     if (wallCapMs > 0) {
       this.wallCapTimer = setTimeout(() => this.fireWallCap(wallCapMs), wallCapMs);
@@ -122,6 +130,9 @@ export class PageScriptRpcSession implements PageScriptStub {
     const doOpen = () =>
       entrypoint.openSession({
         ...(outbound ? { outbound } : {}),
+        ...(this.gate
+          ? { gate: { request: (request: GateRequest) => this.gateRequest(request) } }
+          : {}),
         upstream: (e) => {
           if (!e || typeof e.event !== "string") return;
           const params: ReceivedUpstreamParams =
@@ -209,6 +220,7 @@ export class PageScriptRpcSession implements PageScriptStub {
     if (this.dead) return;
     this.dead = true;
     this.deadReason = reason;
+    this.revokeGate();
     if (this.wallCapTimer) {
       clearTimeout(this.wallCapTimer);
       this.wallCapTimer = null;
@@ -333,6 +345,7 @@ export class PageScriptRpcSession implements PageScriptStub {
 
   killIsolate(reason = "generation retired", opts: { atOnce?: boolean } = {}): Promise<void> {
     if (this.killing) return this.killing;
+    this.revokeGate();
     // The page cannot end these itself once its isolate is killed, so teardown does it first.
     this.endOutboundBodies(reason);
     const ep = this.entrypoint;
@@ -370,6 +383,7 @@ export class PageScriptRpcSession implements PageScriptStub {
   close(reason = "session close"): void {
     if (this.dead) return;
     this.retiring = true;
+    this.revokeGate();
     const closeSession = (session: RpcSessionCallable): Promise<void> => {
       const dispose = () => disposeStub(session);
       if (typeof session.close === "function") {
@@ -409,9 +423,32 @@ export class PageScriptRpcSession implements PageScriptStub {
     url: Parameters<PageScriptStub["navigate"]>[1],
     opts?: Parameters<PageScriptStub["navigate"]>[2],
   ): ReturnType<PageScriptStub["navigate"]> {
+    if (this.navigated) this.revokeGate();
+    this.navigated = true;
     // Free the document's bytes here once sent, not at the next GC.
     const release = typeof html === "string" ? undefined : () => releaseNavigateSource(html);
     return this.call("navigate", { html, url, opts }, 30_000, release);
+  }
+
+  private revokeGate(): void {
+    this.gate?.revoke();
+  }
+
+  private async gateRequest(request: GateRequest): Promise<GateReply> {
+    if (this.dead || !this.gate) {
+      const requestId = typeof request?.requestId === "string" ? request.requestId : "";
+      return {
+        requestId,
+        allowed: false,
+        reason: "navigation",
+        message: "The document gate is no longer active.",
+      };
+    }
+    return this.gate.request(request);
+  }
+
+  setDocumentGate(gate: DocumentGate): void {
+    this.gate?.setDocumentGate(gate);
   }
 
   private awaitLoadInflight: Promise<LoadCompletion> | null = null;
