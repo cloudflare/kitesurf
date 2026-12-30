@@ -106,7 +106,21 @@ function effectiveDirectiveName(policy: CspPolicy): string {
   if (mapHas(policy.directives, "script-src")) return "script-src";
   return "default-src";
 }
-
+function directiveOf(policy: CspPolicy, names: readonly string[]): { name: string; list: string[] } | null {
+  for (let index = 0; index < names.length; index++) {
+    const name = names[index]!; const list = mapGet(policy.directives, name);
+    if (list) return { name, list };
+  }
+  return null;
+}
+const STYLE_SOURCES = ["style-src-elem", "style-src", "default-src"] as const;
+const STYLE_ATTRIBUTE_SOURCES = ["style-src-attr", "style-src", "default-src"] as const;
+export function styleSourceList(policy: CspPolicy): string[] | null {
+  return directiveOf(policy, STYLE_SOURCES)?.list ?? null;
+}
+function effectiveStyleDirectiveName(policy: CspPolicy): string {
+  return directiveOf(policy, STYLE_SOURCES)?.name ?? "default-src";
+}
 export function defaultPortForScheme(scheme: string): string {
   switch (scheme) {
     case "http:":
@@ -244,10 +258,13 @@ export interface CspVerdict {
 const NONCE_PREFIX = "'nonce-";
 const HASH_RE = /^'(sha256|sha384|sha512)-([A-Za-z0-9+/\-_=]+)'$/;
 
+type SourceKind = "script" | "style" | "worker";
+
 function sourceListAllows(
   sourceList: readonly string[],
   request: CspScriptRequest,
   inlineHashes: readonly string[],
+  kind: SourceKind = "script",
 ): boolean {
   const lowercaseSources = arrayMap(sourceList, (source) => stringToLowerCase(source));
   if (lowercaseSources.length === 1 && lowercaseSources[0] === "'none'") return false;
@@ -265,14 +282,15 @@ function sourceListAllows(
   }
 
   const nonce = request.nonce ?? "";
-  if (nonce && arrayIncludes(nonces, nonce)) return true;
-  if (request.nonceAssumed === true && request.url !== null && nonces.length > 0) return true;
+  if (kind !== "worker" && nonce && arrayIncludes(nonces, nonce)) return true;
+  if (kind !== "worker" && request.nonceAssumed === true && request.url !== null && nonces.length > 0)
+    return true;
 
   if (request.url === null) {
     // A nonce, a hash or 'strict-dynamic' turns 'unsafe-inline' off:
     // https://w3c.github.io/webappsec-csp/#allow-all-inline
     if (nonces.length === 0 && hashes.length === 0) {
-      if (arrayIncludes(lowercaseSources, "'strict-dynamic'")) return false;
+      if (kind === "script" && arrayIncludes(lowercaseSources, "'strict-dynamic'")) return false;
       return arrayIncludes(lowercaseSources, "'unsafe-inline'");
     }
     for (let hashIndex = 0; hashIndex < inlineHashes.length; hashIndex++) {
@@ -281,7 +299,7 @@ function sourceListAllows(
     return false;
   }
 
-  if (arrayIncludes(lowercaseSources, "'strict-dynamic'")) {
+  if (kind === "script" && arrayIncludes(lowercaseSources, "'strict-dynamic'")) {
     return request.runtimeInserted === true;
   }
 
@@ -316,24 +334,74 @@ function sourceListAllows(
   return false;
 }
 
-export function cspAllowsScript(
-  policies: readonly CspPolicy[],
-  request: CspScriptRequest,
-  inlineHashes: readonly string[] = [],
+function verdictForList(
+  policies: readonly CspPolicy[], sourceListOf: (policy: CspPolicy) => string[] | null,
+  directiveNameOf: (policy: CspPolicy) => string, request: CspScriptRequest,
+  inlineHashes: readonly string[], kind: SourceKind,
 ): CspVerdict {
-  for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
-    const policy = policies[policyIndex]!;
-    const sourceList = scriptSourceList(policy);
+  for (let i = 0; i < policies.length; i++) {
+    const policy = policies[i]!;
+    const sourceList = sourceListOf(policy);
     if (sourceList === null) continue;
-    if (!sourceListAllows(sourceList, request, inlineHashes)) {
-      return {
-        allowed: false,
-        policyText: policy.text,
-        directive: stringTrim(`${effectiveDirectiveName(policy)} ${arrayJoin(sourceList, " ")}`),
-      };
+    if (!sourceListAllows(sourceList, request, inlineHashes, kind)) {
+      return { allowed: false, policyText: policy.text,
+        directive: stringTrim(`${directiveNameOf(policy)} ${arrayJoin(sourceList, " ")}`) };
     }
   }
   return { allowed: true };
+}
+export function cspAllowsScript(
+  policies: readonly CspPolicy[], request: CspScriptRequest, inlineHashes: readonly string[] = [],
+): CspVerdict {
+  return verdictForList(policies, scriptSourceList, effectiveDirectiveName, request, inlineHashes, "script");
+}
+export function cspAllowsStyleElement(
+  policies: readonly CspPolicy[], request: CspScriptRequest, inlineHashes: readonly string[] = [],
+): CspVerdict {
+  return verdictForList(policies, styleSourceList, effectiveStyleDirectiveName, request, inlineHashes, "style");
+}
+export const cspAllowsStyleUrl = cspAllowsStyleElement;
+export function cspAllowsStyleAttribute(
+  policies: readonly CspPolicy[], inlineHashes: readonly string[] = [],
+): CspVerdict {
+  for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
+    const policy = policies[policyIndex]!;
+    const found = directiveOf(policy, STYLE_ATTRIBUTE_SOURCES);
+    if (found === null) continue;
+    const lower = arrayMap(found.list, (source) => stringToLowerCase(source));
+    let nonceCount = 0; const hashes: string[] = [];
+    for (let i = 0; i < found.list.length; i++) {
+      const source = found.list[i]!;
+      if (stringStartsWith(stringToLowerCase(source), NONCE_PREFIX) && stringEndsWith(source, "'")) nonceCount += 1;
+      else if (regExpExec(HASH_RE, source) !== null) arrayPush(hashes, stringSlice(source, 1, -1));
+    }
+    const inline = arrayIncludes(lower, "'unsafe-inline'") && nonceCount === 0 && hashes.length === 0;
+    const hashed = arrayIncludes(lower, "'unsafe-hashes'") &&
+      arraySome(inlineHashes, (hash) => arrayIncludes(hashes, hash));
+    if (!inline && !hashed) {
+      return { allowed: false, policyText: policy.text,
+        directive: stringTrim(`${found.name} ${arrayJoin(found.list, " ")}`) };
+    }
+  }
+  return { allowed: true };
+}
+export function cspAllowsEval(policies: readonly CspPolicy[]): CspVerdict {
+  for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
+    const policy = policies[policyIndex]!;
+    const found = directiveOf(policy, ["script-src", "default-src"]);
+    if (found === null) continue;
+    const lower = arrayMap(found.list, (source) => stringToLowerCase(source));
+    if (!arrayIncludes(lower, "'unsafe-eval'")) {
+      return { allowed: false, policyText: policy.text,
+        directive: stringTrim(`${found.name} ${arrayJoin(found.list, " ")}`) };
+    }
+  }
+  return { allowed: true };
+}
+export function cspAllowsWorker(policies: readonly CspPolicy[], request: CspScriptRequest): CspVerdict {
+  const names = ["worker-src", "child-src", "script-src", "default-src"];
+  return verdictForList(policies, (p) => directiveOf(p, names)?.list ?? null,
+    (p) => directiveOf(p, names)?.name ?? "default-src", request, [], "worker");
 }
 
 function handlerSourceList(policy: CspPolicy): { name: string; list: string[] } | null {
@@ -374,10 +442,19 @@ export function cspAllowsInlineHandler(policies: readonly CspPolicy[]): CspVerdi
   return { allowed: true };
 }
 
-export function inlineHashAlgorithms(policies: readonly CspPolicy[]): SriAlgorithm[] {
+export function inlineHashAlgorithms(
+  policies: readonly CspPolicy[],
+  directive: "script" | "style" | "style-attribute" = "script",
+): SriAlgorithm[] {
   const algorithms = new NativeSet<SriAlgorithm>();
   for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
-    const sourceList = scriptSourceList(policies[policyIndex]!);
+    const policy = policies[policyIndex]!;
+    const sourceList =
+      directive === "script"
+        ? scriptSourceList(policy)
+        : directive === "style"
+          ? styleSourceList(policy)
+          : directiveOf(policy, STYLE_ATTRIBUTE_SOURCES)?.list ?? null;
     if (!sourceList) continue;
     for (let sourceIndex = 0; sourceIndex < sourceList.length; sourceIndex++) {
       const hashMatch = regExpExec(HASH_RE, sourceList[sourceIndex]!);

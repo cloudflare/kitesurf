@@ -119,7 +119,7 @@ export interface ScriptGateRequest {
   expectedModuleType?: ModuleType;
 }
 
-function isPotentiallyTrustworthy(url: URL): boolean {
+export function isPotentiallyTrustworthy(url: URL): boolean {
   const protocol = urlProtocol(url);
   if (protocol === "https:" || protocol === "wss:") return true;
   if (protocol === "file:" || protocol === "data:") return true;
@@ -137,7 +137,7 @@ function isPotentiallyTrustworthy(url: URL): boolean {
   );
 }
 
-function parseOrNull(value: string | null | undefined): URL | null {
+export function parseOrNull(value: string | null | undefined): URL | null {
   if (!value) return null;
   try {
     return new NativeURL(value);
@@ -311,7 +311,7 @@ export function checkScriptRedirect(
   });
 }
 
-async function inlineBodyHashes(
+export async function inlineBodyHashes(
   body: string,
   algorithms: readonly SriAlgorithm[],
 ): Promise<string[]> {

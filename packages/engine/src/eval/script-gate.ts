@@ -7,12 +7,14 @@
 import {
   buildScriptGateContext,
   checkScriptBeforeFetch,
+  cspAllowsEval,
   scriptGateIsNoop,
   type ScriptGateContext,
 } from "@kitesurf/script-gate";
+import type { DocumentGate, ImportMapDecision, ParserScriptDecision, ParserStyleDecision,
+  ResourceDecision } from "@kitesurf/jsrpc-types/page-script";
+import type { SandboxRestrictions } from "@kitesurf/jsrpc-types/sandbox";
 import type { DocScan, ParentScriptDescriptor } from "../wasm.ts";
-
-export type { ScriptGateContext };
 
 export interface DocumentPolicySources {
   csp?: string | null;
@@ -30,7 +32,6 @@ export function documentGateContext(
     metaCsp: sources.scan?.metaCsp ?? [],
   });
 }
-
 const UNUSABLE_BASE_SCHEMES = new Set(["data:", "javascript:", "vbscript:"]);
 
 export function documentBaseUrl(pageUrl: string, baseHref: string | null | undefined): string {
@@ -44,14 +45,28 @@ export function documentBaseUrl(pageUrl: string, baseHref: string | null | undef
     return pageUrl;
   }
 }
-
-export function resolveScriptUrl(src: string, baseUrl: string): string | null {
-  if (!src) return null;
-  try {
-    return baseUrl ? new URL(src, baseUrl).toString() : new URL(src).toString();
-  } catch {
-    return null;
-  }
+export interface DocumentGateInput {
+  documentUrl: string; frameId?: string; gateId?: string; sources?: DocumentPolicySources;
+  sandbox?: SandboxRestrictions | null; scriptExecutionDisabled?: boolean; baseHref?: string | null;
+  parserScripts?: readonly ParserScriptDecision[]; parserStyles?: readonly ParserStyleDecision[];
+  importMaps?: readonly ImportMapDecision[]; resources?: ReadonlyMap<string, ResourceDecision>;
+}
+/** Builds the immutable per-document gate snapshot before any page script runs. */
+export function buildDocumentGate(input: DocumentGateInput): DocumentGate {
+  const ctx = documentGateContext(input.documentUrl, input.sources ?? {});
+  const copy = <T extends object>(items: readonly T[] | undefined): T[] =>
+    (items ?? []).map((item) => ({ ...item }));
+  const resources = new Map<string, ResourceDecision>();
+  for (const [key, decision] of input.resources ?? []) resources.set(key, { ...decision });
+  return {
+    gateId: input.gateId ?? crypto.randomUUID(), frameId: input.frameId ?? "", documentUrl: input.documentUrl,
+    baseUrl: documentBaseUrl(input.documentUrl, input.baseHref ?? input.sources?.scan?.baseHref ?? null),
+    policies: { enforced: ctx.policies.map((p) => p.text), reportOnly: ctx.reportOnlyPolicies.map((p) => p.text) },
+    upgradeInsecureRequests: ctx.upgradeInsecureRequests, sandboxScripts: input.sandbox?.scripts !== false,
+    scriptExecutionDisabled: input.scriptExecutionDisabled === true, evalAllowed: cspAllowsEval(ctx.policies).allowed,
+    parserScripts: copy(input.parserScripts), parserStyles: copy(input.parserStyles),
+    importMaps: copy(input.importMaps), resources,
+  };
 }
 
 export interface GatedImportMap {

@@ -108,12 +108,13 @@ export interface NavigateOptions {
   // trusted snapshot for a child navigation; page script never derives it from the page.
   ancestorOrigins?: CommittedOrigin[];
   modulePreloadPins?: ModulePreloadPin[];
+  // The engine's immutable per-document policy record, installed before page script runs.
+  documentGate?: DocumentGate;
   scriptPolicy?: {
     cspHeaders: string[];
     cspReportOnlyHeaders: string[];
     metaCsp: string[];
   };
-  bindingNames?: string[];
   charset?: string;
   contentType?: string;
   defaultStyle?: string;
@@ -143,6 +144,38 @@ export interface NavigateOptions {
   earlyScene?: { producer?: "client" };
 }
 
+export interface GateDecisionRecord {
+  allowed: boolean; reason?: string; message?: string; reportOnly?: string;
+}
+export type GateModuleType = "javascript" | "json" | "text";
+export interface ParserScriptDecision extends GateDecisionRecord {
+  body?: string; url?: string; kind?: "classic" | "module"; moduleType?: GateModuleType;
+}
+export interface ParserStyleDecision extends GateDecisionRecord { body?: string; url?: string; readable?: boolean; }
+export interface ImportMapDecision { scriptDomIndex: number; baseUrl: string; source: string; }
+export interface ResourceDecision extends ParserStyleDecision { moduleType?: GateModuleType; }
+/** The engine's record for one document: a snapshot no page mutation can change. */
+export interface DocumentGate {
+  gateId: string; frameId: string; documentUrl: string; baseUrl: string;
+  policies: { enforced: string[]; reportOnly: string[] };
+  upgradeInsecureRequests: boolean; sandboxScripts: boolean;
+  scriptExecutionDisabled: boolean; evalAllowed: boolean;
+  parserScripts: ParserScriptDecision[]; parserStyles: ParserStyleDecision[];
+  importMaps: ImportMapDecision[]; resources: Map<string, ResourceDecision>;
+}
+export type GateRequest =
+  | { requestId: string; kind: "script"; url: string | null; integrity: string | null;
+      nonce: string | null; body: string | null; module: boolean; expectedModuleType?: GateModuleType;
+      corsMode: "cors" | "no-cors"; runtimeInserted: boolean; parserOrdinal?: number; }
+  | { requestId: string; kind: "style-link"; url: string; corsMode: "cors" | "no-cors" }
+  | { requestId: string; kind: "style-import"; url: string }
+  | { requestId: string; kind: "style-element" | "style-attribute" | "handler" | "javascript-url";
+      body: string; name?: string; }
+  | { requestId: string; kind: "worker"; url: string; module: boolean };
+export type GateReply =
+  | { requestId: string; allowed: true; body?: string; readable?: boolean;
+      moduleType?: GateModuleType; reportOnly?: string; }
+  | { requestId: string; allowed: false; reason: string; message: string; reportOnly?: string };
 export interface ModuleLoadError {
   readonly src: string;
   readonly domIndex?: number;

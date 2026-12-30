@@ -28,6 +28,11 @@ export {
   type CspVerdict,
 } from "./csp.ts";
 export {
+  cspAllowsEval, cspAllowsStyleAttribute, cspAllowsStyleElement, cspAllowsStyleUrl,
+  cspAllowsWorker, styleSourceList,
+} from "./csp.ts";
+export * from "./style-gate.ts";
+export {
   isForbiddenRequestHeader,
   isForbiddenRequestHeaderName,
   isForbiddenResponseHeader,
