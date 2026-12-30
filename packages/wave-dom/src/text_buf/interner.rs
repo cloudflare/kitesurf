@@ -150,6 +150,24 @@ impl StringInterner {
         self.push_deferred(text)
     }
 
+    /// Let go of the declarations in the slot of `id` while a change mutates them in place.
+    pub(crate) fn suspend_deferred(&mut self, id: InternedStr) -> bool {
+        match self.deferred.texts.get_mut(&id.index()) {
+            Some(slot) => {
+                *slot = DeferredText::pending();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Put back the text of a slot whose change turned out to change nothing.
+    pub(crate) fn restore_deferred(&mut self, id: InternedStr, text: DeferredText) {
+        if let Some(slot) = self.deferred.texts.get_mut(&id.index()) {
+            *slot = text;
+        }
+    }
+
     fn push_deferred(&mut self, text: DeferredText) -> InternedStr {
         if self.spans.len() >= MAX_INTERNED {
             return InternedStr::EMPTY;

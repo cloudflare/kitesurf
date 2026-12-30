@@ -486,3 +486,35 @@ fn link_flag_tracks_href_on_html_link_elements() {
     );
     assert_ne!(anchor.flags & super::EL_IS_LINK, 0);
 }
+#[test]
+fn rare_element_data_size() {
+    use std::cell::Cell;
+    use markup5ever::{Namespace, Prefix};
+    use servo_arc::Arc;
+    use style::properties::PropertyDeclarationBlock;
+    use style::shared_lock::Locked;
+    use crate::element::{RareElementData, ReplacedData};
+    use crate::NodeId;
+    struct Old {
+        prefix: Option<Prefix>,
+        custom_ns: Option<Namespace>,
+        inline_style: Option<Arc<Locked<PropertyDeclarationBlock>>>,
+        shadow_root: Option<NodeId>,
+        template_contents: Option<NodeId>,
+        before_pseudo: Option<NodeId>,
+        after_pseudo: Option<NodeId>,
+        marker_pseudo: Option<NodeId>,
+        replaced: Option<Box<ReplacedData>>,
+        selected_option: Option<NodeId>,
+        is_value: Option<Box<str>>,
+        select_has_selection: bool,
+        may_have_animations: Cell<bool>,
+        extra_state: u64,
+        attr_len_overflow: u32,
+        class_len_overflow: u32,
+    }
+    let before = std::mem::size_of::<Old>();
+    let after = std::mem::size_of::<RareElementData>();
+    assert_eq!(before, 96);
+    assert_eq!(after, 128);
+}

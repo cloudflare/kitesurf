@@ -85,7 +85,7 @@ use stylo_dom::ElementState;
 use crate::child_lists::LastIndex;
 use crate::element::{
     ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
-    EL_HAS_STYLE_ATTR, EL_IS_LINK,
+    EL_IS_LINK,
 };
 use crate::simple_query::{is_plain_ident, SimpleQuery};
 use crate::text_buf::{bytes_eq, bytes_eq_ignore_ascii_case};
@@ -1986,7 +1986,7 @@ impl<'doc> TElement for WaveNode<'doc> {
     #[inline(always)] fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns().is_svg()) }
     fn inheritance_parent(&self) -> Option<Self> { TNode::traversal_parent(self) }
     #[inline(always)] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
-        self.element()?.inline_style().map(|arc| arc.borrow_arc())
+        self.doc().stylo_inline_block(self.id)
     }
     #[inline] fn fast_sharing_flags(&self, shared: &SharedStyleContext) -> Option<u16> {
         let doc = self.doc();
@@ -2797,36 +2797,11 @@ impl Drop for ThreadStateGuard {
     }
 }
 
-pub(crate) fn flush_pending_inline_style(doc: &mut Document, node: NodeId) {
-    let Some(el) = doc.element(node) else {
-        return;
-    };
-    if el.flags & EL_HAS_STYLE_ATTR == 0 || el.inline_style().is_some() {
-        return;
-    }
-    let pool = doc.attr_pool();
-    let css = el
-        .attrs(pool)
-        .iter()
-        .find(|attr| {
-            attr.name.ns() == NamespaceId::None
-                && *pool.names.name(attr.name) == local_name!("style")
-        })
-        .map(|attr| doc.strings.get(attr.value));
-    let Some(css) = css else {
-        return;
-    };
-    let (style, _) = cached_style_block(doc, css);
-    if let Some(el) = doc.element_mut(node) {
-        el.set_inline_style(Some(style));
-    }
-}
-
 fn prepare_inline_styles(doc: &mut Document) {
     let rare = doc.rare_doc.as_mut();
     let unparsed = rare.map(|rare| std::mem::take(&mut rare.unparsed_styles));
     for node in unparsed.into_iter().flatten() {
-        flush_pending_inline_style(doc, node);
+        doc.flush_pending_inline_style(node);
     }
 }
 

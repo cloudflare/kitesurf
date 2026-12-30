@@ -133,3 +133,26 @@ fn names_are_told_apart_by_where_they_are_properties() {
         assert_eq!(dom.style_name_kinds(name), kinds, "{name}");
     }
 }
+
+#[test]
+fn a_write_keeps_the_old_text_and_a_clone_apart() {
+    let (dom, t) = page("<p id=t style='color:red'>x</p>");
+    let old = dom.inline_style_text(t);
+    assert!(set(&dom, t, "color", "blue"));
+    assert_eq!(old, "color: red;");
+    assert_eq!(dom.inline_style_text(t), "color: blue;");
+    let copy = dom.deep_clone_node(t);
+    assert!(set(&dom, t, "color", "green"));
+    assert_eq!(dom.inline_style_text(t), "color: green;");
+    assert_eq!(dom.inline_style_text(copy), "color: blue;");
+    assert!(has_style(&dom, copy, "color: blue;"));
+}
+
+#[test]
+fn custom_properties_keep_their_case_and_text() {
+    let (dom, t) = page("<p id=t style='--Foo: A b'></p>");
+    assert!(set(&dom, t, "--Bar", "X y"));
+    assert_eq!(dom.inline_style_value(t, "--Foo"), "A b");
+    assert_eq!(dom.inline_style_value(t, "--Bar"), "X y");
+    assert!(has_style(&dom, t, "--Foo: A b; --Bar: X y;"));
+}

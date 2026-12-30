@@ -73,11 +73,10 @@ fn parses_html5_document_with_style_attributes_and_doctype() {
 
 #[test]
 fn style_attributes_with_urls_and_escapes_parse_at_once_and_keep_the_base_then() {
-    let mut doc = parse(
-        "<div id=u style='background-image:url(a.png)'>x</div>\
-         <div id=e style='\\62 ackground:red'>y</div>\
-         <base href='/sub/'>",
-    );
+    let html = "<div id=u style='background-image:url(a.png)'>x</div>\
+                <div id=e style='\\62 ackground:red'>y</div>\
+                <base href='/sub/'>";
+    let mut doc = parse(html);
     let find = |doc: &Document, sel: &str| {
         doc.query_selector(doc.root(), sel)
             .ok()
@@ -96,6 +95,24 @@ fn style_attributes_with_urls_and_escapes_parse_at_once_and_keep_the_base_then()
         _ => None,
     };
     assert_eq!(url.as_deref(), Some("https://example.test/a.png"));
+    let mut sand_doc = parse(html);
+    sand_doc.resolve_styles();
+    let dom = crate::sand_dom::SandDom::new(&sand_doc);
+    let config = sand::SandConfig {
+        ua_stylesheet: crate::ua_css::HTML_UA_CSS.to_owned(),
+        ..sand::SandConfig::default()
+    };
+    let owned = crate::sand_dom::collect_author_sheets(&sand_doc);
+    let sheets: Vec<_> = owned.iter().map(|s| s.as_sheet()).collect();
+    let index = sand::cascade::DocumentIndex::build_with_owners(&dom, &dom, &config, &sheets);
+    let styles = index.resolve(&sand::dom::DefaultFontMetrics);
+    let u = find(&sand_doc, "#u");
+    let style = styles.style_for(u.index() as usize);
+    let css = styles
+        .pool
+        .serialize_property(style, "background-image")
+        .unwrap_or_default();
+    assert!(css.contains("https://example.test/a.png"), "{css}");
 }
 
 #[test]

@@ -21,6 +21,7 @@ use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
 use crate::names::{NameKey, NameTable};
+use crate::sand_inline::InlineStyle;
 use crate::text_buf::{more_than_eighth_spare, InternedStr, StringInterner, TextSpan};
 use crate::NodeId;
 
@@ -523,7 +524,10 @@ impl ShadowRootData {
 pub struct RareElementData {
     pub prefix: Option<Prefix>,
     pub custom_ns: Option<Namespace>,
-    pub inline_style: Option<Arc<Locked<PropertyDeclarationBlock>>>,
+    /// Sand's declarations of the `style` attribute, the source of truth for `element.style`.
+    pub inline_style: Option<InlineStyle>,
+    /// The block Stylo reads, parsed from `inline_style`'s text on its first ask; cut with Stylo.
+    pub(crate) stylo_inline: OnceLock<Arc<Locked<PropertyDeclarationBlock>>>,
     pub shadow_root: Option<NodeId>,
     pub template_contents: Option<NodeId>,
     pub before_pseudo: Option<NodeId>,
@@ -694,16 +698,36 @@ impl ElementData {
         self.rare().and_then(|r| r.is_value.as_deref())
     }
 
-    /// Return the parsed inline `style=""` declaration block, if any.
-    pub fn inline_style(&self) -> Option<&Arc<Locked<PropertyDeclarationBlock>>> {
+    /// Return the inline `style` attribute's declarations, if any.
+    pub fn inline_style(&self) -> Option<&InlineStyle> {
         self.rare().and_then(|r| r.inline_style.as_ref())
     }
 
-    /// Set or clear the parsed inline `style=""` declaration block.
-    pub fn set_inline_style(&mut self, style: Option<Arc<Locked<PropertyDeclarationBlock>>>) {
+    /// Set or clear the inline `style` attribute's declarations.
+    pub fn set_inline_style(&mut self, style: Option<InlineStyle>) {
         if style.is_some() || self.rare.get().is_some() {
-            self.ensure_rare().inline_style = style;
+            let rare = self.ensure_rare();
+            rare.inline_style = style;
+            rare.stylo_inline = OnceLock::new();
         }
+    }
+
+    /// Apply `change` to the inline declarations; a change drops the block Stylo made.
+    pub(crate) fn change_inline_style(
+        &mut self,
+        change: impl FnOnce(&mut InlineStyle) -> bool,
+    ) -> bool {
+        let Some(rare) = self.rare.get_mut().map(|rare| &mut **rare) else {
+            return false;
+        };
+        let Some(style) = rare.inline_style.as_mut() else {
+            return false;
+        };
+        let changed = change(style);
+        if changed {
+            rare.stylo_inline = OnceLock::new();
+        }
+        changed
     }
 
     /// Return the attached shadow root node id, if any.

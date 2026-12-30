@@ -1,6 +1,5 @@
 use markup5ever::LocalName;
-use style::properties::{PropertyDeclarationBlock, PropertyId};
-use style::stylesheets::UrlExtraData;
+use sand::limits::StyleLimits;
 
 use crate::{Document, NamespaceId, NodeId, SetAttrOutcome, ShadowRootMode};
 
@@ -14,16 +13,10 @@ fn page(html: &str) -> (Document, NodeId) {
     (doc, p)
 }
 
-/// Takes one property out. A new value would need a parser context, and how values are parsed
-/// is for the tests of the core.
+/// Takes one property out, through Sand's declarations.
 fn remove(doc: &mut Document, node: NodeId, name: &str) -> bool {
-    let id = PropertyId::parse_enabled_for_all_content(name).expect("a property");
-    doc.change_inline_style(node, |block, _| {
-        let first = block.first_declaration_to_remove(&id)?;
-        let mut changed = block.clone();
-        changed.remove_property(&id, first);
-        Some(changed)
-    })
+    let limits = StyleLimits::default();
+    doc.change_inline_style(node, |style| style.remove(name, &limits).is_some())
 }
 
 fn style_text(doc: &Document, node: NodeId) -> Option<&str> {
@@ -54,12 +47,17 @@ fn the_text_follows_the_declarations() {
 #[test]
 fn repeated_changes_store_one_string_and_a_new_text_forgets_it() {
     let (mut doc, p) = page("<p style='color:red'>x</p>");
-    let empty =
-        |_: &PropertyDeclarationBlock, _: &UrlExtraData| Some(PropertyDeclarationBlock::new());
-    assert!(doc.change_inline_style(p, empty));
+    let limits = StyleLimits::default();
+    let empty = |doc: &mut Document, node: NodeId| {
+        doc.change_inline_style(node, |style| {
+            style.set_css_text("", &limits);
+            true
+        })
+    };
+    assert!(empty(&mut doc, p));
     let strings = doc.strings.len();
     for _ in 0..100 {
-        assert!(doc.change_inline_style(p, empty));
+        assert!(empty(&mut doc, p));
     }
     assert_eq!(doc.strings.len(), strings);
     assert_eq!(doc.strings.deferred_count(), 1);
@@ -77,10 +75,10 @@ fn repeated_changes_store_one_string_and_a_new_text_forgets_it() {
     );
     assert_eq!(doc.strings.deferred_count(), 0);
     assert_eq!(style_text(&doc, p), Some("top:0"));
-    assert!(doc.change_inline_style(p, empty));
+    assert!(empty(&mut doc, p));
     doc.remove_attr(p, &LocalName::from("style"), NamespaceId::None);
     assert_eq!(doc.strings.deferred_count(), 0);
-    assert!(doc.change_inline_style(p, empty));
+    assert!(empty(&mut doc, p));
     doc.remove_node(p);
     assert_eq!(doc.strings.deferred_count(), 0);
 }
@@ -151,4 +149,86 @@ fn a_copy_has_its_own_text() {
     assert!(remove(&mut doc, p, "top"));
     assert_eq!(style_text(&doc, copy), Some("top: 0px;"));
     assert_eq!(style_text(&doc, p), Some(""));
+}
+#[test]
+fn a_write_to_many_declarations_copies_none_of_them() {
+    let css = (0..50)
+        .map(|i| format!("--p{i}:{i}px"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let (mut doc, p) = page(&format!("<p style='{css}'>x</p>"));
+    let limits = StyleLimits::default();
+    assert!(doc.change_inline_style(p, |style| style.set("left", "1px", false, &limits)));
+    crate::sand_inline::BLOCK_CLONES.store(0, std::sync::atomic::Ordering::Relaxed);
+    for i in 2..12 {
+        let value = format!("{i}px");
+        assert!(doc.change_inline_style(p, |style| style.set("left", &value, false, &limits)));
+    }
+    assert_eq!(
+        crate::sand_inline::BLOCK_CLONES.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[test]
+fn a_copy_keeps_its_own_declarations_after_a_write() {
+    let (mut doc, p) = page("<p style='top:0;left:0'>x</p>");
+    assert!(remove(&mut doc, p, "left"));
+    let copy = doc.deep_clone_node(p);
+    assert!(remove(&mut doc, p, "top"));
+    assert_eq!(style_text(&doc, p), Some(""));
+    assert_eq!(style_text(&doc, copy), Some("top: 0px;"));
+    let limits = StyleLimits::default();
+    assert!(doc.change_inline_style(copy, |s| s.set("left", "5px", false, &limits)));
+    assert_eq!(style_text(&doc, copy), Some("top: 0px; left: 5px;"));
+    assert_eq!(style_text(&doc, p), Some(""));
+}
+
+#[test]
+fn remove_attribute_forgets_the_edited_text() {
+    let (mut doc, p) = page("<p style='top:0'>x</p>");
+    assert!(remove(&mut doc, p, "top"));
+    assert!(doc.remove_attr(p, &LocalName::from("style"), NamespaceId::None));
+    assert_eq!(style_text(&doc, p), None);
+    assert_eq!(doc.strings.deferred_count(), 0);
+}
+
+#[test]
+fn invalid_and_unchanged_writes_leave_the_text_alone() {
+    let (mut doc, p) = page("<p style='color:red'>x</p>");
+    let limits = StyleLimits::default();
+    assert!(!doc.change_inline_style(p, |s| s.set("color", "nonsense", false, &limits)));
+    assert!(!doc.change_inline_style(p, |s| s.set("color", "red", false, &limits)));
+    assert_eq!(style_text(&doc, p), Some("color:red"));
+    assert!(doc.change_inline_style(p, |s| s.set("color", "red", true, &limits)));
+    assert_eq!(style_text(&doc, p), Some("color: red !important;"));
+    let style = doc.element(p).expect("p").inline_style().expect("style");
+    assert!(style.is_important("color", &limits));
+}
+
+#[test]
+fn custom_properties_keep_their_case_and_text() {
+    let (mut doc, p) = page("<p style='--Foo: A b;'>x</p>");
+    let limits = StyleLimits::default();
+    assert!(doc.change_inline_style(p, |s| s.set("--Bar", "X y", false, &limits)));
+    let style = doc.element(p).expect("p").inline_style().expect("style");
+    assert_eq!(style.value("--Foo", &limits).as_deref(), Some("A b"));
+    assert_eq!(style.value("--Bar", &limits).as_deref(), Some("X y"));
+    assert_eq!(style_text(&doc, p), Some("--Foo: A b; --Bar: X y;"));
+}
+
+#[test]
+fn a_longhand_change_rewrites_its_shorthand() {
+    let (mut doc, p) = page("<p style='margin:1px 2px'>x</p>");
+    let limits = StyleLimits::default();
+    assert!(doc.change_inline_style(p, |s| s.set("margin-left", "3px", false, &limits)));
+    assert_eq!(style_text(&doc, p), Some("margin: 1px 2px 1px 3px;"));
+    assert_eq!(
+        doc.element(p)
+            .expect("p")
+            .inline_style()
+            .expect("style")
+            .css_text(&limits),
+        "margin: 1px 2px 1px 3px;"
+    );
 }
