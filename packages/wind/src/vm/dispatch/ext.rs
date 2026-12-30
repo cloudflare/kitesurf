@@ -15,6 +15,44 @@ macro_rules! ext_arm {
                 $pc = $ipc.wrapping_add(2);
                 continue;
             }
+        } else if op_byte == ExtOp::NewClosure as u8 {
+            let closure = crate::vm::upvalue::new_closure_fast($vm, payload);
+            if !closure.is_empty() {
+                $pin.set_reg(usize::from(decode_bx($word) as u8), closure);
+                $pc = $ipc.wrapping_add(2);
+                continue;
+            }
+        } else if op_byte == ExtOp::NewConstArray as u8 {
+            let array = crate::vm::ext::new_const_array_fast($vm, payload);
+            if !array.is_empty() {
+                $pin.set_reg(usize::from(decode_bx($word) as u8), array);
+                $pc = $ipc.wrapping_add(2);
+                continue;
+            }
+        } else if op_byte == ExtOp::NewArray as u8 {
+            let array = with_registers!(
+                $vm,
+                $pin,
+                crate::vm::ext::new_array_direct($vm, $pin, payload)
+            );
+            $pin.set_reg(usize::from(decode_bx($word) as u8), array);
+            $pc = $ipc.wrapping_add(2);
+            continue;
+        } else if op_byte == ExtOp::BitNot as u8 {
+            let value = $pin.reg(usize::from(payload as u8));
+            if value.is_i32() {
+                $pin.set_reg(
+                    usize::from(decode_bx($word) as u8),
+                    Value::from_i32(!value.as_i32_unchecked()),
+                );
+                $pc = $ipc.wrapping_add(2);
+                continue;
+            } else if value.is_f64() {
+                let int = crate::builtins::number_ops::to_int32(value.as_f64_unchecked());
+                $pin.set_reg(usize::from(decode_bx($word) as u8), Value::from_i32(!int));
+                $pc = $ipc.wrapping_add(2);
+                continue;
+            }
         } else if op_byte == ExtOp::Yield as u8 {
             if $vm.parked_gen.is_some()
                 && let Some(next_pc) = crate::vm::iter::yield_parked_running(
