@@ -98,6 +98,16 @@ pub enum PseudoElement {
     Never,
 }
 
+impl PseudoElement {
+    /// Whether the cascade computes this pseudo-element eagerly, as Stylo's eager set does.
+    pub const fn is_eager(self) -> bool {
+        matches!(
+            self,
+            Self::Before | Self::After | Self::FirstLine | Self::FirstLetter | Self::Selection
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RightmostKey {
     Id(String),

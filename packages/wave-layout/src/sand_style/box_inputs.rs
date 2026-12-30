@@ -8,7 +8,6 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use sand::cascade::{apply::ResolveEnv, rule_index::RuleIndex, DocumentStyles};
-use sand::computed::bg_filters::BgImage;
 use sand::computed::{
     BorderStyle, DisplayMode as SandDisplay, FloatSide as SandFloat,
     ListStyleType as SandListStyleType, PositionKind as SandPosition, StyleId, StylePool,
@@ -74,57 +73,7 @@ pub fn has_counters(pool: &StylePool, style: StyleId) -> bool {
 }
 
 pub fn counter_ops(pool: &StylePool, style: StyleId) -> Vec<CounterOp> {
-    let mut ops = Vec::new();
-    push_counter_ops(pool, style, PropertyId::CounterReset, &mut ops);
-    push_counter_ops(pool, style, PropertyId::CounterIncrement, &mut ops);
-    push_counter_ops(pool, style, PropertyId::CounterSet, &mut ops);
-    ops
-}
-
-fn push_counter_ops(pool: &StylePool, style: StyleId, prop: PropertyId, ops: &mut Vec<CounterOp>) {
-    let Some(items) = counter_items(pool, style, prop) else {
-        return;
-    };
-    let mut index = 0usize;
-    while index < items.len() {
-        let (name, reversed) = match &items[index] {
-            ExtValue::Ident(name) => (name.as_ref(), false),
-            ExtValue::Func {
-                name: "reversed",
-                args,
-            } => match args.as_ref() {
-                ExtValue::Ident(name) => (name.as_ref(), true),
-                _ => {
-                    index += 1;
-                    continue;
-                }
-            },
-            _ => {
-                index += 1;
-                continue;
-            }
-        };
-        index += 1;
-        let value = match items.get(index) {
-            Some(ExtValue::Integer(value)) => {
-                index += 1;
-                *value
-            }
-            _ if prop == PropertyId::CounterIncrement => 1,
-            _ => 0,
-        };
-        let name = name.to_owned();
-        let op = match prop {
-            PropertyId::CounterReset => CounterOp::Reset {
-                name,
-                value,
-                reversed,
-            },
-            PropertyId::CounterIncrement => CounterOp::Increment { name, delta: value },
-            _ => CounterOp::Set { name, value },
-        };
-        ops.push(op);
-    }
+    super::markers::counter_ops_from_computed(pool, style)
 }
 
 pub fn quotes(pool: &StylePool, style: StyleId) -> Vec<(String, String)> {
@@ -223,15 +172,7 @@ fn table_edge(width: f32, style: BorderStyle) -> TableEdge {
 }
 
 pub fn marker_image_size(doc: &Document, pool: &StylePool, style: StyleId) -> Option<NaturalSize> {
-    let b = pool.get(style);
-    let Some(ExtValue::Image(img)) = pool.ext_value(b.ext, PropertyId::ListStyleImage) else {
-        return None;
-    };
-    match img.as_ref() {
-        BgImage::Url(url) => doc.marker_image_size(url),
-        BgImage::None => None,
-        _ => Some(NaturalSize::default()),
-    }
+    super::markers::marker_image_size(doc, pool, style)
 }
 
 pub fn list_style_type(pool: &StylePool, style: StyleId) -> (ListStyleType, Option<String>) {

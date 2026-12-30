@@ -128,6 +128,8 @@ pub trait ElementAttrs {
 pub struct ResolveEnv<'a> {
     /// The element is the document root, so its `rlh` starts from the initial line height.
     pub is_root: bool,
+    /// The element is in the MathML namespace, where `display: math` keeps its inside value.
+    pub is_mathml: bool,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub container_width: f32,
@@ -424,6 +426,7 @@ struct ApplyState<'s> {
     bg_is_current: bool,
     root_line_height: f32,
     is_root: bool,
+    is_mathml: bool,
     keyword_font_size: bool,
     specified_zoom: f32,
     effective_zoom: f32,
@@ -471,6 +474,7 @@ impl<'s> ApplyState<'s> {
             bg_is_current: false,
             root_line_height: pool.root_line_height,
             is_root: false,
+            is_mathml: false,
             keyword_font_size: false,
             specified_zoom: 1.0,
             effective_zoom,
@@ -884,6 +888,13 @@ impl<'s> ApplyState<'s> {
         {
             self.box_style.flags |= FLAG_ORIGINAL_INLINE_LEVEL;
         }
+        if !self.is_mathml {
+            self.box_style.display = match self.box_style.display {
+                DisplayMode::Math => DisplayMode::Inline,
+                DisplayMode::BlockMath => DisplayMode::Block,
+                other => other,
+            };
+        }
         let blockified = blockify_display(self.box_style.display);
         if blockified != self.box_style.display
             && (abs_or_float || self.parent_facts.is_flex_grid())
@@ -1056,6 +1067,7 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
         state.is_root = true;
         state.root_line_height = INITIAL_ROOT_LINE_HEIGHT;
     }
+    state.is_mathml = env.is_mathml;
     let style = apply_with_state(
         &mut state,
         winners,
@@ -2631,6 +2643,7 @@ fn blockify_display(display: DisplayMode) -> DisplayMode {
         DisplayMode::InlineGrid => DisplayMode::Grid,
         DisplayMode::InlineTable => DisplayMode::Table,
         DisplayMode::InlineListItem | DisplayMode::InlineFlowRootListItem => DisplayMode::ListItem,
+        DisplayMode::Math => DisplayMode::BlockMath,
         other => other,
     }
 }
@@ -2646,6 +2659,7 @@ fn is_inline_level(display: DisplayMode) -> bool {
             | DisplayMode::InlineListItem
             | DisplayMode::InlineFlowRootListItem
             | DisplayMode::Ruby
+            | DisplayMode::Math
     )
 }
 

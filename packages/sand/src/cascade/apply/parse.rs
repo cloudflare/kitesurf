@@ -106,7 +106,7 @@ pub(crate) fn parse_text_orientation(v: &str) -> Option<TextOrientation> {
 }
 
 enum_parsers!(
-    (parse_display_keyword, DisplayMode, [None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer]);
+    (parse_display_keyword, DisplayMode, [None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, BlockMath, Math, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer]);
     (parse_position, PositionKind, [Static, Relative, Absolute, Fixed, Sticky]);
     (parse_float_physical, FloatSide, [None, Left, Right]);
     (parse_clear_physical, ClearSide, [None, Left, Right, Both]);
@@ -142,7 +142,7 @@ pub(crate) fn parse_overflow(v: &str) -> Option<OverflowMode> {
 
 fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     const ALIASES: &[(&str, (DisplayMode, bool))] = &[
-        ("math", (DisplayMode::Inline, false)),
+        ("math", (DisplayMode::Math, false)),
         ("flow", (DisplayMode::Block, false)),
         ("-webkit-box", (DisplayMode::Flex, true)),
         ("-webkit-flex", (DisplayMode::Flex, false)),
@@ -207,7 +207,8 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
         (Out::Inline, In::Flow) if list_item => Some(DisplayMode::InlineListItem),
         (Out::Inline, In::FlowRoot) if list_item => Some(DisplayMode::InlineFlowRootListItem),
         _ if list_item => None,
-        (Out::Block, In::Flow | In::Math) => Some(DisplayMode::Block),
+        (Out::Block, In::Flow) => Some(DisplayMode::Block),
+        (Out::Block, In::Math) => Some(DisplayMode::BlockMath),
         (Out::Block, In::FlowRoot) => Some(DisplayMode::FlowRoot),
         (Out::Block, In::Flex) => Some(DisplayMode::Flex),
         (Out::Block, In::Grid) => Some(DisplayMode::Grid),
@@ -215,7 +216,7 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
         (Out::Block, In::Ruby) => Some(DisplayMode::BlockRuby),
         (Out::Inline, In::Flow) => Some(DisplayMode::Inline),
         (Out::Inline, In::FlowRoot) => Some(DisplayMode::InlineBlock),
-        (Out::Inline, In::Math) => Some(DisplayMode::Inline),
+        (Out::Inline, In::Math) => Some(DisplayMode::Math),
         (Out::Inline, In::Flex) => Some(DisplayMode::InlineFlex),
         (Out::Inline, In::Grid) => Some(DisplayMode::InlineGrid),
         (Out::Inline, In::Table) => Some(DisplayMode::InlineTable),

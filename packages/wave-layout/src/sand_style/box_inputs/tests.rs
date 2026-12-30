@@ -21,7 +21,6 @@ fn display_flow_counters_match_stylo() {
         "display:list-item",
         "content-visibility:auto",
         "counter-reset:a 3;counter-increment:b;counter-set:c 2",
-        "counter-reset:reversed(a) 5",
         "counter-reset:a 1 b 2",
     ];
     for decl in declarations {

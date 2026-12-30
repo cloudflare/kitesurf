@@ -5,15 +5,21 @@
 //! Marker, counter and inline-classification reads from a Sand computed style.
 
 use rustc_hash::FxHashSet;
+use sand::cascade::DocumentStyles;
 use sand::computed::{self as sc, bg_filters::BgImage, StyleId, StylePool};
 use sand::properties::{ext::ExtValue, PropertyId};
+use sand::selectors::PseudoElement;
 use sand::syntax::unescape_css;
+use wave_dom::element::NamespaceId;
 use wave_dom::{element::ElementData, Document, NaturalSize, NodeId};
 
 use super::box_style;
+use super::box_inputs::pseudo_style as pseudo_style_id;
+use super::counter_styles::{parse_counter_style_ref, CounterStyleRef, SandAuthorCounterStyles};
+use crate::box_builder::markers::marker_style_from_box;
 use crate::box_builder::{default_display_for_element, is_replaced_tag, InlineCheck};
-use crate::counters::CounterOp;
-use crate::style_extract::{BorderCollapse, BoxStyle, DisplayMode, LengthPct};
+use crate::counters::{CounterOp, MarkerStyle};
+use crate::style_extract::{BorderCollapse, BoxStyle, DisplayMode, LengthPct, ListStyleType};
 
 pub fn computed_inline_check(
     doc: &Document,
@@ -245,17 +251,134 @@ pub fn list_style_type(pool: &StylePool, style: StyleId) -> ListStyle {
 }
 
 pub fn add_quotes(pool: &StylePool, style: StyleId, chars: &mut FxHashSet<char>) {
-    let ext = pool.get(style).ext;
-    match pool.ext_value(ext, PropertyId::Quotes) {
-        None | Some(ExtValue::Keyword("auto")) => {
-            chars.extend("\u{201C}\u{201D}\u{2018}\u{2019}".chars());
-        }
-        _ => {
-            for (open, close) in super::box_inputs::quotes(pool, style) {
+    match style_quotes(pool, style) {
+        Quotes::Auto => chars.extend("\u{201C}\u{201D}\u{2018}\u{2019}".chars()),
+        Quotes::QuoteList(pairs) => {
+            for (open, close) in pairs {
                 chars.extend(open.chars().chain(close.chars()));
             }
         }
     }
+}
+
+/// The `quotes` property: `auto` is not the same as an empty list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Quotes {
+    Auto,
+    QuoteList(Vec<(String, String)>),
+}
+
+pub fn style_quotes(pool: &StylePool, style: StyleId) -> Quotes {
+    let ext = pool.get(style).ext;
+    match pool.ext_value(ext, PropertyId::Quotes) {
+        None | Some(ExtValue::Keyword("auto")) => Quotes::Auto,
+        Some(ExtValue::Keyword("none")) => Quotes::QuoteList(Vec::new()),
+        _ => Quotes::QuoteList(super::box_inputs::quotes(pool, style)),
+    }
+}
+
+pub fn element_quotes(styles: &DocumentStyles, pool: &StylePool, node: NodeId) -> Quotes {
+    style_quotes(pool, styles.style_for(node.index()))
+}
+
+pub fn pseudo_quotes(
+    styles: &DocumentStyles,
+    pool: &StylePool,
+    node: NodeId,
+    pseudo: PseudoElement,
+) -> Quotes {
+    if pseudo.is_eager() {
+        if let Some(style) = styles.pseudo_style_for(node.index(), pseudo) {
+            return style_quotes(pool, style);
+        }
+    }
+    element_quotes(styles, pool, node)
+}
+
+pub fn pseudo_style(
+    styles: &DocumentStyles,
+    pool: &StylePool,
+    node: NodeId,
+    pseudo: PseudoElement,
+) -> Option<BoxStyle> {
+    if !pseudo.is_eager() {
+        return None;
+    }
+    let style = pseudo_style_id(styles, node, pseudo)?;
+    Some(box_style(pool, style))
+}
+
+pub fn pseudo_counter_ops(
+    styles: &DocumentStyles,
+    pool: &StylePool,
+    node: NodeId,
+    pseudo: PseudoElement,
+) -> Vec<CounterOp> {
+    match pseudo_style_id(styles, node, pseudo) {
+        Some(style) => counter_ops_from_computed(pool, style),
+        None => Vec::new(),
+    }
+}
+
+/// A MathML element whose display keeps the MathML inside value lays out only MathML children.
+pub fn is_math_container(
+    doc: &Document,
+    styles: &DocumentStyles,
+    pool: &StylePool,
+    node: NodeId,
+) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    if el.ns() != NamespaceId::MathMl
+        || matches!(&**doc.tag_name(el), "mi" | "mn" | "mo" | "ms" | "mtext")
+    {
+        return false;
+    }
+    let display = pool.get(styles.style_for(node.index())).display;
+    display == sc::DisplayMode::Inline
+        || matches!(display, sc::DisplayMode::Math | sc::DisplayMode::BlockMath)
+}
+
+#[allow(dead_code)]
+pub(crate) fn marker_style_from_computed(
+    pool: &StylePool,
+    style: StyleId,
+    scope: NodeId,
+    author: &mut SandAuthorCounterStyles<'_>,
+) -> MarkerStyle {
+    match list_style_type(pool, style) {
+        ListStyle::None => MarkerStyle::None,
+        ListStyle::Text(text) => MarkerStyle::Text(text),
+        ListStyle::Counter(text) => {
+            let value = parse_counter_style_ref(&text);
+            match (author.find(&value, scope), &value) {
+                (Some(style), _) => MarkerStyle::Author(style),
+                (None, CounterStyleRef::Name(name)) => MarkerStyle::from_name(name),
+                (None, CounterStyleRef::Symbols { .. }) => MarkerStyle::None,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn marker_style_for(
+    styles: &DocumentStyles,
+    pool: &StylePool,
+    node: NodeId,
+    pseudo: Option<PseudoElement>,
+    scope: NodeId,
+    fallback: ListStyleType,
+    author: &mut SandAuthorCounterStyles<'_>,
+) -> MarkerStyle {
+    let style = match pseudo {
+        Some(pseudo) => styles.pseudo_style_for(node.index(), pseudo),
+        None => Some(styles.style_for(node.index())),
+    };
+    let Some(style) = style else {
+        return marker_style_from_box(fallback);
+    };
+    marker_style_from_computed(pool, style, scope, author)
 }
 
 #[cfg(test)]

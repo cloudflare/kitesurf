@@ -965,6 +965,7 @@ pub fn resolve_env<'a, M: MediaEnv, F: FontMetrics>(media: &M, fonts: &'a F) -> 
     };
     ResolveEnv {
         is_root: false,
+        is_mathml: false,
         viewport_width: media.viewport_width(),
         viewport_height: media.viewport_height(),
         container_width: media.viewport_width(),
@@ -1906,6 +1907,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> ResolveEnv<'a> {
         let mut env = self.env;
         env.element_id = node.0;
+        env.is_mathml = self.dom.namespace(node) == crate::dom::NamespaceId::MathMl;
         if let Some((index, count)) = known_siblings {
             env.sibling_index = index;
             env.sibling_count = count;
