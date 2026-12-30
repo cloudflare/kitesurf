@@ -174,6 +174,21 @@ impl<'a> PlanBuilder<'a> {
         legacy_clip.is_some_and(rect_is_empty)
     }
 
+    /// Whether the stored subtree band of `child` at `origin_y` misses the viewport band.
+    fn band_misses_view(&self, child: Piece, origin_y: f32) -> bool {
+        let Some((top, bottom)) = self
+            .cache
+            .as_deref()
+            .and_then(|cache| cache.index.as_ref())
+            .and_then(|index| index.subtree_band(child))
+        else {
+            return false;
+        };
+        let view_top = self.viewport_clip.y - CHILD_BAND_SLACK;
+        let view_bottom = self.viewport_clip.y + self.viewport_clip.height + CHILD_BAND_SLACK;
+        origin_y + bottom < view_top || origin_y + top > view_bottom
+    }
+
     pub(super) fn collect_scope(
         &mut self,
         main: &mut ContextBuckets,
@@ -203,6 +218,10 @@ impl<'a> PlanBuilder<'a> {
                 }
             }
             let (origin, clip, own_transformed) = self.child_state(&pending, child, facts);
+            if self.band_misses_view(child, origin.y) {
+                plan.culled_count += 1;
+                continue;
+            }
             let transformed = pending.ancestor_transformed || own_transformed;
             let in_fixed = pending.ancestor_in_fixed || facts.is_fixed_position;
             let skips_contents = facts.skips_contents;
