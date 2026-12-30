@@ -313,13 +313,15 @@ fn scan_url_args(raw: &str, bytes: &[u8], mut i: usize) -> usize {
     }
     bytes.len()
 }
-
 fn push_escape(raw: &str, i: usize, out: &mut String) -> usize {
     let bytes = raw.as_bytes();
     let Some(&b) = bytes.get(i) else {
         out.push('\u{FFFD}');
         return i;
     };
+    if is_newline(b) {
+        return skip_ws_byte(bytes, i);
+    }
     if !b.is_ascii_hexdigit() {
         let (ch, len) = char_at(raw, i);
         out.push(ch);

@@ -264,6 +264,7 @@ fn random_has_invalidation_marks_match_full_resolve() {
         let target = *rng.pick(&elements);
         let node = ids[target + 1];
         let change_kind = rng.below(6);
+        let mut inserted = None;
         let (changes, change_node): (Vec<Change<'_>>, NodeId) = match change_kind {
             0 => {
                 let class = *rng.pick(&["a", "b", "c"]);
@@ -312,6 +313,7 @@ fn random_has_invalidation_marks_match_full_resolve() {
                 });
                 let (after, new_ids) = build_dom(&specs);
                 dom = after;
+                inserted = Some(new_ids[specs.len()]);
                 (vec![Change::Children], new_ids[parent])
             }
             _ => {
@@ -348,6 +350,9 @@ fn random_has_invalidation_marks_match_full_resolve() {
                     };
                     marks.push((id, reach));
                 });
+        }
+        if let Some(child) = inserted {
+            marks.push((child, Reach::Subtree));
         }
         let mut restyled = Vec::new();
         let env = resolve_env(&media, &fonts);

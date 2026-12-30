@@ -4157,7 +4157,7 @@ mod tests {
     }
 
     fn sand_property(dom: &crate::DomHandle, selector: &str, property: &str) -> Option<String> {
-        let handle = dom.query_selector(selector)? as u32;
+        let handle = dom.query_selector(selector).ok()? as u32;
         let node = dom.resolve_node_id(handle)?;
         let doc = dom.doc_for_test().borrow();
         let styles = doc.styles();
