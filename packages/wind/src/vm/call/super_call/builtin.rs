@@ -26,7 +26,7 @@ use super::super::super::instance_of::{
 use super::{set_caller_pc, store_reg};
 
 #[inline(always)]
-fn next_hop_fuel(vm: &Vm, hops: u64) -> Option<(u64, u64)> {
+pub(super) fn next_hop_fuel(vm: &Vm, hops: u64) -> Option<(u64, u64)> {
     let fuel = vm.fuel;
     if hops == 0 || fuel == u64::MAX {
         return Some((fuel, vm.work_remainder));

@@ -73,6 +73,11 @@ impl PackedResume {
             pc,
         })
     }
+
+    #[inline(always)]
+    pub(crate) fn is_some(self) -> bool {
+        self.into_option().is_some()
+    }
 }
 
 impl PackedResume {

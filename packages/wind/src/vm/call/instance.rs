@@ -193,6 +193,7 @@ pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> (u16, bool) {
                     != SlabClass::for_prop_count(need.max(1))
             {
                 crate::vm::instance_of::clear_ctor_cache_for_proto(vm, proto);
+                vm.call_cache.clear_derived_for_proto(proto);
             }
         }
     } else {

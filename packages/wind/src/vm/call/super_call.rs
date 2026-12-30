@@ -29,7 +29,9 @@ use super::{CallSite, instance, is_default_derived_ctor};
 
 mod builtin;
 mod bound;
+mod derived;
 pub(super) use bound::construct_bound_slow;
+pub(super) use derived::{DERIVED_CACHE_ENTRIES, DerivedCtorEntry, SuperCtorEntry, SuperFlatPlan};
 pub(in crate::vm::call) use builtin::alloc_class0_payload;
 pub(in crate::vm::call) use builtin::construct_direct_error;
 pub(crate) use builtin::construct_native_with_shim;
@@ -62,7 +64,7 @@ enum PushOutcome {
 }
 
 enum Found {
-    Target(Target),
+    Target(Target, u16),
     Builtin(u8),
     None,
     OutOfFuel,
@@ -234,6 +236,12 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         let frame = push(vm, &target, place);
         return PackedResume::some(Resume::at_code(vm, &frame, code));
     }
+    if vm.call_cache.has_derived_ctors() {
+        let res = derived::push_derived_fast_slot(vm, callee, site);
+        if res.is_some() {
+            return res;
+        }
+    }
     push_construct_miss_slot(vm, callee, site)
 }
 
@@ -325,16 +333,27 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
     if !target.entry.has(ways) {
         if marks & FLAG_CTOR != 0
             && (word3 >> 32) as u32 == 1
-            && parent_may_be_builtin(vm, g0)
             && is_default_derived_ctor(vm, callee, chunk)
         {
-            return builtin::construct_default_derived_fast(vm, callee, g0, g1, site);
+            if parent_may_be_builtin(vm, g0) {
+                let res = builtin::construct_default_derived_fast(vm, callee, g0, g1, site);
+                if res.is_some() {
+                    return res;
+                }
+            }
+            return derived::construct_default_derived_js_miss(vm, callee, g0, g1, site);
         }
         return PackedResume::NONE;
     }
     let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
         let sampled = match constructor_prototype_with_header(vm, callee, g0, g1) {
-            Some(Some(proto)) => instance::sampled_flag(vm, proto),
+            Some(Some(proto_id)) => {
+                let sampled = instance::sampled_flag(vm, proto_id);
+                if sampled == 0 {
+                    derived::cache_own_derived_entry(vm, callee, g0, g1, proto_id, target);
+                }
+                sampled
+            }
             _ => FRAME_IS_SAMPLED,
         };
         (Value::EMPTY, sampled)
@@ -737,35 +756,89 @@ fn push_super_fast(vm: &mut Vm, word: u32, payload: u32, resume_pc: u32) -> Pack
         (base + usize::from(arg_base), argc)
     };
     let dest = u16::from((word >> 16) as u8);
-    let target = match working_constructor(vm, parent) {
-        Found::Target(target) => target,
-        Found::Builtin(tag) => {
-            return finish_super_native(vm, tag, new_target, base, dest, first, argc, resume_pc);
+    if flags & FRAME_HAS_COLD == 0 && vm.call_cache.has_super_ctors() {
+        let res = derived::push_super_cached(vm, closure, g0, base, dest, first, argc, resume_pc);
+        if res.is_some() {
+            return res;
         }
-        Found::None | Found::OutOfFuel => return PackedResume::NONE,
+    }
+    let (target, hops) = if let Some((cache_slot, _, slot_class)) = cached_ctor_slot(vm, parent)
+        && (((slot_class >> 24) & 0x7F) as u8) < CTOR_KIND_NATIVE_BASE
+        && let Some((chunk, entry, body, code, upvals, upvals_len)) =
+            ctor_cache_target(vm, cache_slot)
+    {
+        (
+            Target {
+                chunk,
+                closure: parent,
+                entry,
+                body,
+                code,
+                upvals,
+                upvals_len,
+            },
+            0u16,
+        )
+    } else {
+        match working_constructor(vm, parent) {
+            Found::Target(target, hops) => (target, hops),
+            Found::Builtin(tag) => {
+                return finish_super_native(
+                    vm, tag, new_target, base, dest, first, argc, resume_pc,
+                );
+            }
+            Found::None | Found::OutOfFuel => return PackedResume::NONE,
+        }
     };
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return PackedResume::NONE;
     }
-    let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
-        (Value::EMPTY, derived_sampled_flag(vm, new_target))
-    } else {
-        let Some(owner) = new_target.as_object() else {
-            return PackedResume::NONE;
-        };
-        let (og0, og1) = if owner == closure {
-            (g0, g1)
+    let (this, sampled, proto_for_cache, class_for_cache) =
+        if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
+            let proto = if new_target.as_object() == Some(closure) {
+                constructor_prototype_with_header(vm, closure, g0, g1).flatten()
+            } else if let Some((owner, og0, og1)) = callable_header(vm, new_target) {
+                constructor_prototype_with_header(vm, owner, og0, og1).flatten()
+            } else {
+                None
+            };
+            let sampled = proto.map_or(FRAME_IS_SAMPLED, |p| instance::sampled_flag(vm, p));
+            (Value::EMPTY, sampled, proto, SlabClass::Class4)
         } else {
-            let Some((_, og0, og1)) = callable_header(vm, new_target) else {
+            let Some(owner) = new_target.as_object() else {
                 return PackedResume::NONE;
             };
-            (og0, og1)
+            let (og0, og1) = if owner == closure {
+                (g0, g1)
+            } else {
+                let Some((_, og0, og1)) = callable_header(vm, new_target) else {
+                    return PackedResume::NONE;
+                };
+                (og0, og1)
+            };
+            let Some(proto) = constructor_prototype_with_header(vm, owner, og0, og1).flatten()
+            else {
+                return PackedResume::NONE;
+            };
+            let (this, sampled, class) = instance::create_inline_with_class(vm, Some(proto));
+            (this, sampled, Some(proto), class)
         };
-        let Some(proto) = constructor_prototype_with_header(vm, owner, og0, og1).flatten() else {
-            return PackedResume::NONE;
-        };
-        instance::create_inline(vm, Some(proto))
-    };
+    if flags & FRAME_HAS_COLD == 0
+        && sampled == 0
+        && let Some(proto_id) = proto_for_cache
+    {
+        derived::cache_super_entry(
+            vm,
+            closure,
+            g0,
+            g1,
+            parent,
+            proto_id,
+            class_for_cache,
+            hops,
+            target,
+        );
+    }
     let Some((cold_flag, cold_idx)) = new_target_cold(vm, &target, new_target) else {
         return PackedResume::NONE;
     };
@@ -913,6 +986,7 @@ pub(super) fn push_inherited(vm: &mut Vm, callee: ObjectId, site: CallSite) -> S
 /// cache first to skip repeated header, closure, and chunk-arena lookups.
 #[inline(always)]
 fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
+    let mut hops = 0u16;
     loop {
         let Some((index, chunk, marks)) = closure_parts(vm, callee) else {
             if Some(callee) == vm.intrinsics.array_ctor {
@@ -939,11 +1013,11 @@ fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
         if let Some(target) = target_cached(vm, callee, index, chunk, marks)
             && target.entry.has(ways)
         {
-            return Found::Target(target);
+            return Found::Target(target, hops);
         }
         if marks & FLAG_CTOR == 0 || !is_default_derived_ctor(vm, callee, chunk) {
             return match find(vm, callee, index, chunk, marks, ways) {
-                Some(target) => Found::Target(target),
+                Some(target) => Found::Target(target, hops),
                 None => Found::None,
             };
         }
@@ -953,6 +1027,10 @@ fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
         let Some(parent) = vm.heap.proto_of(callee) else {
             return Found::None;
         };
+        let Some(next_hops) = hops.checked_add(1) else {
+            return Found::None;
+        };
+        hops = next_hops;
         callee = parent;
     }
 }
@@ -969,7 +1047,7 @@ fn charge_ctor_hop(vm: &mut Vm) -> bool {
 #[inline(never)]
 fn push_constructor(vm: &mut Vm, start: Start) -> PushOutcome {
     let target = match working_constructor(vm, start.parent) {
-        Found::Target(target) => target,
+        Found::Target(target, _) => target,
         Found::None | Found::Builtin(_) => return PushOutcome::Fallback,
         Found::OutOfFuel => return PushOutcome::OutOfFuel,
     };

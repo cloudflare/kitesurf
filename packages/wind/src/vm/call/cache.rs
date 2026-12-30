@@ -7,6 +7,7 @@ use alloc::boxed::Box;
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkArena, Entry};
 use crate::value::{ChunkId, ObjectId, ShapeId};
+use super::super_call::{DERIVED_CACHE_ENTRIES, DerivedCtorEntry, SuperCtorEntry, SuperFlatPlan};
 use super::start::Target;
 
 const LEN: usize = 1024;
@@ -100,6 +101,9 @@ pub(crate) struct CallCache {
     code_epoch: u32,
     entries: Option<Box<[CallEntry; LEN]>>,
     methods: Option<Box<[MethodEntry; METHOD_LEN]>>,
+    derived_ctors: Option<Box<[DerivedCtorEntry; DERIVED_CACHE_ENTRIES]>>,
+    super_ctors: Option<Box<[SuperCtorEntry; DERIVED_CACHE_ENTRIES]>>,
+    super_flat: Option<Box<[SuperFlatPlan; DERIVED_CACHE_ENTRIES]>>,
 }
 
 impl CallCache {
@@ -110,6 +114,9 @@ impl CallCache {
             code_epoch: 0,
             entries: Some(Box::new([CallEntry::EMPTY; LEN])),
             methods: None,
+            derived_ctors: None,
+            super_ctors: None,
+            super_flat: None,
         }
     }
 
@@ -121,6 +128,9 @@ impl CallCache {
             code_epoch: 0,
             entries: None,
             methods: None,
+            derived_ctors: None,
+            super_ctors: None,
+            super_flat: None,
         }
     }
 
@@ -143,6 +153,79 @@ impl CallCache {
     pub(crate) fn clear_methods(&mut self) {
         if let Some(methods) = self.methods.as_deref_mut() {
             methods.fill(MethodEntry::EMPTY);
+        }
+        if let Some(derived) = self.derived_ctors.as_deref_mut() {
+            derived.fill(DerivedCtorEntry::EMPTY);
+        }
+        if let Some(supers) = self.super_ctors.as_deref_mut() {
+            supers.fill(SuperCtorEntry::EMPTY);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn has_derived_ctors(&self) -> bool {
+        self.derived_ctors.is_some()
+    }
+
+    #[inline(always)]
+    pub(super) fn derived_ctors(&self) -> Option<&[DerivedCtorEntry; DERIVED_CACHE_ENTRIES]> {
+        self.derived_ctors.as_deref()
+    }
+
+    pub(super) fn derived_ctors_mut(&mut self) -> &mut [DerivedCtorEntry; DERIVED_CACHE_ENTRIES] {
+        self.derived_ctors
+            .get_or_insert_with(|| Box::new([DerivedCtorEntry::EMPTY; DERIVED_CACHE_ENTRIES]))
+    }
+
+    #[inline(always)]
+    pub(super) fn has_super_ctors(&self) -> bool {
+        self.super_ctors.is_some()
+    }
+
+    #[inline(always)]
+    pub(super) fn super_ctors(&self) -> Option<&[SuperCtorEntry; DERIVED_CACHE_ENTRIES]> {
+        self.super_ctors.as_deref()
+    }
+
+    pub(super) fn super_ctors_mut(&mut self) -> &mut [SuperCtorEntry; DERIVED_CACHE_ENTRIES] {
+        self.super_ctors
+            .get_or_insert_with(|| Box::new([SuperCtorEntry::EMPTY; DERIVED_CACHE_ENTRIES]))
+    }
+
+    pub(super) fn super_ctors_opt_mut(
+        &mut self,
+    ) -> Option<&mut [SuperCtorEntry; DERIVED_CACHE_ENTRIES]> {
+        self.super_ctors.as_deref_mut()
+    }
+
+    pub(super) fn super_flat(&self) -> Option<&[SuperFlatPlan; DERIVED_CACHE_ENTRIES]> {
+        self.super_flat.as_deref()
+    }
+
+    pub(super) fn super_flat_mut(&mut self) -> &mut [SuperFlatPlan; DERIVED_CACHE_ENTRIES] {
+        self.super_flat
+            .get_or_insert_with(|| Box::new([SuperFlatPlan::EMPTY; DERIVED_CACHE_ENTRIES]))
+    }
+
+    /// Drops derived constructor and `super(...)` entries targeting `proto` on slab growth.
+    /// Keeps unrelated subclasses cached while ensuring grown prototypes allocate larger cells.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn clear_derived_for_proto(&mut self, proto: ObjectId) {
+        let target = crate::value::Value::from_object(proto).to_bits();
+        if let Some(derived) = self.derived_ctors.as_deref_mut() {
+            for entry in derived.iter_mut() {
+                if entry.proto_bits == target {
+                    *entry = DerivedCtorEntry::EMPTY;
+                }
+            }
+        }
+        if let Some(supers) = self.super_ctors.as_deref_mut() {
+            for entry in supers.iter_mut() {
+                if entry.proto_bits == target {
+                    *entry = SuperCtorEntry::EMPTY;
+                }
+            }
         }
     }
 
