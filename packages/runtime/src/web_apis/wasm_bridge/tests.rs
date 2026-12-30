@@ -36,7 +36,7 @@ fn engine_with_test_natives() -> crate::WaveWindEngine {
     let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
     let mut host = crate::state::WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = crate::state::StateGuard::enter(&engine.state);
-    let global = global_object_id(&mut engine.realm.vm);
+    let global = global_object_id(&engine.realm.vm);
     crate::state::install_method(
         &mut engine.realm.vm,
         &mut host,

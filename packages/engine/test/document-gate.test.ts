@@ -138,7 +138,7 @@ describe("document gate", () => {
   it("hands the gate stub beside outbound and refuses it after the next navigation", async () => {
     const { external } = outbound();
     const sandboxOutbound = createSandboxOutboundOverride(exports, env, external);
-    let initGate: NonNullable<OpenSessionInit["gate"]> | null = null;
+    const handed: { gate?: OpenSessionInit["gate"] } = {};
     let sawOutbound = false;
     const session: Omit<RpcSessionCallable, "close"> & Partial<Pick<RpcSessionCallable, "close">> =
       {
@@ -155,7 +155,7 @@ describe("document gate", () => {
       };
     const entrypoint: RpcSessionEntrypoint = {
       async openSession(init) {
-        initGate = init.gate ?? null;
+        handed.gate = init.gate;
         sawOutbound = init.outbound !== undefined;
         return session as RpcSessionCallable;
       },
@@ -173,6 +173,7 @@ describe("document gate", () => {
     });
     await s.navigate("<p>first</p>", PAGE);
     expect(sawOutbound).toBe(true);
+    const initGate = handed.gate;
     if (!initGate) throw new Error("gate stub was not handed over");
     expect(await initGate.request(handlerRequest("req-1"))).toMatchObject({ allowed: true });
     await s.navigate("<p>second</p>", PAGE);

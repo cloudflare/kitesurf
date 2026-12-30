@@ -22,8 +22,6 @@ function gate(enforced: string[], overrides: Partial<DocumentGate> = {}): Docume
     sandboxScripts: true,
     scriptExecutionDisabled: false,
     evalAllowed: false,
-    parserScripts: [],
-    parserStyles: [],
     importMaps: [],
     resources: new Map(),
     ...overrides,
