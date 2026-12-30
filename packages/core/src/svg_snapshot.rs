@@ -10,29 +10,17 @@ use std::sync::Arc;
 
 use html5ever::LocalName;
 use rustc_hash::{FxHashMap, FxHashSet};
-use kurbo::{Affine, Vec2};
 use wave_text::fonts::{FontFamilyRef, FontId, FontRegistry, FontStyle as WaveFontStyle, GenericFamily};
-use style::color::ColorSpace;
-use style::computed_values::visibility::T as Visibility;
-use style::properties::ComputedValues;
-use style::values::computed::url::ComputedUrl;
-use style::values::computed::{Blend, CSSPixelLength, Rotate, Scale, Translate};
-use style::values::generics::color::GenericColor;
-use style::values::generics::svg::{SVGPaintKind, SVGOpacity};
-use style_traits::ToCss as _;
+use sand::computed::{StyleId, StylePool};
 use usvg::roxmltree;
 use wave_dom::element::{ElementData, NamespaceId, SvgSnapshot};
 use wave_dom::{Document, NodeId, NodeKind, Viewport};
-use wave_paint::style_extract::{current_color, resolve_color};
 use wave_paint::Rgba8;
 
-use crate::style::values::{parse_computed_color, parse_length_token};
-use wave_paint::sand_style::svg::{
-    escape_attr, escape_into, find_closing_paren, is_name, is_paint_element, normalize_color_attr,
-    resolve_font_size_attr, split_var_arguments, stamp_opacity, strip_transform_declarations,
-    SVG_COLOR_ATTRS, SVG_GEOMETRY_ATTRS, SVG_SNAPSHOT_SEED, MAX_VAR_DEPTH, MAX_VAR_OUTPUT_BYTES,
-};
-pub(crate) use wave_paint::sand_style::svg::resolve_viewport_unit;
+use crate::style::values::parse_length_token;
+use wave_paint::sand_style::svg::{escape_attr, escape_into, SVG_SNAPSHOT_SEED};
+pub(crate) use crate::sand_style::svg::computed_font_size;
+pub(crate) use wave_paint::sand_style::svg::{css_transform, resolve_viewport_unit};
 
 mod relative;
 mod shared;
@@ -68,8 +56,6 @@ const FRAGMENT_REF_ELEMENTS: [&str; 4] = ["<use", "<image", "<feImage", "<feimag
 /// The images that an inline SVG names, by the `href` that it has for each. The document has the
 /// bytes, and pictures share them.
 pub(crate) type SvgImages = FxHashMap<String, Arc<Vec<u8>>>;
-
-type SvgPaintKind = SVGPaintKind<style::values::computed::Color, ComputedUrl>;
 
 #[cfg(test)]
 thread_local! {
@@ -329,60 +315,7 @@ pub(crate) fn no_image_href_resolver<'a>() -> usvg::ImageHrefResolver<'a> {
     }
 }
 
-fn custom_property_value(style: &ComputedValues, name: &str) -> Option<String> {
-    let name = name.strip_prefix("--")?;
-    let atom = style::Atom::from(name);
-    let value = style.custom_properties().get_for_cssom(&atom)?;
-    if let Some(universal) = value.as_universal() {
-        return Some(universal.css.clone());
-    }
-    Some(value.to_css_string())
-}
-
 const MAX_SVG_WRITE_NESTING: usize = 256;
-
-fn substitute_css_vars(input: &str, style: &ComputedValues) -> Option<String> {
-    substitute_css_vars_bounded(input, style, 0)
-}
-
-fn substitute_css_vars_bounded(
-    input: &str,
-    style: &ComputedValues,
-    depth: usize,
-) -> Option<String> {
-    if depth >= MAX_VAR_DEPTH || input.len() > MAX_VAR_OUTPUT_BYTES {
-        return None;
-    }
-    if !input.contains("var(") {
-        return Some(input.to_string());
-    }
-    let mut out = String::new();
-    let mut rest = input;
-    while let Some(position) = rest.find("var(") {
-        out.push_str(&rest[..position]);
-        if out.len() > MAX_VAR_OUTPUT_BYTES {
-            return None;
-        }
-        let after = &rest[position + 4..];
-        let end = find_closing_paren(after)?;
-        let inner = &after[..end];
-        let (name, fallback) = split_var_arguments(inner);
-        let resolved = custom_property_value(style, name.trim()).or_else(|| {
-            let fallback = fallback?.trim();
-            substitute_css_vars_bounded(fallback, style, depth + 1)
-        })?;
-        if out.len().saturating_add(resolved.len()) > MAX_VAR_OUTPUT_BYTES {
-            return None;
-        }
-        out.push_str(&resolved);
-        rest = &after[end + 1..];
-    }
-    if out.len().saturating_add(rest.len()) > MAX_VAR_OUTPUT_BYTES {
-        return None;
-    }
-    out.push_str(rest);
-    Some(out)
-}
 
 /// Parsed SVG tree plus the CSS intrinsic dimensions of its root.
 pub(crate) struct ParsedSvg {
@@ -655,15 +588,6 @@ struct SvgWriter<'a> {
     written: usize,
 }
 
-/// The computed font size of `node`, which `em` and, on the root, `rem` lengths refer to.
-/// Font sizes that only usvg reads, such as those of the attribute, do not count here.
-pub(crate) fn computed_font_size(doc: &Document, node: NodeId) -> f32 {
-    doc.primary_styles(node)
-        .map(|style| style.get_font().font_size.computed_size().px())
-        .filter(|size| size.is_finite() && *size > 0.0)
-        .unwrap_or(16.0)
-}
-
 impl<'a> SvgWriter<'a> {
     fn new(doc: &'a Document, host: NodeId, prefix: &'a str) -> Self {
         Self {
@@ -696,21 +620,30 @@ impl<'a> SvgWriter<'a> {
     /// Write the start tag of `element` up to its last attribute, under another `name` if the
     /// caller wants it to be read as another kind of element.
     fn write_tag(&mut self, node: NodeId, element: &ElementData, nesting: usize, name: &str) {
+        let doc = self.doc;
         let styles = if self.verbatim {
             None
         } else {
-            self.doc.primary_styles(node)
+            doc.style_id(node)
         };
         let mut stamps: Vec<(&'static str, String)> = Vec::new();
         let mut style_stamp: Option<String> = None;
         let mut transform_stamped = false;
-        if let Some(style) = styles.as_deref() {
-            collect_stamps(
-                self.doc,
+        let styles_ref = doc.styles();
+        let pool = &styles_ref.pool;
+        if let Some(style) = styles {
+            let parent = doc
+                .links(node)
+                .and_then(|links| links.parent)
+                .and_then(|parent| doc.style_id(parent));
+            wave_paint::sand_style::svg::collect_stamps(
+                doc,
                 node,
                 element,
                 nesting,
+                pool,
                 style,
+                parent,
                 &mut stamps,
                 &mut style_stamp,
                 &mut transform_stamped,
@@ -741,7 +674,7 @@ impl<'a> SvgWriter<'a> {
         self.write_attrs(
             element,
             nesting,
-            styles.as_deref(),
+            styles.map(|style| (pool, style)),
             &stamps,
             style_stamp,
             transform_stamped,
@@ -799,464 +732,28 @@ impl<'a> SvgWriter<'a> {
         &mut self,
         element: &ElementData,
         nesting: usize,
-        styles: Option<&ComputedValues>,
+        styles: Option<(&StylePool, StyleId)>,
         stamps: &[(&'static str, String)],
-        mut style_stamp: Option<String>,
+        style_stamp: Option<String>,
         transform_stamped: bool,
         stamp_id: Option<&str>,
     ) {
-        let viewport = self.doc.viewport();
-        let viewport = (viewport.width, viewport.height);
-        let mut has_style_attr = false;
-        let pool = self.doc.attr_pool();
-        for attr in element.attrs(pool) {
-            let local = &**pool.names.name(attr.name);
-            let attr_ns = attr.name.ns();
-            if attr_ns == NamespaceId::Xmlns || local == "xmlns" || local.starts_with("xmlns:") {
-                continue;
-            }
-            if stamps.iter().any(|(name, _)| *name == local) {
-                continue;
-            }
-            if stamp_id.is_some() && local == "id" {
-                continue;
-            }
-            if !self.keeps_names && is_name(local) {
-                continue;
-            }
-            if attr_ns == NamespaceId::Custom {
-                continue;
-            }
-            if local.contains(':') && !local.starts_with("xlink:") && !local.starts_with("xml:") {
-                continue;
-            }
-            let prefix = match attr_ns {
-                NamespaceId::XLink => "xlink:",
-                NamespaceId::Xml => "xml:",
-                _ => "",
-            };
-            let mut value = self.doc.strings().get(attr.value).to_string();
-            if value.contains("var(") {
-                if let Some(style) = styles {
-                    if let Some(resolved) = substitute_css_vars(&value, style) {
-                        value = resolved;
-                    }
-                }
-            }
-            if local == "style" {
-                has_style_attr = true;
-                // Declarations that a script changed are written as CSS serializes them, in lower
-                // case, and usvg only knows this keyword with the capital that authors use.
-                if value.contains("currentcolor") {
-                    value = value.replace("currentcolor", "currentColor");
-                }
-                if transform_stamped {
-                    value = strip_transform_declarations(&value);
-                }
-                if let Some(stamp) = style_stamp.take() {
-                    if !value.is_empty() {
-                        value.push(';');
-                    }
-                    value.push_str(&stamp);
-                }
-                if nesting == 0 && !self.verbatim {
-                    if !value.is_empty() {
-                        value.push(';');
-                    }
-                    value.push_str("background-color:initial!important");
-                }
-            } else if local == "id" {
-                // Hoisted targets keep the ids that authors gave them, so theirs can collide with
-                // a synthetic one as well.
-                self.has_reserved_id |= value.starts_with(SVG_SNAPSHOT_SEED);
-            }
-            if SVG_COLOR_ATTRS.contains(&local) {
-                value = normalize_color_attr(&value, parse_css_color);
-            } else if local == "font-size" {
-                if let Some(px) = resolve_font_size_attr(&value, self.root_font_px) {
-                    value = format!("{px}");
-                }
-            } else if SVG_GEOMETRY_ATTRS.contains(&local) {
-                if let Some(px) = resolve_viewport_unit(&value, viewport, self.root_font_px) {
-                    value = format!("{px}");
-                }
-            }
-            self.out.push(' ');
-            self.out.push_str(prefix);
-            self.out.push_str(local);
-            self.out.push_str("=\"");
-            escape_attr(&value, &mut self.out);
-            self.out.push('"');
-        }
-        if nesting == 0 && !self.verbatim && !has_style_attr {
-            self.out
-                .push_str(" style=\"background-color:initial!important\"");
-        }
-        if let Some(stamp) = style_stamp.take() {
-            self.out.push_str(" style=\"");
-            escape_attr(&stamp, &mut self.out);
-            self.out.push('"');
-        }
-        for (name, value) in stamps {
-            self.out.push(' ');
-            self.out.push_str(name);
-            self.out.push_str("=\"");
-            escape_attr(value, &mut self.out);
-            self.out.push('"');
-        }
-        if let Some(id) = stamp_id {
-            self.out.push_str(" id=\"");
-            escape_attr(id, &mut self.out);
-            self.out.push('"');
-        }
-    }
-}
-
-fn collect_stamps(
-    doc: &Document,
-    node: NodeId,
-    element: &ElementData,
-    nesting: usize,
-    style: &ComputedValues,
-    stamps: &mut Vec<(&'static str, String)>,
-    style_stamp: &mut Option<String>,
-    transform_stamped: &mut bool,
-) {
-    let local: &str = doc.tag_name(element);
-    let parent_style = doc
-        .links(node)
-        .and_then(|links| links.parent)
-        .and_then(|parent| doc.primary_styles(parent));
-    let parent = parent_style.as_deref();
-    let font_size = style.get_font().font_size.computed_size().px();
-    let mut own = 0u8;
-    let pool = doc.attr_pool();
-    for attr in element.attrs(pool) {
-        if attr.name.ns() != NamespaceId::None {
-            continue;
-        }
-        own |= match &**pool.names.name(attr.name) {
-            "font-size" => 1,
-            "fill" => 2,
-            "stroke" => 4,
-            "color" => 8,
-            "fill-opacity" => 16,
-            "stroke-opacity" => 32,
-            _ => 0,
-        };
-    }
-    let has_font_size_attr = own & 1 != 0;
-    let parent_font_size = parent.map(|parent| parent.get_font().font_size.computed_size().px());
-    let differs_from_parent = parent_font_size
-        .map_or((font_size - 16.0).abs() > f32::EPSILON, |parent| {
-            (font_size - parent).abs() > f32::EPSILON
-        });
-    let should_stamp_font_size = if has_font_size_attr {
-        differs_from_parent
-    } else if nesting == 0 {
-        (font_size - 16.0).abs() > f32::EPSILON
-    } else {
-        differs_from_parent
-    };
-    if should_stamp_font_size {
-        stamps.push(("font-size", format!("{font_size}")));
-    }
-    if nesting > 0 {
-        let effects = style.get_effects();
-        if effects.opacity != 1.0 {
-            stamps.push(("opacity", format!("{}", effects.opacity)));
-        }
-        if effects.mix_blend_mode != Blend::Normal {
-            *style_stamp = Some(format!(
-                "mix-blend-mode:{}",
-                effects.mix_blend_mode.to_css_string()
-            ));
-        }
-    }
-    let display_none = style.get_box().get_display().is_none();
-    if display_none {
-        stamps.push(("display", "none".to_string()));
-    }
-    let visibility = *style.get_visibility();
-    if nesting == 0 && visibility != Visibility::Visible {
-        stamps.push(("visibility", "hidden".to_string()));
-    } else if nesting > 0 {
-        let parent_visibility = parent.map(|parent| *parent.get_visibility());
-        if parent_visibility != Some(visibility) {
-            let value = if visibility == Visibility::Visible {
-                "visible"
-            } else {
-                "hidden"
-            };
-            stamps.push(("visibility", value.to_string()));
-        }
-    }
-    if nesting > 0 && element.ns().is_svg() {
-        if let Some(matrix) = svg_transform_attr(style) {
-            stamps.push(("transform", matrix));
-            *transform_stamped = true;
-        }
-    }
-    if !is_paint_element(local) {
-        return;
-    }
-    let has_own_fill = own & 2 != 0;
-    let has_own_stroke = own & 4 != 0;
-    let has_own_color = own & 8 != 0;
-    let fill_kind = &style.get_fill().kind;
-    let stroke_kind = &style.get_stroke().kind;
-    let fill_is_initial = is_initial_fill(fill_kind);
-    let stroke_is_none = matches!(stroke_kind, SVGPaintKind::None);
-    let parent_fill_kind = parent.map(|parent| &parent.get_fill().kind);
-    if should_stamp_paint(
-        fill_kind,
-        parent_fill_kind,
-        style,
-        parent,
-        nesting,
-        has_own_fill,
-        fill_is_initial,
-    ) {
-        if let Some(fill) = paint_attr_for(fill_kind, style, nesting) {
-            stamps.push(("fill", fill));
-        }
-    }
-    let parent_stroke_kind = parent.map(|parent| &parent.get_stroke().kind);
-    if should_stamp_paint(
-        stroke_kind,
-        parent_stroke_kind,
-        style,
-        parent,
-        nesting,
-        has_own_stroke,
-        stroke_is_none,
-    ) {
-        if let Some(stroke) = paint_attr_for(stroke_kind, style, nesting) {
-            stamps.push(("stroke", stroke));
-        }
-    }
-    if nesting == 0 && !has_own_color {
-        let color = srgb_color_attr(style.get_color());
-        stamps.push(("color", color));
-    } else if nesting > 0 {
-        let parent_color = parent.map(|parent| *parent.get_color());
-        if parent_color != Some(*style.get_color()) {
-            stamps.push(("color", srgb_color_attr(style.get_color())));
-        }
-    }
-    let fill_opacity = svg_opacity_value(style.get_fill_opacity());
-    let parent_fill_opacity = parent.map(|parent| svg_opacity_value(parent.get_fill_opacity()));
-    stamp_opacity(
-        stamps,
-        "fill-opacity",
-        fill_opacity,
-        parent_fill_opacity,
-        nesting,
-        own & 16 != 0,
-    );
-    let stroke_opacity = svg_opacity_value(style.get_stroke_opacity());
-    let parent_stroke_opacity = parent.map(|parent| svg_opacity_value(parent.get_stroke_opacity()));
-    stamp_opacity(
-        stamps,
-        "stroke-opacity",
-        stroke_opacity,
-        parent_stroke_opacity,
-        nesting,
-        own & 32 != 0,
-    );
-}
-
-fn should_stamp_paint(
-    kind: &SvgPaintKind,
-    parent_kind: Option<&SvgPaintKind>,
-    style: &ComputedValues,
-    parent: Option<&ComputedValues>,
-    nesting: usize,
-    has_own: bool,
-    is_default: bool,
-) -> bool {
-    if nesting == 0 {
-        let inherits = parent_kind
-            .zip(parent)
-            .is_some_and(|(parent_kind, parent)| {
-                same_paint_as_parent(kind, parent_kind, style, parent)
-            });
-        if inherits {
-            !has_own && !is_default
-        } else {
-            !is_default || has_own
-        }
-    } else {
-        match (parent_kind, parent) {
-            (Some(parent_kind), Some(parent)) => {
-                !same_paint_as_parent(kind, parent_kind, style, parent)
-            }
-            _ => !is_default,
-        }
-    }
-}
-
-fn same_paint_as_parent(
-    kind: &SvgPaintKind,
-    parent_kind: &SvgPaintKind,
-    style: &ComputedValues,
-    parent: &ComputedValues,
-) -> bool {
-    parent_kind == kind
-        && (!matches!(kind, SVGPaintKind::Color(GenericColor::CurrentColor))
-            || style.get_color() == parent.get_color())
-}
-
-fn is_initial_fill(kind: &SvgPaintKind) -> bool {
-    matches!(
-        kind,
-        SVGPaintKind::Color(GenericColor::Absolute(abs))
-            if *abs.to_color_space(ColorSpace::Srgb).raw_components() == [0.0, 0.0, 0.0, 1.0]
-    )
-}
-
-fn paint_attr_for(
-    kind: &SvgPaintKind,
-    computed: &ComputedValues,
-    nesting: usize,
-) -> Option<String> {
-    if nesting == 0 && matches!(kind, SVGPaintKind::Color(GenericColor::CurrentColor)) {
-        return Some("currentColor".to_string());
-    }
-    paint_attr(kind, computed)
-}
-
-fn paint_attr(kind: &SvgPaintKind, computed: &ComputedValues) -> Option<String> {
-    match kind {
-        SVGPaintKind::None => Some("none".to_string()),
-        SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke => None,
-        SVGPaintKind::PaintServer(url) => {
-            let css = url.to_css_string();
-            let inner = css
-                .trim_start_matches("url(")
-                .trim_end_matches(')')
-                .trim_matches('"')
-                .trim_matches('\'');
-            inner.rfind('#').map(|at| format!("url({})", &inner[at..]))
-        }
-        SVGPaintKind::Color(GenericColor::CurrentColor) => {
-            Some(srgb_color_attr(computed.get_color()))
-        }
-        SVGPaintKind::Color(color) => {
-            let absolute = color.resolve_to_absolute(computed.get_color());
-            Some(srgb_color_attr(&absolute))
-        }
-    }
-}
-
-fn srgb_color_attr(color: &style::color::AbsoluteColor) -> String {
-    let srgb = color.to_color_space(ColorSpace::Srgb);
-    let to_u8 = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let (r, g, b) = (
-        to_u8(srgb.components.0),
-        to_u8(srgb.components.1),
-        to_u8(srgb.components.2),
-    );
-    let alpha = if srgb.alpha.is_nan() {
-        1.0
-    } else {
-        srgb.alpha.clamp(0.0, 1.0)
-    };
-    if alpha >= 1.0 {
-        format!("rgb({r},{g},{b})")
-    } else {
-        format!("rgba({r},{g},{b},{alpha})")
-    }
-}
-
-fn svg_opacity_value(opacity: &style::values::computed::SVGOpacity) -> f32 {
-    match opacity {
-        SVGOpacity::Opacity(value) => *value,
-        _ => 1.0,
-    }
-}
-
-fn svg_transform_attr(style: &ComputedValues) -> Option<String> {
-    let [a, b, c, d, e, f] = css_transform(style)?.as_coeffs();
-    Some(format!("matrix({a} {b} {c} {d} {e} {f})"))
-}
-
-/// The transform that CSS gives an element, which replaces the one of its attribute.
-/// It is `None` without one or if it changes nothing.
-pub(crate) fn css_transform(style: &ComputedValues) -> Option<Affine> {
-    let box_style = style.get_box();
-    let reference_box = euclid::default::Rect::new(
-        euclid::default::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
-        euclid::default::Size2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
-    );
-    let translate = match &box_style.translate {
-        Translate::None => None,
-        Translate::Translate(x, y, _z) => Some(Vec2::new(
-            x.resolve(reference_box.width()).px() as f64,
-            y.resolve(reference_box.height()).px() as f64,
-        )),
-    };
-    let rotate = match &box_style.rotate {
-        Rotate::None => None,
-        Rotate::Rotate(angle) => Some(angle.radians64()),
-        Rotate::Rotate3D(x, y, z, angle) if *x == 0.0 && *y == 0.0 && *z != 0.0 => {
-            Some(angle.radians64() * z.signum() as f64)
-        }
-        Rotate::Rotate3D(..) => None,
-    };
-    let scale = match &box_style.scale {
-        Scale::None => None,
-        Scale::Scale(x, y, _z) => Some(Vec2::new(*x as f64, *y as f64)),
-    };
-    let transform = if box_style.transform.0.is_empty() {
-        None
-    } else {
-        box_style
-            .transform
-            .to_transform_3d_matrix(Some(&reference_box))
-            .ok()
-            .and_then(|(matrix, _)| {
-                if matrix.m14 == 0.0 && matrix.m24 == 0.0 && matrix.m44 == 1.0 {
-                    Some(Affine::new(
-                        [
-                            matrix.m11, matrix.m12, matrix.m21, matrix.m22, matrix.m41, matrix.m42,
-                        ]
-                        .map(|value| value as f64),
-                    ))
-                } else {
-                    None
-                }
-            })
-    };
-    if translate.is_none() && rotate.is_none() && scale.is_none() && transform.is_none() {
-        return None;
-    }
-    let origin = &box_style.transform_origin;
-    let origin_translation = Affine::translate(Vec2::new(
-        origin.horizontal.resolve(reference_box.width()).px() as f64,
-        origin.vertical.resolve(reference_box.height()).px() as f64,
-    ));
-    let mut resolved = Affine::IDENTITY;
-    if let Some(translation) = translate {
-        resolved *= Affine::translate(translation);
-    }
-    if let Some(rotation) = rotate {
-        resolved *= Affine::rotate(rotation);
-    }
-    if let Some(scale) = scale {
-        resolved *= Affine::scale_non_uniform(scale.x, scale.y);
-    }
-    if let Some(transform) = transform {
-        resolved *= transform;
-    }
-    resolved = origin_translation * resolved * origin_translation.inverse();
-    (resolved != Affine::IDENTITY).then_some(resolved)
-}
-
-fn parse_css_color(value: &str) -> Option<String> {
-    match parse_computed_color(value)? {
-        GenericColor::Absolute(abs) => Some(srgb_color_attr(&abs)),
-        _ => None,
+        wave_paint::sand_style::svg::write_attrs(
+            &mut self.out,
+            self.doc,
+            element,
+            nesting,
+            styles,
+            stamps,
+            style_stamp,
+            transform_stamped,
+            stamp_id,
+            self.keeps_names,
+            self.verbatim,
+            self.root_font_px,
+            &mut self.has_reserved_id,
+            crate::sand_style::svg::parse_css_color,
+        );
     }
 }
 
@@ -1614,10 +1111,9 @@ fn root_background(svg: &roxmltree::Document, width: f32, height: f32) -> Option
         doc.add_linked_stylesheet(style, css, *media);
     }
     doc.resolve_styles();
-    let color = doc.with_computed_style(host, |style| {
-        let color = &style.get_background().background_color;
-        resolve_color(color, &current_color(style))
-    })?;
+    let style = doc.style_id(host)?;
+    let styles = doc.styles();
+    let color = wave_paint::sand_style::borders::background_color(&styles.pool, style);
     (!color.is_transparent()).then_some(color)
 }
 
