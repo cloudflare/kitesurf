@@ -757,6 +757,9 @@ pub(crate) struct RegExpLegacyPending {
     pub(crate) input: StringId,
     pub(crate) start: u32,
     pub(crate) end: u32,
+    pub(crate) groups: u8,
+    pub(crate) last_paren: (u32, u32),
+    pub(crate) caps: [(u32, u32); 9],
 }
 
 /// RegExp lookups that every match would otherwise repeat. A host can run several realms on one

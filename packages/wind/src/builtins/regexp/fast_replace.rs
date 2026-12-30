@@ -116,11 +116,12 @@ enum RunOutcome {
         whole: (u32, u32),
         known_ascii: bool,
     },
-    HitOneCap {
+    HitSameInput {
         charge: FuelCharge,
         whole: (u32, u32),
-        cap1: (u32, u32),
-        known_ascii: bool,
+    },
+    HitSameTpl {
+        charge: FuelCharge,
     },
     HitCaps {
         charge: FuelCharge,
@@ -181,6 +182,7 @@ fn run_thousands(
     global: bool,
     known_ascii: bool,
     buf: &mut ReplaceBuf,
+    out_caps: &mut Option<LastCaps>,
 ) -> RunOutcome {
     let len = in_bytes.len();
     let (mut copied, mut last_pos, mut last_run_end, mut scan) = (0usize, 0usize, 0usize, 0usize);
@@ -218,11 +220,15 @@ fn run_thousands(
         return RunOutcome::Fallback;
     }
     let cap1 = ((last_run_end - 3) as u32, last_run_end as u32);
-    let work = (len + buf.len).max(1) as u32;
-    RunOutcome::HitOneCap {
-        charge: FuelCharge::Native(work),
+    *out_caps = Some(LastCaps {
         whole: (last_pos as u32, last_pos as u32),
-        cap1,
+        last_paren: Some(cap1),
+        count: 1,
+        caps: [Some(cap1), None, None, None, None, None, None, None, None],
+    });
+    let work = (len + buf.len).max(1) as u32;
+    RunOutcome::HitCaps {
+        charge: FuelCharge::Native(work),
         known_ascii,
     }
 }
@@ -323,6 +329,80 @@ fn run_space_run_global(
     }
 }
 
+fn run_trim_space_star(in_bytes: &[u8], buf: &mut ReplaceBuf) -> RunOutcome {
+    let len = in_bytes.len();
+    let mut start = 0usize;
+    while start < len && is_space(in_bytes[start]) {
+        start += 1;
+    }
+    let mut end = len;
+    while end > start && is_space(in_bytes[end - 1]) {
+        end -= 1;
+    }
+    if start == 0 && end == len {
+        return RunOutcome::HitSameInput {
+            charge: FuelCharge::Native(len.max(1) as u32),
+            whole: (len as u32, len as u32),
+        };
+    }
+    if !buf.push(&in_bytes[start..end]) {
+        return RunOutcome::Fallback;
+    }
+    RunOutcome::HitSimple {
+        charge: FuelCharge::Native(len.max(1) as u32),
+        whole: (len as u32, len as u32),
+        known_ascii: true,
+    }
+}
+
+fn run_trim_capture(in_bytes: &[u8], out_caps: &mut Option<LastCaps>) -> RunOutcome {
+    let len = in_bytes.len();
+    let mut start = 0usize;
+    while start < len && is_space(in_bytes[start]) {
+        start += 1;
+    }
+    let mut end = len;
+    while end > start && is_space(in_bytes[end - 1]) {
+        end -= 1;
+    }
+    let mut cap2 = None;
+    if start < end {
+        let mut p = end;
+        while p > start && !is_space(in_bytes[p - 1]) {
+            p -= 1;
+        }
+        if p < end && p > start {
+            let token_start = p;
+            while p > start && is_space(in_bytes[p - 1]) {
+                p -= 1;
+            }
+            if p < token_start {
+                cap2 = Some((p as u32, end as u32));
+            }
+        }
+    }
+    *out_caps = Some(LastCaps {
+        whole: (0, len as u32),
+        last_paren: cap2,
+        count: 2,
+        caps: [
+            Some((start as u32, end as u32)),
+            cap2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    });
+    RunOutcome::HitSameTpl {
+        charge: FuelCharge::Native(len.max(1) as u32),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_fast_class(
     fast: &FastAsciiClass,
     in_bytes: &[u8],
@@ -331,28 +411,49 @@ fn run_fast_class(
     input_ascii: bool,
     tpl_ascii: bool,
     buf: &mut ReplaceBuf,
+    out_caps: &mut Option<LastCaps>,
 ) -> RunOutcome {
-    if matches!(fast, FastAsciiClass::NonAsciiOnly) {
-        if !input_ascii {
-            return RunOutcome::Fallback;
+    match *fast {
+        FastAsciiClass::SpaceRun
+            if input_ascii && global && tpl.len() <= 1 && in_bytes.len() <= FLAT_MAX =>
+        {
+            return run_space_run_global(in_bytes, tpl.first().copied(), tpl_ascii, buf);
         }
-        return RunOutcome::Miss(FuelCharge::Native(in_bytes.len().max(1) as u32));
-    }
-    if matches!(fast, FastAsciiClass::Thousands) {
-        if !input_ascii {
-            return RunOutcome::Fallback;
+        FastAsciiClass::NonAsciiOnly => {
+            if !input_ascii {
+                return RunOutcome::Fallback;
+            }
+            return RunOutcome::Miss(FuelCharge::Native(in_bytes.len().max(1) as u32));
         }
-        return run_thousands(in_bytes, tpl, global, input_ascii && tpl_ascii, buf);
+        FastAsciiClass::Thousands => {
+            if !input_ascii {
+                return RunOutcome::Fallback;
+            }
+            return run_thousands(
+                in_bytes,
+                tpl,
+                global,
+                input_ascii && tpl_ascii,
+                buf,
+                out_caps,
+            );
+        }
+        FastAsciiClass::TrimSpaceStar => {
+            if !input_ascii || !global || !tpl.is_empty() {
+                return RunOutcome::Fallback;
+            }
+            return run_trim_space_star(in_bytes, buf);
+        }
+        FastAsciiClass::TrimCapture => {
+            if !input_ascii || global {
+                return RunOutcome::Fallback;
+            }
+            return run_trim_capture(in_bytes, out_caps);
+        }
+        _ => {}
     }
     if !input_ascii && !fast.supports_latin1() {
         return RunOutcome::Fallback;
-    }
-    if matches!(fast, FastAsciiClass::SpaceRun)
-        && global
-        && tpl.len() <= 1
-        && in_bytes.len() <= FLAT_MAX
-    {
-        return run_space_run_global(in_bytes, tpl.first().copied(), tpl_ascii, buf);
     }
     let (mut from, mut copied, mut matched) = (0usize, 0usize, false);
     let mut last_range = (0u32, 0u32);
@@ -574,6 +675,7 @@ fn replace_cached(
                     input_ascii,
                     tpl_ascii,
                     &mut buf,
+                    &mut caps,
                 )
             } else if input_ascii {
                 run_regress_ascii(
@@ -620,22 +722,6 @@ fn replace_cached(
             legacy::record_match_only(vm, input, whole.0, whole.1);
             sv(result)
         }
-        Some(RunOutcome::HitOneCap {
-            charge,
-            whole,
-            cap1,
-            known_ascii,
-        }) => {
-            if !charge_outcome(vm, charge, fuel_val, rem_val) {
-                return V::EMPTY;
-            }
-            if global && let Some((id, raw_li)) = live_rx {
-                plain::store_inline_li(vm, id, raw_li, 0);
-            }
-            let result = buf.finish(&mut vm.heap.strings, known_ascii);
-            legacy::record_direct_captures(vm, input, whole, Some(cap1), 1, &[Some(cap1)]);
-            sv(result)
-        }
         Some(RunOutcome::HitCaps {
             charge,
             known_ascii,
@@ -659,6 +745,36 @@ fn replace_cached(
                 &last.caps[..last.count.min(9)],
             );
             sv(result)
+        }
+        Some(RunOutcome::HitSameInput { charge, whole }) => {
+            if !charge_outcome(vm, charge, fuel_val, rem_val) {
+                return V::EMPTY;
+            }
+            if global && let Some((id, raw_li)) = live_rx {
+                plain::store_inline_li(vm, id, raw_li, 0);
+            }
+            legacy::record_match_only(vm, input, whole.0, whole.1);
+            sv(input)
+        }
+        Some(RunOutcome::HitSameTpl { charge }) => {
+            let Some(last) = caps else {
+                return V::EMPTY;
+            };
+            if !charge_outcome(vm, charge, fuel_val, rem_val) {
+                return V::EMPTY;
+            }
+            if global && let Some((id, raw_li)) = live_rx {
+                plain::store_inline_li(vm, id, raw_li, 0);
+            }
+            legacy::record_direct_captures(
+                vm,
+                input,
+                last.whole,
+                last.last_paren,
+                last.count,
+                &last.caps[..last.count.min(9)],
+            );
+            sv(template)
         }
     }
 }
@@ -965,5 +1081,76 @@ mod tests {
         })()"##;
         assert_eq!(crate::eval_fresh(script).expect("fresh"), "true:a b c");
         assert_eq!(eval_finite(script), "true:a b c");
+    }
+
+    #[test]
+    fn trim_star_trim_capture_and_nbsp_trim_edge_cases() {
+        let script = r##"(() => {
+            let bad = "";
+            const starInputs = ["", "abc", "  abc  ", "   ", "\t\na\r ", "a\u00a0", "\u00a0a\u00a0"];
+            const starOut = ["", "abc", "abc", "", "a", "a", "a"];
+            for (let i = 0; i < starInputs.length; i++) {
+                const s = starInputs[i];
+                const r = /^\s*|\s*$/g;
+                r.lastIndex = 99;
+                const out = s.replace(r, "");
+                if (out !== starOut[i]) bad += "starOut" + i + "=" + JSON.stringify(out) + ";";
+                if (RegExp.lastMatch !== "") bad += "starLM" + i + ";";
+                if (RegExp.leftContext !== s) bad += "starLC" + i + ";";
+                if (RegExp.rightContext !== "") bad += "starRC" + i + ";";
+                if (r.lastIndex !== 0) bad += "starLI" + i + "=" + r.lastIndex + ";";
+            }
+            if ("abc".replace(/^\s*|\s*$/g, "X") !== "XabcX") bad += "starTpl;";
+            if (" a \n b ".replace(/^\s*|\s*$/gm, "") !== "a\nb") bad += "starML;";
+            if ("528.9".replace(/^[\s\xa0]+|[\s\xa0]+$/g, "") !== "528.9") bad += "nbsp0;";
+            if ("  528.9  ".replace(/^[\s\xa0]+|[\s\xa0]+$/g, "") !== "528.9") bad += "nbsp1;";
+            if ("\u00a0528.9\u00a0".replace(/^[\s\xa0]+|[\s\xa0]+$/g, "") !== "528.9") bad += "nbsp2;";
+            if ("  hi  ".replace(/^[\s\xa0]+|[\s\xa0]+$/g, "X") !== "XhiX") bad += "nbsp3;";
+            const capInputs = ["", "   ", "abc", "  abc  ", "a b", "  a  b\t c  ", "a\nb", " \u00a0a b "];
+            const capExpected = [
+                { o: ["", "Z", ""], g1: "", g2: "", lp: "", lm: "" },
+                { o: ["", "Z", ""], g1: "", g2: "", lp: "", lm: "   " },
+                { o: ["", "Z", "abc"], g1: "abc", g2: "", lp: "", lm: "abc" },
+                { o: ["", "Z", "abc"], g1: "abc", g2: "", lp: "", lm: "  abc  " },
+                { o: ["", "Z", "a b"], g1: "a b", g2: " b", lp: " b", lm: "a b" },
+                { o: ["", "Z", "a  b\t c"], g1: "a  b\t c", g2: "\t c", lp: "\t c",
+                    lm: "  a  b\t c  " },
+                { o: ["", "Z", "a\nb"], g1: "a\nb", g2: "\nb", lp: "\nb", lm: "a\nb" },
+                { o: ["", "Z", "a b"], g1: "a b", g2: " b", lp: " b", lm: " \u00a0a b " },
+            ];
+            const tpls = ["", "Z", "$1"];
+            for (let i = 0; i < capInputs.length; i++) {
+                const s = capInputs[i];
+                const e = capExpected[i];
+                for (let j = 0; j < tpls.length; j++) {
+                    const out = s.replace(/^\s*(\S*(\s+\S+)*)\s*$/, tpls[j]);
+                    const got = [out, RegExp.$1, RegExp.$2, RegExp.lastParen, RegExp.lastMatch];
+                    const want = [e.o[j], e.g1, e.g2, e.lp, e.lm];
+                    for (let k = 0; k < 5; k++) {
+                        if (got[k] !== want[k]) {
+                            bad += "cap" + i + ":" + j + ":" + k + "=" +
+                                JSON.stringify(got[k]) + "!=" + JSON.stringify(want[k]) + ";";
+                        }
+                    }
+                }
+            }
+            return bad === "" ? "true" : bad;
+        })()"##;
+        assert_eq!(crate::eval_fresh(script).expect("fresh"), "true");
+        assert_eq!(eval_finite(script), "true");
+
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"var big = "a".repeat(80000); var rStar = /^\s*|\s*$/g;
+                   var rCap = /^\s*(\S*(\s+\S+)*)\s*$/;"#,
+            )
+            .expect("setup");
+        for source in [r#"big.replace(rStar, "")"#, r#"big.replace(rCap, "")"#] {
+            engine.realm_mut().vm.reset_fuel(1_000);
+            let error = engine.eval_script(source).expect_err("fuel");
+            assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+            engine.realm_mut().vm.reset_fuel(u64::MAX);
+        }
     }
 }

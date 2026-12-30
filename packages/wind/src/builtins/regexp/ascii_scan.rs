@@ -23,8 +23,15 @@ pub(super) enum FastAsciiClass {
     LeadingSpace,
     TrailingSpace,
     TrimSpace,
+    TrimSpaceStar,
+    TrimCapture,
     LeadingByte(u8),
     EdgeByte(u8),
+    LeadingBytes {
+        bytes: [u8; 8],
+        len: u8,
+    },
+    LiteralByte(u8),
     AsciiClass {
         mask: [u64; 2],
         negated: bool,
@@ -112,6 +119,30 @@ fn parse_single_ascii_atom(slice: &[u8]) -> Option<u8> {
     }
 }
 
+fn parse_plain_ascii_seq(slice: &[u8]) -> Option<([u8; 8], u8)> {
+    let mut out = [0u8; 8];
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i < slice.len() {
+        if len >= out.len() {
+            return None;
+        }
+        let b = slice[i];
+        if b == b'\\' {
+            out[len] = decode_class_escape(*slice.get(i + 1)?)?;
+            len += 1;
+            i += 2;
+        } else if is_plain_ascii(b) {
+            out[len] = b;
+            len += 1;
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    (len > 0).then_some((out, len as u8))
+}
+
 fn parse_edge_or_leading_byte(pat: &[u8]) -> Option<FastAsciiClass> {
     if pat.first() != Some(&b'^') {
         return None;
@@ -119,14 +150,18 @@ fn parse_edge_or_leading_byte(pat: &[u8]) -> Option<FastAsciiClass> {
     if let Some(c) = parse_single_ascii_atom(&pat[1..]) {
         return Some(FastAsciiClass::LeadingByte(c));
     }
-    if pat.last() != Some(&b'$') || pat.len() < 3 {
-        return None;
+    if pat.last() == Some(&b'$') && pat.len() >= 3 {
+        let mid = &pat[1..pat.len() - 1];
+        let mut sides = mid.split(|&b| b == b'|');
+        if let Some(left) = sides.next().and_then(parse_single_ascii_atom)
+            && let Some(right) = sides.next().and_then(parse_single_ascii_atom)
+            && left == right
+            && sides.next().is_none()
+        {
+            return Some(FastAsciiClass::EdgeByte(left));
+        }
     }
-    let mid = &pat[1..pat.len() - 1];
-    let mut sides = mid.split(|&b| b == b'|');
-    let left = parse_single_ascii_atom(sides.next()?)?;
-    let right = parse_single_ascii_atom(sides.next()?)?;
-    (left == right && sides.next().is_none()).then_some(FastAsciiClass::EdgeByte(left))
+    parse_plain_ascii_seq(&pat[1..]).map(|(bytes, len)| FastAsciiClass::LeadingBytes { bytes, len })
 }
 
 fn parse_class_item(inner: &[u8], at: usize) -> Option<(u8, usize)> {
@@ -276,14 +311,21 @@ fn trailing_space(bytes: &[u8], from: usize) -> Option<Range<u32>> {
 impl FastAsciiClass {
     #[inline(always)]
     pub(super) fn supports_capture_free(&self) -> bool {
-        !matches!(self, Self::Thousands)
+        !matches!(
+            self,
+            Self::Thousands | Self::TrimSpaceStar | Self::TrimCapture
+        )
     }
 
     #[inline(always)]
     pub(super) fn supports_latin1(&self) -> bool {
         matches!(
             self,
-            Self::LeadingByte(_) | Self::EdgeByte(_) | Self::AsciiClass { .. }
+            Self::LeadingByte(_)
+                | Self::EdgeByte(_)
+                | Self::LeadingBytes { .. }
+                | Self::LiteralByte(_)
+                | Self::AsciiClass { .. }
         )
     }
 
@@ -318,7 +360,9 @@ impl FastAsciiClass {
             b"\\W" => Some(Self::NonWordChar),
             b"^\\s+" if !multiline => Some(Self::LeadingSpace),
             b"\\s+$" if !multiline => Some(Self::TrailingSpace),
-            b"^\\s+|\\s+$" if !multiline => Some(Self::TrimSpace),
+            b"^\\s+|\\s+$" | b"^[\\s\\xa0]+|[\\s\\xa0]+$" if !multiline => Some(Self::TrimSpace),
+            b"^\\s*|\\s*$" if !multiline => Some(Self::TrimSpaceStar),
+            b"^\\s*(\\S*(\\s+\\S+)*)\\s*$" if !multiline => Some(Self::TrimCapture),
             b"\\B(?=(\\d{3})+(?!\\d))" => Some(Self::Thousands),
             _ => None,
         };
@@ -330,6 +374,9 @@ impl FastAsciiClass {
         }
         if !multiline && let Some(edge) = parse_edge_or_leading_byte(pat) {
             return Some(edge);
+        }
+        if let Some(c) = parse_single_ascii_atom(pat) {
+            return Some(FastAsciiClass::LiteralByte(c));
         }
         if flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) == 0
             && let Some(class) = parse_ascii_class(pat)
@@ -384,6 +431,24 @@ impl FastAsciiClass {
                 }
                 ranges
             }
+            Self::LeadingBytes { bytes: lit, len } => {
+                let n = usize::from(len);
+                if bytes.starts_with(&lit[..n]) {
+                    alloc::vec![0..u32::from(len)]
+                } else {
+                    Vec::new()
+                }
+            }
+            Self::LiteralByte(c) => {
+                let mut ranges = Vec::new();
+                let mut pos = 0usize;
+                while let Some(rel) = crate::builtins::string_ops::find_byte(&bytes[pos..], c) {
+                    let at = pos + rel;
+                    ranges.push(at as u32..(at + 1) as u32);
+                    pos = at + 1;
+                }
+                ranges
+            }
             Self::AsciiClass {
                 mask,
                 negated,
@@ -396,7 +461,9 @@ impl FastAsciiClass {
                     find_all_chars(bytes, pred)
                 }
             }
-            Self::NonAsciiOnly | Self::Thousands => Vec::new(),
+            Self::NonAsciiOnly | Self::Thousands | Self::TrimSpaceStar | Self::TrimCapture => {
+                Vec::new()
+            }
         }
     }
 
@@ -440,6 +507,16 @@ impl FastAsciiClass {
                     None
                 }
             }
+            Self::LeadingBytes { bytes: lit, len } => {
+                let n = usize::from(len);
+                (from == 0 && bytes.starts_with(&lit[..n])).then_some(0..u32::from(len))
+            }
+            Self::LiteralByte(c) => {
+                let rest = bytes.get(from..)?;
+                let rel = crate::builtins::string_ops::find_byte(rest, c)?;
+                let at = (from + rel) as u32;
+                Some(at..at + 1)
+            }
             Self::AsciiClass {
                 mask,
                 negated,
@@ -452,7 +529,7 @@ impl FastAsciiClass {
                     find_first_char(bytes, from, pred)
                 }
             }
-            Self::NonAsciiOnly | Self::Thousands => None,
+            Self::NonAsciiOnly | Self::Thousands | Self::TrimSpaceStar | Self::TrimCapture => None,
         }
     }
 }
@@ -552,5 +629,82 @@ mod tests {
             assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
         }
         engine.realm_mut().vm.reset_fuel(u64::MAX);
+    }
+
+    #[test]
+    fn leading_bytes_and_literal_byte_match_v8() {
+        let script = r##"(() => {
+            const checks = [];
+            function eq(got, want, name) {
+                if (got !== want) checks.push(name + ":" + JSON.stringify(got) + "!=" +
+                    JSON.stringify(want));
+            }
+            let m = /^ba/.exec("bar");
+            eq(m && m[0], "ba", "lb0");
+            eq(m && m.index, 0, "lb1");
+            eq(/^ba/.exec("foo"), null, "lb2");
+            eq(/^ba/.exec("xba"), null, "lb3");
+            const g = /^ba/g;
+            const g1 = g.exec("bar");
+            eq(g1 && g1[0], "ba", "lbg1");
+            eq(g.lastIndex, 2, "lbg2");
+            eq(g.exec("bar"), null, "lbg3");
+            eq(g.lastIndex, 0, "lbg4");
+            m = /^ba/m.exec("x\nba");
+            eq(m && m[0], "ba", "lbm1");
+            eq(m && m.index, 2, "lbm2");
+            m = /^ba/i.exec("BA");
+            eq(m && m[0], "BA", "lbi1");
+            eq(m && m.index, 0, "lbi2");
+            m = /^ba?/.exec("b");
+            eq(m && m[0], "b", "lbq1");
+            m = /^ba|cd/.exec("cd");
+            eq(m && m[0], "cd", "lba1");
+            eq(/^ba$/.exec("bar"), null, "lbe1");
+            eq(/^ba/.exec("b\u00e9"), null, "lbe2");
+            m = /^b\?/.exec("b?x");
+            eq(m && m[0], "b?", "lbe3");
+            m = /,/.exec("a,b,c");
+            eq(m && m[0], ",", "lit0");
+            eq(m && m.index, 1, "lit1");
+            const gc = /,/g;
+            const c1 = gc.exec("a,b,c");
+            eq(c1 && c1.index, 1, "litg1");
+            eq(gc.lastIndex, 2, "litg2");
+            const c2 = gc.exec("a,b,c");
+            eq(c2 && c2.index, 3, "litg3");
+            eq(gc.lastIndex, 4, "litg4");
+            eq(gc.exec("a,b,c"), null, "litg5");
+            eq(gc.lastIndex, 0, "litg6");
+            m = /=/.exec("k=v");
+            eq(m && m[0], "=", "lit2");
+            eq(m && m.index, 1, "lit3");
+            eq(/=/.exec("kv"), null, "lit4");
+            m = /\./.exec("a.b");
+            eq(m && m[0], ".", "lit5");
+            eq(m && m.index, 1, "lit6");
+            m = /./.exec("ab");
+            eq(m && m[0], "a", "lit7");
+            eq("a,b,c".split(/,/).join("|"), "a|b|c", "lit8");
+            const all = "a,b,c".match(/,/g);
+            eq(all && all.length, 2, "lit9");
+            eq(all && all.join(""), ",,", "lit10");
+            return checks.length === 0 ? "true" : checks.join(";");
+        })()"##;
+        assert_eq!(crate::eval_fresh(script).expect("fast ascii class"), "true");
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1 << 60);
+        assert_eq!(engine.eval_script(script).expect("finite"), "true");
+
+        let mut fuel_engine = crate::Engine::new().expect("engine");
+        fuel_engine
+            .eval_script(r#"var big = "a".repeat(80000);"#)
+            .expect("setup");
+        fuel_engine.realm_mut().vm.reset_fuel(1_000);
+        let error = fuel_engine
+            .eval_script(r#"/b/.test(big)"#)
+            .expect_err("fuel");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        fuel_engine.realm_mut().vm.reset_fuel(u64::MAX);
     }
 }
