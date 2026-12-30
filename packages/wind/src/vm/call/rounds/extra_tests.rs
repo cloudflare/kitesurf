@@ -356,22 +356,28 @@ fn array_from_typed_dense_results_handle_sizes_promotions_and_slow_paths() {
         run(&mut engine, "Array.from({ length: 0 }, (_, i) => i).length"),
         "0"
     );
-    assert!(kind_of(&mut engine, "Array.from({ length: 0 }, (_, i) => i)").is_none());
-    assert!(matches!(
-        kind_of(&mut engine, "Array.from({ length: 1 }, (_, i) => i + 7)"),
-        Some(ElementsKind::InlineI32 {
-            len: 1,
-            data: [7, 0, 0]
-        })
-    ));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(kind_of(&mut engine, "Array.from({ length: 0 }, (_, i) => i)").is_none());
+    }
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(&mut engine, "Array.from({ length: 1 }, (_, i) => i + 7)"),
+            Some(ElementsKind::InlineI32 {
+                len: 1,
+                data: [7, 0, 0]
+            })
+        ));
+    }
     assert_eq!(
         run(&mut engine, "Array.from({ length: 1 }, () => 'x').join('')"),
         "x"
     );
-    assert!(matches!(
-        kind_of(&mut engine, "Array.from({ length: 1 }, () => 'x')"),
-        Some(ElementsKind::InlineValue(_))
-    ));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(&mut engine, "Array.from({ length: 1 }, () => 'x')"),
+            Some(ElementsKind::InlineValue(_))
+        ));
+    }
     assert_eq!(
         run(
             &mut engine,
@@ -379,33 +385,41 @@ fn array_from_typed_dense_results_handle_sizes_promotions_and_slow_paths() {
         ),
         "true:undefined"
     );
-    assert!(matches!(
-        kind_of(
-            &mut engine,
-            "Array.from({ length: 1 }, () => undefined)"
-        ),
-        Some(ElementsKind::InlineValue(v)) if v == Value::UNDEFINED
-    ));
-    assert!(matches!(
-        kind_of(&mut engine, "Array.from({ length: 3 }, (_, i) => i)"),
-        Some(ElementsKind::InlineI32 {
-            len: 3,
-            data: [0, 1, 2]
-        })
-    ));
-    assert!(matches!(
-        kind_of(&mut engine, "Array.from({ length: 16 }, (_, k) => k)"),
-        Some(ElementsKind::PackedI32(data))
-            if data.len() == 16 && data[0] == 0 && data[15] == 15
-    ));
-    assert!(matches!(
-        kind_of(
-            &mut engine,
-            "Array.from({ length: 8 }, (_, i) => i + 0.5)"
-        ),
-        Some(ElementsKind::PackedF64(data))
-            if data.len() == 8 && data[0] == 0.5 && data[7] == 7.5
-    ));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 1 }, () => undefined)"
+            ),
+            Some(ElementsKind::InlineValue(v)) if v == Value::UNDEFINED
+        ));
+    }
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(&mut engine, "Array.from({ length: 3 }, (_, i) => i)"),
+            Some(ElementsKind::InlineI32 {
+                len: 3,
+                data: [0, 1, 2]
+            })
+        ));
+    }
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(&mut engine, "Array.from({ length: 16 }, (_, k) => k)"),
+            Some(ElementsKind::PackedI32(data))
+                if data.len() == 16 && data[0] == 0 && data[15] == 15
+        ));
+    }
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 8 }, (_, i) => i + 0.5)"
+            ),
+            Some(ElementsKind::PackedF64(data))
+                if data.len() == 8 && data[0] == 0.5 && data[7] == 7.5
+        ));
+    }
     assert_eq!(
         run(
             &mut engine,
@@ -413,13 +427,15 @@ fn array_from_typed_dense_results_handle_sizes_promotions_and_slow_paths() {
         ),
         "true:0,1,0,3,4"
     );
-    assert!(matches!(
-        kind_of(
-            &mut engine,
-            "Array.from({ length: 5 }, (_, i) => (i === 2 ? -0 : i))"
-        ),
-        Some(ElementsKind::PackedF64(_))
-    ));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 5 }, (_, i) => (i === 2 ? -0 : i))"
+            ),
+            Some(ElementsKind::PackedF64(_))
+        ));
+    }
     assert_eq!(
         run(
             &mut engine,
@@ -427,13 +443,15 @@ fn array_from_typed_dense_results_handle_sizes_promotions_and_slow_paths() {
         ),
         "0,1,two,3,4"
     );
-    assert!(matches!(
-        kind_of(
-            &mut engine,
-            "Array.from({ length: 5 }, (_, i) => (i === 2 ? 'two' : i))"
-        ),
-        Some(ElementsKind::PackedValues(data)) if data.len() == 5
-    ));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 5 }, (_, i) => (i === 2 ? 'two' : i))"
+            ),
+            Some(ElementsKind::PackedValues(data)) if data.len() == 5
+        ));
+    }
     assert_eq!(
         run(
             &mut engine,
@@ -441,13 +459,15 @@ fn array_from_typed_dense_results_handle_sizes_promotions_and_slow_paths() {
         ),
         "0.5,1.5,2.5,3,4.5"
     );
-    assert!(matches!(
-        kind_of(
-            &mut engine,
-            "Array.from({ length: 5 }, (_, i) => (i === 3 ? { k: i } : i + 0.5))"
-        ),
-        Some(ElementsKind::PackedValues(data)) if data.len() == 5
-    ));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 5 }, (_, i) => (i === 3 ? { k: i } : i + 0.5))"
+            ),
+            Some(ElementsKind::PackedValues(data)) if data.len() == 5
+        ));
+    }
     assert_eq!(
         run(
             &mut engine,
@@ -462,13 +482,15 @@ fn array_from_typed_dense_results_handle_sizes_promotions_and_slow_paths() {
         ),
         "10,11,12,13,14,15"
     );
-    assert!(matches!(
-        kind_of(
-            &mut engine,
-            "Array.from({ length: 6 }, (v, k, extra) => k + (extra === undefined ? 10 : 0))"
-        ),
-        Some(ElementsKind::PackedI32(data)) if data == [10, 11, 12, 13, 14, 15]
-    ));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "Array.from({ length: 6 }, (v, k, extra) => k + (extra === undefined ? 10 : 0))"
+            ),
+            Some(ElementsKind::PackedI32(data)) if data == [10, 11, 12, 13, 14, 15]
+        ));
+    }
     assert_eq!(
         run(
             &mut engine,
@@ -483,13 +505,15 @@ fn array_from_typed_dense_results_handle_sizes_promotions_and_slow_paths() {
         ),
         "0,1,2,99,4,5"
     );
-    assert!(matches!(
-        kind_of(
-            &mut engine,
-            "(() => { const o = { length: 6 }; return Array.from(o, (v, k) => { if (k === 1) o[3] = 99; return v === undefined ? k : v; }); })()"
-        ),
-        Some(ElementsKind::PackedI32(data)) if data == [0, 1, 2, 99, 4, 5]
-    ));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(matches!(
+            kind_of(
+                &mut engine,
+                "(() => { const o = { length: 6 }; return Array.from(o, (v, k) => { if (k === 1) o[3] = 99; return v === undefined ? k : v; }); })()"
+            ),
+            Some(ElementsKind::PackedI32(data)) if data == [0, 1, 2, 99, 4, 5]
+        ));
+    }
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
 

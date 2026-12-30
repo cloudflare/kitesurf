@@ -136,23 +136,20 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
 /// Enters a monomorphic inherited JS method directly from `CallCache::methods`.
 /// Skips prototype slot reads, closure header loads, and chunk call-cache lookups.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_proto_method_fast(
     vm: &mut Vm,
-    receiver: Value,
-    ic_index: u8,
-    atom: Atom,
+    id: ObjectId,
     slot: usize,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
+    site: u64,
 ) -> ProtoMethodCall {
-    let Some(id) = receiver.as_object() else {
-        return ProtoMethodCall::Miss;
-    };
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let ic_index = (site >> 16) as u8;
+    let resume_pc = (site >> 32) as u32;
+    let atom = super::super::dispatch_cold::active_ic(vm, ic_index).atom;
     let target = {
         let Some(entries) = vm.call_cache.methods_ref() else {
-            return refill_proto_method(vm, id, ic_index, atom, slot, a, argc, resume_pc);
+            return refill_proto_method(vm, id, slot, site);
         };
         let cached = &entries[slot & super::cache::METHOD_MASK];
         let cells = vm.heap.cells.as_ptr() as *mut u64;
@@ -163,7 +160,7 @@ pub(crate) fn push_proto_method_fast(
             || cached.atom_epoch != atom_epoch
             || cached.code_epoch != vm.chunks.evictions()
         {
-            return refill_proto_method(vm, id, ic_index, atom, slot, a, argc, resume_pc);
+            return refill_proto_method(vm, id, slot, site);
         }
         let (Some(chunk), Some(closure)) = (cached.chunk, cached.closure) else {
             return ProtoMethodCall::Miss;
@@ -214,17 +211,12 @@ fn push_proto_method_target(
 /// IC miss, returning `Miss` when the shape, prototype, or target kind changed.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn refill_proto_method(
-    vm: &mut Vm,
-    id: ObjectId,
-    ic_index: u8,
-    atom: Atom,
-    slot: usize,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
-) -> ProtoMethodCall {
+fn refill_proto_method(vm: &mut Vm, id: ObjectId, slot: usize, site: u64) -> ProtoMethodCall {
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let ic_index = (site >> 16) as u8;
+    let resume_pc = (site >> 32) as u32;
+    let atom = super::super::dispatch_cold::active_ic(vm, ic_index).atom;
     let Some(target) = resolve_proto_method_refill(vm, id, ic_index, atom, slot) else {
         return ProtoMethodCall::Miss;
     };
