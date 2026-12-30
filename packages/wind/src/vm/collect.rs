@@ -104,7 +104,10 @@ impl Vm {
     /// Like at a jump, everything that is still needed has to be in registers or roots.
     #[inline(always)]
     pub(crate) fn safe_point(&mut self, host: &mut dyn HostHooks<Vm>) {
-        if self.heap.call_limit() == 0 {
+        // Stress runs are native tests; the shipped wasm does not pay for the check.
+        if cfg!(not(target_arch = "wasm32")) && self.gc_stress && self.heap.host_root_depth > 0 {
+            self.stress_collect(host);
+        } else if self.heap.call_limit() == 0 {
             self.look_at_heap(host);
         }
     }

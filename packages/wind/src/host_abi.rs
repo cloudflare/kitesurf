@@ -45,21 +45,27 @@ impl Heap {
     /// Interns a UTF-16 code-unit slice into the string arena.
     #[inline]
     pub fn alloc_utf16(&mut self, units: &[u16]) -> StringId {
-        self.strings.intern_utf16(units)
+        let id = self.strings.intern_utf16(units);
+        self.root_host_allocation(Value::from_string(id));
+        id
     }
 
     /// Interns UTF-8 text into the string arena without widening mostly-Latin-1 input to UTF-16.
     /// Long non-ASCII strings stream into compact wide blocks via `StringArena::intern_str`.
     #[inline]
     pub fn alloc_str(&mut self, text: &str) -> StringId {
-        self.strings.intern_str(text)
+        let id = self.strings.intern_str(text);
+        self.root_host_allocation(Value::from_string(id));
+        id
     }
 
     /// Takes an owned UTF-8 `String` into the string arena without duplicating buffers >= 4 KiB.
     /// Short texts keep their inline and static paths; long non-ASCII texts stream in place.
     #[inline]
     pub fn alloc_string(&mut self, text: String) -> StringId {
-        self.strings.intern_owned_string(text)
+        let id = self.strings.intern_owned_string(text);
+        self.root_host_allocation(Value::from_string(id));
+        id
     }
 
     /// Returns the UTF-16 code-unit length of `id`.

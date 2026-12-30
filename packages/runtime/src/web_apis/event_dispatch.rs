@@ -490,6 +490,10 @@ pub(super) fn dispatch_invoke_pass(
         s.events
             .take_matching(key, atom, cat_bit, capture_phase, false)
     });
+    let base = vm.enter_host_roots();
+    for &listener in &listeners {
+        vm.root_temp(listener);
+    }
     let window_onerror = if key == TargetKey::Window && event_type == "error" {
         let handler = with_state(|s| s.events.get_inline_handler(TargetKey::Window, atom));
         if handler.is_object() {
@@ -560,6 +564,7 @@ pub(super) fn dispatch_invoke_pass(
             break;
         }
     }
+    vm.exit_host_roots(base);
     (stop, listeners)
 }
 

@@ -633,7 +633,12 @@ pub fn own_enumerable_keys(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> Result<Vec<Value>, JsError> {
-    crate::builtins::object::own_enumerable_keys(vm, host, target)
+    let keys = crate::builtins::object::own_enumerable_keys(vm, host, target)?;
+    for &key in &keys {
+        vm.keep_value(key);
+    }
+    vm.stress_collect(host);
+    Ok(keys)
 }
 #[rustfmt::skip]
 pub(super) fn closure_has_prototype(vm: &Vm, header: ObjHeader) -> bool {
@@ -673,6 +678,21 @@ fn synthetic_own_desc(
 }
 /// Reads an own property descriptor as a `PropDesc` for internal callers.
 pub fn get_own_property_desc(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+) -> Result<Option<PropDesc>, JsError> {
+    let result = get_own_property_desc_unrooted(vm, host, target, key)?;
+    if let Some(desc) = &result {
+        for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
+            vm.keep_value(value);
+        }
+    }
+    vm.stress_collect(host);
+    Ok(result)
+}
+fn get_own_property_desc_unrooted(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,

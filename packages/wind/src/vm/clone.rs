@@ -72,6 +72,8 @@ impl Clone for Vm {
             natives: self.natives.clone(),
             native_objects: self.native_objects.clone(),
             host_roots: self.host_roots.clone(),
+            gc_stress: self.gc_stress,
+            stress_collections: self.stress_collections,
             #[cfg(feature = "intl")]
             shared_natives: self.shared_natives.clone(),
             microtasks: self.microtasks.clone(),

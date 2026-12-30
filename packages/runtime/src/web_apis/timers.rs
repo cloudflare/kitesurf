@@ -381,6 +381,11 @@ pub fn drain_timers_and_microtasks(
                 });
             });
         }
+        let base = vm.enter_host_roots();
+        vm.root_temp(entry.callback);
+        for &arg in &entry.args {
+            vm.root_temp(arg);
+        }
         let mut call_args = entry.args.clone();
         if entry.is_raf && call_args.is_empty() {
             let raw = with_state(|s| s.timers.now_ms);
@@ -399,6 +404,7 @@ pub fn drain_timers_and_microtasks(
         } else {
             Ok(Value::UNDEFINED)
         };
+        vm.exit_host_roots(base);
         if let Err(err) = result {
             with_state_mut(|s| s.errors.push(format!("{err:?}")));
         }

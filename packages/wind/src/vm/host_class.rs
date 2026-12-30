@@ -73,6 +73,8 @@ pub struct NativeFn {
     pub(crate) has_state: bool,
     pub magic: u16,
     pub magic_fn: Option<MagicNativeFnPtr>,
+    /// Host natives hold the values they receive in Rust locals until the call returns.
+    pub roots_results: bool,
 }
 
 impl NativeFn {
@@ -86,10 +88,29 @@ impl NativeFn {
         this: Value,
         args: &[Value],
     ) -> Result<Value, JsError> {
-        match self.magic_fn {
+        if !self.roots_results {
+            return match self.magic_fn {
+                Some(magic) => magic(vm, host, this, args, self.magic),
+                None => (self.func)(vm, host, this, args),
+            };
+        }
+        let base = vm.enter_host_roots();
+        vm.root_temp(this);
+        for &arg in args {
+            vm.root_temp(arg);
+        }
+        vm.stress_collect(host);
+        let result = match self.magic_fn {
             Some(magic) => magic(vm, host, this, args, self.magic),
             None => (self.func)(vm, host, this, args),
+        };
+        if let Ok(value) = &result {
+            let kept = *value;
+            vm.keep_value(kept);
         }
+        vm.stress_collect(host);
+        vm.exit_host_roots(base);
+        result
     }
 
     #[inline(always)]

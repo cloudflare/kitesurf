@@ -288,8 +288,13 @@ impl Vm {
         for &arg in args {
             self.root_temp(arg);
         }
+        let host_depth = self.heap.host_root_depth;
+        self.heap.host_root_depth = 0;
         let outcome = call::call_value_inner(self, host, callee, this, args, weight);
+        self.heap.host_root_depth = host_depth;
         self.exit_roots(base);
+        let outcome = outcome.map(|value| self.keep_value(value));
+        self.stress_collect(host);
         if outcome.is_ok() {
             self.clear_pending_thrown();
         }

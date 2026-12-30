@@ -438,6 +438,7 @@ fn build_mutation_record(
 }
 
 pub fn flush_mutation_observers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let base = vm.enter_host_roots();
     struct Delivery {
         callback: Value,
         observer_obj: Value,
@@ -486,4 +487,5 @@ pub fn flush_mutation_observers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             host,
         );
     }
+    vm.exit_host_roots(base);
 }
