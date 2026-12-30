@@ -415,6 +415,16 @@ export function createWasm(): WasmRuntime {
         if (typeof m.toResizableBuffer === "function") m.toResizableBuffer!();
         return { ok: true };
       }
+      case "random_bytes": {
+        if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+          throw new Error("cryptographic random source unavailable");
+        }
+        const bytes = new Uint8Array(mem.buffer, binPtr, binLen);
+        for (let at = 0; at < bytes.length; at += 65536) {
+          crypto.getRandomValues(bytes.subarray(at, Math.min(at + 65536, bytes.length)));
+        }
+        return { ok: true, len: binLen };
+      }
       default:
         return undefined;
     }

@@ -33,18 +33,44 @@ const MAX_PROBE_LEN: usize = 16;
 
 const CASE_STR_DOMAIN: u64 = 0x94d0_49bb_1331_11eb;
 
-/// Computes the seeded starting slot hash for a constant `switch` key using the instance seed.
+/// Computes the seeded starting slot hash for a constant `switch` key using the given seed.
 #[inline(always)]
-pub(crate) fn case_hash(strings: &StringArena, value: Value) -> u32 {
-    let seed = crate::hash::seed();
+pub(crate) fn case_hash_seeded(strings: &StringArena, seed: u64, value: Value) -> u32 {
     match value.as_string() {
-        Some(id) => crate::hash::hash_u32(seed ^ CASE_STR_DOMAIN, strings.known_hash(id)),
+        Some(id) => crate::hash::hash_u32(
+            seed ^ CASE_STR_DOMAIN,
+            strings.known_hash_for_seed(id, seed),
+        ),
         None => {
             let mixed = crate::hash::hash_u64(seed, value.to_bits());
             (mixed ^ (mixed >> 32)) as u32
         }
     }
 }
+
+/// Computes the seeded starting slot hash for a constant `switch` key using the arena seed.
+#[inline(always)]
+pub(crate) fn case_hash(strings: &StringArena, value: Value) -> u32 {
+    case_hash_seeded(strings, strings.seed(), value)
+}
+
+/// The two integer constants a table stores after its slots, so a lookup hashes with the seed
+/// the table was laid out with even after `Vm::rekey` changed the arena seed.
+pub(crate) fn table_seed_consts(seed: u64) -> [Value; 2] {
+    [
+        Value::from_i32(seed as u32 as i32),
+        Value::from_i32((seed >> 32) as u32 as i32),
+    ]
+}
+
+/// Rebuilds the seed stored after a table's slots.
+#[inline(always)]
+pub(crate) fn decode_table_seed(low: Value, high: Value) -> u64 {
+    let low = low.as_i32().unwrap_or(0) as u32 as u64;
+    let high = high.as_i32().unwrap_or(0) as u32 as u64;
+    low | (high << 32)
+}
+
 /// Tracks remaining fuel and remainder while probing a `Switch` table without indirect
 /// closures or `JsError` construction on each case comparison.
 pub(crate) struct CaseFuel {
@@ -75,6 +101,7 @@ impl CaseFuel {
 /// and a text that has no hash yet gets one, so the next search for it is short.
 pub(crate) fn find_case(
     strings: &mut StringArena,
+    seed: u64,
     slots: &[Value],
     value: Value,
     charge: &mut CaseFuel,
@@ -93,12 +120,9 @@ pub(crate) fn find_case(
         }
         key = Value::from_string(text_key(strings, id));
     }
-    let slot = find_slot_charged(strings, slots, key, charge)?;
+    let slot = find_slot_charged(strings, seed, slots, key, charge)?;
     Some(slot.filter(|&slot| !slots[slot].is_empty()))
 }
-
-/// Returns the slot of `key` or the first free slot within `max_probes` steps.
-/// Returning `None` signals pathological clustering so the compiler spills to a branch chain.
 fn find_slot_bounded(
     strings: &StringArena,
     slots: &[Value],
@@ -115,11 +139,12 @@ fn find_slot_bounded(
 
 fn find_slot_charged(
     strings: &mut StringArena,
+    seed: u64,
     slots: &[Value],
     key: Value,
     charge: &mut CaseFuel,
 ) -> Option<Option<usize>> {
-    let start = case_hash(strings, key) as usize;
+    let start = case_hash_seeded(strings, seed, key) as usize;
     let mask = slots.len().wrapping_sub(1);
     for step in 0..slots.len() {
         let slot = start.wrapping_add(step) & mask;
@@ -237,7 +262,7 @@ impl FuncCtx {
             self.emit_case_table_overflow(strings, reg, slots, labels, overflow, miss, span);
             return;
         }
-        self.emit_raw_switch_table(reg, slots, labels, span);
+        self.emit_raw_switch_table(reg, slots, labels, strings.seed(), span);
     }
 
     #[cold]
@@ -261,7 +286,7 @@ impl FuncCtx {
                 *target = overflow_label;
             }
         }
-        self.emit_raw_switch_table(reg, slots, labels, span);
+        self.emit_raw_switch_table(reg, slots, labels, strings.seed(), span);
         self.last_label = Some(self.code.len());
         self.labels[overflow_label] = self.last_label;
         let mut fell_through = true;
@@ -282,7 +307,7 @@ impl FuncCtx {
             let mut single_labels = vec![next; 3];
             single[slot] = value;
             single_labels[slot] = label;
-            self.emit_raw_switch_table(reg, single, single_labels, span);
+            self.emit_raw_switch_table(reg, single, single_labels, strings.seed(), span);
             fell_through = false;
             if next != miss {
                 self.last_label = Some(self.code.len());
@@ -307,12 +332,14 @@ impl FuncCtx {
         reg: u8,
         slots: Vec<Value>,
         labels: Vec<usize>,
+        seed: u64,
         span: Span,
     ) {
         let size = slots.len();
         let header = encode_abx(Opcode::Switch, reg, (size - 1) as u16);
         self.code.extend([header, self.consts.len() as u32]);
         self.consts.extend(slots);
+        self.consts.extend(table_seed_consts(seed));
         for label in labels {
             let pc = self.code.len();
             let kind = FixupKind::Case;
@@ -362,7 +389,7 @@ mod tests {
             fuel: u64::MAX,
             remainder: 0,
         };
-        find_case(strings, slots, value, &mut fuel).expect("charge")
+        find_case(strings, strings.seed(), slots, value, &mut fuel).expect("charge")
     }
 
     #[test]
@@ -447,7 +474,8 @@ mod tests {
             fuel: 10,
             remainder: 0,
         };
-        let found = find_case(&mut strings, &slots, probe, &mut fuel).expect("ok");
+        let seed = strings.seed();
+        let found = find_case(&mut strings, seed, &slots, probe, &mut fuel).expect("ok");
         assert_eq!(found.map(|slot| slots[slot]), Some(cases[2]));
         let spent = 10 - fuel.fuel;
         assert!(spent >= 1);
@@ -455,14 +483,19 @@ mod tests {
             fuel: spent,
             remainder: 0,
         };
-        assert_eq!(find_case(&mut strings, &slots, probe, &mut tight), None);
+        let seed = strings.seed();
+        assert_eq!(
+            find_case(&mut strings, seed, &slots, probe, &mut tight),
+            None
+        );
         assert_eq!(tight.fuel, 0);
         let mut enough = CaseFuel {
             fuel: spent + 1,
             remainder: 0,
         };
+        let seed = strings.seed();
         assert_eq!(
-            find_case(&mut strings, &slots, probe, &mut enough)
+            find_case(&mut strings, seed, &slots, probe, &mut enough)
                 .expect("enough")
                 .map(|slot| slots[slot]),
             Some(cases[2])

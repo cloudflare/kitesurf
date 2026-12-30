@@ -11,7 +11,7 @@ use crate::compiler::bytecode::{
     TYPEOF_SWITCH_TABLE, decode_a, decode_b, decode_bx, decode_imm8, decode_op, decode_sbx,
     decode_sjx, number,
 };
-use crate::compiler::case_table::case_hash;
+use crate::compiler::case_table::{case_hash_seeded, decode_table_seed};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -1102,7 +1102,10 @@ impl Vm {
                     let mut slot = if first == TYPEOF_SWITCH_TABLE {
                         super::ops::type_of_value(self, value) as u32
                     } else {
-                        case_hash(&self.heap.strings, value) & mask
+                        let low = pin.const_at(self, (first + mask + 1) as usize);
+                        let high = pin.const_at(self, (first + mask + 2) as usize);
+                        let seed = decode_table_seed(low, high);
+                        case_hash_seeded(&self.heap.strings, seed, value) & mask
                     };
                     if first != TYPEOF_SWITCH_TABLE
                         && pin.const_at(self, (first + slot) as usize).to_bits() != value.to_bits()

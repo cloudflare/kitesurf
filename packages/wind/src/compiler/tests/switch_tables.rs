@@ -310,6 +310,37 @@ fn functions_that_pause_go_on_in_their_clause() {
 }
 
 #[test]
+fn a_table_compiled_before_rekey_finds_every_case_after_it() {
+    let mut realm = crate::realm::Realm::new_for_preinit().expect("preinit realm");
+    let mut host = crate::DefaultHost;
+    let source = "function pick(v) { switch (v) {
+        case 'alpha': return 1; case 'beta': return 2; case 'gamma': return 3;
+        case 'delta': return 4; case 'epsilon': return 5;
+        case 'a text longer than every short string': return 6;
+        case 10: return 10; case 20: return 20; case 30: return 30;
+        case 40: return 40; case 50: return 50; default: return 0 } }
+        pick('alpha')";
+    let first = realm
+        .eval_value(source, &mut host)
+        .expect("compile in preinit");
+    assert_eq!(first.as_i32(), Some(1));
+    realm.rekey();
+    assert_ne!(crate::hash::seed(), 0);
+    let check = "const values = ['alpha', 'beta', 'gamma', 'delta', 'epsilon',
+            'a text longer than every short string', 10, 20, 30, 40, 50, 'other'];
+        const expected = [1, 2, 3, 4, 5, 6, 10, 20, 30, 40, 50, 0];
+        let missed = -1;
+        for (let i = 0; i < values.length; i++) {
+            if (pick(values[i]) !== expected[i]) missed = i;
+        }
+        missed";
+    let missed = realm
+        .eval_value(check, &mut host)
+        .expect("lookups after rekey");
+    assert_eq!(missed.as_i32(), Some(-1));
+}
+
+#[test]
 fn a_constructor_can_choose_after_calling_its_parent() {
     let source = "class A {} class B extends A { field = 'f'; constructor(v) {
             if (v !== 'skip') super(); else { super(); this.skipped = 1 }

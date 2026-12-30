@@ -20,7 +20,6 @@ wave-dom = { path = "../wave-dom" }
 wave-layout = { path = "../wave-layout" }
 wave-paint = { path = "../wave-paint" }
 wave-text = { path = "../wave-text" }
-getrandom = { workspace = true }
 wind = { path = "../wind", default-features = false, features = [
   "annex-b",
   "intl",

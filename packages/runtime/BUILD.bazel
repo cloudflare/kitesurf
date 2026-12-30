@@ -19,7 +19,6 @@ _DEPS = [
     "//packages/wind:wind_standalone",
     "@crates//:cssparser",
     "@crates//:encoding_rs",
-    "@crates//:getrandom",
     "@crates//:image",
     "@crates//:markup5ever",
     "@crates//:rustc-hash",

@@ -201,8 +201,16 @@ pub(super) fn verify_switch(
             let start = start as usize;
             body.consts.get(start..start.checked_add(slots)?)
         });
+        let seed_ok = first.is_some_and(|start| {
+            (start as usize)
+                .checked_add(slots)
+                .and_then(|at| at.checked_add(2).map(|end| (at, end)))
+                .and_then(|(at, end)| body.consts.get(at..end))
+                .is_some_and(|seed| seed.iter().all(|value| value.as_i32().is_some()))
+        });
         slots.is_power_of_two()
             && cases.is_some_and(|cases| cases.iter().all(|&case| is_strict_key(case)))
+            && seed_ok
             && jumps_ok
     };
     if !valid {

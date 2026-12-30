@@ -581,7 +581,7 @@ fn verify_rejects_code_that_does_not_end_and_a_bad_body_start() {
 fn verify_rejects_a_switch_jump_before_the_code() {
     let mut body = ChunkBody {
         max_regs: 1,
-        consts: vec![Value::from_i32(1)],
+        consts: vec![Value::from_i32(1), Value::from_i32(0), Value::from_i32(0)],
         code: Box::from([
             encode_abx(Opcode::Switch, 0, 0),
             0,
