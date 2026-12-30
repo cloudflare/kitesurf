@@ -541,6 +541,33 @@ fn join2(a: &str, b: &str) -> String {
     out.push_str(b);
     out
 }
+/// Join tokens with spaces, borrowing `default` or a contiguous span of `source`.
+fn join_cow<'a>(source: Option<&'a str>, parts: &[&'a str], default: &'static str) -> Cow<'a, str> {
+    match parts {
+        [] => Cow::Borrowed(default),
+        [one] => Cow::Borrowed(*one),
+        _ => source
+            .and_then(|source| contiguous_span(source, parts))
+            .map_or_else(|| Cow::Owned(parts.join(" ")), Cow::Borrowed),
+    }
+}
+/// The slice of `source` that `parts` joined by single spaces would occupy.
+fn contiguous_span<'a>(source: &'a str, parts: &[&'a str]) -> Option<&'a str> {
+    let base = source.as_ptr() as usize;
+    let first = *parts.first()?;
+    let last = *parts.last()?;
+    let start = (first.as_ptr() as usize).checked_sub(base)?;
+    let end = (last.as_ptr() as usize).checked_sub(base)? + last.len();
+    let span = source.get(start..end)?;
+    let mut rest = span.strip_prefix(first)?;
+    for part in parts.get(1..)? {
+        rest = rest.strip_prefix(' ')?.strip_prefix(*part)?;
+    }
+    rest.is_empty().then_some(span)
+}
+fn join_pair<'a>(source: &'a str, a: &'a str, b: &'a str) -> Cow<'a, str> {
+    join_cow(Some(source), &[a, b], "")
+}
 #[inline(never)]
 fn ws_tokens<'a>(layer: &'a str, limits: &StyleLimits) -> Option<InlineVec<&'a str, 8>> {
     clip_tokens(layer, limits)
@@ -873,18 +900,19 @@ fn is_pos_token(t: &str, limits: &StyleLimits) -> bool {
 
 #[cold]
 #[inline(never)]
-fn split_pos_layer(
-    toks: &[&str],
+fn split_pos_layer<'a>(
+    source: &'a str,
+    toks: &[&'a str],
     allow_three: bool,
     limits: &StyleLimits,
-) -> Option<(String, String)> {
+) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
     match toks.len() {
         1 => {
             let a = toks[0];
             if is_pos_y_kw(a) {
-                Some(("center".to_owned(), a.to_owned()))
+                Some((Cow::Borrowed("center"), Cow::Borrowed(a)))
             } else if is_pos_token(a, limits) {
-                Some((a.to_owned(), "center".to_owned()))
+                Some((Cow::Borrowed(a), Cow::Borrowed("center")))
             } else {
                 None
             }
@@ -894,22 +922,22 @@ fn split_pos_layer(
             if (is_pos_y_kw(a) && (is_pos_x_kw(b) || crate::ascii::eq_ci(b, "center")))
                 || (crate::ascii::eq_ci(a, "center") && is_pos_x_kw(b))
             {
-                Some((b.to_owned(), a.to_owned()))
+                Some((Cow::Borrowed(b), Cow::Borrowed(a)))
             } else if longhand_accepts(BackgroundPositionX, a, limits)
                 && longhand_accepts(BackgroundPositionY, b, limits)
             {
-                Some((a.to_owned(), b.to_owned()))
+                Some((Cow::Borrowed(a), Cow::Borrowed(b)))
             } else {
                 None
             }
         }
-        3 if allow_three => split_pos_three(toks[0], toks[1], toks[2]),
+        3 if allow_three => split_pos_three(source, toks[0], toks[1], toks[2]),
         4 => {
             let (a, b, c, d) = (toks[0], toks[1], toks[2], toks[3]);
             if is_pos_x_kw(a) && is_pos_y_kw(c) {
-                Some((join2(a, b), join2(c, d)))
+                Some((join_pair(source, a, b), join_pair(source, c, d)))
             } else if is_pos_y_kw(a) && is_pos_x_kw(c) {
-                Some((join2(c, d), join2(a, b)))
+                Some((join_pair(source, c, d), join_pair(source, a, b)))
             } else {
                 None
             }
@@ -920,27 +948,32 @@ fn split_pos_layer(
 
 #[cold]
 #[inline(never)]
-fn split_pos_three(a: &str, b: &str, c: &str) -> Option<(String, String)> {
+fn split_pos_three<'a>(
+    source: &'a str,
+    a: &'a str,
+    b: &'a str,
+    c: &'a str,
+) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
     let plain_b = !is_pos_x_kw(b) && !is_pos_y_kw(b);
     let plain_c = !is_pos_x_kw(c) && !is_pos_y_kw(c);
     let center_a = crate::ascii::eq_ci(a, "center");
     let center_c = crate::ascii::eq_ci(c, "center");
     if is_pos_x_kw(a) && is_pos_y_kw(c) && plain_b {
-        Some((join2(a, b), c.to_owned()))
+        Some((join_pair(source, a, b), Cow::Borrowed(c)))
     } else if is_pos_y_kw(a) && is_pos_x_kw(c) && plain_b {
-        Some((c.to_owned(), join2(a, b)))
+        Some((Cow::Borrowed(c), join_pair(source, a, b)))
     } else if is_pos_x_kw(a) && is_pos_y_kw(b) && plain_c {
-        Some((a.to_owned(), join2(b, c)))
+        Some((Cow::Borrowed(a), join_pair(source, b, c)))
     } else if is_pos_y_kw(a) && is_pos_x_kw(b) && plain_c {
-        Some((join2(b, c), a.to_owned()))
+        Some((join_pair(source, b, c), Cow::Borrowed(a)))
     } else if center_a && is_pos_x_kw(b) && plain_c {
-        Some((join2(b, c), "center".to_owned()))
+        Some((join_pair(source, b, c), Cow::Borrowed("center")))
     } else if center_a && is_pos_y_kw(b) && plain_c {
-        Some(("center".to_owned(), join2(b, c)))
+        Some((Cow::Borrowed("center"), join_pair(source, b, c)))
     } else if is_pos_x_kw(a) && plain_b && center_c {
-        Some((join2(a, b), "center".to_owned()))
+        Some((join_pair(source, a, b), Cow::Borrowed("center")))
     } else if is_pos_y_kw(a) && plain_b && center_c {
-        Some(("center".to_owned(), join2(a, b)))
+        Some((Cow::Borrowed("center"), join_pair(source, a, b)))
     } else {
         None
     }
@@ -957,11 +990,11 @@ fn expand_pos_shorthand(
 ) -> Option<()> {
     let joined = tokens.join(" ");
     let layers = comma_layers(&joined, limits)?;
-    let mut xs: Vec<String> = Vec::new();
-    let mut ys: Vec<String> = Vec::new();
+    let mut xs: Vec<Cow<'_, str>> = Vec::new();
+    let mut ys: Vec<Cow<'_, str>> = Vec::new();
     for layer in layers {
         let toks = ws_tokens(layer, limits)?;
-        let (x, y) = split_pos_layer(&toks, allow_three, limits)?;
+        let (x, y) = split_pos_layer(layer, &toks, allow_three, limits)?;
         if !longhand_accepts(prop_x, &x, limits) || !longhand_accepts(prop_y, &y, limits) {
             return None;
         }
@@ -2305,13 +2338,7 @@ fn expand_font_variant(
             return None;
         }
     }
-    let joined: [String; 4] = std::array::from_fn(|i| {
-        if groups[i].is_empty() {
-            "normal".to_owned()
-        } else {
-            groups[i].join(" ")
-        }
-    });
+    let joined: [Cow<'_, str>; 4] = std::array::from_fn(|i| join_cow(None, &groups[i], "normal"));
     for &(prop, idx) in &[
         (FontVariantAlternates, 3),
         (FontVariantEastAsian, 2),
@@ -2323,11 +2350,11 @@ fn expand_font_variant(
         }
     }
     let values = [
-        joined[0].as_str(),
+        joined[0].as_ref(),
         caps.unwrap_or("normal"),
-        joined[1].as_str(),
-        joined[2].as_str(),
-        joined[3].as_str(),
+        joined[1].as_ref(),
+        joined[2].as_ref(),
+        joined[3].as_ref(),
         pos.unwrap_or("normal"),
         emoji.unwrap_or("normal"),
     ];
@@ -2390,6 +2417,7 @@ enum LayerKind {
 /// Sub-properties collected from one `background` or `mask` layer.
 #[derive(Default)]
 struct LayerParts<'a> {
+    source: &'a str,
     mode: Option<&'a str>,
     composite: Option<&'a str>,
     image: Option<&'a str>,
@@ -2401,6 +2429,8 @@ struct LayerParts<'a> {
     pos: Vec<&'a str>,
     size: Vec<&'a str>,
 }
+/// One `background` or `mask` layer's longhands, borrowing where possible.
+type Row<'a> = [Cow<'a, str>; 9];
 
 fn is_layer_box(kind: LayerKind, tok: &str) -> bool {
     match kind {
@@ -2444,6 +2474,7 @@ fn parse_layer<'a>(
         return None;
     }
     let mut parts = LayerParts::default();
+    parts.source = layer;
     let mut i = 0;
     while i < toks.len() {
         i += layer_step(&mut parts, kind, &toks[..], i, limits)?;
@@ -2592,16 +2623,6 @@ fn layer_take_pos<'a>(
     Some(j - i + 1)
 }
 
-/// Join collected keywords with a space, or answer the default when there are none.
-#[inline(never)]
-fn mask_joined(parts: &[&str], default: &str) -> String {
-    if parts.is_empty() {
-        default.to_owned()
-    } else {
-        parts.join(" ")
-    }
-}
-
 /// Resolve the origin and clip boxes from the collected box keywords.
 fn layer_boxes<'a>(parts: &LayerParts<'a>, kind: LayerKind) -> (&'a str, &'a str) {
     let default = if kind == LayerKind::Mask {
@@ -2618,56 +2639,56 @@ fn layer_boxes<'a>(parts: &LayerParts<'a>, kind: LayerKind) -> (&'a str, &'a str
     }
 }
 
-fn layer_position(
-    parts: &LayerParts<'_>,
-    default: (&str, &str),
+fn layer_position<'a>(
+    parts: &LayerParts<'a>,
+    default: (&'static str, &'static str),
     limits: &StyleLimits,
-) -> Option<(String, String)> {
+) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
     if parts.pos.is_empty() {
-        return Some((default.0.to_owned(), default.1.to_owned()));
+        return Some((Cow::Borrowed(default.0), Cow::Borrowed(default.1)));
     }
-    split_pos_layer(&parts.pos[..], true, limits)
+    split_pos_layer(parts.source, &parts.pos[..], true, limits)
 }
 
 #[cold]
 #[inline(never)]
-fn finish_mask_layer(parts: &LayerParts<'_>, limits: &StyleLimits) -> Option<[String; 9]> {
+fn finish_mask_layer<'a>(parts: &LayerParts<'a>, limits: &StyleLimits) -> Option<Row<'a>> {
     let (pos_x, pos_y) = layer_position(parts, ("0%", "0%"), limits)?;
     let (origin, clip) = layer_boxes(parts, LayerKind::Mask);
     Some([
-        parts.image.unwrap_or("none").to_owned(),
+        Cow::Borrowed(parts.image.unwrap_or("none")),
         pos_x,
         pos_y,
-        mask_joined(&parts.size, "auto"),
-        mask_joined(&parts.repeat, "repeat"),
-        origin.to_owned(),
-        clip.to_owned(),
-        parts.composite.unwrap_or("add").to_owned(),
-        parts.mode.unwrap_or("match-source").to_owned(),
+        join_cow(Some(parts.source), &parts.size, "auto"),
+        join_cow(Some(parts.source), &parts.repeat, "repeat"),
+        Cow::Borrowed(origin),
+        Cow::Borrowed(clip),
+        Cow::Borrowed(parts.composite.unwrap_or("add")),
+        Cow::Borrowed(parts.mode.unwrap_or("match-source")),
     ])
 }
 
 #[cold]
 #[inline(never)]
-fn finish_background_layer(parts: &LayerParts<'_>, limits: &StyleLimits) -> Option<[String; 9]> {
+fn finish_background_layer<'a>(parts: &LayerParts<'a>, limits: &StyleLimits) -> Option<Row<'a>> {
     let (pos_x, pos_y) = layer_position(parts, ("initial", "initial"), limits)?;
     let (origin, clip) = layer_boxes(parts, LayerKind::Background);
     Some([
-        parts.image.unwrap_or("initial").to_owned(),
+        Cow::Borrowed(parts.image.unwrap_or("initial")),
         pos_x,
         pos_y,
-        mask_joined(&parts.size, "initial"),
-        mask_joined(&parts.repeat, "initial"),
-        parts.attachment.unwrap_or("initial").to_owned(),
-        origin.to_owned(),
-        clip.to_owned(),
-        parts.color.unwrap_or("initial").to_owned(),
+        join_cow(Some(parts.source), &parts.size, "initial"),
+        join_cow(Some(parts.source), &parts.repeat, "initial"),
+        Cow::Borrowed(parts.attachment.unwrap_or("initial")),
+        Cow::Borrowed(origin),
+        Cow::Borrowed(clip),
+        Cow::Borrowed(parts.color.unwrap_or("initial")),
     ])
 }
 
 #[cold]
 #[inline(never)]
-fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
+fn parse_mask_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<Row<'a>> {
     let parts = parse_layer(layer, LayerKind::Mask, limits)?;
     finish_mask_layer(&parts, limits)
 }
@@ -2676,7 +2697,7 @@ fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
 fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let joined = tokens.join(" ");
     let raw_layers = comma_layers(&joined, limits)?;
-    let mut layers: Vec<[String; 9]> = Vec::new();
+    let mut layers: Vec<[Cow<'_, str>; 9]> = Vec::new();
     for raw in raw_layers {
         layers.push(parse_mask_layer(raw, limits)?);
     }
@@ -2749,21 +2770,22 @@ fn expand_background(
     let joined = tokens.join(" ");
     let raw_layers = comma_layers(&joined, limits)?;
     let count = raw_layers.len();
-    let mut layers: Vec<[String; 9]> = Vec::new();
+    let mut layers: Vec<[Cow<'_, str>; 9]> = Vec::new();
     for (idx, raw) in raw_layers.iter().enumerate() {
-        let parts = parse_layer(raw, LayerKind::Background, limits)?;
+        let layer = *raw;
+        let parts = parse_layer(layer, LayerKind::Background, limits)?;
         if idx + 1 < count && parts.color.is_some() {
             return None;
         }
-        let mut layer = finish_background_layer(&parts, limits)?;
+        let mut layer_out = finish_background_layer(&parts, limits)?;
         if count > 1 {
-            for (slot, default) in layer.iter_mut().zip(BACKGROUND_INITIALS) {
-                if slot == "initial" {
-                    *slot = default.to_owned();
+            for (slot, default) in layer_out.iter_mut().zip(BACKGROUND_INITIALS) {
+                if &**slot == "initial" {
+                    *slot = Cow::Borrowed(default);
                 }
             }
         }
-        layers.push(layer);
+        layers.push(layer_out);
     }
     push_background_layers(out, &layers[..]);
     Some(())
@@ -2783,7 +2805,7 @@ const BACKGROUND_INITIALS: [&str; 9] = [
 ];
 /// Push background longhands: the layered properties join across layers, while
 /// background-color comes only from the final layer.
-fn push_background_layers(out: &mut Vec<ExpandedDecl>, layers: &[[String; 9]]) {
+fn push_background_layers(out: &mut Vec<ExpandedDecl>, layers: &[[Cow<'_, str>; 9]]) {
     const LIST_PROPS: [PropertyId; 8] = [
         BackgroundImage,
         BackgroundPositionX,
@@ -2801,11 +2823,11 @@ fn push_background_layers(out: &mut Vec<ExpandedDecl>, layers: &[[String; 9]]) {
             if j > 0 {
                 value.push_str(", ");
             }
-            value.push_str(&layer[i]);
+            value.push_str(layer[i].as_ref());
         }
         out.push(ExpandedDecl { property, value });
     }
-    let color = layers.last().map_or("initial", |layer| layer[8].as_str());
+    let color = layers.last().map_or("initial", |layer| layer[8].as_ref());
     push_decl(out, BackgroundColor, color);
 }
 
