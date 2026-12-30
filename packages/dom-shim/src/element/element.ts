@@ -20,7 +20,7 @@ import {
   fastpathMarkSpecial,
   AttrCls,
   makeNamedNodeMap,
-  createElementInternal,
+  nodeFor,
   elementDocument,
   makeHtmlCollection,
   makeChildrenCollection,
@@ -1949,8 +1949,7 @@ class Element extends NodeBase implements Idl.Element {
       ksSpan("dom.outerHTML", { html_bytes: markup.length }, () => this.__setOuterHTML(markup)),
     );
   }
-  // Limitation: HTML returns silently without a parent and uses the parent as context.
-  // This throws and parses inside a temporary div.
+  // Limitation: HTML returns silently when there is no parent; this throws.
   // https://html.spec.whatwg.org/#dom-element-outerhtml
   __setOuterHTML(htmlText: string): void {
     const parent = this.parentNode;
@@ -1966,22 +1965,58 @@ class Element extends NodeBase implements Idl.Element {
         "NoModificationAllowedError",
       );
     }
-    const tmp: Element = createElementInternal("div");
-    // The scratch element is the page's own, but the markup is this element's: in a document
-    // with no browsing context it keeps its noscript content as markup.
-    if (inScriptlessDocument(this)) tmp.__setInnerHTML(htmlText, true);
-    else tmp.innerHTML = htmlText;
-    const moved: NodeBase[] = Array.from<NodeBase>(tmp.childNodes);
     const prevSibling = this.previousSibling || null;
     const nextSibling = this.nextSibling || null;
-    const refId = this._id;
-    for (const k of moved) {
-      if (typeof k._id !== "number" || k._id < 0) continue;
-      try {
-        dom.removeNode(k._id);
-      } catch {}
-      dom.insertBeforeNode(parent._id, k._id, refId);
-      installConnectedNamedGlobals(k._id);
+    // An XML document keeps the neutral HTML <div> context: the HTML fragment parser would
+    // apply raw-text, foreign-content and table rules from an XML parent's name.
+    const xml = isXmlDocument(this);
+    const useParent = !xml && isElementNode(parent);
+    const contextNs = useParent ? parent.namespaceURI : HTML_NS;
+    const contextLocalName = useParent ? parent.localName || "div" : xml ? "div" : "body";
+    // A MathML <annotation-xml> with an HTML encoding is an HTML integration point, but the
+    // scratch element carries no encoding attribute, so parse it in the HTML namespace instead.
+    // https://html.spec.whatwg.org/#mathml-annotation-xml-integration-point
+    const encoding =
+      useParent && contextNs === MATHML_NS && contextLocalName === "annotation-xml"
+        ? elementAttributes.getNS.call(parent, null, "encoding")
+        : null;
+    const parseNs =
+      encoding !== null && /^(?:text\/html|application\/xhtml\+xml)$/i.test(encoding)
+        ? HTML_NS
+        : contextNs;
+    const scriptingOff = inScriptlessDocument(this);
+    demandSvgTextOutlines(htmlText, parseNs);
+    // Verbatim keeps a colon in the local name: createElementNS would split a
+    // parsed <dc:title> into local name "title", a different context element
+    // (RCDATA in the HTML namespace).
+    const contextId = dom.createElementVerbatim(contextLocalName, parseNs ?? "");
+    const moved: NodeBase[] = [];
+    try {
+      // Parse in a raw wasm context element matching parent so table/select/foreign markup
+      // keeps its structure and custom-element or <template> parents run no extra wrapper logic.
+      recordOp({
+        kind: "setInnerHtml",
+        node: contextId,
+        html: htmlText,
+        ...(scriptingOff && { scriptingOff }),
+      });
+      syncCheckedFromAttrs({ _id: contextId });
+      if (!scriptingOff) recordParsedChildren({ _id: contextId });
+      for (const kid of Array.from(dom.childIds(contextId))) {
+        const node = nodeFor(kid);
+        if (node) moved.push(node);
+      }
+      const refId = this._id;
+      for (const k of moved) {
+        if (typeof k._id !== "number" || k._id < 0) continue;
+        try {
+          dom.removeNode(k._id);
+        } catch {}
+        dom.insertBeforeNode(parent._id, k._id, refId);
+        installConnectedNamedGlobals(k._id);
+      }
+    } finally {
+      dom.dropNode(contextId);
     }
     const removedSelfId = this._id;
     runIteratorPreRemove(this);
@@ -3293,6 +3328,7 @@ function renderedTextFragmentNodes(value: unknown, doc: TextFragmentDocument): N
 // matching property would otherwise re-enter it without end.
 const elementAttributes = {
   get: Element.prototype.getAttribute,
+  getNS: Element.prototype.getAttributeNS,
   set: Element.prototype.setAttribute,
   has: Element.prototype.hasAttribute,
   remove: Element.prototype.removeAttribute,
