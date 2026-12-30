@@ -28,7 +28,7 @@ use wave_layout::FragmentId;
 
 use crate::layout::scroll::{
     flat_tree_parent, generates_box, has_local_name, is_body_element, is_display_contents,
-    is_inline_flow_display, is_scroll_container, is_table_box, node_fragment, overflow_clips,
+    is_inline_flow_display, is_scroll_container, is_table_box, overflow_clips,
     page_scroll, root_element,
 };
 use crate::wave_doc::WaveDoc;
