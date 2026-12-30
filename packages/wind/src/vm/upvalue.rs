@@ -24,7 +24,7 @@ use super::property_cold::closure_has_prototype;
 
 mod create;
 pub(crate) use create::{create_closure, create_closure_with};
-pub(super) use create::new_closure_in_loop;
+pub(super) use create::new_closure_fast;
 
 #[inline(always)]
 pub(crate) fn closure_chunk(header: ObjHeader) -> Option<ChunkId> {

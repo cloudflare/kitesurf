@@ -18,6 +18,9 @@ const BLOCK_KIND = new Map([
 ]);
 const NON_COLD_CALL_PATTERNS = [
   "vm::ext::exec$",
+  "vm::upvalue::create::new_closure_fast_slot$",
+  "vm::ext::fast::new_const_array_fast$",
+  "vm::ext::fast::new_array_direct$",
   "vm::iter::builtin::fast::step_array_iter$",
   "vm::iter::resume::object::step_object_iter$",
   "vm::iter::for_in::for_in_fast$",

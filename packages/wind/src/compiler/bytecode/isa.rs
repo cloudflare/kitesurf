@@ -206,6 +206,7 @@ impl Opcode {
 
 impl ExtOp {
     /// Decodes the cold sub-opcode byte from an `Opcode::Ext` header.
+    #[inline(always)]
     pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
         Some(match byte {
             0 => Self::Nop,

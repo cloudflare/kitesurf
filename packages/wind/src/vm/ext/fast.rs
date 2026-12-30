@@ -50,7 +50,6 @@ pub(super) fn fast_step(
         ExtOp::IterSkipClose => {
             iter::builtin::skip_close_array_fast(vm, pin, word, payload).map(NonZeroI32::get)
         }
-        ExtOp::NewArray => Some(new_array_in_loop(vm, pin, word, payload).get()),
         ExtOp::CopyDataProps => copy_data_props_in_loop(vm, pin, word, payload).then_some(2),
         ExtOp::DefineComputedProp => define_computed_prop_in_loop(vm, pin, payload).then_some(2),
         ExtOp::GetSuperProp => get_super_prop_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
@@ -63,17 +62,9 @@ pub(super) fn fast_step(
             vm.heap.strings.seal_tail();
             Some(2)
         }
-        ExtOp::NewConstArray => {
-            let base = vm.top_reg_base();
-            new_const_array_in_loop(vm, pin, base, word, payload).map(NonZeroI32::get)
-        }
         ExtOp::AsyncIterOpen => {
             let base = vm.top_reg_base();
             Some(iter::builtin::open_async_iter_fast(vm, base, word, payload).get())
-        }
-        ExtOp::NewClosure => {
-            let base = vm.top_reg_base();
-            upvalue::new_closure_in_loop(vm, pin, base, word, payload).then_some(2)
         }
         ExtOp::CloseUpvals => {
             let base = vm.top_reg_base();
@@ -83,18 +74,6 @@ pub(super) fn fast_step(
         ExtOp::NewRegExp => {
             let base = vm.top_reg_base();
             new_regexp_in_loop(vm, base, word, payload).then_some(2)
-        }
-        ExtOp::BitNot => {
-            let value = pin.reg(usize::from(payload as u8));
-            let int = if value.is_i32() {
-                value.as_i32_unchecked()
-            } else if value.is_f64() {
-                crate::builtins::number_ops::to_int32(value.as_f64_unchecked())
-            } else {
-                return None;
-            };
-            pin.set_reg(usize::from(decode_bx(word) as u8), Value::from_i32(!int));
-            Some(2)
         }
         ExtOp::FindScope => {
             let base = vm.top_reg_base();
@@ -161,16 +140,21 @@ fn get_super_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Opt
     Some(STEP_TWO)
 }
 
+/// Allocates an array literal directly from `ext_arm!` without entering `vm::ext::exec`.
+/// Kept out of line so `run_u32` stays free of stack spills while skipping `fast_step`.
 #[inline(never)]
-fn new_array_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> NonZeroI32 {
+pub(in crate::vm) fn new_array_direct(vm: &mut Vm, pin: Pin, payload: u32) -> Value {
     let first = payload as u8;
     let count = (payload >> 8) as u8;
     #[cfg(not(feature = "gc_zeal"))]
-    let result = new_array_fast(vm, pin, first, count);
+    {
+        new_array_fast(vm, pin, first, count)
+    }
     #[cfg(feature = "gc_zeal")]
-    let result = new_array_slow(vm, first, count);
-    pin.set_reg(usize::from(decode_bx(word) as u8), result);
-    STEP_TWO
+    {
+        let _ = pin;
+        new_array_slow(vm, first, count)
+    }
 }
 
 #[cfg(not(feature = "gc_zeal"))]
@@ -219,40 +203,34 @@ fn new_array_slow(vm: &mut Vm, first: u8, count: u8) -> Value {
     iter::array_from_window(vm, base, first, count)
 }
 
-#[inline(always)]
-fn new_const_array_in_loop(
-    vm: &mut Vm,
-    pin: Pin,
-    base: usize,
-    word: u32,
-    payload: u32,
-) -> Option<NonZeroI32> {
-    let chunk = vm.frames.last()?.chunk();
-    let result = if let Some((owner, elements)) =
-        crate::vm::name_lists::find_const_array(vm, chunk, payload)
-    {
+/// Allocates a shared constant array directly from `ext_arm!` without entering `ext::exec`.
+/// Returns `Value::EMPTY` on fallback so the interpreter delegates to `ext::cold_step`.
+#[inline(never)]
+pub(in crate::vm) fn new_const_array_fast(vm: &mut Vm, payload: u32) -> Value {
+    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk()) else {
+        return Value::EMPTY;
+    };
+    if let Some((owner, elements)) = crate::vm::name_lists::find_const_array(vm, chunk, payload) {
         #[cfg(not(feature = "gc_zeal"))]
         {
-            vm.heap
-                .alloc_shared_class0(owner, elements, vm.intrinsics.array_proto)
+            return vm
+                .heap
+                .alloc_shared_class0(owner, elements, vm.intrinsics.array_proto);
         }
         #[cfg(feature = "gc_zeal")]
         {
-            crate::builtins::shared::alloc_shared_array(vm, owner, elements)
+            return crate::builtins::shared::alloc_shared_array(vm, owner, elements);
         }
-    } else {
-        new_const_array_miss(vm, pin, chunk, payload)?
-    };
-    if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
-        *slot = result;
     }
-    Some(STEP_TWO)
+    new_const_array_miss(vm, chunk, payload).unwrap_or(Value::EMPTY)
 }
 
 #[cold]
 #[inline(never)]
-fn new_const_array_miss(vm: &mut Vm, pin: Pin, chunk: ChunkId, payload: u32) -> Option<Value> {
-    let entry = pin.body(vm).const_arrays().get(payload as usize)?;
+fn new_const_array_miss(vm: &mut Vm, chunk: ChunkId, payload: u32) -> Option<Value> {
+    let entry = crate::vm::dispatch_cold::active_chunk_body(vm)
+        .const_arrays()
+        .get(payload as usize)?;
     if entry.len() > crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN || vm.fuel < 4 {
         return None;
     }
@@ -955,5 +933,341 @@ mod tests {
             crate::eval_fresh(source).expect("get_new_target"),
             "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true"
         );
+    }
+
+    #[test]
+    fn tier1_new_closure_fast_eviction_and_cloned_vm() {
+        use alloc::vec::Vec;
+        use std::sync::{Arc, Mutex};
+
+        use crate::host::CodeStore;
+
+        #[derive(Default)]
+        struct MemCodeStore(Mutex<Vec<Vec<u8>>>);
+
+        impl CodeStore for MemCodeStore {
+            fn min_bytes(&self) -> usize {
+                1
+            }
+
+            fn put(&self, bytes: &[u8]) -> Option<u32> {
+                let mut entries = self.0.lock().expect("entries");
+                entries.push(bytes.to_vec());
+                Some(entries.len() as u32 - 1)
+            }
+
+            fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+                let entries = self.0.lock().expect("entries");
+                let Some(bytes) = entries.get(key as usize) else {
+                    return false;
+                };
+                let Some(slice) = bytes.get(offset..offset.saturating_add(len)) else {
+                    return false;
+                };
+                out.clear();
+                out.extend_from_slice(slice);
+                true
+            }
+
+            fn release(&self, key: u32, _len: usize) {
+                let mut entries = self.0.lock().expect("entries");
+                if let Some(entry) = entries.get_mut(key as usize) {
+                    entry.clear();
+                }
+            }
+        }
+
+        let store = Arc::new(MemCodeStore::default());
+        let mut engine = crate::Engine::new().expect("engine");
+        let shared: Arc<dyn CodeStore + Send + Sync> = store.clone();
+        engine.realm_mut().vm.set_code_store(shared);
+        engine
+            .eval_script(
+                r#"
+                function make(a) { return () => a + 1; }
+                function makeMany(a, b) {
+                    let c = a + b, d = a - b, e = a * 2, f = b * 2;
+                    const obj = {
+                        unused() { return a; },
+                        used() { return a + b; },
+                    };
+                    return {
+                        zero: () => 7,
+                        one: () => a,
+                        two: () => a + b,
+                        six: () => a + b + c + d + e + f,
+                        used: obj.used(),
+                        unused: typeof obj.unused,
+                    };
+                }
+                class Base {
+                    constructor(v) { this.v = v; }
+                    m(x) { return this.v + x; }
+                }
+                class Sub extends Base {
+                    arrow() { return () => super.m(5); }
+                }
+                function* g(x) { yield x; }
+                "#,
+            )
+            .expect("setup");
+        assert_eq!(
+            engine
+                .eval_script("globalThis.first = make(10); first()")
+                .expect("first"),
+            "11"
+        );
+        let first_id = {
+            let vm = &mut engine.realm_mut().vm;
+            let atom = vm.intern("first");
+            vm.global_binding(atom)
+                .expect("first binding")
+                .value
+                .as_object()
+                .expect("first closure")
+        };
+        let child_chunk = {
+            let vm = &engine.realm().vm;
+            crate::vm::call::closure_parts(vm, first_id)
+                .expect("first parts")
+                .1
+        };
+        assert!(
+            engine
+                .realm_mut()
+                .vm
+                .evict_chunk(child_chunk, store.as_ref())
+                .expect("evict")
+        );
+        assert!(matches!(
+            engine
+                .realm()
+                .vm
+                .chunks
+                .get(child_chunk)
+                .map(|c| &c.storage),
+            Some(crate::compiler::bytecode::ChunkStorage::Swapped(_))
+        ));
+        assert_eq!(engine.eval_script("make(20)()").expect("reload"), "21");
+        assert!(matches!(
+            engine
+                .realm()
+                .vm
+                .chunks
+                .get(child_chunk)
+                .map(|c| &c.storage),
+            Some(crate::compiler::bytecode::ChunkStorage::Resident(_))
+        ));
+
+        let mut cloned = engine.realm().vm.clone();
+        let make_value = {
+            let atom = cloned.intern("make");
+            cloned.global_binding(atom).expect("make binding").value
+        };
+        let closure = cloned
+            .call_value(
+                make_value,
+                crate::value::Value::UNDEFINED,
+                &[crate::value::Value::from_i32(30)],
+                &mut crate::DefaultHost,
+            )
+            .expect("cloned make");
+        let result = cloned
+            .call_value(
+                closure,
+                crate::value::Value::UNDEFINED,
+                &[],
+                &mut crate::DefaultHost,
+            )
+            .expect("cloned call");
+        assert_eq!(result.as_i32(), Some(31));
+
+        assert_eq!(
+            engine
+                .eval_script(
+                    "globalThis.many = makeMany(3, 4); \
+                     [many.zero(), many.one(), many.two(), many.six(), \
+                      many.used, many.unused].join(',')",
+                )
+                .expect("many"),
+            "7,3,7,27,7,function"
+        );
+        assert_eq!(
+            engine
+                .eval_script("globalThis.subArrow = new Sub(10).arrow(); subArrow()")
+                .expect("super arrow"),
+            "15"
+        );
+        assert_eq!(
+            engine.eval_script("g(7).next().value").expect("generator"),
+            "7"
+        );
+        {
+            let vm = &mut engine.realm_mut().vm;
+            vm.collect_garbage(&mut crate::DefaultHost);
+            vm.heap.complete_sweep();
+            assert!(vm.heap.miscounted().is_empty());
+        }
+        assert_eq!(
+            engine
+                .eval_script(
+                    "[many.zero(), many.one(), many.two(), many.six(), \
+                      many.used, many.unused].join(',')",
+                )
+                .expect("many after gc"),
+            "7,3,7,27,7,function"
+        );
+        assert_eq!(
+            engine.eval_script("subArrow()").expect("super after gc"),
+            "15"
+        );
+        assert_eq!(
+            engine
+                .eval_script("g(7).next().value")
+                .expect("generator after gc"),
+            "7"
+        );
+        assert_eq!(engine.eval_script("first()").expect("first after gc"), "11");
+        assert_eq!(
+            engine.eval_script("make(20)()").expect("make after gc"),
+            "21"
+        );
+    }
+
+    #[test]
+    fn tier1_new_const_array_and_new_array_fast_and_fallback() {
+        use alloc::format;
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"
+                function constStrings() { return ["sun", "mon", "tue", "wed", "thu"]; }
+                function constInts() { return [10, 20, 30, 40]; }
+                function constFloats() { return [1.5, 2.5, 3.5, 4.5]; }
+                function constMixed() { return [null, true, "x", 4, 1.5]; }
+                function dynamicArrays(n, s, obj) {
+                    return {
+                        len0: [],
+                        oneI32: [n],
+                        oneString: [s],
+                        oneObj: [obj],
+                        twoI32: [n, n + 1],
+                        twoMixed: [n, s],
+                        threeI32: [n, n + 1, n + 2],
+                        threeMixed: [n, n + 1, obj],
+                        sixMixed: [n, s, obj, n + 1, true, null],
+                        sparse: [n, , n + 2],
+                    };
+                }
+                function describeArrays(a) {
+                    const sp = a.sparse;
+                    return [
+                        a.len0.length,
+                        a.oneI32.length + ":" + a.oneI32[0],
+                        a.oneString.length + ":" + a.oneString[0],
+                        a.oneObj.length + ":" + a.oneObj[0].k,
+                        a.twoI32.length + ":" + a.twoI32.join(","),
+                        a.twoMixed.length + ":" + a.twoMixed.join(","),
+                        a.threeI32.length + ":" + a.threeI32.join(","),
+                        a.threeMixed.length + ":" + a.threeMixed[0] + "," +
+                            a.threeMixed[1] + "," + a.threeMixed[2].k,
+                        a.sixMixed.length + ":" + a.sixMixed[0] + "," +
+                            a.sixMixed[1] + "," + a.sixMixed[2].k + "," +
+                            a.sixMixed[3] + "," + a.sixMixed[4] + "," +
+                            a.sixMixed[5],
+                        sp.length + ":" + (0 in sp) + "," + (1 in sp) + "," +
+                            (2 in sp) + ":" + sp[0] + "," + sp[2],
+                    ].join("|");
+                }
+                "#,
+            )
+            .expect("setup");
+        assert_eq!(
+            engine
+                .eval_script(
+                    r#"(() => {
+                        const a = constStrings();
+                        a[0] = "changed";
+                        a.push("extra");
+                        const mixed = constMixed();
+                        return [
+                            constStrings().join(","),
+                            a.join(","),
+                            constInts().join(","),
+                            constFloats().join(","),
+                            mixed.length,
+                            mixed[0] === null,
+                            mixed[1] === true,
+                            mixed[2],
+                            mixed[3],
+                            mixed[4],
+                        ].join("|");
+                    })()"#,
+                )
+                .expect("const before gc"),
+            "sun,mon,tue,wed,thu|changed,mon,tue,wed,thu,extra|10,20,30,40\
+             |1.5,2.5,3.5,4.5|5|true|true|x|4|1.5"
+        );
+        {
+            let vm = &mut engine.realm_mut().vm;
+            vm.collect_garbage(&mut crate::DefaultHost);
+            vm.heap.complete_sweep();
+            assert!(vm.heap.miscounted().is_empty());
+        }
+        assert_eq!(
+            engine
+                .eval_script(
+                    r#"(() => {
+                        const mixed = constMixed();
+                        return [
+                            constStrings().join(","),
+                            constInts().join(","),
+                            constFloats().join(","),
+                            mixed.length,
+                            mixed[0] === null,
+                            mixed[1] === true,
+                            mixed[2],
+                            mixed[3],
+                            mixed[4],
+                        ].join("|");
+                    })()"#,
+                )
+                .expect("const after gc"),
+            "sun,mon,tue,wed,thu|10,20,30,40|1.5,2.5,3.5,4.5\
+             |5|true|true|x|4|1.5"
+        );
+        for i in 0..4 {
+            let next = i + 1;
+            let next2 = i + 2;
+            let expected = format!(
+                "0|1:{i}|1:s{i}|1:{i}|2:{i},{next}|2:{i},s{i}\
+                 |3:{i},{next},{next2}|3:{i},{next},{i}\
+                 |6:{i},s{i},{i},{next},true,null\
+                 |3:true,false,true:{i},{next2}"
+            );
+            engine
+                .eval_script(&format!(
+                    "globalThis.keepDyn = dynamicArrays({i}, 's{i}', {{ k: {i} }}); 0"
+                ))
+                .expect("dynamic");
+            assert_eq!(
+                engine
+                    .eval_script("describeArrays(keepDyn)")
+                    .expect("dynamic describe"),
+                expected
+            );
+            {
+                let vm = &mut engine.realm_mut().vm;
+                vm.collect_garbage(&mut crate::DefaultHost);
+                vm.heap.complete_sweep();
+                assert!(vm.heap.miscounted().is_empty());
+            }
+            assert_eq!(
+                engine
+                    .eval_script("describeArrays(keepDyn)")
+                    .expect("dynamic after gc"),
+                expected
+            );
+        }
     }
 }
