@@ -14,6 +14,7 @@ use crate::vm::call::callback::constant_receiver;
 use crate::vm::call::start::find_plain;
 use crate::vm::frame::MAX_CALL_DEPTH;
 use crate::vm::packed::Packed;
+use crate::vm::property::read_own_slot;
 use crate::vm::{CallOutcome, Vm, plain_object};
 
 use super::super::fail_call;
@@ -377,21 +378,16 @@ pub(super) fn start_array_from(
     let Some(shape) = vm.heap.shapes.shape(header.shape) else {
         return Value::EMPTY.to_bits();
     };
-    let len_val = if shape.prop_count() == 1 && shape.last_atom() == Atom::LENGTH {
-        let slot = shape.last_slot();
-        if slot.flags.is_accessor() {
-            return Value::EMPTY.to_bits();
-        }
-        vm.heap.inline_value(items_id, slot.offset as u8)
-    } else {
-        if plain_object::has_cached(vm, items_id, iter_atom) != Some(false) {
-            return Value::EMPTY.to_bits();
-        }
-        let Some(Some(value)) = plain_object::read(vm, items_id, Atom::LENGTH) else {
-            return Value::EMPTY.to_bits();
-        };
-        value
-    };
+    // Indexed literal keys live in the shape rather than `elements`, so only a single-slot
+    // `length` data property guarantees every index is absent while the shape stays unchanged.
+    if shape.prop_count() != 1 || shape.last_atom() != Atom::LENGTH {
+        return Value::EMPTY.to_bits();
+    }
+    let slot = shape.last_slot();
+    if slot.flags.is_accessor() {
+        return Value::EMPTY.to_bits();
+    }
+    let len_val = read_own_slot(vm, items_id, header, slot.offset);
     let Some(len_i32) = len_val.as_i32() else {
         return Value::EMPTY.to_bits();
     };
