@@ -112,6 +112,11 @@ import graphprobeGc3Js from "../assets/graphprobe/gc3.js";
 import graphprobeGc4Js from "../assets/graphprobe/gc4.js";
 import graphprobeGc5Js from "../assets/graphprobe/gc5.js";
 import graphprobeGc6Js from "../assets/graphprobe/gc6.js";
+import hostileBuiltinsCss from "../assets/hostile-builtins.css";
+import hostileBuiltinsFrameHtml from "../assets/hostile-builtins-frame.html";
+import hostileBuiltinsHtml from "../assets/hostile-builtins.html";
+import hostileBuiltinsJs from "../assets/hostile-builtins.js";
+import hostileBuiltinsSupportJs from "../assets/hostile-builtins-support.js";
 import hostileTimersHtml from "../assets/hostile-timers.html";
 import hostileTimersJs from "../assets/hostile-timers.js";
 import iconSpriteSvg from "../assets/icon-sprite.svg";
@@ -199,6 +204,7 @@ import oopifHostQuadsHtml from "../assets/oopif-host-quads.html";
 import oopifHostSubtreeBudgetHtml from "../assets/oopif-host-subtree-budget.html";
 import oopifHostWorkerHtml from "../assets/oopif-host-worker.html";
 import oopifHostHtml from "../assets/oopif-host.html";
+import ownPropertiesHtml from "../assets/own-properties.html";
 import pdfCssBgSmokeHtml from "../assets/pdf-css-bg-smoke.html";
 import pdfImageSmokeHtml from "../assets/pdf-image-smoke.html";
 import probeLateCss from "../assets/probe-late.css";
@@ -461,6 +467,12 @@ export const STATIC_FIXTURES: Record<string, string | ArrayBuffer> = {
   "xhr-boot.html": xhrBootHtml,
   "hostile-timers.js": hostileTimersJs,
   "hostile-timers.html": hostileTimersHtml,
+  "hostile-builtins.js": hostileBuiltinsJs,
+  "hostile-builtins.html": hostileBuiltinsHtml,
+  "hostile-builtins.css": hostileBuiltinsCss,
+  "hostile-builtins-support.js": hostileBuiltinsSupportJs,
+  "hostile-builtins-frame.html": hostileBuiltinsFrameHtml,
+  "own-properties.html": ownPropertiesHtml,
   "xhr-boot.js": xhrBootJs,
   "wasm-boot.html": wasmBootHtml,
   "wasm-boot.js": wasmBootJs,
