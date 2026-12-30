@@ -7,7 +7,7 @@
 #![cfg(test)]
 
 use crate::paint::pdf::{
-    plan_pages, record_doc_pdf_page, PageSize, PageSizes, PdfPageBuffer, PlannedPage,
+    plan_pages, record_doc_pdf_page, BandPlanner, PageSize, PageSizes, PdfPageBuffer, PlannedPage,
 };
 use crate::paint::scene_decode::decode;
 use crate::paint::scene_record::RecordingScene;
@@ -346,4 +346,57 @@ fn a_pdf_after_a_far_text_edit_matches_one_without_freed_blocks() {
         "the edited block is missing: {texts:?}"
     );
     assert_eq!(texts, page_texts(&kept, &kept_pages));
+}
+
+const SMALL: PageSizes = PageSizes {
+    first: PageSize {
+        width: 400,
+        height: 300,
+    },
+    later: None,
+};
+
+/// Page main rows of `html`, planned one shaped band at a time and with every line kept.
+fn rows_banded_and_kept(html: &str) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    let (_, kept) = print(html, SMALL);
+    let style = "<!doctype html><style>body{margin:0}</style>";
+    let dom = DomHandle::new(&format!("{style}{html}"), "https://test.example/");
+    dom.set_viewport(400, 300);
+    dom.set_media_type("print");
+    dom.resolve_layout();
+    let mut doc = dom.doc.borrow_mut();
+    doc.lay_out_freed_blocks();
+    let mut planner = BandPlanner::new(&doc, SMALL);
+    let mut banded = Vec::new();
+    while let Some(page) = planner.next_page(&mut doc) {
+        banded.push(page.main.rows);
+        let end = page.main.rows.1;
+        planner.evict_if_due(&mut doc, Some((end, end + 300.0)));
+    }
+    let rows = |pages: &[PlannedPage]| pages.iter().map(|page| page.main.rows).collect();
+    (banded, rows(&kept))
+}
+
+fn assert_same_rows(html: &str) {
+    let (banded, kept) = rows_banded_and_kept(html);
+    assert_eq!(banded, kept);
+}
+
+/// Past four viewports and 256 lines, far below the first page, so print reshapes it per page.
+#[test]
+fn a_giant_paragraph_reshaped_per_page_breaks_the_rows_a_kept_one_does() {
+    let lines = "x<br>".repeat(260);
+    let html = format!(
+        "<div style='height:2000px'></div>\
+         <p style='margin:0;font-size:10px;line-height:21px;orphans:1;widows:1'>{lines}</p>"
+    );
+    assert_same_rows(&html);
+}
+
+#[test]
+fn a_short_paragraph_breaks_the_rows_a_kept_one_does() {
+    let html = "<div style='height:2000px'></div>\
+                <p style='margin:0;font-size:10px;line-height:21px;orphans:1;widows:1'>\
+                x<br>short</p>";
+    assert_same_rows(html);
 }

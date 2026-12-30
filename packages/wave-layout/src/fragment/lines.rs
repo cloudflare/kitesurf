@@ -155,6 +155,10 @@ impl FragmentTree {
             _ => &[],
         }
     }
+    /// Counts the changes to the line payloads of the tree, which a reshape bumps.
+    pub fn line_epoch(&self) -> u32 {
+        self.line_epoch
+    }
     pub fn push_glyphs(&mut self, glyphs: &[FragmentGlyph]) -> (u32, u32) {
         let start = self.shaped_glyphs.push_span(glyphs);
         (start, u32_len(glyphs.len()))
