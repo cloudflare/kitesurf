@@ -304,7 +304,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
-    fn field_key_name_atom(&mut self, key: FieldKey) -> Option<Atom> {
+    pub(super) fn field_key_name_atom(&mut self, key: FieldKey) -> Option<Atom> {
         match key {
             FieldKey::Literal(PropKey::Private(atom)) => {
                 let text = self.atoms.resolve(atom).unwrap_or("");
@@ -378,30 +378,6 @@ impl<'a> Compiler<'a> {
                 self.apply_name_atom(value_reg, name, span)
             }
             FieldKey::Computed(atom) => self.apply_computed_key_name(atom, kind, value_reg, span),
-        }
-    }
-
-    #[optimize(size)]
-    pub(super) fn set_field_function_metadata(
-        &mut self,
-        value_expr: ExprId,
-        key: FieldKey,
-        value_reg: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        if value_expr.is_none() || !self.is_anonymous_function_definition(value_expr) {
-            return Ok(());
-        }
-        match key {
-            FieldKey::Literal(_) => {
-                if let Some(name) = self.field_key_name_atom(key) {
-                    self.apply_name_atom(value_reg, name, span)?;
-                }
-                Ok(())
-            }
-            FieldKey::Computed(atom) => {
-                self.apply_computed_key_name(atom, MethodKind::Method, value_reg, span)
-            }
         }
     }
 

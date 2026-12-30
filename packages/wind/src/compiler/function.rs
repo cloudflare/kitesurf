@@ -156,7 +156,6 @@ impl<'a> Compiler<'a> {
     #[optimize(size)]
     pub(crate) fn emit_function_expr(
         &mut self,
-        expr: ExprId,
         func: FnId,
         dst: u8,
         span: Span,
@@ -167,15 +166,13 @@ impl<'a> Compiler<'a> {
             let name_scope = self.push_scope_frame(reg);
             self.bind_local(name, BindingKind::FunctionName, reg, 0, false, false)?;
             self.compile_closure_into(func, reg, span)?;
-            self.emit_closure_default_name(expr, reg, span)?;
             self.emit_scope_close_if_captured(name_scope, reg, span);
             self.emit_mov(dst, reg, span);
             self.pop_scope_frame();
             self.free_temps(mark);
             return Ok(());
         }
-        self.compile_closure_into(func, dst, span)?;
-        self.emit_closure_default_name(expr, dst, span)
+        self.compile_closure_into(func, dst, span)
     }
 
     pub(crate) fn compile_closure_into(

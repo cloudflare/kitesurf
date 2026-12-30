@@ -313,12 +313,14 @@ impl<'a> Compiler<'a> {
         };
         let mark = self.temp_mark();
         let value_tmp = self.alloc_temp(span)?;
-        self.compile_expr_to(init, value_tmp)?;
-        if self.is_anonymous_function_definition(init)
+        let name = if self.is_anonymous_function_definition(init)
             && let PatKind::Ident(atom) = self.arena.pat(pat).kind
         {
-            self.emit_using_name(value_tmp, atom, span)?;
-        }
+            Some(atom)
+        } else {
+            None
+        };
+        self.compile_named_initializer(init, value_tmp, name, span)?;
         self.emit_using_record(resource, value_tmp, span)?;
         self.bind_pattern_from_reg(pat, value_tmp, span)?;
         self.free_temps(mark);
@@ -398,39 +400,6 @@ impl<'a> Compiler<'a> {
             self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
             self.bind_label(done_label);
         }
-        Ok(())
-    }
-
-    #[optimize(size)]
-    fn emit_using_name(&mut self, value_reg: u8, atom: Atom, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(8, span)?;
-        let (key, flag, name_reg) = (base + 5, base + 6, base + 7);
-        let raw = self.atoms.intern("Object");
-        let object_atom = self.global_atom(raw);
-        let object_idx = self.chunk_atom_idx(object_atom)?;
-        self.emit_abx(Opcode::GetGlobalIc, base + 1, object_idx, span);
-        let define_atom = self.atoms.intern("defineProperty");
-        if let Some(slot) = self.ic_slot(define_atom) {
-            self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
-        } else {
-            self.emit_atom_key_const(define_atom, key, span)?;
-            self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
-        }
-        self.emit_mov(base + 2, value_reg, span);
-        let name_atom = self.atoms.intern("name");
-        self.emit_atom_key_const(name_atom, base + 3, span)?;
-        self.emit_atom_key_const(atom, name_reg, span)?;
-        self.emit_abx(Opcode::NewObject, base + 4, 0, span);
-        let value_atom = self.atoms.intern("value");
-        self.emit_atom_key_const(value_atom, key, span)?;
-        self.emit_abc(Opcode::SetElem, base + 4, key, name_reg, span);
-        let configurable_atom = self.atoms.intern("configurable");
-        self.emit_atom_key_const(configurable_atom, key, span)?;
-        self.emit_bool(true, flag, span);
-        self.emit_abc(Opcode::SetElem, base + 4, key, flag, span);
-        self.emit_abc(Opcode::Call, base, 3, 0, span.point());
-        self.free_temps(mark);
         Ok(())
     }
 
