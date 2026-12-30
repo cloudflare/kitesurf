@@ -724,8 +724,9 @@ impl RuleFeatureSet {
                     Dependency::Id(name) => {
                         push_feature(&mut features, Feature::Id((&name[..]).into()))
                     }
-                    Dependency::Tag(name, _) if !name.is_empty() => {
-                        push_feature(&mut features, Feature::Tag(name.as_str().into()))
+                    Dependency::Tag("", _) | Dependency::Nested(_) => {}
+                    Dependency::Tag(name, _) => {
+                        push_feature(&mut features, Feature::Tag(name.into()))
                     }
                     Dependency::Attr(attr) => push_feature(
                         &mut features,
@@ -751,7 +752,6 @@ impl RuleFeatureSet {
                     | Dependency::Scope
                     | Dependency::ShadowHost
                     | Dependency::Descendants => inner_structural = true,
-                    Dependency::Nested(_) => {}
                 });
             });
             let outer = inner_ops
