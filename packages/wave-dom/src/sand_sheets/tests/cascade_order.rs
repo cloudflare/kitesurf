@@ -50,6 +50,27 @@ fn shadow_child(doc: &Document, shadow: NodeId, id: &str) -> NodeId {
 }
 
 #[test]
+fn author_rules_cannot_show_hidden_inputs() {
+    // Chrome 159: none for all three; a hidden div and a text input take the author's value.
+    let doc = resolved(Document::from_html(
+        "<!doctype html><style>input,audio,div{display:block}</style>\
+         <input type=hidden id=a><audio id=b></audio>\
+         <input type=HIDDEN id=c style='display:block!important'>\
+         <div hidden id=d></div><input id=e>",
+    ));
+    for (id, expected) in [
+        ("a", "none"),
+        ("b", "none"),
+        ("c", "none"),
+        ("d", "block"),
+        ("e", "block"),
+    ] {
+        let shown = sand_value(&doc, by_id(&doc, id), "display");
+        assert_eq!(shown.as_deref(), Some(expected), "{id}");
+    }
+}
+
+#[test]
 fn user_agent_normal_rules_lose_to_author_rules() {
     // Chrome: hidden div display block, p display inline.
     let doc = resolved(Document::from_html(

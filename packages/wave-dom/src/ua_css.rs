@@ -38,8 +38,9 @@ dialog:not([open]) {
   color: CanvasText;
   background-color: Canvas;
 }
-input[type="hidden"] {
-  display: none;
+/* The author cannot show these: `!important` as in the HTML standard and Chrome. */
+input[type="hidden" i], audio:not([controls]) {
+  display: none !important;
 }
 slot {
   display: contents;
