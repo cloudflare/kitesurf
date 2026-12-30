@@ -727,7 +727,7 @@ impl WaveWindEngine {
             s.history_index = 0;
         }
         crate::cdp::mutations::clear_mutations();
-        crate::dom_bindings::canvas2d::clear_all_canvases();
+        crate::dom_bindings::canvas2d::clear_all_canvases(&mut self.realm.vm);
         LAST_RECORDED_SCENE.with(|cell| *cell.borrow_mut() = Vec::new());
     }
 
