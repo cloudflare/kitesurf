@@ -243,6 +243,8 @@ pub struct Heap {
     pub(crate) stack_trace_objects: FxHashMap<ObjectId, u32>,
     pub(crate) external: external::ExternalBinary,
     pub(crate) roots: RootStack,
+    /// Host natives hold their values in Rust locals until the call returns.
+    pub(crate) host_root_depth: u32,
     pub(crate) keep_during_job: Vec<Value>,
     pub(crate) pending_finalizations: Vec<Value>,
     live_bytes: usize,
@@ -338,6 +340,7 @@ impl Heap {
             stack_trace_objects: FxHashMap::default(),
             external: external::ExternalBinary::default(),
             roots: RootStack::new(),
+            host_root_depth: 0,
             keep_during_job: Vec::new(),
             pending_finalizations: Vec::new(),
             live_bytes: 0,
@@ -820,7 +823,17 @@ impl Heap {
         self.live_bytes += class.cell_bytes() as usize;
         self.alloc_count += 1;
         self.allocs_since_gc[class.index()] = self.allocs_since_gc[class.index()].saturating_add(1);
-        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+        let id = ObjectId::from_raw(granule).expect("granted slab granule is nonzero");
+        self.root_host_allocation(Value::from_object(id));
+        id
+    }
+
+    /// Keeps an allocation alive while a host native call or host frame holds it.
+    #[inline]
+    pub(crate) fn root_host_allocation(&mut self, value: Value) {
+        if self.host_root_depth > 0 && self.roots.frame_len() > 0 {
+            self.roots.push(value);
+        }
     }
 
     /// Allocates an empty ordinary instance without passing a 32-byte header on the stack.

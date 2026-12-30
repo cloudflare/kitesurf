@@ -93,7 +93,9 @@ pub fn define_own_property(
         enumerable: desc.enumerable,
         configurable: desc.configurable,
     };
-    define_own(vm, host, id, kind, &internal)
+    let defined = define_own(vm, host, id, kind, &internal)?;
+    vm.stress_collect(host);
+    Ok(defined)
 }
 
 pub(super) fn define_member(
@@ -160,7 +162,12 @@ pub fn own_property_keys(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> Result<Vec<Value>, JsError> {
-    object_own_keys(vm, host, target)
+    let keys = object_own_keys(vm, host, target)?;
+    for &key in &keys {
+        vm.keep_value(key);
+    }
+    vm.stress_collect(host);
+    Ok(keys)
 }
 
 /// Returns whether `target` is extensible.

@@ -1864,9 +1864,11 @@ fn yield_for_binding_delivery() {
 }
 
 pub fn flush_layout_observers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let base = vm.enter_host_roots();
     yield_for_binding_delivery();
     flush_resize_observers(vm, host);
     flush_intersection_observers(vm, host);
+    vm.exit_host_roots(base);
 }
 
 fn flush_resize_observers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {

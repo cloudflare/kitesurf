@@ -1628,7 +1628,11 @@ fn upgrade_element_with_ctor(
     prototype: Value,
     invoke_connected: bool,
 ) {
+    let base = vm.enter_host_roots();
+    vm.root_temp(ctor);
+    vm.root_temp(prototype);
     let element = with_state_mut(|s| s.wrap_node(vm, node));
+    vm.root_temp(element);
     if let (Some(el_id), Some(proto_id)) = (element.as_object(), prototype.as_object()) {
         let mut header = vm.heap.header(el_id);
         header.proto = Some(proto_id);
@@ -1658,6 +1662,7 @@ fn upgrade_element_with_ctor(
     {
         let _ = vm.call_value(callback, element, &[], host);
     }
+    vm.exit_host_roots(base);
 }
 
 pub(crate) fn maybe_upgrade_custom_element(

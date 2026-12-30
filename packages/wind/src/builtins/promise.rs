@@ -101,6 +101,7 @@ fn prepare_stateful_functions(vm: &mut Vm, promise: &mut PromiseIntrinsics) {
         has_state: true,
         magic: 0,
         magic_fn: None,
+        roots_results: false,
     });
 }
 

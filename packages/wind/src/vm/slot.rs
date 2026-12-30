@@ -253,6 +253,8 @@ fn empty_placeholder() -> Vm {
         natives: Vec::new(),
         native_objects: Vec::new(),
         host_roots: super::HostRoots::default(),
+        gc_stress: false,
+        stress_collections: 0,
         #[cfg(feature = "intl")]
         shared_natives: Vec::new(),
         microtasks: alloc::collections::VecDeque::new(),

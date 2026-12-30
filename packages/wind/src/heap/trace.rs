@@ -670,6 +670,7 @@ impl Heap {
             stack_trace_objects: _,
             external: _,
             roots: _,
+            host_root_depth: _,
             keep_during_job: _,
             pending_finalizations: _,
             literal_sites: _,

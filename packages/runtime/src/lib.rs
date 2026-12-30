@@ -584,6 +584,16 @@ pub struct PageMetrics {
     pub errors: Vec<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn gc_stress_from_env() -> bool {
+    std::env::var_os("KS_GC_STRESS").is_some()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn gc_stress_from_env() -> bool {
+    false
+}
+
 impl WaveWindEngine {
     /// Creates a fresh Wind realm with all Rust DOM Traits + Web APIs installed directly on Wind.
     pub fn new(width: f32, height: f32) -> Result<Self, JsError> {
@@ -612,6 +622,9 @@ impl WaveWindEngine {
             web_apis::install(&mut realm.vm, &mut host);
             install_js_overrides(&mut realm.vm, &mut host);
             idl::apply_webidl_metadata(&mut realm.vm, &mut host);
+        }
+        if gc_stress_from_env() {
+            realm.vm.set_gc_stress(true);
         }
         Ok(Self { realm, state })
     }
@@ -694,7 +707,7 @@ impl WaveWindEngine {
             s.history_index = 0;
         }
         crate::cdp::mutations::clear_mutations();
-        crate::dom_bindings::canvas2d::clear_all_canvases();
+        crate::dom_bindings::canvas2d::clear_all_canvases(&mut self.realm.vm);
         LAST_RECORDED_SCENE.with(|cell| *cell.borrow_mut() = Vec::new());
     }
 
@@ -1808,6 +1821,8 @@ pub extern "C" fn rt_wasm_invoke_cb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod gc_roots;
 
     #[test]
     fn tiny_page_runs_script_layout_and_computed_style() {

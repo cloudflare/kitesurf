@@ -276,6 +276,17 @@ pub fn get_property(
     recv: Value,
     atom: Atom,
 ) -> Result<Value, JsError> {
+    let value = get_property_unrooted(vm, host, recv, atom)?;
+    let value = vm.keep_value(value);
+    vm.stress_collect(host);
+    Ok(value)
+}
+fn get_property_unrooted(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    recv: Value,
+    atom: Atom,
+) -> Result<Value, JsError> {
     if recv.is_nullish() {
         let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
         return Err(nullish_error(recv, property, false));
@@ -485,6 +496,17 @@ pub(crate) fn current_array_length(vm: &Vm, id: ObjectId, header: ObjHeader, ato
 }
 /// Implements `[[Get]]` for a runtime key value.
 pub fn get_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    recv: Value,
+    key: Value,
+) -> Result<Value, JsError> {
+    let value = get_element_unrooted(vm, host, recv, key)?;
+    let value = vm.keep_value(value);
+    vm.stress_collect(host);
+    Ok(value)
+}
+fn get_element_unrooted(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     recv: Value,

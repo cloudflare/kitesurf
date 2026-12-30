@@ -51,8 +51,10 @@ thread_local! {
     static PATH2D_STORE: RefCell<FxHashMap<u32, CanvasPath>> = RefCell::new(FxHashMap::default());
     static GRADIENT_STORE: RefCell<FxHashMap<u32, GradientData>> = RefCell::new(FxHashMap::default());
     static GRADIENT_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
+    static GRADIENT_ROOT_SLOTS: RefCell<FxHashMap<u32, u32>> = RefCell::new(FxHashMap::default());
     static PATTERN_STORE: RefCell<FxHashMap<u32, PatternData>> = RefCell::new(FxHashMap::default());
     static PATTERN_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
+    static PATTERN_ROOT_SLOTS: RefCell<FxHashMap<u32, u32>> = RefCell::new(FxHashMap::default());
     static IMAGE_BITMAP_STORE: RefCell<FxHashMap<u32, ImageBitmapData>> = RefCell::new(FxHashMap::default());
     static IMAGE_DECODE_CACHE: RefCell<ImageDecodeCache> =
         RefCell::new(ImageDecodeCache::default());
@@ -73,13 +75,25 @@ fn alloc_id() -> u32 {
 // ---------------------------------------------------------------------------
 
 /// Drops all per-canvas surfaces (called when a page is replaced).
-pub(crate) fn clear_all_canvases() {
+pub(crate) fn clear_all_canvases(vm: &mut Vm) {
     CANVAS_STORE.with(|cell| cell.borrow_mut().clear());
     PATH2D_STORE.with(|cell| cell.borrow_mut().clear());
     GRADIENT_STORE.with(|cell| cell.borrow_mut().clear());
     GRADIENT_OBJECTS.with(|cell| cell.borrow_mut().clear());
+    GRADIENT_ROOT_SLOTS.with(|cell| {
+        let slots: Vec<u32> = cell.borrow_mut().drain().map(|(_, slot)| slot).collect();
+        for slot in slots {
+            vm.host_roots.remove(slot);
+        }
+    });
     PATTERN_STORE.with(|cell| cell.borrow_mut().clear());
     PATTERN_OBJECTS.with(|cell| cell.borrow_mut().clear());
+    PATTERN_ROOT_SLOTS.with(|cell| {
+        let slots: Vec<u32> = cell.borrow_mut().drain().map(|(_, slot)| slot).collect();
+        for slot in slots {
+            vm.host_roots.remove(slot);
+        }
+    });
     IMAGE_BITMAP_STORE.with(|cell| cell.borrow_mut().clear());
     IMAGE_DECODE_CACHE.with(|cell| cell.borrow_mut().clear());
     TEXT_METRICS_STORE.with(|cell| cell.borrow_mut().clear());
@@ -6067,7 +6081,8 @@ fn make_gradient_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, data: Gradient
     let proto = hidden_proto(vm, "__ks_canvas_gradient_proto");
     let value = make_plain_object_with_proto(vm, host, proto, &[]);
     set_internal(vm, host, value, "__ks_grad_id", Value::from_u32(id));
-    vm.host_roots.add(value);
+    let slot = vm.host_roots.add(value);
+    GRADIENT_ROOT_SLOTS.with(|cell| cell.borrow_mut().insert(id, slot));
     GRADIENT_OBJECTS.with(|cell| cell.borrow_mut().insert(id, value));
     value
 }
@@ -6078,7 +6093,8 @@ fn make_pattern_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, data: PatternDa
     let proto = hidden_proto(vm, "__ks_canvas_pattern_proto");
     let value = make_plain_object_with_proto(vm, host, proto, &[]);
     set_internal(vm, host, value, "__ks_pattern_id", Value::from_u32(id));
-    vm.host_roots.add(value);
+    let slot = vm.host_roots.add(value);
+    PATTERN_ROOT_SLOTS.with(|cell| cell.borrow_mut().insert(id, slot));
     PATTERN_OBJECTS.with(|cell| cell.borrow_mut().insert(id, value));
     value
 }
@@ -6318,7 +6334,6 @@ fn make_bitmap_value(
     set_internal(vm, host, value, "__ks_bitmap_id", Value::from_u32(id));
     set_internal(vm, host, value, "__ks_bitmap_w", Value::from_u32(width));
     set_internal(vm, host, value, "__ks_bitmap_h", Value::from_u32(height));
-    vm.host_roots.add(value);
     value
 }
 

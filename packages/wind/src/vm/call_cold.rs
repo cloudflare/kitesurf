@@ -404,8 +404,13 @@ pub(super) fn rooted_construct(
     for &arg in args {
         vm.root_temp(arg);
     }
+    let host_depth = vm.heap.host_root_depth;
+    vm.heap.host_root_depth = 0;
     let outcome = construct_with_target(vm, host, callee, args, new_target, existing);
+    vm.heap.host_root_depth = host_depth;
     vm.exit_roots(base);
+    let outcome = outcome.map(|value| vm.keep_value(value));
+    vm.stress_collect(host);
     outcome
 }
 fn construct_with_target(

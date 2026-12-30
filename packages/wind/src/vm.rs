@@ -413,6 +413,9 @@ pub struct Vm {
     pub natives: Vec<NativeFn>,
     pub native_objects: Vec<Value>,
     pub host_roots: HostRoots,
+    /// When on, a collection runs at every point a native call or value handoff can reach.
+    pub(crate) gc_stress: bool,
+    stress_collections: u64,
     /// Functions that many objects use, made on first use. A native function is never freed.
     #[cfg(feature = "intl")]
     pub(crate) shared_natives: Vec<(NativeFnPtr, Value)>,
@@ -600,6 +603,8 @@ impl Vm {
             natives: Vec::new(),
             native_objects: Vec::new(),
             host_roots: HostRoots::default(),
+            gc_stress: false,
+            stress_collections: 0,
             #[cfg(feature = "intl")]
             shared_natives: Vec::new(),
             microtasks: alloc::collections::VecDeque::new(),
@@ -695,6 +700,7 @@ impl Vm {
 
     /// Registers a native function and returns its callable object value.
     pub fn register_native(&mut self, name: Atom, func: NativeFnPtr) -> Value {
+        let roots_results = !self.installing_builtins;
         self.register_native_entry(NativeFn {
             name,
             func,
@@ -702,6 +708,7 @@ impl Vm {
             has_state: false,
             magic: 0,
             magic_fn: None,
+            roots_results,
         })
     }
 
@@ -712,6 +719,7 @@ impl Vm {
         magic_fn: MagicNativeFnPtr,
         magic: u16,
     ) -> Value {
+        let roots_results = !self.installing_builtins;
         self.register_native_entry(NativeFn {
             name,
             func: magic_native_stub,
@@ -719,6 +727,7 @@ impl Vm {
             has_state: false,
             magic,
             magic_fn: Some(magic_fn),
+            roots_results,
         })
     }
 
@@ -814,6 +823,7 @@ impl Vm {
             }
             let id = self.heap.alloc_object(class, header);
             self.exit_roots(base);
+            self.heap.root_host_allocation(Value::from_object(id));
             id
         }
         #[cfg(not(feature = "gc_zeal"))]
@@ -884,6 +894,46 @@ impl Vm {
         let result = body(self);
         self.exit_roots(base);
         result
+    }
+
+    /// Opens a root frame for a host call, so values it receives stay alive until it returns.
+    pub fn enter_host_roots(&mut self) -> usize {
+        let base = self.enter_roots();
+        self.heap.host_root_depth += 1;
+        base
+    }
+
+    /// Closes the host root frame opened by `enter_host_roots`.
+    pub fn exit_host_roots(&mut self, base: usize) {
+        self.heap.host_root_depth = self.heap.host_root_depth.saturating_sub(1);
+        self.exit_roots(base);
+    }
+
+    /// Roots `value` in the open host frame, if there is one.
+    #[inline]
+    pub fn keep_value(&mut self, value: Value) -> Value {
+        if value.is_gc_managed() && self.heap.host_root_depth > 0 {
+            self.root_temp(value);
+        }
+        value
+    }
+
+    /// Turns on the stress collector for tests.
+    pub fn set_gc_stress(&mut self, on: bool) {
+        self.gc_stress = on;
+    }
+
+    /// Runs a collection at a handoff point when stress mode is on; young and full alternate.
+    pub fn stress_collect(&mut self, host: &mut dyn HostHooks<Vm>) {
+        if !self.gc_stress || self.heap.host_root_depth == 0 {
+            return;
+        }
+        self.stress_collections = self.stress_collections.wrapping_add(1);
+        if self.stress_collections & 1 == 0 {
+            let _ = self.collect_garbage(host);
+        } else {
+            let _ = self.collect_young(host);
+        }
     }
 
     /// Fractional charges belong to one evaluation. A fresh entry must not inherit
