@@ -13,6 +13,7 @@ encoding_rs = "0.8"
 image = { workspace = true }
 markup5ever = "0.40"
 rustc-hash = "2"
+skrifa = { workspace = true }
 style = { package = "stylo", version = "0.25", default-features = false, features = ["servo"] }
 style_traits = { package = "stylo_traits", version = "0.25" }
 url = "2"

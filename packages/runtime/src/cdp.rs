@@ -7,6 +7,7 @@
 
 mod accessibility;
 mod css_query;
+mod diagnostics;
 mod dispatch;
 mod dom;
 pub(crate) mod frames;

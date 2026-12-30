@@ -165,6 +165,8 @@ fn dispatch_ks_bridge(
         "__ks.refetchImage" => paint::cdp_refetch_image(engine, params),
         "__ks.recordPdfScenes" => pdf::cdp_record_pdf_scenes(engine, params),
         "__ks.pageBoxJson" => pdf::cdp_page_box_json(engine, params),
+        "__ks.boaForceCollect" => diagnostics::cdp_boa_force_collect(engine, params),
+        "__ks.fontFamilies" => diagnostics::cdp_font_families(engine, params),
         "__ks.setSuppressBackgrounds" => paint::cdp_set_suppress_backgrounds(engine, params),
         "__ks.setCdpDomActive" => mutations::cdp_set_cdp_dom_active(engine, params),
         "__ks.drainMutations" => mutations::cdp_drain_mutations(engine, params),
