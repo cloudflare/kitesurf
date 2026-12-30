@@ -380,6 +380,37 @@ fn incremental_layout_reuses_clean_siblings_and_matches_full() {
 }
 
 #[test]
+fn editing_one_text_lays_out_one_paragraph_among_links() {
+    let paragraph = format!(
+        "<p class='row'>text {} {}</p>",
+        "<a>link</a> ".repeat(20),
+        "<a>link</a>".repeat(20)
+    );
+    let html = format!(
+        "<!doctype html><html><head><style>body,p{{margin:0}}</style></head><body>{}</body></html>",
+        paragraph.repeat(200)
+    );
+    let (mut doc, mut text, mut engine) = incremental_layout(&html);
+    let row = doc.query_selector_all(doc.root(), ".row").expect("rows")[100];
+    let text_node = doc
+        .children(row)
+        .into_iter()
+        .find(|&child| doc.text(child).is_some())
+        .expect("direct text");
+    assert!(doc.set_text(text_node, "a longer edited text"));
+    doc.resolve_styles();
+    let visits = crate::fragment_visits::during(|| {
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    });
+    assert!(visits.visited < 200, "{visits:?}");
+    assert!(
+        engine.last_cache_misses() <= 4,
+        "{}",
+        engine.last_cache_misses()
+    );
+}
+
+#[test]
 fn incremental_style_mutation_reuses_clean_siblings() {
     let mut html = String::from(
         "<!doctype html><html><head><style>body{margin:0} .b{width:80px}</style></head><body>",

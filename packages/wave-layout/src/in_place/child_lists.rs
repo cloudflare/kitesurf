@@ -81,12 +81,22 @@ impl<'a> Edits<'a> {
         doc: &'a Document,
         dirty: &DirtyNodes<'_>,
         changes: &[ChildChange],
+        engine: &LayoutEngine,
     ) -> Option<Self> {
         let parent_of = |node: NodeId| doc.links(node)?.parent;
+        let dirty_texts: Vec<NodeId> = dirty
+            .nodes()
+            .iter()
+            .copied()
+            .filter(|&node| dirty.is_text(node))
+            .collect();
         let mut live = Vec::with_capacity(changes.len());
         let mut rebuilt = FxHashSet::default();
         for &change in changes {
             if !doc.is_in_document(change.parent) {
+                continue;
+            }
+            if keeps_text_box(doc, engine, &dirty_texts, change) {
                 continue;
             }
             match change.place {
@@ -122,16 +132,27 @@ impl<'a> Edits<'a> {
                 edits.texts.push(node);
                 continue;
             }
-            let parent = parent_of(node).filter(|parent| lists.contains(parent))?;
-            if !is_small(doc, node) {
+            let Some(parent) = parent_of(node) else {
                 return None;
-            }
-            edits.rebuilt.insert(node);
-            let place = ChildPlace::New {
-                first: node,
-                last: node,
             };
-            edits.changes.push(ChildChange { parent, place });
+            if lists.contains(&parent) {
+                if !is_small(doc, node) {
+                    return None;
+                }
+                edits.rebuilt.insert(node);
+                let place = ChildPlace::New {
+                    first: node,
+                    last: node,
+                };
+                edits.changes.push(ChildChange { parent, place });
+                continue;
+            }
+            if is_ancestor_of_text(doc, node, &dirty_texts)
+                && keeps_boxes_and_style(doc, engine, node)
+            {
+                continue;
+            }
+            return None;
         }
         Some(edits)
     }
@@ -168,6 +189,74 @@ impl<'a> Edits<'a> {
             after,
         })
     }
+}
+
+/// Whether a change that rebuilt a parent only because its text appeared or vanished can be
+/// skipped: the text keeps a box and the parent's own box and style are unchanged.
+fn keeps_text_box(
+    doc: &Document,
+    engine: &LayoutEngine,
+    texts: &[NodeId],
+    change: ChildChange,
+) -> bool {
+    let ChildPlace::New { first, last } = change.place else {
+        return false;
+    };
+    let parent_is = doc.links(first).and_then(|links| links.parent) == Some(change.parent);
+    if !parent_is || first != last || doc.is_layout_dirty(first) {
+        return false;
+    }
+    let mut has_text = false;
+    for text in texts
+        .iter()
+        .copied()
+        .filter(|&text| doc.links(text).and_then(|links| links.parent) == Some(first))
+    {
+        has_text = true;
+        let makes_box = doc
+            .text(text)
+            .is_some_and(|text| text.bytes().any(|byte| !byte.is_ascii_whitespace()));
+        let has_box = engine
+            .fragments
+            .inline_fragments_for_node(text)
+            .next()
+            .is_some();
+        let keeps_box = makes_box && has_box;
+        if !keeps_box {
+            return false;
+        }
+    }
+    has_text && keeps_boxes_and_style(doc, engine, first)
+}
+
+/// Whether `node` is a parent of one of the edited texts.
+fn is_ancestor_of_text(doc: &Document, node: NodeId, texts: &[NodeId]) -> bool {
+    let parent = |id: &NodeId| doc.links(*id).and_then(|links| links.parent);
+    texts
+        .iter()
+        .any(|&text| std::iter::successors(parent(&text), parent).any(|ancestor| ancestor == node))
+}
+
+/// Whether `node` has one box whose style still matches the DOM, so only its texts changed.
+fn keeps_boxes_and_style(doc: &Document, engine: &LayoutEngine, node: NodeId) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    let Some(style) = doc.with_computed_style(node, |cv| {
+        crate::box_builder::element_box_style(doc, node, el, cv)
+    }) else {
+        return false;
+    };
+    let &[id] = engine.fragments.fragments_for_node(node) else {
+        return false;
+    };
+    let Some(fragment) = engine.fragments.get(id) else {
+        return false;
+    };
+    let Some(box_node) = engine.boxes.get(fragment.box_id) else {
+        return false;
+    };
+    box_node.node_id == Some(node) && *engine.boxes.style_by_id(box_node.style_id) == style
 }
 
 /// Go from `node` to the first one with a known box. Rebuilt siblings do not count toward
@@ -351,7 +440,31 @@ impl LayoutEngine {
         let number = own_list.and_then(|list| self.number_before(doc, list, gap.before));
         let goes_on_in = own_list.zip(number);
         let fonts = Some(&text.fonts);
-        let new = build_children(&mut self.boxes, doc, fonts, block, &gap.nodes, goes_on_in)?;
+        let makes_block = |id: BoxId| {
+            let Some(node) = self.boxes.get(id) else {
+                return false;
+            };
+            let style = self.boxes.style_by_id(node.style_id);
+            if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
+                return false;
+            }
+            style.float != FloatSide::None || !is_inline_level_box(node.kind, style.display)
+        };
+        let multicol = self
+            .boxes
+            .get(block)
+            .is_some_and(|node| self.boxes.style_by_id(node.style_id).is_multicol());
+        let has_block =
+            multicol || gap.before.is_some_and(makes_block) || gap.after.is_some_and(makes_block);
+        let new = build_children(
+            &mut self.boxes,
+            doc,
+            fonts,
+            block,
+            &gap.nodes,
+            goes_on_in,
+            has_block,
+        )?;
         for node in &gap.nodes {
             edits.rebuilt.remove(node);
         }
@@ -365,30 +478,32 @@ impl LayoutEngine {
             return Some(());
         }
         // A box that reads its inline subtree from the DOM has no boxes for these children.
-        let is_plain = self.are_plain_blocks(&gap, &new)
-            && !self
+        let inline_dom = self
+            .boxes
+            .get(block)
+            .is_some_and(|node| node.is_inline_dom_direct());
+        let meets_special = self.meets_ruby_or_split(block, &gap, &removed, &new.boxes)
+            || self.boxes.uses_anchors();
+        let is_plain = self.are_plain_blocks(&gap, &new) && !inline_dom && !meets_special;
+        let is_at_end = gap.after.is_none();
+        let can_patch = has_flow || self.can_patch(block, &gap, &new);
+        if !is_plain || !can_patch {
+            let is_new = matches!(change.place, ChildPlace::New { .. });
+            let is_block = self
                 .boxes
                 .get(block)
-                .is_some_and(|node| node.is_inline_dom_direct())
-            && !self.meets_ruby_or_split(block, &gap, &removed, &new.boxes)
-            && !self.boxes.uses_anchors();
-        if !is_plain {
-            return None;
+                .is_some_and(|node| node.kind == BoxKind::Block);
+            let has_dirty = gap.nodes.iter().any(|&node| doc.is_layout_dirty(node));
+            let changes_elsewhere =
+                self.counters_changed_elsewhere(&new, &removed, list, is_at_end, number);
+            if !is_new || !is_block || inline_dom || meets_special || has_dirty || changes_elsewhere
+            {
+                return None;
+            }
+            self.keep_gap_boxes(edits, block, &gap, &new, &removed);
+            return Some(());
         }
-        if !has_flow && !self.can_patch(block, &gap, &new) {
-            return None;
-        }
-        let is_at_end = gap.after.is_none();
-        let counters = self.boxes.counters();
-        // Items at the end of their list change the number of no other one.
-        // They need the number in front of them if they show their own.
-        let has_items = new.has_loose_items || self.subtree_has_item(&removed);
-        let has_numbers = new.has_loose_numbers || counters.shows_numbers(list);
-        let changes_numbers = has_numbers && !(is_at_end && number.is_some());
-        let dropped_counters = self.boxes.changed_by_boxes(&removed);
-        let changes_others = counters.are_read(dropped_counters)
-            || (has_items && (counters.reads_items() || changes_numbers));
-        if changes_others {
+        if self.counters_changed_elsewhere(&new, &removed, list, is_at_end, number) {
             return None;
         }
         self.in_place_changed = true;
@@ -468,6 +583,49 @@ impl LayoutEngine {
             }
         }
         false
+    }
+
+    /// Items at the end of their list change the number of no other one. They need the number in
+    /// front of them if they show their own.
+    fn counters_changed_elsewhere(
+        &self,
+        new: &NewChildren,
+        removed: &[BoxId],
+        list: Option<NodeId>,
+        is_at_end: bool,
+        number: Option<i32>,
+    ) -> bool {
+        let counters = self.boxes.counters();
+        let has_items = new.has_loose_items || self.subtree_has_item(removed);
+        let has_numbers = new.has_loose_numbers || counters.shows_numbers(list);
+        let changes_numbers = has_numbers && !(is_at_end && number.is_some());
+        let dropped_counters = self.boxes.changed_by_boxes(removed);
+        counters.are_read(dropped_counters)
+            || (has_items && (counters.reads_items() || changes_numbers))
+    }
+
+    /// Keep the boxes a gap built when it cannot lay them out in place, so the pass does not build
+    /// them again.
+    fn keep_gap_boxes(
+        &mut self,
+        edits: &mut Edits<'_>,
+        block: BoxId,
+        gap: &Gap,
+        new: &NewChildren,
+        removed: &[BoxId],
+    ) {
+        self.in_place_changed = true;
+        self.boxes
+            .replace_between(block, gap.before, gap.after, &new.boxes);
+        self.boxes.drop_boxes(removed);
+        edits.patched = true;
+        for &id in &new.boxes {
+            let node = self.boxes.get(id).and_then(|node| node.node_id);
+            if let Some(node) = node.filter(|_| self.is_block_in_flow(id)) {
+                edits.made.insert(node, id);
+            }
+        }
+        self.drop_removed_layouts(removed);
     }
 
     /// Drop the layouts and fragments of boxes that a patched child list removed. The pass that
