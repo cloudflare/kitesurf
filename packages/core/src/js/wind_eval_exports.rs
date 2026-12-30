@@ -4,20 +4,14 @@
 
 //! Wasm evaluation, CDP call, module import, and allocator exports backed by Wind.
 
-use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
-use wind::DefaultHost;
-use wind::builtins::json_codec::json_stringify_value;
-use wind::builtins::promise::drain_microtasks;
-use wind::value::Value;
-use wind::vm::Vm;
 
 use crate::DomHandle;
 use crate::js::wind_v8_host;
 use crate::js::wind_v8_host::error_to_js;
-use crate::js::wind_wasm_exports::{by_value_envelope, push_json_string};
+use crate::js::wind_wasm_exports::push_json_string;
 
 #[wasm_bindgen]
 pub fn ks_code_stats() -> String {
@@ -91,58 +85,6 @@ fn throw_envelope(message: &str) -> String {
     push_json_string(&mut out, message);
     out.push_str("\",\"name\":\"Error\"}");
     out
-}
-
-fn value_kind_tag(vm: &Vm, value: Value) -> Option<&'static str> {
-    let id = value.as_object()?;
-    match vm.heap.kind_of(id) {
-        wind::heap::ObjectKind::Closure
-        | wind::heap::ObjectKind::NativeFn
-        | wind::heap::ObjectKind::BoundFn => Some("fn"),
-        _ => None,
-    }
-}
-
-fn fresh_envelope(src: &str, await_promise: bool) -> Result<String, String> {
-    let mut engine = wind::Engine::new().map_err(|error| format!("{error}"))?;
-    let value = engine.eval_value(src).map_err(|error| format!("{error}"))?;
-    let vm = &mut engine.realm_mut().vm;
-    let _ = drain_microtasks(vm, &mut DefaultHost, 4096);
-    let _ = await_promise;
-    if value.is_undefined() {
-        return Ok("{\"k\":\"undef\"}".to_owned());
-    }
-    if value.is_symbol() {
-        return Ok("{\"k\":\"sym\",\"d\":\"symbol\"}".to_owned());
-    }
-    if value.as_bigint().is_some() {
-        let text = value.as_bigint().and_then(|id| {
-            vm.heap
-                .bigint(id)
-                .map(|big| wind::builtins::bigint_ops::to_string_radix(big, 10))
-        });
-        let digits = match text {
-            Some(Ok(text)) => text,
-            _ => "0".to_owned(),
-        };
-        return Ok(format!("{{\"k\":\"big\",\"v\":\"{digits}\"}}"));
-    }
-    if value_kind_tag(vm, value).is_some() {
-        return Ok("{\"k\":\"fn\",\"d\":\"function\"}".to_owned());
-    }
-    let json = json_stringify_value(value, &vm.heap, &vm.atoms, None)
-        .map_err(|error| format!("{error}"))?;
-    Ok(by_value_envelope(json.as_deref()))
-}
-
-#[wasm_bindgen]
-pub fn ks_eval(src: String, await_promise: bool) -> js_sys::Promise {
-    wasm_bindgen_futures::future_to_promise(AssertUnwindSafe(async move {
-        match fresh_envelope(&src, await_promise) {
-            Ok(envelope) => Ok(JsValue::from_str(&envelope)),
-            Err(message) => Ok(JsValue::from_str(&throw_envelope(&message))),
-        }
-    }))
 }
 
 #[wasm_bindgen]

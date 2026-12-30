@@ -26,6 +26,7 @@ mod z_order;
 pub use plan::{ClipInfo, PaintEntry, PaintPhase, ScopeMarker, ScopeMarkerKind, StackingPlan};
 pub use style_cache::PlanStyleCache;
 pub(crate) use rect::{intersect_rect, rects_intersect, union_rect};
+#[cfg(test)]
 pub(crate) use stylo::compute_style_facts;
 pub use stylo::paint_reach_changed;
 
