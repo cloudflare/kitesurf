@@ -735,10 +735,16 @@ pub(super) fn run_activation_behavior(
         }
         "button" | "input" => {
             let ty = if tag == "button" {
-                node_attr(node, "type")
+                let raw = node_attr(node, "type")
                     .map(|t| t.trim().to_ascii_lowercase())
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| "submit".to_owned())
+                    .filter(|t| !t.is_empty());
+                match raw {
+                    Some(t) => t,
+                    None if node_has_attr(node, "command") || node_has_attr(node, "commandfor") => {
+                        "button".to_owned()
+                    }
+                    None => "submit".to_owned(),
+                }
             } else {
                 input_type_of_node(node)
             };

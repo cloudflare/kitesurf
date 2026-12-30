@@ -117,7 +117,6 @@ wind_interface! {
 wind_interface! {
     fn install_select_proto(vm, host, proto) {
         ctor "HTMLSelectElement" => ctor_illegal;
-        prop "value" => (select_value_get, select_value_set);
         prop "name" => (select_name_get, select_name_set);
         prop "size" => (select_size_get, select_size_set);
         reflect {
@@ -126,9 +125,6 @@ wind_interface! {
             bool "multiple" => "multiple";
             string "autocomplete" => "autocomplete";
         }
-        readonly "options" => select_options_get;
-        prop "selectedIndex" => (select_selected_index_get, select_selected_index_set);
-        readonly "selectedOptions" => select_selected_options_get;
         readonly "type" => select_type_get;
         readonly "form" => select_form_get;
         readonly "willValidate" => control_will_validate_get;
@@ -137,7 +133,6 @@ wind_interface! {
         method "checkValidity" => select_check_validity;
         method "reportValidity" => select_check_validity;
         method "setCustomValidity" => input_set_custom_validity;
-        method "add" => select_add;
     }
 }
 
@@ -145,12 +140,10 @@ wind_interface! {
     fn install_option_proto(vm, host, proto) {
         ctor "HTMLOptionElement" => option_ctor;
         prop "value" => (option_value_get, option_value_set);
-        prop "text" => (option_text_get, option_text_set);
         prop "label" => (option_label_get, option_label_set);
         reflect {
             bool "disabled" => "disabled";
         }
-        prop "selected" => (option_selected_get, option_selected_set);
         reflect {
             bool "defaultSelected" => "selected";
         }
@@ -203,7 +196,6 @@ wind_interface! {
         readonly "elements" => form_elements_get;
         method "submit" => form_submit;
         method "requestSubmit" => form_request_submit;
-        method "reset" => form_reset;
         method "checkValidity" => form_check_validity;
         method "reportValidity" => form_check_validity;
     }

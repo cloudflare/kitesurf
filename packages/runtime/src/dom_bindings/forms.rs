@@ -5,18 +5,24 @@
 //! Shared form-control helpers plus input, textarea, select and option bindings.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use markup5ever::LocalName;
 use wave_dom::element::FormControlState;
 use wave_dom::{Damage, Document, NodeId};
+use wind::builtins::regexp_cache::{RegExpCache, parse_regexp_flags};
 use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHooks, PropDesc};
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{WaveWindState, make_js_array, with_state, with_state_mut};
+use crate::strings::intern_js_str;
 use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 use crate::wind_interface;
 
-use super::collections::{make_collection_object, refresh_collection};
+use super::collections::{
+    is_array_index_name, make_collection_object, named_index_assign, named_list_name_at,
+    named_list_names, refresh_collection,
+};
 use super::event_target::dispatch_simple_event;
 use super::form_elements::{
     FORM_ENCTYPE_KEYWORDS, FORM_METHOD_KEYWORDS, enum_attr_pair,
@@ -26,10 +32,10 @@ use super::form_elements::{
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, arg_u32, arg_webidl_u32, attr_bool, attr_exists,
     attr_reflect_get, attr_string, bool_of, element_tag, f64_of, first_child_of, get_internal,
-    get_prop, global_proto, global_value, hidden_proto, install_ctor_shared,
+    get_prop, global_proto, global_value, hidden_proto, install_ctor_shared, make_plain_object,
     make_plain_object_with_proto, next_sibling_of, node_children, node_list_value, parent_of,
-    remove_attr_raw, resolve_url_attr, set_attr_raw, set_bool_attr, set_internal, str_of,
-    str_value, this_node, throw_dom_exception, wrap_node, wrap_opt,
+    set_attr_raw, set_bool_attr, set_internal, str_of, str_value, this_node, throw_dom_exception,
+    wrap_node, wrap_opt,
 };
 use super::html_element::{input_type_kind, parse_html_integer};
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
@@ -37,7 +43,25 @@ use super::mutation::{dom_insert_before, dom_remove_child};
 use super::named_props::sync_named_after_attr;
 use super::node::pre_insert_validity;
 
+#[cfg(test)]
+thread_local! {
+    static NEAREST_FORM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn nearest_form_calls(reset: bool) -> usize {
+    NEAREST_FORM_CALLS.with(|calls| {
+        let count = calls.get();
+        if reset {
+            calls.set(0);
+        }
+        count
+    })
+}
+
 pub(super) fn nearest_form(vm: &mut Vm, node: NodeId) -> Option<NodeId> {
+    #[cfg(test)]
+    NEAREST_FORM_CALLS.with(|calls| calls.set(calls.get() + 1));
     if let Some(id) = attr_string(vm, node, "form") {
         if id.is_empty() {
             return None;
@@ -157,6 +181,25 @@ fn utf16_len(text: &str) -> usize {
     }
 }
 
+fn byte_to_utf16(text: &str, byte: usize) -> usize {
+    let mut end = byte.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    utf16_len(&text[..end])
+}
+
+fn utf16_to_byte(text: &str, unit: usize) -> usize {
+    let mut seen = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if seen >= unit {
+            return byte;
+        }
+        seen += ch.len_utf16();
+    }
+    text.len()
+}
+
 fn input_type_supports_selection(ty: &str) -> bool {
     matches!(ty, "text" | "search" | "url" | "tel" | "password")
 }
@@ -177,7 +220,8 @@ pub(super) fn input_selection(vm: &Vm, node: NodeId) -> Option<(usize, usize)> {
     if !node_supports_selection(vm, node) {
         return None;
     }
-    let len = field_utf16_len(vm, node);
+    let value = control_value(vm, node);
+    let len = utf16_len(&value);
     let stored = with_state(|s| match s.page.doc.form_control_state(node) {
         Some(
             FormControlState::TextInput { selection, .. }
@@ -185,11 +229,13 @@ pub(super) fn input_selection(vm: &Vm, node: NodeId) -> Option<(usize, usize)> {
         ) => Some(*selection),
         _ => None,
     });
-    let (a, b) = stored.unwrap_or((0, 0));
+    let (a, b) = stored
+        .map(|(a, b)| (byte_to_utf16(&value, a), byte_to_utf16(&value, b)))
+        .unwrap_or((0, 0));
     Some((a.min(len), b.min(len)))
 }
 
-fn call_method(
+fn call_native_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     obj: Value,
@@ -197,11 +243,12 @@ fn call_method(
     args: &[Value],
 ) -> Option<Value> {
     let atom = vm.intern(name);
-    let func = wind::vm::get_property(vm, host, obj, atom).ok()?;
-    if !wind::vm::is_callable(vm, func) {
-        return None;
-    }
-    vm.call_value(func, obj, args, host).ok()
+    let native = vm
+        .natives
+        .iter()
+        .copied()
+        .find(|native| native.name == atom)?;
+    native.invoke(vm, host, obj, args).ok()
 }
 
 fn sync_document_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
@@ -215,15 +262,25 @@ fn sync_document_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: Node
     let node_val = with_state_mut(|s| s.wrap_node(vm, text_node));
     let len = text.encode_utf16().count() as i32;
     let range = crate::web_apis::create_range(vm, host);
-    let _ = call_method(vm, host, range, "setStart", &[node_val, Value::from_i32(0)]);
-    let _ = call_method(vm, host, range, "setEnd", &[node_val, Value::from_i32(len)]);
+    let _ = call_native_method(vm, host, range, "setStart", &[node_val, Value::from_i32(0)]);
+    let _ = call_native_method(vm, host, range, "setEnd", &[node_val, Value::from_i32(len)]);
     let selection = crate::web_apis::get_selection(vm, host);
-    let _ = call_method(vm, host, selection, "removeAllRanges", &[]);
-    let _ = call_method(vm, host, selection, "addRange", &[range]);
+    let _ = call_native_method(vm, host, selection, "removeAllRanges", &[]);
+    let _ = call_native_method(vm, host, selection, "addRange", &[range]);
 }
 
-thread_local! {
-    static PENDING_SELECT_EVENTS: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+const PENDING_SELECT_KEY: &str = "__ks_pending_select_events";
+
+fn pending_select_array(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
+    let atom = vm.intern(PENDING_SELECT_KEY);
+    if let Some(binding) = vm.global_binding(atom)
+        && binding.value.is_object()
+    {
+        return binding.value;
+    }
+    let arr = make_js_array(vm, host, &[], None);
+    vm.declare_global(atom, arr, true);
+    arr
 }
 
 fn flush_select_events(
@@ -232,24 +289,60 @@ fn flush_select_events(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let nodes: Vec<NodeId> =
-        PENDING_SELECT_EVENTS.with(|queue| queue.borrow_mut().drain(..).collect());
-    for node in nodes {
-        let exists = with_state(|s| s.page.doc.links(node).is_some());
-        if exists {
-            let _ = dispatch_simple_event(vm, host, node, "select", true, false);
+    let pending = pending_select_array(vm, host);
+    let empty = make_js_array(vm, host, &[], None);
+    let key = vm.intern(PENDING_SELECT_KEY);
+    vm.declare_global(key, empty, true);
+    let mut nodes = Vec::new();
+    let mut index = 0i32;
+    loop {
+        let Ok(value) = wind::vm::get_element(vm, host, pending, Value::from_i32(index)) else {
+            break;
+        };
+        if value.is_undefined() {
+            break;
         }
+        index += 1;
+        let Some(node) = WaveWindState::unwrap_node(vm, value) else {
+            continue;
+        };
+        let current = with_state(|s| {
+            s.page.doc.links(node).is_some()
+                && s.reflectors
+                    .get(node)
+                    .is_some_and(|obj| Value::from_object(obj) == value)
+        });
+        if current {
+            nodes.push(node);
+        }
+    }
+    for node in nodes {
+        let _ = dispatch_simple_event(vm, host, node, "select", true, false);
     }
     Ok(Value::UNDEFINED)
 }
 
 fn schedule_select_event(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
-    PENDING_SELECT_EVENTS.with(|queue| {
-        let mut queue = queue.borrow_mut();
-        if !queue.contains(&node) {
-            queue.push(node);
+    let wrapped = wrap_node(vm, node);
+    let pending = pending_select_array(vm, host);
+    let mut index = 0i32;
+    let mut present = false;
+    loop {
+        let Ok(value) = wind::vm::get_element(vm, host, pending, Value::from_i32(index)) else {
+            break;
+        };
+        if value.is_undefined() {
+            break;
         }
-    });
+        if value == wrapped {
+            present = true;
+            break;
+        }
+        index += 1;
+    }
+    if !present {
+        let _ = wind::vm::set_element(vm, host, pending, Value::from_i32(index), wrapped, false);
+    }
     let resolved = super::helpers::resolved_promise(vm, host, Value::UNDEFINED);
     if !resolved.is_object() {
         return;
@@ -288,6 +381,9 @@ fn set_selection_pair(
     } else {
         (start, end)
     };
+    let value = control_value(vm, node);
+    let anchor = utf16_to_byte(&value, anchor);
+    let caret = utf16_to_byte(&value, caret);
     with_state_mut(|s| {
         s.page.doc.set_text_input_selection(node, anchor, caret);
     });
@@ -1142,39 +1238,23 @@ fn email_mismatch(vm: &Vm, node: NodeId, raw: &str) -> bool {
     }
 }
 
-fn js_regex_matches(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    pattern: &str,
-    value: &str,
-) -> Option<bool> {
-    let ctor = global_value(vm, host, "RegExp");
-    if !wind::vm::is_callable(vm, ctor) {
-        return None;
-    }
-    let pat_val = str_value(vm, pattern);
-    let flags = str_value(vm, "v");
-    vm.call_value(ctor, Value::UNDEFINED, &[pat_val, flags], host)
-        .ok()?;
-    let anchored = format!("^(?:{pattern})$");
-    let anchored_val = str_value(vm, &anchored);
-    let flags = str_value(vm, "v");
-    let re = vm
-        .call_value(ctor, Value::UNDEFINED, &[anchored_val, flags], host)
-        .ok()?;
-    let test = get_prop(vm, host, re, "test").ok()?;
-    let input = str_value(vm, value);
-    let result = vm.call_value(test, re, &[input], host).ok()?;
-    Some(bool_of(vm, result))
+thread_local! {
+    static REGEX_CACHE: RefCell<RegExpCache> = RefCell::new(RegExpCache::new());
 }
 
-fn pattern_mismatch(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    node: NodeId,
-    ty: &str,
-    raw: &str,
-) -> bool {
+fn js_regex_matches(vm: &mut Vm, pattern: &str, value: &str) -> Option<bool> {
+    let flags = parse_regexp_flags("v").ok()?;
+    let pattern_units: Vec<u16> = pattern.encode_utf16().collect();
+    REGEX_CACHE.with(|cache| cache.borrow_mut().compile(&pattern_units, flags).ok())?;
+    let anchored = format!("^(?:{pattern})$");
+    let anchored_units: Vec<u16> = anchored.encode_utf16().collect();
+    let compiled =
+        REGEX_CACHE.with(|cache| cache.borrow_mut().compile(&anchored_units, flags).ok())?;
+    let sid = intern_js_str(vm, value).as_string()?;
+    Some(compiled.exec_heap(&mut vm.heap, sid, 0).is_some())
+}
+
+fn pattern_mismatch(vm: &mut Vm, node: NodeId, ty: &str, raw: &str) -> bool {
     if !matches!(ty, "text" | "search" | "tel" | "url" | "email" | "password") {
         return false;
     }
@@ -1190,9 +1270,9 @@ fn pattern_mismatch(
     if ty == "email" && attr_exists(vm, node, "multiple") {
         return raw
             .split(',')
-            .any(|part| js_regex_matches(vm, host, &pattern, part) == Some(false));
+            .any(|part| js_regex_matches(vm, &pattern, part) == Some(false));
     }
-    js_regex_matches(vm, host, &pattern, raw) == Some(false)
+    js_regex_matches(vm, &pattern, raw) == Some(false)
 }
 
 fn input_range_step_flags(
@@ -1269,6 +1349,36 @@ fn default_step_base(ty: &str) -> f64 {
     }
 }
 
+fn radio_group_candidates(
+    vm: &mut Vm,
+    node: NodeId,
+    name: &str,
+    form: Option<NodeId>,
+) -> Vec<NodeId> {
+    let mut candidates = if let Some(form) = form {
+        form_controls(vm, form)
+    } else {
+        let root = with_state(|s| tree_root(&s.page, node));
+        let (all, forms) = with_state(|s| {
+            let all = s.page.get_elements_by_tag_name(root, "*");
+            let forms = first_forms_by_id(&s.page, &all);
+            (all, forms)
+        });
+        all.into_iter()
+            .filter(|&c| listed_form_element(vm, c) && form_owner_of(vm, c, &forms).is_none())
+            .collect()
+    };
+    candidates.retain(|&c| {
+        element_tag(vm, c) == "input"
+            && input_type_kind(vm, c) == "radio"
+            && attr_string(vm, c, "name").as_deref() == Some(name)
+    });
+    if !candidates.contains(&node) {
+        candidates.insert(0, node);
+    }
+    candidates
+}
+
 fn radio_group_missing(vm: &mut Vm, node: NodeId) -> bool {
     let Some(name) = attr_string(vm, node, "name") else {
         return false;
@@ -1277,23 +1387,10 @@ fn radio_group_missing(vm: &mut Vm, node: NodeId) -> bool {
         return false;
     }
     let form = nearest_form(vm, node);
-    let root = with_state(|s| tree_root(&s.page, node));
-    let mut inputs = with_state(|s| s.page.get_elements_by_tag_name(root, "input"));
-    if !inputs.contains(&node) {
-        inputs.insert(0, node);
-    }
+    let inputs = radio_group_candidates(vm, node, &name, form);
     let mut any_required = false;
     let mut any_checked = false;
     for candidate in inputs {
-        if input_type_kind(vm, candidate) != "radio" {
-            continue;
-        }
-        if attr_string(vm, candidate, "name").as_deref() != Some(name.as_str()) {
-            continue;
-        }
-        if nearest_form(vm, candidate) != form {
-            continue;
-        }
         any_required |= attr_exists(vm, candidate, "required");
         any_checked |= with_state(|s| s.page.input_checked(candidate));
     }
@@ -1377,13 +1474,19 @@ fn input_validity_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId)
                     _ => {}
                 }
             }
-            flags.pattern_mismatch = pattern_mismatch(vm, host, node, ty, &raw);
+            flags.pattern_mismatch = pattern_mismatch(vm, node, ty, &raw);
             input_range_step_flags(vm, node, ty, &raw, &mut flags);
             if matches!(ty, "text" | "search" | "url" | "tel" | "email" | "password") {
                 apply_length_validity(vm, node, &raw, &mut flags);
             }
         }
     }
+    let pattern_invalid = flags.pattern_mismatch;
+    with_state_mut(|s| {
+        s.page
+            .doc
+            .set_control_pattern_invalid(node, pattern_invalid);
+    });
     flags
 }
 
@@ -1608,11 +1711,50 @@ fn listed_form_element(vm: &Vm, node: NodeId) -> bool {
     )
 }
 
+fn first_forms_by_id(page: &WavePage, all: &[NodeId]) -> HashMap<String, NodeId> {
+    let mut forms = HashMap::new();
+    for &node in all {
+        let is_form = page.namespace(node).is_some_and(|ns| ns.is_html())
+            && page
+                .local_name(node)
+                .is_some_and(|name| str::eq_ignore_ascii_case(name, "form"));
+        if is_form && let Some((_, id)) = page.get_attribute(node, &LocalName::from("id")) {
+            forms.entry(id.to_owned()).or_insert(node);
+        }
+    }
+    forms
+}
+
+fn form_owner_of(vm: &mut Vm, node: NodeId, forms: &HashMap<String, NodeId>) -> Option<NodeId> {
+    if let Some(id) = attr_string(vm, node, "form") {
+        if id.is_empty() {
+            return None;
+        }
+        return forms.get(&id).copied();
+    }
+    let mut cur = parent_of(vm, node);
+    while let Some(n) = cur {
+        if element_tag(vm, n) == "form" {
+            return Some(n);
+        }
+        cur = parent_of(vm, n);
+    }
+    None
+}
+
 pub(super) fn form_controls(vm: &mut Vm, form: NodeId) -> Vec<NodeId> {
-    let root = with_state(|s| tree_root(&s.page, form));
-    let all = with_state(|s| s.page.get_elements_by_tag_name(root, "*"));
+    let (all, form_root, forms) = with_state(|s| {
+        let root = tree_root(&s.page, form);
+        let all = s.page.get_elements_by_tag_name(root, "*");
+        let forms = first_forms_by_id(&s.page, &all);
+        (all, s.page.get_root_node(form), forms)
+    });
     all.into_iter()
-        .filter(|&node| listed_form_element(vm, node) && nearest_form(vm, node) == Some(form))
+        .filter(|&node| {
+            listed_form_element(vm, node)
+                && with_state(|s| s.page.get_root_node(node) == form_root)
+                && form_owner_of(vm, node, &forms) == Some(form)
+        })
         .collect()
 }
 
@@ -1807,7 +1949,7 @@ fn assign_input_value(
     let old_raw = control_value(vm, node);
     let old_sanitized = sanitize_value_for_type(vm, node, ty, old_raw);
     let value_changed = old_sanitized != value;
-    let len = utf16_len(&value);
+    let len = value.len();
     with_state_mut(|s| {
         s.page.set_input_value(node, &value);
         if ty == "color" {
@@ -1912,19 +2054,11 @@ fn uncheck_radio_group(vm: &mut Vm, node: NodeId) {
         return;
     }
     let form = nearest_form(vm, node);
-    let root = with_state(|s| s.page.get_root_node(node));
-    let candidates = with_state(|s| s.page.get_elements_by_tag_name(root, "input"));
-    let mut others = Vec::new();
-    for candidate in candidates {
-        if candidate != node
-            && input_type_kind(vm, candidate) == "radio"
-            && attr_string(vm, candidate, "name").as_deref() == Some(name.as_str())
-            && nearest_form(vm, candidate) == form
-            && with_state(|s| s.page.input_checked(candidate))
-        {
-            others.push(candidate);
-        }
-    }
+    let candidates = radio_group_candidates(vm, node, &name, form);
+    let others: Vec<NodeId> = candidates
+        .into_iter()
+        .filter(|&candidate| candidate != node && with_state(|s| s.page.input_checked(candidate)))
+        .collect();
     if !others.is_empty() {
         with_state_mut(|s| {
             for other in others {
@@ -2024,12 +2158,7 @@ pub(super) fn input_form_action_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let action = resolve_url_attr(vm, node, "formaction");
-    let action = if action.is_empty() {
-        with_state(|s| s.url.to_string())
-    } else {
-        action
-    };
+    let action = form_action_url(vm, node, "formaction");
     Ok(str_value(vm, &action))
 }
 
@@ -2547,7 +2676,7 @@ pub(super) fn textarea_value_set(
     let value = str_of(vm, host, arg(args, 0));
     let old = control_value(vm, node);
     let changed = old != value;
-    let len = utf16_len(&value);
+    let len = value.len();
     with_state_mut(|s| {
         s.page.set_input_value(node, &value);
         if changed {
@@ -3575,17 +3704,62 @@ fn radio_list_owner_and_name(
     Some((form, str_of(vm, host, name)))
 }
 
+fn define_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: Value,
+    key: Value,
+    getter: Value,
+    enumerable: bool,
+) {
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(getter),
+        set: None,
+        enumerable: Some(enumerable),
+        configurable: Some(true),
+    };
+    let _ = wind::vm::define_own_property(vm, host, obj, key, &desc);
+}
+
+fn node_array(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, arr: Value) -> Vec<NodeId> {
+    let len = get_prop(vm, host, arr, "length")
+        .ok()
+        .map(|v| f64_of(vm, host, v) as u32)
+        .unwrap_or(0);
+    let mut nodes = Vec::new();
+    for i in 0..len {
+        if let Ok(item) = wind::vm::get_element(vm, host, arr, Value::from_i32(i as i32))
+            && let Some(node) = WaveWindState::unwrap_node(vm, item)
+        {
+            nodes.push(node);
+        }
+    }
+    nodes
+}
+
+fn radio_list_nodes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> Vec<NodeId> {
+    if let Some(arr) = get_internal(vm, host, this, "__ks_radio_nodes")
+        && arr.is_object()
+    {
+        return node_array(vm, host, arr);
+    }
+    let Some((form, name)) = radio_list_owner_and_name(vm, host, this) else {
+        return Vec::new();
+    };
+    form_controls_matching_name(vm, host, form, &name)
+}
+
 fn radio_list_length_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let Some((form, name)) = radio_list_owner_and_name(vm, host, this) else {
-        return Ok(Value::from_u32(0));
-    };
-    let count = form_controls_matching_name(vm, host, form, &name).len() as u32;
-    Ok(Value::from_u32(count))
+    Ok(Value::from_u32(
+        radio_list_nodes(vm, host, this).len() as u32
+    ))
 }
 
 fn radio_list_index_get(
@@ -3595,14 +3769,33 @@ fn radio_list_index_get(
     _args: &[Value],
     magic: u16,
 ) -> Result<Value, JsError> {
-    let Some((form, name)) = radio_list_owner_and_name(vm, host, this) else {
-        return Ok(Value::UNDEFINED);
-    };
-    let nodes = form_controls_matching_name(vm, host, form, &name);
+    let nodes = radio_list_nodes(vm, host, this);
     match nodes.get(magic as usize) {
         Some(&node) => Ok(wrap_node(vm, node)),
         None => Ok(Value::UNDEFINED),
     }
+}
+
+fn make_named_nodelist(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, nodes: &[NodeId]) -> Value {
+    let obj = make_collection_object(vm, false);
+    if let Some(proto) = hidden_proto(vm, "__ks_radio_node_list_proto") {
+        super::helpers::set_reflector_proto(vm, obj, Some(proto));
+    }
+    let values: Vec<Value> = nodes.iter().map(|&node| wrap_node(vm, node)).collect();
+    let arr = make_js_array(vm, host, &values, None);
+    set_internal(vm, host, obj, "__ks_radio_nodes", arr);
+    if let Some(id) = obj.as_object() {
+        crate::state::install_accessor(vm, host, id, "length", Some(radio_list_length_get), None);
+    }
+    let atom = vm.intern("radioListIndex");
+    for index in 0..nodes.len() {
+        let Ok(magic) = u16::try_from(index) else {
+            break;
+        };
+        let getter = vm.register_magic_native(atom, radio_list_index_get, magic);
+        define_getter(vm, host, obj, Value::from_i32(index as i32), getter, true);
+    }
+    obj
 }
 
 fn make_radio_nodelist(
@@ -3622,9 +3815,10 @@ fn make_radio_nodelist(
     if let Some(id) = obj.as_object() {
         crate::state::install_accessor(vm, host, id, "length", Some(radio_list_length_get), None);
     }
+    let count = form_controls_matching_name(vm, host, form, name).len();
     let atom = vm.intern("radioListIndex");
     let mut idx = 0u16;
-    while idx < 64 {
+    while usize::from(idx) < count.min(usize::from(u16::MAX)) {
         let getter = vm.register_magic_native(atom, radio_list_index_get, idx);
         let key = Value::from_i32(i32::from(idx));
         let desc = PropDesc {
@@ -3698,8 +3892,11 @@ fn install_form_named_getters(
     let names_array = make_js_array(vm, host, &name_values, None);
     set_internal(vm, host, obj, "__ks_form_named_names", names_array);
     let atom = vm.intern("formNamedItem");
-    for (index, name) in names.iter().take(64).enumerate() {
-        let getter = vm.register_magic_native(atom, form_named_get, index as u16);
+    for (index, name) in names.iter().enumerate() {
+        let Ok(magic) = u16::try_from(index) else {
+            break;
+        };
+        let getter = vm.register_magic_native(atom, form_named_get, magic);
         let key = str_value(vm, name);
         let desc = PropDesc {
             value: None,
@@ -3714,6 +3911,212 @@ fn install_form_named_getters(
     Ok(())
 }
 
+const FORM_OWN_NAMED_LIST_KEY: &str = "__ks_form_own_named_list";
+const FORM_OWN_NAMED_PREFIX: &str = "__ks_form_own_nm_";
+const FORM_PAST_KEY: &str = "__ks_form_past";
+const FORM_INDEX_LEN_KEY: &str = "__ks_form_index_len";
+
+fn has_own(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: Value, key: Value) -> bool {
+    wind::vm::get_own_property_desc(vm, host, obj, key)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn form_named_candidates(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    form: NodeId,
+    name: &str,
+) -> Vec<NodeId> {
+    let nodes = form_controls_matching_name(vm, host, form, name);
+    if !nodes.is_empty() {
+        return nodes;
+    }
+    with_state(|s| s.page.get_elements_by_tag_name(form, "img"))
+        .into_iter()
+        .filter(|&node| {
+            attr_string(vm, node, "id").as_deref() == Some(name)
+                || attr_string(vm, node, "name").as_deref() == Some(name)
+        })
+        .collect()
+}
+
+fn node_in_form(vm: &mut Vm, form: NodeId, node: NodeId) -> bool {
+    if form_controls(vm, form).contains(&node) {
+        return true;
+    }
+    let mut current = parent_of(vm, node);
+    while let Some(parent) = current {
+        if parent == form {
+            return true;
+        }
+        current = parent_of(vm, parent);
+    }
+    false
+}
+
+fn form_past_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> Value {
+    if let Some(obj) = get_internal(vm, host, this, FORM_PAST_KEY)
+        && obj.is_object()
+    {
+        return obj;
+    }
+    let obj = make_plain_object(vm, host, &[]);
+    set_internal(vm, host, this, FORM_PAST_KEY, obj);
+    obj
+}
+
+fn form_own_named_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let Some(form) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(name) = named_list_name_at(vm, host, this, FORM_OWN_NAMED_LIST_KEY, magic) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let nodes = form_named_candidates(vm, host, form, &name);
+    if !nodes.is_empty() {
+        let past = form_past_object(vm, host, this);
+        let values: Vec<Value> = nodes.iter().map(|&node| wrap_node(vm, node)).collect();
+        let arr = make_js_array(vm, host, &values, None);
+        let desc = PropDesc::data(arr, true, true, true);
+        let key = str_value(vm, &name);
+        let _ = wind::vm::define_own_property(vm, host, past, key, &desc);
+        if nodes.len() == 1 {
+            return Ok(wrap_node(vm, nodes[0]));
+        }
+        return Ok(make_named_nodelist(vm, host, &nodes));
+    }
+    if let Some(past) = get_internal(vm, host, this, FORM_PAST_KEY)
+        && past.is_object()
+    {
+        let live: Vec<NodeId> = get_prop(vm, host, past, &name)
+            .ok()
+            .filter(|arr| arr.is_object())
+            .map(|arr| node_array(vm, host, arr))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&node| node_in_form(vm, form, node))
+            .collect();
+        if live.len() == 1 {
+            return Ok(wrap_node(vm, live[0]));
+        }
+        if !live.is_empty() {
+            return Ok(make_named_nodelist(vm, host, &live));
+        }
+        let atom = vm.intern(&name);
+        let _ = wind::vm::delete_property(vm, host, past, atom);
+    }
+    let atom = vm.intern(&name);
+    let _ = wind::vm::delete_property(vm, host, this, atom);
+    Ok(Value::UNDEFINED)
+}
+
+fn form_index_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let form = this_node(vm, this)?;
+    let controls = form_controls(vm, form);
+    Ok(controls
+        .get(magic as usize)
+        .map_or(Value::UNDEFINED, |&node| wrap_node(vm, node)))
+}
+
+fn push_form_names(vm: &mut Vm, node: NodeId, names: &mut Vec<String>) {
+    for attr in ["id", "name"] {
+        if let Some(name) = attr_string(vm, node, attr)
+            && !name.is_empty()
+            && !is_array_index_name(&name)
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+}
+
+pub(super) fn sync_form_named_getters(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, form: NodeId) {
+    let obj = wrap_node(vm, form);
+    let controls = form_controls(vm, form);
+    let count = controls.len();
+    let mut names: Vec<String> = Vec::new();
+    for &node in &controls {
+        push_form_names(vm, node, &mut names);
+    }
+    let imgs = with_state(|s| s.page.get_elements_by_tag_name(form, "img"));
+    for node in imgs {
+        push_form_names(vm, node, &mut names);
+    }
+    if let Some(past) = get_internal(vm, host, obj, FORM_PAST_KEY)
+        && past.is_object()
+        && let Ok(keys) = wind::vm::own_property_keys(vm, host, past)
+    {
+        for key in keys {
+            if key.is_string() {
+                let name = str_of(vm, host, key);
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    for old in named_list_names(vm, host, obj, FORM_OWN_NAMED_LIST_KEY) {
+        let key = str_value(vm, &old);
+        if !names.contains(&old) && has_own(vm, host, obj, key) {
+            let atom = vm.intern(&old);
+            let _ = wind::vm::delete_property(vm, host, obj, atom);
+        }
+    }
+    let atom = vm.intern("formOwnNamed");
+    for name in &names {
+        let key = str_value(vm, name);
+        if has_own(vm, host, obj, key) {
+            continue;
+        }
+        let Some(idx) = named_index_assign(
+            vm,
+            host,
+            obj,
+            FORM_OWN_NAMED_LIST_KEY,
+            FORM_OWN_NAMED_PREFIX,
+            name,
+        ) else {
+            continue;
+        };
+        let getter = vm.register_magic_native(atom, form_own_named_get, idx);
+        define_getter(vm, host, obj, key, getter, false);
+    }
+    let old_len = get_internal(vm, host, obj, FORM_INDEX_LEN_KEY)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as usize;
+    let index_atom = vm.intern("formIndex");
+    for index in 0..count {
+        let key = Value::from_i32(index as i32);
+        if has_own(vm, host, obj, key) {
+            continue;
+        }
+        let Ok(magic) = u16::try_from(index) else {
+            break;
+        };
+        let getter = vm.register_magic_native(index_atom, form_index_get, magic);
+        define_getter(vm, host, obj, key, getter, true);
+    }
+    for index in count..old_len {
+        let _ = wind::vm::delete_element(vm, host, obj, Value::from_i32(index as i32));
+    }
+    let len_val = Value::from_number(count as f64);
+    set_internal(vm, host, obj, FORM_INDEX_LEN_KEY, len_val);
+}
+
 pub(super) fn form_length_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -3725,6 +4128,17 @@ pub(super) fn form_length_get(
     Ok(Value::from_u32(count))
 }
 
+/// The URL a form is sent to: an empty or missing attribute means the page itself, not `<base>`.
+pub(super) fn form_action_url(vm: &mut Vm, node: NodeId, attr: &str) -> String {
+    match attr_string(vm, node, attr) {
+        Some(raw) if !raw.is_empty() => with_state(|s| {
+            let resolved = s.page.doc.base_url().join(&raw);
+            resolved.map(|url| url.to_string()).unwrap_or(raw)
+        }),
+        _ => with_state(|s| s.url.to_string()),
+    }
+}
+
 pub(super) fn form_action_get_ext(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -3732,16 +4146,7 @@ pub(super) fn form_action_get_ext(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let action = attr_string(vm, node, "action");
-    let resolved = match action {
-        Some(raw) if !raw.is_empty() => with_state(|s| {
-            let base = s.page.doc.base_url().clone();
-            base.join(&raw)
-                .map(|url| url.to_string())
-                .unwrap_or(raw.clone())
-        }),
-        _ => with_state(|s| s.page.doc.base_url().to_string()),
-    };
+    let resolved = form_action_url(vm, node, "action");
     Ok(str_value(vm, &resolved))
 }
 
@@ -4133,9 +4538,10 @@ pub(super) fn select_selected_options_get_ext(
             None,
         );
     }
+    let count = selected_option_nodes(vm, host, node).len();
     let atom = vm.intern("selectSelectedOption");
     let mut idx = 0u16;
-    while idx < 64 {
+    while usize::from(idx) < count.min(usize::from(u16::MAX)) {
         let getter = vm.register_magic_native(atom, selected_options_index_get, idx);
         let key = Value::from_i32(i32::from(idx));
         let desc = PropDesc {
@@ -4171,20 +4577,16 @@ pub(super) fn select_length_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let target = arg_u32(vm, host, args, 0) as usize;
-    loop {
-        let options = super::select::select_options(vm, node);
-        if options.len() >= target {
-            break;
-        }
+    let mut options = super::select::select_options(vm, node);
+    while options.len() < target {
         let option = with_state_mut(|s| s.page.create_element(LocalName::from("option")));
         let _ = dom_insert_before(vm, host, node, option, None);
+        options.push(option);
     }
-    loop {
-        let options = super::select::select_options(vm, node);
-        if options.len() <= target {
+    while options.len() > target {
+        let Some(last) = options.pop() else {
             break;
-        }
-        let last = *options.last().unwrap_or(&node);
+        };
         if let Some(parent) = parent_of(vm, last) {
             let _ = dom_remove_child(vm, host, parent, last);
         } else {
@@ -4533,23 +4935,12 @@ pub(super) fn control_click_ext(
     } else {
         false
     };
-    let auto_command = tag == "button"
-        && type_attr
-            .as_deref()
-            .is_none_or(|value| trim_ascii_whitespace(value).is_empty())
-        && (attr_exists(vm, node, "command") || attr_exists(vm, node, "commandfor"));
-    if auto_command {
-        set_attr_raw(vm, node, "type", "button");
-    }
     let result = super::html_element::html_click(vm, host, this, args);
-    if auto_command {
-        match type_attr {
-            Some(value) => set_attr_raw(vm, node, "type", &value),
-            None => remove_attr_raw(vm, node, "type"),
-        }
-    }
     result?;
-    if is_reset && let Some(form) = nearest_form(vm, node) {
+    if is_reset
+        && with_state(|s| s.page.doc.links(node).is_some())
+        && let Some(form) = nearest_form(vm, node)
+    {
         reset_form_controls_only(vm, host, form);
     }
     Ok(Value::UNDEFINED)
@@ -4814,3 +5205,7 @@ pub(super) fn install_form_extras_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>)
         );
     }
 }
+
+#[cfg(test)]
+#[path = "forms_tests.rs"]
+mod tests;
