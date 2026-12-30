@@ -832,3 +832,52 @@ fn release_lookup_tables_freezes_checkpoint_growth() {
     assert_eq!(index.deep_walks.capacity(), 0);
     assert_eq!(index.checkpoint_entries, 0);
 }
+
+#[test]
+fn styles_keep_ids_across_table_growths() {
+    let mut pool = StylePool::new();
+    let mut ids = Vec::new();
+    for i in 0..40 {
+        let mut style = pool.inherit_from(StyleId::INITIAL);
+        style.width = LengthPctAuto::Px(i as f32 + 1.0);
+        ids.push(pool.intern_box(style));
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        let mut style = pool.inherit_from(StyleId::INITIAL);
+        style.width = LengthPctAuto::Px(i as f32 + 1.0);
+        assert_eq!(pool.intern_box(style), id);
+    }
+}
+
+#[test]
+fn table_growth_does_not_hash_items_again() {
+    let mut fonts: Interner<Vec<String>, FontFamilyId> =
+        Interner::with_initial_lazy(&INITIAL_FONT_FAMILY_NAMES);
+    for i in 0..10 {
+        fonts.intern_ref(&vec![format!("font-{i}")]);
+    }
+    crate::test_support::reset_work();
+    for i in 10..20 {
+        fonts.intern_ref(&vec![format!("font-{i}")]);
+    }
+    assert_eq!(crate::test_support::work(), 0);
+}
+
+#[test]
+fn sibling_custom_prop_view_reuses_the_parent() {
+    let mut pool = StylePool::new();
+    let (a, b) = (pool.intern_atom("--a"), pool.intern_atom("--b"));
+    let mut parent = CustomPropsId(0);
+    for i in 0..40 {
+        let value = if i % 2 == 0 { "red" } else { "blue" };
+        parent = pool.set_custom_prop(parent, a, value);
+    }
+    pool.open_custom_prop_view(parent);
+    crate::test_support::reset_work();
+    let first = pool.set_custom_prop(parent, b, "blue");
+    let second = pool.set_custom_prop(parent, b, "green");
+    assert_eq!(crate::test_support::work(), 0);
+    assert_eq!(pool.get_custom_prop(first, b), Some("blue"));
+    assert_eq!(pool.get_custom_prop(second, b), Some("green"));
+    assert_eq!(pool.get_custom_prop(parent, b), None);
+}

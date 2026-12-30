@@ -325,6 +325,137 @@ fn pending_shorthands_substitute_once() {
 }
 
 #[test]
+fn shorthand_expansion_cache_is_bounded_and_reused() {
+    let limits = StyleLimits::default();
+    let mut pool = StylePool::new();
+    let base = String::from("none");
+    let values: Vec<String> = (0..40).map(|i| format!("url(a{i})")).collect();
+    let mut scratch = ApplyScratch {
+        cache: None,
+        expansions: Vec::new(),
+        buf: String::new(),
+    };
+    let decl = WinnerDecl {
+        key: CascadeKey::new(Origin::Author, false, 0, 0, Specificity::ZERO, 0),
+        property: PropertyId::BackgroundImage,
+        custom_id: 0,
+        value: &base,
+        pending_shorthand: Some(ShorthandId::Background),
+        compiled: CompiledValue::Raw,
+        has_substitution: false,
+    };
+    fn expand<'a>(
+        decl: &WinnerDecl<'a>,
+        limits: &StyleLimits,
+        pool: &mut StylePool,
+        scratch: &mut ApplyScratch<'a>,
+    ) -> Option<String> {
+        pending_expansion(decl, CustomPropsId(0), limits, pool, scratch, &NO_ATTRS)
+            .map(|entry| entry.value.clone())
+    }
+    let first = expand(&decl, &limits, &mut pool, &mut scratch);
+    let second = expand(&decl, &limits, &mut pool, &mut scratch);
+    assert_eq!(first, second);
+    assert_eq!(scratch.expansions.len(), 1);
+    for value in &values {
+        let decl = WinnerDecl { value, ..decl };
+        let _ = expand(&decl, &limits, &mut pool, &mut scratch);
+    }
+    assert_eq!(scratch.expansions.len(), SHORTHAND_CACHE_MAX);
+}
+
+#[test]
+fn shorthand_cache_hit_still_marks_viewport_units() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let mut nodes = Vec::new();
+    for _ in 0..2 {
+        let node = dom.create_element("div");
+        dom.set_attr(node, "style", "margin: 10vw; grid-template: 10vw / 10vw");
+        dom.append_child(root, node);
+        nodes.push(node);
+    }
+    let styles = resolve_document(
+        &dom,
+        &DefaultMediaEnv::default(),
+        &DefaultFontMetrics,
+        &crate::limits::SandConfig::default(),
+        &[],
+    );
+    for node in nodes {
+        let id = styles.style_for(node.as_usize());
+        assert!(styles.pool.uses_viewport_units(id));
+    }
+}
+
+#[test]
+fn shorthand_cache_keys_the_substituted_text() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let first = dom.create_element("div");
+    dom.set_attr(first, "style", "--x: red; background: var(--x)");
+    dom.append_child(root, first);
+    let second = dom.create_element("div");
+    dom.set_attr(second, "style", "--x: blue; background: var(--x)");
+    dom.append_child(root, second);
+    let styles = resolve_document(
+        &dom,
+        &DefaultMediaEnv::default(),
+        &DefaultFontMetrics,
+        &crate::limits::SandConfig::default(),
+        &[],
+    );
+    let first = styles.style_for(first.as_usize());
+    let second = styles.style_for(second.as_usize());
+    assert_eq!(
+        styles
+            .pool
+            .serialize_property(first, "background-color")
+            .as_deref(),
+        Some("rgb(255, 0, 0)")
+    );
+    assert_eq!(
+        styles
+            .pool
+            .serialize_property(second, "background-color")
+            .as_deref(),
+        Some("rgb(0, 0, 255)")
+    );
+}
+
+#[test]
+fn component_winners_apply_only_the_last_valid_one() {
+    let value = |css: &str| {
+        let (styles, id, _) = style(&format!("div {{ {css} }}"));
+        styles
+            .pool
+            .serialize_property(id, "transform-origin")
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        value(
+            "transform-origin: 1px 2px; -webkit-transform-origin-x: 10px; \
+             -webkit-transform-origin-x: 20px"
+        ),
+        "20px 2px"
+    );
+    assert_eq!(
+        value(
+            "transform-origin: 1px 2px; -webkit-transform-origin-x: 10px; \
+             -webkit-transform-origin-x: bogus"
+        ),
+        "10px 2px"
+    );
+    assert_eq!(
+        value(
+            "-webkit-transform-origin-x: 10px; transform-origin: 1px 2px; \
+             -webkit-transform-origin-x: bogus"
+        ),
+        "1px 2px"
+    );
+}
+
+#[test]
 fn intrinsic_keywords_only_on_sizing_properties() {
     let cases = [
         ("width: min-content", "width", Some("min-content")),
@@ -2096,6 +2227,7 @@ fn all_attr_shorthand_reads_the_attribute_once_per_element() {
     };
     let mut scratch = ApplyScratch {
         cache: None,
+        expansions: Vec::new(),
         buf: String::new(),
     };
     for _ in 0..2 {

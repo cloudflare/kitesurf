@@ -760,7 +760,7 @@ fn parse_any_order<'a>(
 ) -> Option<Option<ExtValue>> {
     const INLINE: usize = 4;
     let mut inline: [Option<ExtValue>; INLINE] = std::array::from_fn(|_| None);
-    let mut spill = Vec::new();
+    let mut spill: Vec<Option<ExtValue>>;
     let slots: &mut [Option<ExtValue>] = if alternatives.len() <= INLINE {
         &mut inline[..alternatives.len()]
     } else {

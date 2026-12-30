@@ -2473,8 +2473,10 @@ fn parse_layer<'a>(
     if toks.is_empty() {
         return None;
     }
-    let mut parts = LayerParts::default();
-    parts.source = layer;
+    let mut parts = LayerParts {
+        source: layer,
+        ..Default::default()
+    };
     let mut i = 0;
     while i < toks.len() {
         i += layer_step(&mut parts, kind, &toks[..], i, limits)?;

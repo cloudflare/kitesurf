@@ -284,6 +284,7 @@ pub(crate) struct ColdApplyState {
     touched: bool,
     var_buf: String,
     font_families: TextMap<String, (FontFamilyId, GenericFamily, bool)>,
+    shorthand_cache: Vec<ShorthandEntry>,
     custom_seen_epochs: Vec<u32>,
     custom_seen_epoch: u32,
 }
@@ -1024,14 +1025,27 @@ impl std::hash::Hash for SharedText<'_> {
     }
 }
 
-type ShorthandCache<'a> = TextMap<(ShorthandId, SharedText<'a>), Option<Vec<ExpandedDecl>>>;
+const SHORTHAND_CACHE_MAX: usize = 32;
+const SHORTHAND_KEY_MAX: usize = 256;
 
-struct ApplyScratch<'a> {
-    cache: Option<ShorthandCache<'a>>,
-    buf: String,
+struct ShorthandEntry {
+    shorthand: ShorthandId,
+    limits: StyleLimits,
+    hash: u64,
+    text: String,
+    expanded: Option<Vec<ExpandedDecl>>,
 }
 
-/// Apply declarations reusing one caller-owned cold buffer across elements.
+enum CachedShorthand {
+    Index(usize),
+    Owned(Option<Vec<ExpandedDecl>>),
+}
+
+struct ApplyScratch<'a> {
+    cache: Option<(ShorthandId, SharedText<'a>, CachedShorthand)>,
+    expansions: Vec<ShorthandEntry>,
+    buf: String,
+}
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
@@ -1051,6 +1065,7 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
 ) -> StyleId {
     let mut scratch: ApplyScratch<'a> = ApplyScratch {
         cache: None,
+        expansions: std::mem::take(&mut cold_scratch.shorthand_cache),
         buf: std::mem::take(&mut cold_scratch.var_buf),
     };
     VIEWPORT_UNIT_USED.with(|used| used.set(false));
@@ -1082,6 +1097,7 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
         atoms,
     );
     cold_scratch.var_buf = scratch.buf;
+    cold_scratch.shorthand_cache = scratch.expansions;
     style
 }
 
@@ -1224,6 +1240,10 @@ const COMPONENT: [(PropertyId, PropertyId, usize); 7] = [
         1,
     ),
 ];
+
+fn base_slot(base: PropertyId) -> usize {
+    (base != PropertyId::BorderSpacing) as usize + (base == PropertyId::PerspectiveOrigin) as usize
+}
 
 #[inline]
 fn component_slot(prop: PropertyId) -> Option<(PropertyId, usize)> {
@@ -1371,18 +1391,35 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
         }
         seen[slot] |= bit;
     }
-    for &(entry, physical) in specials.iter().rev() {
-        // A compiled value has no text for the cold path.
+    let mut base_success = [usize::MAX; 3];
+    for (i, &(entry, physical)) in specials.iter().enumerate().rev() {
+        if component_slot(physical).is_some() {
+            continue;
+        }
         let applied = apply_compiled::<ZOOMED>(
             &mut *ctx.state,
             physical,
             entry.compiled,
             &ctx.env,
             &mut *ctx.pool,
-        );
-        if applied || ctx.apply_cold(&entry, physical, 0) {
-            let index = physical as usize;
-            seen[index >> 6] |= 1u64 << (index & 63);
+        ) || ctx.apply_cold(&entry, physical, 0);
+        if applied {
+            base_success[base_slot(physical)] = i;
+            seen[physical as usize >> 6] |= 1u64 << (physical as usize & 63);
+        }
+    }
+    let mut done = 0u16;
+    for (i, &(entry, physical)) in specials.iter().enumerate() {
+        let Some((base, index)) = component_slot(physical) else {
+            continue;
+        };
+        let slot = base_slot(base) * 3 + index;
+        if done & (1 << slot) != 0 || i >= base_success[base_slot(base)] {
+            continue;
+        }
+        if ctx.apply_cold(&entry, physical, 0) {
+            done |= 1 << slot;
+            seen[physical as usize >> 6] |= 1u64 << (physical as usize & 63);
         }
     }
     let color_settled = ctx.state.color_settled;
@@ -1839,21 +1876,22 @@ fn merge_runs(left: &[WinnerEntry], right: &[WinnerEntry], out: &mut [WinnerEntr
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expand_pending(
-    raw: &str,
-    shorthand: ShorthandId,
-    custom_id: CustomPropsId,
-    limits: &StyleLimits,
-    pool: &mut StylePool,
-    scratch: &mut String,
-    attrs: &dyn ElementAttrs,
-    substitutes: bool,
-) -> Option<Vec<ExpandedDecl>> {
-    let substituted =
-        resolve_var_or_unset(raw, custom_id, limits, pool, scratch, attrs, substitutes)?;
-    let normalized = crate::syntax::normalize_value(substituted);
-    expand_shorthand(shorthand, normalized.as_ref(), limits)
+fn cached_decl<'e>(
+    decl: &WinnerDecl<'_>,
+    sh_name: ShorthandId,
+    cached: &'e CachedShorthand,
+    expansions: &'e [ShorthandEntry],
+) -> Option<&'e ExpandedDecl> {
+    let list = match cached {
+        CachedShorthand::Index(index) => expansions.get(*index)?.expanded.as_deref()?,
+        CachedShorthand::Owned(list) => list.as_deref()?,
+    };
+    if sh_name == ShorthandId::All {
+        return list.first();
+    }
+    list.iter()
+        .rev()
+        .find(|entry| entry.property == decl.property)
 }
 
 fn pending_expansion<'a, 'c>(
@@ -1861,34 +1899,68 @@ fn pending_expansion<'a, 'c>(
     custom_id: CustomPropsId,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &'c mut Option<ShorthandCache<'a>>,
-    scratch: &mut String,
+    scratch: &'c mut ApplyScratch<'a>,
     attrs: &dyn ElementAttrs,
 ) -> Option<&'c ExpandedDecl> {
     let sh_name = decl.pending_shorthand?;
     let value = decl.value;
-    let cache = cache.get_or_insert_with(TextMap::default);
-    let expanded: &'c Option<Vec<ExpandedDecl>> = cache
-        .entry((sh_name, SharedText(value)))
-        .or_insert_with(|| {
-            expand_pending(
-                value,
-                sh_name,
-                custom_id,
-                limits,
-                pool,
-                scratch,
-                attrs,
-                decl.has_substitution,
-            )
-        });
-    let list = expanded.as_ref()?;
-    if sh_name == ShorthandId::All {
-        return list.first();
+    let hit = match scratch.cache.as_ref() {
+        Some(entry) => entry.0 == sh_name && entry.1 == SharedText(value),
+        None => false,
+    };
+    if !hit {
+        let cached =
+            resolve_cached_shorthand(decl, sh_name, custom_id, limits, pool, scratch, attrs);
+        scratch.cache = Some((sh_name, SharedText(value), cached));
     }
-    list.iter()
-        .rev()
-        .find(|entry| entry.property == decl.property)
+    let (_, _, cached) = scratch.cache.as_ref()?;
+    cached_decl(decl, sh_name, cached, &scratch.expansions)
+}
+
+fn resolve_cached_shorthand<'a>(
+    decl: &WinnerDecl<'a>,
+    sh_name: ShorthandId,
+    custom_id: CustomPropsId,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    scratch: &mut ApplyScratch<'a>,
+    attrs: &dyn ElementAttrs,
+) -> CachedShorthand {
+    let value = decl.value;
+    let Some(substituted) = resolve_var_or_unset(
+        value,
+        custom_id,
+        limits,
+        pool,
+        &mut scratch.buf,
+        attrs,
+        decl.has_substitution,
+    ) else {
+        return CachedShorthand::Owned(None);
+    };
+    let hash = crate::hash::hash_text(substituted.as_bytes(), sh_name as u64);
+    let found = scratch.expansions.iter().position(|entry| {
+        entry.hash == hash
+            && entry.shorthand == sh_name
+            && entry.limits == *limits
+            && entry.text == substituted
+    });
+    if let Some(index) = found {
+        return CachedShorthand::Index(index);
+    }
+    let normalized = crate::syntax::normalize_value(substituted);
+    let expanded = expand_shorthand(sh_name, normalized.as_ref(), limits);
+    if substituted.len() <= SHORTHAND_KEY_MAX && scratch.expansions.len() < SHORTHAND_CACHE_MAX {
+        scratch.expansions.push(ShorthandEntry {
+            shorthand: sh_name,
+            limits: *limits,
+            hash,
+            text: substituted.to_owned(),
+            expanded,
+        });
+        return CachedShorthand::Index(scratch.expansions.len() - 1);
+    }
+    CachedShorthand::Owned(expanded)
 }
 #[inline(never)]
 fn resolve_winner_value<'v, 'a: 'v>(
@@ -1903,7 +1975,6 @@ fn resolve_winner_value<'v, 'a: 'v>(
     if decl.pending_shorthand.is_none() && !decl.has_substitution {
         return Some(Cow::Borrowed(decl.value));
     }
-    let ApplyScratch { cache, buf } = scratch;
     let custom_id = state.box_style.custom_props;
     if decl.pending_shorthand.is_none() && !pool.has_custom_taint() {
         let lookup = |name: &str| {
@@ -1914,13 +1985,13 @@ fn resolve_winner_value<'v, 'a: 'v>(
             if borrowed.trim_ascii().is_empty() {
                 return None;
             }
-            buf.clear();
-            buf.push_str(borrowed);
-            return Some(Cow::Borrowed(buf.as_str()));
+            scratch.buf.clear();
+            scratch.buf.push_str(borrowed);
+            return Some(Cow::Borrowed(scratch.buf.as_str()));
         }
     }
     if decl.pending_shorthand.is_some() {
-        let entry = pending_expansion(decl, custom_id, limits, pool, cache, buf, attrs)?;
+        let entry = pending_expansion(decl, custom_id, limits, pool, scratch, attrs)?;
         return Some(Cow::Borrowed(entry.value.as_str()));
     }
     let resolved = resolve_var_or_unset(
@@ -1928,7 +1999,7 @@ fn resolve_winner_value<'v, 'a: 'v>(
         custom_id,
         limits,
         pool,
-        buf,
+        &mut scratch.buf,
         attrs,
         decl.has_substitution,
     )?;
