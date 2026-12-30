@@ -52,6 +52,30 @@ fn equal_prefix_with_different_tail_does_not_reuse() {
         .is_none());
 }
 #[test]
+fn inline_limit_text_and_language_pack_and_hash_by_words() {
+    let mut choices = FontChoices::default();
+    let text = "abcdefghijklmnopqrstuvwx";
+    let lang = "zh-Hans-CNabcdef";
+    let first = choices.get_or_resolve(1, text, Some(lang), || {
+        Some((FontId::from_index(0).expect("id"), 400.0))
+    });
+    assert_eq!(first.map(|(font, _)| font.index()), Some(0));
+    let again = choices.get_or_resolve(1, text, Some(lang), || panic!("not kept"));
+    assert_eq!(again.map(|(font, _)| font.index()), Some(0));
+    let other = choices.get_or_resolve(1, "abcdefghijklmnopqrstuvwy", Some(lang), || {
+        Some((FontId::from_index(1).expect("id"), 700.0))
+    });
+    assert_eq!(
+        other.map(|(font, weight)| (font.index(), weight)),
+        Some((1, 700.0))
+    );
+    let other_lang = choices.get_or_resolve(1, text, Some("zh-Hans-CNabcdeg"), || {
+        Some((FontId::from_index(2).expect("id"), 400.0))
+    });
+    assert_eq!(other_lang.map(|(font, _)| font.index()), Some(2));
+}
+
+#[test]
 fn colliding_key_does_not_reuse_another_text() {
     let mut choices = FontChoices::default();
     let first = choices.get_or_resolve(1, "a", None, || {
