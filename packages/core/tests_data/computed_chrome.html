@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>computed style probes</title>
+<style>
+  * { box-sizing: content-box; }
+  html, body { margin: 0; padding: 0; }
+  #base { color: rgb(17, 34, 51); background-color: rgb(240, 241, 242); }
+  #block { display: block; width: 120px; height: 40px; margin: 4px 8px; padding: 2px 3px; border: 2px solid rgb(1, 2, 3); }
+  #inline { display: inline; color: red; }
+  #inline-block { display: inline-block; width: 50px; }
+  #flex { display: flex; flex-direction: column; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 5px 7px; width: 200px; }
+  #flex > .item { flex: 1 2 30px; order: 2; align-self: flex-end; }
+  #grid { display: grid; grid-template-columns: 1fr 2fr; grid-template-rows: 10px 20px; grid-auto-flow: column; gap: 3px; justify-items: end; align-items: start; width: 180px; }
+  #grid > .cell { grid-column: 1 / span 2; grid-row: 2; }
+  #table { display: table; width: 150px; border-collapse: collapse; border-spacing: 3px; table-layout: fixed; }
+  #row { display: table-row; }
+  #cell { display: table-cell; padding: 1px 2px; vertical-align: middle; border: 1px solid rgb(4, 5, 6); }
+  #caption { display: table-caption; }
+  #relative { position: relative; top: 5px; left: 7px; right: 3px; bottom: 9px; z-index: 4; }
+  #absolute { position: absolute; inset: 10px 20px 30px 40px; width: 60px; height: 30px; }
+  #fixed { position: fixed; top: 1px; left: 2px; }
+  #sticky { position: sticky; top: 12px; }
+  #float-left { float: left; width: 40px; }
+  #float-right { float: right; width: 40px; }
+  #clear { clear: both; }
+  #transform { transform: translate(10px, 5px) rotate(30deg) scale(1.5); transform-origin: 25% 75%; }
+  #transform3d { transform: translate3d(1px, 2px, 3px) rotateX(10deg); perspective: 500px; transform-style: preserve-3d; }
+  #opacity { opacity: 0.5; mix-blend-mode: multiply; }
+  #colors { color: #0f0; background-color: hsl(210 50% 40% / 0.5); border-color: currentcolor; outline: 3px dotted rgb(7, 8, 9); }
+  #gradient { background-image: linear-gradient(to right, rgb(1, 2, 3), rgb(4, 5, 6)); background-size: 50% 25%; background-position: 10px 20px; background-repeat: no-repeat; background-clip: padding-box; background-origin: border-box; }
+  #radius { border-radius: 4px 8px 12px 16px / 2px 4px 6px 8px; border-top-left-radius: 5px; }
+  #shadow { box-shadow: 2px 3px 4px rgb(0 0 0 / 0.5), inset 1px 1px 2px red; text-shadow: 1px 1px 2px blue; }
+  #filter { filter: blur(2px) brightness(1.2); backdrop-filter: contrast(0.8); }
+  #clip { clip-path: circle(40%); mask-image: linear-gradient(black, transparent); }
+  #size { width: 50%; min-width: 10px; max-width: 200px; height: 30px; min-height: 5px; max-height: 100px; aspect-ratio: 16 / 9; box-sizing: border-box; }
+  #sizes-auto { width: auto; height: auto; margin-left: auto; margin-right: auto; }
+  #font { font-family: "DejaVu Sans", sans-serif; font-size: 15px; font-weight: 700; font-style: italic; font-variant: small-caps; line-height: 1.4; letter-spacing: 0.5px; word-spacing: 2px; }
+  #font-keywords { font: italic bold 14px/20px serif; }
+  #text { text-align: center; text-decoration: underline dotted red; text-transform: uppercase; text-indent: 8px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+  #text-wrap { text-wrap: balance; word-break: break-all; overflow-wrap: anywhere; hyphens: auto; }
+  #vertical { writing-mode: vertical-rl; text-orientation: upright; }
+  #rtl { direction: rtl; unicode-bidi: bidi-override; }
+  #display-none { display: none; width: 10px; }
+  #display-none > .child { color: rgb(9, 9, 9); }
+  #visibility { visibility: hidden; }
+  #contents { display: contents; }
+  #overflow { overflow: scroll; overflow-x: hidden; scrollbar-gutter: stable; }
+  #list-item { display: list-item; list-style-type: square; list-style-position: inside; list-style-image: none; }
+  #custom { --main: rgb(3, 4, 5); --pad: 6px; color: var(--main); padding: var(--pad); }
+  #custom2 { --main: 2px; --empty: ; margin-left: var(--missing, 11px); }
+  #zoom { zoom: 1.5; }
+  #columns { column-count: 3; column-gap: 10px; column-rule: 1px solid red; column-width: 80px; }
+  #counter { counter-reset: section 2; counter-increment: section; }
+  #quotes { quotes: "«" "»" "‹" "›"; }
+  #tab { tab-size: 4; }
+  #object { object-fit: cover; object-position: 25% 75%; }
+  #outline { outline: 2px solid rgb(11, 12, 13); outline-offset: 3px; }
+  #cursor { cursor: pointer; user-select: none; pointer-events: none; touch-action: pan-x; }
+  #scroll { scroll-behavior: smooth; scroll-snap-type: x mandatory; scroll-snap-align: center; overscroll-behavior: contain; }
+  #contain { contain: layout paint; will-change: transform; isolation: isolate; }
+  #resize { resize: both; appearance: none; }
+  #caret { caret-color: rgb(14, 15, 16); accent-color: rgb(17, 18, 19); }
+  #svg-host { width: 60px; height: 40px; }
+  #input-text { display: inline-block; width: 100px; font-size: 13.3333px; }
+  #input-check { display: inline-block; }
+  #input-range { display: inline-block; }
+  #button { display: inline-block; padding: 1px 6px; }
+  #select { display: inline-block; }
+  #textarea { display: inline-block; width: 100px; height: 40px; }
+  #progress { display: inline-block; width: 160px; }
+  #meter { display: inline-block; width: 80px; }
+  #details { display: block; }
+  #summary { display: list-item; }
+  #dialog-closed { display: none; }
+  #pseudo::before { content: "before"; color: rgb(21, 22, 23); }
+  #pseudo::after { content: "after"; color: rgb(24, 25, 26); }
+  #detached { color: rgb(27, 28, 29); width: 33px; display: flex; }
+  #ahem { font-family: Ahem; font-size: 20px; }
+  #mono { font-family: monospace; }
+  #important { color: red !important; margin-top: 3px !important; }
+  #inherit { color: inherit; }
+  #initial { color: initial; display: initial; }
+  #unset { color: unset; }
+  #calc { width: calc(50% - 10px); margin-left: calc(1em + 2px); }
+  #transition { transition: color 1s linear; animation: none; }
+</style>
+</head>
+<body>
+<div id="base" data-probe="base">base</div>
+<div id="block" data-probe="block">block</div>
+<span id="inline" data-probe="inline">inline</span>
+<span id="inline-block" data-probe="inline-block">inline-block</span>
+<div id="flex" data-probe="flex"><div class="item" data-probe="flex-item">a</div><div class="item">b</div></div>
+<div id="grid" data-probe="grid"><div class="cell" data-probe="grid-cell">c</div><div class="cell">d</div></div>
+<div id="table" data-probe="table"><div id="caption" data-probe="table-caption">cap</div><div id="row" data-probe="table-row"><div id="cell" data-probe="table-cell">x</div></div></div>
+<div id="relative" data-probe="relative">relative</div>
+<div id="absolute" data-probe="absolute">absolute</div>
+<div id="fixed" data-probe="fixed">fixed</div>
+<div id="sticky" data-probe="sticky">sticky</div>
+<div id="float-left" data-probe="float-left">left</div>
+<div id="float-right" data-probe="float-right">right</div>
+<div id="clear" data-probe="clear">clear</div>
+<div id="transform" data-probe="transform">transform</div>
+<div id="transform3d" data-probe="transform3d">transform3d</div>
+<div id="opacity" data-probe="opacity">opacity</div>
+<div id="colors" data-probe="colors">colors</div>
+<div id="gradient" data-probe="gradient">gradient</div>
+<div id="radius" data-probe="radius">radius</div>
+<div id="shadow" data-probe="shadow">shadow</div>
+<div id="filter" data-probe="filter">filter</div>
+<div id="clip" data-probe="clip">clip</div>
+<div id="size" data-probe="size">size</div>
+<div id="sizes-auto" data-probe="sizes-auto">sizes-auto</div>
+<div id="font" data-probe="font">font</div>
+<div id="font-keywords" data-probe="font-keywords">font-keywords</div>
+<div id="text" data-probe="text">text</div>
+<div id="text-wrap" data-probe="text-wrap">text-wrap</div>
+<div id="vertical" data-probe="vertical">vertical</div>
+<div id="rtl" data-probe="rtl">rtl</div>
+<div id="display-none" data-probe="display-none"><span class="child" data-probe="display-none-child">hidden</span></div>
+<div id="visibility" data-probe="visibility">visibility</div>
+<div id="contents" data-probe="contents"><span>child</span></div>
+<div id="overflow" data-probe="overflow">overflow</div>
+<ul><li id="list-item" data-probe="list-item">item</li></ul>
+<div id="custom" data-probe="custom">custom</div>
+<div id="custom2" data-probe="custom2">custom2</div>
+<div id="zoom" data-probe="zoom">zoom</div>
+<div id="columns" data-probe="columns">columns</div>
+<div id="counter" data-probe="counter">counter</div>
+<div id="quotes" data-probe="quotes">quotes</div>
+<div id="tab" data-probe="tab">	tab</div>
+<div id="object" data-probe="object">object</div>
+<div id="outline" data-probe="outline">outline</div>
+<div id="cursor" data-probe="cursor">cursor</div>
+<div id="scroll" data-probe="scroll">scroll</div>
+<div id="contain" data-probe="contain">contain</div>
+<div id="resize" data-probe="resize">resize</div>
+<div id="caret" data-probe="caret">caret</div>
+<div id="svg-host" data-probe="svg-host"><svg width="20" height="10" viewBox="0 0 20 10"><rect x="1" y="2" width="5" height="6" fill="red" stroke="blue" stroke-width="2"/><text x="1" y="8">t</text></svg></div>
+<input id="input-text" data-probe="input-text" type="text" value="x">
+<input id="input-check" data-probe="input-check" type="checkbox" checked>
+<input id="input-range" data-probe="input-range" type="range">
+<button id="button" data-probe="button">b</button>
+<select id="select" data-probe="select"><option>a</option></select>
+<textarea id="textarea" data-probe="textarea">t</textarea>
+<progress id="progress" data-probe="progress" value="0.5"></progress>
+<meter id="meter" data-probe="meter" value="0.5"></meter>
+<details id="details" data-probe="details" open><summary id="summary" data-probe="summary">s</summary>d</details>
+<div id="dialog-closed" data-probe="dialog-closed">d</div>
+<div id="pseudo" data-probe="pseudo" data-pseudo="before">p</div>
+<div id="pseudo-after" data-probe="pseudo-after" data-pseudo="after">p</div>
+<div id="ahem" data-probe="ahem">Ahem</div>
+<div id="mono" data-probe="mono">mono</div>
+<div id="important" data-probe="important">important</div>
+<div id="inherit" data-probe="inherit">inherit</div>
+<div id="initial" data-probe="initial">initial</div>
+<div id="unset" data-probe="unset">unset</div>
+<div id="calc" data-probe="calc">calc</div>
+<div id="transition" data-probe="transition">transition</div>
+<div id="detached" data-probe="detached">detached</div>
+</body>
+</html>

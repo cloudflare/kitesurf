@@ -1551,6 +1551,10 @@ pub(super) fn parse_font_family(v: &str) -> Option<(Vec<String>, GenericFamily, 
             push_family(&mut families, canonical_family_name(&decoded));
             continue;
         }
+        if part.starts_with("-webkit-") && part.contains('(') && part.ends_with(')') {
+            push_family(&mut families, canonical_family_name(part));
+            continue;
+        }
         let words = family_words(part)?;
         if let [word] = words.as_slice() {
             if is_forbidden_family_keyword(word) {
