@@ -407,6 +407,8 @@ impl SandSheets {
         } else {
             None
         };
+        #[cfg(test)]
+        crate::SAND_SHEET_PARSES.set(crate::SAND_SHEET_PARSES.get() + 1);
         let slot = self.index.insert_sheet(
             position,
             &css,
