@@ -4538,7 +4538,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     try {
       isSent = dom.spliceLinkedRule(id, index, removed, text);
     } catch {}
-    if (!isSent) {
+    if (!isSent && typeof dom.setLinkedRules === "function") {
       const texts = rules.map((each) => ruleTextForMirror(each, null));
       try {
         isSent = dom.setLinkedRules(id, texts);
