@@ -704,6 +704,44 @@ fn keyframes_animation_runs_and_follows_rule_changes() {
 }
 
 #[test]
+fn added_keyframes_start_animation_at_rule_arrival() {
+    let html = "<style id=s>#t{animation:k 1s linear}</style><div id=t></div>";
+    let mut doc = Document::from_html(html);
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let t = by_id(&doc, "t");
+    let key = SandNodeId(t.index());
+    assert_eq!(animated_opacity_at(&sand, key, 500.0), None);
+    let style = by_id(&doc, "s");
+    doc.set_inner_html(
+        style,
+        "@keyframes k{from{opacity:0}to{opacity:1}} #t{animation:k 1s linear}",
+    );
+    sand.note_style_changed(&doc, style);
+    sand.resolve(&doc, 500.0);
+    assert_eq!(
+        animated_opacity_at(&sand, key, 750.0),
+        Some("0.25".to_owned())
+    );
+}
+
+#[test]
+fn removed_keyframes_cancel_animation() {
+    let html = "<style id=s>@keyframes k{from{opacity:0}to{opacity:1}}\
+        #t{animation:k 1s linear}</style><div id=t></div>";
+    let mut doc = Document::from_html(html);
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let t = by_id(&doc, "t");
+    let key = SandNodeId(t.index());
+    let style = by_id(&doc, "s");
+    doc.set_inner_html(style, "#t{animation:k 1s linear}");
+    sand.note_style_changed(&doc, style);
+    sand.resolve(&doc, 500.0);
+    assert_eq!(animated_opacity_at(&sand, key, 750.0), None);
+}
+
+#[test]
 fn shadow_tree_uses_its_own_keyframes() {
     let html = "<!doctype html><html><head><style>@keyframes k{from{opacity:0.2}\
         to{opacity:0.2}}</style></head><body><div id=host></div></body></html>";

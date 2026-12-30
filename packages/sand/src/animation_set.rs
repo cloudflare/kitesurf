@@ -156,10 +156,11 @@ impl AnimationSet {
             let rule = keyframes(&spec.name);
             let mut animation = match found {
                 Some(index) => {
+                    let Some(rule) = rule else {
+                        continue;
+                    };
                     let mut animation = old.remove(index);
-                    if let Some(rule) = rule {
-                        animation.frames = resolve_stops(&rule.stops);
-                    }
+                    animation.frames = resolve_stops(&rule.stops);
                     animation
                 }
                 None => {

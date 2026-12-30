@@ -63,6 +63,7 @@ pub struct SandStyles {
     last_viewport: Option<Viewport>,
     last_media: Option<MediaState>,
     full: bool,
+    refresh_animations: bool,
     styled_once: bool,
     built: bool,
     last_quirks: bool,
@@ -106,6 +107,7 @@ impl SandStyles {
             last_viewport: None,
             last_media: None,
             full: false,
+            refresh_animations: false,
             styled_once: false,
             built: false,
             last_quirks: false,
@@ -374,6 +376,9 @@ impl SandStyles {
         node: WaveNodeId,
         outcome: &AppliedRuleChange,
     ) {
+        if outcome.keyframes {
+            self.refresh_animations = true;
+        }
         if outcome.is_local && !outcome.page_wide && outcome.changed {
             self.mark_selector_matches(doc, node, &outcome.changed_selectors);
         }
@@ -507,13 +512,14 @@ impl SandStyles {
         }
         self.full = false;
         self.styled_once = true;
-        self.update_animations(doc, now_ms, prev_len);
+        let refresh = full || std::mem::take(&mut self.refresh_animations);
+        self.update_animations(doc, now_ms, prev_len, refresh);
         for id in reused {
             self.unstyled.remove(&id);
         }
     }
 
-    fn update_animations(&mut self, doc: &Document, now: f64, prev_len: usize) {
+    fn update_animations(&mut self, doc: &Document, now: f64, prev_len: usize, refresh: bool) {
         let styles = &self.styles;
         let pool = &styles.pool;
         let sheets = &self.sheets;
@@ -578,6 +584,21 @@ impl SandStyles {
                 .map(|(id, value)| (*id, value.as_str()))
                 .collect();
             animations.update_transitions(key, &old_refs, &new_refs, values, pool, now);
+        }
+        if refresh {
+            let mut keys = Vec::new();
+            for (index, &style) in styles.node_styles.iter().enumerate() {
+                if style != StyleId::INITIAL {
+                    keys.push(((SandNodeId(index as u32), None), style));
+                }
+            }
+            for (&(owner, pseudo), &style) in &styles.pseudo_styles {
+                keys.push(((SandNodeId(owner), Some(pseudo)), style));
+            }
+            for (key, style) in keys {
+                let values = pool.ext_style(pool.get(style).ext);
+                update_css(animations, key, values);
+            }
         }
         for key in animations
             .animations()
