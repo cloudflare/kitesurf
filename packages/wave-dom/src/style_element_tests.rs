@@ -581,6 +581,110 @@ fn appends_to_a_large_style_do_not_copy_it_each_time() {
     );
 }
 
+#[test]
+fn a_style_element_takes_splices_and_keeps_its_text() {
+    let (mut doc, style, text) = page();
+    let rules = vec!["#a { color: rgb(1, 1, 1) }".to_owned()];
+    assert!(doc.set_linked_rules(style, rules));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    assert!(doc.splice_linked_rule(style, 1, 0, Some("#a { color: rgb(2, 2, 2) }".to_owned())));
+    assert_eq!(color(&mut doc, "a"), rgb(2, 2, 2));
+    assert_eq!(doc.text_content(style), "i {}");
+    assert_eq!(doc.text(text), Some("i {}"));
+}
+
+#[test]
+fn style_element_splices_keep_nested_rules_in_media_and_layer() {
+    let (mut doc, style, _) = page();
+    let rules = vec![
+        "@media screen { #a { color: rgb(1, 1, 1) } }".to_owned(),
+        "@layer one { #b { color: rgb(2, 2, 2) } }".to_owned(),
+    ];
+    assert!(doc.set_linked_rules(style, rules));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    assert_eq!(color(&mut doc, "b"), rgb(2, 2, 2));
+    assert!(doc.splice_linked_rule(
+        style,
+        0,
+        1,
+        Some("@media screen { #a { color: rgb(3, 3, 3) } }".to_owned())
+    ));
+    assert_eq!(color(&mut doc, "a"), rgb(3, 3, 3));
+    assert_eq!(color(&mut doc, "b"), rgb(2, 2, 2));
+}
+
+#[test]
+fn text_written_to_a_style_drops_or_keeps_its_edits() {
+    let (mut doc, style, text) = page();
+    assert!(doc.set_linked_rules(style, vec!["#a { color: rgb(1, 1, 1) }".to_owned()]));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    // A new text node with the same text keeps the edited rules.
+    let replacement = doc.create_text("i {}");
+    assert!(doc.remove_node(text));
+    assert!(doc.append_child(style, replacement));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    // Other text replaces them.
+    assert!(doc.set_text(replacement, "#a { color: rgb(2, 2, 2) }"));
+    assert_eq!(color(&mut doc, "a"), rgb(2, 2, 2));
+    assert!(!doc.splice_linked_rule(style, 0, 1, None));
+}
+
+#[test]
+fn a_hundred_rule_splices_parse_the_sheet_once() {
+    let (mut doc, style, _) = page();
+    assert!(doc.set_linked_rules(style, vec!["#a { color: rgb(0, 0, 0) }".to_owned()]));
+    doc.resolve_styles();
+    let written = parses(|| {
+        for i in 0..100 {
+            let rule = format!(".r{i} {{ color: rgb({}, 0, 0) }}", i + 1);
+            assert!(doc.splice_linked_rule(style, 0, 0, Some(rule)));
+        }
+        assert!(doc.splice_linked_rule(
+            style,
+            101,
+            0,
+            Some("#a { color: rgb(1, 2, 3) }".to_owned())
+        ));
+    });
+    assert_eq!(written, 0);
+    assert_eq!(parses(|| doc.resolve_styles()), 1);
+    assert_eq!(color_of(&doc, by_id(&doc, "a")), rgb(1, 2, 3));
+    assert_eq!(doc.text_content(style), "i {}");
+}
+
+#[test]
+fn detaching_a_style_element_drops_its_edited_rules() {
+    let (mut doc, _, _) = page();
+    let host = by_id(&doc, "host");
+    let other = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+    let after = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+    assert!(doc.append_child(host, other));
+    assert!(doc.append_child(host, after));
+    let style = new_style(&mut doc, "#a { color: rgb(1, 1, 1) }");
+    assert!(doc.insert_before(after, style));
+    let edit = |doc: &mut Document| {
+        assert!(doc.set_linked_rules(style, vec!["#a { color: rgb(9, 9, 9) }".to_owned()]));
+        assert_eq!(color(doc, "a"), rgb(9, 9, 9));
+    };
+    // Chrome drops the edits when the style leaves the tree and comes back in its place.
+    edit(&mut doc);
+    let generation = doc.style_sheet_generation(style);
+    doc.detach_node(style);
+    assert!(doc.insert_before(after, style));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    assert!(!doc.splice_linked_rule(style, 0, 1, None));
+    assert!(doc.style_sheet_generation(style) > generation);
+    // A move under another parent, and one without a remove call, drop them too.
+    edit(&mut doc);
+    assert!(doc.append_child(other, style));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    assert!(!doc.splice_linked_rule(style, 0, 1, None));
+    edit(&mut doc);
+    assert!(doc.append_child(host, style));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    assert!(!doc.splice_linked_rule(style, 0, 1, None));
+}
+
 const SHADOW_LINK_CSS: &str = "#outside{color:rgb(255,0,0)} span{color:rgb(0,0,255)}";
 
 /// A page with a host whose open shadow root holds a span, and an `#outside` sibling.

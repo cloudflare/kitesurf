@@ -309,6 +309,7 @@ impl Document {
             self.linked_sheet(node).is_none() && self.starts_disabled(node)
         };
         self.buffer_style_text(node);
+        self.drop_stale_style_edits(node);
         let source = self.sheet_source(node);
         if let Some(change) = self.rule_change(node, &source) {
             drop(source);
@@ -566,6 +567,10 @@ impl Document {
         });
         for owner in owners {
             self.remove_stylesheet_for_node(owner);
+            self.bump_style_sheet_generation(owner);
+            if let Some(rare) = self.rare_doc.as_mut() {
+                rare.edited_links.remove(&owner);
+            }
         }
     }
 

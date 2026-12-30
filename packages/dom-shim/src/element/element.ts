@@ -1296,7 +1296,7 @@ class Element extends NodeBase implements Idl.Element {
   get sheet(): Idl.CSSStyleSheet | null {
     const tag = this.tagName;
     if (tag === "STYLE") {
-      return makeStyleSheetStub(this);
+      return this.isConnected ? makeStyleSheetStub(this) : null;
     }
     if (tag === "LINK" && !this.hasAttribute("disabled")) {
       const rel = (this.getAttribute("rel") || "").toLowerCase();

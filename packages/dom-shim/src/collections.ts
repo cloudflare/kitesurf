@@ -4511,10 +4511,16 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   function readLinkLoad() {
     return typeof dom.linkedSheetLoad === "function" ? dom.linkedSheetLoad(id) : 0;
   }
+  function readStyleGeneration() {
+    return typeof dom.styleSheetGeneration === "function" ? dom.styleSheetGeneration(id) : 0;
+  }
   let ownLoad = isLinkEl ? readLinkLoad() : 0;
+  const ownGeneration = isStyleEl ? readStyleGeneration() : 0;
   // Every load of a link makes a new sheet, and the link has none before the first and while it is
-  // disabled. The page can hold the old one, which then is out of use.
+  // disabled. The page can hold the old one, which then is out of use. A detached `<style>` gets
+  // another generation too, and its old sheet is out of use the same way.
   function isReplaced(): boolean {
+    if (isStyleEl) return readStyleGeneration() !== ownGeneration;
     if (!isLinkEl) return false;
     const load = readLinkLoad();
     if (ownLoad === 0) ownLoad = load;
@@ -4522,11 +4528,9 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   }
   let hasLinkRules = false;
   // The page has no text of a linked sheet to write to, so the engine gets the one rule that
-  // changed. It asks for all rules on the first edit, because it keeps none until then.
-  function sendLinkedEdit(index: number, removed: number, rule: AnyCssRule | null) {
-    // The list belongs to a sheet that is out of use, or is empty as its text never arrived. Both
-    // would replace the rules that the link has now.
-    if (!hasLinkRules || isReplaced()) return;
+  // changed. It asks for all rules on the first edit, because it keeps none until then. A
+  // `<style>` sends its edits the same way and keeps its text as the author wrote it.
+  function sendRuleEdit(index: number, removed: number, rule: AnyCssRule | null): boolean {
     const text = rule ? ruleTextForMirror(rule, null) : undefined;
     let isSent = false;
     try {
@@ -4539,6 +4543,24 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       } catch {}
     }
     if (isSent) bumpMutationSeq("style");
+    return isSent;
+  }
+  function sendLinkedEdit(index: number, removed: number, rule: AnyCssRule | null) {
+    // The list belongs to a sheet that is out of use, or is empty as its text never arrived. Both
+    // would replace the rules that the link has now.
+    if (!hasLinkRules || isReplaced()) return;
+    sendRuleEdit(index, removed, rule);
+  }
+  // Whether the engine took the edit. A `<style>` without one falls back to writing its text.
+  function sendStyleEdit(index: number, removed: number, rule: AnyCssRule | null): boolean {
+    if (id < 0) return false;
+    if (isReplaced()) return true;
+    const wasDisabled = disabledToKeep();
+    if (!sendRuleEdit(index, removed, rule)) return false;
+    keepDisabled(wasDisabled);
+    // The engine counts its own edits of the sheet, not a change of the text node.
+    lastStyleEpoch = readStyleEpoch();
+    return true;
   }
   function linkedRuleChanged(changed: CSSRuleInterface) {
     let top = changed;
@@ -4548,9 +4570,11 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       parent = unbuiltRuleState(top).parentRule;
     }
     const index = rules.indexOf(top);
-    if (index >= 0) sendLinkedEdit(index, 1, top);
+    if (index < 0) return;
+    if (isLinkEl) sendLinkedEdit(index, 1, top);
+    else if (!sendStyleEdit(index, 1, top)) mirrorRules();
   }
-  const onRuleChange: RuleListener = isLinkEl ? linkedRuleChanged : mirrorRules;
+  const onRuleChange: RuleListener = isLinkEl || isStyleEl ? linkedRuleChanged : mirrorRules;
   function reparseFromText(text: string) {
     rules.length = 0;
     mirrorTextId = -1;
@@ -4637,6 +4661,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
         sendLinkedEdit(i, 0, rule);
         return i;
       }
+      if (isStyleEl && sendStyleEdit(i, 0, rule)) return i;
       if (
         isAppend &&
         isStyleEl &&
@@ -4669,7 +4694,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       }
       rules.splice(i, 1);
       if (isLinkEl) sendLinkedEdit(i, 1, null);
-      else mirrorRules();
+      else if (!isStyleEl || !sendStyleEdit(i, 1, null)) mirrorRules();
     },
     disabledChanged() {
       if (!isReplaced()) writeDisabled(styleSheetFields(sheet).disabled);
