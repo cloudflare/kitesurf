@@ -361,6 +361,7 @@ impl RuleMeta {
     const READS_ATTR: u8 = 1 << 2;
     const USES_SCOPE: u8 = 1 << 3;
     const MAY_CALL: u8 = 1 << 4;
+    const PARENT_DEPENDENT: u8 = 1 << 5;
 
     pub fn sheet_slot(&self) -> u16 {
         self.raw_decl_sheet
@@ -2743,11 +2744,9 @@ struct Builder<'a, 'c> {
     decl_tokens: Vec<Token>,
     namespaces: NamespaceMap,
     /// Direct-mapped cache of shared declaration blocks; dropped when the builder ends.
-    raw_decl_dedup: Vec<(u64, u32, u32)>,
-    /// Whether the block last passed to `push_raw_decl` calls attr().
-    raw_reads_attr: bool,
-    /// Whether the block last passed to `push_raw_decl` calls var(), env() or attr().
-    raw_may_call: bool,
+    raw_decl_dedup: Vec<(u64, u32, u32, u8)>,
+    /// `push_raw_decl` scan bits: 1 attr(), 2 var()/env()/attr(), 4 parent-dependent.
+    raw_flags: u8,
     sheet_slot: u16,
     ctx: Context<'c>,
 }
@@ -2788,8 +2787,7 @@ impl<'a, 'c> Builder<'a, 'c> {
             decl_tokens: Vec::new(),
             namespaces,
             raw_decl_dedup: Vec::new(),
-            raw_reads_attr: false,
-            raw_may_call: false,
+            raw_flags: 0,
             sheet_slot,
             ctx,
         }
@@ -2813,8 +2811,10 @@ impl<'a, 'c> Builder<'a, 'c> {
     }
 }
 
-/// Fixed slot count of `Builder::raw_decl_dedup`; 64 KB peak, allocated on first use.
+/// Fixed slot count of `Builder::raw_decl_dedup`; 96 KB peak, allocated on first use.
 const RAW_DECL_DEDUP_SLOTS: usize = 4096;
+
+type DeclScan = (bool, bool, bool);
 
 #[derive(Clone, Copy)]
 struct BucketLink {
@@ -3721,15 +3721,15 @@ impl Builder<'_, '_> {
         let mut hash = FNV_START;
         fold_bytes(&mut hash, decl_text.as_bytes());
         if self.raw_decl_dedup.is_empty() {
-            self.raw_decl_dedup.resize(RAW_DECL_DEDUP_SLOTS, (0, 0, 0));
+            self.raw_decl_dedup
+                .resize(RAW_DECL_DEDUP_SLOTS, (0, 0, 0, 0));
         }
         let slot = (hash as usize) & (RAW_DECL_DEDUP_SLOTS - 1);
-        if let Some(&(cached_hash, start, end)) = self.raw_decl_dedup.get(slot) {
+        if let Some(&(cached_hash, start, end, bits)) = self.raw_decl_dedup.get(slot) {
             let existing = self.index.lazy_decl_arena.get(start as usize..end as usize);
             if cached_hash == hash && existing == Some(decl_text) {
-                // First insert already scanned this text and recorded its attr() names.
-                self.raw_reads_attr = crate::values::attr::contains_call(decl_text);
-                self.raw_may_call = crate::values::var::contains_call(decl_text);
+                // First insert already scanned this text and recorded its flags.
+                self.raw_flags = bits;
                 return Some((0, start, end));
             }
         }
@@ -3738,12 +3738,13 @@ impl Builder<'_, '_> {
         let len = u32::try_from(decl_text.len()).ok()?;
         let end = start.checked_add(len)?;
         buf.push_str(decl_text);
-        if let Some(entry) = self.raw_decl_dedup.get_mut(slot) {
-            *entry = (hash, start, end);
-        }
         let funcs = scan_decl_funcs(decl_text);
-        self.raw_reads_attr = funcs.attr;
-        self.raw_may_call = funcs.subst;
+        let parent = self.block_is_parent_dependent(decl_text, funcs.subst);
+        let bits = u8::from(funcs.attr) | (u8::from(funcs.subst) << 1) | (u8::from(parent) << 2);
+        if let Some(entry) = self.raw_decl_dedup.get_mut(slot) {
+            *entry = (hash, start, end, bits);
+        }
+        self.raw_flags = bits;
         if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
             sheet.has_sibling_func |= funcs.sibling || funcs.random;
             if funcs.attr {
@@ -3751,6 +3752,30 @@ impl Builder<'_, '_> {
             }
         }
         Some((0, start, end))
+    }
+
+    fn block_is_parent_dependent(&mut self, text: &str, may_call: bool) -> bool {
+        let bytes = text.as_bytes();
+        let inherit = contains_substitution(text)
+            || bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"inherit"));
+        if !inherit {
+            return false;
+        }
+        let (mut names, mut arena, mut out) = (Vec::new(), String::new(), Vec::new());
+        let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
+        custom.may_call = may_call;
+        parse_decl_block(
+            text,
+            self.limits,
+            &mut self.decl_tokens,
+            &mut self.scratch_shorthand,
+            &mut out,
+            &mut custom,
+            Context::default(),
+        );
+        #[cfg(test)]
+        INHERIT_SCAN_DECLS.with(|count| count.set(count.get() + out.len()));
+        decls_parent_dependent(&out, &arena)
     }
 
     #[cold]
@@ -4062,7 +4087,7 @@ impl Builder<'_, '_> {
         let mut list = std::mem::take(&mut self.selector_scratch);
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
-        let (reads_attr, may_call) = self.note_decl_attrs(range, raw);
+        let (reads_attr, may_call, parent_dependent) = self.note_decl_attrs(range, raw);
         let sheet_slot = self.sheet_slot;
         for selector in list.drain(..) {
             #[cfg(test)]
@@ -4085,6 +4110,9 @@ impl Builder<'_, '_> {
             if may_call {
                 meta.mark_may_call();
             }
+            if parent_dependent {
+                meta.flags |= RuleMeta::PARENT_DEPENDENT;
+            }
             let masks = &mut self.index.ancestor_masks;
             let filter = RuleFilter::new(ancestor_mask, requires_state, &meta, masks);
             self.index.rule_filters.push(filter);
@@ -4095,31 +4123,33 @@ impl Builder<'_, '_> {
     }
 
     /// Records attr() names and call flags for a rule's declarations.
-    fn note_decl_attrs(&mut self, range: (u32, u32), raw: Option<(u16, u32, u32)>) -> (bool, bool) {
+    fn note_decl_attrs(&mut self, range: (u32, u32), raw: Option<(u16, u32, u32)>) -> DeclScan {
         if raw.is_some() {
-            return (self.raw_reads_attr, self.raw_may_call);
+            let flags = self.raw_flags;
+            return (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
         }
         let lo = range.0 as usize;
         let hi = lo.saturating_add(range.1 as usize);
         let mut calls = false;
         let mut may_call = false;
+        let mut parent_dependent = false;
         let mut names = Vec::new();
         for decl in self.index.decls.get(lo..hi).unwrap_or(&[]) {
+            let value = decl.value.get(&self.index.decl_arena).unwrap_or("");
+            parent_dependent |= decl_is_parent_dependent(decl.property, decl.compiled, value);
             if !matches!(decl.compiled, CompiledValue::Raw) {
                 continue;
             }
             may_call = true;
-            if let Some(value) = decl.value.get(&self.index.decl_arena) {
-                if crate::values::attr::contains_call(value) {
-                    calls = true;
-                    crate::values::attr::append_names(value, &mut names);
-                }
+            if crate::values::attr::contains_call(value) {
+                calls = true;
+                crate::values::attr::append_names(value, &mut names);
             }
         }
         if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
             sheet.decl_attr_names.extend(names);
         }
-        (calls, may_call)
+        (calls, may_call, parent_dependent)
     }
 
     fn bucket_indexed(&mut self, idx: u32, rules: &Chunked<IndexedRule>, metas: &[RuleMeta]) {
@@ -4667,9 +4697,6 @@ impl Builder<'_, '_> {
             layer_index,
             layer_roots,
             source_order,
-            limits,
-            mut decl_tokens,
-            mut scratch_shorthand,
             raw_decl_dedup,
             ..
         } = self;
@@ -4740,8 +4767,11 @@ impl Builder<'_, '_> {
         index.track_ancestor_filter = track_ancestor_filter;
         index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
-        index.has_non_inherited_inherit_keyword =
-            scan_non_inherited_inherit(index, limits, &mut decl_tokens, &mut scratch_shorthand);
+        let parent = RuleMeta::PARENT_DEPENDENT;
+        index.has_non_inherited_inherit_keyword = index
+            .rule_meta
+            .iter()
+            .any(|meta| meta.origin != Origin::UserAgent && meta.flags & parent != 0);
         for name in &mut index.decl_attr_names {
             name.make_ascii_lowercase();
         }
@@ -4756,72 +4786,6 @@ impl Builder<'_, '_> {
 #[cfg(test)]
 thread_local! {
     static INHERIT_SCAN_DECLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn scan_non_inherited_inherit(
-    index: &RuleIndex,
-    limits: &StyleLimits,
-    tokens: &mut Vec<Token>,
-    scratch: &mut Vec<ExpandedDecl>,
-) -> bool {
-    // The rules of one selector list are adjacent and share a declaration range, so
-    // comparing with the previous rule checks each block once.
-    let mut last_raw = None;
-    let mut last_eager = None;
-    for meta in &index.rule_meta {
-        if meta.origin == Origin::UserAgent {
-            continue;
-        }
-        if let Some((_, start, end)) = meta.raw_decl() {
-            if last_raw.replace((start, end)) == Some((start, end)) {
-                continue;
-            }
-            let Some(text) = index.lazy_decl_arena.get(start as usize..end as usize) else {
-                continue;
-            };
-            if !contains_substitution(text)
-                && !text
-                    .as_bytes()
-                    .windows(7)
-                    .any(|window| window.eq_ignore_ascii_case(b"inherit"))
-            {
-                continue;
-            }
-            let mut names = Vec::new();
-            let mut arena = String::new();
-            let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
-            custom.may_call = meta.may_call();
-            let mut out = Vec::new();
-            parse_decl_block(
-                text,
-                limits,
-                tokens,
-                scratch,
-                &mut out,
-                &mut custom,
-                Context::default(),
-            );
-            #[cfg(test)]
-            INHERIT_SCAN_DECLS.with(|count| count.set(count.get() + out.len()));
-            if decls_parent_dependent(&out, &arena) {
-                return true;
-            }
-            continue;
-        }
-        let range = (meta.decl_start, meta.decl_len);
-        if last_eager.replace(range) == Some(range) {
-            continue;
-        }
-        let start = meta.decl_start as usize;
-        let end = start.saturating_add(meta.decl_len as usize);
-        let Some(decls) = index.decls.get(start..end) else {
-            continue;
-        };
-        if decls_parent_dependent(decls, &index.decl_arena) {
-            return true;
-        }
-    }
-    false
 }
 
 fn decls_parent_dependent(decls: &[IndexedDecl], arena: &str) -> bool {
