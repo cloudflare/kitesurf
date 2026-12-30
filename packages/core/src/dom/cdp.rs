@@ -1253,7 +1253,9 @@ impl DomHandle {
         }
         let invisible = pool.paint(box_.paint).visibility != Visibility::Visible;
         drop(styles);
-        if crate::dom::content_skip::is_skipped_by_parent(doc, id) {
+        if crate::dom::content_skip::has_no_box(doc, id)
+            || crate::dom::content_skip::is_skipped_by_parent(doc, id)
+        {
             out.display_none.push(self.external_node_id(id));
             return false;
         }

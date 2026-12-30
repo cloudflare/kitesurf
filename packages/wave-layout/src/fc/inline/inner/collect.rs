@@ -997,6 +997,7 @@ fn collect_direct_dom(
                 let display = st.display;
                 if display == DisplayMode::None
                     || el.is_some_and(|el| crate::box_builder::is_unused_embed(doc, nid, el))
+                    || el.is_some_and(|el| crate::box_builder::hides_no_box(doc, el))
                 {
                     continue;
                 }

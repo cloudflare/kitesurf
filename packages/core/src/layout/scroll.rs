@@ -66,6 +66,12 @@ pub(crate) fn generates_box(doc: &Document, node: NodeId) -> bool {
         let Some(id) = cur else {
             return false;
         };
+        if doc
+            .element(id)
+            .is_some_and(|el| wave_layout::box_builder::hides_no_box(doc, el))
+        {
+            return false;
+        }
         if let Some(styles) = doc.primary_styles(id) {
             let display = *styles.get_display();
             let none = display.outside() == DisplayOutside::None

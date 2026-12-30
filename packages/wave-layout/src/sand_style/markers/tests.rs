@@ -436,3 +436,14 @@ fn stylo_counter_ops(
     }
     ops
 }
+
+#[test]
+fn scripted_noscript_is_skipped_by_the_inline_check() {
+    let (doc, styles, node) = both("", "<p><noscript id=x>t</noscript></p>");
+    let el = doc.element(node).expect("element");
+    let style = styles.style_for(node.index() as usize);
+    assert_eq!(
+        computed_inline_check(&doc, el, &styles.pool, style),
+        crate::box_builder::InlineCheck::Skip
+    );
+}

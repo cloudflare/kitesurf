@@ -330,6 +330,7 @@ fn replay_dom_nodes(
                 let style = doc.with_computed_style(nid, extract_box_style)?;
                 if style.display == DisplayMode::None
                     || crate::box_builder::is_unused_embed(doc, nid, el)
+                    || crate::box_builder::hides_no_box(doc, el)
                 {
                     continue;
                 }

@@ -1377,3 +1377,19 @@ fn an_unslotted_element_has_no_box() {
         "an element without a slot has no box"
     );
 }
+
+#[test]
+fn noscript_has_no_box_while_scripts_run() {
+    let html = "<!doctype html><body><p id=t>a <noscript id=n>hidden</noscript> b</p>";
+    let mut doc = parse_resolved(html);
+    let n = find_by_id(&doc, "n");
+    let tree = build_box_tree(&doc);
+    assert!(find_box(&tree, n).is_none(), "no box while scripts run");
+    assert!(!subtree_text(&tree, &doc, "t").contains("hidden"));
+
+    doc.set_scripting(false);
+    doc.resolve_styles();
+    let tree = build_box_tree(&doc);
+    assert!(find_box(&tree, n).is_some(), "box with scripting off");
+    assert!(subtree_text(&tree, &doc, "t").contains("hidden"));
+}

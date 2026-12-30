@@ -57,9 +57,7 @@ pub(crate) const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text,
 
 pub(crate) use children::{build_children, number_before_first, NewChildren};
 pub(crate) use ordinals::list_around;
-pub use style_sync::{
-    form_control_metadata_changed, sync_dirty_styles, sync_dirty_styles_with_fonts,
-};
+pub use style_sync::{form_control_metadata_changed, sync_dirty_styles, sync_dirty_styles_with_fonts};
 pub(crate) use style_sync::{apply_native_control_style, button_align_content, inline_text_style_id};
 use style_sync::{add_element_style, inline_content_style_of};
 pub(crate) use replaced_metadata::{is_checkable, populate_replaced_metadata};
@@ -636,7 +634,7 @@ impl Builder<'_> {
         let Some(display) = info.display else {
             return self.element_counter_ops_slow(node, el);
         };
-        if display == DisplayMode::None {
+        if display == DisplayMode::None || hides_no_box(self.doc, el) {
             return ElementCounterState::default();
         }
         let is_special = info.is_list_item
@@ -670,7 +668,7 @@ impl Builder<'_> {
             )
         };
         // An element without a box has no effect on counters.
-        if display == DisplayMode::None || is_contents {
+        if display == DisplayMode::None || is_contents || hides_no_box(doc, el) {
             return ElementCounterState {
                 is_contents,
                 ..ElementCounterState::default()
@@ -767,7 +765,10 @@ impl Builder<'_> {
         }
         let holds_boxes = rows.is_some() || is_base_select || alt == Some(AltBox::SizedIcon);
         let mut display = self.tree.style_by_id(style).display;
-        if display == DisplayMode::None || is_unused_embed(self.doc, node, el) {
+        if display == DisplayMode::None
+            || is_unused_embed(self.doc, node, el)
+            || hides_no_box(self.doc, el)
+        {
             return;
         }
         if &**self.doc.tag_name(el) == "wbr" && el.ns().is_html() {
@@ -1426,6 +1427,11 @@ pub(crate) fn listbox_rows(doc: &Document, node: NodeId, el: &ElementData) -> Op
         if multiple { 4 } else { 1 },
     );
     (multiple || size > 1).then_some(size)
+}
+
+/// A `<noscript>` with scripting on has no box, though its `display` computes as usual.
+pub fn hides_no_box(doc: &Document, el: &ElementData) -> bool {
+    el.ns().is_html() && *doc.tag_name(el) == local_name!("noscript") && doc.scripting()
 }
 
 /// An `<embed>` that names no content has no box, though its `display` computes as usual.

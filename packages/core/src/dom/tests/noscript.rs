@@ -228,3 +228,32 @@ fn unscripted_document_keeps_noscript_markup() {
         "the fallback covers the page"
     );
 }
+
+fn inner_text_of(dom: &DomHandle, selector: &str) -> Option<String> {
+    let id = element(dom, selector).expect(selector);
+    let doc = dom.doc.borrow();
+    let node = dom.resolve_node_id(id).expect("mapped node");
+    crate::dom::inner_text::inner_text(&doc.dom, node, Some(&doc.layout))
+}
+
+#[test]
+fn scripted_noscript_keeps_inline_display_without_a_box() {
+    let html = "<!doctype html><body><p id=t>a <noscript id=n>hidden</noscript> b</p>";
+    let dom = DomHandle::scripted(html, BASE);
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let n = element(&dom, "#n").expect("noscript");
+    assert_eq!(
+        dom.computed_style_value(n, "display").as_deref(),
+        Some("inline")
+    );
+    assert_eq!(dom.client_rects(n), Some(Vec::new()));
+    let bounding = {
+        let doc = dom.doc.borrow();
+        let node = dom.resolve_node_id(n).expect("mapped node");
+        crate::layout::geometry::bounding_rect_for_node(&doc, node).has_box
+    };
+    assert!(bounding.is_none(), "no bounding box");
+    assert_eq!(inner_text_of(&dom, "#t").as_deref(), Some("a b"));
+    assert_eq!(inner_text_of(&dom, "#n"), None, "falls back to textContent");
+}

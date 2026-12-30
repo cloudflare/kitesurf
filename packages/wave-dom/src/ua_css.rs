@@ -331,9 +331,9 @@ input[type="email" i][dir="auto" i] {
 }
 "#;
 
-/// Extra UA rule applied when scripting is enabled in the document.
+/// Extra UA rule applied when scripting is enabled in the document. A `<noscript>` computes its
+/// style like any element; the box builder gives it no box while scripts run.
 pub static SCRIPTING_UA_CSS: &str = r#"
-noscript { display: none !important; }
 "#;
 
 /// Extra UA rules applied in quirks mode.
