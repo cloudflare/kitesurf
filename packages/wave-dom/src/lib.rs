@@ -136,6 +136,7 @@ thread_local! {
 thread_local! {
     pub(crate) static LINK_READS: Cell<usize> = const { Cell::new(0) };
     pub(crate) static SHEET_PARSES: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static SAND_SHEET_PARSES: Cell<usize> = const { Cell::new(0) };
     pub(crate) static RULE_SPLITS: Cell<usize> = const { Cell::new(0) };
 }
 
