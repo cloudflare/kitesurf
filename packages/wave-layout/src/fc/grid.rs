@@ -1579,10 +1579,11 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 .then(a.cmp(&b))
         });
     }
-    let mut dry_laid: Vec<Option<Laid>> = (0..items.len()).map(|_| None).collect();
+    // Only items that get a trial keep a dry layout, so the list is sized by the trials.
+    let mut dry_laid: Vec<Option<Laid>> = Vec::with_capacity(trial_order.len());
     for (pos, &index) in trial_order.iter().enumerate() {
         if let Some(laid) = lay_out(ctx, &items[index], true) {
-            dry_laid[index] = Some(laid);
+            dry_laid.push(Some(laid));
             continue;
         }
         if let Some(trial) = items[index].tried.and_then(|tried| tried.trial) {
@@ -1624,6 +1625,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     }
     route_oof(ctx, &oof, &oof_grid);
     let descendant_mark = ctx.oof_candidates.len();
+    let mut dry_order: Vec<(usize, usize)> = trial_order
+        .iter()
+        .enumerate()
+        .take(dry_laid.len())
+        .map(|(pos, &index)| (index, pos))
+        .collect();
+    dry_order.sort_unstable_by_key(|&(index, _)| index);
     let mut laid = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         if let Some(trial) = item.tried.and_then(|tried| tried.trial) {
@@ -1632,7 +1640,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             let end = start + trial.left;
             ctx.oof_candidates
                 .extend_from_slice(waiting.get(start..end).unwrap_or(&[]));
-            laid.extend(dry_laid[index].take());
+            if let Ok(pos) = dry_order.binary_search_by_key(&index, |&(i, _)| i) {
+                let trial_pos = dry_order[pos].1;
+                laid.extend(dry_laid[trial_pos].take());
+            }
             continue;
         }
         laid.extend(lay_out(ctx, item, false));

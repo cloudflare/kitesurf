@@ -409,19 +409,23 @@ pub(super) fn place_empty_span_edge(
 const NO_VISUAL: u32 = u32::MAX;
 const SMALL_EDGE_REORDER: usize = 16;
 
-const NO_NODE: u32 = u32::MAX;
+const NO_NODE: u32 = NO_VISUAL;
 
-struct InlineOrder {
-    prev: Vec<u32>,
-    next: Vec<u32>,
-    label: Vec<u128>,
+struct InlineOrder<'a> {
+    prev: &'a mut [u32],
+    next: &'a mut [u32],
+    label: &'a mut [u32],
     head: u32,
 }
 
-impl InlineOrder {
-    fn new(order: &[usize]) -> Self {
+impl<'a> InlineOrder<'a> {
+    fn new(
+        order: &[usize],
+        prev: &'a mut [u32],
+        next: &'a mut [u32],
+        label: &'a mut [u32],
+    ) -> Self {
         let n = order.len();
-        let (mut prev, mut next) = (vec![NO_NODE; n], vec![NO_NODE; n]);
         for (i, &v) in order.iter().enumerate() {
             if i > 0 {
                 prev[v] = order[i - 1] as u32;
@@ -433,17 +437,19 @@ impl InlineOrder {
         let mut seq = Self {
             prev,
             next,
-            label: vec![0; n],
+            label,
             head: if n == 0 { NO_NODE } else { order[0] as u32 },
         };
         seq.relabel();
         seq
     }
     fn relabel(&mut self) {
-        let (step, mut cur, mut i) = (u128::MAX / (self.prev.len() as u128 + 1), self.head, 1u128);
+        let step = u32::try_from(u32::MAX as u64 / (self.label.len() as u64 + 1)).unwrap_or(1);
+        let mut cur = self.head;
+        let mut value = step;
         while cur != NO_NODE {
-            self.label[cur as usize] = step * i;
-            i += 1;
+            self.label[cur as usize] = value;
+            value = value.saturating_add(step);
             cur = self.next[cur as usize];
         }
     }
@@ -464,7 +470,7 @@ impl InlineOrder {
                 self.label[prev as usize]
             },
             if next == NO_NODE {
-                u128::MAX
+                u32::MAX
             } else {
                 self.label[next as usize]
             },
@@ -515,7 +521,7 @@ impl InlineOrder {
     }
 }
 
-fn pick_before(a: u32, b: u32, order: &InlineOrder) -> u32 {
+fn pick_before(a: u32, b: u32, order: &InlineOrder<'_>) -> u32 {
     if a == NO_VISUAL || b == NO_VISUAL {
         return if a == NO_VISUAL { b } else { a };
     }
@@ -526,7 +532,7 @@ fn pick_before(a: u32, b: u32, order: &InlineOrder) -> u32 {
     }
 }
 
-fn pick_after(a: u32, b: u32, order: &InlineOrder) -> u32 {
+fn pick_after(a: u32, b: u32, order: &InlineOrder<'_>) -> u32 {
     if a == NO_VISUAL || b == NO_VISUAL {
         return if a == NO_VISUAL { b } else { a };
     }
@@ -541,7 +547,7 @@ fn inner_visual_bounds(
     min_tree: &[u32],
     max_tree: &[u32],
     base: usize,
-    order: &InlineOrder,
+    order: &InlineOrder<'_>,
     ql: usize,
     qr: usize,
 ) -> (u32, u32) {
@@ -568,7 +574,7 @@ fn update_span_tree(
     min_tree: &mut [u32],
     max_tree: &mut [u32],
     base: usize,
-    order: &InlineOrder,
+    order: &InlineOrder<'_>,
     offset: usize,
     v: u32,
 ) {
@@ -583,7 +589,7 @@ fn update_span_tree(
     }
 }
 
-fn reorder_small(
+pub(super) fn reorder_small(
     items: &[Item],
     pool: &[Part],
     visuals: &[VisualItem],
@@ -620,7 +626,7 @@ fn reorder_small(
 
 #[cold]
 #[inline(never)]
-fn reorder_large(
+pub(super) fn reorder_large(
     items: &[Item],
     pool: &[Part],
     visuals: &[VisualItem],
@@ -637,10 +643,15 @@ fn reorder_large(
     while base < n_items {
         base <<= 1;
     }
-    let mut min_tree = vec![NO_VISUAL; base * 2];
-    let mut max_tree = vec![NO_VISUAL; base * 2];
-    let mut edge_visual = vec![NO_VISUAL; n_items];
-    let mut seq = InlineOrder::new(order);
+    let n_visuals = order.len();
+    let total = base * 4 + n_items + n_visuals * 3;
+    let mut arena = vec![NO_VISUAL; total];
+    let (min_tree, rest) = arena.split_at_mut(base * 2);
+    let (max_tree, rest) = rest.split_at_mut(base * 2);
+    let (edge_visual, rest) = rest.split_at_mut(n_items);
+    let (prev, rest) = rest.split_at_mut(n_visuals);
+    let (next, label) = rest.split_at_mut(n_visuals);
+    let mut seq = InlineOrder::new(order, prev, next, label);
     for &visual_idx in order.iter() {
         let visual = visuals[visual_idx].item;
         if let Visual::Edge(item_idx) = visual {
@@ -668,7 +679,7 @@ fn reorder_large(
         let v = visual_idx as u32;
         let (ql, qr) = ((lo + 1).max(start), hi.min(end));
         let inner = if ql < qr {
-            inner_visual_bounds(&min_tree, &max_tree, base, &seq, ql - start, qr - start)
+            inner_visual_bounds(min_tree, max_tree, base, &seq, ql - start, qr - start)
         } else {
             (NO_VISUAL, NO_VISUAL)
         };
@@ -696,7 +707,7 @@ fn reorder_large(
         };
         if moved {
             if let Some(off) = item_idx.checked_sub(start).filter(|&off| off < n_items) {
-                update_span_tree(&mut min_tree, &mut max_tree, base, &seq, off, v);
+                update_span_tree(min_tree, max_tree, base, &seq, off, v);
             }
         }
     }
