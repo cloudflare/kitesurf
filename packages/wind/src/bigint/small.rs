@@ -6,17 +6,17 @@
 //! Avoids temporary Vec allocations and shrink reallocations on hot VM paths.
 
 use core::cmp::Ordering;
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 use alloc::boxed::Box;
 
 use super::arith::mul_wide;
 #[cfg(any(not(target_arch = "x86_64"), test))]
 use super::arith::{mul_wide_split, sqr_wide};
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 use super::inline_u64;
 use super::{BigInt, BigUint, Limbs, Sign};
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
     match &mag.limbs {
@@ -31,7 +31,7 @@ fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
     match &mag.limbs {
@@ -42,7 +42,7 @@ fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
     match &mag.limbs {
@@ -59,7 +59,7 @@ fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
     match &mag.limbs {
@@ -68,7 +68,7 @@ fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 fn finish_bigint(sign: Sign, buf: &[u64], mut len: usize) -> BigInt {
     while len > 0 && buf[len - 1] == 0 {
@@ -91,7 +91,7 @@ fn finish_bigint(sign: Sign, buf: &[u64], mut len: usize) -> BigInt {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 fn finish_bigint(sign: Sign, buf: &[u64], mut len: usize) -> BigInt {
     while len > 0 && buf[len - 1] == 0 {
@@ -199,7 +199,7 @@ fn cmp_6(a: &[u64; 6], b: &[u64; 6]) -> Ordering {
     (a[5], a[4], a[3], a[2], a[1], a[0]).cmp(&(b[5], b[4], b[3], b[2], b[1], b[0]))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -> Option<BigInt> {
     if a_sign == Sign::Zero {
         return Some(BigInt {
@@ -263,7 +263,7 @@ fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -> Option<BigInt> {
     if a_sign == Sign::Zero {
         return Some(BigInt {
@@ -614,7 +614,7 @@ pub(super) fn mul_small_by_u64(sign: Sign, limbs: &[u64], scalar: u64) -> BigInt
     finish_bigint(sign, &buf, limbs.len() + usize::from(carry != 0))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
     match (&a.limbs, &b.limbs) {
         (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
@@ -638,7 +638,7 @@ fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
     let a = a.as_limbs();
     let b = b.as_limbs();
@@ -656,12 +656,12 @@ fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
 }
 
 impl BigInt {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     #[inline(always)]
     pub(crate) fn is_one(&self) -> bool {
         self.sign == Sign::Plus && self.mag.limbs == Limbs::Inline(1, 0)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     #[inline(always)]
     pub(crate) fn is_one(&self) -> bool {
         match &self.mag.limbs {
@@ -687,7 +687,7 @@ impl BigInt {
         combine_small(self.sign, &self.mag, b_sign, &b_mag)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub(crate) fn try_mul_small(&self, rhs: &BigInt) -> Option<BigInt> {
         if self.is_zero() || rhs.is_zero() {
             return Some(BigInt::ZERO);
@@ -751,7 +751,7 @@ impl BigInt {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub(crate) fn try_mul_small(&self, rhs: &BigInt) -> Option<BigInt> {
         if self.is_zero() || rhs.is_zero() {
             return Some(BigInt::ZERO);
@@ -829,7 +829,7 @@ impl BigInt {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub(crate) fn eq_fast(&self, other: &BigInt) -> bool {
         if self.sign != other.sign {
             return false;
@@ -840,7 +840,7 @@ impl BigInt {
             _ => false,
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub(crate) fn eq_fast(&self, other: &BigInt) -> bool {
         if self.sign != other.sign {
             return false;

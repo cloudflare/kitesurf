@@ -25,22 +25,22 @@ pub use arith::U32Digits;
 use arith::{
     add_limbs, any_low_bits, mul_by_u64, mul_limbs, shl_limbs, shr_limbs, sqr_limbs, sub_limbs,
 };
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 use arith::{mul_small_heap, sqr_small_heap};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 use arith::{add_limbs_small, mul_by_u64_small, mul_small_limbs, sqr_small_limbs, sub_limbs_small};
 #[cfg(test)]
 use arith::mul_schoolbook;
 pub const MAX_BIGINT_BITS: u64 = (1u64 << 30) - 64;
-// Native stores up to 6 limbs inline (64-byte Option<BigInt>) to avoid malloc per op.
-// Wasm keeps 1-limb 16-byte slots because larger by-value copies hurt time and linear RAM.
-#[cfg(not(target_arch = "wasm32"))]
+// 64-bit targets store up to 6 limbs inline (64-byte Option<BigInt>) to avoid malloc per op.
+// 32-bit targets keep 1-limb 16-byte slots because larger copies hurt Wasm time and RAM.
+#[cfg(target_pointer_width = "64")]
 pub(crate) const INLINE_LIMBS: usize = 6;
-#[cfg(all(target_arch = "wasm32", test))]
+#[cfg(all(not(target_pointer_width = "64"), test))]
 pub(crate) const INLINE_LIMBS: usize = 1;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 const BITWISE_STACK_LIMBS: usize = INLINE_LIMBS + 1;
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 const BITWISE_STACK_LIMBS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,19 +73,19 @@ pub enum Sign {
     Zero,
     Plus,
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 const fn inline_u64(lo: u32, hi: u32) -> u64 {
     (lo as u64) | ((hi as u64) << 32)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Limbs {
     Inline(u32, u32),
     Heap(Box<[u64]>),
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 impl Limbs {
     fn from_vec(mut digits: Vec<u64>) -> Self {
         while digits.last() == Some(&0) {
@@ -101,13 +101,13 @@ impl Limbs {
 
 // Unused trailing limbs stay zero so derived Eq/Hash and fixed-width readers stay exact.
 // Heap always holds > INLINE_LIMBS limbs, keeping every magnitude representation unique.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Limbs {
     Inline { limbs: [u64; INLINE_LIMBS], len: u8 },
     Heap(Box<[u64]>),
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 impl Limbs {
     #[inline(always)]
     const fn from_u64(value: u64) -> Self {
@@ -171,19 +171,19 @@ pub struct BigUint {
 }
 
 impl BigUint {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub const ZERO: BigUint = BigUint {
         limbs: Limbs::Inline(0, 0),
     };
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub const ONE: BigUint = BigUint {
         limbs: Limbs::Inline(1, 0),
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub const ZERO: BigUint = BigUint {
         limbs: Limbs::from_u64(0),
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub const ONE: BigUint = BigUint {
         limbs: Limbs::from_u64(1),
     };
@@ -200,7 +200,7 @@ impl BigUint {
             limbs: Limbs::from_vec(digits),
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     fn from_u64_pair(lo: u64, hi: u64) -> BigUint {
         if hi == 0 {
             BigUint::from(lo)
@@ -210,19 +210,19 @@ impl BigUint {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     fn from_u64_pair(lo: u64, hi: u64) -> BigUint {
         BigUint {
             limbs: Limbs::from_u64_pair(lo, hi),
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     fn from_heap_limbs(limbs: Box<[u64]>) -> BigUint {
         BigUint {
             limbs: Limbs::Heap(limbs),
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub(crate) fn try_from_u64_slice(limbs: &[u64]) -> Result<BigUint, BigIntOverflow> {
         match arith::trim_slice(limbs) {
             [] => Ok(BigUint::ZERO),
@@ -232,7 +232,7 @@ impl BigUint {
             }),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub(crate) fn try_from_u64_slice(limbs: &[u64]) -> Result<BigUint, BigIntOverflow> {
         Ok(BigUint {
             limbs: Limbs::from_trimmed_slice(arith::trim_slice(limbs)),
@@ -241,7 +241,7 @@ impl BigUint {
     pub(crate) fn from_u64_slice(limbs: &[u64]) -> BigUint {
         BigUint::try_from_u64_slice(limbs).expect("BigInt overflow")
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     #[inline(always)]
     pub(crate) fn as_limbs(&self) -> &[u64] {
         match &self.limbs {
@@ -249,9 +249,9 @@ impl BigUint {
             Limbs::Heap(data) => data,
         }
     }
-    // Returns the limb slice for magnitudes >= 2^64 without assuming heap backing on native.
-    // On Wasm only Limbs::Heap has >= 2 limbs, keeping the compiled Wasm path unchanged.
-    #[cfg(target_arch = "wasm32")]
+    // Returns the limb slice for magnitudes >= 2^64 without assuming heap backing on 64-bit.
+    // On 32-bit only Limbs::Heap has >= 2 limbs, keeping the compiled Wasm path unchanged.
+    #[cfg(not(target_pointer_width = "64"))]
     #[inline(always)]
     pub(crate) fn multi_limbs(&self) -> Option<&[u64]> {
         match &self.limbs {
@@ -259,7 +259,7 @@ impl BigUint {
             Limbs::Heap(data) => Some(data),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     #[inline(always)]
     pub(crate) fn multi_limbs(&self) -> Option<&[u64]> {
         match &self.limbs {
@@ -271,7 +271,7 @@ impl BigUint {
         }
     }
     #[cfg(test)]
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub(crate) fn heap_limbs(&self) -> Option<&[u64]> {
         match &self.limbs {
             Limbs::Inline(..) => None,
@@ -279,28 +279,28 @@ impl BigUint {
         }
     }
     #[cfg(test)]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub(crate) fn heap_limbs(&self) -> Option<&[u64]> {
         match &self.limbs {
             Limbs::Inline { .. } => None,
             Limbs::Heap(data) => Some(data),
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub(crate) fn low_u64(&self) -> u64 {
         match &self.limbs {
             Limbs::Inline(lo, hi) => inline_u64(*lo, *hi),
             Limbs::Heap(data) => data[0],
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub(crate) fn low_u64(&self) -> u64 {
         match &self.limbs {
             Limbs::Inline { limbs, .. } => limbs[0],
             Limbs::Heap(data) => data[0],
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     fn limb_at(&self, index: usize) -> u64 {
         match &self.limbs {
             Limbs::Inline(0, 0) => 0,
@@ -314,11 +314,11 @@ impl BigUint {
             Limbs::Heap(data) => data.get(index).copied().unwrap_or(0),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     fn limb_at(&self, index: usize) -> u64 {
         self.as_limbs().get(index).copied().unwrap_or(0)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     #[inline(always)]
     pub(crate) fn with_u64_limbs<R>(&self, f: impl FnOnce(&[u64]) -> R) -> R {
         match &self.limbs {
@@ -330,12 +330,12 @@ impl BigUint {
             Limbs::Heap(data) => f(data),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     #[inline(always)]
     pub(crate) fn with_u64_limbs<R>(&self, f: impl FnOnce(&[u64]) -> R) -> R {
         f(self.as_limbs())
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub(super) fn limb_len(&self) -> usize {
         match &self.limbs {
             Limbs::Inline(0, 0) => 0,
@@ -343,18 +343,18 @@ impl BigUint {
             Limbs::Heap(data) => data.len(),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub(super) fn limb_len(&self) -> usize {
         match &self.limbs {
             Limbs::Inline { len, .. } => usize::from(*len),
             Limbs::Heap(data) => data.len(),
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn is_zero(&self) -> bool {
         matches!(self.limbs, Limbs::Inline(0, 0))
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn is_zero(&self) -> bool {
         matches!(self.limbs, Limbs::Inline { len: 0, .. })
     }
@@ -364,14 +364,14 @@ impl BigUint {
             Some(&top) => (digits.len() as u64 - 1) * 64 + u64::from(64 - top.leading_zeros()),
         })
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn limb_bytes(&self) -> usize {
         match &self.limbs {
             Limbs::Inline(..) => 0,
             Limbs::Heap(data) => data.len() * core::mem::size_of::<u64>(),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn limb_bytes(&self) -> usize {
         match &self.limbs {
             Limbs::Inline { .. } => 0,
@@ -405,28 +405,28 @@ impl BigUint {
         }
         (self.limb_at(index) >> offset) & 1 != 0
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn iter_u32_digits(&self) -> U32Digits<'_> {
         match &self.limbs {
             Limbs::Inline(lo, hi) => U32Digits::from_inline(*lo, *hi),
             Limbs::Heap(data) => U32Digits::from_heap(data),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn iter_u32_digits(&self) -> U32Digits<'_> {
         U32Digits::from_limbs(self.as_limbs())
     }
     pub fn to_u64_digits(&self) -> Vec<u64> {
         self.with_u64_limbs(<[u64]>::to_vec)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn to_u64(&self) -> Option<u64> {
         match &self.limbs {
             Limbs::Inline(lo, hi) => Some(inline_u64(*lo, *hi)),
             Limbs::Heap(_) => None,
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn to_u64(&self) -> Option<u64> {
         match &self.limbs {
             Limbs::Inline { limbs, len } if *len <= 1 => Some(limbs[0]),
@@ -445,7 +445,7 @@ impl BigUint {
     pub fn pow(&self, exponent: u32) -> BigUint {
         self.checked_pow(exponent).expect("BigInt overflow")
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn checked_sqr(&self) -> Result<BigUint, BigIntOverflow> {
         match &self.limbs {
             Limbs::Inline(lo, hi) => {
@@ -469,7 +469,7 @@ impl BigUint {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn checked_sqr(&self) -> Result<BigUint, BigIntOverflow> {
         let a = self.as_limbs();
         match a {
@@ -521,7 +521,7 @@ impl BigUint {
         }
         Ok(result)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn checked_add(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
         let limbs = match (&self.limbs, &rhs.limbs) {
             (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
@@ -537,7 +537,7 @@ impl BigUint {
         check_bits(out.bits())?;
         Ok(out)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn checked_add(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
         let a = self.as_limbs();
         let b = rhs.as_limbs();
@@ -556,7 +556,7 @@ impl BigUint {
         check_bits(out.bits())?;
         Ok(out)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn checked_sub(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
         let limbs = match (&self.limbs, &rhs.limbs) {
             (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
@@ -573,7 +573,7 @@ impl BigUint {
         };
         Ok(BigUint::from_u64_vec(limbs))
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn checked_sub(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
         let a = self.as_limbs();
         let b = rhs.as_limbs();
@@ -593,7 +593,7 @@ impl BigUint {
         let limbs = sub_limbs(a, b)?;
         Ok(BigUint::from_u64_vec(limbs))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     fn checked_mul_scalar(limbs: &[u64], scalar: u64) -> Result<BigUint, BigIntOverflow> {
         let fits_by_limbs = (limbs.len() as u64 + 1).saturating_mul(64) <= MAX_BIGINT_BITS;
         if !fits_by_limbs {
@@ -608,7 +608,7 @@ impl BigUint {
         }
         Ok(out)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     fn checked_mul_scalar(limbs: &[u64], scalar: u64) -> Result<BigUint, BigIntOverflow> {
         if limbs.len() <= INLINE_LIMBS {
             return Ok(BigUint {
@@ -628,7 +628,7 @@ impl BigUint {
         }
         Ok(out)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn checked_mul(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
         match (&self.limbs, &rhs.limbs) {
             (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
@@ -663,7 +663,7 @@ impl BigUint {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn checked_mul(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
         let a = self.as_limbs();
         let b = rhs.as_limbs();
@@ -698,7 +698,7 @@ impl BigUint {
         }
         Ok(out)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn checked_shl(&self, shift: u64) -> Result<BigUint, BigIntOverflow> {
         if shift == 0 || self.is_zero() {
             return Ok(self.clone());
@@ -714,7 +714,7 @@ impl BigUint {
         let limbs = self.with_u64_limbs(|limbs| shl_limbs(limbs, shift))?;
         Ok(BigUint::from_u64_vec(limbs))
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn checked_shl(&self, shift: u64) -> Result<BigUint, BigIntOverflow> {
         if shift == 0 || self.is_zero() {
             return Ok(self.clone());
@@ -749,7 +749,7 @@ impl BigUint {
         let limbs = shl_limbs(limbs, shift)?;
         Ok(BigUint::from_u64_vec(limbs))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn checked_shr(&self, shift: u64) -> Result<BigUint, BigIntOverflow> {
         if shift == 0 {
             return Ok(self.clone());
@@ -762,7 +762,7 @@ impl BigUint {
         let limbs = self.with_u64_limbs(|limbs| shr_limbs(limbs, shift));
         Ok(BigUint::from_u64_vec(limbs))
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_pointer_width = "64")]
     pub fn checked_shr(&self, shift: u64) -> Result<BigUint, BigIntOverflow> {
         if shift == 0 {
             return Ok(self.clone());
@@ -809,7 +809,7 @@ impl Default for BigUint {
         BigUint::ZERO
     }
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 impl Ord for BigUint {
     fn cmp(&self, other: &Self) -> Ordering {
         match (&self.limbs, &other.limbs) {
@@ -825,7 +825,7 @@ impl Ord for BigUint {
         }
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 impl Ord for BigUint {
     fn cmp(&self, other: &Self) -> Ordering {
         let a = self.as_limbs();
@@ -845,7 +845,7 @@ impl fmt::Display for BigUint {
         f.write_str(&self.to_str_radix(10))
     }
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 impl From<u64> for BigUint {
     fn from(value: u64) -> BigUint {
         BigUint {
@@ -853,7 +853,7 @@ impl From<u64> for BigUint {
         }
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 impl From<u64> for BigUint {
     fn from(value: u64) -> BigUint {
         BigUint {
@@ -898,9 +898,9 @@ pub struct BigInt {
     sign: Sign,
     mag: BigUint,
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 const _: () = crate::platform::assert_size_32::<Option<BigInt>>(16);
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Option<BigInt>>() == 64);
 
 impl BigInt {
@@ -1222,7 +1222,7 @@ macro_rules! bigint_from_unsigned {
 bigint_from_signed!(i8, i16, i32, i64, isize, i128);
 bigint_from_unsigned!(u8, u16, u32, u64, usize, u128);
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 impl Add<&BigUint> for &BigUint {
     type Output = BigUint;
     fn add(self, rhs: &BigUint) -> BigUint {
@@ -1243,14 +1243,14 @@ impl Add<&BigUint> for &BigUint {
         BigUint::from_u64_vec(limbs)
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 impl Add<&BigUint> for &BigUint {
     type Output = BigUint;
     fn add(self, rhs: &BigUint) -> BigUint {
         self.checked_add(rhs).expect("BigInt overflow")
     }
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 impl Sub<&BigUint> for &BigUint {
     type Output = BigUint;
     fn sub(self, rhs: &BigUint) -> BigUint {
@@ -1271,14 +1271,14 @@ impl Sub<&BigUint> for &BigUint {
         BigUint::from_u64_vec(limbs)
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 impl Sub<&BigUint> for &BigUint {
     type Output = BigUint;
     fn sub(self, rhs: &BigUint) -> BigUint {
         self.checked_sub(rhs).expect("BigInt overflow")
     }
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 impl Mul<&BigUint> for &BigUint {
     type Output = BigUint;
     fn mul(self, rhs: &BigUint) -> BigUint {
@@ -1312,7 +1312,7 @@ impl Mul<&BigUint> for &BigUint {
         }
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 impl Mul<&BigUint> for &BigUint {
     type Output = BigUint;
     fn mul(self, rhs: &BigUint) -> BigUint {
@@ -1463,14 +1463,14 @@ impl Neg for &BigInt {
         }
     }
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 impl Neg for BigInt {
     type Output = BigInt;
     fn neg(self) -> BigInt {
         -&self
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 impl Neg for BigInt {
     type Output = BigInt;
     fn neg(mut self) -> BigInt {
