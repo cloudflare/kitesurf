@@ -83,8 +83,7 @@ pub(crate) fn phase_at(now: f64, start_time: f64, duration: f64) -> TransitionPh
     }
 }
 
-/// Twin of `style::transitions::occurrence_ordinals`; duplicate names count
-/// from the end, because CSS matches duplicates right to left.
+/// Duplicate names count from the end, because CSS matches duplicates right to left.
 pub(crate) fn occurrence_ordinals<'a>(animations: impl IntoIterator<Item = &'a str>) -> Vec<usize> {
     let animations: Vec<&str> = animations.into_iter().collect();
     let mut seen: HashMap<&str, usize> = HashMap::new();

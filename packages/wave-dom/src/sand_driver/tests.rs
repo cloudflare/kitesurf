@@ -381,6 +381,45 @@ fn transitions_update_on_restyle() {
     );
 }
 
+fn sampled_opacity(animations: &AnimationSet, key: SandNodeId, now_ms: f64) -> Option<String> {
+    let samples = animations.sample(now_ms, |_, _| Some("1"));
+    let sample = samples.iter().find(|sample| sample.key.0 == key)?;
+    sample
+        .animations
+        .iter()
+        .chain(sample.transitions.iter())
+        .find(|(property, _)| *property == PropertyId::Opacity)
+        .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn transitions_and_keyframes_follow_page_time_in_seconds() {
+    let html = "<style>#t{opacity:0;transition:opacity 1s linear} #t.on{opacity:1}\
+        @keyframes k{from{opacity:0}to{opacity:1}} #a.on{animation:k 1s linear}</style>\
+        <div id=t></div><div id=a></div>";
+    let mut doc = Document::from_html(html);
+    doc.resolve_styles_at(0.0);
+    let t = by_id(&doc, "t");
+    let a = by_id(&doc, "a");
+    set_class(&mut doc, t, "on");
+    set_class(&mut doc, a, "on");
+    doc.resolve_styles_at(0.5);
+    doc.resolve_styles_at(1.0);
+    let animations = doc.sand_animations();
+    let at = SandNodeId(t.index());
+    assert_eq!(
+        sampled_opacity(&animations, at, 1000.0),
+        Some("0.5".to_owned()),
+        "transition starts at 0.5 s and is half done at 1 s"
+    );
+    let at = SandNodeId(a.index());
+    assert_eq!(
+        sampled_opacity(&animations, at, 1000.0),
+        Some("0.5".to_owned()),
+        "keyframes start at 0.5 s and are half done at 1 s"
+    );
+}
+
 #[test]
 fn container_restyle_only_marks_changed_containers() {
     let html = "<style>#a,#b{container-type:inline-size;width:100px}\

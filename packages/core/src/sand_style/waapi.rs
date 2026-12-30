@@ -18,6 +18,11 @@ use serde::Deserialize;
 
 pub(crate) use super::animations::{computed_timing, parse_easing, parse_timing, Playback};
 
+/// The animation key of a non-pseudo element node.
+pub(crate) fn set_key(node: NodeId) -> ElementKey {
+    (node, None)
+}
+
 #[derive(Deserialize)]
 struct KeyframeIn {
     offset: Option<f64>,
@@ -124,6 +129,7 @@ thread_local! {
 
 struct Effect {
     target: Option<NodeId>,
+    raw: u32,
     keyframes: Option<Arc<[KeyframeStop]>>,
     timing: Timing,
     playback: Playback,
@@ -140,13 +146,23 @@ pub(crate) struct Waapi {
     detached: Vec<(u32, NodeId, bool)>,
 }
 
-/// What one sample asks the caller to restyle, what of that needs layout, and
-/// whether any effect still advances with the clock.
+/// One script animation's sampled progress, for the Stylo feed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScriptSample {
+    pub node: NodeId,
+    pub id: u32,
+    pub progress: Option<f64>,
+}
+
+/// What one sample asks the caller to restyle, what of that needs layout,
+/// whether any effect still advances, and the script entries to feed.
 #[derive(Default, Debug, PartialEq)]
 pub(crate) struct SampleReport {
     pub restyle: Vec<NodeId>,
     pub layout: Vec<NodeId>,
     pub running: bool,
+    pub scripts: Vec<ScriptSample>,
+    pub removed: Vec<(NodeId, u32)>,
 }
 
 fn push_unique(list: &mut Vec<NodeId>, node: NodeId) {
@@ -176,6 +192,17 @@ impl Waapi {
         keyframes_json: &str,
         timing: Timing,
     ) -> Result<(), String> {
+        self.set_effect_raw(id, target.map(|node| (node, 0)), keyframes_json, timing)
+    }
+
+    /// Like `set_effect`, keeping the Wave node's raw id so a reused slot cannot alias it.
+    pub(crate) fn set_effect_raw(
+        &mut self,
+        id: u32,
+        target: Option<(NodeId, u32)>,
+        keyframes_json: &str,
+        timing: Timing,
+    ) -> Result<(), String> {
         let keyframes = target
             .map(|_| parse_keyframes(keyframes_json).map(Arc::from))
             .transpose()?;
@@ -186,12 +213,17 @@ impl Waapi {
             Err(_) => Playback::default(),
         };
         let at = position.unwrap_or_else(|index| index);
+        let (target, raw) = match target {
+            Some((node, raw)) => (Some(node), raw),
+            None => (None, 0),
+        };
         self.effects.insert(
             at,
             (
                 id,
                 Effect {
                     target,
+                    raw,
                     keyframes,
                     timing,
                     playback,
@@ -223,6 +255,12 @@ impl Waapi {
         self.effects.is_empty() && self.detached.is_empty()
     }
 
+    /// The parsed keyframes of effect `id`, when it has a target.
+    pub(crate) fn keyframes(&self, id: u32) -> Option<Arc<[KeyframeStop]>> {
+        let index = self.position(id).ok()?;
+        self.effects[index].1.keyframes.clone()
+    }
+
     /// Twin of `style::waapi::Waapi::sample`: push effects into `set`, restyling
     /// targets whose output changed and laying out only layout-changing properties.
     pub(crate) fn sample(
@@ -231,9 +269,20 @@ impl Waapi {
         now_ms: f64,
         in_document: impl Fn(NodeId) -> bool,
     ) -> SampleReport {
+        self.sample_live(set, now_ms, |node, _| in_document(node))
+    }
+
+    /// Like `sample`, also rejecting a target whose Wave raw id no longer matches.
+    pub(crate) fn sample_live(
+        &mut self,
+        set: &mut AnimationSet,
+        now_ms: f64,
+        is_live: impl Fn(NodeId, u32) -> bool,
+    ) -> SampleReport {
         let mut report = SampleReport::default();
         for (id, node, layout) in self.detached.drain(..) {
-            set.remove_script((node, None), id);
+            set.remove_script(set_key(node), id);
+            report.removed.push((node, id));
             push_unique(&mut report.restyle, node);
             if layout {
                 push_unique(&mut report.layout, node);
@@ -243,15 +292,21 @@ impl Waapi {
             let (Some(target), Some(keyframes)) = (effect.target, effect.keyframes.clone()) else {
                 continue;
             };
-            let key: ElementKey = (target, None);
-            if !in_document(target) {
+            let key = set_key(target);
+            if !is_live(target, effect.raw) {
                 if effect.attached.take().is_some() {
                     set.remove_script(key, *id);
+                    report.removed.push((target, *id));
                 }
                 continue;
             }
             let local = effect.playback.local_time(now_ms);
             let timing = computed_timing(&effect.timing, local, effect.playback.rate);
+            report.scripts.push(ScriptSample {
+                node: target,
+                id: *id,
+                progress: timing.progress,
+            });
             let attached = effect
                 .attached
                 .as_ref()

@@ -2,246 +2,110 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Web Animations timing and Stylo keyframe integration.
+//! The one feed of sampled script animation values to Stylo while layout and paint
+//! still read Stylo's computed styles.
 
-use cssparser::{Parser, SourceLocation};
+use cssparser::SourceLocation;
+use sand::cssom::animation::KeyframeStop;
+use sand::dom::NodeId as SandNodeId;
 use servo_arc::Arc;
 use style::animation::{AnimationSetKey, ScriptAnimation};
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::parser::Parse;
 use style::properties::declaration_block::Importance;
 use style::properties::{PropertyDeclarationBlock, PropertyId};
 use style::stylesheets::keyframes_rule::{
     Keyframe, KeyframePercentage, KeyframeSelectors, KeyframesAnimation,
 };
 use style::stylesheets::{CssRuleType, UrlExtraData};
-use style::values::computed::TimingFunction as ComputedTimingFunction;
-use style::values::generics::easing::BeforeFlag;
-use style::values::specified::TimingFunction;
 use wave_dom::{Document, NodeId};
 
-use crate::style::cssom::{context_with_rule, parse_declaration};
+use crate::sand_style::waapi::{SampleReport, Waapi};
+use crate::style::cssom::parse_declaration;
 
-/// Blink's kBezierEpsilon. Solving tighter or looser than Blink shifts the digits pages
-/// read back, and pages expect Blink's exact output.
-const EASING_EPSILON: f64 = 1e-7;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Direction {
-    Normal,
-    Reverse,
-    Alternate,
-    AlternateReverse,
+/// Map a Sand node index to the live Wave node id.
+pub(crate) fn wave_node(doc: &Document, node: SandNodeId) -> Option<NodeId> {
+    let generation = doc.node_slot_generation(node.0)?;
+    NodeId::from_parts(node.0, generation)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Fill {
-    None,
-    Forwards,
-    Backwards,
-    Both,
+fn stylo_set_key(node: NodeId) -> AnimationSetKey {
+    AnimationSetKey::new_for_non_pseudo(OpaqueNode(node.raw() as usize))
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct Timing {
-    pub delay: f64,
-    pub end_delay: f64,
-    pub duration: f64,
-    pub iterations: f64,
-    pub iteration_start: f64,
-    pub direction: Direction,
-    pub fill: Fill,
-    pub easing: ComputedTimingFunction,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Phase {
-    Before,
-    Active,
-    After,
-    Idle,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ComputedTiming {
-    pub phase: Phase,
-    pub active_duration: f64,
-    pub end_time: f64,
-    pub progress: Option<f64>,
-    pub current_iteration: Option<f64>,
-}
-
-pub(crate) fn parse_easing(text: &str) -> Result<ComputedTimingFunction, String> {
-    let url = UrlExtraData::from(url::Url::parse("about:kitesurf-easing").expect("static url"));
-    let context = context_with_rule(&url, None);
-    let mut parser = Parser::new(text);
-    parser
-        .parse_entirely(|p| TimingFunction::parse(&context, p))
-        .map(|t| t.to_computed_value_without_context())
-        .map_err(|_| format!("'{text}' is not a valid value for easing"))
-}
-
-/// `timing` is `[delay, endDelay, duration, iterations, iterationStart, direction, fill]` in ms;
-/// direction and fill use IDL enum order, and `Infinity` stays numeric.
-pub(crate) fn parse_timing(timing: &[f64], easing: &str) -> Result<Timing, String> {
-    let &[delay, end_delay, duration, iterations, iteration_start, direction, fill] = timing else {
-        return Err("effect timing needs 7 fields".into());
-    };
-    let direction = match direction as u8 {
-        1 => Direction::Reverse,
-        2 => Direction::Alternate,
-        3 => Direction::AlternateReverse,
-        _ => Direction::Normal,
-    };
-    let fill = match fill as u8 {
-        1 => Fill::Forwards,
-        2 => Fill::Backwards,
-        3 => Fill::Both,
-        _ => Fill::None,
-    };
-    Ok(Timing {
-        delay,
-        end_delay,
-        duration,
-        iterations,
-        iteration_start,
-        direction,
-        fill,
-        easing: parse_easing(easing)?,
-    })
-}
-
-/// web-animations-1 §4.8–4.10: phase, active time, iteration, direction, easing. `rate` is
-/// the animation's playback rate; its sign breaks the tie at an exact phase boundary.
-pub(crate) fn computed_timing(t: &Timing, local_time: Option<f64>, rate: f64) -> ComputedTiming {
-    let active_duration = if t.duration == 0.0 || t.iterations == 0.0 {
-        0.0
-    } else {
-        t.duration * t.iterations
-    };
-    let end_time = (t.delay + active_duration + t.end_delay).max(0.0);
-    let mut out = ComputedTiming {
-        phase: Phase::Idle,
-        active_duration,
-        end_time,
-        progress: None,
-        current_iteration: None,
-    };
-    let Some(local) = local_time else {
-        return out;
-    };
-    let before_active = t.delay.min(end_time).max(0.0);
-    let active_after = (t.delay + active_duration).min(end_time).max(0.0);
-    let backwards = rate < 0.0;
-    let phase = if local < before_active || (backwards && local == before_active) {
-        Phase::Before
-    } else if local > active_after || (!backwards && local >= active_after) {
-        Phase::After
-    } else {
-        Phase::Active
-    };
-    out.phase = phase;
-    let active_time = match phase {
-        Phase::Before => {
-            matches!(t.fill, Fill::Backwards | Fill::Both).then(|| (local - t.delay).max(0.0))
-        }
-        Phase::Active => Some(local - t.delay),
-        Phase::After => matches!(t.fill, Fill::Forwards | Fill::Both)
-            .then(|| (local - t.delay).min(active_duration).max(0.0)),
-        Phase::Idle => None,
-    };
-    let Some(active_time) = active_time else {
-        return out;
-    };
-    let overall = if t.duration == 0.0 {
-        if phase == Phase::Before {
-            0.0
-        } else {
-            t.iterations
-        }
-    } else {
-        active_time / t.duration
-    } + t.iteration_start;
-    let mut simple = (if overall.is_infinite() {
-        t.iteration_start
-    } else {
-        overall
-    }) % 1.0;
-    if simple == 0.0
-        && matches!(phase, Phase::Active | Phase::After)
-        && active_time == active_duration
-        && t.iterations != 0.0
+/// Mirror Sand's sampled script progress into Stylo's `DocumentAnimationSet`, so
+/// Stylo computed styles keep the values layout and paint read. Cut with Stylo.
+pub(crate) fn feed_stylo_scripts(doc: &mut Document, waapi: &Waapi, report: &SampleReport) {
+    let mut restyle = report.restyle.clone();
     {
-        simple = 1.0;
-    }
-    let current_iteration = if phase == Phase::After && t.iterations.is_infinite() {
-        f64::INFINITY
-    } else if simple == 1.0 {
-        overall.floor() - 1.0
-    } else {
-        overall.floor()
-    };
-    let forwards = match t.direction {
-        Direction::Normal => true,
-        Direction::Reverse => false,
-        _ => {
-            let d = current_iteration + f64::from(t.direction == Direction::AlternateReverse);
-            d.is_infinite() || d % 2.0 == 0.0
+        let animations = doc.animations().clone();
+        let mut sets = animations.sets.write();
+        for &(node, id) in &report.removed {
+            let Some(wave) = wave_node(doc, node) else {
+                continue;
+            };
+            if let Some(set) = sets.get_mut(&stylo_set_key(wave)) {
+                set.script_animations.retain(|a| a.id() != u64::from(id));
+            }
         }
-    };
-    let directed = if forwards { simple } else { 1.0 - simple };
-    let before_flag =
-        if (phase == Phase::Before && forwards) || (phase == Phase::After && !forwards) {
-            BeforeFlag::Set
-        } else {
-            BeforeFlag::Unset
+        for script in &report.scripts {
+            let Some(wave) = wave_node(doc, script.node) else {
+                continue;
+            };
+            let set = sets.entry(stylo_set_key(wave)).or_default();
+            let id = u64::from(script.id);
+            if !set.script_animations.iter().any(|a| a.id() == id) {
+                let Some(stops) = waapi.keyframes(script.id) else {
+                    continue;
+                };
+                let Ok(keyframes) = feed_stylo_keyframes(doc, &stops) else {
+                    continue;
+                };
+                let at = set.script_animations.partition_point(|a| a.id() < id);
+                set.script_animations
+                    .insert(at, ScriptAnimation::new(id, keyframes));
+                if !restyle.contains(&script.node) {
+                    restyle.push(script.node);
+                }
+            }
+            if let Some(entry) = set.script_animations.iter_mut().find(|a| a.id() == id) {
+                entry.set_progress(script.progress);
+            }
+        }
+    }
+    for node in restyle {
+        let Some(wave) = wave_node(doc, node) else {
+            continue;
         };
-    out.progress = Some(
-        t.easing
-            .calculate_output(directed, before_flag, EASING_EPSILON),
-    );
-    out.current_iteration = Some(current_iteration);
-    out
+        if let Some(el) = doc.element_mut(wave) {
+            el.set_may_have_animations();
+        }
+        doc.set_restyle_hint(wave, RestyleHint::RESTYLE_SELF);
+    }
 }
 
-#[derive(serde::Deserialize)]
-pub(crate) struct KeyframeIn {
-    offset: f64,
-    easing: Option<String>,
-    props: Vec<(String, String)>,
-}
-
-/// Keyframes arrive with computed offsets, in order. Each value parses on its own, as a
-/// property in a keyframe block would, so a bad value drops alone and can't inject others.
-fn parse_keyframes(doc: &Document, json: &str) -> Result<Arc<KeyframesAnimation>, String> {
-    let frames: Vec<KeyframeIn> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+fn feed_stylo_keyframes(
+    doc: &Document,
+    stops: &[KeyframeStop],
+) -> Result<Arc<KeyframesAnimation>, String> {
     let url = UrlExtraData::from(doc.base_url().clone());
     let lock = doc.shared_lock();
-    let mut keyframes = Vec::with_capacity(frames.len());
-    for frame in &frames {
+    let mut keyframes = Vec::with_capacity(stops.len());
+    for stop in stops {
         let mut block = PropertyDeclarationBlock::new();
-        let mut add = |name: &str, value: &str| {
+        for (name, value) in stop.decls.iter() {
             let Ok(id) = PropertyId::parse_enabled_for_all_content(name) else {
-                return false;
+                continue;
             };
             let Some(mut declarations) = parse_declaration(id, value, &url, CssRuleType::Keyframe)
             else {
-                return false;
+                continue;
             };
             block.extend(declarations.drain(), Importance::Normal);
-            true
-        };
-        for (name, value) in &frame.props {
-            add(name, value);
-        }
-        if let Some(easing) = &frame.easing {
-            parse_easing(easing)?;
-            add("animation-timing-function", easing);
         }
         let keyframe = Keyframe {
             selector: KeyframeSelectors::new_for_unit_testing(vec![KeyframePercentage::new(
-                frame.offset.clamp(0.0, 1.0) as f32,
+                stop.offset.clamp(0.0, 1.0),
             )]),
             block: Arc::new(lock.wrap(block)),
             source_location: SourceLocation { line: 0, column: 0 },
@@ -252,177 +116,6 @@ fn parse_keyframes(doc: &Document, json: &str) -> Result<Arc<KeyframesAnimation>
     Ok(Arc::new(KeyframesAnimation::from_keyframes(
         &keyframes, None, &guard,
     )))
-}
-
-/// The animation's current time follows `hold` when set (paused, idle-seeked, finished),
-/// otherwise the shared animation clock from `start` at `rate`; all in ms.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Playback {
-    pub start_epoch_ms: Option<f64>,
-    pub hold_ms: Option<f64>,
-    pub rate: f64,
-}
-
-impl Playback {
-    fn local_time(&self, now_ms: f64) -> Option<f64> {
-        self.hold_ms.or_else(|| {
-            self.start_epoch_ms
-                .map(|start| (now_ms - start) * self.rate)
-        })
-    }
-}
-
-struct Effect {
-    target: Option<NodeId>,
-    keyframes: Option<Arc<KeyframesAnimation>>,
-    timing: Timing,
-    playback: Playback,
-    attached: Option<(NodeId, Arc<KeyframesAnimation>)>, // stylo set + keyframes it holds
-}
-
-/// Every live `Animation` with a keyframe effect, by id. Ids are creation order, which is
-/// also script-animation composite order, so the list stays sorted by id.
-#[derive(Default)]
-pub(crate) struct Waapi {
-    effects: Vec<(u32, Effect)>,
-    detached: Vec<(u32, NodeId)>,
-}
-
-fn set_key(node: NodeId) -> AnimationSetKey {
-    AnimationSetKey::new_for_non_pseudo(OpaqueNode(node.raw() as usize))
-}
-
-impl Waapi {
-    fn position(&self, id: u32) -> Result<usize, usize> {
-        self.effects
-            .binary_search_by_key(&id, |&(effect_id, _)| effect_id)
-    }
-
-    fn remove_at(&mut self, index: usize) -> Effect {
-        let (id, effect) = self.effects.remove(index);
-        if let Some((node, _)) = &effect.attached {
-            self.detached.push((id, *node));
-        }
-        effect
-    }
-
-    pub(crate) fn set_effect(
-        &mut self,
-        doc: &Document,
-        id: u32,
-        target: Option<NodeId>,
-        keyframes_json: &str,
-        timing: Timing,
-    ) -> Result<(), String> {
-        let keyframes = target
-            .map(|_| parse_keyframes(doc, keyframes_json))
-            .transpose()?;
-        let position = self.position(id);
-        let playback = match position {
-            Ok(index) => self.remove_at(index).playback,
-            Err(_) => Playback::default(),
-        };
-        let at = position.unwrap_or_else(|index| index);
-        self.effects.insert(
-            at,
-            (
-                id,
-                Effect {
-                    target,
-                    keyframes,
-                    timing,
-                    playback,
-                    attached: None,
-                },
-            ),
-        );
-        Ok(())
-    }
-
-    pub(crate) fn set_playback(&mut self, id: u32, playback: Playback) {
-        if let Ok(index) = self.position(id) {
-            self.effects[index].1.playback = playback;
-        }
-    }
-
-    pub(crate) fn remove(&mut self, id: u32) {
-        if let Ok(index) = self.position(id) {
-            self.remove_at(index);
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.effects.is_empty() && self.detached.is_empty()
-    }
-
-    /// Push every effect's progress at `now_ms` into stylo and restyle the targets whose
-    /// output changed. Returns whether any effect will change as the clock advances.
-    pub(crate) fn sample(&mut self, doc: &mut Document, now_ms: f64) -> bool {
-        let mut restyle = Vec::new();
-        let mut running = false;
-        {
-            let animations = doc.animations().clone();
-            let mut sets = animations.sets.write();
-            for (id, node) in self.detached.drain(..) {
-                if let Some(set) = sets.get_mut(&set_key(node)) {
-                    set.script_animations.retain(|a| a.id() != u64::from(id));
-                    restyle.push(node);
-                }
-            }
-            for (id, effect) in self.effects.iter_mut() {
-                let id = u64::from(*id);
-                let (Some(target), Some(keyframes)) = (effect.target, effect.keyframes.clone())
-                else {
-                    continue;
-                };
-                if !doc.is_in_document(target) {
-                    continue;
-                }
-                let local = effect.playback.local_time(now_ms);
-                let timing = computed_timing(&effect.timing, local, effect.playback.rate);
-                let set = sets.entry(set_key(target)).or_default();
-                // Stylo can drop an element's animation set with its style, so an effect we
-                // attached earlier may be gone: re-attach it rather than trust the bookkeeping.
-                let fresh = !effect
-                    .attached
-                    .as_ref()
-                    .is_some_and(|(n, k)| *n == target && Arc::ptr_eq(k, &keyframes))
-                    || !set.script_animations.iter().any(|a| a.id() == id);
-                if fresh {
-                    set.script_animations.retain(|a| a.id() != id);
-                    let at = set.script_animations.partition_point(|a| a.id() < id);
-                    set.script_animations
-                        .insert(at, ScriptAnimation::new(id, keyframes.clone()));
-                    effect.attached = Some((target, keyframes));
-                }
-                let Some(entry) = set.script_animations.iter_mut().find(|a| a.id() == id) else {
-                    continue;
-                };
-                if entry.set_progress(timing.progress) || fresh {
-                    restyle.push(target);
-                }
-                let playing = effect.playback.hold_ms.is_none()
-                    && effect.playback.start_epoch_ms.is_some()
-                    && effect.playback.rate != 0.0;
-                let ahead = local.is_some_and(|t| {
-                    if effect.playback.rate > 0.0 {
-                        t < timing.end_time
-                    } else {
-                        t > 0.0
-                    }
-                });
-                running |= playing && ahead;
-            }
-        }
-        for node in restyle {
-            // Stylo skips the animation sets of an element without this mark.
-            if let Some(el) = doc.element_mut(node) {
-                el.set_may_have_animations();
-            }
-            doc.set_restyle_hint(node, RestyleHint::RESTYLE_SELF);
-        }
-        running
-    }
 }
 
 #[cfg(test)]
@@ -452,58 +145,6 @@ mod tests {
             .expect("computed opacity")
     }
 
-    fn timing(fill: Fill, direction: Direction, iterations: f64, delay: f64) -> Timing {
-        Timing {
-            delay,
-            end_delay: 0.0,
-            duration: 1000.0,
-            iterations,
-            iteration_start: 0.0,
-            direction,
-            fill,
-            easing: parse_easing("linear").unwrap(),
-        }
-    }
-
-    // Expectations are Chrome 155's getComputedTiming() for the same timing and time,
-    // taken with the chrome-devtools MCP.
-    #[test]
-    fn phases_fill_and_direction_match_chrome() {
-        let none = timing(Fill::None, Direction::Normal, 1.0, 500.0);
-        assert_eq!(computed_timing(&none, Some(100.0), 1.0).progress, None);
-        let back = timing(Fill::Backwards, Direction::Normal, 1.0, 500.0);
-        assert_eq!(computed_timing(&back, Some(100.0), 1.0).progress, Some(0.0));
-        let alt = timing(Fill::None, Direction::Alternate, 3.0, 0.0);
-        let at = computed_timing(&alt, Some(1250.0), 1.0);
-        assert_eq!((at.progress, at.current_iteration), (Some(0.75), Some(1.0)));
-        let fwd = timing(Fill::Forwards, Direction::Normal, 1.0, 0.0);
-        let end = computed_timing(&fwd, Some(5000.0), 1.0);
-        assert_eq!(
-            (end.phase, end.progress, end.current_iteration),
-            (Phase::After, Some(1.0), Some(0.0))
-        );
-    }
-
-    #[test]
-    fn effect_easing_applies_to_the_directed_progress() {
-        let mut t = timing(Fill::None, Direction::Normal, 1.0, 0.0);
-        t.easing = parse_easing("ease-in").unwrap();
-        let p = computed_timing(&t, Some(300.0), 1.0).progress.unwrap();
-        assert!((p - 0.12957676074547098).abs() < 1e-6, "{p}");
-        assert!(parse_easing("bogus").is_err());
-        assert!(parse_easing("initial").is_err());
-    }
-
-    #[test]
-    fn infinite_iterations_give_an_infinite_active_duration() {
-        let t = timing(Fill::Forwards, Direction::Normal, f64::INFINITY, 0.0);
-        let at = computed_timing(&t, Some(2500.0), 1.0);
-        assert_eq!(
-            (at.phase, at.progress, at.active_duration),
-            (Phase::Active, Some(0.5), f64::INFINITY)
-        );
-    }
-
     #[test]
     fn progress_changes_reapply_script_animation_values() {
         let (dom, node_id) = animated_dom("<div id=t></div>", "#t");
@@ -524,11 +165,9 @@ mod tests {
         let old_internal = dom.resolve_node_id(old).expect("mapped old child");
         {
             let doc = dom.doc.borrow();
-            let sets = doc.animations().sets.read();
-            let old_set = sets
-                .get(&set_key(old_internal))
-                .expect("old child has an animation set");
-            assert_eq!(old_set.script_animations.len(), 1);
+            let sets = doc.sand_animations();
+            let key = (SandNodeId(old_internal.index()), None);
+            assert!(sets.script_progress(key, 1, 0.0).is_some());
         }
 
         assert!(dom.drop_node(old), "old child dropped explicitly");

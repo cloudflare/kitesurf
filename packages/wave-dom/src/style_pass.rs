@@ -58,7 +58,7 @@ impl Document {
                 .collect();
         let _live_value_guard = LiveInputValueGuard::enter();
         stylo_bridge::resolve_styles_at(self, now);
-        self.styles.borrow_mut().resolve(self, now);
+        self.styles.borrow_mut().resolve(self, now * 1000.0);
         // Animation-only restyles skip layout damage, so sync box styles here.
         let known: FxHashSet<NodeId> = animated_nodes.iter().map(|(node, _)| *node).collect();
         for node in self.active_animation_nodes() {

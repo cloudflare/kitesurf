@@ -7,7 +7,8 @@
 use wasm_bindgen::prelude::*;
 
 use crate::DomHandle;
-use crate::style::waapi::parse_timing;
+use crate::sand_style::animations::Playback;
+use crate::sand_style::waapi::parse_timing;
 
 fn take_events<T: serde::Serialize>(
     events: &std::cell::RefCell<Vec<T>>,
@@ -45,16 +46,12 @@ impl DomHandle {
             None
         } else {
             self.resolve_node_id(node_id)
+                .map(|node| (sand::dom::NodeId(node.index()), node.raw()))
         };
-        let doc = self
-            .doc
-            .try_borrow()
-            .map_err(|_| JsError::new("document is busy"))?;
         self.waapi
             .borrow_mut()
-            .set_effect(&doc, id, target, keyframes_json, timing)
+            .set_effect_raw(id, target, keyframes_json, timing)
             .map_err(|e| JsError::new(&e))?;
-        drop(doc);
         self.layout_dirty.set(true);
         Ok(())
     }
@@ -71,7 +68,7 @@ impl DomHandle {
     ) {
         self.waapi.borrow_mut().set_playback(
             id,
-            crate::style::waapi::Playback {
+            Playback {
                 start_epoch_ms,
                 hold_ms,
                 rate,
@@ -92,13 +89,14 @@ impl DomHandle {
         local_time: Option<f64>,
         rate: f64,
     ) -> Result<Vec<f64>, JsError> {
-        let timing = parse_timing(timing, easing).map_err(|e| JsError::new(&e))?;
-        let out = crate::style::waapi::computed_timing(&timing, local_time, rate);
+        let timing = crate::sand_style::animations::parse_timing(timing, easing)
+            .map_err(|e| JsError::new(&e))?;
+        let out = crate::sand_style::animations::computed_timing(&timing, local_time, rate);
         let phase = match out.phase {
-            crate::style::waapi::Phase::Before => 0.0,
-            crate::style::waapi::Phase::Active => 1.0,
-            crate::style::waapi::Phase::After => 2.0,
-            crate::style::waapi::Phase::Idle => 3.0,
+            sand::cssom::timing::Phase::Before => 0.0,
+            sand::cssom::timing::Phase::Active => 1.0,
+            sand::cssom::timing::Phase::After => 2.0,
+            sand::cssom::timing::Phase::Idle => 3.0,
         };
         Ok(vec![
             phase,
@@ -129,7 +127,7 @@ impl DomHandle {
                 self.doc.try_borrow(),
                 self.animation_states.try_borrow_mut(),
             ) {
-                crate::style::transitions::refresh_tracked_ranks(&doc, &mut states);
+                crate::sand_style::animation_events::refresh_tracked_ranks(&doc.dom, &mut states);
             }
         } else if !requested {
             self.animation_events.borrow_mut().clear();

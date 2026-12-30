@@ -239,7 +239,10 @@ impl SandSheets {
             .iter()
             .position(|entry| entry.owner == Some(node))?;
         let entry = &self.entries[idx];
-        if entry.disabled || entry.media.as_deref() != source.media.as_deref() {
+        if entry.disabled
+            || entry.media.as_deref() != source.media.as_deref()
+            || entry.base.as_ref() != source.base.as_ref()
+        {
             return None;
         }
         let old_rules = parsed_rules(entry.css.as_ref(), &self.limits)?;
@@ -304,7 +307,8 @@ impl SandSheets {
             .as_ref()
             .map_or_else(Vec::new, |list| rule_iter(list).cloned().collect());
         let had_full = self.full_restyle;
-        let is_local = !had_full && self.rules_are_local(rules.iter(), &animated);
+        let is_local =
+            parsed.is_some() && !had_full && self.rules_are_local(rules.iter(), &animated);
         let page_wide = rules.iter().any(has_page_wide_rules);
         let changed = parsed.is_some() && !rules.is_empty();
         let changed_selectors = report_changed_rules(&rules, &[], &self.limits);

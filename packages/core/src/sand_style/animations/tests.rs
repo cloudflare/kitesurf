@@ -1,80 +1,290 @@
 use super::*;
-use crate::style::waapi as stylo;
 use sand::animation_set::AnimationSet;
 use sand::cssom::animation::KeyframeStop;
 use sand::dom::NodeId;
-use stylo_atoms::Atom;
 
 const T0: &[f64] = &[0.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 0.0];
-const T_REV: &[f64] = &[100.0, 0.0, 1000.0, 2.0, 0.0, 1.0, 3.0];
-const T_ALT: &[f64] = &[0.0, 50.0, 500.0, 1.5, 0.25, 2.0, 2.0];
-const T_ZERO: &[f64] = &[0.0, 0.0, 0.0, 3.0, 0.0, 3.0, 1.0];
-const T_INF: &[f64] = &[0.0, 0.0, 1000.0, f64::INFINITY, 0.0, 0.0, 0.0];
-const TIMING_CASES: [(&[f64], &str, Option<f64>, f64); 6] = [
-    (T0, "linear", Some(250.0), 1.0),
-    (T_REV, "ease-in", Some(1200.0), 1.0),
-    (T_ALT, "ease-out", Some(400.0), -1.0),
-    (T_ZERO, "ease-in-out", Some(0.0), 1.0),
-    (T_INF, "linear", Some(2500.0), 1.0),
-    (T0, "steps(4, jump-start)", Some(-10.0), 1.0),
+
+// Chrome 159.0.8154.113 `element.animate(keyframes, {easing})` accepts and rejects these.
+const CHROME_EASINGS_ACCEPTED: [&str; 13] = [
+    "linear",
+    "ease",
+    "ease-in",
+    "linear(0, 1)",
+    "linear(0 0%, 1 100%)",
+    "steps(2, jump-start)",
+    "steps(2, jump-end)",
+    "steps(2, jump-both)",
+    "steps(2, jump-none)",
+    "steps(3, end)",
+    "step-start",
+    "LINEAR",
+    "  linear  ",
+];
+const CHROME_EASINGS_REJECTED: [&str; 10] = [
+    "linear()",
+    "linear(0.5)",
+    "cubic-bezier(-0.5, 0, 1.5, 1)",
+    "steps(1, jump-none)",
+    "steps(0)",
+    "var(--x)",
+    "",
+    "linear, ease",
+    "bogus",
+    "initial",
 ];
 
-fn same_phase(a: Phase, b: crate::style::waapi::Phase) -> bool {
-    use crate::style::waapi::Phase as S;
-    matches!(
-        (a, b),
-        (Phase::Before, S::Before)
-            | (Phase::Active, S::Active)
-            | (Phase::After, S::After)
-            | (Phase::Idle, S::Idle)
-    )
+#[test]
+fn easing_validity_matches_chrome() {
+    for text in CHROME_EASINGS_ACCEPTED {
+        assert!(parse_easing(text).is_ok(), "{text} is accepted by Chrome");
+    }
+    for text in CHROME_EASINGS_REJECTED {
+        assert!(parse_easing(text).is_err(), "{text} is rejected by Chrome");
+    }
 }
 
+const INF: f64 = f64::INFINITY;
+type TimingRow = (
+    [f64; 7],
+    Option<f64>,
+    f64,
+    Phase,
+    f64,
+    f64,
+    Option<f64>,
+    Option<f64>,
+);
+
+// Each row is Chrome 159.0.8154.113 `getComputedTiming()`: timing, localTime, rate,
+// phase, activeDuration, endTime, progress, currentIteration.
+const CHROME_TIMINGS: [TimingRow; 19] = [
+    (
+        [0.0, 0.0, 1000.0, INF, 0.0, 0.0, 0.0],
+        Some(2500.0),
+        1.0,
+        Phase::Active,
+        INF,
+        INF,
+        Some(0.5),
+        Some(2.0),
+    ),
+    (
+        [500.0, 0.0, 1000.0, INF, 0.0, 0.0, 0.0],
+        Some(100.0),
+        1.0,
+        Phase::Before,
+        INF,
+        INF,
+        None,
+        None,
+    ),
+    (
+        [0.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 0.0],
+        Some(0.0),
+        1.0,
+        Phase::Active,
+        1000.0,
+        1000.0,
+        Some(0.0),
+        Some(0.0),
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 2.0],
+        Some(0.0),
+        1.0,
+        Phase::Before,
+        1000.0,
+        1500.0,
+        Some(0.0),
+        Some(0.0),
+    ),
+    (
+        [-500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 0.0],
+        Some(200.0),
+        1.0,
+        Phase::Active,
+        1000.0,
+        500.0,
+        Some(0.7),
+        Some(0.0),
+    ),
+    (
+        [-500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 2.0],
+        Some(0.0),
+        1.0,
+        Phase::Active,
+        1000.0,
+        500.0,
+        Some(0.5),
+        Some(0.0),
+    ),
+    (
+        [0.0, 500.0, 1000.0, 1.0, 0.0, 0.0, 1.0],
+        Some(1200.0),
+        1.0,
+        Phase::After,
+        1000.0,
+        1500.0,
+        Some(1.0),
+        Some(0.0),
+    ),
+    (
+        [0.0, 500.0, 1000.0, 1.0, 0.0, 0.0, 0.0],
+        Some(1200.0),
+        1.0,
+        Phase::After,
+        1000.0,
+        1500.0,
+        None,
+        None,
+    ),
+    (
+        [0.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 0.0],
+        Some(500.0),
+        0.0,
+        Phase::Active,
+        1000.0,
+        1000.0,
+        Some(0.5),
+        Some(0.0),
+    ),
+    (
+        [0.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 0.0],
+        Some(500.0),
+        -1.0,
+        Phase::Active,
+        1000.0,
+        1000.0,
+        Some(0.5),
+        Some(0.0),
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 0.0],
+        Some(0.0),
+        1.0,
+        Phase::Before,
+        1000.0,
+        1500.0,
+        None,
+        None,
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 2.0],
+        Some(0.0),
+        1.0,
+        Phase::Before,
+        1000.0,
+        1500.0,
+        Some(0.0),
+        Some(0.0),
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 1.0],
+        Some(0.0),
+        1.0,
+        Phase::Before,
+        1000.0,
+        1500.0,
+        None,
+        None,
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 3.0],
+        Some(0.0),
+        1.0,
+        Phase::Before,
+        1000.0,
+        1500.0,
+        Some(0.0),
+        Some(0.0),
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 0.0],
+        Some(2000.0),
+        1.0,
+        Phase::After,
+        1000.0,
+        1500.0,
+        None,
+        None,
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 2.0],
+        Some(2000.0),
+        1.0,
+        Phase::After,
+        1000.0,
+        1500.0,
+        None,
+        None,
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 1.0],
+        Some(2000.0),
+        1.0,
+        Phase::After,
+        1000.0,
+        1500.0,
+        Some(1.0),
+        Some(0.0),
+    ),
+    (
+        [500.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 3.0],
+        Some(2000.0),
+        1.0,
+        Phase::After,
+        1000.0,
+        1500.0,
+        Some(1.0),
+        Some(0.0),
+    ),
+    (
+        [0.0, 0.0, 1000.0, 1.0, 0.0, 0.0, 0.0],
+        None,
+        1.0,
+        Phase::Idle,
+        1000.0,
+        1000.0,
+        None,
+        None,
+    ),
+];
+
 #[test]
-fn timing_matches_stylo() {
-    for (timing, easing, local, rate) in TIMING_CASES {
-        let ours = parse_timing(timing, easing).expect("sand timing");
-        let theirs = stylo::parse_timing(timing, easing).expect("stylo timing");
-        let a = computed_timing(&ours, local, rate);
-        let b = stylo::computed_timing(&theirs, local, rate);
-        assert!(same_phase(a.phase, b.phase), "{easing} {local:?}");
-        assert_eq!(a.active_duration, b.active_duration, "{easing} {local:?}");
-        assert_eq!(a.end_time, b.end_time, "{easing} {local:?}");
-        assert_eq!(
-            a.current_iteration, b.current_iteration,
-            "{easing} {local:?}"
-        );
-        match (a.progress, b.progress) {
-            (Some(x), Some(y)) => {
-                assert!((x - y).abs() < 1e-6, "{easing} {local:?}: {x} vs {y}")
-            }
-            (x, y) => assert_eq!(x, y, "{easing} {local:?}"),
+fn computed_timing_matches_chrome() {
+    for (timing, local, rate, phase, active, end, progress, iteration) in CHROME_TIMINGS {
+        let t = parse_timing(&timing, "linear").expect("sand timing");
+        let got = computed_timing(&t, local, rate);
+        let at = format!("{timing:?} at {local:?} rate {rate}");
+        assert_eq!(got.phase, phase, "{at}");
+        assert_eq!(got.active_duration, active, "{at}");
+        assert_eq!(got.end_time, end, "{at}");
+        assert_eq!(got.current_iteration, iteration, "{at}");
+        match (got.progress, progress) {
+            (Some(x), Some(y)) => assert!((x - y).abs() < 1e-9, "{at}: {x} vs {y}"),
+            (x, y) => assert_eq!(x, y, "{at}"),
         }
     }
 }
 
 #[test]
-fn easing_error_matches_stylo() {
-    for text in ["linear", "ease", "steps(3, end)", "bogus"] {
-        let ours = parse_easing(text).is_err();
-        assert_eq!(ours, stylo::parse_easing(text).is_err(), "{text}");
-    }
-    for text in ["", "linear(0, 1)"] {
-        let ours = parse_easing(text).is_err();
-        assert_eq!(ours, stylo::parse_easing(text).is_err(), "{text}");
-    }
+fn effect_easing_applies_to_the_directed_progress() {
+    let timing = parse_timing(T0, "ease-in").expect("ease-in");
+    let p = computed_timing(&timing, Some(300.0), 1.0)
+        .progress
+        .expect("progress");
+    assert!((p - 0.12957676074547098).abs() < 1e-6, "{p}");
+    assert!(parse_easing("bogus").is_err());
+    assert!(parse_easing("initial").is_err());
 }
 
 #[test]
-fn occurrence_ordinals_match_stylo() {
-    for names in [vec!["a"], vec!["a", "b", "a"], vec!["a", "a", "a"]] {
-        let atoms: Vec<Atom> = names.iter().map(|n| Atom::from(*n)).collect();
-        let ours = occurrence_ordinals(names.iter().copied());
-        assert_eq!(
-            ours,
-            crate::style::transitions::occurrence_ordinals(atoms.iter())
-        );
-    }
+fn occurrence_ordinals_count_duplicates_from_the_end() {
+    assert_eq!(occurrence_ordinals(["a"]), vec![0]);
+    assert_eq!(occurrence_ordinals(["a", "b", "a"]), vec![1, 0, 0]);
+    assert_eq!(occurrence_ordinals(["a", "a", "a"]), vec![2, 1, 0]);
+    assert_eq!(occurrence_ordinals(["a", "b"]), vec![0, 0]);
 }
 
 #[test]

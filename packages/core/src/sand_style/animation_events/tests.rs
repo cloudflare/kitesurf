@@ -99,7 +99,7 @@ fn transition_events_include_elapsed_and_pseudo() {
     let mut prev = TransitionStates::default();
     let mut out = Vec::new();
     let map = |n: NodeId| Some(n.0);
-    collect_events(&set, 0.0, &mut prev, &mut out, map);
+    collect_events(&set, &doc, 0.0, &mut prev, &mut out, map);
     assert_eq!(out.len(), 4);
     assert!(out
         .iter()
@@ -108,7 +108,7 @@ fn transition_events_include_elapsed_and_pseudo() {
         .iter()
         .any(|e| e.kind == "transitionstart" && e.pseudo.is_none()));
     out.clear();
-    collect_events(&set, 1000.0, &mut prev, &mut out, map);
+    collect_events(&set, &doc, 1000.0, &mut prev, &mut out, map);
     assert_eq!(out.len(), 2);
     assert!(out
         .iter()
@@ -116,7 +116,7 @@ fn transition_events_include_elapsed_and_pseudo() {
 
     out.clear();
     set.remove_node(id);
-    collect_events(&set, 1200.0, &mut prev, &mut out, map);
+    collect_events(&set, &doc, 1200.0, &mut prev, &mut out, map);
     assert!(out.iter().all(|e| e.kind == "transitionend"));
 }
 
