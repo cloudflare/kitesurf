@@ -605,3 +605,33 @@ test("IntersectionObserver samples element scroll without paint prep", async ({ 
   expect(entered).toBe(true);
   expect(after - before, "element scroll should reuse committed layout").toBe(0);
 });
+
+test("IntersectionObserver clamps an unbounded rootMargin like Chrome", async ({ page }) => {
+  await page.setViewport({ width: 200, height: 100 });
+  await setContent(page, `<div id="target" style="width:10px;height:10px"></div>`);
+  const result = await page.evaluate(
+    () =>
+      new Promise<any>((resolve) => {
+        const observer = new IntersectionObserver(
+          ([entry]: any[]) =>
+            resolve({
+              rootMargin: observer.rootMargin,
+              ratio: entry.intersectionRatio,
+              isIntersecting: entry.isIntersecting,
+              rootBounds: [
+                entry.rootBounds.left,
+                entry.rootBounds.top,
+                entry.rootBounds.right,
+                entry.rootBounds.bottom,
+              ],
+            }),
+          { rootMargin: "9".repeat(400) + "px" },
+        );
+        observer.observe(document.getElementById("target")!);
+      }),
+  );
+  expect(result.rootMargin).toBe("2147483647px 2147483647px 2147483647px 2147483647px");
+  expect(result.ratio).toBe(1);
+  expect(result.isIntersecting).toBe(true);
+  expect(result.rootBounds.every(Number.isFinite)).toBe(true);
+});

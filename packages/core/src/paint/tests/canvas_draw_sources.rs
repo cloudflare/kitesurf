@@ -100,7 +100,10 @@ fn an_svg_is_drawn_with_the_pixels_of_the_canvas() {
         assert!(dom.deliver_resource(1, svg.into_bytes()));
         let img = dom.query_selector("img").unwrap() as u32;
         let canvas = dom.query_selector("canvas").unwrap() as u32;
-        let ops = ops.replace("IMG", &format!(r#""o":"drawImage","s":"img","id":{img}"#));
+        let ops = ops.replace(
+            "IMG",
+            &format!(r#""o":"drawImage","s":"img","id":{img},"oc":true"#),
+        );
         dom.canvas_apply_ops(canvas, &format!(r#"[{{"o":"resize","a":[40,40]}},{ops}]"#));
         points.map(|(x, y)| dom.canvas_get_image_data(canvas, x, y, 1, 1))
     };
@@ -240,4 +243,37 @@ fn set_iframe_image_mismatched_dims_still_dirties_layout() {
     assert_eq!(dom.set_iframe_image(iframe, 80, 40, &red(80, 40)), 1);
     dom.resolve_layout();
     assert_eq!(dom.resolve_counts()[0], 2);
+}
+
+#[test]
+fn a_source_without_a_clean_flag_taints_the_canvas() {
+    let png = crate::paint::screenshot::encode_png(&red(2, 1), 2, 1).expect("png");
+    let dom = DomHandle::new(
+        "<!doctype html><img src='/red.png'><canvas id=a width=2 height=1></canvas>",
+        "https://page.test/",
+    );
+    dom.resolve_layout();
+    let img = dom.query_selector("img").unwrap() as u32;
+    let canvas = dom.query_selector("#a").unwrap() as u32;
+    assert!(dom.deliver_resource(1, png));
+    dom.canvas_apply_ops(
+        canvas,
+        &format!(
+            r#"[{{"o":"resize","a":[2,1]}},{{"o":"drawImage","s":"img","id":{img},"a":[0,0]}}]"#
+        ),
+    );
+    assert_eq!(
+        dom.canvas_get_image_data(canvas, 0, 0, 1, 1),
+        vec![0, 0, 0, 0]
+    );
+    dom.canvas_apply_ops(
+        canvas,
+        &format!(
+            r#"[{{"o":"resize","a":[2,1]}},{{"o":"drawImage","s":"img","id":{img},"oc":true,"a":[0,0]}}]"#
+        ),
+    );
+    assert_eq!(
+        dom.canvas_get_image_data(canvas, 0, 0, 1, 1),
+        vec![255, 0, 0, 255]
+    );
 }

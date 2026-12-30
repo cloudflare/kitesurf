@@ -1865,8 +1865,8 @@ impl CanvasRegistry {
                         .surfaces
                         .get(&src_id)
                         .map(|s| s.origin_clean)
-                        .unwrap_or(true),
-                    _ => op.oc.unwrap_or(true),
+                        .unwrap_or_else(|| op.oc.unwrap_or(false)),
+                    _ => op.oc.unwrap_or(false),
                 };
                 if !source_clean {
                     surf.origin_clean = false;
@@ -2023,8 +2023,8 @@ impl CanvasRegistry {
                         .surfaces
                         .get(&src_id)
                         .map(|s| s.origin_clean)
-                        .unwrap_or(true),
-                    _ => spec.oc.unwrap_or(true),
+                        .unwrap_or_else(|| spec.oc.unwrap_or(false)),
+                    _ => spec.oc.unwrap_or(false),
                 };
                 if !source_clean {
                     surf.origin_clean = false;

@@ -157,7 +157,9 @@ function parseMargins(input: unknown): Margin[] {
     const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|cm|mm|q|in|pt|pc|%)$/i.exec(part);
     if (!match) throw syntaxError("invalid root margin");
     if (match[2] === "%") {
-      return { value: Number(match[1]), percent: true };
+      const raw = Number(match[1]);
+      const value = Math.max(-3.4028234663852886e38, Math.min(3.4028234663852886e38, raw));
+      return { value, percent: true };
     }
     const pixels = {
       px: 1,
@@ -168,7 +170,8 @@ function parseMargins(input: unknown): Margin[] {
       pt: CSS_PIXELS_PER_INCH / CSS_POINTS_PER_INCH,
       pc: CSS_PIXELS_PER_PICA,
     }[match[2].toLowerCase() as "px" | "cm" | "mm" | "q" | "in" | "pt" | "pc"];
-    return { value: Math.floor(Number(match[1]) * pixels), percent: false };
+    const value = Math.floor(Number(match[1]) * pixels);
+    return { value: Math.max(-2147483648, Math.min(2147483647, value)), percent: false };
   });
   if (values.length === 1) return [values[0], values[0], values[0], values[0]];
   if (values.length === 2) return [values[0], values[1], values[0], values[1]];

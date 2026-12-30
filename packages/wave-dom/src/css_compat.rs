@@ -103,10 +103,28 @@ impl SheetScan {
         // Folding ASCII case with bit 5 matches `attr` exactly for these four letters.
         let window = u32::from_le_bytes([a, t1, t2, r]) | 0x2020_2020;
         if window != u32::from_le_bytes(*b"attr") {
+            if has_escape_before(css.as_bytes(), pos) {
+                self.attr_references.add("");
+            }
             return;
         }
         self.attr_references.add(&css[pos + 1..]);
     }
+}
+
+#[inline]
+fn has_escape_before(bytes: &[u8], pos: usize) -> bool {
+    bytes[..pos]
+        .iter()
+        .rev()
+        .take_while(|&&b| {
+            b == b'\\'
+                || b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_')
+                || b.is_ascii_whitespace()
+                || b >= 0x80
+        })
+        .any(|&b| b == b'\\')
 }
 
 /// Returns `None` when the sheet needs no rewrite, otherwise the original CSS with
