@@ -385,9 +385,12 @@ impl DocumentStream {
                     if is_html_style(&self.doc.dom, id) {
                         self.open_styles.push(id);
                     }
+                    if !is_parse_candidate(&self.doc.dom, id) {
+                        continue;
+                    }
                     if self.doc.dom.is_in_document(id) {
                         self.doc.scan_parsed_element(id);
-                    } else if is_parse_candidate(&self.doc.dom, id) {
+                    } else {
                         self.pending.push(id);
                     }
                 }
@@ -421,13 +424,15 @@ fn is_html_style(dom: &Document, node: NodeId) -> bool {
     dom.html_tag(node).is_some_and(|tag| &**tag == "style")
 }
 
+/// Whether the parser has to act on the element at once. A `<source>` only counts for the `<img>`
+/// after it, which looks for it.
 fn is_parse_candidate(dom: &Document, node: NodeId) -> bool {
     let Some(tag) = dom.html_tag(node) else {
         return dom
             .element(node)
             .is_some_and(|el| el.ns().is_svg() && &**dom.tag_name(el) == "image");
     };
-    matches!(&**tag, "link" | "img" | "base" | "meta" | "source")
+    matches!(&**tag, "link" | "img" | "base" | "meta")
 }
 
 /// Engine container bridging the wave crates to the recording paint scene.
@@ -3350,7 +3355,6 @@ impl WaveDoc {
                 "meta" => self.dom.note_inserted_meta(node),
                 "link" => self.scan_link_node(node),
                 "img" => self.scan_img_node(node),
-                "source" => self.reload_picture_for_source(node),
                 _ => {}
             }
         } else if svg && &*name == "image" {
@@ -3880,14 +3884,6 @@ impl WaveDoc {
     }
 
     fn queue_owner_font_faces(&mut self, owner: NodeId) {
-        let text = self.dom.text_content(owner);
-        let declares = text
-            .as_bytes()
-            .windows(10)
-            .any(|bytes| bytes.eq_ignore_ascii_case(b"@font-face"));
-        if !declares {
-            return;
-        }
         let mut faces = Vec::new();
         self.dom.for_each_owner_font_face(owner, |descriptors| {
             if let Some(face) = pending_font_face_from_descriptors(descriptors) {
