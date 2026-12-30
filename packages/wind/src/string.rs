@@ -395,6 +395,38 @@ impl StringArena {
         Self::id_from_raw(raw)
     }
 
+    /// Writes a GC-parented ASCII `Slice` into a free slot without `Drop` glue.
+    /// Empty free lists and `gc_zeal` move `data` into a cold helper instead of dropping inline.
+    #[inline(always)]
+    pub(crate) fn alloc_ascii_slice_inline(
+        &mut self,
+        parent: StringId,
+        start: u32,
+        len: u32,
+    ) -> StringId {
+        debug_assert!(parent.is_gc_managed());
+        let data = JsStringData::slice(parent, start, len, true, false);
+        #[cfg(not(feature = "gc_zeal"))]
+        match self
+            .dynamic
+            .try_alloc_free_with_bytes(data, core::mem::size_of::<JsStringData>())
+        {
+            Ok(raw) => {
+                self.set_compound_bit(raw, true);
+                Self::id_from_raw(raw)
+            }
+            Err(data) => self.alloc_data_cold(data),
+        }
+        #[cfg(feature = "gc_zeal")]
+        self.alloc_data_cold(data)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_data_cold(&mut self, data: JsStringData) -> StringId {
+        self.alloc_data(data)
+    }
+
     fn is_ascii_root(&self, id: StringId) -> bool {
         if !id.is_gc_managed() {
             return true;

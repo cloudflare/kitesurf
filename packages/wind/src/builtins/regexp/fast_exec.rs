@@ -212,6 +212,59 @@ pub(super) fn build_simple_match_array_len(
     finish_match_array(vm, id, start, input_value, elements)
 }
 
+/// Builds a capturing match array for a verified flat ASCII input in one heap step.
+/// Under `gc_zeal`, allocates the array before capture strings so GC never sweeps them.
+#[inline(never)]
+pub(super) fn build_ascii_match_array(
+    vm: &mut Vm,
+    input: Sid,
+    input_len: u32,
+    packed: u64,
+    captures: &[Option<Range<usize>>],
+) -> V {
+    let start = packed as u32;
+    let end = (packed >> 32) as u32;
+    let input_value = sv(input);
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        let shape = match_shape_fast(vm);
+        let proto = vm.intrinsics.array_proto;
+        let mut elements = if captures.len() >= 4 {
+            vm.heap.take_match_elements_buf(1 + captures.len())
+        } else {
+            Vec::with_capacity(1 + captures.len())
+        };
+        vm.heap.strings.fill_ascii_captures(
+            input,
+            input_len,
+            (start, end),
+            captures,
+            &mut elements,
+        );
+        vm.heap
+            .alloc_match_array_packed(shape, proto, num(start), input_value, elements)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let id = alloc_match_array(vm, input_value);
+        let mut elements = Vec::with_capacity(1 + captures.len());
+        vm.heap.strings.fill_ascii_captures(
+            input,
+            input_len,
+            (start, end),
+            captures,
+            &mut elements,
+        );
+        finish_match_array(
+            vm,
+            id,
+            start,
+            input_value,
+            ElementsKind::PackedValues(elements),
+        )
+    }
+}
+
 #[inline(never)]
 fn finish_test_captures(vm: &mut Vm, input: Sid, packed: u64) -> V {
     engine::with_last_captures(|captures| {
@@ -909,5 +962,110 @@ mod tests {
                 .expect("recover"),
             "zw"
         );
+    }
+
+    #[test]
+    fn ascii_capture_match_array_reuse_and_legacy_flush() {
+        let script = r##"(() => {
+            const re1 = /(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?/;
+            const urls = [
+                "a",
+                "http://example.com/abcde",
+                "http://example.com/abcdefghijklm",
+                "http://example.com/abcdefghijklmn",
+                "http://example.com:8080/a/b/c/d/e/f?q=1&x=2#frag-tail-1234567890-abcdefghijklmnop",
+            ];
+            const expected = [
+                ["a", undefined, undefined, undefined, undefined, undefined, undefined,
+                    "a", undefined, undefined, undefined, undefined],
+                ["http://example.com/abcde", "http://example.com", "http://", "http",
+                    "example.com", undefined, undefined, "/abcde", undefined, undefined,
+                    undefined, undefined],
+                ["http://example.com/abcdefghijklm", "http://example.com", "http://", "http",
+                    "example.com", undefined, undefined, "/abcdefghijklm", undefined, undefined,
+                    undefined, undefined],
+                ["http://example.com/abcdefghijklmn", "http://example.com", "http://", "http",
+                    "example.com", undefined, undefined, "/abcdefghijklmn", undefined, undefined,
+                    undefined, undefined],
+                ["http://example.com:8080/a/b/c/d/e/f?q=1&x=2#frag-tail-1234567890-abcdefghijklmnop",
+                    "http://example.com:8080", "http://", "http", "example.com", ":8080", "8080",
+                    "/a/b/c/d/e/f", "?q=1&x=2", "q=1&x=2",
+                    "#frag-tail-1234567890-abcdefghijklmnop",
+                    "frag-tail-1234567890-abcdefghijklmnop"],
+            ];
+            const keys = "0,1,2,3,4,5,6,7,8,9,10,11,index,input,groups";
+            let bad = "";
+            for (let u = 0; u < urls.length; u++) {
+                const m = re1.exec(urls[u]);
+                if (m.length !== 12) bad += "len" + u + ";";
+                if (Object.keys(m).join(",") !== keys) bad += "keys" + u + ";";
+                if (m.groups !== undefined) bad += "groups" + u + ";";
+                if (m.index !== 0 || m.input !== urls[u]) bad += "meta" + u + ";";
+                for (let i = 0; i < 12; i++) {
+                    if (m[i] !== expected[u][i]) bad += "cap" + u + ":" + i + ";";
+                }
+                if (u === 0) {
+                    m[1] = "X";
+                    delete m.index;
+                    if (m[1] !== "X" || m.index !== undefined) bad += "mutate;";
+                }
+            }
+            const longStatics = [RegExp.$1, RegExp.$2, RegExp.$3, RegExp.$4, RegExp.$5,
+                RegExp.$6, RegExp.$7, RegExp.$8, RegExp.$9, RegExp.lastParen,
+                RegExp.lastMatch].join("|");
+            const wantLong = ["http://example.com:8080", "http://", "http", "example.com",
+                ":8080", "8080", "/a/b/c/d/e/f", "?q=1&x=2", "q=1&x=2",
+                "frag-tail-1234567890-abcdefghijklmnop", urls[4]].join("|");
+            if (longStatics !== wantLong) bad += "longStatics;";
+            re1.exec("http://example.com/a/b");
+            const stale1 = [RegExp.$1, RegExp.$2, RegExp.$3, RegExp.$4, RegExp.$5,
+                RegExp.$6, RegExp.$7, RegExp.$8, RegExp.$9, RegExp.lastParen].join("|");
+            if (stale1 !== "http://example.com|http://|http|example.com|||/a/b|||") {
+                bad += "stale1:" + stale1 + ";";
+            }
+            /(x)(y)/.exec("xy");
+            const stale2 = [RegExp.$1, RegExp.$2, RegExp.$3, RegExp.$4, RegExp.$5,
+                RegExp.$6, RegExp.$7, RegExp.$8, RegExp.$9, RegExp.lastParen].join("|");
+            if (stale2 !== "x|y||||||||y") bad += "stale2:" + stale2 + ";";
+            /(a)(b)?/.exec("a");
+            const opt = [RegExp.$1, RegExp.$2, RegExp.lastParen].join("|");
+            if (opt !== "a||") bad += "opt:" + opt + ";";
+            return bad === "" ? "true" : bad;
+        })()"##;
+        assert_eq!(eval_fresh(script).expect("fresh"), "true");
+        assert_eq!(eval_finite(script), "true");
+
+        let mut engine = Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1 << 60);
+        let before = engine
+            .eval_script(
+                r##"(() => {
+                    const re1 = /(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?/;
+                    const url = "http://example.com:8080/a/b/c/d/e/f?q=1&x=2#frag-tail-1234567890-abcdefghijklmnop";
+                    re1.exec(url);
+                    return [RegExp.$1, RegExp.$2, RegExp.$3, RegExp.$4, RegExp.$5,
+                        RegExp.$6, RegExp.$7, RegExp.$8, RegExp.$9, RegExp.lastParen,
+                        RegExp.lastMatch].join("|");
+                })()"##,
+            )
+            .expect("before gc");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let after = engine
+            .eval_script(
+                r##"[RegExp.$1, RegExp.$2, RegExp.$3, RegExp.$4, RegExp.$5,
+                    RegExp.$6, RegExp.$7, RegExp.$8, RegExp.$9, RegExp.lastParen,
+                    RegExp.lastMatch].join("|")"##,
+            )
+            .expect("after gc");
+        let expected = concat!(
+            "http://example.com:8080|http://|http|example.com|:8080|8080|/a/b/c/d/e/f|",
+            "?q=1&x=2|q=1&x=2|frag-tail-1234567890-abcdefghijklmnop|",
+            "http://example.com:8080/a/b/c/d/e/f?q=1&x=2#frag-tail-1234567890-abcdefghijklmnop"
+        );
+        assert_eq!(before, expected);
+        assert_eq!(after, expected);
     }
 }

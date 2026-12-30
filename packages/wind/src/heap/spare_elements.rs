@@ -13,9 +13,11 @@ use crate::value::Value;
 pub(super) const SPARE_PAIR_CAP: usize = 2;
 pub(super) const SPARE_QUAD_CAP: usize = 4;
 pub(super) const SPARE_I32_CAP: usize = 8;
+pub(super) const SPARE_MATCH_CAP: usize = 16;
 const MAX_SPARE_PAIRS: usize = 12288;
 const MAX_SPARE_QUADS: usize = 4096;
 const MAX_SPARE_I32S: usize = 16384;
+const MAX_SPARE_MATCHES: usize = 512;
 /// Reusable small element buffers left behind by swept arrays, mirroring `SpareLists`.
 /// Avoids allocator churn for `Object.entries` pairs and short `slice`/`concat` arrays.
 #[derive(Debug, Default)]
@@ -23,12 +25,15 @@ pub(super) struct SpareElements {
     pub(super) pairs: Vec<Vec<Value>>,
     pub(super) quads: Vec<Vec<Value>>,
     i32s: Vec<Vec<i32>>,
+    matches: Vec<Vec<Value>>,
     pub(super) pairs_taken: u32,
     pub(super) quads_taken: u32,
     i32s_taken: u32,
+    matches_taken: u32,
     pairs_limit: u32,
     quads_limit: u32,
     i32s_limit: u32,
+    matches_limit: u32,
 }
 impl Clone for SpareElements {
     fn clone(&self) -> Self {
@@ -120,6 +125,30 @@ impl SpareElements {
     }
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
+    pub(super) fn take_match_buf(&mut self, needed: usize) -> Vec<Value> {
+        if needed <= SPARE_MATCH_CAP {
+            self.matches_taken = self.matches_taken.saturating_add(1);
+            if let Some(mut list) = self.matches.pop() {
+                list.clear();
+                return list;
+            }
+            return Self::alloc_match_buf_cold();
+        }
+        Vec::with_capacity(needed)
+    }
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_match_buf_cold() -> Vec<Value> {
+        Vec::with_capacity(SPARE_MATCH_CAP)
+    }
+    #[cfg(feature = "gc_zeal")]
+    #[inline(always)]
+    pub(super) fn take_match_buf(&mut self, needed: usize) -> Vec<Value> {
+        Vec::with_capacity(needed)
+    }
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
     pub(super) fn take_i32_slice(&mut self, src: &[i32]) -> Vec<i32> {
         if src.len() <= SPARE_I32_CAP {
             self.i32s_taken = self.i32s_taken.saturating_add(1);
@@ -207,6 +236,10 @@ impl SpareElements {
     pub(super) fn wants_i32(&self, len: usize) -> bool {
         len >= 4 && self.i32s.len() < self.i32s_limit as usize
     }
+    #[inline(always)]
+    pub(super) fn wants_match(&self, len: usize) -> bool {
+        len >= 5 && self.matches.len() < self.matches_limit as usize
+    }
     fn update_pool<T>(pool: &mut Vec<Vec<T>>, taken: &mut u32, limit: &mut u32, max: usize) {
         let want = (*taken as usize).min(max);
         *taken = 0;
@@ -243,6 +276,12 @@ impl SpareElements {
             &mut self.i32s_taken,
             &mut self.i32s_limit,
             MAX_SPARE_I32S,
+        );
+        Self::update_pool(
+            &mut self.matches,
+            &mut self.matches_taken,
+            &mut self.matches_limit,
+            MAX_SPARE_MATCHES,
         );
     }
     #[inline(always)]
@@ -284,6 +323,34 @@ impl SpareElements {
         self.quads.push(list);
     }
     #[inline(always)]
+    pub(super) fn keep_match(&mut self, list: Vec<Value>) {
+        if self.matches.len() < self.matches.capacity() {
+            self.matches.push(list);
+            return;
+        }
+        self.keep_match_grow(list);
+    }
+    #[cold]
+    #[inline(never)]
+    fn keep_match_grow(&mut self, list: Vec<Value>) {
+        let limit = self.matches_limit as usize;
+        if self.matches.len() >= limit {
+            return;
+        }
+        let next = (self.matches.capacity().max(8) * 2).min(limit);
+        self.matches.reserve_exact(next - self.matches.len());
+        self.matches.push(list);
+    }
+    /// Recycles a cap-16 match buffer out of line so `free_owner_inner` stays small in Wasm sweeps.
+    /// Only called when a swept `PackedValues` capacity equals `SPARE_MATCH_CAP`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn maybe_keep_match(&mut self, data: &mut Vec<Value>) {
+        if self.wants_match(data.len()) {
+            self.keep_match(core::mem::take(data));
+        }
+    }
+    #[inline(always)]
     pub(super) fn keep_i32(&mut self, list: Vec<i32>) {
         if self.i32s.len() < self.i32s.capacity() {
             self.i32s.push(list);
@@ -312,6 +379,9 @@ impl SpareElements {
         let i32_keep = (self.i32s_limit as usize).min(512);
         self.i32s.truncate(i32_keep);
         self.i32s.shrink_to_fit();
+        let match_keep = (self.matches_limit as usize).min(128);
+        self.matches.truncate(match_keep);
+        self.matches.shrink_to_fit();
     }
     #[inline(always)]
     pub(super) fn capacity_bytes(&self) -> usize {
@@ -321,5 +391,7 @@ impl SpareElements {
             + self.quads.len() * SPARE_QUAD_CAP * size_of::<Value>()
             + self.i32s.capacity() * size_of::<Vec<i32>>()
             + self.i32s.len() * SPARE_I32_CAP * size_of::<i32>()
+            + self.matches.capacity() * size_of::<Vec<Value>>()
+            + self.matches.len() * SPARE_MATCH_CAP * size_of::<Value>()
     }
 }

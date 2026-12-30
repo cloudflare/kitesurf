@@ -1362,7 +1362,7 @@ pub(super) fn exec_ascii_shortcut(
             if intrinsic_proto {
                 super::legacy::record_scratch(vm, input, &range, scratch.captures());
             }
-            super::fast_exec::build_simple_match_array_len(
+            super::fast_exec::build_ascii_match_array(
                 vm,
                 input,
                 input_len,
