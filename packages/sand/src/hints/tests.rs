@@ -261,6 +261,8 @@ fn added_presentational_hints() {
         &[(MarginTop, "3px"), (MarginBottom, "3px")],
     );
     check("center", &[("align", "center")], &[(TextAlign, "center")]);
+    check("li", &[("align", "center")], &[(TextAlign, "center")]);
+    check("li", &[("align", "bogus")], &[]);
     check(
         "body",
         &[("marginwidth", "12"), ("leftmargin", "40")],

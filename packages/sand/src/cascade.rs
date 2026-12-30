@@ -1157,7 +1157,28 @@ pub fn resolve_env<'a, M: MediaEnv, F: FontMetrics>(media: &M, fonts: &'a F) -> 
         fonts,
         font_relative: false,
         root_metrics: metrics,
+        body_color: None,
     }
+}
+
+/// The `color` of the nearest `body` ancestor, for `-moz-inherit-from-body`.
+fn body_color<D: DomView>(
+    dom: &D,
+    styles: &DocumentStyles,
+    node: NodeId,
+) -> Option<crate::computed::ColorRef> {
+    let mut current = Some(node);
+    while let Some(at) = current {
+        if dom.tag_name(at) == Some("body") {
+            let style = styles.style_for(at.as_usize());
+            if style == StyleId::INITIAL {
+                return None;
+            }
+            return Some(styles.pool.paint(styles.pool.get(style).paint).color);
+        }
+        current = dom.parent(at);
+    }
+    None
 }
 
 const NO_CONTAINER: u32 = u32::MAX;
@@ -2694,6 +2715,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             frame.table_has_cellpadding,
             frame.in_shadow_tree,
         );
+        let parent_style = match self.dom.assigned_slot(node) {
+            Some(slot) => styles.style_for(slot.as_usize()),
+            None => parent_style,
+        };
         if !self.dom.is_element(node) {
             return self.visit_non_element(node, stack, styles);
         }
@@ -3006,6 +3031,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.collect_hints(node);
         }
         self.env.is_root = flags.has(MissFlags::IS_DOCUMENT_ROOT);
+        self.env.body_color = if self.quirks && self.dom.tag_name(node) == Some("table") {
+            body_color(self.dom, styles, node)
+        } else {
+            None
+        };
         let style = self.resolve_uncached(
             node,
             key.parent_style,
@@ -4043,8 +4073,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.cache.winners.clear();
         let mut page_look = false;
         let mut gated: Vec<(u32, u16)> = Vec::new();
-        let parent_base = PSEUDO
-            || appearance_is_base(dom, pool, parent_style, dom.parent(node));
+        let parent_base = PSEUDO || appearance_is_base(dom, pool, parent_style, dom.parent(node));
         let mut pos = 0;
         while pos < match_count {
             let Some(&(idx, hops)) = self.cache.matched.get(pos) else {
@@ -4149,8 +4178,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.pseudo_sets = PseudoSets { color, background };
         }
         // `@appearance-base` rules apply only once the element's own appearance is known.
-        let mut tail = (gated_end > gated_start)
-            .then(|| self.cache.winners.drain(gated_start..gated_end).collect::<Vec<_>>());
+        let mut tail = (gated_end > gated_start).then(|| {
+            self.cache
+                .winners
+                .drain(gated_start..gated_end)
+                .collect::<Vec<_>>()
+        });
         let mut resolved;
         loop {
             resolved = apply_declarations_with_scratch(
