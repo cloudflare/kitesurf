@@ -917,3 +917,120 @@ fn one_screen_page_keeps_small_entry_list() {
     let (_, _, plan) = body_plan(&boxes);
     assert!(plan.entries.capacity() <= 128);
 }
+
+#[test]
+fn scrolled_steps_match_fresh_paint_with_moving_controls() {
+    use super::build_stacking_plan_into;
+    use super::PlanStyleCache;
+    use wave_layout::geometry::PhysicalPoint;
+    use wave_layout::view::{LayoutView, Piece};
+    let rows: String = (0..40)
+        .map(|_| {
+            "<div class='row'><span class='cell'></span><span class='cell'></span>\
+             <div class='far'><i></i><i></i><i></i></div></div>"
+        })
+        .collect();
+    let html = format!(
+        "<!doctype html><html><head><style>\
+         body{{margin:0}} .row{{position:relative;height:40px}}\
+         .cell{{display:inline-block;width:10px;height:10px;background:rgb(1,2,3)}}\
+         .far{{position:absolute;left:0;top:4000px;width:10px;height:10px}}\
+         #fixed{{position:fixed;left:10px;top:10px;width:20px;height:20px;background:red}}\
+         #sticky{{position:sticky;top:10px;height:20px;background:green}}\
+         #moving{{position:absolute;left:0;top:2000px;width:20px;height:20px;\
+         transform:translateY(-2000px);background:blue}}\
+         #anchor{{anchor-name:--a;position:absolute;left:40px;top:790px;width:10px;\
+         height:10px}}\
+         #anchored{{position:absolute;position-anchor:--a;left:40px;\
+         top:anchor(--a bottom,2px);width:20px;height:20px;background:purple}}\
+         #overflow{{position:absolute;left:20px;top:250px;width:10px;height:10px}}\
+         #overflow-child{{height:200px;width:10px;background:rgb(9,9,9)}}\
+         #neg-parent{{position:absolute;left:20px;top:450px;width:10px;height:10px}}\
+         #neg-child{{margin-top:-300px;width:10px;height:10px;background:rgb(8,8,8)}}\
+         #float-parent{{position:absolute;left:40px;top:450px;width:10px;height:10px}}\
+         #float-child{{float:left;width:10px;height:200px;background:rgb(7,7,7)}}\
+         #abs-cb{{position:absolute;left:60px;top:1600px;width:10px;height:10px}}\
+         #abs-higher{{position:absolute;left:0;top:-1500px;width:10px;\
+         height:10px;background:rgb(6,6,6)}}\
+         #outline{{position:absolute;left:80px;top:406px;width:10px;height:10px;\
+         outline:8px solid rgb(5,5,5)}}\
+         #shadow{{position:absolute;left:100px;top:606px;width:10px;height:10px;\
+         box-shadow:0 -10px 0 rgb(4,4,4)}}\
+         #textshadow{{position:absolute;left:110px;top:806px;font-size:10px;\
+         line-height:10px;text-shadow:0 -10px 0 rgb(3,3,3)}}\
+         #filter{{position:absolute;left:120px;top:1400px;width:10px;height:10px;\
+         filter:blur(1px);background:rgb(2,2,2)}}\
+         </style></head><body>\
+         <div id='sticky'></div><main>{rows}</main>\
+         <div id='fixed'></div><div id='moving'></div>\
+         <div id='anchor'></div><div id='anchored'></div>\
+         <div id='overflow'><div id='overflow-child'></div></div>\
+         <div id='neg-parent'><div id='neg-child'></div></div>\
+         <div id='float-parent'><div id='float-child'></div></div>\
+         <div id='abs-cb'><div id='abs-wrap'><div id='abs-higher'></div></div></div>\
+         <div id='outline'></div><div id='shadow'></div>\
+         <div id='textshadow'>x</div><div id='filter'></div>\
+         </body></html>"
+    );
+    let (doc, mut layout) = layout_html(&html);
+    let root = layout.fragments().root().expect("root");
+    let radii = |_: Piece| [CornerRadius::ZERO; 4];
+    let mut cache = PlanStyleCache::default();
+    for step in [0.0f32, 200.0, 400.0, 600.0, 800.0] {
+        layout
+            .scroll_mut()
+            .set(root, PhysicalPoint { x: 0.0, y: step });
+        let mut plan = StackingPlan::default();
+        build_stacking_plan_into(
+            &mut plan,
+            LayoutView::for_paint(layout.fragments()),
+            layout.scroll(),
+            viewport(),
+            Some(BoxStyles::new(&doc, None)),
+            &radii,
+            Some(&mut cache),
+        );
+        let mut fresh = StackingPlan::default();
+        let mut fresh_cache = PlanStyleCache::default();
+        build_stacking_plan_into(
+            &mut fresh,
+            LayoutView::for_paint(layout.fragments()),
+            layout.scroll(),
+            viewport(),
+            Some(BoxStyles::new(&doc, None)),
+            &radii,
+            Some(&mut fresh_cache),
+        );
+        assert_eq!(plan, fresh, "step {step}");
+        let painted = |selector: &str| {
+            let fragment = fragment_for(&doc, &layout, selector);
+            plan.entries
+                .iter()
+                .any(|entry| FragmentId::from(entry.piece) == fragment)
+        };
+        for selector in ["#fixed", "#sticky", "#moving", "#filter"] {
+            assert!(painted(selector), "{selector} at step {step}");
+        }
+        if step == 0.0 {
+            assert!(painted("#neg-child"), "negative margin at step {step}");
+            assert!(
+                painted("#abs-higher"),
+                "higher containing block at step {step}"
+            );
+        }
+        if step == 200.0 {
+            assert!(painted("#outline"), "outline reach at step {step}");
+        }
+        if step == 400.0 {
+            assert!(painted("#overflow-child"), "overflow at step {step}");
+            assert!(painted("#shadow"), "box shadow at step {step}");
+        }
+        if step == 600.0 {
+            assert!(painted("#float-child"), "float at step {step}");
+            assert!(painted("#textshadow"), "text shadow at step {step}");
+        }
+        if step == 800.0 {
+            assert!(painted("#anchored"), "anchored at step {step}");
+        }
+    }
+}

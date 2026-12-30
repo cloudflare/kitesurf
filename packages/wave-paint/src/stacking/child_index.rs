@@ -94,6 +94,8 @@ pub(super) struct ChildIndex {
     pub(super) parents: FxHashMap<Piece, ParentIndex>,
     /// Style facts by piece index, zero until computed.
     pub(super) facts: Vec<u16>,
+    /// Subtree band on the query axis relative to each piece's border origin.
+    bands: Vec<(f32, f32)>,
     /// Origin node of a pseudo fragment's style, by piece index.
     pseudo_origins: FxHashMap<u32, u32>,
 }
@@ -105,6 +107,10 @@ impl ChildIndex {
             self.facts.resize(slot + 1, 0);
         }
         slot
+    }
+
+    pub(super) fn subtree_band(&self, id: Piece) -> Option<(f32, f32)> {
+        self.bands.get(id.index() as usize).copied()
     }
 }
 
@@ -129,6 +135,9 @@ impl ChildIndex {
         };
         // One allocation for a dense page; a sparse piece index grows the table when cached.
         index.facts.resize(view.len(), 0);
+        index
+            .bands
+            .resize(view.len(), (f32::NEG_INFINITY, f32::INFINITY));
         let mut walk = Walk {
             view,
             styles,
@@ -163,6 +172,12 @@ impl ChildIndex {
                 continue;
             }
             let Some(frame) = stack.pop() else { break };
+            let slot = frame.id.index() as usize;
+            if slot >= self.bands.len() {
+                self.bands
+                    .resize(slot + 1, (f32::NEG_INFINITY, f32::INFINITY));
+            }
+            self.bands[slot] = (frame.top - frame.y, frame.bottom - frame.y);
             band = (frame.top, frame.bottom);
             let start = frame.spans_start;
             if walk.spans.len() - start >= INDEX_CHILD_THRESHOLD {
@@ -205,6 +220,9 @@ impl PlanStyleCache {
         let stale: FxHashSet<Piece> = stale.into_iter().map(|id| view.piece(id)).collect();
         for piece in &stale {
             index.parents.remove(piece);
+            if let Some(band) = index.bands.get_mut(piece.index() as usize) {
+                *band = (f32::NEG_INFINITY, f32::INFINITY);
+            }
             if let Some(facts) = index.facts.get_mut(piece.index() as usize) {
                 *facts = 0;
             }
@@ -230,6 +248,10 @@ impl PlanStyleCache {
             while let Some(parent) = view.parent(child) {
                 let parent_y = y - view.border_box(child).map_or(0.0, |Rounded(b)| b.y);
                 let span = (band.0 - parent_y, band.1 - parent_y);
+                if let Some(stored) = index.bands.get_mut(parent.index() as usize) {
+                    stored.0 = stored.0.min(span.0);
+                    stored.1 = stored.1.max(span.1);
+                }
                 if let Some(parent_index) = index.parents.get_mut(&parent) {
                     let Some(k) = parent_index.spans.iter().position(|s| s.0 == child) else {
                         return;
