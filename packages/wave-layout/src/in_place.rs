@@ -200,7 +200,7 @@ impl LayoutEngine {
         if !self.is_every_question_known(box_id) || self.around_scrolled().contains(&id) {
             return false;
         }
-        self.cache.prepared.forget(box_id);
+        self.cache.forget_prepared(box_id);
         let before = self.fragments.mark();
         let (new, is_complete) = self.lay_out_alone(doc, text, box_id, &old.space);
         let is_same = is_complete && self.looks_the_same(&old, new);

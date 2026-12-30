@@ -7,7 +7,7 @@
 
 use rustc_hash::FxHashSet;
 
-use crate::fc::inline::PreparedInlines;
+use crate::fc::inline::{LineRecords, PreparedInlines};
 use crate::fc::measure_cache::MeasureCache;
 use crate::fragment::ChunkedMap;
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
@@ -41,6 +41,7 @@ pub struct LayoutCache {
     is_open: bool,
     pub(crate) measures: MeasureCache,
     pub(crate) prepared: PreparedInlines,
+    pub(crate) line_records: LineRecords,
 }
 
 impl LayoutCache {
@@ -210,6 +211,23 @@ impl LayoutCache {
     pub(crate) fn drop_box_answers(&mut self, box_id: BoxId) {
         self.measures.drop_box(box_id);
         self.prepared.forget(box_id);
+        self.line_records.forget(box_id);
+    }
+
+    /// Forget the prepared content and the record of a box whose text changed.
+    pub(crate) fn forget_prepared(&mut self, box_id: BoxId) {
+        self.prepared.forget(box_id);
+        self.line_records.forget(box_id);
+    }
+
+    /// Forget the prepared content and records that can hold the old style of a box.
+    pub(crate) fn forget_prepared_around(
+        &mut self,
+        boxes: &crate::box_tree::BoxTree,
+        box_id: BoxId,
+    ) {
+        self.prepared.forget_around(boxes, box_id);
+        self.line_records.forget_around(boxes, box_id);
     }
 
     pub fn insert(&mut self, box_id: BoxId, entry: LayoutCacheEntry) {
@@ -241,6 +259,7 @@ impl LayoutCache {
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
         self.measures.keep_boxes(&new_id);
         self.prepared = PreparedInlines::default();
+        self.line_records.keep_boxes(&new_id);
         self.last.rename(new_id);
     }
 

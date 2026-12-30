@@ -26,6 +26,7 @@ mod fonts;
 mod geometry;
 mod layout;
 mod line_break;
+mod line_record;
 mod line_metrics;
 mod measure;
 mod render;
@@ -52,6 +53,7 @@ use crate::style_extract::{BoxStyle, ClearSide, FloatSide, PositionKind, TextAli
 use crate::{BoxId, FragmentId};
 use wave_text::font_choice::FontChoices;
 pub(crate) use prepared::PreparedInlines;
+pub(crate) use line_record::LineRecords;
 use alignment::{hanging_space, line_align};
 use collect::collect;
 use emit::trailing_only_items;
@@ -67,6 +69,8 @@ pub(crate) use geometry::central_split;
 pub(crate) use shape::leading_extents;
 #[cfg(test)]
 pub(crate) use render::{render_line_calls, reset_render_line_calls};
+#[cfg(test)]
+pub(crate) use shape::{shape_calls, reset_shape_calls};
 pub use layout::layout_inline;
 pub use measure::{measure_beside_floats, measure_inline};
 pub use scratch::InlineScratch;
@@ -130,7 +134,7 @@ pub(super) fn style_by_id<'a>(boxes: &'a BoxTree, dom_styles: &'a [BoxStyle], id
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Edge {
     node_id: Option<NodeId>,
     /// Whether this is an edge of a ruby.
@@ -739,8 +743,11 @@ mod tests;
 #[cfg(test)] mod inline_ruby_tests;
 }
 pub(crate) use inner::PreparedInlines;
+pub(crate) use inner::LineRecords;
 #[cfg(test)]
 pub(crate) use inner::{render_line_calls, reset_render_line_calls};
+#[cfg(test)]
+pub(crate) use inner::{shape_calls, reset_shape_calls};
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, has_native_look,
     leading_extents, node_language, resolve_style_font, rounded_metrics, run_font_box,

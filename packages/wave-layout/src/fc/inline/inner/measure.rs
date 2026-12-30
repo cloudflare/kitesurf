@@ -173,7 +173,7 @@ pub fn measure_beside_floats(
             relative_block: None,
             available: None,
         };
-        prepare(ctx, box_id, space, key, &mut s);
+        prepare(ctx, box_id, space, key, &mut s, false);
     }
     let mut atomic_space = space.clone();
     atomic_space.ignore_preferred_inline = false;

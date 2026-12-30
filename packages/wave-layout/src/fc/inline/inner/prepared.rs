@@ -1156,6 +1156,7 @@ pub(super) fn prepare(
     space: &ConstraintSpace,
     key: ContentKey,
     s: &mut InlineScratch,
+    record: bool,
 ) {
     let style_count = ctx.boxes.style_count();
     if let Some((content, styles)) = ctx.cache.prepared.get(root) {
@@ -1177,6 +1178,9 @@ pub(super) fn prepare(
     };
     collect(ctx, root, &space, key.relative_block, s);
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
+    if record {
+        ctx.cache.line_records.record(root, &key, s);
+    }
     // The first line gets its style from sources that every pass collects again.
     let can_outlive_pass =
         ctx.first_line_sources.is_empty() || !ctx.first_line_sources.contains_key(&root);

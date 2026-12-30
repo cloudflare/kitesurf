@@ -101,7 +101,11 @@ pub(super) fn replay_inline(
     {
         return None;
     }
-    let (border_inline, border_block) = (inline + pb_inline, record.height);
+    let border_inline = inline + pb_inline;
+    if (record.width - border_inline).abs() > FIT_SLACK {
+        return None;
+    }
+    let border_block = record.height;
     let block_origin = if establishes_bfc {
         0.0
     } else {
@@ -243,11 +247,7 @@ fn has_text_content(text: &str, white_space: WhiteSpaceMode) -> bool {
         || (!white_space.collapses_spaces() && text.chars().any(|c| !is_bidi_control_char(c)))
 }
 
-fn replay_box_nodes(
-    ctx: &mut LayoutCtx<'_>,
-    box_id: BoxId,
-    texts: &mut ReplayTexts,
-) -> Option<()> {
+fn replay_box_nodes(ctx: &mut LayoutCtx<'_>, box_id: BoxId, texts: &mut ReplayTexts) -> Option<()> {
     let mut stack: SmallVec<[BoxId; 8]> = ctx.boxes.children(box_id).collect();
     while let Some(id) = stack.pop() {
         let node = ctx.boxes.get(id).copied()?;

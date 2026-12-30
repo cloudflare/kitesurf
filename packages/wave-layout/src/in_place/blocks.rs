@@ -414,7 +414,7 @@ impl LayoutEngine {
             #[cfg(test)]
             crate::fragment_visits::visit();
             self.cache.forget_layout(box_id);
-            self.cache.prepared.forget(box_id);
+            self.cache.forget_prepared(box_id);
         }
         self.fragments.drop_subtree(id);
     }

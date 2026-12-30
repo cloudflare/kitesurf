@@ -6,7 +6,7 @@
 
 use std::cell::OnceCell;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
@@ -190,6 +190,7 @@ impl LayoutEngine {
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
         let metadata_changed = form_control_metadata_changed(&self.boxes, doc, Some(&text.fonts));
         let dirty = DirtyNodes::of(doc);
+        self.forget_changed_text_records(doc, &dirty);
         let needs_other_boxes = dirty.have_form_control(&self.boxes)
             || dirty.may_move_first_letter()
             || metadata_changed;
@@ -533,10 +534,29 @@ impl LayoutEngine {
         // The hash of a style leaves some values out, so the key of an old layout can still fit a
         // box that has a new style.
         for id in restyled {
-            self.cache.prepared.forget_around(&self.boxes, id);
+            self.cache.forget_prepared_around(&self.boxes, id);
             self.cache.invalidate_box(id);
         }
         true
+    }
+
+    /// A line record of a root that holds a changed text is about the old text.
+    fn forget_changed_text_records(&mut self, doc: &Document, dirty: &DirtyNodes<'_>) {
+        let replaced: FxHashMap<NodeId, NodeId> =
+            doc.replaced_texts().map(|(old, new)| (new, old)).collect();
+        for &node in dirty.nodes() {
+            if !dirty.is_text(node) {
+                continue;
+            }
+            let node = replaced.get(&node).copied().unwrap_or(node);
+            let Some(id) = self.fragments.inline_fragments_for_node(node).next() else {
+                continue;
+            };
+            let Some(box_id) = self.fragments.get(id).map(|fragment| fragment.box_id) else {
+                continue;
+            };
+            self.cache.line_records.forget_around(&self.boxes, box_id);
+        }
     }
 
     /// Carry the cached layouts of unchanged boxes over to their ids in `new_boxes`. A subgrid has

@@ -23,7 +23,7 @@ pub(super) struct BaselineShift {
 }
 
 /// Leading-inclusive extents of an inline box above and below its baseline.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BoxExtents {
     pub over: f32,
     pub under: f32,
@@ -354,5 +354,14 @@ impl BaselineShift {
             VerticalAlign::TextTop => over - parent().ascent,
             VerticalAlign::TextBottom => parent().descent - under,
         })
+    }
+
+    /// The shift and group, to record them and rebuild them in another pass.
+    pub(super) fn raw(self) -> (f32, u32) {
+        (self.shift, self.group)
+    }
+
+    pub(super) fn from_raw(shift: f32, group: u32) -> Self {
+        Self { shift, group }
     }
 }
