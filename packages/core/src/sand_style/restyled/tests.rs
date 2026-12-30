@@ -286,9 +286,6 @@ fn filter_reach_matches_stylo() {
         let html = format!("<div style=\"{decl}\"></div>");
         let (doc, styles) = styled_by_both(&html);
         let node = find(&doc, "div");
-        let stylo = doc.stylo_data(node).expect("data").borrow().styles.clone();
-        let want = crate::paint::damage::filter_reach(&stylo);
-        assert_eq!(styles_filter_reach(&styles, node), want, "{decl}");
-        assert_eq!(want, expected, "{decl}");
+        assert_eq!(styles_filter_reach(&styles, node), expected, "{decl}");
     }
 }

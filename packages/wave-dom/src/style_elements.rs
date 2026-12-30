@@ -297,6 +297,7 @@ impl Document {
         if let Some(change) = self.rule_change(node, &source) {
             drop(source);
             self.apply_rule_change(change);
+            self.trim_style_text(node);
             self.note_sand_style_changed(node);
             return;
         }

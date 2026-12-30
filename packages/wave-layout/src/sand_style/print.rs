@@ -52,9 +52,7 @@ pub fn page_box_of(index: &RuleIndex, flags: PagePseudo, name: Option<&str>) -> 
     type Matched<'a> = (&'a PageRule, Origin, u16, u32, Specificity);
     let mut has_selectors = false;
     let mut matched: Vec<Matched<'_>> = Vec::new();
-    let pages = index
-        .page_rules()
-        .filter(|r| r.origin == Origin::Author && r.owner.is_none());
+    let pages = index.page_rules().filter(|r| r.origin == Origin::Author);
     for rule in pages {
         let AtRuleValue::Page {
             selectors,

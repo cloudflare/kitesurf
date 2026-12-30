@@ -11,18 +11,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use kurbo::Affine;
 use serde::Serialize;
-use style::properties::ComputedValues;
-use style::properties::generated::longhands::position::computed_value::T as Position;
-use style::values::computed::basic_shape::ClipPath;
-use style::values::computed::CSSPixelLength;
-use style::values::generics::basic_shape::{GenericBasicShape, ShapeBox, ShapeGeometryBox};
-use style::values::specified::box_::DisplayOutside;
+use sand::computed::PositionKind;
 use wasm_bindgen::prelude::*;
 use wave_dom::element::ReplacedData;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
-use wave_layout::style_extract::{extract_box_style, LengthPctAuto};
+use wave_layout::style_extract::LengthPctAuto;
 use wave_layout::view::{Edges, LayoutView, Line, Piece, Rounded, ViewItem};
 use wave_layout::FragmentId;
 
@@ -823,14 +818,18 @@ fn svg_descendant_rect_for_node(
     let bbox = match svg_node_bbox(doc, tree, host, node_id, 0, clipped) {
         Some(bbox) => bbox,
         None if &**doc.tag_name(element) == "svg" => {
-            let styles = doc.primary_styles(node_id);
-            let hidden = styles
-                .as_deref()
-                .is_some_and(|styles| (*styles.get_display()).outside() == DisplayOutside::None);
+            let style = doc.dom.style_id(node_id);
+            let hidden = style.is_some_and(|style| {
+                let styles = doc.dom.styles();
+                crate::sand_style::host_geometry::display_outside_none(&styles.pool, style)
+            });
             if hidden {
                 return None;
             }
-            let css = styles.as_deref().map(extract_box_style);
+            let css = style.map(|style| {
+                let styles = doc.dom.styles();
+                wave_layout::sand_style::box_style(&styles.pool, style)
+            });
             let positive_px = |value: LengthPctAuto| match value {
                 LengthPctAuto::Px(px) if px.is_finite() && px > 0.0 => Some(px),
                 _ => None,
@@ -947,36 +946,6 @@ fn padding_edges_for_node(doc: &WaveDoc, node: NodeId, [l, t, r, b]: [f32; 4]) -
     ]
 }
 
-/// Whether `style` makes its element the containing block of `position: fixed` descendants.
-pub(crate) fn establishes_fixed_containing_block(style: &ComputedValues) -> bool {
-    use style::values::computed::{Perspective, Rotate, Scale, Translate};
-    use style::values::specified::box_::{Contain, WillChangeBits};
-
-    let box_style = style.get_box();
-    let transformed = !box_style.transform.0.is_empty()
-        || !matches!(box_style.translate, Translate::None)
-        || !matches!(box_style.rotate, Rotate::None)
-        || !matches!(box_style.scale, Scale::None)
-        || !matches!(box_style.perspective, Perspective::None);
-    let will_change = box_style.will_change.bits.intersects(
-        WillChangeBits::TRANSFORM
-            | WillChangeBits::PERSPECTIVE
-            | WillChangeBits::FIXPOS_CB_NON_SVG
-            | WillChangeBits::CONTAIN,
-    );
-    let contained = box_style
-        .contain
-        .intersects(Contain::LAYOUT | Contain::PAINT)
-        || *style.get_content_visibility() == style::values::computed::ContentVisibility::Auto;
-    let effects = style.get_effects();
-
-    transformed
-        || will_change
-        || contained
-        || !effects.filter.0.is_empty()
-        || !effects.backdrop_filter.0.is_empty()
-}
-
 fn containing_block_of(doc: &Document, node: NodeId) -> Option<NodeId> {
     use sand::computed::{DisplayMode, PositionKind};
     let position = doc.style_id(node).map_or(PositionKind::Static, |style| {
@@ -1016,19 +985,27 @@ fn containing_block_of(doc: &Document, node: NodeId) -> Option<NodeId> {
 }
 
 fn has_clip_path(doc: &Document, node: NodeId) -> bool {
-    doc.primary_styles(node)
-        .is_some_and(|styles| !matches!(styles.get_clip_path().clone(), ClipPath::None))
+    use sand::computed::shapes::ClipPathSpec;
+    let Some(style) = doc.style_id(node) else {
+        return false;
+    };
+    let styles = doc.styles();
+    matches!(
+        wave_paint::sand_style::interaction::clip_path(&styles.pool, style),
+        Some(ClipPathSpec::Inset { .. } | ClipPathSpec::Box(_))
+    )
 }
 
 fn clip_path_edges(doc: &WaveDoc, node: NodeId, [l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
-    let styles = doc.primary_styles(node)?;
-    let clip_path = styles.get_clip_path().clone();
+    use sand::computed::shapes::{ClipPathSpec, GeometryBox};
+    let style = doc.dom.style_id(node)?;
+    let styles = doc.dom.styles();
+    let pool = &styles.pool;
+    let spec = wave_paint::sand_style::interaction::clip_path(pool, style)?;
     let padding = node_padding(doc, node);
-    let reference = |geometry: &ShapeGeometryBox| match geometry {
-        ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => {
-            padding_edges_for_node(doc, node, [l, t, r, b])
-        }
-        ShapeGeometryBox::FillBox | ShapeGeometryBox::ShapeBox(ShapeBox::ContentBox) => {
+    let reference = |geometry: Option<GeometryBox>| match geometry {
+        Some(GeometryBox::PaddingBox) => padding_edges_for_node(doc, node, [l, t, r, b]),
+        Some(GeometryBox::FillBox | GeometryBox::ContentBox) => {
             let [l, t, r, b] = padding_edges_for_node(doc, node, [l, t, r, b]);
             [
                 l + padding.left,
@@ -1039,24 +1016,18 @@ fn clip_path_edges(doc: &WaveDoc, node: NodeId, [l, t, r, b]: [f32; 4]) -> Optio
         }
         _ => [l, t, r, b],
     };
-    match clip_path {
-        ClipPath::Box(geometry) => Some(reference(&geometry)),
-        ClipPath::Shape(shape, geometry) => {
-            let GenericBasicShape::Rect(inset) = &*shape else {
-                return None;
-            };
-            let [l, t, r, b] = reference(&geometry);
-            let px = |lp: &style::values::computed::LengthPercentage, basis: f32| {
-                lp.resolve(CSSPixelLength::new(basis)).px()
-            };
+    match spec {
+        ClipPathSpec::Box(geometry) => Some(reference(Some(*geometry))),
+        ClipPathSpec::Inset { edges, box_, .. } => {
+            let [l, t, r, b] = reference(*box_);
             let (w, h) = (r - l, b - t);
-            let left = l + px(&inset.rect.3, w);
-            let top = t + px(&inset.rect.0, h);
+            let left = l + crate::sand_style::host_geometry::resolve_length(pool, edges[3], w);
+            let top = t + crate::sand_style::host_geometry::resolve_length(pool, edges[0], h);
             Some([
                 left,
                 top,
-                (r - px(&inset.rect.1, w)).max(left),
-                (b - px(&inset.rect.2, h)).max(top),
+                (r - crate::sand_style::host_geometry::resolve_length(pool, edges[1], w)).max(left),
+                (b - crate::sand_style::host_geometry::resolve_length(pool, edges[2], h)).max(top),
             ])
         }
         _ => None,
@@ -1241,7 +1212,7 @@ fn is_fixed_offset_parent(doc: &Document, node: NodeId) -> bool {
         )
 }
 
-fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Option<NodeId> {
+fn offset_parent_of(doc: &Document, node: NodeId, own_position: PositionKind) -> Option<NodeId> {
     // Without shadow roots, each flat-tree ancestor is a DOM ancestor too.
     // Only slotted content needs the extra walk to exclude shadow-only parents.
     let has_shadow_roots = doc.has_shadow_roots();
@@ -1259,7 +1230,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
                 .or_else(|| flat_tree_parent(doc, id));
         }
     }
-    let mut need_fixed_cb = own_position == Position::Fixed;
+    let mut need_fixed_cb = own_position == PositionKind::Fixed;
     let mut cur = flat_tree_parent(doc, node);
     for _ in 0..4096 {
         let Some(pid) = cur else {
@@ -1269,20 +1240,17 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
             break;
         };
         if p.kind == NodeKind::Element && generates_box(doc, pid) {
-            let styles = doc.primary_styles(pid);
-            let p_position = styles
-                .as_deref()
-                .map_or(Position::Static, |styles| *styles.get_box().get_position());
-            let p_contained = styles.as_deref().is_some_and(|styles| {
-                let box_style = styles.get_box();
-                *styles.get_content_visibility() == style::values::computed::ContentVisibility::Auto
-                    || box_style.contain.intersects(
-                        style::values::specified::box_::Contain::LAYOUT
-                            | style::values::specified::box_::Contain::PAINT
-                            | style::values::specified::box_::Contain::CONTENT
-                            | style::values::specified::box_::Contain::STRICT,
+            let (p_position, p_contained) = match doc.style_id(pid) {
+                Some(style) => {
+                    let styles = doc.styles();
+                    let pool = &styles.pool;
+                    (
+                        pool.get(style).position,
+                        crate::sand_style::host_geometry::establishes_containing_block(pool, style),
                     )
-            });
+                }
+                None => (PositionKind::Static, false),
+            };
             let p_is_ancestor = !has_shadow_roots || ancestors.contains(&pid);
             if need_fixed_cb {
                 if !is_fixed_offset_parent(doc, pid) {
@@ -1292,15 +1260,19 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
                 if p_is_ancestor {
                     return Some(pid);
                 }
-                need_fixed_cb = p_position == Position::Fixed;
+                need_fixed_cb = p_position == PositionKind::Fixed;
             } else if p_is_ancestor {
                 let p_name = doc.element(pid).map_or("", |el| &**doc.tag_name(el));
                 let table_part =
-                    own_position == Position::Static && matches!(p_name, "td" | "th" | "table");
-                if p_position != Position::Static || p_name == "body" || table_part || p_contained {
+                    own_position == PositionKind::Static && matches!(p_name, "td" | "th" | "table");
+                if p_position != PositionKind::Static
+                    || p_name == "body"
+                    || table_part
+                    || p_contained
+                {
                     return Some(pid);
                 }
-            } else if p_position == Position::Fixed {
+            } else if p_position == PositionKind::Fixed {
                 need_fixed_cb = true;
             }
         }
@@ -1669,10 +1641,15 @@ impl DomHandle {
             return Some(zero());
         }
         let own_position = doc
-            .primary_styles(node)
-            .map_or(Position::Static, |styles| *styles.get_box().get_position());
-        let boxless = doc.primary_styles(node).map_or(true, |styles| {
-            (*styles.get_display()).outside() == DisplayOutside::None
+            .dom
+            .style_id(node)
+            .map_or(PositionKind::Static, |style| {
+                let styles = doc.dom.styles();
+                styles.pool.get(style).position
+            });
+        let boxless = doc.dom.style_id(node).map_or(true, |style| {
+            let styles = doc.dom.styles();
+            crate::sand_style::host_geometry::display_outside_none(&styles.pool, style)
         });
         if boxless || !generates_box(&doc.dom, node) || !in_rendered_flat_tree(&doc.dom, node) {
             return Some(zero());

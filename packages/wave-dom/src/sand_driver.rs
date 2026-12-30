@@ -449,7 +449,16 @@ impl SandStyles {
             &limits,
             &mut report,
         );
-        self.last_report = report;
+        for entry in report {
+            let seen = self
+                .last_report
+                .iter_mut()
+                .find(|seen| seen.node == entry.node && seen.pseudo == entry.pseudo);
+            match seen {
+                Some(seen) => seen.new = entry.new,
+                None => self.last_report.push(entry),
+            }
+        }
         self.full = false;
         self.styled_once = true;
         self.update_animations(doc, now_ms, prev_len);
