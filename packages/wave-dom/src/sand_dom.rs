@@ -11,7 +11,6 @@ use sand::conditional::eval_media_query_list;
 use sand::dom::{DefaultFontMetrics, DomView, ElementState, MediaEnv, MediaType, NamespaceId, NodeId};
 use sand::limits::StyleLimits;
 use sand::SandConfig;
-use style::queries::values::PrefersReducedMotion;
 use stylo_dom::ElementState as StyloState;
 use crate::element::{ElementData, EL_HAS_ID, EL_HAS_PART, EL_HAS_STYLE_ATTR};
 use crate::{Document, NodeId as WaveNodeId, NodeKind};
@@ -459,12 +458,16 @@ impl MediaEnv for SandDom<'_> {
         self.doc.is_dark_color_scheme()
     }
     fn prefers_reduced_motion(&self) -> bool {
-        self.doc
-            .stylist()
-            .device()
-            .media_data()
-            .prefers_reduced_motion
-            == PrefersReducedMotion::Reduce
+        self.doc.media_features().reduced_motion
+    }
+    fn prefers_contrast(&self) -> sand::dom::PrefersContrast {
+        self.doc.media_features().contrast
+    }
+    fn forced_colors_active(&self) -> bool {
+        self.doc.media_features().forced_colors
+    }
+    fn color_gamut(&self) -> sand::dom::ColorGamut {
+        self.doc.media_features().color_gamut
     }
 }
 

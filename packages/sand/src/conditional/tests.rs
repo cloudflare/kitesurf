@@ -9,6 +9,7 @@ fn mq(query: &str) -> bool {
         media_type: MediaType::Screen,
         dark: true,
         reduced_motion: true,
+        ..Default::default()
     };
     eval_media_query_list(query, &media, &StyleLimits::default())
 }
@@ -46,6 +47,24 @@ fn boolean_and_general_enclosed_media_conditions() {
     assert!(eval("(prefers-color-scheme)"));
     assert!(!eval("(prefers-reduced-motion)"));
     assert!(eval("(foo(1) or (min-width: 1px))"));
+}
+
+#[test]
+fn emulated_contrast_forced_colors_and_gamut_match() {
+    let media = DefaultMediaEnv {
+        contrast: crate::dom::PrefersContrast::More,
+        forced_colors: true,
+        gamut: crate::dom::ColorGamut::P3,
+        ..Default::default()
+    };
+    let eval = |query: &str| eval_media_query_list(query, &media, &StyleLimits::default());
+    assert!(eval("(prefers-contrast: more)"));
+    assert!(!eval("(prefers-contrast: less)"));
+    assert!(eval("(forced-colors: active)"));
+    assert!(!eval("(forced-colors: none)"));
+    assert!(eval("(color-gamut: srgb)"));
+    assert!(eval("(color-gamut: p3)"));
+    assert!(!eval("(color-gamut: rec2020)"));
 }
 
 #[test]
@@ -287,6 +306,7 @@ fn media_condition_depth_reduces_calc_limits() {
         media_type: MediaType::Screen,
         dark: true,
         reduced_motion: true,
+        ..Default::default()
     };
     let leaf = "(width > calc(calc(1px)))";
     assert!(eval_media_query_list(leaf, &media, &limits));

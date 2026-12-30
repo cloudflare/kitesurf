@@ -92,6 +92,25 @@ pub enum MediaType {
     Print = 1,
 }
 
+/// `prefers-contrast` value.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PrefersContrast {
+    #[default]
+    NoPreference,
+    More,
+    Less,
+    Custom,
+}
+
+/// Display color gamut, ordered from narrowest to widest.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ColorGamut {
+    #[default]
+    Srgb,
+    P3,
+    Rec2020,
+}
+
 /// Static-generic media environment provided by the host.
 pub trait MediaEnv {
     fn viewport_width(&self) -> f32;
@@ -107,6 +126,15 @@ pub trait MediaEnv {
     }
     fn prefers_reduced_motion(&self) -> bool {
         false
+    }
+    fn prefers_contrast(&self) -> PrefersContrast {
+        PrefersContrast::NoPreference
+    }
+    fn forced_colors_active(&self) -> bool {
+        false
+    }
+    fn color_gamut(&self) -> ColorGamut {
+        ColorGamut::Srgb
     }
     fn color_bits(&self) -> u8 {
         8
@@ -186,6 +214,9 @@ pub struct DefaultMediaEnv {
     pub media_type: MediaType,
     pub dark: bool,
     pub reduced_motion: bool,
+    pub contrast: PrefersContrast,
+    pub forced_colors: bool,
+    pub gamut: ColorGamut,
 }
 
 impl Default for DefaultMediaEnv {
@@ -197,6 +228,9 @@ impl Default for DefaultMediaEnv {
             media_type: MediaType::Screen,
             dark: false,
             reduced_motion: false,
+            contrast: PrefersContrast::NoPreference,
+            forced_colors: false,
+            gamut: ColorGamut::Srgb,
         }
     }
 }
@@ -219,6 +253,15 @@ impl MediaEnv for DefaultMediaEnv {
     }
     fn prefers_reduced_motion(&self) -> bool {
         self.reduced_motion
+    }
+    fn prefers_contrast(&self) -> PrefersContrast {
+        self.contrast
+    }
+    fn forced_colors_active(&self) -> bool {
+        self.forced_colors
+    }
+    fn color_gamut(&self) -> ColorGamut {
+        self.gamut
     }
 }
 

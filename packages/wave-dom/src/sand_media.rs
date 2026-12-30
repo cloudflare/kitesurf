@@ -15,7 +15,7 @@ use sand::selectors::{
 use sand::NodeId as SandNodeId;
 
 use crate::sand_dom::SandDom;
-use crate::{Document, NodeId, NodeKind, QuirksMode, Viewport};
+use crate::{Document, MediaFeatures, NodeId, NodeKind, QuirksMode, Viewport};
 
 type Env<'a> = &'a dyn MediaEnv;
 
@@ -32,6 +32,7 @@ pub fn make_media_data(
     _quirks_mode: QuirksMode,
     print_media: bool,
     dark_scheme: bool,
+    features: MediaFeatures,
 ) -> DefaultMediaEnv {
     DefaultMediaEnv {
         width: viewport.width,
@@ -43,7 +44,10 @@ pub fn make_media_data(
             MediaType::Screen
         },
         dark: dark_scheme,
-        reduced_motion: false,
+        reduced_motion: features.reduced_motion,
+        contrast: features.contrast,
+        forced_colors: features.forced_colors,
+        gamut: features.color_gamut,
     }
 }
 

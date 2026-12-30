@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use crate::dom::{MediaEnv, MediaType};
+use crate::dom::{ColorGamut, MediaEnv, MediaType, PrefersContrast};
 use crate::limits::StyleLimits;
 use crate::properties::{lookup_property, lookup_shorthand};
 use crate::selectors::{parse_selector_list, PseudoElement, SelectorOp};
@@ -628,6 +628,9 @@ enum MediaFeatureKind {
     Resolution,
     Color,
     Number,
+    Contrast,
+    ForcedColors,
+    Gamut,
     /// Accepted keywords with whether each matches, and the boolean form.
     Fixed(&'static [(&'static str, bool)], bool),
 }
@@ -663,34 +666,17 @@ const MEDIA_FEATURES: &[(&str, MediaFeatureKind)] = &[
         "overflow-inline",
         MediaFeatureKind::Fixed(&[("none", false), ("scroll", true)], true),
     ),
-    (
-        "color-gamut",
-        MediaFeatureKind::Fixed(&[("srgb", true), ("p3", false), ("rec2020", false)], true),
-    ),
+    ("color-gamut", MediaFeatureKind::Gamut),
     (
         "dynamic-range",
         MediaFeatureKind::Fixed(&[("standard", true), ("high", false)], true),
     ),
-    (
-        "prefers-contrast",
-        MediaFeatureKind::Fixed(
-            &[
-                ("no-preference", true),
-                ("more", false),
-                ("less", false),
-                ("custom", false),
-            ],
-            false,
-        ),
-    ),
+    ("prefers-contrast", MediaFeatureKind::Contrast),
     (
         "prefers-reduced-transparency",
         MediaFeatureKind::Fixed(&[("no-preference", true), ("reduce", false)], false),
     ),
-    (
-        "forced-colors",
-        MediaFeatureKind::Fixed(&[("none", true), ("active", false)], false),
-    ),
+    ("forced-colors", MediaFeatureKind::ForcedColors),
     (
         "display-mode",
         MediaFeatureKind::Fixed(
@@ -783,6 +769,13 @@ fn eval_named_feature(
             media.prefers_reduced_motion(),
         ),
         MediaFeatureKind::Hover | MediaFeatureKind::Pointer => interaction_matches(kind, value),
+        MediaFeatureKind::Contrast => {
+            contrast_keyword(value).map(|v| v == media.prefers_contrast())
+        }
+        MediaFeatureKind::ForcedColors => {
+            enum_value(value, "active", "none", media.forced_colors_active())
+        }
+        MediaFeatureKind::Gamut => gamut_keyword(value).map(|v| v <= media.color_gamut()),
         MediaFeatureKind::Fixed(values, _) => values
             .iter()
             .find(|(keyword, _)| crate::ascii::eq_ci(value, keyword))
@@ -800,6 +793,11 @@ fn boolean_feature(name: &str, media: &dyn MediaEnv) -> Option<bool> {
     match kind {
         MediaFeatureKind::Orientation | MediaFeatureKind::ColorScheme => Some(true),
         MediaFeatureKind::ReducedMotion => Some(media.prefers_reduced_motion()),
+        MediaFeatureKind::Contrast => {
+            Some(media.prefers_contrast() != PrefersContrast::NoPreference)
+        }
+        MediaFeatureKind::ForcedColors => Some(media.forced_colors_active()),
+        MediaFeatureKind::Gamut => Some(true),
         MediaFeatureKind::Fixed(_, boolean) => Some(boolean),
         _ => Some(feature_actual(known, media)? > 0.0),
     }
@@ -814,6 +812,29 @@ fn enum_value(value: &str, yes: &str, no: &str, flag: bool) -> Option<bool> {
         return Some(!flag);
     }
     None
+}
+
+fn contrast_keyword(value: &str) -> Option<PrefersContrast> {
+    let keys = [
+        ("no-preference", PrefersContrast::NoPreference),
+        ("more", PrefersContrast::More),
+        ("less", PrefersContrast::Less),
+        ("custom", PrefersContrast::Custom),
+    ];
+    keys.iter()
+        .find(|(name, _)| crate::ascii::eq_ci(value, name))
+        .map(|(_, contrast)| *contrast)
+}
+
+fn gamut_keyword(value: &str) -> Option<ColorGamut> {
+    let keys = [
+        ("srgb", ColorGamut::Srgb),
+        ("p3", ColorGamut::P3),
+        ("rec2020", ColorGamut::Rec2020),
+    ];
+    keys.iter()
+        .find(|(name, _)| crate::ascii::eq_ci(value, name))
+        .map(|(_, gamut)| *gamut)
 }
 
 fn interaction_matches(kind: MediaFeatureKind, value: &str) -> Option<bool> {

@@ -23,6 +23,7 @@ impl Document {
             self.quirks_mode,
             self.is_print_media(),
             self.is_dark_color_scheme(),
+            self.media_features(),
         );
         let new_color_scheme = media_data.prefers_color_scheme;
         self.stylist.device_mut().set_media_data(media_data);
@@ -69,6 +70,7 @@ impl Document {
                 self.quirks_mode,
                 self.is_print_media(),
                 self.is_dark_color_scheme(),
+                self.media_features(),
             );
             let quirks = self.quirks_mode;
             for index in 0..self.shadows.len() as u32 {
@@ -396,6 +398,7 @@ impl Document {
                 mode,
                 self.is_print_media(),
                 self.is_dark_color_scheme(),
+                self.media_features(),
             );
             self.stylist.device_mut().set_media_data(media_data);
             let sheet = DocumentStyleSheet(cached_ua_sheets().quirks.clone());

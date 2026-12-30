@@ -689,6 +689,7 @@ pub(crate) struct RareDocumentData {
     pub url_target_dirty: bool,
     pub print_media: bool,
     pub dark_color_scheme: bool,
+    pub media_features: MediaFeatures,
     pub terminal_ua: bool,
     pub preserve_damage: bool,
     pub emptied: Option<Emptied>,
@@ -703,6 +704,15 @@ pub(crate) struct RareDocumentData {
     pub(crate) sand_selector_cache: RefCell<FxHashMap<Arc<str>, sand::selectors::SelectorList>>,
     /// Offscreen `content-visibility: auto` containers whose descendants Stylo skips.
     pub style_skipped: FxHashSet<NodeId>,
+}
+
+/// Media features that a client can emulate on the document.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MediaFeatures {
+    pub reduced_motion: bool,
+    pub contrast: sand::dom::PrefersContrast,
+    pub forced_colors: bool,
+    pub color_gamut: sand::dom::ColorGamut,
 }
 
 /// An element that just lost `text`, its only child. Other text in its place would leave the
@@ -940,7 +950,13 @@ impl Document {
         let root_index = nodes.alloc(TreeLinks::new(NodeKind::Document));
         let root = NodeId::from_index(root_index).unwrap_or(NodeId::OVERFLOW);
         let url_extra_data = UrlExtraData::from(base_url.clone());
-        let device = make_stylo_device(viewport, QuirksMode::NoQuirks, false, false);
+        let device = make_stylo_device(
+            viewport,
+            QuirksMode::NoQuirks,
+            false,
+            false,
+            MediaFeatures::default(),
+        );
         let mut stylist = Box::new(Stylist::new(device, QuirksMode::NoQuirks));
         let sheets = cached_ua_sheets();
         let shared_lock = sheets.lock.clone();
@@ -1131,6 +1147,24 @@ impl Document {
             return;
         }
         self.rare_doc_mut().dark_color_scheme = dark;
+        self.rebuild_device_and_dirty_styles();
+        self.note_sand_sheets_changed();
+    }
+
+    /// The emulated media features of the document.
+    #[inline]
+    pub fn media_features(&self) -> MediaFeatures {
+        self.rare_doc
+            .as_deref()
+            .map_or(MediaFeatures::default(), |rare| rare.media_features)
+    }
+
+    /// Replace the emulated media features and restyle what their change flips.
+    pub fn set_media_features(&mut self, features: MediaFeatures) {
+        if self.media_features() == features {
+            return;
+        }
+        self.rare_doc_mut().media_features = features;
         self.rebuild_device_and_dirty_styles();
         self.note_sand_sheets_changed();
     }

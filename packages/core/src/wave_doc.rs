@@ -377,8 +377,9 @@ pub struct WaveDoc {
     marker_image_urls: FxHashSet<String>,
     content_image_urls: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
-    // The shadow roots whose sheets asked for the imports still in flight, by URL.
-    import_shadow_roots: FxHashMap<String, NodeId>,
+    // The conditions of each import waiting for its stylesheet, by URL.
+    import_placements: FxHashMap<String, Vec<ImportPlacement>>,
+    next_import_layer: u32,
     pub pending_redraw: Arc<AtomicBool>,
     pub last_resolve_layout_changed: bool,
     pub last_resolve_had_construct_damage: bool,
@@ -644,7 +645,8 @@ impl WaveDoc {
             marker_image_urls: FxHashSet::default(),
             content_image_urls: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
-            import_shadow_roots: FxHashMap::default(),
+            import_placements: FxHashMap::default(),
+            next_import_layer: 0,
             pending_redraw: Arc::new(AtomicBool::new(false)),
             last_resolve_layout_changed: false,
             last_resolve_had_construct_damage: false,
@@ -2872,6 +2874,7 @@ impl WaveDoc {
     /// Deliver a fetched stylesheet and queue its imports and font faces.
     pub fn deliver_stylesheet(&mut self, node_id: Option<NodeId>, url: &str, css: &str) {
         let mut shadow = None;
+        let mut placements = Vec::new();
         if let Some(node) = node_id {
             let media = self
                 .dom
@@ -2881,23 +2884,41 @@ impl WaveDoc {
             self.dom.add_linked_stylesheet(node, css, media.as_deref());
             let index = self.dom.author_stylesheets().count().saturating_sub(1);
             self.loaded_stylesheets.insert(node, index);
-            self.loaded_stylesheet_media.insert(node, media);
+            self.loaded_stylesheet_media.insert(node, media.clone());
             self.resource_nodes.insert(node);
             shadow = wave_dom::flat_tree::containing_shadow_root(&self.dom, node);
-        } else if let Some(root) = self.import_shadow_roots.remove(url) {
-            if self.dom.links(root).is_none() {
-                return;
-            }
-            self.dom.add_shadow_stylesheet(root, css);
-            shadow = Some(root);
+            placements.push(ImportPlacement {
+                shadow,
+                media: media
+                    .filter(|text| !text.trim().is_empty())
+                    .into_iter()
+                    .collect(),
+                layer: None,
+            });
         } else {
-            self.dom.add_author_stylesheet(css);
+            placements = self.import_placements.remove(url).unwrap_or_default();
+            if placements.is_empty() {
+                placements.push(ImportPlacement::default());
+            }
+            for placement in &placements {
+                let wrapped = wrap_import_css(css, placement);
+                if let Some(root) = placement.shadow {
+                    if self.dom.links(root).is_none() {
+                        continue;
+                    }
+                    self.dom.add_shadow_stylesheet(root, &wrapped);
+                } else {
+                    self.dom.add_author_stylesheet(&wrapped);
+                }
+            }
         }
         self.queue_font_faces_from_document();
         // An imported sheet applies on its own, whatever the state of the one that imports it.
         // So one that is not in use must not bring any.
         if node_id.and_then(|node| self.dom.stylesheet_disabled(node)) != Some(true) {
-            self.request_css_imports(url, css, shadow);
+            for placement in &placements {
+                self.request_css_imports(url, css, placement);
+            }
         }
         // A local sheet restyles only what its rules match, and the restyle reports the layout,
         // box and counter damage of what changed. Any other sheet sets the full damage itself.
@@ -3703,26 +3724,49 @@ impl WaveDoc {
     }
 
     /// Fetch what a sheet imports. The rules of a sheet in a shadow tree stay in that tree.
-    fn request_css_imports(&mut self, sheet_url: &str, css: &str, shadow: Option<NodeId>) {
-        let imports = extract_css_import_urls(css);
+    fn request_css_imports(&mut self, sheet_url: &str, css: &str, parent: &ImportPlacement) {
+        let imports = extract_css_imports(css);
         if imports.is_empty() {
             return;
         }
         let base = Url::parse(sheet_url).ok();
+        let limits = sand::limits::StyleLimits::default();
         for import in imports {
+            if let Some(supports) = &import.supports {
+                if !sand::conditional::eval_supports_condition(supports, &limits) {
+                    continue;
+                }
+            }
             let resolved = base
                 .as_ref()
-                .and_then(|base| base.join(&import).ok())
+                .and_then(|base| base.join(&import.url).ok())
                 .map(|url| url.to_string())
-                .or_else(|| self.resolve_url(&import));
+                .or_else(|| self.resolve_url(&import.url));
             let Some(resolved) = resolved else {
                 continue;
             };
+            let mut media = parent.media.clone();
+            if let Some(condition) = import.media {
+                media.push(condition);
+            }
+            let layer = combine_layer(
+                parent.layer.as_deref(),
+                import.layer.as_deref(),
+                &mut self.next_import_layer,
+            );
+            let placement = ImportPlacement {
+                shadow: parent.shadow,
+                media,
+                layer,
+            };
             if self.requested_stylesheets.insert(resolved.clone()) {
-                if let Some(shadow) = shadow {
-                    self.import_shadow_roots.insert(resolved.clone(), shadow);
-                }
+                self.import_placements
+                    .insert(resolved.clone(), vec![placement]);
                 self.fetch_resource(resolved, "Stylesheet", None, None);
+            } else if let Some(list) = self.import_placements.get_mut(&resolved) {
+                if !list.contains(&placement) {
+                    list.push(placement);
+                }
             }
         }
     }
@@ -4817,58 +4861,208 @@ fn face_covers_text(ranges: Option<&[(u32, u32)]>, text: &str) -> bool {
     })
 }
 
-fn extract_css_import_urls(css: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut rest = css;
-    // A terminator missing from the rest of `css` stays missing as `rest` only moves forward.
-    let (mut no_paren, mut no_double_quote, mut no_single_quote) = (false, false, false);
-    while let Some(index) = rest.find("@import") {
-        let after = &rest[index + "@import".len()..];
-        let trimmed = after.trim_start();
-        let url_after = trimmed.strip_prefix("url(").filter(|_| !no_paren);
-        if let Some(after_url) = url_after {
-            if let Some(end) = after_url.find(')') {
-                let inner = after_url[..end].trim().trim_matches('"').trim_matches('\'');
-                push_import_url(&mut urls, inner);
-                rest = &after_url[end + 1..];
-                continue;
-            }
-            no_paren = true;
-        }
-        let quote = trimmed
-            .chars()
-            .next()
-            .filter(|ch| *ch == '"' || *ch == '\'');
-        if let Some(quote) = quote {
-            let missing = if quote == '"' {
-                no_double_quote
-            } else {
-                no_single_quote
-            };
-            if !missing {
-                let after_quote = &trimmed[1..];
-                if let Some(end) = after_quote.find(quote) {
-                    push_import_url(&mut urls, &after_quote[..end]);
-                    rest = &after_quote[end + 1..];
-                    continue;
-                }
-                if quote == '"' {
-                    no_double_quote = true;
-                } else {
-                    no_single_quote = true;
-                }
-            }
-        }
-        rest = &rest[index + 1..];
-    }
-    urls
+/// One `@import` rule with the conditions that gate it.
+#[derive(Clone, Debug)]
+struct CssImport {
+    url: String,
+    media: Option<String>,
+    /// `None` for no layer, `Some("")` for an anonymous layer, else the layer name.
+    layer: Option<String>,
+    supports: Option<String>,
 }
 
-/// Adds an `@import` URL to `urls` unless it is empty.
-fn push_import_url(urls: &mut Vec<String>, inner: &str) {
-    if !inner.is_empty() {
-        urls.push(inner.to_string());
+/// Where an imported sheet belongs and the conditions that gate it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ImportPlacement {
+    shadow: Option<NodeId>,
+    media: Vec<String>,
+    layer: Option<String>,
+}
+
+fn skip_css_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let Some(rest) = text.strip_prefix("/*") else {
+            return text;
+        };
+        let Some(end) = rest.find("*/") else {
+            return "";
+        };
+        text = &rest[end + 2..];
     }
+}
+
+/// Index of the closing paren of an open group, or of the `;` ending a statement.
+fn scan_end(text: &str, depth: usize, semicolon: bool) -> Option<usize> {
+    let (mut depth, mut quote, mut escaped) = (depth, None::<char>, false);
+    for (index, ch) in text.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && !semicolon {
+                    return Some(index);
+                }
+            }
+            ';' if semicolon && depth == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    semicolon.then_some(text.len())
+}
+
+fn strip_keyword_ci<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    let head = text.get(..keyword.len())?;
+    if !head.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    let rest = &text[keyword.len()..];
+    match rest.chars().next() {
+        None => Some(rest),
+        Some(ch) if ch.is_whitespace() || ch == '(' || ch == '/' => Some(rest),
+        _ => None,
+    }
+}
+
+fn parse_import_url(text: &str) -> Option<(String, &str)> {
+    let text = skip_css_trivia(text);
+    if text.len() >= 4 && text[..4].eq_ignore_ascii_case("url(") {
+        let after = &text[4..];
+        let end = scan_end(after, 1, false)?;
+        let inner = after[..end].trim().trim_matches('"').trim_matches('\'');
+        return (!inner.is_empty()).then(|| (inner.to_string(), &after[end + 1..]));
+    }
+    let quote = text.chars().next().filter(|ch| *ch == '"' || *ch == '\'')?;
+    let after = &text[1..];
+    let end = after.find(quote)?;
+    let inner = &after[..end];
+    (!inner.is_empty()).then(|| (inner.to_string(), &after[end + 1..]))
+}
+
+fn parse_import_prelude(mut prelude: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut layer = None;
+    let mut supports = None;
+    loop {
+        prelude = skip_css_trivia(prelude);
+        if prelude.is_empty() {
+            break;
+        }
+        let mut keyword = None;
+        for (name, slot) in [("layer", &mut layer), ("supports", &mut supports)] {
+            let Some(rest) = strip_keyword_ci(prelude, name) else {
+                continue;
+            };
+            let rest = skip_css_trivia(rest);
+            let Some(inner) = rest.strip_prefix('(').and_then(|t| scan_end(t, 1, false)) else {
+                if name == "layer" {
+                    *slot = Some(String::new());
+                    prelude = rest;
+                    keyword = Some(());
+                }
+                break;
+            };
+            let text = rest[1..1 + inner].trim();
+            *slot = Some(text.to_string());
+            prelude = &rest[inner + 2..];
+            keyword = Some(());
+            break;
+        }
+        if keyword.is_some() {
+            continue;
+        }
+        let media = prelude.trim();
+        if !media.is_empty() {
+            return (layer, supports, Some(media.to_string()));
+        }
+        break;
+    }
+    (layer, supports, None)
+}
+
+fn extract_css_imports(css: &str) -> Vec<CssImport> {
+    let limits = sand::limits::StyleLimits::default();
+    let parsed = sand::syntax::parse_stylesheet(css, &limits);
+    let mut imports = Vec::new();
+    for rule in &parsed.rules {
+        let sand::syntax::Rule::At(at) = rule else {
+            continue;
+        };
+        if !at
+            .name_span
+            .slice(css)
+            .trim()
+            .eq_ignore_ascii_case("@import")
+        {
+            continue;
+        }
+        let prelude = at.prelude_span.slice(css);
+        let Some((url, after_url)) = parse_import_url(prelude) else {
+            continue;
+        };
+        let (layer, supports, media) = parse_import_prelude(after_url);
+        imports.push(CssImport {
+            url,
+            media,
+            layer,
+            supports,
+        });
+    }
+    imports
+}
+
+fn combine_layer(parent: Option<&str>, own: Option<&str>, next: &mut u32) -> Option<String> {
+    match (parent, own) {
+        (None, None) => None,
+        (Some(parent), None) => Some(parent.to_string()),
+        (Some(parent), Some("")) => {
+            let id = *next;
+            *next += 1;
+            Some(format!("{parent}.__ks_import_layer_{id}"))
+        }
+        (_, Some("")) => {
+            let id = *next;
+            *next += 1;
+            Some(format!("__ks_import_layer_{id}"))
+        }
+        (None, Some(name)) => Some(name.to_string()),
+        (Some(parent), Some(name)) => Some(format!("{parent}.{name}")),
+    }
+}
+
+fn wrap_import_css(css: &str, placement: &ImportPlacement) -> String {
+    if placement.media.is_empty() && placement.layer.is_none() {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len() + 64);
+    if let Some(layer) = &placement.layer {
+        out.push_str("@layer ");
+        out.push_str(layer);
+        out.push_str(" { ");
+    }
+    for media in &placement.media {
+        out.push_str("@media ");
+        out.push_str(media);
+        out.push_str(" { ");
+    }
+    out.push_str(css);
+    for _ in &placement.media {
+        out.push_str(" }");
+    }
+    if placement.layer.is_some() {
+        out.push_str(" }");
+    }
+    out
 }
 
 const STYLE_DIRTY_BITS: u8 = wave_dom::NODE_STYLE_DIRTY

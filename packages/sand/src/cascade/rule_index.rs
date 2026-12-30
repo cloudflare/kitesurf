@@ -2718,7 +2718,8 @@ impl MediaEnv for &dyn MediaEnv {
     forward_media_env!(
         viewport_width -> f32, viewport_height -> f32, device_pixel_ratio -> f32,
         media_type -> MediaType, prefers_dark_color_scheme -> bool, prefers_reduced_motion -> bool,
-        color_bits -> u8,
+        prefers_contrast -> crate::dom::PrefersContrast, forced_colors_active -> bool,
+        color_gamut -> crate::dom::ColorGamut, color_bits -> u8,
     );
 }
 

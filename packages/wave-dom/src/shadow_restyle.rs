@@ -55,6 +55,7 @@ impl Document {
             self.quirks_mode,
             self.is_print_media(),
             self.is_dark_color_scheme(),
+            self.media_features(),
         );
         let custom_media = CustomMediaMap::default();
         let guard = self.shared_lock.read();

@@ -14,6 +14,7 @@ mod inner_text;
 mod font_arrival_reshape;
 mod font_face_unicode_range;
 mod id_map;
+mod import_conditions;
 mod lang_selector;
 mod node_handle;
 mod node_identity;

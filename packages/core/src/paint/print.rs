@@ -129,6 +129,29 @@ fn cleanup_stream_page(doc: &mut WaveDoc) -> std::thread::Result<()> {
     }))
 }
 
+fn parse_contrast(value: &str) -> Option<sand::dom::PrefersContrast> {
+    let keys = [
+        ("no-preference", sand::dom::PrefersContrast::NoPreference),
+        ("more", sand::dom::PrefersContrast::More),
+        ("less", sand::dom::PrefersContrast::Less),
+        ("custom", sand::dom::PrefersContrast::Custom),
+    ];
+    keys.iter()
+        .find(|(name, _)| value.eq_ignore_ascii_case(name))
+        .map(|(_, contrast)| *contrast)
+}
+
+fn parse_gamut(value: &str) -> Option<sand::dom::ColorGamut> {
+    let keys = [
+        ("srgb", sand::dom::ColorGamut::Srgb),
+        ("p3", sand::dom::ColorGamut::P3),
+        ("rec2020", sand::dom::ColorGamut::Rec2020),
+    ];
+    keys.iter()
+        .find(|(name, _)| value.eq_ignore_ascii_case(name))
+        .map(|(_, gamut)| *gamut)
+}
+
 fn viewport_matches(doc: &WaveDoc, content_w: u32, content_h: u32) -> bool {
     let viewport = doc.dom.viewport();
     viewport.width == content_w as f32 && viewport.height == content_h as f32
@@ -597,6 +620,40 @@ impl DomHandle {
             return;
         }
         doc.dom.set_color_scheme(dark);
+        drop(doc);
+        self.layout_dirty.set(true);
+    }
+
+    /// Update the emulated media features that a client can override.
+    #[wasm_bindgen(js_name = "setMediaFeatures")]
+    pub fn set_media_features(
+        &self,
+        reduced_motion: Option<bool>,
+        contrast: Option<String>,
+        forced_colors: Option<bool>,
+        color_gamut: Option<String>,
+    ) {
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return;
+        };
+        let mut features = doc.dom.media_features();
+        let before = features;
+        if let Some(value) = reduced_motion {
+            features.reduced_motion = value;
+        }
+        if let Some(value) = contrast.as_deref().and_then(parse_contrast) {
+            features.contrast = value;
+        }
+        if let Some(value) = forced_colors {
+            features.forced_colors = value;
+        }
+        if let Some(value) = color_gamut.as_deref().and_then(parse_gamut) {
+            features.color_gamut = value;
+        }
+        if features == before {
+            return;
+        }
+        doc.dom.set_media_features(features);
         drop(doc);
         self.layout_dirty.set(true);
     }
