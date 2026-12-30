@@ -530,3 +530,51 @@ fn a_new_selection_is_damage_without_a_layout() {
         assert!(frames.changed.is_some(), "the selection is painted");
     }
 }
+
+#[test]
+fn the_oldest_style_of_a_node_is_found_in_any_order() {
+    use crate::paint::damage::{in_node_order, oldest_index, oldest_style};
+    use wave_dom::NodeId;
+    let node = |index| NodeId::from_index(index).expect("a small index");
+    let sorted = [(node(1), 10), (node(3), 30), (node(3), 31), (node(5), 50)];
+    assert!(in_node_order(&sorted));
+    assert_eq!(oldest_style(&sorted, None, node(3)), Some(&30));
+    assert_eq!(oldest_style(&sorted, None, node(2)), None);
+    let unsorted = [(node(5), 50), (node(3), 30), (node(1), 10), (node(3), 31)];
+    assert!(!in_node_order(&unsorted));
+    let index = oldest_index(&unsorted);
+    assert_eq!(index, [(node(1), 2), (node(3), 1), (node(5), 0)]);
+    assert_eq!(oldest_style(&unsorted, Some(&index), node(3)), Some(&30));
+    assert_eq!(oldest_style(&unsorted, Some(&index), node(4)), None);
+    assert_eq!(oldest_style::<u32>(&[], None, node(1)), None);
+}
+
+#[test]
+fn a_walk_over_the_same_glyphs_in_another_node_reaches_as_far() {
+    let dom = page(
+        "#x.on{color:red}#y.on{color:red}",
+        "<p><b id=x>bold</b><p><b id=y>bold</b>",
+    );
+    let first = frames(&dom, 0, |dom| turn_on(dom, "#x"));
+    assert_covers("the first bold word", &first, 0, 0.05);
+    let second = frames(&dom, 0, |dom| turn_on(dom, "#y"));
+    assert_covers("the same word in another node", &second, 0, 0.05);
+    let size = |frames: &Frames| {
+        let area: Vec<f64> = serde_json::from_value(frames.area.clone()).expect("an area");
+        (area[2], area[3])
+    };
+    assert_eq!(size(&first), size(&second), "the same glyphs reach as far");
+}
+
+#[test]
+fn a_restyle_of_other_text_after_a_walk_is_no_larger() {
+    let dom = page(
+        "#x.on{color:red}#y{margin-top:120px}#y.on{color:red}",
+        "<p><b id=x>bold</b> text<p id=y>other words</p>",
+    );
+    let first = frames(&dom, 0, |dom| turn_on(dom, "#x"));
+    assert_covers("the first restyle", &first, 0, 0.05);
+    let second = frames(&dom, 0, |dom| turn_on(dom, "#y"));
+    assert_covers("a restyle of other text", &second, 0, 0.1);
+    assert_ne!(first.area, second.area, "each text has its own area");
+}

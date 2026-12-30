@@ -40,7 +40,9 @@ use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFami
 use wave_text::TextContext;
 
 use font_needs::FontNeeds;
-use crate::paint::damage::{damage_area, fills_screen, filter_reach, placed_outside, DamageArea};
+use crate::paint::damage::{
+    damage_area, fills_screen, filter_reach, placed_outside, DamageArea, GlyphExtents,
+};
 use crate::paint::scene_record::RecordingScene;
 use crate::layout::svg_geometry::SvgMeasurements;
 use crate::svg_snapshot::{
@@ -494,6 +496,8 @@ pub struct WaveDoc {
     /// What was drawn before it changed, of the nodes in `last_resolve_ink_nodes` and of a text
     /// selection. New ink does not cover the old if something moves or loses a shadow.
     pub(crate) moved_ink: DamageArea,
+    /// Glyph ink extents read by the last damage walks, so the next one reads no font again.
+    pub(crate) glyph_extents: GlyphExtents,
     /// Elements with a filter that carries a change of what is under or in them to pixels around
     /// it, and how far.
     filter_reaches: FxHashMap<NodeId, f64>,
@@ -756,6 +760,7 @@ impl WaveDoc {
             replaced_layout_dirty: false,
             repainted_nodes: Vec::new(),
             moved_ink: DamageArea::Nothing,
+            glyph_extents: GlyphExtents::default(),
             filter_reaches: FxHashMap::default(),
             resource_nodes: FxHashSet::default(),
             seen_scroll: ScrollState::default(),
@@ -2462,6 +2467,7 @@ impl WaveDoc {
         self.pending_font_invalidation = true;
         self.recheck_font_needs();
         self.svg_measurements.clear();
+        self.glyph_extents.clear();
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
         self.layout.release_scratch();
@@ -2486,6 +2492,7 @@ impl WaveDoc {
         self.pending_font_invalidation = true;
         self.recheck_font_needs();
         self.svg_measurements.clear();
+        self.glyph_extents.clear();
         self.text.release_scratch();
         self.svgs.outdate_text();
         for node in texts {
