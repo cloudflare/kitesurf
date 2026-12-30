@@ -212,6 +212,11 @@ impl TextBuffer {
         self.shared.insert(span);
     }
 
+    /// Whether more than one node may hold `span`.
+    pub(crate) fn is_shared(&self, span: TextSpan) -> bool {
+        self.shared.contains(&span)
+    }
+
     /// Overwrite the start of `span` when `text` fits, is unshared and ends on a char boundary.
     pub fn overwrite_in_place(&mut self, span: TextSpan, text: &str) -> Option<TextSpan> {
         if text.len() > span.len as usize || self.shared.contains(&span) {

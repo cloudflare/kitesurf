@@ -146,10 +146,10 @@ impl Document {
             .any(|entry| matches!(entry.rule_texts, Some(KnownRules::Written(_))));
         let mut moved: FxHashMap<TextSpan, TextSpan> = FxHashMap::default();
         let mut new_text = TextBuffer::new();
-        let mut remapped: FxHashMap<u64, TextSpan> = FxHashMap::default();
+        let mut remapped: FxHashMap<TextSpan, TextSpan> = FxHashMap::default();
         let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         for index in 0..count {
-            let Some(links) = self.nodes.get(index).cloned() else {
+            let Some(links) = self.nodes.get(index) else {
                 continue;
             };
             if !matches!(links.kind, NodeKind::Text | NodeKind::Comment) || links.is_inline_text() {
@@ -158,17 +158,18 @@ impl Document {
             let Some(span) = links.text_span() else {
                 continue;
             };
-            let key = (u64::from(span.chunk) << 48)
-                | (u64::from(span.offset) << 32)
-                | u64::from(span.len);
-            let new_span = match remapped.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    let shared = *entry.get();
-                    new_text.mark_shared(shared);
-                    shared
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    *entry.insert(new_text.compact_from(&old_text, span))
+            let new_span = if !old_text.is_shared(span) {
+                new_text.compact_from(&old_text, span)
+            } else {
+                match remapped.entry(span) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        let shared = *entry.get();
+                        new_text.mark_shared(shared);
+                        shared
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        *entry.insert(new_text.compact_from(&old_text, span))
+                    }
                 }
             };
             if has_written {
