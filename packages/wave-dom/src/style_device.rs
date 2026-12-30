@@ -2,8 +2,8 @@
 use crate::stylo_bridge;
 use crate::ua_css;
 use crate::{
-    AllowImportRules, MediaList, Origin, QuirksMode, Rc, ServoArc, SharedRwLock, Stylesheet, Url,
-    UrlExtraData, Viewport,
+    AllowImportRules, MediaFeatures, MediaList, Origin, QuirksMode, Rc, ServoArc, SharedRwLock,
+    Stylesheet, Url, UrlExtraData, Viewport,
 };
 use style::device::Device;
 use style::media_queries::MediaType;
@@ -135,6 +135,7 @@ pub(super) fn make_media_data(
     quirks_mode: QuirksMode,
     print_media: bool,
     dark_scheme: bool,
+    features: MediaFeatures,
 ) -> style::device::servo::MediaData {
     let media_type = if print_media {
         MediaType::print()
@@ -146,6 +147,19 @@ pub(super) fn make_media_data(
     } else {
         style::queries::values::PrefersColorScheme::Light
     };
+    let prefers_contrast = match features.contrast {
+        sand::dom::PrefersContrast::NoPreference => {
+            style::queries::values::PrefersContrast::NoPreference
+        }
+        sand::dom::PrefersContrast::More => style::queries::values::PrefersContrast::More,
+        sand::dom::PrefersContrast::Less => style::queries::values::PrefersContrast::Less,
+        sand::dom::PrefersContrast::Custom => style::queries::values::PrefersContrast::Custom,
+    };
+    let prefers_reduced_motion = if features.reduced_motion {
+        style::queries::values::PrefersReducedMotion::Reduce
+    } else {
+        style::queries::values::PrefersReducedMotion::NoPreference
+    };
     style::device::servo::MediaData {
         media_type,
         viewport_size: euclid::Size2D::new(viewport.width, viewport.height),
@@ -156,8 +170,8 @@ pub(super) fn make_media_data(
         device_pixel_ratio: euclid::Scale::new(viewport.hidpi_scale),
         quirks_mode,
         prefers_color_scheme,
-        prefers_contrast: style::queries::values::PrefersContrast::NoPreference,
-        prefers_reduced_motion: style::queries::values::PrefersReducedMotion::NoPreference,
+        prefers_contrast,
+        prefers_reduced_motion,
         prefers_reduced_transparency:
             style::queries::values::PrefersReducedTransparency::NoPreference,
         primary_pointer_capabilities: style::servo::media_features::PointerCapabilities::FINE
@@ -175,6 +189,14 @@ pub(super) fn sand_media_env(device: &Device) -> sand::dom::DefaultMediaEnv {
     } else {
         sand::dom::MediaType::Screen
     };
+    let contrast = match data.prefers_contrast {
+        style::queries::values::PrefersContrast::NoPreference => {
+            sand::dom::PrefersContrast::NoPreference
+        }
+        style::queries::values::PrefersContrast::More => sand::dom::PrefersContrast::More,
+        style::queries::values::PrefersContrast::Less => sand::dom::PrefersContrast::Less,
+        style::queries::values::PrefersContrast::Custom => sand::dom::PrefersContrast::Custom,
+    };
     sand::dom::DefaultMediaEnv {
         width: data.viewport_size.width,
         height: data.viewport_size.height,
@@ -183,6 +205,8 @@ pub(super) fn sand_media_env(device: &Device) -> sand::dom::DefaultMediaEnv {
         dark: data.prefers_color_scheme == style::queries::values::PrefersColorScheme::Dark,
         reduced_motion: data.prefers_reduced_motion
             == style::queries::values::PrefersReducedMotion::Reduce,
+        contrast,
+        ..Default::default()
     }
 }
 
@@ -272,8 +296,9 @@ pub(super) fn make_stylo_device(
     quirks_mode: QuirksMode,
     print_media: bool,
     dark_scheme: bool,
+    features: MediaFeatures,
 ) -> Device {
-    let media_data = make_media_data(viewport, quirks_mode, print_media, dark_scheme);
+    let media_data = make_media_data(viewport, quirks_mode, print_media, dark_scheme, features);
     let initial = style::properties::ComputedValues::initial_values_with_font_override(
         style::properties::style_structs::Font::initial_values(),
     );

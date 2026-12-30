@@ -191,7 +191,13 @@ fn media_env_and_query_matching() {
         height: 600.0,
         hidpi_scale: 2.0,
     };
-    let media = make_media_data(viewport, QuirksMode::NoQuirks, true, true);
+    let media = make_media_data(
+        viewport,
+        QuirksMode::NoQuirks,
+        true,
+        true,
+        crate::MediaFeatures::default(),
+    );
     assert_eq!(media.width, 800.0);
     assert_eq!(media.height, 600.0);
     assert_eq!(media.dpr, 2.0);

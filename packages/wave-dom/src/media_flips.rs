@@ -46,6 +46,7 @@ impl Document {
             self.quirks_mode,
             self.is_print_media(),
             self.is_dark_color_scheme(),
+            self.media_features(),
         );
         let driver = self.styles.borrow();
         let selectors = driver.sheets().changed_media_selectors(&old_env, &new_env);

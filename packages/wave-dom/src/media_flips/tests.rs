@@ -224,6 +224,37 @@ fn a_dark_scheme_flip_restyles_its_elements() {
 }
 
 #[test]
+fn sand_styles_flip_with_emulated_media_features() {
+    let mut doc = Document::from_html(
+        "<!doctype html><style>\
+         @media (prefers-reduced-motion: reduce) { #a { color: red } }\
+         @media (prefers-contrast: more) { #b { color: red } }\
+         @media (forced-colors: active) { #c { color: red } }\
+         @media (color-gamut: p3) { #d { color: red } }\
+         </style><p id=a>x</p><p id=b>x</p><p id=c>x</p><p id=d>x</p>",
+    );
+    doc.resolve_styles();
+    for id in ["a", "b", "c", "d"] {
+        assert_eq!(sand_color(&doc, id), "rgb(0, 0, 0)", "{id}");
+    }
+    doc.set_media_features(crate::MediaFeatures {
+        reduced_motion: true,
+        contrast: sand::dom::PrefersContrast::More,
+        forced_colors: true,
+        color_gamut: sand::dom::ColorGamut::P3,
+    });
+    doc.resolve_styles();
+    for id in ["a", "b", "c", "d"] {
+        assert_eq!(sand_color(&doc, id), "rgb(255, 0, 0)", "{id}");
+    }
+    doc.set_media_features(crate::MediaFeatures::default());
+    doc.resolve_styles();
+    for id in ["a", "b", "c", "d"] {
+        assert_eq!(sand_color(&doc, id), "rgb(0, 0, 0)", "{id}");
+    }
+}
+
+#[test]
 fn sand_styles_flip_with_print_and_dark_media() {
     let mut doc = Document::from_html(
         "<!doctype html><style>@media print { #p { color: red } } \
