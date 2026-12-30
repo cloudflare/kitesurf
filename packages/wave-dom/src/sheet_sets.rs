@@ -84,6 +84,9 @@ impl Document {
     fn sheet_set_updates(&self, name: &str) -> Vec<(NodeId, bool)> {
         let mut updates = Vec::new();
         for entry in &self.author_stylesheets {
+            if entry.import_parent.is_some() {
+                continue;
+            }
             let Some(owner) = entry.owner else {
                 continue;
             };
@@ -235,26 +238,39 @@ impl Document {
     /// Enable or disable the sheet that `node` has in a shadow tree. Returns false if it has none.
     /// The document does not list these sheets, so each tree is told that its own changed.
     pub(crate) fn set_shadow_sheet_disabled(&mut self, node: NodeId, disabled: bool) -> bool {
-        let Some((payload, sheet)) = self.shadow_sheet(node) else {
+        let Some((payload, _)) = self.shadow_sheet(node) else {
             return false;
         };
-        if !sheet.0.set_disabled(disabled) {
-            return true;
-        }
+        let mut changed = false;
         if let Some(data) = self.shadows.get_mut(payload) {
-            data.author_styles_dirty = true;
-            data.author_stylesheets.force_dirty();
+            for (owner, sheet) in &mut data.sheet_owners {
+                if *owner == Some(node) && sheet.0.set_disabled(disabled) {
+                    changed = true;
+                }
+            }
+            if changed {
+                data.author_styles_dirty = true;
+                data.author_stylesheets.force_dirty();
+            }
         }
-        self.note_new_rules();
+        if changed {
+            self.note_new_rules();
+        }
         true
     }
 
     pub(crate) fn shadow_sheet(&self, node: NodeId) -> Option<(u32, DocumentStyleSheet)> {
         let shadow = self.containing_shadow_root_for(node)?;
         let payload = self.shadow_payload_idx(shadow)?;
-        let mut owners = self.shadows.get(payload)?.sheet_owners.iter();
-        let (_, sheet) = owners.find(|(owner, _)| *owner == Some(node))?;
-        Some((payload, sheet.clone()))
+        let entries = self.shadow_sheet_entries.get(&shadow);
+        let owners = &self.shadows.get(payload)?.sheet_owners;
+        let pos = owners.iter().enumerate().position(|(index, (owner, _))| {
+            *owner == Some(node)
+                && entries
+                    .and_then(|list| list.get(index))
+                    .is_none_or(|entry| entry.import_parent.is_none())
+        })?;
+        Some((payload, owners[pos].1.clone()))
     }
 }
 

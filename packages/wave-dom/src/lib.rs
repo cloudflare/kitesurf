@@ -37,6 +37,7 @@ pub mod range_pool;
 mod recascade;
 #[cfg(test)]
 mod restyle_reads_tests;
+mod imported_sheets;
 mod rule_change;
 pub mod sand_change;
 mod sand_damage;
@@ -666,6 +667,7 @@ pub(crate) struct RareDocumentData {
     pub deferred_media_style_elements: Vec<NodeId>,
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
     pub linked_loads: u32,
+    pub next_sheet_key: u32,
     pub edited_links: FxHashMap<NodeId, Vec<String>>,
     pub enabled_links: FxHashSet<NodeId>,
     pub preferred_sheet_set: Option<String>,
@@ -825,13 +827,25 @@ impl InlineStyleCache {
     }
 }
 
+/// The conditions an `@import` rule puts around the sheet it brings.
+#[derive(Clone, Default)]
+pub struct SheetConditions {
+    pub media: Vec<String>,
+    pub layer: Option<String>,
+    pub supports: Option<String>,
+}
+
 /// An author stylesheet entry with its owning DOM node and media list.
 pub(crate) struct AuthorSheetEntry {
+    pub key: u32,
     pub sheet: ServoArc<Stylesheet>,
     pub css: Arc<str>,
     pub base_url: Option<Url>,
     pub owner: Option<NodeId>,
     pub media: Option<String>,
+    pub conditions: SheetConditions,
+    pub import_parent: Option<u32>,
+    pub import_order: u32,
     pub disabled: bool,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
@@ -842,8 +856,12 @@ pub(crate) struct AuthorSheetEntry {
 /// A shadow root sheet's text and media, in the order of its owner's `sheet_owners`.
 #[derive(Clone)]
 pub(crate) struct ShadowSheetEntry {
+    pub key: u32,
     pub css: Arc<str>,
     pub media: Option<String>,
+    pub conditions: SheetConditions,
+    pub import_parent: Option<u32>,
+    pub import_order: u32,
 }
 
 /// Result of writing an attribute on a node.

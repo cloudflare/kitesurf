@@ -10,7 +10,7 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use sand::cascade::rule_index::{Origin, RuleIndex, UrlResolver};
-use sand::conditional::{changed_media_selectors_in, eval_media_query_list};
+use sand::conditional::{changed_media_selectors_in, eval_media_query_list, eval_supports_condition};
 use sand::dom::MediaEnv;
 use sand::limits::StyleLimits;
 use sand::syntax::{parse_stylesheet, Rule};
@@ -39,6 +39,14 @@ pub struct SheetSpec<'a> {
     pub owner: Option<NodeId>,
     pub tree: SheetTree,
     pub media: Option<&'a str>,
+    /// Extra media conditions from the `@import` chain, all of which must match.
+    pub media_conditions: &'a [String],
+    /// The cascade layer that an `@import` condition puts every rule in.
+    pub layer: Option<&'a str>,
+    /// The `supports()` condition of the `@import` that brought the sheet.
+    pub supports: Option<&'a str>,
+    /// The importing sheet's entry key, `None` for a sheet of its own.
+    pub import_parent: Option<u32>,
     pub disabled: bool,
     pub base: Option<&'a Url>,
 }
@@ -49,6 +57,10 @@ struct SheetEntry {
     tree: SheetTree,
     order: u64,
     media: Option<String>,
+    media_conditions: Vec<String>,
+    layer: Option<String>,
+    supports: Option<String>,
+    import_parent: Option<u32>,
     disabled: bool,
     css: Arc<str>,
     media_rules: OnceCell<Vec<Rule>>,
@@ -120,6 +132,10 @@ impl SandSheets {
             tree: spec.tree,
             order,
             media: spec.media.map(str::to_owned),
+            media_conditions: spec.media_conditions.to_vec(),
+            layer: spec.layer.map(str::to_owned),
+            supports: spec.supports.map(str::to_owned),
+            import_parent: spec.import_parent,
             disabled: spec.disabled,
             css: spec.css,
             media_rules: OnceCell::new(),
@@ -208,6 +224,10 @@ impl SandSheets {
             owner,
             tree,
             media: None,
+            media_conditions: &[],
+            layer: None,
+            supports: None,
+            import_parent: None,
             disabled: false,
             base: None,
         };
@@ -254,16 +274,28 @@ impl SandSheets {
             if entry.disabled || entry.tree != SheetTree::Document {
                 continue;
             }
-            let (was, is) = match entry.media.as_deref() {
-                Some(text) => (
-                    eval_media_query_list(text, &old, &self.limits),
-                    eval_media_query_list(text, &new, &self.limits),
-                ),
-                None => (true, true),
+            if entry
+                .supports
+                .as_deref()
+                .is_some_and(|text| !eval_supports_condition(text, &self.limits))
+            {
+                continue;
+            }
+            let matches = |env: &dyn MediaEnv| {
+                entry
+                    .media
+                    .as_deref()
+                    .is_none_or(|text| eval_media_query_list(text, &env, &self.limits))
+                    && entry
+                        .media_conditions
+                        .iter()
+                        .all(|text| eval_media_query_list(text, &env, &self.limits))
             };
+            let (was, is) = (matches(old), matches(new));
+            let keep_all = entry.media.is_some() || !entry.media_conditions.is_empty();
             let rules = entry
                 .media_rules
-                .get_or_init(|| parse_media_rules(&entry.css, &self.limits, entry.media.is_some()));
+                .get_or_init(|| parse_media_rules(&entry.css, &self.limits, keep_all));
             let flipped =
                 changed_media_selectors_in(rules, &entry.css, old, new, was, is, &self.limits)?;
             out.extend(flipped);
@@ -318,9 +350,17 @@ impl SandSheets {
         let entry = &self.entries[idx];
         !entry.disabled
             && entry
+                .supports
+                .as_deref()
+                .is_none_or(|text| eval_supports_condition(text, &self.limits))
+            && entry
                 .media
                 .as_deref()
                 .is_none_or(|text| eval_media_query_list(text, &env, &self.limits))
+            && entry
+                .media_conditions
+                .iter()
+                .all(|text| eval_media_query_list(text, &env, &self.limits))
     }
 
     fn sync_slot(&mut self, idx: usize, env: &dyn MediaEnv) {
@@ -337,7 +377,12 @@ impl SandSheets {
             return false;
         }
         let entry = &self.entries[idx];
-        let (order, css, base) = (entry.order, entry.css.clone(), entry.base.clone());
+        let (order, css, base, layer) = (
+            entry.order,
+            entry.css.clone(),
+            entry.base.clone(),
+            entry.layer.clone(),
+        );
         let owner = entry.owner.map(|node| SandNodeId(node.index()));
         let position = self.ua_sheets
             + self
@@ -353,7 +398,7 @@ impl SandSheets {
         } else {
             None
         };
-        let slot = self.index.insert_sheet(
+        let slot = self.index.insert_sheet_in_layer(
             position,
             &css,
             Origin::Author,
@@ -362,6 +407,7 @@ impl SandSheets {
             &self.limits,
             self.quirks,
             resolve_url,
+            layer.as_deref(),
         );
         let added = self.index.rules.len() - before;
         let entry = &mut self.entries[idx];

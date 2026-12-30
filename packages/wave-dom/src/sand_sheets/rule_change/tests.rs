@@ -18,6 +18,10 @@ fn spec(css: &str, owner: Option<NodeId>) -> SheetSpec<'_> {
         owner,
         tree: SheetTree::Document,
         media: None,
+        media_conditions: &[],
+        layer: None,
+        supports: None,
+        import_parent: None,
         disabled: false,
         base: None,
     }

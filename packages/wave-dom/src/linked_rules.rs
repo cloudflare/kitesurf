@@ -23,7 +23,9 @@ pub(crate) struct SheetSource<'a> {
 impl Document {
     pub(crate) fn linked_sheet(&self, node: NodeId) -> Option<&AuthorSheetEntry> {
         let mut entries = self.author_stylesheets.iter();
-        entries.find(|entry| entry.owner == Some(node) && entry.load != 0)
+        entries.find(|entry| {
+            entry.owner == Some(node) && entry.load != 0 && entry.import_parent.is_none()
+        })
     }
 
     /// The number of the load that the sheet of the link `node` came from, 0 while it has none.

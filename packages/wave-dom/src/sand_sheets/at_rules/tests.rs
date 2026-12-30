@@ -28,6 +28,10 @@ fn sheets_of(doc: &Document) -> (SandSheets, Vec<SheetKey>) {
             owner: owned.owner,
             tree,
             media: None,
+            media_conditions: &[],
+            layer: None,
+            supports: None,
+            import_parent: None,
             disabled: false,
             base: None,
         };
@@ -97,6 +101,10 @@ fn counter_style_lookup_matches_stylo_across_trees() {
         owner: Some(sh),
         tree: SheetTree::Shadow(sh),
         media: None,
+        media_conditions: &[],
+        layer: None,
+        supports: None,
+        import_parent: None,
         disabled: false,
         base: None,
     };

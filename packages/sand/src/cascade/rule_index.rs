@@ -998,7 +998,37 @@ impl RuleIndex {
         quirks: bool,
         resolve_url: Option<UrlResolver<'_>>,
     ) -> Option<u16> {
+        self.insert_sheet_in_layer(
+            position,
+            css,
+            origin,
+            owner,
+            media,
+            limits,
+            quirks,
+            resolve_url,
+            None,
+        )
+    }
+
+    /// Inserts a sheet whose rules all sit inside the cascade layer `layer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_sheet_in_layer(
+        &mut self,
+        position: usize,
+        css: &str,
+        origin: Origin,
+        owner: Option<NodeId>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+        quirks: bool,
+        resolve_url: Option<UrlResolver<'_>>,
+        layer: Option<&str>,
+    ) -> Option<u16> {
         let slot = self.new_sheet(origin, owner)?;
+        if let Some(state) = self.sheets.get_mut(slot as usize) {
+            state.layer_condition = layer.map(str::to_owned);
+        }
         let pos = position.min(self.sheet_order.len());
         self.sheet_order.insert(pos, slot);
         self.parse_into(
@@ -1307,7 +1337,7 @@ impl RuleIndex {
     ) {
         self.limits = *limits;
         let mut namespaces = NamespaceMap::default();
-        let (origin, owner) = {
+        let (origin, owner, layer_condition) = {
             let Some(sheet) = self.sheets.get_mut(slot as usize) else {
                 return;
             };
@@ -1315,9 +1345,14 @@ impl RuleIndex {
             for decl in &sheet.namespace_decls {
                 namespaces.declare(decl);
             }
-            (sheet.origin, sheet.owner)
+            (sheet.origin, sheet.owner, sheet.layer_condition.clone())
         };
         let mut builder = Builder::new_for(self, media, limits, presence, namespaces, slot, ctx);
+        if let Some(name) = layer_condition.as_deref() {
+            builder.sheet_layer = builder
+                .enter_sheet_layer(name, origin, owner)
+                .unwrap_or(NO_LAYER);
+        }
         match input {
             SheetInput::Text(src) => builder.add_sheet(src, owner, origin),
             SheetInput::Staged(chunks, len) => {
@@ -2604,6 +2639,55 @@ pub(crate) fn contains_substitution(value: &str) -> bool {
 const NO_LAYER: u16 = u16::MAX;
 const MAX_LAYER_NODES: usize = NO_LAYER as usize - 1;
 
+/// The named layer of an `@import` prelude, `None` without a `layer(...)` condition.
+fn import_layer_name(prelude: &str) -> Option<String> {
+    let bytes = prelude.as_bytes();
+    let mut i = 0;
+    let mut quote = None;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(q) = quote {
+            if byte == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => {
+                quote = Some(byte);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if depth == 0 => {
+                let rest = &prelude[i..];
+                let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                if boundary
+                    && rest.len() > 5
+                    && rest[..5].eq_ignore_ascii_case("layer")
+                    && rest.as_bytes()[5] == b'('
+                {
+                    let inner = &rest[6..];
+                    let end = inner.find(')')?;
+                    let name = inner[..end].trim();
+                    return (!name.is_empty()).then(|| name.to_owned());
+                }
+                i += prelude[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Layer names of one `@layer` prelude, each split into unescaped segments.
 /// Comments are skipped and a single invalid name rejects the whole list.
 fn parse_layer_names<'a>(prelude: &'a str, limits: &StyleLimits) -> Option<Vec<Vec<Cow<'a, str>>>> {
@@ -2655,6 +2739,8 @@ pub(crate) struct SheetState {
     origin: Origin,
     owner: Option<NodeId>,
     namespace_decls: Vec<String>,
+    /// The cascade layer of every rule in the sheet, as an `@import` condition names it.
+    layer_condition: Option<String>,
     layer_events: Vec<LayerEvent>,
     pending_properties: Vec<(u16, PropertyRegistration)>,
     pub(crate) at_rules: Vec<CollectedAtRule>,
@@ -2749,6 +2835,7 @@ struct Builder<'a, 'c> {
     /// `push_raw_decl` scan bits: 1 attr(), 2 var()/env()/attr(), 4 parent-dependent.
     raw_flags: u8,
     sheet_slot: u16,
+    sheet_layer: u16,
     ctx: Context<'c>,
 }
 
@@ -2790,6 +2877,7 @@ impl<'a, 'c> Builder<'a, 'c> {
             raw_decl_dedup: Vec::new(),
             raw_flags: 0,
             sheet_slot,
+            sheet_layer: NO_LAYER,
             ctx,
         }
     }
@@ -3116,7 +3204,7 @@ impl Builder<'_, '_> {
             keep_at_with_media(name, prelude, depth, media, limits, &mut media_cache)
         };
         self.reserve_sheet(src.len());
-        let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
+        let ctx = RuleCtx::new(origin, self.sheet_layer, None, None, None, owner);
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
         let is_default_ua = src.len() == ua.len() && src.as_ptr() == ua.as_ptr();
         let cached = if is_default_ua {
@@ -3149,7 +3237,7 @@ impl Builder<'_, '_> {
             keep_at_with_media(name, prelude, depth, media, limits, &mut media_cache)
         };
         self.reserve_sheet(src_len);
-        let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
+        let ctx = RuleCtx::new(origin, self.sheet_layer, None, None, None, owner);
         for chunk in chunks {
             let rules = keep_staged_rules(chunk.rules, &chunk.text, 0, &mut keep_at);
             for rule in &rules {
@@ -3296,6 +3384,12 @@ impl Builder<'_, '_> {
     ) {
         let name = trim_css(name.slice(src)).trim_start_matches('@');
         let prelude = trim_css(prelude.slice(src));
+        if name.eq_ignore_ascii_case("import") {
+            if let Some(layer) = import_layer_name(prelude) {
+                let _ = self.enter_layer(&layer, true, ctx);
+            }
+            return;
+        }
         if name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("supports") {
             return self.add_fast_children(nested, src, ctx, depth);
         }
@@ -3648,6 +3742,12 @@ impl Builder<'_, '_> {
                 }
                 return;
             }
+            "import" => {
+                if let Some(layer) = import_layer_name(prelude) {
+                    let _ = self.enter_layer(&layer, true, ctx);
+                }
+                return;
+            }
             "media" if eval_media_query_list(prelude, &self.media, &self.limits_here()) => {}
             "supports" if eval_supports_condition(prelude, &self.limits_here()) => {}
             "page" | "font-face" | "counter-style" | "keyframes" if ctx.parent.is_none() => {
@@ -3789,6 +3889,34 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Enters the layer an `@import` condition names, reusing an existing node without
+    /// recording a second ordering event.
+    fn enter_sheet_layer(
+        &mut self,
+        name: &str,
+        origin: Origin,
+        _owner: Option<NodeId>,
+    ) -> Option<u16> {
+        let limits = self.limits;
+        let names = parse_layer_names(name, &limits)?;
+        let [segments] = names.as_slice() else {
+            return None;
+        };
+        let mut layer = None;
+        for segment in segments {
+            let segment = segment.as_ref();
+            let known = self
+                .atoms
+                .get(segment)
+                .and_then(|atom| self.layer_index.get(&(origin, layer, atom)).copied());
+            layer = Some(match known {
+                Some(index) => index as u16,
+                None => self.ensure_layer_silent(layer, Some(segment), origin)?,
+            });
+        }
+        layer
+    }
+
     fn ensure_layer(
         &mut self,
         parent: Option<u16>,
@@ -3820,6 +3948,34 @@ impl Builder<'_, '_> {
         self.layer_index
             .insert((origin, parent, atom), u32::from(index));
         self.record_layer_event(parent, index);
+        Some(index)
+    }
+
+    /// Makes a layer known to a sheet's parse without an ordering event; the importing
+    /// sheet's `@import` records the layer at the rule's place.
+    fn ensure_layer_silent(
+        &mut self,
+        parent: Option<u16>,
+        name: Option<&str>,
+        origin: Origin,
+    ) -> Option<u16> {
+        let name = name?;
+        let existing = self.atoms.get(name);
+        if let Some(atom) = existing {
+            if let Some(index) = self.layer_index.get(&(origin, parent, atom)).copied() {
+                return Some(index as u16);
+            }
+        }
+        if self.layers.len() >= MAX_LAYER_NODES {
+            return None;
+        }
+        let atom = match existing {
+            Some(atom) => atom,
+            None => self.atoms.intern(name),
+        };
+        let index = self.push_layer_node(parent)?;
+        self.layer_index
+            .insert((origin, parent, atom), u32::from(index));
         Some(index)
     }
 
