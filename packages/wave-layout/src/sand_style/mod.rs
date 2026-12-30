@@ -23,7 +23,7 @@ pub mod restyle;
 mod text_font;
 pub mod urls;
 
-pub use box_core::will_change_any;
+pub use box_core::{map_display, will_change_any};
 pub use effects_anchor::{is_none, sand_transform_op};
 pub use lengths::contains_anchor;
 pub use restyle::paints_own_box;

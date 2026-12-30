@@ -19,17 +19,13 @@ fn sheets_of(doc: &Document) -> (SandSheets, Vec<SheetKey>) {
     let mut sheets = SandSheets::new();
     let mut keys = Vec::new();
     for owned in collect_author_sheets(doc) {
-        let owner = owned.owner.map(|node| {
-            let generation = doc.node_slot_generation(node.0).expect("slot generation");
-            NodeId::from_parts(node.0, generation).expect("node id")
-        });
-        let tree = match owner {
+        let tree = match owned.owner {
             Some(node) => SheetTree::Shadow(node),
             None => SheetTree::Document,
         };
         let spec = SheetSpec {
             css: Arc::from(owned.css),
-            owner,
+            owner: owned.owner,
             tree,
             media: None,
             disabled: false,

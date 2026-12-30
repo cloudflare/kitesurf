@@ -51,9 +51,12 @@ pub(crate) fn display_inside(pool: &StylePool, style: StyleId) -> DisplayInside 
         D::None => I::None,
         D::Contents => I::Contents,
         D::Block | D::Inline | D::ListItem | D::InlineListItem | D::TableCaption => I::Flow,
-        D::InlineBlock | D::FlowRoot | D::FlowRootListItem | D::InlineFlowRootListItem => {
-            I::FlowRoot
-        }
+        D::InlineBlock
+        | D::FlowRoot
+        | D::FlowRootListItem
+        | D::InlineFlowRootListItem
+        | D::Math
+        | D::BlockMath => I::FlowRoot,
         D::Flex | D::InlineFlex if box_.flags & FLAG_WEBKIT_BOX != 0 => I::WebkitBox,
         D::Flex | D::InlineFlex => I::Flex,
         D::Grid | D::InlineGrid => I::Grid,
