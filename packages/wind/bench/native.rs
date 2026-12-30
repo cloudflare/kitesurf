@@ -15,6 +15,11 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::{NativeFnPtr, Vm};
 
+// Use Wind's native small-block slab allocator in the benchmark binary while
+// keeping the library crate free of a global allocator.
+#[global_allocator]
+static ALLOCATOR: wind::SmallAlloc = wind::SmallAlloc;
+
 const BENCH_SEED: u64 = 0x57_49_4e_44_42_45_4e_43;
 
 static ORIGIN: OnceLock<Instant> = OnceLock::new();

@@ -13,6 +13,14 @@
 extern crate alloc;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 extern crate std;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(
+    unsafe_code,
+    reason = "native small-block chunk slab GlobalAlloc backed by System"
+)]
+mod native_alloc;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_alloc::SmallAlloc;
 
 pub mod atom;
 pub(crate) mod bigint;

@@ -351,6 +351,195 @@ miri_wind_test(
     ],
 )
 
+genrule(
+    name = "native_alloc_uaf_mutant_rs",
+    srcs = ["//packages/wind:src/native_alloc.rs"],
+    outs = ["native_alloc_uaf_mutant.rs"],
+    cmd = """
+grep -Fq 'if unsafe { (*page).used != 0 } {' $(location //packages/wind:src/native_alloc.rs)
+sed -e 's/if unsafe { (\\*page).used != 0 } {/if unsafe { (*page).used > 1 } {/' \
+    -e '/^\\/\\/!/d' \
+    $(location //packages/wind:src/native_alloc.rs) > $(location native_alloc_uaf_mutant.rs)
+grep -Fq 'if unsafe { (*page).used > 1 } {' $(location native_alloc_uaf_mutant.rs)
+cat >> $(location native_alloc_uaf_mutant.rs) <<'RS'
+
+#[derive(Clone, Copy)]
+struct MutantSendPtr(*mut u8);
+
+// SAFETY: the worker is joined before the test reads or frees the allocation, so
+// moving the pointer across threads keeps it live and uniquely owned.
+unsafe impl Send for MutantSendPtr {}
+
+#[test]
+fn mutant_page_released_with_live_slot() {
+    std::thread::spawn(|| {
+        // SAFETY: the test allocates 56 live slots on this thread, hands only the
+        // freed slots to a joined worker, then drains and writes the kept slot.
+        unsafe {
+            let layout = Layout::from_size_align(96, 8).unwrap();
+            let mut slots = Vec::new();
+            for _ in 0..56 {
+                let ptr = SmallAlloc.alloc(layout);
+                assert!(!ptr.is_null());
+                ptr.write_bytes(0x5a, 96);
+                slots.push(MutantSendPtr(ptr));
+            }
+            let live = slots[55].0;
+            let worker_slots: Vec<MutantSendPtr> = slots[28..55].to_vec();
+            let worker = std::thread::spawn(move || {
+                // SAFETY: the worker frees the slots allocated by the parent with
+                // the same layout, and the parent keeps slot 55 live.
+                unsafe {
+                    let layout = Layout::from_size_align(96, 8).unwrap();
+                    for ptr in worker_slots {
+                        SmallAlloc.dealloc(ptr.0, layout);
+                    }
+                }
+            });
+            worker.join().unwrap();
+            let heap = FAST_HEAP.get();
+            ProdHeap::drain_remote(heap);
+            live.write_bytes(0x33, 96);
+        }
+    })
+    .join()
+    .unwrap();
+}
+RS
+""",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "native_alloc_race_mutant_rs",
+    srcs = ["//packages/wind:src/native_alloc.rs"],
+    outs = ["native_alloc_race_mutant.rs"],
+    cmd = """
+grep -Fq 'self.0.0.store(false, Ordering::Release);' $(location //packages/wind:src/native_alloc.rs)
+sed -e 's/self.0.0.store(false, Ordering::Release);/self.0.0.store(false, Ordering::Relaxed);/' \
+    -e '/^\\/\\/!/d' \
+    $(location //packages/wind:src/native_alloc.rs) > $(location native_alloc_race_mutant.rs)
+grep -Fq 'self.0.0.store(false, Ordering::Relaxed);' $(location native_alloc_race_mutant.rs)
+cat >> $(location native_alloc_race_mutant.rs) <<'RS'
+
+#[derive(Clone, Copy)]
+struct MutantSendPtr(*mut u8);
+
+// SAFETY: the worker is joined before the test reads or frees the allocation, so
+// moving the pointer across threads keeps it live and uniquely owned.
+unsafe impl Send for MutantSendPtr {}
+
+#[test]
+fn mutant_spinlock_missing_release() {
+    std::thread::spawn(|| {
+        // SAFETY: the parent allocates seven live slots and frees
+        // only the slots returned by the two joined workers before draining.
+        unsafe {
+            let layout = Layout::from_size_align(96, 8).unwrap();
+            let mut slots = Vec::new();
+            for _ in 0..7 {
+                let ptr = SmallAlloc.alloc(layout);
+                assert!(!ptr.is_null());
+                ptr.write_bytes(0x5a, 96);
+                slots.push(MutantSendPtr(ptr));
+            }
+            let b_slots: Vec<MutantSendPtr> = slots[0..3].to_vec();
+            let c_slots: Vec<MutantSendPtr> = slots[3..6].to_vec();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let barrier_b = barrier.clone();
+            let b = std::thread::spawn(move || {
+                barrier_b.wait();
+                // SAFETY: the worker frees three slots allocated by the parent
+                // with the same layout and never touches them again.
+                unsafe {
+                    let layout = Layout::from_size_align(96, 8).unwrap();
+                    for ptr in b_slots {
+                        SmallAlloc.dealloc(ptr.0, layout);
+                    }
+                }
+            });
+            let barrier_c = barrier.clone();
+            let c = std::thread::spawn(move || {
+                barrier_c.wait();
+                // SAFETY: the worker frees three distinct slots allocated by the
+                // parent with the same layout and never touches them again.
+                unsafe {
+                    let layout = Layout::from_size_align(96, 8).unwrap();
+                    for ptr in c_slots {
+                        SmallAlloc.dealloc(ptr.0, layout);
+                    }
+                }
+            });
+            b.join().unwrap();
+            c.join().unwrap();
+            let heap = FAST_HEAP.get();
+            ProdHeap::drain_remote(heap);
+            SmallAlloc.dealloc(slots[6].0, layout);
+        }
+    })
+    .join()
+    .unwrap();
+}
+RS
+""",
+    tags = ["manual"],
+)
+
+miri_wind_test(
+    name = "wind_native_alloc",
+    expect_output = "test miri_tests::miri_native_alloc ... ok",
+    miri_flags = [
+        "-Zmiri-disable-isolation",
+        "-Zmiri-many-seeds=0..16",
+    ],
+    test_args = [
+        "miri_tests::miri_native_alloc",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_native_alloc_i686",
+    expect_output = "test miri_tests::miri_native_alloc ... ok",
+    miri_flags = [
+        "-Zmiri-disable-isolation",
+        "-Zmiri-many-seeds=0..16",
+    ],
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::miri_native_alloc",
+        "--exact",
+    ],
+)
+
+miri_test(
+    name = "wind_native_alloc_uaf_mutant_fails",
+    edition = "2024",
+    expect_fail = True,
+    expect_output = "dangling",
+    src = ":native_alloc_uaf_mutant.rs",
+    test_args = [
+        "mutant_page_released_with_live_slot",
+        "--exact",
+    ],
+)
+
+miri_test(
+    name = "wind_native_alloc_race_mutant_fails",
+    edition = "2024",
+    expect_fail = True,
+    expect_output = "Data race",
+    miri_flags = ["-Zmiri-many-seeds=0..16"],
+    miri_timeout = 600,
+    size = "large",
+    src = ":native_alloc_race_mutant.rs",
+    test_args = [
+        "mutant_spinlock_missing_release",
+        "--exact",
+    ],
+)
+
+
 test_suite(
     name = "suite",
     tags = ["manual"],
@@ -389,5 +578,9 @@ test_suite(
         ":wind_stress_generators_i686",
         ":wind_vm_bare_i686",
         ":wind_stress_zeal",
+        ":wind_native_alloc",
+        ":wind_native_alloc_i686",
+        ":wind_native_alloc_uaf_mutant_fails",
+        ":wind_native_alloc_race_mutant_fails",
     ],
 )
