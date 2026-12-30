@@ -1,4 +1,4 @@
-load("//bazel/miri:defs.bzl", "miri_test", "miri_wind_test")
+load("//bazel/miri:defs.bzl", "miri_talc_test", "miri_test", "miri_wind_test")
 
 miri_test(
     name = "smoke_pass",
@@ -332,6 +332,34 @@ miri_wind_test(
     ],
 )
 
+miri_talc_test(
+    name = "talc_unit",
+    expect_output = "7 passed; 0 failed;",
+    features = "counters",
+)
+
+miri_talc_test(
+    name = "talc_unit_i686",
+    expect_output = "7 passed; 0 failed;",
+    features = "counters",
+    target = "i686-unknown-linux-gnu",
+)
+
+miri_talc_test(
+    name = "talc_fuzz",
+    expect_output = "3 passed; 0 failed;",
+    features = "fuzzing,counters",
+    src = "//packages/core:tests/talc_fuzz.rs",
+)
+
+miri_talc_test(
+    name = "talc_fuzz_i686",
+    expect_output = "3 passed; 0 failed;",
+    features = "fuzzing,counters",
+    src = "//packages/core:tests/talc_fuzz.rs",
+    target = "i686-unknown-linux-gnu",
+)
+
 test_suite(
     name = "suite",
     tags = ["manual"],
@@ -368,5 +396,9 @@ test_suite(
         ":wind_stress_generators_i686",
         ":wind_vm_bare_i686",
         ":wind_stress_zeal",
+        ":talc_unit",
+        ":talc_unit_i686",
+        ":talc_fuzz",
+        ":talc_fuzz_i686",
     ],
 )

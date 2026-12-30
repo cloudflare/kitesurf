@@ -16,6 +16,8 @@ _WIND_VENDOR_MARKER = Label("@miri_wind_vendor//:vendor/.miri-vendor")
 _WIND_VENDOR_FILES = Label("@miri_wind_vendor//:files")
 _REGRESS_CARGO_TOML = Label("@miri_regress//:Cargo.toml")
 _REGRESS_FILES = Label("@miri_regress//:files")
+_TALC_CARGO_TOML = Label("@miri_talc//:Cargo.toml")
+_TALC_FILES = Label("@miri_talc//:files")
 _BOA_CASES = Label("//scripts/hotpath:boa-cases.mjs")
 
 _WIND_MIRI_FEATURES = ",".join([
@@ -156,6 +158,82 @@ def miri_test(
         srcs = [_RUNNER],
         args = args,
         data = [_CARGO, _CARGO_MIRI, _MIRI, _TOOLCHAIN_FILES, sysroot, src] + srcs,
+        exec_properties = for_test(RUST),
+        size = size,
+        tags = all_tags,
+        target_compatible_with = [
+            "@platforms//os:linux",
+            "@platforms//cpu:x86_64",
+        ],
+        **kwargs
+    )
+
+def miri_talc_test(
+        name,
+        src = None,
+        target = "x86_64-unknown-linux-gnu",
+        edition = "2021",
+        features = "counters",
+        expect_fail = False,
+        expect_output = "",
+        miri_flags = [],
+        test_args = [],
+        miri_timeout = 120,
+        size = "medium",
+        tags = [],
+        **kwargs):
+    if target not in _SYSROOTS:
+        fail("Unsupported Miri target %r; expected one of %r" % (target, sorted(_SYSROOTS.keys())))
+    sysroot = _SYSROOTS[target]
+
+    args = [
+        "--cargo",
+        "$(rootpath %s)" % _CARGO,
+        "--miri",
+        "$(rootpath %s)" % _MIRI,
+        "--sysroot",
+        "$(rootpath %s)" % sysroot,
+        "--talc-cargo-toml",
+        "$(rootpath %s)" % _TALC_CARGO_TOML,
+        "--cargo-features",
+        "'%s'" % features,
+        "--target",
+        target,
+        "--edition",
+        edition,
+        "--expect-fail",
+        "1" if expect_fail else "0",
+        "--timeout",
+        str(miri_timeout),
+    ]
+    data = [
+        _CARGO,
+        _CARGO_MIRI,
+        _MIRI,
+        _TOOLCHAIN_FILES,
+        sysroot,
+        _TALC_CARGO_TOML,
+        _TALC_FILES,
+    ]
+    if src != None:
+        args.extend(["--src", "$(rootpath %s)" % src])
+        data.append(src)
+    if expect_output:
+        args.extend(["--expect-output", "'%s'" % expect_output])
+    for flag in miri_flags:
+        args.extend(["--miri-flag", "'%s'" % flag])
+    for arg in ["--test-threads=1"] + list(test_args):
+        args.extend(["--test-arg", "'%s'" % arg])
+
+    all_tags = list(tags)
+    if "manual" not in all_tags:
+        all_tags.append("manual")
+
+    sh_test(
+        name = name,
+        srcs = [_RUNNER],
+        args = args,
+        data = data,
         exec_properties = for_test(RUST),
         size = size,
         tags = all_tags,

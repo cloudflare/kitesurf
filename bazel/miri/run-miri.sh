@@ -13,6 +13,7 @@ wind_cargo_toml=""
 wind_lockfile=""
 wind_vendor_marker=""
 regress_cargo_toml=""
+talc_cargo_toml=""
 boa_cases=""
 cargo_features=""
 target="x86_64-unknown-linux-gnu"
@@ -33,6 +34,7 @@ while (($# > 0)); do
     --wind-lockfile) wind_lockfile=$2; shift 2 ;;
     --wind-vendor-marker) wind_vendor_marker=$2; shift 2 ;;
     --regress-cargo-toml) regress_cargo_toml=$2; shift 2 ;;
+    --talc-cargo-toml) talc_cargo_toml=$2; shift 2 ;;
     --boa-cases) boa_cases=$2; shift 2 ;;
     --cargo-features) cargo_features=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
@@ -99,6 +101,60 @@ EOF
   extra_cargo_args=(--no-default-features)
   if [ -n "$cargo_features" ]; then
     extra_cargo_args+=(--features "$cargo_features")
+  fi
+elif [ -n "$talc_cargo_toml" ]; then
+  talc_src_dir=$(dirname "$(readlink -f "$talc_cargo_toml")")
+  talc_dir="$work_dir/talc"
+  cp -RL "$talc_src_dir" "$talc_dir"
+  chmod -R u+w "$talc_dir"
+  # Strip optional lock_api/allocator-api2 deps and doc-test-only spin for offline Miri.
+  # Core depends on talc with default-features = false, and none of those modules have tests.
+  awk '
+    /^\[/ {
+      skip = ($0 ~ /^\[(dev-)?dependencies(\.|$)/) || ($0 ~ /^\[features\]/)
+    }
+    !skip { print }
+  ' "$talc_src_dir/Cargo.toml" >"$talc_dir/Cargo.toml"
+  cat >>"$talc_dir/Cargo.toml" <<'EOF'
+
+[features]
+counters = []
+fuzzing = []
+nightly_api = []
+EOF
+  cat >"$work_dir/cargo-home/config.toml" <<'EOF'
+[net]
+offline = true
+EOF
+  if [ -n "$src" ]; then
+    src_abs=$(readlink -f "$src")
+    cp "$src_abs" "$crate_dir/src/lib.rs"
+    feat_list=""
+    if [ -n "$cargo_features" ]; then
+      feat_list=$(printf '%s' "$cargo_features" | awk -F, '{
+        for (i = 1; i <= NF; i++) printf "%s\"%s\"", (i > 1 ? ", " : ""), $i
+      }')
+    fi
+    cat >"$crate_dir/Cargo.toml" <<EOF
+[package]
+name = "miri_talc_test_crate"
+version = "0.0.0"
+edition = "${edition}"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+talc = { path = "${talc_dir}", default-features = false, features = [${feat_list}] }
+EOF
+    manifest_path="$crate_dir/Cargo.toml"
+    extra_cargo_args=()
+  else
+    manifest_path="$talc_dir/Cargo.toml"
+    extra_cargo_args=(--no-default-features)
+    if [ -n "$cargo_features" ]; then
+      extra_cargo_args+=(--features "$cargo_features")
+    fi
   fi
 else
   src_abs=$(readlink -f "$src")
