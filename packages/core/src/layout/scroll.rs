@@ -88,6 +88,9 @@ pub(crate) fn is_display_contents(doc: &Document, node: NodeId) -> bool {
 }
 
 pub(crate) fn flat_tree_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if !doc.has_shadow_roots() {
+        return doc.links(node)?.parent;
+    }
     if let Some(slot) = doc.assigned_slot(node) {
         return Some(slot);
     }

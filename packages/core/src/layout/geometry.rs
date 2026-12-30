@@ -1212,15 +1212,13 @@ fn in_rendered_flat_tree(doc: &Document, node: NodeId) -> bool {
 }
 
 fn is_fixed_offset_parent(doc: &Document, node: NodeId) -> bool {
-    if doc.element(node).is_none() || !generates_box(doc, node) {
-        return false;
-    }
     let Some(styles) = doc.primary_styles(node) else {
         return false;
     };
     !is_display_contents(doc, node) && establishes_fixed_containing_block(&styles)
 }
 
+/// The offset parent of `node`, which must generate a box: then each flat-tree ancestor does too.
 fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Option<NodeId> {
     // Without shadow roots, each flat-tree ancestor is a DOM ancestor too.
     // Only slotted content needs the extra walk to exclude shadow-only parents.
@@ -1248,7 +1246,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
         let Some(p) = doc.links(pid) else {
             break;
         };
-        if p.kind == NodeKind::Element && generates_box(doc, pid) {
+        if p.kind == NodeKind::Element {
             let styles = doc.primary_styles(pid);
             let p_position = styles
                 .as_deref()
