@@ -2138,7 +2138,7 @@ export function installGlobals(
     if (built.HTMLElement) globalThis.HTMLElement = built.HTMLElement;
     if (built.Node) globalThis.Node = built.Node;
     if (built.Window) globalThis.Window = built.Window;
-    if (built.Navigator) globalThis.Navigator = built.Navigator;
+    if (built.Navigator) ksGlobal.Navigator = built.Navigator;
     if (built.ModelContext) globalThis.ModelContext = built.ModelContext;
     if (built.Tool) Reflect.set(globalThis, "Tool", built.Tool);
     if (built.ToolActivatedEvent)

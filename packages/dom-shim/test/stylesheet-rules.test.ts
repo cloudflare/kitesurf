@@ -10,6 +10,7 @@ import {
   CSSRuleInterface,
   CSSStyleSheetCtor,
 } from "../src/collections.js";
+import { Element } from "../src/element/index.js";
 import { BODY_ID, FakeDom, FIRST_ID } from "./fake-dom.js";
 import { buildDocument } from "../src/index.js";
 import { nodeFor, type RuleStyleDeclarationStore } from "../src/state.js";
@@ -100,9 +101,6 @@ class LinkDom extends SheetDom {
   override insertBeforeNode(parent: number, child: number, reference: number): boolean {
     if (this.parentId(child) >= 0) this.detachStyle(child);
     return super.insertBeforeNode(parent, child, reference);
-  }
-  linkedSheetLoad(): number {
-    return this.load;
   }
   setLinkedRules(_id: number, rules: string[]): boolean {
     this.handovers++;

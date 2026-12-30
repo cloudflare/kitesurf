@@ -176,6 +176,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   XMLSerializer?: BuildDocumentResult["XMLSerializer"];
   StaticRange?: BuildDocumentResult["StaticRange"];
   HTMLDocument?: BuildDocumentResult["Document"];
+  Navigator?: BuildDocumentResult["Navigator"];
 
   // Constructors page-script defines in place, some as plain functions. Nothing constructs them
   // through ksGlobal, so only presence is typed.
