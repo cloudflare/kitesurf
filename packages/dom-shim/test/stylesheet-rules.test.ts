@@ -14,7 +14,6 @@ import { BODY_ID, FakeDom, FIRST_ID } from "./fake-dom.js";
 import { buildDocument } from "../src/index.js";
 import { nodeFor, type RuleStyleDeclarationStore } from "../src/state.js";
 import { CSSStyleDeclarationCls } from "../src/style-declaration.js";
-import { FakeDom, FIRST_ID } from "./fake-dom.js";
 
 const STYLE_ID = FIRST_ID;
 const TEXT_ID = FIRST_ID + 1;

@@ -143,6 +143,7 @@ function declarationProxy(
   const proxy = new Proxy(target, traps);
   backends.set(proxy, backend);
   markPageProxy(proxy);
+  return proxy;
 }
 
 export function makeStyleDeclaration(

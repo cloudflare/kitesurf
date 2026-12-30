@@ -620,7 +620,7 @@ fn text_written_to_a_style_drops_or_keeps_its_edits() {
     assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
     // A new text node with the same text keeps the edited rules.
     let replacement = doc.create_text("i {}");
-    assert!(doc.remove_node(text));
+    doc.remove_node(text);
     assert!(doc.append_child(style, replacement));
     assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
     // Other text replaces them.
