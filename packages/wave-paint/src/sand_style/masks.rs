@@ -364,6 +364,30 @@ fn resolve_outset_side(side: Option<&ExtValue>, border_width: f32) -> Option<f32
     })
 }
 
+fn border_image_outsets(pool: &StylePool, style: StyleId, widths: [f32; 4]) -> Option<[f32; 4]> {
+    let ext = pool.get(style).ext;
+    let outset = rect_sides(pool.ext_value(ext, PropertyId::BorderImageOutset))?;
+    Some([
+        resolve_outset_side(outset[0], widths[0])?,
+        resolve_outset_side(outset[1], widths[1])?,
+        resolve_outset_side(outset[2], widths[2])?,
+        resolve_outset_side(outset[3], widths[3])?,
+    ])
+}
+
+/// How far a border image draws past the border box on its widest side.
+pub fn border_image_outset_reach(pool: &StylePool, style: StyleId) -> f32 {
+    if !has_border_image_source(pool, style) {
+        return 0.0;
+    }
+    let border = super::borders::computed_border_widths(pool, style);
+    let widths = [border.top, border.right, border.bottom, border.left];
+    let Some(outsets) = border_image_outsets(pool, style, widths) else {
+        return 0.0;
+    };
+    outsets.into_iter().fold(0.0, f32::max)
+}
+
 fn resolve_slice_side(side: Option<&ExtValue>, basis: f32) -> Option<f32> {
     let resolved = match side {
         None => basis,
@@ -488,13 +512,7 @@ pub fn extract_border_image(
     }
     let ext = pool.get(style).ext;
     let widths = [border.top, border.right, border.bottom, border.left];
-    let outset = rect_sides(pool.ext_value(ext, PropertyId::BorderImageOutset))?;
-    let out = [
-        resolve_outset_side(outset[0], widths[0])?,
-        resolve_outset_side(outset[1], widths[1])?,
-        resolve_outset_side(outset[2], widths[2])?,
-        resolve_outset_side(outset[3], widths[3])?,
-    ];
+    let out = border_image_outsets(pool, style, widths)?;
     let area = rect(
         bounds.x - out[3],
         bounds.y - out[0],

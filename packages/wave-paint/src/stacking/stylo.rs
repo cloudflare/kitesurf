@@ -35,6 +35,7 @@ pub(crate) fn compute_style_facts(
     if !effects.box_shadow.0.is_empty()
         || !cv.get_inherited_text().text_shadow.0.is_empty()
         || !effects.filter.0.is_empty()
+        || crate::border_image::border_image_outset_reach(cv) > 0.0
     {
         facts |= FACT_REACHES_OUT;
     }
@@ -96,6 +97,7 @@ pub(super) fn compute_reach_facts(cv: &ComputedValues) -> u16 {
     if !effects.box_shadow.0.is_empty()
         || !cv.get_inherited_text().text_shadow.0.is_empty()
         || !effects.filter.0.is_empty()
+        || crate::border_image::border_image_outset_reach(cv) > 0.0
     {
         facts |= FACT_REACHES_OUT;
     }
@@ -122,6 +124,7 @@ pub(super) fn vertical_reach(cv: &ComputedValues) -> Option<f32> {
     for shadow in cv.get_inherited_text().text_shadow.0.iter() {
         reach = reach.max(shadow.vertical.px().abs() + shadow.blur.px() * BLUR_REACH);
     }
+    reach = reach.max(crate::border_image::border_image_outset_reach(cv));
     Some(reach)
 }
 
@@ -133,7 +136,8 @@ pub fn paint_reach_changed(old: &ComputedValues, new: &ComputedValues) -> bool {
         !std::ptr::eq(old_text, new_text) && old_text.text_shadow.0 != new_text.text_shadow.0;
     let effects_differ = !std::ptr::eq(old.get_effects(), new.get_effects());
     let outline_differs = !std::ptr::eq(old.get_outline(), new.get_outline());
-    if !effects_differ && !outline_differs && !shadows_differ {
+    let border_differs = !std::ptr::eq(old.get_border(), new.get_border());
+    if !effects_differ && !outline_differs && !shadows_differ && !border_differs {
         return false;
     }
     compute_reach_facts(old) != compute_reach_facts(new)
