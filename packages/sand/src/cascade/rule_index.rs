@@ -846,7 +846,6 @@ pub struct RuleIndex {
     limits: StyleLimits,
     feature_set: OnceCell<RuleFeatureSet>,
     feature_set_enabled: bool,
-    state_scopes: OnceCell<FxHashMap<ElementState, InvalidationScope>>,
     /// Token scratch reused while lazily compiling declaration blocks.
     decl_tokens: RefCell<Vec<Token>>,
     pub properties: PropertyRegistry,
@@ -1412,7 +1411,7 @@ impl RuleIndex {
             ($($field:ident),* $(,)?) => { $(self.$field = Default::default();)* };
         }
         reset!(normal, pseudo_buckets, scope_buckets);
-        reset!(feature_set, state_scopes, referenced_attrs, atom_flags);
+        reset!(feature_set, referenced_attrs, atom_flags);
         reset!(atom_flag_mask, attr_predicates, attr_tests);
         reset!(attr_key_hashed, structural_tags, structural_classes);
         reset!(structural_ancestor_masks, structural_sibling_masks);
@@ -1690,11 +1689,15 @@ impl RuleIndex {
         for scope in &self.scopes {
             if let ScopeRoot::Selectors(root) = &scope.root {
                 collect_broad_list(&mut set, root, broad_scope());
+                set.collect_selectors(root.selectors.iter());
             }
             if let Some(limit) = &scope.limit {
                 collect_broad_list(&mut set, limit, broad_scope());
+                set.collect_selectors(limit.selectors.iter());
             }
         }
+        set.has_empty = self.has_empty_rules;
+        set.has_dir = self.has_dir_rules;
         let lang = InvalidationScope {
             self_dirty: true,
             descendants: true,
@@ -1724,7 +1727,6 @@ impl RuleIndex {
 
     pub fn release_invalidation(&mut self) {
         self.feature_set = OnceCell::from(RuleFeatureSet::default());
-        self.state_scopes = OnceCell::new();
     }
 
     /// Invalidation scope for a change of the `states` bits, collected lazily.
@@ -1735,39 +1737,7 @@ impl RuleIndex {
         if !self.feature_set_enabled {
             return state_full_scope();
         }
-        let scopes = self
-            .state_scopes
-            .get_or_init(|| self.collect_state_scopes());
-        let mut out = InvalidationScope::default();
-        let mut bits = states.0;
-        while bits != 0 {
-            let low = bits & bits.wrapping_neg();
-            if let Some(&scope) = scopes.get(&ElementState(low)) {
-                out.merge(scope);
-            }
-            bits &= bits - 1;
-        }
-        out
-    }
-
-    fn collect_state_scopes(&self) -> FxHashMap<ElementState, InvalidationScope> {
-        let mut map = FxHashMap::default();
-        for rule in &self.rules {
-            collect_state_ops(&rule.selector.ops, StateRelation::SelfNode, None, &mut map);
-        }
-        for scope in &self.scopes {
-            if let ScopeRoot::Selectors(list) = &scope.root {
-                for selector in &list.selectors {
-                    collect_state_ops(&selector.ops, StateRelation::SelfNode, None, &mut map);
-                }
-            }
-            if let Some(limit) = &scope.limit {
-                for selector in &limit.selectors {
-                    collect_state_ops(&selector.ops, StateRelation::SelfNode, None, &mut map);
-                }
-            }
-        }
-        map
+        self.feature_set().state_scope(states)
     }
 
     pub fn compile_lazy_decls(
@@ -1795,13 +1765,6 @@ impl RuleIndex {
     }
 }
 
-fn document_scope() -> InvalidationScope {
-    InvalidationScope {
-        document: true,
-        ..InvalidationScope::default()
-    }
-}
-
 const fn state_full_scope() -> InvalidationScope {
     InvalidationScope {
         self_dirty: true,
@@ -1810,114 +1773,6 @@ const fn state_full_scope() -> InvalidationScope {
         siblings: true,
         parent_children: true,
         document: true,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum StateRelation {
-    SelfNode,
-    Descendant,
-    NextSibling(u16),
-    Siblings,
-}
-
-impl StateRelation {
-    fn from_combinator(self, comb: Combinator) -> Self {
-        match comb {
-            Combinator::Descendant | Combinator::Child => Self::Descendant,
-            Combinator::SubsequentSibling => Self::Siblings,
-            Combinator::NextSibling => match self {
-                Self::NextSibling(count) => count
-                    .checked_add(1)
-                    .map_or(Self::Siblings, Self::NextSibling),
-                Self::Siblings => Self::Siblings,
-                Self::SelfNode | Self::Descendant => Self::NextSibling(1),
-            },
-        }
-    }
-
-    fn scope(self) -> InvalidationScope {
-        match self {
-            Self::SelfNode => InvalidationScope {
-                self_dirty: true,
-                ..InvalidationScope::default()
-            },
-            Self::Descendant => InvalidationScope {
-                descendants: true,
-                ..InvalidationScope::default()
-            },
-            Self::NextSibling(count) => InvalidationScope {
-                next_siblings: count,
-                ..InvalidationScope::default()
-            },
-            Self::Siblings => InvalidationScope {
-                siblings: true,
-                ..InvalidationScope::default()
-            },
-        }
-    }
-}
-
-fn record_state_scope(
-    map: &mut FxHashMap<ElementState, InvalidationScope>,
-    state: ElementState,
-    scope: InvalidationScope,
-) {
-    let mut bits = state.0;
-    while bits != 0 {
-        let low = bits & bits.wrapping_neg();
-        map.entry(ElementState(low)).or_default().merge(scope);
-        bits &= bits - 1;
-    }
-}
-
-fn collect_state_list(
-    list: &[CompiledSelector],
-    relation: StateRelation,
-    forced: Option<InvalidationScope>,
-    map: &mut FxHashMap<ElementState, InvalidationScope>,
-) {
-    for selector in list {
-        collect_state_ops(&selector.ops, relation, forced, map);
-    }
-}
-
-fn collect_state_ops(
-    ops: &[SelectorOp],
-    mut relation: StateRelation,
-    forced: Option<InvalidationScope>,
-    map: &mut FxHashMap<ElementState, InvalidationScope>,
-) {
-    for op in ops {
-        let scope = forced.unwrap_or_else(|| relation.scope());
-        match op {
-            SelectorOp::Combinator(comb) => relation = relation.from_combinator(*comb),
-            SelectorOp::Pseudo(PseudoClass::State(state)) => record_state_scope(map, *state, scope),
-            SelectorOp::Pseudo(PseudoClass::AnyLink) => {
-                record_state_scope(map, ElementState::LINK.union(ElementState::VISITED), scope)
-            }
-            SelectorOp::Is(list) => collect_state_list(list, relation, forced, map),
-            SelectorOp::Not(list) => collect_state_list(list, relation, forced, map),
-            SelectorOp::Has(list) => {
-                collect_state_list(list, StateRelation::SelfNode, Some(document_scope()), map)
-            }
-            SelectorOp::Pseudo(PseudoClass::Host(Some(list))) => {
-                collect_state_list(list.as_slice(), relation, forced, map)
-            }
-            SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                collect_state_list(list.as_slice(), relation, forced, map)
-            }
-            SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
-                if let Some(of) = &nth.of {
-                    let scope = InvalidationScope {
-                        parent_children: true,
-                        ..InvalidationScope::default()
-                    };
-                    collect_state_list(of.as_slice(), relation, Some(scope), map);
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -1998,7 +1853,7 @@ fn collect_nested_broad_features(set: &mut RuleFeatureSet, ops: &[SelectorOp]) {
         // Only the lists that widen invalidation wholesale; Is and Not are visited instead.
         let (mut broad, mut nth) = (false, false);
         visit_op_dependencies(op, &mut |dependency| match dependency {
-            Dependency::Descendants | Dependency::ShadowHost => broad = true,
+            Dependency::ShadowHost => broad = true,
             Dependency::SiblingPosition => nth = true,
             _ => {}
         });
