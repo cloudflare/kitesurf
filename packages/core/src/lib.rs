@@ -230,6 +230,22 @@ impl NodeHandleMap {
         }
     }
 
+    /// Mark live nodes that have no handle yet, so seeded handles match a whole parse.
+    fn seed_missing(&mut self, doc: &crate::wave_doc::WaveDoc) {
+        for (id, _) in doc.iter_nodes() {
+            if self.existing_external(id).is_some() {
+                continue;
+            }
+            let (slot, generation) = (slot_of(id), id.generation());
+            if generation == 1 {
+                self.identity.set_state(slot, STATE_GEN1);
+            } else {
+                self.identity.set_state(slot, STATE_OTHER);
+                self.identity.other.insert(slot as u32, generation);
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn max_new_external(&self, count: u32) -> u32 {
         self.next_dynamic
@@ -893,7 +909,7 @@ pub struct DomHandle {
     /// serializes and renders.
     scripting: bool,
     /// Set by DOM and viewport changes; the next geometry read runs a resolve.
-    layout_dirty: LayoutDirty,
+    layout_dirty: Rc<LayoutDirty>,
     /// A transition or animation was running at the last resolve, so later reads resolve again
     /// even when the DOM is unchanged.
     animating: Cell<bool>,
@@ -902,7 +918,7 @@ pub struct DomHandle {
     last_resolve_now: Cell<f64>,
     /// Bumped by every resolve that can change geometry or overflow, so caches and size
     /// polls can tell "nothing relaid out since I looked" without re-reading geometry.
-    layout_epoch: Cell<u32>,
+    layout_epoch: Rc<Cell<u32>>,
     /// What `geometryEpoch` saw last. The epoch only moves when somebody asks for it, so a scroll
     /// does not have to report itself.
     seen_geometry: RefCell<SeenGeometry>,
@@ -984,18 +1000,23 @@ pub struct DomHandle {
 impl std::panic::RefUnwindSafe for DomHandle {}
 
 /// A document parse fed in pieces of UTF-8, so the source never sits in wasm memory whole. It
-/// becomes a [`DomHandle`] at `finish`, which consumes the parse.
+/// shares its live document with a [`DomHandle`] from the start, so a page can paint while it
+/// downloads; `finish` completes the parse and returns the handle.
 #[wasm_bindgen]
 pub struct DomParse {
     stream: Option<crate::wave_doc::DocumentStream>,
+    doc: Rc<RefCell<crate::wave_doc::WaveDoc>>,
+    node_handles: Rc<RefCell<NodeHandleMap>>,
+    layout_dirty: Rc<LayoutDirty>,
+    layout_epoch: Rc<Cell<u32>>,
     resolved_base: String,
     scripting: bool,
     net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
     pending_redraw: Arc<AtomicBool>,
 }
 
-// wasm-bindgen requires this marker for exported receivers. The stream owns its document and
-// holds no borrows, so a panic cannot leave anything borrowed.
+// wasm-bindgen requires this marker for exported receivers. The shared document holds no borrows
+// between calls, and a panic in feed restores it before unwinding.
 impl std::panic::RefUnwindSafe for DomParse {}
 
 #[wasm_bindgen]
@@ -1031,13 +1052,33 @@ impl DomParse {
             pending_redraw.clone(),
             renderer_mode(),
         );
+        let doc = stream.shared_doc();
+        let node_handles = Rc::new(RefCell::new(NodeHandleMap::seeded(&doc.borrow())));
         DomParse {
             stream: Some(stream),
+            doc,
+            node_handles,
+            layout_dirty: Rc::new(LayoutDirty::new()),
+            layout_epoch: Rc::new(Cell::new(0)),
             resolved_base,
             scripting,
             net_provider,
             pending_redraw,
         }
+    }
+
+    /// The handle for the document as it is parsed. It stays valid after `finish`.
+    pub fn handle(&self) -> DomHandle {
+        DomHandle::from_shared(
+            Rc::clone(&self.doc),
+            Rc::clone(&self.node_handles),
+            Rc::clone(&self.layout_dirty),
+            Rc::clone(&self.layout_epoch),
+            self.resolved_base.clone(),
+            self.net_provider.clone(),
+            self.pending_redraw.clone(),
+            self.scripting,
+        )
     }
 
     /// Apply the HTTP `Default-Style` response header to the parsed document.
@@ -1051,19 +1092,26 @@ impl DomParse {
 
     /// Feed the next bytes of the source, which may end inside a character.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.layout_dirty.set(true);
         let Some(stream) = self.stream.as_mut() else {
             panic!("[DomParse] feed called after finish");
         };
         stream.feed(bytes);
     }
 
-    /// Resolve styles and lay out what the parse has built so far.
+    /// Resolve styles and lay out what the parse has built so far; true when anything changed.
     #[wasm_bindgen(js_name = "layoutPartial")]
-    pub fn layout_partial(&mut self) {
+    pub fn layout_partial(&mut self) -> bool {
         let Some(stream) = self.stream.as_mut() else {
             panic!("[DomParse] layoutPartial called after finish");
         };
-        stream.layout_partial(0.0);
+        let changed = stream.layout_partial(0.0);
+        self.layout_dirty.set(false);
+        if changed {
+            let epoch = self.layout_epoch.get().wrapping_add(1);
+            self.layout_epoch.set(epoch);
+        }
+        changed
     }
 
     /// Finish the parse and return the document handle. The parse is consumed.
@@ -1071,8 +1119,17 @@ impl DomParse {
         let Some(stream) = self.stream.take() else {
             panic!("[DomParse] finish called twice");
         };
-        DomHandle::finish_build_doc(
-            stream.finish(),
+        let doc = stream.finish();
+        let mut doc_ref = doc.borrow_mut();
+        DomHandle::finish_parsed_doc(&mut doc_ref);
+        self.node_handles.borrow_mut().seed_missing(&doc_ref);
+        self.layout_dirty.set(true);
+        drop(doc_ref);
+        DomHandle::from_shared(
+            doc,
+            Rc::clone(&self.node_handles),
+            Rc::clone(&self.layout_dirty),
+            Rc::clone(&self.layout_epoch),
             self.resolved_base.clone(),
             self.net_provider.clone(),
             self.pending_redraw.clone(),
@@ -1313,14 +1370,8 @@ impl DomHandle {
         Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
-    #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn finish_build_doc(
-        mut doc: crate::wave_doc::WaveDoc,
-        resolved_base: String,
-        net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
-        pending_redraw: Arc<AtomicBool>,
-        scripting: bool,
-    ) -> DomHandle {
+    /// Apply the UA stylesheet and terminal grid, then settle pools, once the parse is complete.
+    fn finish_parsed_doc(doc: &mut crate::wave_doc::WaveDoc) {
         doc.dom.settle_parsed_pools();
         if let Some(sheet) = tty_ua_sheet() {
             doc.add_ua_stylesheet(&sheet);
@@ -1328,18 +1379,30 @@ impl DomHandle {
         if let Some((cw, ch)) = TTY_CELL.with(|c| c.get()) {
             doc.set_round_grid(cw, ch);
         }
-        let node_handles = NodeHandleMap::seeded(&doc);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_shared(
+        doc: Rc<RefCell<crate::wave_doc::WaveDoc>>,
+        node_handles: Rc<RefCell<NodeHandleMap>>,
+        layout_dirty: Rc<LayoutDirty>,
+        layout_epoch: Rc<Cell<u32>>,
+        base_url: String,
+        net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        scripting: bool,
+    ) -> DomHandle {
         DomHandle {
-            doc: Rc::new(RefCell::new(doc)),
-            node_handles: Rc::new(RefCell::new(node_handles)),
+            doc,
+            node_handles,
             ax_discarded_aria_hidden: RefCell::default(),
             pending_declarative_roots: RefCell::default(),
-            base_url: resolved_base,
+            base_url,
             scripting,
-            layout_dirty: LayoutDirty::new(),
+            layout_dirty,
             animating: Cell::new(false),
             last_resolve_now: Cell::new(f64::NEG_INFINITY),
-            layout_epoch: Cell::new(0),
+            layout_epoch,
             seen_geometry: RefCell::default(),
             pinned_candidates_epoch: Cell::new(0),
             pinned_rects_cache: RefCell::new(None),
@@ -1373,6 +1436,28 @@ impl DomHandle {
             staged_scene: RefCell::new(Vec::new()),
             damage_fanout: RefCell::new(DamageFanout::default()),
         }
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn finish_build_doc(
+        mut doc: crate::wave_doc::WaveDoc,
+        resolved_base: String,
+        net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        scripting: bool,
+    ) -> DomHandle {
+        Self::finish_parsed_doc(&mut doc);
+        let node_handles = NodeHandleMap::seeded(&doc);
+        Self::from_shared(
+            Rc::new(RefCell::new(doc)),
+            Rc::new(RefCell::new(node_handles)),
+            Rc::new(LayoutDirty::new()),
+            Rc::new(Cell::new(0)),
+            resolved_base,
+            net_provider,
+            pending_redraw,
+            scripting,
+        )
     }
 
     fn build_parts(

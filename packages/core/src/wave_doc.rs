@@ -5,6 +5,7 @@
 //! Single-container owner for the wave DOM, text, layout, and paint state.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io::Cursor;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
@@ -287,7 +288,7 @@ fn resolve_document_url(base_url: &str) -> Url {
 
 /// A document parse fed in UTF-8 pieces whose live [`WaveDoc`] requests resources as they arrive.
 pub struct DocumentStream {
-    doc: WaveDoc,
+    doc: Rc<RefCell<WaveDoc>>,
     stream: wave_dom::parse::ParseStream,
     spare: Option<Document>,
     default_style: Option<String>,
@@ -325,13 +326,18 @@ impl DocumentStream {
             WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
         doc.dom.set_color_scheme(dark);
         Self {
-            doc,
+            doc: Rc::new(RefCell::new(doc)),
             stream,
             spare: None,
             default_style: None,
             open_styles: Vec::new(),
             pending: Vec::new(),
         }
+    }
+
+    /// The shared document that a [`crate::DomHandle`] can be built on.
+    pub fn shared_doc(&self) -> Rc<RefCell<WaveDoc>> {
+        Rc::clone(&self.doc)
     }
 
     /// Record the HTTP `Default-Style` response header for this document.
@@ -341,64 +347,102 @@ impl DocumentStream {
 
     /// Feed the next bytes of the source, which may end inside a character.
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut spare = self.spare.take().unwrap_or_else(Document::new);
-        std::mem::swap(&mut self.doc.dom, &mut spare);
-        self.stream.put_document(spare);
-        self.stream.feed(bytes);
-        let live = self.stream.take_document();
-        self.spare = Some(std::mem::replace(&mut self.doc.dom, live));
-        let events = self.stream.take_events();
-        self.apply_events(events);
-        Self::retry_pending(&mut self.doc, &mut self.pending);
+        let Self {
+            doc,
+            stream,
+            spare,
+            open_styles,
+            pending,
+            ..
+        } = self;
+        let mut doc = doc.borrow_mut();
+        let mut spare_doc = spare.take().unwrap_or_else(Document::new);
+        std::mem::swap(&mut doc.dom, &mut spare_doc);
+        stream.put_document(spare_doc);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stream.feed(bytes);
+        }));
+        let live = stream.take_document();
+        *spare = Some(std::mem::replace(&mut doc.dom, live));
+        if let Err(payload) = result {
+            drop(doc);
+            std::panic::resume_unwind(payload);
+        }
+        let events = stream.take_events();
+        Self::apply_events(&mut doc, open_styles, pending, events);
+        Self::retry_pending(&mut doc, pending);
     }
 
     /// Resolve styles and lay out what the parse has built so far, keeping an open style inert.
-    pub fn layout_partial(&mut self, now: f64) {
+    /// Returns whether the layout changed.
+    pub fn layout_partial(&mut self, now: f64) -> bool {
         self.stream.mark_mutations();
-        Self::retry_pending(&mut self.doc, &mut self.pending);
-        let held = self.doc.dom.hold_pending_styles(&self.open_styles);
-        self.doc.resolve_layout(now);
-        self.doc.dom.restore_pending_styles(held);
+        let Self {
+            doc,
+            open_styles,
+            pending,
+            ..
+        } = self;
+        let mut doc = doc.borrow_mut();
+        Self::retry_pending(&mut doc, pending);
+        let held = doc.dom.hold_pending_styles(open_styles);
+        let changed = doc.resolve_layout_changed(now);
+        doc.dom.restore_pending_styles(held);
+        changed
     }
 
-    /// Finish the parse and request whatever resources the last feed added.
-    pub fn finish(mut self) -> WaveDoc {
-        let mut spare = self.spare.take().unwrap_or_else(Document::new);
-        std::mem::swap(&mut self.doc.dom, &mut spare);
-        self.stream.put_document(spare);
-        let live = self.stream.finish();
-        let mut doc = self.doc;
-        let mut pending = self.pending;
-        doc.dom = live;
-        Self::retry_pending(&mut doc, &mut pending);
-        doc.dom.refresh_base_url();
-        doc.dom
-            .apply_initial_default_style(self.default_style.as_deref());
-        doc.queue_font_faces_from_document();
-        doc.last_font_face_style_epoch = doc.dom.style_text_epoch();
-        doc.handle_messages();
+    /// Finish the parse into the shared document and request what the last feed added.
+    pub fn finish(self) -> Rc<RefCell<WaveDoc>> {
+        let Self {
+            doc,
+            mut stream,
+            mut spare,
+            default_style,
+            mut pending,
+            ..
+        } = self;
+        let mut doc_ref = doc.borrow_mut();
+        let mut spare_doc = spare.take().unwrap_or_else(Document::new);
+        std::mem::swap(&mut doc_ref.dom, &mut spare_doc);
+        stream.put_document(spare_doc);
+        let live = stream.finish();
+        doc_ref.dom = live;
+        Self::retry_pending(&mut doc_ref, &mut pending);
+        doc_ref.dom.refresh_base_url();
+        doc_ref
+            .dom
+            .apply_initial_default_style(default_style.as_deref());
+        doc_ref.queue_font_faces_from_document();
+        doc_ref.last_font_face_style_epoch = doc_ref.dom.style_text_epoch();
+        doc_ref.handle_messages();
+        drop(doc_ref);
         doc
     }
 
-    fn apply_events(&mut self, events: Vec<wave_dom::parse::ParseEvent>) {
+    fn apply_events(
+        doc: &mut WaveDoc,
+        open_styles: &mut Vec<NodeId>,
+        pending: &mut Vec<NodeId>,
+        events: Vec<wave_dom::parse::ParseEvent>,
+    ) {
         for event in events {
             match event {
                 wave_dom::parse::ParseEvent::Element(id) => {
-                    if is_html_style(&self.doc.dom, id) {
-                        self.open_styles.push(id);
+                    if is_html_style(&doc.dom, id) {
+                        open_styles.push(id);
                     }
-                    if !is_parse_candidate(&self.doc.dom, id) {
+                    if !is_parse_candidate(&doc.dom, id) {
                         continue;
                     }
-                    if self.doc.dom.is_in_document(id) {
-                        self.doc.scan_parsed_element(id);
+                    if doc.dom.is_in_document(id) {
+                        doc.scan_parsed_element(id);
                     } else {
-                        self.pending.push(id);
+                        pending.push(id);
                     }
                 }
                 wave_dom::parse::ParseEvent::StyleClosed(id) => {
-                    self.open_styles.retain(|&style| style != id);
-                    self.doc.queue_owner_font_faces(id);
+                    open_styles.retain(|&style| style != id);
+                    doc.queue_owner_font_faces(id);
                 }
             }
         }
@@ -1668,9 +1712,16 @@ impl WaveDoc {
 
     /// Resolve styles and run incremental layout.
     pub fn resolve_layout(&mut self, now: f64) {
-        let _ = self.resolve_style(now);
+        let _ = self.resolve_layout_changed(now);
+    }
+
+    /// Resolve styles and run incremental layout; true when boxes changed.
+    pub fn resolve_layout_changed(&mut self, now: f64) -> bool {
+        let passes = self.layout_passes;
+        let changed = self.resolve_style(now);
         self.layout_only();
         self.settle_container_queries(now);
+        changed || self.layout_passes != passes
     }
 
     fn settle_container_queries(&mut self, now: f64) {
@@ -5436,7 +5487,8 @@ mod tests {
                 stream.layout_partial(0.0);
             }
         }
-        let mut doc = stream.finish();
+        let doc = stream.finish();
+        let mut doc = doc.borrow_mut();
         let dom = doc.dom.inner_html(doc.dom.root());
         let requests = FETCH_LOG.with(|log| {
             log.borrow_mut()
@@ -5488,6 +5540,39 @@ mod tests {
         assert_eq!(partial.0, one.0, "partial DOM");
         assert_eq!(partial.1, one.1, "partial resources");
         assert_eq!(partial.2, one.2, "partial rects");
+    }
+
+    #[test]
+    fn a_handle_from_a_streamed_parse_paints_the_final_page() {
+        use crate::test_support::query_selector_id;
+        let parts = [
+            concat!(
+                "<!doctype html><style>body{margin:0}p{margin:0;padding:2px 4px}",
+                "#a{height:20px}</style><body><p id=a>first</p>"
+            ),
+            "<p id=b>second</p><div>",
+            "middle</div><p id=c>third</p></body></html>",
+        ];
+        let page = parts.concat();
+        let one = crate::DomHandle::new(&page, "https://stream.test/");
+        one.resolve_layout();
+        let one_scene = one.render_scene_raw(0, 0, 0, 0, false, false);
+        let one_rect = one.test_get_inline_aware_rect(query_selector_id(&one, "#b"));
+        let mut parse = crate::DomParse::new("https://stream.test/", false, false, None, None);
+        let handle = parse.handle();
+        parse.feed(parts[0].as_bytes());
+        assert!(parse.layout_partial(), "the first piece changes the layout");
+        let early = query_selector_id(&handle, "#a");
+        let early_scene = handle.render_scene_raw(0, 0, 0, 0, false, false);
+        assert!(!early_scene.is_empty(), "the first piece paints");
+        parse.feed(parts[1].as_bytes());
+        parse.feed(parts[2].as_bytes());
+        let done = parse.finish();
+        assert_eq!(query_selector_id(&done, "#a"), early);
+        assert_eq!(handle.render_scene_raw(0, 0, 0, 0, false, false), one_scene);
+        assert_eq!(done.render_scene_raw(0, 0, 0, 0, false, false), one_scene);
+        let rect = handle.test_get_inline_aware_rect(query_selector_id(&handle, "#b"));
+        assert_eq!(rect, one_rect);
     }
 
     fn open_stream() -> DocumentStream {
@@ -5553,10 +5638,11 @@ mod tests {
             chunks += 1;
             if at < bytes.len() && chunks % stride == 0 {
                 stream.layout_partial(0.0);
-                laid_out += count_pass(&stream.doc, &mut last_pass);
+                laid_out += count_pass(&stream.doc.borrow(), &mut last_pass);
             }
         }
-        let mut doc = stream.finish();
+        let doc = stream.finish();
+        let mut doc = doc.borrow_mut();
         doc.resolve_layout(0.0);
         laid_out += count_pass(&doc, &mut last_pass);
         (element_rects(&doc), laid_out)
@@ -5632,12 +5718,13 @@ mod tests {
         stream.feed(b"<!doctype html><html><head><style>@font-face{font-family:F;src:url(/f.woff2)}p{color:rgb(1,2,3)}");
         stream.layout_partial(0.0);
         assert!(
-            stream.doc.declared_font_faces.is_empty(),
+            stream.doc.borrow().declared_font_faces.is_empty(),
             "an open style must not parse"
         );
         stream.feed(b"</style></head><body><p id=p>x</p></body></html>");
-        assert_eq!(stream.doc.declared_font_faces.len(), 1);
-        let mut doc = stream.finish();
+        assert_eq!(stream.doc.borrow().declared_font_faces.len(), 1);
+        let doc = stream.finish();
+        let mut doc = doc.borrow_mut();
         doc.resolve_layout(0.0);
         let paragraph = doc.dom.get_element_by_id("p").expect("paragraph");
         let color = *doc
