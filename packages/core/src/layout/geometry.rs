@@ -28,8 +28,8 @@ use wave_layout::FragmentId;
 
 use crate::layout::scroll::{
     flat_tree_parent, generates_box, has_local_name, is_body_element, is_display_contents,
-    is_inline_flow_display, is_scroll_container, is_table_box, overflow_clips,
-    page_scroll, root_element,
+    is_inline_flow_display, is_scroll_container, is_table_box, overflow_clips, page_scroll,
+    root_element,
 };
 use crate::wave_doc::WaveDoc;
 use crate::{emulated_color_scheme, DomHandle, LayoutMode};
@@ -341,7 +341,10 @@ fn collect_evicted_pieces(
             evicted.push(FragmentId::from(piece));
         }
     }
-    for piece in view.inline_pieces(node) {
+    for piece in view
+        .inline_pieces(node)
+        .map(|piece| text_piece(view, piece))
+    {
         *has_inline = true;
         if view.is_evicted_inline(piece) {
             evicted.push(FragmentId::from(piece));

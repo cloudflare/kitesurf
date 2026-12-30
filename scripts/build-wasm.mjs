@@ -670,6 +670,13 @@ console.log("[build-wasm] post-pass: lock TextDecoder and TextEncoder instances"
   const original = readFileSync(gluePath, "utf8");
   if (original.includes("// TEXT-CODEC-MARKER-v1")) {
     console.log("[build-wasm]   marker present; skipping");
+  } else if (
+    !/new TextDecoder\(/.test(original) &&
+    !/new TextEncoder\(/.test(original) &&
+    original.includes("// GET-STRING-FAST-MARKER-v1") &&
+    original.includes("// PASS-STRING-FAST-MARKER-v1")
+  ) {
+    console.log("[build-wasm]   string glue preambles lock codecs; skipping");
   } else if (!/new TextDecoder\(/.test(original) || !/new TextEncoder\(/.test(original)) {
     console.error("[build-wasm] FATAL: no TextDecoder/TextEncoder creation in glue");
     process.exit(1);
