@@ -748,6 +748,9 @@ mod tests {
       check("from array.keys " + name + " " + n, Array.from(values.keys()), indices);
       check("spread array.values " + name + " " + n, [...values.values()], values);
       check("from array.values " + name + " " + n, Array.from(values.values()), values);
+      const arrEntries = values.map((v, i) => [i, v]);
+      check("spread array.entries " + name + " " + n, [...values.entries()], arrEntries);
+      check("from array.entries " + name + " " + n, Array.from(values.entries()), arrEntries);
       const args = (function () { return arguments; })(...values);
       check("spread arguments " + name + " " + n, [...args], values);
       check("from arguments " + name + " " + n, Array.from(args), values);
@@ -761,6 +764,291 @@ mod tests {
         assert_eq!(
             crate::eval_fresh(script).expect("direct sizes and types"),
             "ok"
+        );
+    }
+
+    #[test]
+    fn direct_array_entries_edge_cases() {
+        let script = r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  for (const n of [0, 1, 1023, 1024]) {
+    const a = Array.from({ length: n }, (_, i) => i);
+    for (const [label, make] of [["spread", () => [...a.entries()]], ["from", () => Array.from(a.entries())]]) {
+      const got = make();
+      if (got.length !== n) bad.push(label + " len " + n + " got " + got.length);
+      if (n > 0) {
+        check(label + " first " + n, got[0], [0, 0]);
+        check(label + " last " + n, got[n - 1], [n - 1, n - 1]);
+      }
+    }
+  }
+  Array.prototype[1] = 99;
+  check("spread holed entries", [...[1, , 3].entries()], [[0, 1], [1, 99], [2, 3]]);
+  check("from holed entries", Array.from([1, , 3].entries()), [[0, 1], [1, 99], [2, 3]]);
+  check("spread new Array entries", [...new Array(3).entries()], [[0, undefined], [1, 99], [2, undefined]]);
+  check("from new Array entries", Array.from(new Array(3).entries()), [[0, undefined], [1, 99], [2, undefined]]);
+  const deleted = [1, 2, 3];
+  delete deleted[1];
+  check("spread deleted entries", [...deleted.entries()], [[0, 1], [1, 99], [2, 3]]);
+  check("from deleted entries", Array.from(deleted.entries()), [[0, 1], [1, 99], [2, 3]]);
+  const extended = [1, 2];
+  extended.length = 5;
+  check("spread extended entries", [...extended.entries()], [[0, 1], [1, 2], [2, undefined], [3, undefined], [4, undefined]]);
+  check("from extended entries", Array.from(extended.entries()), [[0, 1], [1, 2], [2, undefined], [3, undefined], [4, undefined]]);
+  delete Array.prototype[1];
+  const pa = [10, 20, 30];
+  const pit = pa.entries();
+  pit.next();
+  check("spread partial entries", [...pit], [[1, 20], [2, 30]]);
+  const pb = [10, 20, 30];
+  const pbit = pb.entries();
+  pbit.next();
+  check("from partial entries", Array.from(pbit), [[1, 20], [2, 30]]);
+  const ea = [1, 2];
+  const eait = ea.entries();
+  while (!eait.next().done) {}
+  ea.push(3);
+  check("spread exhausted entries", [...eait], []);
+  const eb = [1, 2];
+  const ebit = eb.entries();
+  while (!ebit.next().done) {}
+  eb.push(3);
+  check("from exhausted entries", Array.from(ebit), []);
+  const ma = [1, 2, 3];
+  const mait = ma.entries();
+  ma.push(4);
+  check("spread mutated before", [...mait], [[0, 1], [1, 2], [2, 3], [3, 4]]);
+  const mb = [1, 2, 3];
+  const mbit = mb.entries();
+  check("spread mutated initial", [...mbit], [[0, 1], [1, 2], [2, 3]]);
+  mb.push(5);
+  check("spread mutated after", [...mbit], []);
+  const mc = [1, 2];
+  check("from mapped mutate", Array.from(mc.entries(), ([i, v]) => { if (i === 0) mc.push(9); return v; }), [1, 2, 9]);
+  const aip = Object.getPrototypeOf([].entries());
+  const origNext = aip.next;
+  aip.next = function () {
+    const r = origNext.call(this);
+    if (!r.done) r.value = ["p" + r.value[0], r.value[1]];
+    return r;
+  };
+  check("spread patched next", [...[1, 2].entries()], [["p0", 1], ["p1", 2]]);
+  check("from patched next", Array.from([1, 2].entries()), [["p0", 1], ["p1", 2]]);
+  aip.next = origNext;
+  const ownIt = [1, 2].entries();
+  ownIt.next = function () {
+    const r = origNext.call(ownIt);
+    if (!r.done) r.value = ["own", r.value[1]];
+    return r;
+  };
+  check("spread own next", [...ownIt], [["own", 1], ["own", 2]]);
+  const ownIt2 = [1, 2].entries();
+  ownIt2.next = function () {
+    const r = origNext.call(ownIt2);
+    if (!r.done) r.value = ["own", r.value[1]];
+    return r;
+  };
+  check("from own next", Array.from(ownIt2), [["own", 1], ["own", 2]]);
+  const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([].entries()));
+  const origSelf = iterProto[Symbol.iterator];
+  iterProto[Symbol.iterator] = function () { return ["custom", 1][Symbol.iterator](); };
+  check("spread patched self", [...[1, 2].entries()], ["custom", 1]);
+  check("from patched self", Array.from([1, 2].entries()), ["custom", 1]);
+  iterProto[Symbol.iterator] = origSelf;
+  const selfIt = [1, 2].entries();
+  selfIt[Symbol.iterator] = function () { return ["ownIter", 2][Symbol.iterator](); };
+  check("spread own self", [...selfIt], ["ownIter", 2]);
+  const selfIt2 = [1, 2].entries();
+  selfIt2[Symbol.iterator] = function () { return ["ownIter", 2][Symbol.iterator](); };
+  check("from own self", Array.from(selfIt2), ["ownIter", 2]);
+  const arrayLike = { 0: "a", 1: "b", length: 2 };
+  check("spread array-like entries", [...Array.prototype.entries.call(arrayLike)], [[0, "a"], [1, "b"]]);
+  check("from array-like entries", Array.from(Array.prototype.entries.call(arrayLike)), [[0, "a"], [1, "b"]]);
+  check("spread typed entries", [...new Int32Array([10, 20]).entries()], [[0, 10], [1, 20]]);
+  check("from typed entries", Array.from(new Int32Array([10, 20]).entries()), [[0, 10], [1, 20]]);
+  class SubArray extends Array {}
+  const sub = new SubArray(1, 2);
+  check("spread subclass entries", [...sub.entries()], [[0, 1], [1, 2]]);
+  check("from subclass entries", Array.from(sub.entries()), [[0, 1], [1, 2]]);
+  const extra = [1, 2];
+  extra.extraProp = 1;
+  check("spread extra entries", [...extra.entries()], [[0, 1], [1, 2]]);
+  check("from extra entries", Array.from(extra.entries()), [[0, 1], [1, 2]]);
+  Object.defineProperty(Array.prototype, 0, {
+    set() { throw new Error("setter"); },
+    configurable: true,
+  });
+  check("spread setter entries", [...[1, 2].entries()], [[0, 1], [1, 2]]);
+  check("from setter entries", Array.from([1, 2].entries()), [[0, 1], [1, 2]]);
+  delete Array.prototype[0];
+  Object.freeze(Array.prototype);
+  check("spread frozen entries", [...[1, 2].entries()], [[0, 1], [1, 2]]);
+  check("from frozen entries", Array.from([1, 2].entries()), [[0, 1], [1, 2]]);
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("array entries edge cases"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn direct_match_all_spread_and_array_from() {
+        let script = r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  const summary = (list) => list.map((m) => m[0] + "@" + m.index + ":" + m.input + ":" + String(m.groups));
+  const text = "aa bb ccc 12 dd";
+  const expected = ["aa@0:" + text + ":undefined", "bb@3:" + text + ":undefined", "ccc@6:" + text + ":undefined", "dd@13:" + text + ":undefined"];
+  for (let i = 0; i < 3; i++) {
+    check("spread matchAll " + i, summary([...text.matchAll(/[a-z]+/g)]), expected);
+    check("from matchAll " + i, summary(Array.from(text.matchAll(/[a-z]+/g))), expected);
+    check("lastMatch " + i, RegExp.lastMatch, "dd");
+  }
+  const lastBefore = RegExp.lastMatch;
+  check("spread zero match", [..."12345".matchAll(/[a-z]+/g)], []);
+  check("from zero match", Array.from("12345".matchAll(/[a-z]+/g)), []);
+  check("zero match lastMatch", RegExp.lastMatch, lastBefore);
+  const ex = "ab cd".matchAll(/[a-z]+/g);
+  [...ex];
+  check("spread exhausted matchAll", [...ex], []);
+  const ex2 = "ab cd".matchAll(/[a-z]+/g);
+  Array.from(ex2);
+  check("from exhausted matchAll", Array.from(ex2), []);
+  const pa = "aa bb cc".matchAll(/[a-z]+/g);
+  pa.next();
+  check("spread partial matchAll", [...pa].map((m) => m[0]), ["bb", "cc"]);
+  const pb = "aa bb cc".matchAll(/[a-z]+/g);
+  pb.next();
+  check("from partial matchAll", Array.from(pb).map((m) => m[0]), ["bb", "cc"]);
+  const cap = "a12 b34";
+  const capS = [...cap.matchAll(/([a-z])(\d+)/g)];
+  check("spread captures", capS.map((m) => m[0]), ["a12", "b34"]);
+  check("captures legacy", [RegExp.$1, RegExp.$2, RegExp.lastMatch], ["b", "34", "b34"]);
+  const capF = Array.from(cap.matchAll(/([a-z])(\d+)/g));
+  check("from captures", capF.map((m) => m[0]), ["a12", "b34"]);
+  check("captures from legacy", [RegExp.$1, RegExp.$2, RegExp.lastMatch], ["b", "34", "b34"]);
+  const sticky = /[a-z]+/gy;
+  sticky.lastIndex = 0;
+  check("spread sticky", [..."ab cd".matchAll(sticky)].map((m) => m[0]), ["ab"]);
+  const sticky2 = /[a-z]+/gy;
+  sticky2.lastIndex = 0;
+  check("from sticky", Array.from("ab cd".matchAll(sticky2)).map((m) => m[0]), ["ab"]);
+  check("spread non-global", [.../a/[Symbol.matchAll]("aa")].map((m) => m[0]), ["a"]);
+  check("from non-global", Array.from(/a/[Symbol.matchAll]("aa")).map((m) => m[0]), ["a"]);
+  const offset = /[a-z]+/g;
+  offset.lastIndex = 3;
+  check("spread lastIndex", [..."abc def".matchAll(offset)].map((m) => m[0]), ["def"]);
+  const offset2 = /[a-z]+/g;
+  offset2.lastIndex = 3;
+  check("from lastIndex", Array.from("abc def".matchAll(offset2)).map((m) => m[0]), ["def"]);
+  const nonAscii = "caf\u00e9 \u00e9t\u00e9";
+  check("spread non-ascii", [...nonAscii.matchAll(/[a-z]+/g)].map((m) => m[0]), ["caf", "t"]);
+  check("from non-ascii", Array.from(nonAscii.matchAll(/[a-z]+/g)).map((m) => m[0]), ["caf", "t"]);
+  const rip = Object.getPrototypeOf("".matchAll(/a/g));
+  const protoNext = rip.next;
+  rip.next = function () {
+    const r = protoNext.call(this);
+    if (!r.done) r.value = ["patched", r.value[0]];
+    return r;
+  };
+  check("spread patched next", [..."ab".matchAll(/[a-z]+/g)], [["patched", "ab"]]);
+  check("from patched next", Array.from("ab".matchAll(/[a-z]+/g)), [["patched", "ab"]]);
+  rip.next = protoNext;
+  const ownIt = "ab".matchAll(/[a-z]+/g);
+  ownIt.next = function () {
+    const r = protoNext.call(ownIt);
+    if (!r.done) r.value = ["own", r.value[0]];
+    return r;
+  };
+  check("spread own next", [...ownIt], [["own", "ab"]]);
+  const ownIt2 = "ab".matchAll(/[a-z]+/g);
+  ownIt2.next = function () {
+    const r = protoNext.call(ownIt2);
+    if (!r.done) r.value = ["own", r.value[0]];
+    return r;
+  };
+  check("from own next", Array.from(ownIt2), [["own", "ab"]]);
+  const savedExec = RegExp.prototype.exec;
+  RegExp.prototype.exec = function (s) {
+    const r = savedExec.call(this, s);
+    if (r) r[0] = "x" + r[0];
+    return r;
+  };
+  check("spread patched exec", [..."ab".matchAll(/[a-z]+/g)].map((m) => m[0]), ["xab"]);
+  check("from patched exec", Array.from("ab".matchAll(/[a-z]+/g)).map((m) => m[0]), ["xab"]);
+  RegExp.prototype.exec = savedExec;
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("matchAll direct paths"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn direct_entries_and_match_all_use_finite_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var arr = [1, 2, 3, 4]; var text = 'aa bb cc dd';")
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(1 << 60);
+        let result = engine
+            .eval_script(
+                "var out = [\n\
+                   [...arr.entries()].map((e) => e.join(':')).join(','),\n\
+                   Array.from(arr.entries()).map((e) => e.join(':')).join(','),\n\
+                   [...text.matchAll(/[a-z]+/g)].map((m) => m[0]).join(','),\n\
+                   Array.from(text.matchAll(/[a-z]+/g)).map((m) => m[0]).join(','),\n\
+                 ].join('|'); out",
+            )
+            .expect("finite fuel entries and matchAll");
+        assert_eq!(
+            result,
+            "0:1,1:2,2:3,3:4|0:1,1:2,2:3,3:4|aa,bb,cc,dd|aa,bb,cc,dd"
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1);
+        let error = engine
+            .eval_script("[...'a '.repeat(200).matchAll(/[a-z]+/g)]")
+            .expect_err("fuel exhaustion");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(
+            engine.realm().vm.termination_reason(),
+            Some(crate::error::TerminationReason::FuelExhausted)
         );
     }
 

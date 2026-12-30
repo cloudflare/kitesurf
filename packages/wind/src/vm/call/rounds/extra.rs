@@ -284,7 +284,7 @@ fn collect_array_from(
     if crate::builtins::array::from::can_collect_plain(vm, items) {
         let base = vm.enter_roots();
         vm.root_temp(items);
-        let collected = crate::vm::collect_plain(vm, host, items);
+        let collected = crate::vm::collect_plain_after_direct(vm, host, items);
         vm.exit_roots(base);
         match collected {
             Ok(Some(array)) => return array.to_bits(),

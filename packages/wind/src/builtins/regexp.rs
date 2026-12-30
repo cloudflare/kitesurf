@@ -54,8 +54,8 @@ pub(crate) use plain::{match_text, replace_text, search_text};
 pub(crate) use split::{split_shortcut, split_text};
 pub use iterator::regexp_match_all;
 pub(crate) use iterator::{
-    REGEXP_STRING_ITER, collect_match_all_iter, flatten_match_all_iter, match_all_iter_step,
-    match_all_text, step_match_all_iter,
+    REGEXP_STRING_ITER, collect_match_all_direct, collect_match_all_iter, flatten_match_all_iter,
+    match_all_iter_step, match_all_text, step_match_all_iter,
 };
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;

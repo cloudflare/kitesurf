@@ -64,9 +64,9 @@ pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{iter_result_shape, make_iter_result, make_iter_result_raw, remember_generators};
 pub(crate) use iter::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, array_concat_intact, array_from_direct_shortcut,
-    array_from_values, array_species_intact, arrays_are_intact, collect_plain, is_plain_map,
-    is_plain_set, new_array, object_with, regexp_iter_self_intact, sets_are_intact,
-    string_is_intact,
+    array_from_values, array_species_intact, arrays_are_intact, collect_plain,
+    collect_plain_after_direct, is_plain_map, is_plain_set, new_array, object_with,
+    regexp_iter_self_intact, sets_are_intact, string_is_intact,
 };
 pub(crate) mod lazy;
 mod bigint_fast;

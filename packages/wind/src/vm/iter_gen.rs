@@ -756,6 +756,58 @@ fn array_keys_kind(len: usize) -> ElementsKind {
 }
 
 #[inline(never)]
+fn copy_array_entries(vm: &mut Vm, id: ObjectId, target: ObjectId, len: usize) -> Option<Value> {
+    if len == 0 {
+        return Some(new_array(vm, ElementsKind::Empty));
+    }
+    let eid = vm.heap.elements_of(target)?;
+    if let Some(crate::heap::DenseView::Values(data)) =
+        vm.heap.elements.get(eid).and_then(ElementsKind::as_dense)
+        && data.iter().any(|value| value.is_empty())
+    {
+        return None;
+    }
+    #[cfg(not(feature = "gc_zeal"))]
+    let _ = (id, target);
+    #[cfg(feature = "gc_zeal")]
+    let base = vm.enter_roots();
+    #[cfg(feature = "gc_zeal")]
+    {
+        vm.root_temp(Value::from_object(id));
+        vm.root_temp(Value::from_object(target));
+    }
+    let kind = if len == 1 {
+        let elem = vm
+            .heap
+            .elements
+            .get_elem(eid, 0)
+            .unwrap_or(Value::UNDEFINED);
+        let pair = builtin::pair_array(vm, Value::from_i32(0), elem);
+        #[cfg(feature = "gc_zeal")]
+        vm.root_temp(pair);
+        ElementsKind::InlineValue(pair)
+    } else {
+        let mut pairs = Vec::with_capacity(len);
+        for idx in 0..len {
+            let elem = vm
+                .heap
+                .elements
+                .get_elem(eid, idx as u32)
+                .unwrap_or(Value::UNDEFINED);
+            let pair = builtin::pair_array(vm, Value::from_i32(idx as i32), elem);
+            #[cfg(feature = "gc_zeal")]
+            vm.root_temp(pair);
+            pairs.push(pair);
+        }
+        ElementsKind::PackedValues(pairs)
+    };
+    let array = new_array(vm, kind);
+    #[cfg(feature = "gc_zeal")]
+    vm.exit_roots(base);
+    Some(array)
+}
+
+#[inline(never)]
 fn copy_array_iterator(
     vm: &mut Vm,
     id: ObjectId,
@@ -772,7 +824,7 @@ fn copy_array_iterator(
     let target = target_value.as_object()?;
     let index = vm.heap.inline_value(id, 1).as_i32()?;
     let kind = vm.heap.inline_value(id, 2).as_i32()?;
-    if index != 0 || (kind != 0 && kind != 1) {
+    if index != 0 || !(0..=2).contains(&kind) {
         return None;
     }
     let target_header = vm.heap.header(target);
@@ -793,10 +845,11 @@ fn copy_array_iterator(
     if len > max_len {
         return None;
     }
-    let array = if kind == 0 {
-        new_array(vm, array_keys_kind(len))
-    } else {
-        copy_dense_elements(vm, target, max_len)?
+    let array = match kind {
+        0 => new_array(vm, array_keys_kind(len)),
+        1 => copy_dense_elements(vm, target, max_len)?,
+        2 => copy_array_entries(vm, id, target, len)?,
+        _ => return None,
     };
     vm.heap.set_inline_primitive(id, 0, Value::UNDEFINED);
     vm.heap
@@ -904,6 +957,11 @@ fn try_collect_direct(vm: &mut Vm, source: Value, max_len: usize) -> Option<Valu
             if Some(header.shape) == vm.intrinsics.sloppy_arguments_shape {
                 return copy_sloppy_arguments(vm, id, header, max_len);
             }
+            if header.shape == ShapeId::DICT
+                && header.aux_u32 == crate::builtins::regexp::REGEXP_STRING_ITER
+            {
+                return crate::builtins::regexp::collect_match_all_direct(vm, id, max_len);
+            }
             None
         }
         _ => None,
@@ -939,7 +997,6 @@ pub(crate) fn spread_array_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u32) 
 
 /// Collects what `source` yields as a built-in iterable into a fresh dense array, or `None`
 /// when a page changed how it iterates or `source` is anything else.
-#[rustfmt::skip]
 pub(crate) fn collect_plain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -948,6 +1005,17 @@ pub(crate) fn collect_plain(
     if let Some(array) = try_collect_direct(vm, source, DIRECT_FAST_MAX_LEN) {
         return Ok(Some(array));
     }
+    collect_plain_after_direct(vm, host, source)
+}
+
+/// Collects built-in iterables that `try_collect_direct` already declined, avoiding a second
+/// direct-copy probe after `spread_array_fast` or `array_from_direct_shortcut`.
+#[rustfmt::skip]
+pub(crate) fn collect_plain_after_direct(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+) -> Result<Option<Value>, JsError> {
     if let Some(id) = source.as_object() {
         let header = vm.heap.header(id);
         match header.kind {
@@ -1134,7 +1202,7 @@ pub(crate) fn array_from_spread(
         && let Some(value) = vm.regs.get(base + usize::from(start)).copied()
     {
         if crate::builtins::array::from::can_collect_plain(vm, value)
-            && let Some(array) = collect_plain(vm, host, value)?
+            && let Some(array) = collect_plain_after_direct(vm, host, value)?
         {
             return Ok(array);
         }

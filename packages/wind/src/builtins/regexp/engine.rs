@@ -919,6 +919,41 @@ pub(super) fn with_compiled<T>(
     run(vm, &compiled)
 }
 
+/// Borrows an already-cached compiled pattern without compiling or charging work on a miss.
+/// Keeps direct fast paths side-effect-free when a pattern has not been compiled yet.
+pub(super) fn with_cached_compiled<T>(
+    vm: &mut Vm,
+    regexp: ObjectId,
+    data: &RegExpData,
+    flags: RegExpFlags,
+    run: impl FnOnce(&mut Vm, &CompiledPattern) -> Option<T>,
+) -> Option<T> {
+    let mut handle = data.compiled;
+    let mut cached = handle.stamp != 0;
+    let outcome = PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cached
+            && let Some(slot) = cache.hit(handle)
+            && let Some(entry) = &cache.entries[slot]
+        {
+            return run(vm, &entry.compiled);
+        }
+        cached = false;
+        if let Some(found) = cache.lookup_uncached(&mut vm.heap, data.source, flags)
+            && let Some(slot) = cache.hit(found)
+            && let Some(entry) = &cache.entries[slot]
+        {
+            handle = found;
+            return run(vm, &entry.compiled);
+        }
+        None
+    });
+    if !cached && outcome.is_some() {
+        remember_handle(vm, regexp, handle);
+    }
+    outcome
+}
+
 /// Runs a simple match using the pattern cache's reusable scratch in one TLS borrow.
 /// Returns `Ok(None)` when the pattern needs compilation, has named groups, `d`, or own engine.
 pub(super) fn exec_simple_cached<T>(
