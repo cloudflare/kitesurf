@@ -240,6 +240,109 @@ fn shadow_slots_and_pseudo_match() {
     );
 }
 
+fn assert_props(sand: &SandStyles, doc: &Document, node: WaveNodeId, wants: &[(&str, &str)]) {
+    let mut fresh = SandStyles::new(doc);
+    fresh.resolve(doc, 0.0);
+    for &(prop, want) in wants {
+        let got = sand_prop(sand, node, prop);
+        assert_eq!(got, sand_prop(&fresh, node, prop), "{prop}");
+        assert_eq!(got.as_deref(), Some(want), "{prop}");
+    }
+}
+
+#[test]
+fn host_state_and_empty_restyle_shadow_content() {
+    let mut doc = Document::from_html("<!doctype html><div id=wrap><div id=host></div></div>");
+    let (wrap, host) = (by_id(&doc, "wrap"), by_id(&doc, "host"));
+    let shadow = doc
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow");
+    doc.set_inner_html(
+        shadow,
+        "<style>:host{color:rgb(0,0,255)}:host(:hover){color:rgb(255,0,0)}\
+         :host(:hover) .inner{margin-left:40px}:host(:empty) .inner{width:40px}\
+         :host-context(:hover) .inner{height:40px}\
+         :host-context(.theme) .inner{background-color:rgb(255,0,0)}\
+         ::slotted(.a:hover){background-color:rgb(255,0,0)}\
+         .inner{margin-left:10px;width:10px;height:10px}</style>\
+         <span class=inner id=i>x</span><slot name=s></slot>",
+    );
+    doc.settle_style_elements();
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let inner = doc
+        .query_selector(shadow, "#i")
+        .expect("sel")
+        .expect("inner");
+    assert_props(&sand, &doc, inner, &[("width", "40px")]);
+    doc.set_element_state(host, ElementState::HOVER, true);
+    sand.note_state_change(&doc, host, SandState::HOVER);
+    sand.resolve(&doc, 0.0);
+    assert_props(&sand, &doc, host, &[("color", "rgb(255, 0, 0)")]);
+    assert_props(&sand, &doc, inner, &[("margin-left", "40px")]);
+    assert_props(&sand, &doc, inner, &[("height", "40px")]);
+    let slotted = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+    set_attr(&mut doc, slotted, "class", "a");
+    set_attr(&mut doc, slotted, "slot", "s");
+    doc.append_child(host, slotted);
+    doc.flush_slot_assignments();
+    sand.note_child_inserted(&doc, host, slotted);
+    sand.resolve(&doc, 0.0);
+    assert_props(&sand, &doc, inner, &[("width", "10px")]);
+    doc.set_element_state(slotted, ElementState::HOVER, true);
+    sand.note_state_change(&doc, slotted, SandState::HOVER);
+    sand.resolve(&doc, 0.0);
+    assert_props(
+        &sand,
+        &doc,
+        slotted,
+        &[("background-color", "rgb(255, 0, 0)")],
+    );
+    set_class(&mut doc, wrap, "theme");
+    sand.note_class_change(&doc, wrap, None, Some("theme"));
+    sand.resolve(&doc, 0.0);
+    assert_props(
+        &sand,
+        &doc,
+        inner,
+        &[("background-color", "rgb(255, 0, 0)")],
+    );
+}
+
+#[test]
+fn host_first_child_restyles_shadow_content() {
+    let mut doc = Document::from_html(
+        "<!doctype html><div id=wrap><div id=first></div><div id=host></div></div>",
+    );
+    let (wrap, first, host) = (
+        by_id(&doc, "wrap"),
+        by_id(&doc, "first"),
+        by_id(&doc, "host"),
+    );
+    let shadow = doc
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow");
+    doc.set_inner_html(
+        shadow,
+        "<style>:host{width:10px}:host(:first-child){width:40px}\
+         .inner{width:10px}:host(:first-child) .inner{width:40px}</style>\
+         <span class=inner id=i>x</span>",
+    );
+    doc.settle_style_elements();
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let inner = doc
+        .query_selector(shadow, "#i")
+        .expect("sel")
+        .expect("inner");
+    assert_props(&sand, &doc, host, &[("width", "10px")]);
+    doc.remove_node(first);
+    sand.note_child_removed(&doc, wrap, first);
+    sand.resolve(&doc, 0.0);
+    assert_props(&sand, &doc, host, &[("width", "40px")]);
+    assert_props(&sand, &doc, inner, &[("width", "40px")]);
+}
+
 #[test]
 fn container_query_matches() {
     let html = "<style>#box{container-type:inline-size;width:100px} #child{color:blue}\

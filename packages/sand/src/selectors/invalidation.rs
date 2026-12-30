@@ -287,7 +287,13 @@ impl RuleFeatureSet {
                 if self.has_structural {
                     mark(node, DirtyMark::Subtree);
                 } else if self.has_empty {
-                    mark(node, DirtyMark::SelfOnly);
+                    // A shadow host's content stays styled when its light children change.
+                    let reach = if dom.shadow_host(node).is_some() {
+                        DirtyMark::Subtree
+                    } else {
+                        DirtyMark::SelfOnly
+                    };
+                    mark(node, reach);
                 }
                 if self.has_dir {
                     mark(dom.root(), DirtyMark::Subtree);
@@ -497,6 +503,18 @@ impl RuleFeatureSet {
                 SelectorOp::Not(list) => {
                     for selector in list.iter() {
                         self.collect_ops(&selector.ops, relation, subject, seen);
+                    }
+                }
+                SelectorOp::Pseudo(PseudoClass::Host(Some(list))) => {
+                    for selector in list.as_slice() {
+                        self.collect_ops(&selector.ops, relation, subject, seen);
+                    }
+                }
+                SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+                    // The host and its ancestors both match the inner list.
+                    for selector in list.as_slice() {
+                        self.collect_ops(&selector.ops, Relation::SelfNode, subject, seen);
+                        self.collect_ops(&selector.ops, Relation::Descendant, subject, seen);
                     }
                 }
                 SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
@@ -799,6 +817,8 @@ fn mark_reach<D: DomView>(
         while let Some(node) = child {
             if dom.is_element(node) {
                 roots.push(node);
+            } else {
+                push_element_children(dom, node, &mut roots);
             }
             child = dom.next_sibling(node);
         }
@@ -837,6 +857,17 @@ fn mark_reach<D: DomView>(
             mark(node, DirtyMark::SelfOnly);
         }
     });
+}
+
+/// Element children of a non-element node, such as a shadow root under its host.
+fn push_element_children<D: DomView>(dom: &D, node: NodeId, roots: &mut Vec<NodeId>) {
+    let mut child = dom.first_child(node);
+    while let Some(element) = child {
+        if dom.is_element(element) {
+            roots.push(element);
+        }
+        child = dom.next_sibling(element);
+    }
 }
 
 fn feature_in_subtree<D: DomView>(dom: &D, root: NodeId, features: &[Feature]) -> bool {
