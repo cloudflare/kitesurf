@@ -53,7 +53,6 @@ interface RequestRecord {
   body?: RetainedText;
   bodyBase64Encoded?: boolean;
   bodyBytes?: number;
-  completed?: boolean;
 }
 
 const RESPONSE_BODY_CAP = 256 * 1024;
@@ -89,14 +88,13 @@ export function isolateRetainedBodyBytesTotal(): number {
 export class NetworkEventTracker {
   private nextSeq = 1;
   private records = new Map<string, RequestRecord>();
-  private order: string[] = [];
+  private readonly completedRetainedIds = new Set<string>();
+  private readonly inFlightIds = new Set<string>();
   private retainedBodyBytesTotal = 0;
 
   private disposed = false;
 
   private pending: CdpEvent[] = [];
-
-  private inFlightCount = 0;
 
   private readonly targetAttributions = new Map<
     string,
@@ -108,7 +106,7 @@ export class NetworkEventTracker {
   >();
 
   getInFlight(): number {
-    return this.inFlightCount;
+    return this.inFlightIds.size;
   }
 
   setTargetAttribution(
@@ -273,6 +271,7 @@ export class NetworkEventTracker {
 
   beginRequest(opts: BeginRequestOpts): Protocol.Network.RequestId {
     const requestId = opts.requestId ?? this.newRequestId();
+    if (this.disposed) return requestId;
     const ts = opts.timestamp ?? this.monotonicSeconds();
     // Snapshot recipients at request start; later target changes cannot retarget its events.
     const sessionIds = opts.sessionIds
@@ -282,6 +281,12 @@ export class NetworkEventTracker {
     const readerSessionIds = new Set<string>();
     for (const sid of sessionIds)
       if (sid !== undefined && this.isEnabled(sid)) readerSessionIds.add(sid);
+    const existing = this.records.get(requestId);
+    if (existing) {
+      this.dropBody(existing);
+      this.records.delete(requestId);
+      this.completedRetainedIds.delete(requestId);
+    }
     this.records.set(requestId, {
       url: opts.url,
       type: opts.type,
@@ -290,9 +295,8 @@ export class NetworkEventTracker {
       sessionIds,
       readerSessionIds,
     });
-    this.order.push(requestId);
-    // Lifecycle networkIdle uses this count even when no session subscribes to Network.
-    this.inFlightCount++;
+    // Lifecycle networkIdle uses this set even when no session subscribes to Network.
+    this.inFlightIds.add(requestId);
     this.evictIfFull();
 
     const request: Protocol.Network.Request = {
@@ -417,14 +421,12 @@ export class NetworkEventTracker {
   }
 
   completeRequest(requestId: Protocol.Network.RequestId, opts: CompleteRequestOpts): void {
+    this.inFlightIds.delete(requestId);
     const rec = this.records.get(requestId);
     if (!rec) {
       return;
     }
-    if (!rec.completed) {
-      rec.completed = true;
-      this.inFlightCount--;
-    }
+    this.completedRetainedIds.add(requestId);
 
     // If the frame has a current attribution, skip bodies from other loaders;
     // the request's snapshotted Network recipients may still receive response events.
@@ -592,12 +594,10 @@ export class NetworkEventTracker {
     errorText: string,
     blockedReason?: Protocol.Network.BlockedReason,
   ): void {
+    this.inFlightIds.delete(requestId);
     const rec = this.records.get(requestId);
     if (!rec) return;
-    if (!rec.completed) {
-      rec.completed = true;
-      this.inFlightCount--;
-    }
+    this.completedRetainedIds.add(requestId);
     const failedEvent: Protocol.Network.LoadingFailedEvent = {
       requestId,
       timestamp: this.monotonicSeconds(),
@@ -639,10 +639,17 @@ export class NetworkEventTracker {
     };
   }
 
+  private firstKey(ids: Iterable<string>): string | undefined {
+    for (const id of ids) return id;
+    return undefined;
+  }
+
   private evictIfFull(): void {
-    while (this.order.length > MAX_RETAINED_REQUESTS) {
-      const id = this.order.shift();
-      if (id === undefined) continue;
+    while (this.records.size > MAX_RETAINED_REQUESTS) {
+      // Prefer evicting completed records so long-lived in-flight requests retain metadata.
+      const id = this.firstKey(this.completedRetainedIds) ?? this.firstKey(this.records.keys());
+      if (id === undefined) break;
+      this.completedRetainedIds.delete(id);
       const rec = this.records.get(id);
       if (rec) this.dropBody(rec);
       this.records.delete(id);
@@ -680,10 +687,9 @@ export class NetworkEventTracker {
       isolateRetainedBodyBytes > MAX_RETAINED_BODY_BYTES ||
       this.retainedBodyBytesTotal > this.effectiveTotalBytes;
     if (!over()) return;
-    for (const id of this.order) {
+    for (const rec of this.records.values()) {
       if (!over()) return;
-      const rec = this.records.get(id);
-      if (rec) this.dropBody(rec);
+      this.dropBody(rec);
     }
   }
 
@@ -691,7 +697,8 @@ export class NetworkEventTracker {
     this.disposed = true;
     for (const rec of this.records.values()) this.dropBody(rec);
     this.records.clear();
-    this.order.length = 0;
+    this.completedRetainedIds.clear();
+    this.inFlightIds.clear();
     this.targetAttributions.clear();
     this.logEnabledSessions.clear();
   }
