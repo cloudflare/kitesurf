@@ -333,11 +333,11 @@ const locationDescriptors: PropertyDescriptorMap = {
   },
 };
 for (const [key, desc] of Object.entries(locationDescriptors)) {
-  if (desc.get) desc.get = brandWrapAccessor(desc.get, `get ${key}`, isLocation);
-  if (desc.set) desc.set = brandWrapAccessor(desc.set, `set ${key}`, isLocation);
+  if (desc.get) desc.get = brandWrapAccessor(desc.get, "get", key, isLocation);
+  if (desc.set) desc.set = brandWrapAccessor(desc.set, "set", key, isLocation);
   // valueOf is Object.prototype.valueOf, which does not brand-check its receiver.
   if (key !== "valueOf" && typeof desc.value === "function") {
-    desc.value = brandWrapOp(desc.value, undefined, isLocation);
+    desc.value = brandWrapOp(desc.value, key, undefined, isLocation);
   }
 }
 Object.defineProperties(location, locationDescriptors);

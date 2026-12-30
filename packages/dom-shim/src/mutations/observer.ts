@@ -1098,6 +1098,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       );
     }
     if (!observed && !parsed) return; // Attr target: options validated, no records are delivered.
+    if (targetId === undefined) throw new TypeError("MutationObserver.observe: invalid target");
 
     const normalized: NormalizedObserverOptions = {
       attributes,

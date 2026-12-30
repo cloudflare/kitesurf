@@ -668,9 +668,16 @@ console.log("[build-wasm] post-pass: lock TextDecoder and TextEncoder instances"
 {
   const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
   const original = readFileSync(gluePath, "utf8");
+  const hasDecoder = /new TextDecoder\(/.test(original);
+  const hasEncoder = /new TextEncoder\(/.test(original);
+  const lockedByStringPasses =
+    original.includes("// GET-STRING-FAST-MARKER-v1") &&
+    original.includes("// PASS-STRING-FAST-MARKER-v1");
   if (original.includes("// TEXT-CODEC-MARKER-v1")) {
     console.log("[build-wasm]   marker present; skipping");
-  } else if (!/new TextDecoder\(/.test(original) || !/new TextEncoder\(/.test(original)) {
+  } else if (!hasDecoder && !hasEncoder && lockedByStringPasses) {
+    console.log("[build-wasm]   codecs already locked by the string passes; skipping");
+  } else if (!lockedByStringPasses && (!hasDecoder || !hasEncoder)) {
     console.error("[build-wasm] FATAL: no TextDecoder/TextEncoder creation in glue");
     process.exit(1);
   } else {
