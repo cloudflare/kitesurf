@@ -51,7 +51,7 @@ mod split;
 pub(crate) use fast_exec::{exec_or_test_shortcut, test_literal_direct};
 pub(crate) use literal::{replace_literal_direct, replace_literal_shortcut};
 pub(crate) use plain::{match_text, replace_text, search_text};
-pub(crate) use split::split_text;
+pub(crate) use split::{split_shortcut, split_text};
 pub use iterator::regexp_match_all;
 pub(crate) use iterator::{
     REGEXP_STRING_ITER, collect_match_all_iter, flatten_match_all_iter, match_all_iter_step,

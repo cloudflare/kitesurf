@@ -78,25 +78,6 @@ fn decode_start(raw_li: V, tracked: bool) -> Option<u32> {
 }
 
 #[inline(always)]
-fn single_ascii_match(text: crate::string::AsciiSlice<'_>, res: u64) -> u32 {
-    if res & engine::ASCII_HAS_CAPTURES != 0 {
-        return NO_SINGLE;
-    }
-    let m_start = res as u32 as usize;
-    let m_end = (res >> 32) as u32 as usize;
-    if m_end == m_start {
-        return Sid::EMPTY.0;
-    }
-    if m_end == m_start + 1
-        && let Some(&byte) = text.as_bytes().get(m_start)
-    {
-        debug_assert!(byte < 128);
-        return u32::from(byte) + 1;
-    }
-    NO_SINGLE
-}
-
-#[inline(always)]
 fn alloc_match_array(vm: &mut Vm, input_value: V) -> Oid {
     let shape = match_shape_fast(vm);
     let proto = vm.intrinsics.array_proto;
@@ -140,25 +121,37 @@ fn slice_range(vm: &mut Vm, input: Sid, start: u32, end: u32) -> V {
 }
 
 #[inline(always)]
-fn slice_capture(vm: &mut Vm, input: Sid, capture: &Option<Range<usize>>) -> V {
+fn slice_range_len(vm: &mut Vm, input: Sid, input_len: u32, start: u32, end: u32) -> V {
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return sv(Sid::EMPTY);
+    }
+    if start == 0 && len == input_len {
+        return sv(input);
+    }
+    sv(vm.heap.strings.slice(input, start, len))
+}
+
+#[inline(always)]
+fn slice_capture_len(vm: &mut Vm, input: Sid, input_len: u32, capture: &Option<Range<usize>>) -> V {
     match capture {
-        Some(range) => slice_range(vm, input, range.start as u32, range.end as u32),
+        Some(range) => slice_range_len(vm, input, input_len, range.start as u32, range.end as u32),
         None => V::UNDEFINED,
     }
 }
 
-#[cold]
 #[inline(never)]
 fn collect_many_captures(
     vm: &mut Vm,
     input: Sid,
+    input_len: u32,
     first: V,
     captures: &[Option<Range<usize>>],
 ) -> Vec<V> {
     let mut elements = Vec::with_capacity(1 + captures.len());
     elements.push(first);
     for capture in captures {
-        elements.push(slice_capture(vm, input, capture));
+        elements.push(slice_capture_len(vm, input, input_len, capture));
     }
     elements
 }
@@ -186,23 +179,35 @@ pub(super) fn build_simple_match_array(
     packed: u64,
     captures: &[Option<Range<usize>>],
 ) -> V {
+    let input_len = vm.heap.strings.len(input);
+    build_simple_match_array_len(vm, input, input_len, packed, captures)
+}
+
+#[inline(never)]
+pub(super) fn build_simple_match_array_len(
+    vm: &mut Vm,
+    input: Sid,
+    input_len: u32,
+    packed: u64,
+    captures: &[Option<Range<usize>>],
+) -> V {
     let start = packed as u32;
     let end = (packed >> 32) as u32;
     let input_value = sv(input);
     let id = alloc_match_array(vm, input_value);
-    let v0 = slice_range(vm, input, start, end);
+    let v0 = slice_range_len(vm, input, input_len, start, end);
     let elements = match captures {
         [] => ElementsKind::InlineValue(v0),
         [c1] => {
-            let v1 = slice_capture(vm, input, c1);
+            let v1 = slice_capture_len(vm, input, input_len, c1);
             ElementsKind::PackedValues(vec![v0, v1])
         }
         [c1, c2] => {
-            let v1 = slice_capture(vm, input, c1);
-            let v2 = slice_capture(vm, input, c2);
+            let v1 = slice_capture_len(vm, input, input_len, c1);
+            let v2 = slice_capture_len(vm, input, input_len, c2);
             ElementsKind::PackedValues(vec![v0, v1, v2])
         }
-        _ => ElementsKind::PackedValues(collect_many_captures(vm, input, v0, captures)),
+        _ => ElementsKind::PackedValues(collect_many_captures(vm, input, input_len, v0, captures)),
     };
     finish_match_array(vm, id, start, input_value, elements)
 }
@@ -214,17 +219,6 @@ fn finish_test_captures(vm: &mut Vm, input: Sid, packed: u64) -> V {
         legacy::record_scratch(vm, input, &range, captures);
     });
     TRUE
-}
-
-#[inline(never)]
-fn finish_exec_captures(vm: &mut Vm, input: Sid, packed: u64, intrinsic_proto: bool) -> V {
-    engine::with_last_captures(|captures| {
-        let range = (packed as u32 as usize)..((packed >> 32) as u32 as usize);
-        if intrinsic_proto {
-            legacy::record_scratch(vm, input, &range, captures);
-        }
-        build_simple_match_array(vm, input, packed, captures)
-    })
 }
 
 fn finish_slow_hit(
@@ -339,7 +333,40 @@ pub(crate) fn exec_or_test_shortcut(
         head.compiled,
         head.intrinsic_proto,
     );
-    let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
+    let mut res = if compiled.stamp != 0 {
+        let handle = u64::from(compiled.slot) | (u64::from(compiled.stamp) << 32);
+        engine::exec_ascii_shortcut(
+            vm,
+            handle,
+            id,
+            raw_li,
+            input,
+            start,
+            tracked,
+            is_test,
+            intrinsic_proto,
+        )
+    } else {
+        engine::ASCII_HANDLE_MISS
+    };
+    if res == engine::ASCII_HANDLE_MISS {
+        let handle = engine::resolve_handle(vm, id, flags);
+        if handle == 0 {
+            return V::EMPTY.to_bits();
+        }
+        res = engine::exec_ascii_shortcut(
+            vm,
+            handle,
+            id,
+            raw_li,
+            input,
+            start,
+            tracked,
+            is_test,
+            intrinsic_proto,
+        );
+    }
+    if res == engine::ASCII_NOT_ASCII {
         return exec_shortcut_slow(
             vm,
             id,
@@ -352,93 +379,14 @@ pub(crate) fn exec_or_test_shortcut(
             intrinsic_proto,
             pcs,
         );
-    };
-    if start as usize > text.len() {
-        if tracked {
-            plain::store_inline_li(vm, id, raw_li, 0);
-        }
-        return if is_test {
-            FALSE.to_bits()
-        } else {
-            V::NULL.to_bits()
-        };
     }
-    let mut single_raw = NO_SINGLE;
-    let res = if compiled.stamp != 0 {
-        let handle = u64::from(compiled.slot) | (u64::from(compiled.stamp) << 32);
-        let res = engine::exec_ascii_cached(
-            handle,
-            text,
-            start,
-            &mut vm.fuel,
-            &mut vm.regex_work_remainder,
-        );
-        if !is_test {
-            single_raw = single_ascii_match(text, res);
-        }
-        res
-    } else {
-        engine::ASCII_HANDLE_MISS
-    };
-    let res = if res == engine::ASCII_HANDLE_MISS {
-        let handle = engine::resolve_handle(vm, id, flags);
-        if handle == 0 {
-            return V::EMPTY.to_bits();
-        }
-        let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
-            return V::EMPTY.to_bits();
-        };
-        let res = engine::exec_ascii_cached(
-            handle,
-            text,
-            start,
-            &mut vm.fuel,
-            &mut vm.regex_work_remainder,
-        );
-        if !is_test {
-            single_raw = single_ascii_match(text, res);
-        }
-        res
-    } else {
-        res
-    };
-    if res == engine::ASCII_FALLBACK {
+    if res == engine::ASCII_FALLBACK || res == engine::ASCII_HANDLE_MISS {
         return V::EMPTY.to_bits();
     }
     if res == engine::ASCII_EXHAUSTED {
         return exhaust_regexp_packed(vm, pcs);
     }
-    if res == engine::ASCII_NO_MATCH {
-        if tracked {
-            plain::store_inline_li(vm, id, raw_li, 0);
-        }
-        return if is_test {
-            FALSE.to_bits()
-        } else {
-            V::NULL.to_bits()
-        };
-    }
-    let packed = res & !engine::ASCII_HAS_CAPTURES;
-    let m_end = (packed >> 32) as u32;
-    if tracked {
-        plain::store_inline_li(vm, id, raw_li, m_end);
-    }
-    if res & engine::ASCII_HAS_CAPTURES != 0 {
-        return if is_test {
-            finish_test_captures(vm, input, packed).to_bits()
-        } else {
-            finish_exec_captures(vm, input, packed, intrinsic_proto).to_bits()
-        };
-    }
-    let m_start = packed as u32;
-    if is_test {
-        legacy::record_match_only(vm, input, m_start, m_end);
-        return TRUE.to_bits();
-    }
-    if intrinsic_proto {
-        legacy::record_match_only(vm, input, m_start, m_end);
-    }
-    build_match_array_0(vm, input, packed, single_raw).to_bits()
+    res
 }
 
 #[inline(never)]
