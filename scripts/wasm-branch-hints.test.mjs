@@ -325,6 +325,8 @@ const STRICT_CALLEES = [
   ["callMap", "wind[deadbeef]::vm::call::call_map_slot"],
   ["pushApplyArgumentsFast", "wind[deadbeef]::vm::call::spread::push_apply_arguments_fast"],
   ["pushFnCallFast", "wind[deadbeef]::vm::call::enter::push_fn_call_fast_slot"],
+  ["runLeafProto", "wind[deadbeef]::vm::call::leaf::run_leaf_proto"],
+  ["runLeafCall", "wind[deadbeef]::vm::call::leaf::run_leaf_call"],
   ["returnValue", "wind[deadbeef]::vm::call_cold::return_value"],
   ["finishTrapUnusual", "wind[deadbeef]::vm::call::leave::finish_trap_unusual"],
   ["instanceOfFunction", "wind[deadbeef]::vm::instance_of::instance_of_function"],

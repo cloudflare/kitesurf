@@ -23,6 +23,7 @@ use super::CallSite;
 
 pub(crate) enum FastCall {
     Pushed(Resume),
+    Returned(Value),
     Other(u32),
 }
 
@@ -30,6 +31,7 @@ pub(crate) enum FastCall {
 /// Distinguishes a call-limit safe point from a cache miss so `ReadMiss` is not charged.
 pub(crate) enum ProtoMethodCall {
     Pushed(Resume),
+    Returned(Value),
     Callee(Value),
     Miss,
 }
@@ -56,6 +58,36 @@ fn try_forward_method(
     let marks = u64::from((word as u16) & FLAG_INLINE_UPVALS) << 16;
     let site = u64::from(a) | (u64::from(argc) << 8) | marks | (u64::from(resume_pc) << 32);
     push_apply_fast(vm, recv_id.raw(), payload, site).into_option()
+}
+
+#[inline(always)]
+fn target_from_call_entry(
+    vm: &Vm,
+    callee: ObjectId,
+    chunk: ChunkId,
+    index: u32,
+    marks: u16,
+    cached: super::cache::CallEntry,
+) -> Option<Target> {
+    let (mut upvals, mut upvals_len) = (0, 0);
+    if cached.entry.has(Entry::CAPTURES) {
+        let list = super::start::closure_upval_list(&vm.heap, index, marks)?;
+        let captured = vm.heap.upval_lists.slice(list);
+        upvals = captured
+            .as_ptr()
+            .cast::<crate::value::UpvalId>()
+            .expose_provenance();
+        upvals_len = captured.len() as u32;
+    }
+    Some(Target {
+        chunk,
+        closure: callee,
+        entry: cached.entry,
+        body: cached.body(),
+        code: cached.code(),
+        upvals,
+        upvals_len,
+    })
 }
 
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
@@ -117,7 +149,20 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
             None => FastCall::Other(0),
         };
     }
-    let Some(target) = target_cached(vm, callee, index, chunk, marks) else {
+    let Some(cached) = super::cache::lookup(&mut vm.chunks, &mut vm.call_cache, chunk) else {
+        return FastCall::Other(0);
+    };
+    if cached.entry.is_leaf() {
+        let site = u64::from(a)
+            | (u64::from(argc) << 8)
+            | (u64::from(marks) << 16)
+            | (u64::from(caller_base as u32) << 32);
+        let value = super::leaf::run_leaf_call(vm, chunk.0.get(), index, site);
+        if !value.is_empty() {
+            return FastCall::Returned(value);
+        }
+    }
+    let Some(target) = target_from_call_entry(vm, callee, chunk, index, marks, cached) else {
         return FastCall::Other(0);
     };
     let site = CallSite {
@@ -150,7 +195,7 @@ pub(crate) fn push_proto_method_fast(
     let Some(id) = receiver.as_object() else {
         return ProtoMethodCall::Miss;
     };
-    let target = {
+    let is_leaf = {
         let Some(entries) = vm.call_cache.methods_ref() else {
             return refill_proto_method(vm, id, ic_index, atom, slot, a, argc, resume_pc);
         };
@@ -165,6 +210,20 @@ pub(crate) fn push_proto_method_fast(
         {
             return refill_proto_method(vm, id, ic_index, atom, slot, a, argc, resume_pc);
         }
+        cached.entry.is_leaf()
+    };
+    if is_leaf {
+        let value =
+            super::leaf::run_leaf_proto(vm, slot as u32, u32::from(a) | (u32::from(argc) << 8));
+        if !value.is_empty() {
+            return ProtoMethodCall::Returned(value);
+        }
+    }
+    let target = {
+        let Some(entries) = vm.call_cache.methods_ref() else {
+            return ProtoMethodCall::Miss;
+        };
+        let cached = &entries[slot & super::cache::METHOD_MASK];
         let (Some(chunk), Some(closure)) = (cached.chunk, cached.closure) else {
             return ProtoMethodCall::Miss;
         };
