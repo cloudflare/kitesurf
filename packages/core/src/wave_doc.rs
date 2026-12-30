@@ -291,6 +291,7 @@ pub struct DocumentStream {
     default_style: Option<String>,
     open_styles: Vec<NodeId>,
     pending: Vec<NodeId>,
+    partial: bool,
 }
 
 impl DocumentStream {
@@ -329,6 +330,7 @@ impl DocumentStream {
             default_style: None,
             open_styles: Vec::new(),
             pending: Vec::new(),
+            partial: false,
         }
     }
 
@@ -347,12 +349,19 @@ impl DocumentStream {
         self.spare = Some(std::mem::replace(&mut self.doc.dom, live));
         let events = self.stream.take_events();
         self.apply_events(events);
-        self.retry_pending();
+        Self::retry_pending(&mut self.doc, &mut self.pending);
+        if self.partial {
+            self.doc.dom.request_full_restyle();
+            self.doc
+                .dom
+                .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
     }
 
     /// Resolve styles and lay out what the parse has built so far, keeping an open style inert.
     pub fn layout_partial(&mut self, now: f64) {
-        self.retry_pending();
+        self.partial = true;
+        Self::retry_pending(&mut self.doc, &mut self.pending);
         let held = self.doc.dom.hold_pending_styles(&self.open_styles);
         self.doc.resolve_layout(now);
         self.doc.dom.restore_pending_styles(held);
@@ -364,16 +373,23 @@ impl DocumentStream {
         std::mem::swap(&mut self.doc.dom, &mut spare);
         self.stream.put_document(spare);
         let live = self.stream.finish();
-        self.doc.dom = live;
-        self.retry_pending();
-        self.doc.dom.refresh_base_url();
-        self.doc
-            .dom
+        let partial = self.partial;
+        let mut doc = self.doc;
+        let mut pending = self.pending;
+        doc.dom = live;
+        if partial {
+            doc.dom.request_full_restyle();
+            doc.dom
+                .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
+        Self::retry_pending(&mut doc, &mut pending);
+        doc.dom.refresh_base_url();
+        doc.dom
             .apply_initial_default_style(self.default_style.as_deref());
-        self.doc.queue_font_faces_from_document();
-        self.doc.last_font_face_style_epoch = self.doc.dom.style_text_epoch();
-        self.doc.handle_messages();
-        self.doc
+        doc.queue_font_faces_from_document();
+        doc.last_font_face_style_epoch = doc.dom.style_text_epoch();
+        doc.handle_messages();
+        doc
     }
 
     fn apply_events(&mut self, events: Vec<wave_dom::parse::ParseEvent>) {
@@ -397,19 +413,19 @@ impl DocumentStream {
         }
     }
 
-    fn retry_pending(&mut self) {
-        if self.pending.is_empty() {
+    fn retry_pending(doc: &mut WaveDoc, pending: &mut Vec<NodeId>) {
+        if pending.is_empty() {
             return;
         }
-        let pending = std::mem::take(&mut self.pending);
-        for id in pending {
-            if self.doc.dom.links(id).is_none() {
+        let retry = std::mem::take(pending);
+        for id in retry {
+            if doc.dom.links(id).is_none() {
                 continue;
             }
-            if self.doc.dom.is_in_document(id) {
-                self.doc.scan_parsed_element(id);
+            if doc.dom.is_in_document(id) {
+                doc.scan_parsed_element(id);
             } else {
-                self.pending.push(id);
+                pending.push(id);
             }
         }
     }
