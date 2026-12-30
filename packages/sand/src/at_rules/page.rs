@@ -2,13 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Typed descriptors of a `@page` rule, as Wave reads them.
+//! Typed descriptors of a `@page` rule.
 
 use crate::conditional::strip_comments;
 use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::{ComponentKind, Input};
+use crate::properties::ext::value::serialize_identifier;
 use crate::syntax::fast_scan::{scan_ident, starts_ident};
-use crate::syntax::{parse_declaration_list, unescape_css};
+use crate::syntax::{parse_declaration_list, tokenize, unescape_css, Token, TokenKind};
 use crate::values::calc::parse_length_no_pct;
 use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
 
@@ -48,6 +49,110 @@ pub struct PagePseudo {
 pub struct PageSelector {
     pub name: Option<String>,
     pub pseudo: PagePseudo,
+}
+
+impl PageSelector {
+    /// Canonical CSS text of one page selector.
+    pub fn css_text(&self) -> String {
+        let mut out = String::new();
+        if let Some(name) = &self.name {
+            serialize_identifier(name, &mut out);
+        }
+        let pseudo = [
+            (self.pseudo.first, "first"),
+            (self.pseudo.left, "left"),
+            (self.pseudo.right, "right"),
+            (self.pseudo.blank, "blank"),
+        ];
+        for (set, keyword) in pseudo {
+            if set {
+                out.push(':');
+                out.push_str(keyword);
+            }
+        }
+        out
+    }
+}
+
+/// A comma-separated list of page selectors.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageSelectorList {
+    pub selectors: Vec<PageSelector>,
+}
+
+impl PageSelectorList {
+    /// Parse a page selector list with the rejections of Chrome's page parser.
+    pub fn parse(prelude: &str) -> Option<PageSelectorList> {
+        let text = prelude.trim_ascii();
+        if text.is_empty() {
+            return Some(PageSelectorList::default());
+        }
+        let tokens = tokenize(text, &StyleLimits::default());
+        let mut selectors = Vec::new();
+        let mut part: Vec<Token> = Vec::new();
+        for token in tokens {
+            match token.kind {
+                TokenKind::Whitespace | TokenKind::Eof => {}
+                TokenKind::Comma => {
+                    selectors.push(parse_selector_tokens(&part, text)?);
+                    part.clear();
+                }
+                _ => part.push(token),
+            }
+        }
+        selectors.push(parse_selector_tokens(&part, text)?);
+        Some(PageSelectorList { selectors })
+    }
+
+    /// Canonical CSS text of the list.
+    pub fn css_text(&self) -> String {
+        let parts: Vec<String> = self.selectors.iter().map(PageSelector::css_text).collect();
+        parts.join(", ")
+    }
+}
+
+/// Canonical CSS text of a page selector list, as CSSOM exposes it.
+pub fn canonicalize_selectors(prelude: &str) -> Option<String> {
+    Some(PageSelectorList::parse(prelude)?.css_text())
+}
+
+fn parse_selector_tokens(tokens: &[Token], src: &str) -> Option<PageSelector> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut selector = PageSelector::default();
+    let mut index = 0;
+    let mut prev_end = None;
+    if tokens[0].kind == TokenKind::Ident {
+        selector.name = Some(unescape_css(tokens[0].span.slice(src)).into_owned());
+        prev_end = Some(tokens[0].span.end);
+        index = 1;
+    }
+    while let Some(colon) = tokens.get(index) {
+        if colon.kind != TokenKind::Colon {
+            return None;
+        }
+        if prev_end.is_some_and(|end| end != colon.span.start) {
+            return None;
+        }
+        let pseudo = tokens.get(index + 1)?;
+        if pseudo.kind != TokenKind::Ident || pseudo.span.start != colon.span.end {
+            return None;
+        }
+        match unescape_css(pseudo.span.slice(src))
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "first" => selector.pseudo.first = true,
+            "left" => selector.pseudo.left = true,
+            "right" => selector.pseudo.right = true,
+            "blank" => selector.pseudo.blank = true,
+            _ => return None,
+        }
+        prev_end = Some(pseudo.span.end);
+        index += 2;
+    }
+    (index == tokens.len()).then_some(selector)
 }
 
 /// The `size` descriptor: a width and height in px, a named size, or an orientation.
@@ -322,153 +427,4 @@ fn apply_margin_shorthand(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn px(value: f32, important: bool) -> Option<Declared<Margin>> {
-        Some(Declared::new(
-            Margin::Length(ResolvedLengthPct::Px(value)),
-            important,
-        ))
-    }
-
-    fn size(value: &str) -> Option<PageSize> {
-        PageRule::parse("", &format!("size: {value};"))
-            .and_then(|rule| rule.size)
-            .map(|declared| declared.value)
-    }
-
-    #[test]
-    fn parses_selectors_and_descriptors() {
-        let rule = PageRule::parse(
-            ":first",
-            "size: A4 landscape; page-orientation: rotate-left; \
-             margin-top: 12px !important; margin-right: auto; \
-             margin-bottom: 10%; margin-left: 0;",
-        )
-        .expect("page rule");
-        assert_eq!(rule.selector.name, None);
-        assert!(rule.selector.pseudo.first && !rule.selector.pseudo.left);
-        assert_eq!(
-            rule.size,
-            Some(Declared::new(
-                PageSize::Paper(PaperSize::A4, PageSizeOrientation::Landscape),
-                false,
-            ))
-        );
-        assert_eq!(
-            rule.orientation,
-            Some(Declared::new(PageOrientation::RotateLeft, false))
-        );
-        assert_eq!(rule.margins.top, px(12.0, true));
-        assert_eq!(rule.margins.right, Some(Declared::new(Margin::Auto, false)));
-        assert_eq!(
-            rule.margins.bottom,
-            Some(Declared::new(
-                Margin::Length(ResolvedLengthPct::Pct(10.0)),
-                false,
-            ))
-        );
-        assert_eq!(rule.margins.left, px(0.0, false));
-    }
-
-    #[test]
-    fn drops_only_the_invalid_descriptor() {
-        let rule = PageRule::parse(
-            "",
-            "size: bogus; margin-top: 10px; page-orientation: sideways;",
-        )
-        .expect("page rule");
-        assert_eq!(rule.size, None);
-        assert_eq!(rule.orientation, None);
-        assert_eq!(rule.margins.top, px(10.0, false));
-    }
-
-    #[test]
-    fn later_duplicates_win_unless_an_earlier_one_is_important() {
-        let rule = PageRule::parse(
-            "",
-            "margin-top: 1px; margin-top: 2px; margin-bottom: 3px !important; \
-             margin-bottom: 4px; size: 10px; size: 20px;",
-        )
-        .expect("page rule");
-        assert_eq!(rule.margins.top, px(2.0, false));
-        assert_eq!(rule.margins.bottom, px(3.0, true));
-        assert_eq!(
-            rule.size,
-            Some(Declared::new(PageSize::Size(20.0, 20.0), false))
-        );
-    }
-
-    #[test]
-    fn parses_escaped_names_and_rejects_quoted_page_names() {
-        let rule = PageRule::parse("My\\ Page:left", "").expect("page rule");
-        assert_eq!(rule.selector.name.as_deref(), Some("My Page"));
-        assert!(rule.selector.pseudo.left);
-        assert_eq!(PageRule::parse("\"Quoted\"", ""), None);
-    }
-
-    #[test]
-    fn accepts_the_selectors_chrome_159_accepts() {
-        for prelude in ["", "auto", "inherit", ":FIRST", " a:left "] {
-            assert!(PageRule::parse(prelude, "").is_some(), "{prelude}");
-        }
-        let rejected = [
-            ":first, :left",
-            "a, b:left",
-            ":first,",
-            "a :first",
-            "a:first:left",
-            ":first :left",
-            ": first",
-            "a:bogus",
-            "a:",
-        ];
-        for prelude in rejected {
-            assert_eq!(PageRule::parse(prelude, ""), None, "{prelude}");
-        }
-    }
-
-    #[test]
-    fn parses_landscape_and_named_sizes() {
-        let paper = |name: PaperSize, orientation: PageSizeOrientation| {
-            Some(PageSize::Paper(name, orientation))
-        };
-        assert_eq!(
-            size("a4"),
-            paper(PaperSize::A4, PageSizeOrientation::Portrait)
-        );
-        assert_eq!(
-            size("a4 landscape"),
-            paper(PaperSize::A4, PageSizeOrientation::Landscape)
-        );
-        assert_eq!(
-            size("landscape a4"),
-            paper(PaperSize::A4, PageSizeOrientation::Landscape)
-        );
-        assert_eq!(
-            size("landscape"),
-            Some(PageSize::Orientation(PageSizeOrientation::Landscape))
-        );
-        assert_eq!(
-            size("letter"),
-            paper(PaperSize::Letter, PageSizeOrientation::Portrait)
-        );
-        assert_eq!(
-            size("jis-b4"),
-            paper(PaperSize::JisB4, PageSizeOrientation::Portrait)
-        );
-        assert_eq!(size("auto"), Some(PageSize::Auto));
-        assert_eq!(size("100px"), Some(PageSize::Size(100.0, 100.0)));
-        assert_eq!(size("100px 200px"), Some(PageSize::Size(100.0, 200.0)));
-    }
-
-    #[test]
-    fn expands_margin_shorthand_with_importance() {
-        let rule = PageRule::parse("", "margin: 1px 2px !important;").expect("page rule");
-        assert_eq!(rule.margins.top, px(1.0, true));
-        assert_eq!(rule.margins.right, px(2.0, true));
-        assert_eq!(rule.margins.bottom, px(1.0, true));
-        assert_eq!(rule.margins.left, px(2.0, true));
-    }
-}
+mod tests;

@@ -7,6 +7,7 @@
 
 mod blocks;
 mod child_lists;
+pub(crate) use child_lists::is_plain_parent;
 mod waiting;
 
 use rustc_hash::FxHashMap;
@@ -30,6 +31,16 @@ use child_lists::Edits;
 /// layouts of all the others were for nothing.
 const MAX_TEXTS: usize = 64;
 
+/// What an attempt to lay out the changes of a pass in place came to.
+pub(crate) enum InPlaceOutcome {
+    /// Everything was laid out in place and the fragments are current.
+    Done,
+    /// Boxes were patched, so a pass is needed, but the boxes must not be built again.
+    Patched,
+    /// Nothing more can be done in place; a pass may have to build boxes.
+    Refused,
+}
+
 /// A text that is on the page, with the space that its container gave it and what the container has
 /// read of the layout in it.
 struct PlacedText {
@@ -49,18 +60,18 @@ impl LayoutEngine {
         text: &mut TextContext,
         dirty: &DirtyNodes<'_>,
         changes: &[ChildChange],
-    ) -> bool {
+    ) -> InPlaceOutcome {
         self.in_place_changed = false;
         if self.fragments.has_freed_blocks() && self.edits_touch_freed(doc, changes) {
-            return false;
+            return InPlaceOutcome::Refused;
         }
         let is_plain_page =
             self.round_grid.is_none() && !self.boxes.uses_anchors() && !doc.has_unplaced_change();
         if !is_plain_page {
-            return false;
+            return InPlaceOutcome::Refused;
         }
         let Some(mut edits) = Edits::of(doc, dirty, changes) else {
-            return false;
+            return InPlaceOutcome::Refused;
         };
         let mut freed: Vec<BoxId> = Vec::new();
         if self.fragments.has_freed_blocks() {
@@ -71,7 +82,7 @@ impl LayoutEngine {
                     continue;
                 };
                 let Some(box_id) = self.fragments.get(block).map(|fragment| fragment.box_id) else {
-                    return false;
+                    return InPlaceOutcome::Refused;
                 };
                 if !freed.contains(&box_id) {
                     freed.push(box_id);
@@ -81,37 +92,51 @@ impl LayoutEngine {
         }
         let has_texts = !edits.texts.is_empty() || !freed.is_empty();
         if edits.texts.len() + freed.len() > MAX_TEXTS || !(has_texts || edits.has_changes()) {
-            return false;
+            return InPlaceOutcome::Refused;
         }
         let has_ruby_or_split = self.boxes.has_ruby() || self.boxes.has_split_inlines();
-        if has_ruby_or_split && (edits.has_changes() || !self.texts_are_plain(doc, &edits.texts)) {
-            return false;
+        if has_ruby_or_split && !self.texts_are_plain(doc, &edits.texts) {
+            return InPlaceOutcome::Refused;
         }
         // Every edit leaves the lines of the old text behind, and without a pass nothing else drops
         // them.
         self.evict_far_text();
-        let is_done = self.lay_out_children(text, &mut edits)
-            && freed
+        let outcome = if !self.lay_out_children(text, &mut edits) {
+            InPlaceOutcome::Refused
+        } else if edits.patched {
+            if edits.laid_out {
+                InPlaceOutcome::Refused
+            } else {
+                InPlaceOutcome::Patched
+            }
+        } else {
+            let is_done = freed
                 .iter()
                 .all(|&box_id| self.lay_out_block(doc, text, box_id, NewContent::default()))
-            && {
-                let texts = self.find_texts(doc, &edits.texts);
-                texts.is_some_and(|texts| {
-                    let mut texts = texts.into_iter();
-                    texts.all(|id| self.lay_out_text(doc, text, id))
-                })
-            };
+                && {
+                    let texts = self.find_texts(doc, &edits.texts);
+                    texts.is_some_and(|texts| {
+                        let mut texts = texts.into_iter();
+                        texts.all(|id| self.lay_out_text(doc, text, id))
+                    })
+                };
+            if is_done {
+                InPlaceOutcome::Done
+            } else {
+                InPlaceOutcome::Refused
+            }
+        };
         // The records of blocks that this laid out again are about the old text.
         self.fragments.thawed_blocks.clear();
         self.cache.prepared.end_pass();
-        if !is_done {
-            return false;
+        if !matches!(outcome, InPlaceOutcome::Done) {
+            return outcome;
         }
         self.fragments.drop_undo_log();
         self.cache_hits = 0;
         self.cache_misses = 0;
         self.in_place_changed = false;
-        true
+        InPlaceOutcome::Done
     }
 
     /// Whether the blocks that lay out the dirty texts hold no ruby or split inline, which the
@@ -254,10 +279,12 @@ impl LayoutEngine {
         let fragment = *self.fragments.get(id)?;
         let layout = self.fragments.evicted_layout(id)?;
         // A container can stretch the box after it was laid out. What it read of the box before is
-        // the size in the cache.
-        let entry = self.cache.layout_of(fragment.box_id, id)?;
-        let look = self.fragments.look_of(id)?;
-        let look = look.with_size(entry.width, entry.height);
+        // the size in the cache. Text that a read laid out has none: if its box was stretched, the
+        // new text looks different and the page is laid out.
+        let mut look = self.fragments.look_of(id)?;
+        if let Some(entry) = self.cache.layout_of(fragment.box_id, id) {
+            look = look.with_size(entry.width, entry.height);
+        }
         let is_cut = layout.space.fragmentainer_block_size.is_some();
         let has_lost_shift =
             fragment.has_moved_content() && self.fragments.evicted_shift(id).is_none();

@@ -68,8 +68,7 @@ impl FragmentTree {
     /// The sizes of an inline root that needs no shaping to be laid out again.
     pub(crate) fn inline_size_of(&self, id: FragmentId) -> Option<InlineSize> {
         let fragment = *self.get(id)?;
-        if fragment.is_freed_block() || fragment.node_id.is_none() || fragment.first_child.is_some()
-        {
+        if fragment.is_freed_block() || fragment.first_child.is_some() {
             return None;
         }
         let FragmentPayload::EvictedInline { line_count } = fragment.payload() else {
@@ -86,6 +85,7 @@ impl FragmentTree {
         Some(InlineSize {
             box_id: fragment.box_id,
             line_count,
+            text_count: fragment.evicted_text_count(),
             height: fragment.border_rect.height,
             first_baseline: fragment.first_baseline().unwrap_or(f32::NAN),
             last_baseline: fragment.last_baseline().unwrap_or(f32::NAN),
@@ -112,6 +112,7 @@ impl FragmentTree {
             fragment.set_freed_block(true);
             self.freed_blocks.insert(id, record);
         }
+        self.marks_above(id);
         self.invalidate_child_index();
     }
 
@@ -170,9 +171,10 @@ impl FragmentTree {
             self.free_fragment(id);
         }
         for &node in &nodes {
-            self.remove_freed_entries_of(node, has_letters, has_extra);
+            self.remove_freed_entries_of(node, has_letters, has_extra, has_parts);
         }
-        if has_parts {
+        // With no DOM walk, no node names a split inline, so every list is pruned.
+        if has_parts && nodes.is_empty() {
             let fragments = &self.fragments;
             self.split_parts.retain(|_, list| {
                 list.retain(|id| fragments.get(id.index()).is_some());
@@ -184,6 +186,7 @@ impl FragmentTree {
             fragment.first_child = None;
             fragment.set_freed_block(true);
         }
+        self.marks_above(block);
         self.freed_blocks.insert(block, record);
         self.freed_dirty = true;
         self.invalidate_child_index();
@@ -228,7 +231,13 @@ impl FragmentTree {
         }
     }
 
-    fn remove_freed_entries_of(&mut self, node: NodeId, has_letters: bool, has_extra: bool) {
+    fn remove_freed_entries_of(
+        &mut self,
+        node: NodeId,
+        has_letters: bool,
+        has_extra: bool,
+        has_parts: bool,
+    ) {
         let fragments = &self.fragments;
         let dead = |id: &FragmentId| fragments.get(id.index()).is_none();
         let inline_dead = self
@@ -255,6 +264,17 @@ impl FragmentTree {
                 if list.is_empty() {
                     extra.remove(&node);
                 }
+            }
+        }
+        if has_parts {
+            let empty = if let Some(list) = self.split_parts.get_mut(&node) {
+                list.retain(|id| !dead(id));
+                list.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.split_parts.remove(&node);
             }
         }
     }
@@ -298,31 +318,4 @@ impl FragmentTree {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fragment::FragmentInit;
-    #[test]
-    fn in_place_prune_matches_rebuild() {
-        let mut tree = FragmentTree::new();
-        let box_id = BoxId::from_index(0).expect("box id");
-        for _ in 0..24 {
-            tree.alloc_fragment(FragmentInit::new(box_id, None, Default::default()));
-        }
-        tree.fragments.free(0);
-        for round in 0u32..8 {
-            let fid = |n: u32| FragmentId::from_index(n % 30).expect("id");
-            let order: Vec<_> = (0u32..200).map(|i| fid((i * 7919 + round) >> 8)).collect();
-            let (mut seen, mut old) = (DenseBits::default(), Vec::new());
-            for &id in order.iter().rev() {
-                if tree.fragments.get(id.index()).is_some() && seen.insert(id.index()) {
-                    old.push(id);
-                }
-            }
-            old.reverse();
-            tree.alloc_order = order;
-            tree.freed_dirty = true;
-            tree.prune_after_pass();
-            assert_eq!(tree.alloc_order, old, "round {round}");
-        }
-    }
-}
+mod tests;

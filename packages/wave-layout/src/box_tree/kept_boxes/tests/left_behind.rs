@@ -8,6 +8,7 @@
 use super::text_edits::{Edit, Random, EDITS, VALUES};
 use super::*;
 use crate::fragment_visits;
+use crate::fc::LAID_OUT;
 use crate::geometry::PhysicalPoint;
 use crate::query::absolute_layout_rect;
 use wave_dom::Viewport;
@@ -490,6 +491,150 @@ fn boxes_that_wait_are_found_after_new_ones_came() {
             page.doc.remove_node(last.expect("a section"));
             page.layout();
             page.assert_fresh("without the last section");
+        }
+    }
+}
+
+/// A child list edit in a body that kept no flow still patches the box tree and leaves the pass
+/// to lay out the blocks around it, without building boxes.
+fn patched_child_edit(css: &str, body: &str, op: &str) {
+    let mut page = Page::new(css, body);
+    let body_node = page.only("body");
+    let children = page.doc.children(body_node);
+    let new = page.create("p", "row", "row");
+    match op {
+        "append" => assert!(page.doc.append_child(body_node, new)),
+        "start" => assert!(page.doc.insert_before(children[0], new)),
+        "middle" => assert!(page.doc.insert_before(children[19], new)),
+        "remove" => page.doc.remove_node(page.select("p")[5]),
+        _ => unreachable!("{op}"),
+    }
+    let (builds, _) = page.work_of_layout();
+    let (hits, misses) = page.reused();
+    let label = format!("{css}: {op}");
+    assert_eq!(builds, 0, "{label}");
+    assert!(hits >= 30, "{label}: {hits} hits, {misses} misses");
+    page.assert_fresh(&label);
+}
+
+#[test]
+fn a_body_with_a_float_or_flex_patches_child_lists_without_building_boxes() {
+    let rows = "<p class='row'>row</p>";
+    let body = format!(
+        "{}{}{}",
+        rows.repeat(20),
+        "<i class='f'></i>",
+        rows.repeat(20)
+    );
+    for css in [
+        "i.f{float:left;width:9px;height:10px}",
+        "body{display:flex;flex-direction:column}",
+        "body{display:grid}",
+        "body{display:grid;grid-template-columns:1fr 1fr}",
+    ] {
+        for op in ["append", "start", "middle", "remove"] {
+            patched_child_edit(css, &body, op);
+            patched_child_edit(css, &body.replace("</p>", "</p>\n"), op);
+        }
+    }
+}
+
+/// Styles that depend on the place in the list make a second change next to the new rows.
+#[test]
+fn many_new_rows_and_a_restyled_row_before_them_build_no_boxes() {
+    let rows = "<p class='row'>row</p>\n".repeat(40);
+    for display in ["flex;flex-direction:column", "grid"] {
+        let css = format!("body{{display:{display}}} p:last-child{{padding:3px}}");
+        let mut page = Page::new(&css, &rows);
+        let body = page.only("body");
+        for _ in 0..100 {
+            let new = page.create("p", "row", "row");
+            assert!(page.doc.append_child(body, new));
+        }
+        let (builds, _) = page.work_of_layout();
+        assert_eq!(builds, 0, "{display}");
+        page.assert_fresh(display);
+    }
+}
+
+/// Text in a flex or grid container is an item of its own.
+#[test]
+fn new_text_in_a_flex_or_grid_container_builds_the_boxes_again() {
+    let rows = "<p class='row'>row</p>".repeat(40);
+    for display in ["flex", "grid"] {
+        let mut page = Page::new(&format!("body{{display:{display}}}"), &rows);
+        let body = page.only("body");
+        let text = page.doc.create_text("three");
+        assert!(page.doc.append_child(body, text));
+        let (builds, _) = page.work_of_layout();
+        assert_eq!(builds, 1, "{display}");
+        page.assert_fresh(display);
+    }
+}
+
+/// A refusal after a patched change must build all boxes again, because the patched tree still has
+/// layouts of boxes that are gone.
+#[test]
+fn a_refused_change_after_a_patch_builds_the_boxes_again() {
+    let rows = "<p class='row'>row</p>".repeat(40);
+    let css = "i.f{float:left;width:9px;height:10px}";
+    let body = format!("{rows}<i class='f'></i><p id='s'>one <b>two</b></p>");
+    let mut page = Page::new(css, &body);
+    let (body_node, span) = (page.only("body"), page.only("#s"));
+    let new = page.create("p", "row", "row");
+    assert!(page.doc.append_child(body_node, new));
+    let text = page.doc.create_text("three");
+    assert!(page.doc.append_child(span, text));
+    let (builds, _) = page.work_of_layout();
+    assert_eq!(builds, 1, "the refusal builds the boxes");
+    page.assert_fresh("a refused change after a patch");
+}
+
+/// A body with a flow lays its new child out in place and needs no pass.
+#[test]
+fn a_plain_body_still_lays_out_new_children_in_place() {
+    let rows = "<p class='row'>row</p>".repeat(40);
+    let mut page = Page::new("", &rows);
+    let body = page.only("body");
+    let new = page.create("p", "row", "row");
+    assert!(page.doc.append_child(body, new));
+    let (builds, _) = page.work_of_layout();
+    assert_eq!(builds, 0);
+    assert_eq!(page.reused(), (0, 0), "laid out in place");
+    page.assert_fresh("a plain body");
+}
+
+/// A new row lays out itself and the boxes around it. Rules that can match other elements once the
+/// list changed restyle them, but as they look the same after it their layouts stay.
+#[test]
+fn a_new_row_at_either_end_of_the_body_keeps_the_layouts_of_the_others() {
+    for css in [
+        "",
+        "body:has(.gone) :is(.missing){color:red}",
+        "body:has(.gone){color:red}",
+        "body:empty{color:red}",
+        "body > :first-child{color:red}",
+        "body > :last-child{color:red}",
+        ".missing ~ div, .missing + div{color:red}",
+        "body > :nth-child(1000){color:red}",
+    ] {
+        let rows = "<div><p>one <b>two</b></p><p>three</p></div>".repeat(60);
+        let mut page = Page::new(css, &format!("<div id=first></div>{rows}<div></div>"));
+        let body = page.only("body");
+        for at_start in [false, true] {
+            let new = page.create("p", "", "a new row");
+            let first = page.doc.children(body).first().copied();
+            if at_start {
+                assert!(page.doc.insert_before(first.expect("a row"), new));
+            } else {
+                assert!(page.doc.append_child(body, new));
+            }
+            let before = LAID_OUT.with(std::cell::Cell::get);
+            page.layout();
+            let laid_out = LAID_OUT.with(std::cell::Cell::get) - before;
+            let label = format!("{css:?}, at the start: {at_start}");
+            assert!(laid_out < 20, "{label}: {laid_out} boxes");
+            page.assert_fresh(&label);
         }
     }
 }

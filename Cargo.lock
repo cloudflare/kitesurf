@@ -2044,21 +2044,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sand-oracle"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "rustc-hash",
- "sand",
- "serde_json",
- "stylo",
- "stylo_dom",
- "wave-dom",
- "wave-layout",
- "wave-paint",
-]
-
-[[package]]
 name = "scene-host-wasm"
 version = "0.0.1"
 dependencies = [
@@ -3064,6 +3049,7 @@ dependencies = [
  "atomic_refcell",
  "cssparser",
  "euclid",
+ "foldhash",
  "html5ever",
  "markup5ever",
  "rustc-hash",
@@ -3102,8 +3088,10 @@ version = "0.0.1"
 dependencies = [
  "data-url",
  "kurbo",
+ "markup5ever",
  "roxmltree",
  "rustc-hash",
+ "sand",
  "stylo",
  "wave-dom",
  "wave-layout",

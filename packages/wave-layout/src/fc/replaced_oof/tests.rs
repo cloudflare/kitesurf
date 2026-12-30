@@ -293,7 +293,6 @@ fn sticky_constraint_records_resolved_insets() {
     let mut fragments = FragmentTree::new();
     let mut cache = LayoutCache::new();
     let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
-    let space = viewport_space();
     let frag_space =
         ConstraintSpace::for_viewport(50.0, 20.0, WritingMode::HorizontalTb, Direction::Ltr, false);
     let frag = ctx.layout_child(box_id, &frag_space, &mut ExclusionSpace::new());

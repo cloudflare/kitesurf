@@ -7,15 +7,9 @@
 use sand::computed::{
     CalcExprId, LengthPct as SandLengthPct, LengthPctAuto as SandLengthPctAuto, StylePool,
 };
-use sand::values::calc::{CalcCall, CalcNode as SandCalcNode, CalcSizeBasis as SandCalcSizeBasis};
-use style::typed_om::NumericBaseType;
-use style::values::computed::length_percentage::{
-    CalcNode, CalcPercentageLeaf, ComputedLeaf, LengthPercentage,
-};
-use style::values::computed::Length;
-use style::values::generics::calc::{GenericRandomFunction, MinMaxOp, ModRemOp};
-use style::values::generics::Optional;
+use sand::values::calc::{CalcNode as SandCalcNode, CalcSizeBasis as SandCalcSizeBasis};
 
+use crate::calc_tree::CalcTree;
 use crate::style_extract::{
     self, calc_size_from_parts, layout_length, CalcSizeBasis, LengthPct, LengthPctAuto,
 };
@@ -62,8 +56,8 @@ pub(crate) fn length_pct_auto(pool: &StylePool, value: SandLengthPctAuto) -> Opt
             }
         }
         SandLengthPctAuto::Expr(id) => {
-            let lp = length_percentage(pool.calc_expr(id))?;
-            Some(LengthPctAuto::from_lp(&lp))
+            let tree = CalcTree::from_sand(pool.calc_expr(id))?;
+            Some(LengthPctAuto::from_tree(&tree))
         }
         SandLengthPctAuto::CalcSize(id) => calc_size(pool, id),
         SandLengthPctAuto::MinContent => Some(LengthPctAuto::MinContent),
@@ -77,23 +71,18 @@ pub(crate) fn length_pct_auto(pool: &StylePool, value: SandLengthPctAuto) -> Opt
 }
 
 fn length_pct_expr(pool: &StylePool, id: CalcExprId) -> Option<LengthPct> {
-    let lp = length_percentage(pool.calc_expr(id))?;
-    Some(style_extract::length_pct(&lp))
-}
-
-fn length_percentage(node: &SandCalcNode) -> Option<LengthPercentage> {
-    let node = calc_node(node)?;
-    Some(LengthPercentage::new_calc(node, Default::default()))
+    let tree = CalcTree::from_sand(pool.calc_expr(id))?;
+    Some(style_extract::calc_tree_length_pct(&tree))
 }
 
 /// A Wave length-percentage from a Sand calc node that holds no anchor function.
 pub(crate) fn node_value(node: &SandCalcNode) -> Option<LengthPctAuto> {
-    let lp = length_percentage(node)?;
-    Some(LengthPctAuto::from_lp(&lp))
+    let tree = CalcTree::from_sand(node)?;
+    Some(LengthPctAuto::from_tree(&tree))
 }
 
 /// Whether a Sand calc tree holds an `anchor()` or `anchor-size()` function.
-pub(crate) fn contains_anchor(node: &SandCalcNode) -> bool {
+pub fn contains_anchor(node: &SandCalcNode) -> bool {
     match node {
         SandCalcNode::Anchor(_) | SandCalcNode::AnchorSize(_) => true,
         SandCalcNode::Min(items) | SandCalcNode::Max(items) | SandCalcNode::Sum(items) => {
@@ -126,8 +115,9 @@ fn calc_size_basis(basis: &SandCalcSizeBasis) -> Option<CalcSizeBasis> {
         SandCalcSizeBasis::Keyword("stretch") => Some(CalcSizeBasis::Stretch),
         SandCalcSizeBasis::Keyword(_) => None,
         SandCalcSizeBasis::Node(node) => {
-            let lp = length_percentage(node)?;
-            Some(CalcSizeBasis::LengthPct(style_extract::length_pct(&lp)))
+            let tree = CalcTree::from_sand(node)?;
+            let value = style_extract::calc_tree_length_pct(&tree);
+            Some(CalcSizeBasis::LengthPct(value))
         }
     }
 }
@@ -153,109 +143,4 @@ fn linear_size(node: &SandCalcNode) -> Option<(f32, f32, f32)> {
         }
         _ => None,
     }
-}
-
-fn calc_node(node: &SandCalcNode) -> Option<CalcNode> {
-    Some(match node {
-        SandCalcNode::Linear { px, pct } => linear_node(*px, *pct),
-        SandCalcNode::Min(items) => CalcNode::MinMax(children(items)?.into(), MinMaxOp::Min),
-        SandCalcNode::Max(items) => CalcNode::MinMax(children(items)?.into(), MinMaxOp::Max),
-        SandCalcNode::Sum(items) => CalcNode::Sum(children(items)?.into()),
-        SandCalcNode::Scale { factor, child } => {
-            let product = vec![number_leaf(*factor), calc_node(child)?];
-            CalcNode::Product(product.into())
-        }
-        SandCalcNode::NonNegative(child) => {
-            let values = vec![length_leaf(0.0), calc_node(child)?];
-            CalcNode::MinMax(values.into(), MinMaxOp::Max)
-        }
-        SandCalcNode::Abs(child) => CalcNode::Abs(Box::new(calc_node(child)?)),
-        SandCalcNode::Anchor(anchor) => anchor_fallback(anchor.fallback.as_deref())?,
-        SandCalcNode::AnchorSize(anchor) => anchor_fallback(anchor.fallback.as_deref())?,
-        SandCalcNode::Size => length_leaf(0.0),
-        SandCalcNode::CalcSize { .. } => return None,
-        SandCalcNode::Call { kind, operands } => call_node(*kind, operands)?,
-    })
-}
-
-fn anchor_fallback(node: Option<&SandCalcNode>) -> Option<CalcNode> {
-    match node {
-        Some(node) => calc_node(node),
-        None => Some(length_leaf(0.0)),
-    }
-}
-
-fn children(items: &[SandCalcNode]) -> Option<Vec<CalcNode>> {
-    items.iter().map(calc_node).collect()
-}
-
-fn call_node(kind: CalcCall, operands: &[SandCalcNode]) -> Option<CalcNode> {
-    Some(match kind {
-        CalcCall::Sign => CalcNode::Sign(Box::new(calc_node(operands.first()?)?)),
-        CalcCall::Mod | CalcCall::Rem => mod_rem(kind, operands)?,
-        CalcCall::Hypot => CalcNode::Hypot(children(operands)?.into()),
-        CalcCall::Mul => CalcNode::Product(children(operands)?.into()),
-        CalcCall::Random => random_call(operands)?,
-    })
-}
-
-fn mod_rem(kind: CalcCall, operands: &[SandCalcNode]) -> Option<CalcNode> {
-    if operands.len() != 2 {
-        return None;
-    }
-    let op = if kind == CalcCall::Mod {
-        ModRemOp::Mod
-    } else {
-        ModRemOp::Rem
-    };
-    Some(CalcNode::ModRem {
-        dividend: Box::new(calc_node(&operands[0])?),
-        divisor: Box::new(calc_node(&operands[1])?),
-        op,
-    })
-}
-
-fn random_call(operands: &[SandCalcNode]) -> Option<CalcNode> {
-    if !(3..=4).contains(&operands.len()) {
-        return None;
-    }
-    let SandCalcNode::Linear { px, pct } = &operands[0] else {
-        return None;
-    };
-    if *pct != 0.0 {
-        return None;
-    }
-    let step = match operands.get(3) {
-        Some(node) => Some(calc_node(node)?),
-        None => None,
-    };
-    Some(CalcNode::Random(Box::new(GenericRandomFunction {
-        key: number_leaf(*px),
-        min: calc_node(&operands[1])?,
-        max: calc_node(&operands[2])?,
-        step: step.map_or(Optional::None, Optional::Some),
-    })))
-}
-
-fn linear_node(px: f32, pct: f32) -> CalcNode {
-    if pct == 0.0 {
-        return length_leaf(px);
-    }
-    if px == 0.0 {
-        return percentage_leaf(pct);
-    }
-    CalcNode::Sum(vec![length_leaf(px), percentage_leaf(pct)].into())
-}
-
-fn length_leaf(px: f32) -> CalcNode {
-    CalcNode::Leaf(ComputedLeaf::Length(Length::new(px)))
-}
-
-fn number_leaf(value: f32) -> CalcNode {
-    CalcNode::Leaf(ComputedLeaf::Number(value))
-}
-
-fn percentage_leaf(pct: f32) -> CalcNode {
-    let leaf = CalcPercentageLeaf::new(pct / 100.0, Optional::Some(NumericBaseType::Length));
-    CalcNode::Leaf(ComputedLeaf::Percentage(leaf))
 }

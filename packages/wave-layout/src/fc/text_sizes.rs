@@ -4,11 +4,13 @@
 //! Sizes of the inline roots in a freed block, so laying them out again needs no shaping.
 use crate::fragment::{Fragment, FragmentTree};
 use crate::{BoxId, FragmentId};
-/// What an inline root produced, in 20 bytes, so it can be laid out again from its sizes.
+/// What an inline root produced, in 24 bytes, so it can be laid out again from its sizes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InlineSize {
     pub(crate) box_id: BoxId,
     pub(crate) line_count: u32,
+    /// How many of its texts were in the layout, or 0 if that is not known.
+    pub(crate) text_count: u32,
     pub(crate) height: f32,
     pub(crate) first_baseline: f32,
     pub(crate) last_baseline: f32,

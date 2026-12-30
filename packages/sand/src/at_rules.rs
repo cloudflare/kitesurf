@@ -5,5 +5,6 @@
 //! Typed descriptors of the at-rules that the host reads: fonts, print pages and counter styles.
 
 pub mod counter_style;
+pub mod descriptors;
 pub mod font_face;
 pub mod page;

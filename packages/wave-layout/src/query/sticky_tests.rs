@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use super::sticky::{resolve_sticky_offset, StickyContext};
 use crate::{lookup_steps, LayoutEngine};
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;

@@ -196,9 +196,12 @@ fn relative_end(
 }
 
 fn absolutize_control(control: &mut ShapeControl, x: f32, y: f32) {
-    if let ShapeControl::Relative(cx, cy, _) = *control {
-        let (ax, ay) = (px(x + coord_text(cx)), px(y + coord_text(cy)));
-        *control = ShapeControl::Absolute(ax, ay);
+    if let ShapeControl::Relative(cx, cy, reference) = *control {
+        let (base_x, base_y) = match reference {
+            ControlReference::Origin => (0.0, 0.0),
+            ControlReference::Start | ControlReference::End => (x, y),
+        };
+        *control = ShapeControl::Absolute(px(base_x + coord_text(cx)), px(base_y + coord_text(cy)));
     }
 }
 

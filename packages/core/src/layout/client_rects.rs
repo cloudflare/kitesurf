@@ -11,6 +11,7 @@ use rustc_hash::FxHashSet;
 
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeId, NodeKind};
+use wave_layout::geometry::PhysicalPoint as Point;
 
 use crate::layout::geometry::{
     bounding_rect_for_node, client_rects, ensure_node_inline_shaped, is_br_element,
@@ -41,7 +42,7 @@ pub(crate) fn element_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
     bounds.has_box.map(|_| bounds).into_iter().collect()
 }
 
-fn text_rects(doc: &mut WaveDoc, node: NodeId, offsets: Range<usize>) -> Vec<Rect> {
+fn text_rects(doc: &mut WaveDoc, node: NodeId, offsets: Range<usize>, page: Point) -> Vec<Rect> {
     // The text of an SVG is drawn from its snapshot and has no lines to measure.
     // Its element has the only rect that is known.
     let parent = doc.dom.links(node).and_then(|links| links.parent);
@@ -50,7 +51,6 @@ fn text_rects(doc: &mut WaveDoc, node: NodeId, offsets: Range<usize>) -> Vec<Rec
         return element_rects(doc, parent);
     }
     ensure_node_inline_shaped(doc, node);
-    let page = page_scroll(doc);
     let rects = doc.layout.text_rects(&doc.dom, &doc.text, node, offsets);
     let rects = rects.into_iter();
     rects.map(|rect| rect_from_viewport(rect, page)).collect()
@@ -88,6 +88,7 @@ fn with_ancestors(doc: &Document, node: NodeId) -> FxHashSet<NodeId> {
 /// Nodes outside the document have no layout, so a range there finds none by itself.
 pub(crate) fn range_rects(doc: &mut WaveDoc, start: Boundary, end: Boundary) -> Vec<Rect> {
     let mut rects = Vec::new();
+    let page = page_scroll(doc);
     let past = node_after(doc, end);
     let mut current = if is_text(doc, start.0) {
         Some(start.0)
@@ -102,7 +103,7 @@ pub(crate) fn range_rects(doc: &mut WaveDoc, start: Boundary, end: Boundary) -> 
         if is_text(doc, node) {
             let from = if node == start.0 { start.1 } else { 0 };
             let to = if node == end.0 { end.1 } else { usize::MAX };
-            rects.extend(text_rects(doc, node, from..to));
+            rects.extend(text_rects(doc, node, from..to, page));
         } else if is_element && !in_selected && !cut_by_end.contains(&node) {
             rects.extend(element_rects(doc, node));
             in_selected = true;

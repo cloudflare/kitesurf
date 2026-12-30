@@ -2,14 +2,20 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { describe, it, expect } from "vitest";
+import { beforeEach, describe, it, expect } from "vitest";
 import { domDomain } from "../src/cdp/dom.ts";
 import { MAX_RETAINED_FALLBACK_HTML_CHARS, releaseFallbackHtml } from "../src/cdp/dom-release.ts";
+import { setTextCodec } from "../src/text-store.ts";
 import type { DispatchCtx } from "../src/cdp/dispatch.ts";
 import type { CdpRequest, TargetState } from "../src/cdp/types.ts";
 import type { PageScriptStub } from "../src/eval/page-script.ts";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
 import { testClient } from "./client-state.ts";
+
+// The fallback retention tests check the uncompressed source; wasm.ts registers a codec globally.
+beforeEach(() => {
+  setTextCodec(null);
+});
 
 const handleDom = (ctx: DispatchCtx, req: CdpRequest) => domDomain.run(ctx, req);
 

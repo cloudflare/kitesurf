@@ -6,13 +6,13 @@
 //! `anchor-center`.
 
 use rustc_hash::FxHashMap;
-use style::Atom;
 use wave_dom::{Document, NodeId};
 
 use crate::box_tree::BoxTree;
 use crate::fc::LayoutCtx;
 use crate::fragment::FragmentTree;
 use crate::geometry::{Direction, PhysicalRect, PhysicalSize, WritingMode};
+use crate::sand_style::counter_styles::IdentName;
 use crate::style_extract::{
     layout_length, AlignValue, AnchorArea, AnchorFn, AnchorFnKind, AnchorRare, AnchorSide,
     AnchorSizeKind, AreaTrack, BoxStyle, LengthPctAuto,
@@ -33,7 +33,7 @@ struct AnchorEntry {
 /// Anchor names of one box tree, in tree order. Built once per layout.
 #[derive(Default)]
 pub(crate) struct AnchorMap {
-    by_name: FxHashMap<Atom, FxHashMap<Option<NodeId>, Vec<AnchorEntry>>>,
+    by_name: FxHashMap<IdentName, FxHashMap<Option<NodeId>, Vec<AnchorEntry>>>,
     times: Vec<(u32, u32)>, // Preorder entry and exit stamps, by box index.
     around: DenseBits,      // The anchors, and all boxes with one in them.
 }
@@ -57,7 +57,7 @@ impl AnchorMap {
             return map;
         };
         let mut cbs: Vec<BoxId> = Vec::new();
-        let mut scopes: Vec<(BoxId, bool, &[Atom])> = Vec::new();
+        let mut scopes: Vec<(BoxId, bool, &[IdentName])> = Vec::new();
         let mut stack: Vec<(BoxId, bool)> = vec![(root, false)];
         let mut kids: Vec<BoxId> = Vec::new();
         let mut timer = 0u32;
@@ -119,7 +119,12 @@ impl AnchorMap {
     }
 }
 
-fn push_anchor(map: &mut AnchorMap, tree_scope: Option<NodeId>, name: &Atom, entry: AnchorEntry) {
+fn push_anchor(
+    map: &mut AnchorMap,
+    tree_scope: Option<NodeId>,
+    name: &IdentName,
+    entry: AnchorEntry,
+) {
     map.by_name
         .entry(name.clone())
         .or_default()
@@ -128,11 +133,10 @@ fn push_anchor(map: &mut AnchorMap, tree_scope: Option<NodeId>, name: &Atom, ent
         .push(entry);
 }
 
-fn scope_of(scopes: &[(BoxId, bool, &[Atom])], name: &Atom) -> Option<BoxId> {
-    scopes
-        .iter()
-        .rev()
-        .find_map(|(box_id, all, names)| (*all || names.contains(name)).then_some(*box_id))
+fn scope_of(scopes: &[(BoxId, bool, &[IdentName])], name: &str) -> Option<BoxId> {
+    scopes.iter().rev().find_map(|(box_id, all, names)| {
+        (*all || names.iter().any(|other| other == name)).then_some(*box_id)
+    })
 }
 
 /// One anchor's border box, relative to the containing block's padding box.
@@ -195,7 +199,7 @@ impl Anchors {
             .style(cb_box)
             .map_or(Direction::Ltr, |style| style.direction);
         let positioned_scope = tree_scope(ctx.doc, ctx.boxes, positioned);
-        let find = |name: &Atom| {
+        let find = |name: &str| {
             find_anchor(
                 ctx,
                 map,
@@ -207,7 +211,7 @@ impl Anchors {
                 positioned_scope,
             )
         };
-        let default = rare.default_anchor.as_ref().and_then(&find);
+        let default = rare.default_anchor.as_ref().and_then(|name| find(name));
         let default_frag = default.map(|anchor| anchor.fragment);
         let anchor_for = |f: &AnchorFn| match f.name.as_ref() {
             Some(name) => find(name),
@@ -422,7 +426,7 @@ fn find_anchor(
     cb_box: BoxId,
     cb_fragment: FragmentId,
     cb_padding: PhysicalRect,
-    name: &Atom,
+    name: &str,
     positioned: BoxId,
     positioned_scope: Option<NodeId>,
 ) -> Option<AnchorBox> {
@@ -757,45 +761,4 @@ fn track_range(track: AreaTrack, lo: f32, hi: f32, extent: f32) -> (f32, f32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::box_tree::{BoxKind, BoxTree};
-    use crate::style_extract::BoxStyle;
-
-    #[test]
-    fn preorder_times_answer_descendant_queries() {
-        let mut boxes = BoxTree::new();
-        let root = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
-        let child = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
-        let grandchild = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
-        let sibling = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
-        boxes.append_child(root, child);
-        boxes.append_child(child, grandchild);
-        boxes.append_child(root, sibling);
-        let map = AnchorMap::build(None, &boxes);
-        assert!(map.is_descendant_or_self(&boxes, root, root));
-        assert!(map.is_descendant_or_self(&boxes, root, grandchild));
-        assert!(map.is_descendant_or_self(&boxes, child, grandchild));
-        assert!(!map.is_descendant_or_self(&boxes, grandchild, root));
-        assert!(!map.is_descendant_or_self(&boxes, child, sibling));
-    }
-
-    #[test]
-    fn around_bits_track_insert_contains_and_clear() {
-        let mut bits = DenseBits::default();
-        let first = BoxId::from_index(0).expect("box id 0");
-        let far = BoxId::from_index(200).expect("box id 200");
-        let missing = BoxId::from_index(65).expect("box id 65");
-        assert!(!bits.contains(first.index()));
-        assert!(bits.insert(first.index()));
-        assert!(!bits.insert(first.index()));
-        assert!(bits.insert(far.index()));
-        assert!(bits.contains(first.index()));
-        assert!(bits.contains(far.index()));
-        assert!(!bits.contains(missing.index()));
-        assert!(!bits.contains(u32::MAX - 1));
-        bits.clear();
-        assert!(!bits.contains(first.index()));
-        assert!(!bits.contains(far.index()));
-    }
-}
+mod tests;

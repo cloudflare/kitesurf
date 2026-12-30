@@ -165,7 +165,8 @@ const WILL_CHANGE_STACKING: [&str; 8] = [
     "clip-path",
 ];
 
-fn will_change_any(value: Option<&ExtValue>, names: &[&str]) -> bool {
+/// Whether a `will-change` value lists one of `names`.
+pub fn will_change_any(value: Option<&ExtValue>, names: &[&str]) -> bool {
     let is_listed = |item: &ExtValue| {
         let name: &str = match item {
             ExtValue::Ident(name) => name,

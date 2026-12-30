@@ -40,6 +40,8 @@ pub(crate) struct AsciiTable {
     slow: [u64; 2],
     kern: Option<Box<[i16]>>,
     kern_ready: bool,
+    /// Whether any ASCII letter kerns against a space, learned when the table is studied.
+    kerns_across_space: bool,
 }
 
 impl AsciiTable {
@@ -64,6 +66,7 @@ impl AsciiTable {
             slow: [0u64; 2],
             kern: None,
             kern_ready: false,
+            kerns_across_space: false,
         };
         let mut ops = MAX_STUDY_OPS;
         study_ascii(bytes, face_index, varied, &mut table, &mut ops)?;
@@ -255,6 +258,17 @@ impl AsciiTable {
             }
         }
         self.kern_ready = true;
+        self.kerns_across_space = self.kern.as_deref().is_some_and(|kern| {
+            let delta = |value: i16| value != 0 && value != PAIR_SLOW;
+            (b'A'..=b'Z').chain(b'a'..=b'z').any(|letter| {
+                delta(kern[pair_index(letter, b' ')]) || delta(kern[pair_index(b' ', letter)])
+            })
+        });
+    }
+
+    #[inline]
+    pub(crate) fn kerns_across_space(&self) -> bool {
+        self.kerns_across_space
     }
 
     #[cfg(test)]
@@ -757,15 +771,4 @@ fn is_ascii_script(tag: Tag) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{MAX_STUDY_OPS, take_study_op};
-
-    #[test]
-    fn study_op_budget_fails_closed() {
-        let mut ops = 1usize;
-        assert_eq!(take_study_op(&mut ops), Some(()));
-        assert_eq!(take_study_op(&mut ops), None);
-        assert_eq!(take_study_op(&mut ops), None);
-        const { assert!(MAX_STUDY_OPS > 1) };
-    }
-}
+mod tests;

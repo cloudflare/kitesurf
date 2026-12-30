@@ -214,6 +214,8 @@ import {
   layoutResolveStats,
   readGeometry,
   readViewportRects,
+  rectFromNumbers,
+  rectsFromNumbers,
   rectWithScrollOffset,
   renderSceneRawPooled,
   scrollBy,
@@ -2543,30 +2545,17 @@ function readPartialDamageSummary(paint: DomHandle): PartialDamageRead {
   }
 }
 
-// wasm-bindgen exposes this `JsValue` as `any`; validate the Rust `Rect` fields at the boundary.
-function isWasmBoundingRect(
-  value: unknown,
-): value is Record<string, unknown> & { x: number; y: number; width: number; height: number } {
-  return (
-    isObjectRecord(value) &&
-    typeof value.x === "number" &&
-    typeof value.y === "number" &&
-    typeof value.width === "number" &&
-    typeof value.height === "number"
-  );
-}
-
 // DOM.getContentQuads wants one rect per line box, so an inline element that wraps yields a rect
 // per line instead of one bounding rect.
 function contentRectsFor(
-  paint: { getContentRects?: (id: number) => unknown },
+  paint: { getContentRects?: (id: number) => Float64Array | undefined },
   id: number,
 ): Array<{ x: number; y: number; width: number; height: number }> | null {
   if (typeof paint.getContentRects !== "function") return null;
   try {
-    const rects = paint.getContentRects(id);
-    if (!Array.isArray(rects)) return null;
-    const viewportRects = rects.filter(isWasmBoundingRect).map(toViewportRect);
+    const rects = rectsFromNumbers(paint.getContentRects(id));
+    if (!rects) return null;
+    const viewportRects = rects.map(toViewportRect);
     return viewportRects.length > 0 ? viewportRects : null;
   } catch {
     return null;
@@ -4493,7 +4482,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           const paint = geometryDom();
           if (!paint) return null;
           try {
-            return rectWithScrollOffset(paint.getBoundingClientRect(authId));
+            return rectWithScrollOffset(rectFromNumbers(paint.getBoundingClientRect(authId)));
           } catch {
             invalidatePaintDom();
             return null;
@@ -7792,8 +7781,8 @@ function queryDomPaintGeometry(
       const paint = ensurePaintDom();
       if (!paint) return { rect: null } satisfies QueryDomResult<"getRect">;
       try {
-        const range: unknown = paint.getBoundingClientRect(id);
-        if (!isWasmBoundingRect(range)) {
+        const range = rectFromNumbers(paint.getBoundingClientRect(id));
+        if (!range) {
           return { rect: null } satisfies QueryDomResult<"getRect">;
         }
         return {
@@ -8383,9 +8372,7 @@ interface PendingImageDom {
   loadDeferredLazyImages?: () => number;
   pendingImagesCount?: () => number;
   pendingImageNodes?: (url: string) => ArrayLike<number>;
-  getBoundingClientRect?: (
-    id: number,
-  ) => { x?: number; y?: number; width?: number; height?: number } | null;
+  getBoundingClientRect?: (id: number) => Float64Array | undefined;
 }
 
 interface PendingImageScope {
@@ -8547,7 +8534,9 @@ function imageUrlCaptureRelevance(
     // only when ids is empty (CSS background-image, whose nodes are not listed here).
     if (ids.length > 0) known = true;
     for (const id of ids) {
-      const range = dom.getBoundingClientRect ? dom.getBoundingClientRect(id) : null;
+      const range = dom.getBoundingClientRect
+        ? rectFromNumbers(dom.getBoundingClientRect(id))
+        : null;
       if (!range) continue;
       const rectX = Number(range.x) || 0;
       const rectY = Number(range.y) || 0;
@@ -8809,7 +8798,7 @@ function clippedByAncestor(elementId: number | undefined, r: ViewportRect): bool
 
 function clipsRect(paint: DomHandle, id: number, r: ViewportRect): boolean {
   const info: unknown = paint.nodeScrollInfo(id);
-  const box = rectWithScrollOffset(paint.getBoundingClientRect(id));
+  const box = rectWithScrollOffset(rectFromNumbers(paint.getBoundingClientRect(id)));
   if (typeof info !== "object" || info === null || !box) return false;
   const num = (key: string): number => Number(Reflect.get(info, key)) || 0;
   const left = box.x + num("clientLeft");

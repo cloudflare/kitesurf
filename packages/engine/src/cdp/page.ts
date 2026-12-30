@@ -112,9 +112,9 @@ import {
   LinkPrefetchCollector,
   LinkTagScanner,
   createEarlyStylesheetPrefetch,
-  cspMayRestrictStyles,
   scanLinkPrefetches,
   startStylesheetPrefetch,
+  withPrefetchedModules,
   type EarlyStylesheetPrefetch,
   type PrefetchedStylesheets,
 } from "../eval/prefetch-stylesheets.ts";
@@ -2258,35 +2258,58 @@ async function navigatePage(
     let networkBody: { body: string; length: number } | null = null;
     if (docKind === "html") {
       const headerCsp = target.docCsp ? [target.docCsp] : [];
-      if (!cspMayRestrictStyles(headerCsp)) {
-        earlyHoldKey = `early-stylesheet-${target.loaderId}`;
-        getTracker(ctx.connectionId)?.beginHold(earlyHoldKey);
-        earlyStylesheetPrefetch = createEarlyStylesheetPrefetch({
-          pageUrl: finalUrl,
-          pageOrigin: pageScriptOriginOf(finalUrl),
-          connectionId: ctx.connectionId,
-          mainFrameId: target.frameId,
-          mainLoaderId: target.loaderId,
-          extraHeaders: effectiveExtraHeaders(target),
-          cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
-          referrerPolicy: target.docReferrerPolicy ?? undefined,
-          cspHeaders: headerCsp,
-          sandboxOutbound: ctx.browser.sandboxOutbound,
-          networkHoldKey: earlyHoldKey,
-        });
-      }
+      earlyHoldKey = `early-stylesheet-${target.loaderId}`;
+      getTracker(ctx.connectionId)?.beginHold(earlyHoldKey);
+      earlyStylesheetPrefetch = createEarlyStylesheetPrefetch({
+        pageUrl: finalUrl,
+        pageOrigin: pageScriptOriginOf(finalUrl),
+        connectionId: ctx.connectionId,
+        mainFrameId: target.frameId,
+        mainLoaderId: target.loaderId,
+        extraHeaders: effectiveExtraHeaders(target),
+        cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+        referrerPolicy: target.docReferrerPolicy ?? undefined,
+        cspHeaders: headerCsp,
+        sandboxOutbound: ctx.browser.sandboxOutbound,
+        networkHoldKey: earlyHoldKey,
+      });
       let earlyLinkScanner: LinkTagScanner | null = null;
       let earlyTextDecoder: TextDecoder | null = null;
       const earlyScanner = (): LinkTagScanner => {
         if (earlyLinkScanner) return earlyLinkScanner;
-        const collector = new LinkPrefetchCollector(finalUrl, (link) => {
-          earlyStylesheetPrefetch?.addLinks([link]);
-        });
+        const collector = new LinkPrefetchCollector(
+          finalUrl,
+          (link) => {
+            earlyStylesheetPrefetch?.addLinks([link]);
+          },
+          (resource) => {
+            const prefetch = earlyStylesheetPrefetch;
+            if (!prefetch) return;
+            if (resource.kind === "preload-style") {
+              prefetch.addResource("Stylesheet", resource.url, resource.corsMode);
+            } else if (resource.kind === "preload-font") {
+              prefetch.addResource("Font", resource.url, resource.corsMode);
+            } else if (resource.kind === "modulepreload") {
+              prefetch.addResource("Module", resource.url, "cors");
+            } else if (resource.kind === "script") {
+              prefetch.addScript(resource.script);
+            } else {
+              prefetch.addScript({
+                url: resource.url,
+                kind: "classic",
+                async: false,
+                defer: false,
+                crossOrigin: resource.corsMode === "cors" ? "" : null,
+                integrity: null,
+                nonce: null,
+              });
+            }
+          },
+        );
         const scanner: LinkTagScanner = new LinkTagScanner(
-          (attrs) => collector.visit(attrs),
-          () => {
-            scanner.stop();
-            return false;
+          (attrs, tag) => collector.visit(attrs, tag),
+          (policy) => {
+            earlyStylesheetPrefetch?.addMetaCsp(policy);
           },
           (href) => collector.setBase(documentBaseUrl(finalUrl, href)),
         );
@@ -2737,17 +2760,27 @@ async function pushNavigateToPageScriptInner(
   let stylesheetPrefetch: PrefetchedStylesheets | null = null;
   let prefetchedResourceTimings: NonNullable<NavigateOptions["resourceTimings"]> = [];
   scriptPrep: try {
-    const linkPrefetches = scanLinkPrefetches(html, scriptBaseUrl);
+    const linkPrefetches = scanLinkPrefetches(html, scriptBaseUrl, url);
     const stylesheetCspHeaders = [
       ...(target.docCsp ? [target.docCsp] : []),
       ...(docScan.metaCsp ?? []),
     ];
-    if (earlyStylesheetPrefetch) {
-      stylesheetPrefetch = earlyStylesheetPrefetch.finalize(
-        linkPrefetches.stylesheets,
-        stylesheetCspHeaders,
-      )
-        ? earlyStylesheetPrefetch
+    const early = earlyStylesheetPrefetch;
+    if (early) {
+      const modules = [
+        ...linkPrefetches.modulePreloads,
+        ...preloadSeeds.map((s) => ({ url: s.url, corsMode: "cors" as const })),
+        ...linkPrefetches.scripts
+          .filter((s) => s.kind === "module")
+          .map((s) => ({ url: s.url, corsMode: "cors" as const, nonce: s.nonce })),
+      ];
+      stylesheetPrefetch = early.finalize(linkPrefetches.stylesheets, stylesheetCspHeaders, {
+        modules,
+        fonts: linkPrefetches.preloadFonts,
+        scripts: linkPrefetches.scripts.filter((s) => s.kind === "classic"),
+        metaCsp: docScan.metaCsp ?? [],
+      })
+        ? early
         : null;
     } else {
       stylesheetPrefetch = startStylesheetPrefetch({
@@ -2839,6 +2872,16 @@ async function pushNavigateToPageScriptInner(
     const SPECULATIVE_EARLY_CONCURRENCY = 16;
     const SPECULATIVE_EARLY_DEADLINE_MS = 1_000;
     const MAX_SPECULATIVE_BAKE_CHARS = 4 * 1024 * 1024;
+    const takeEarlyScript = (
+      d: ParentScriptDescriptor,
+    ): Promise<ParentScriptDescriptor | null> | null =>
+      earlyStylesheetPrefetch?.takeScript(d, scriptBaseUrl) ?? null;
+    const moduleOutbound = earlyStylesheetPrefetch
+      ? withPrefetchedModules(
+          ctx.browser.sandboxOutbound,
+          (u) => earlyStylesheetPrefetch?.takeModule(u) ?? null,
+        )
+      : ctx.browser.sandboxOutbound;
     const prefetchSpeculativeBatch = (
       urls: readonly string[],
       gate: typeof scriptGate,
@@ -2876,6 +2919,7 @@ async function pushNavigateToPageScriptInner(
                     signal,
                     gate,
                     onFetched: analyzeFetched,
+                    takePrefetched: takeEarlyScript,
                   }).then((fetched) => fetched[0] ?? d),
                 SPECULATIVE_EARLY_DEADLINE_MS,
                 concurrency,
@@ -2898,6 +2942,7 @@ async function pushNavigateToPageScriptInner(
         gate: scriptGate,
         initiator: "parser",
         onFetched: analyzeFetched,
+        takePrefetched: takeEarlyScript,
       }),
     );
     const earlySpeculativePrefetch = Promise.all([
@@ -3005,7 +3050,7 @@ async function pushNavigateToPageScriptInner(
             preloadSeeds,
             documentHtml: html,
           },
-          sandboxOutbound: ctx.browser.sandboxOutbound,
+          sandboxOutbound: moduleOutbound,
         }),
       );
       const [classicsReady, walked] = await Promise.all([classicsReadyPromise, earlyWalk]);
@@ -3035,7 +3080,7 @@ async function pushNavigateToPageScriptInner(
             preloadSeeds,
             documentHtml: html,
           },
-          sandboxOutbound: ctx.browser.sandboxOutbound,
+          sandboxOutbound: moduleOutbound,
         }),
       );
     }
@@ -3222,6 +3267,7 @@ async function pushNavigateToPageScriptInner(
   // navigate; either way, load no isolate for this one.
   if (ctx.browser.wsClosing || target.navigateGeneration !== generation) {
     stylesheetPrefetch?.cancel();
+    earlyStylesheetPrefetch?.cancel();
     return { console: consoleAcc };
   }
   const raInitTimings: PageScriptInitTimings = {};

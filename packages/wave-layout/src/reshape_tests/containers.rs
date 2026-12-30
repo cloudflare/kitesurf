@@ -292,7 +292,8 @@ fn describe_item(tree: &FragmentTree, item: &LineItem, origin: PhysicalRect) -> 
             ..
         } => {
             let glyphs = *glyph_start as usize..(*glyph_start + *glyph_len) as usize;
-            let letters = tree.glyphs()[glyphs].iter();
+            let all_glyphs = tree.glyphs();
+            let letters = all_glyphs[glyphs].iter();
             let text: String = letters
                 .filter_map(|glyph| char::from_u32(glyph.glyph_id))
                 .collect();

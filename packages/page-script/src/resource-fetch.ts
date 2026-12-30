@@ -23,7 +23,7 @@ import {
 import { NativePromise, nativeClearTimeout, nativeSetTimeout } from "./native-scheduling.ts";
 import { runPageTaskWhenUnpaused } from "./page-tasks.ts";
 import { getInternalState } from "./internal-state.js";
-import { cascadeSeq, invalidatePaintDom } from "./paint.ts";
+import { cascadeSeq, invalidatePaintDom, rectFromNumbers } from "./paint.ts";
 import { noteSyncOp } from "./lag-monitor.ts";
 import { keepSheetText, sheetText } from "./sheet-texts.ts";
 import {
@@ -572,9 +572,7 @@ fetchSlots.setBoostProbe((url: string) => {
   if (cached !== undefined) return cached;
   const dom = state.dom as {
     pendingImageNodes?: (url: string) => ArrayLike<number>;
-    getBoundingClientRect?: (
-      id: number,
-    ) => { x?: number; y?: number; width?: number; height?: number } | null;
+    getBoundingClientRect?: (id: number) => Float64Array | undefined;
   } | null;
   if (!dom?.pendingImageNodes || !dom.getBoundingClientRect) return null;
   let verdict: number | null = null;
@@ -584,7 +582,7 @@ fetchSlots.setBoostProbe((url: string) => {
     const viewportWidth = state.paintViewportW;
     const viewportHeight = state.paintViewportH;
     for (const id of Array.from(dom.pendingImageNodes(url))) {
-      const range = dom.getBoundingClientRect(id);
+      const range = rectFromNumbers(dom.getBoundingClientRect(id));
       if (!range) continue;
       const rangeX = Number(range.x) || 0;
       const rangeY = Number(range.y) || 0;

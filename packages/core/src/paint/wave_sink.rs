@@ -25,7 +25,7 @@ use wave_layout::box_tree::PseudoSource;
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::style_extract::{extract_box_style, FontFamilyEntry};
 use wave_layout::BoxId;
-use wave_paint::borders_shadows::{build_contour_path, build_contour_path_elliptical, CornerShape};
+use wave_paint::borders_shadows::{build_contour_path_elliptical, CornerRadius, CornerShape};
 use wave_paint::effects_replaced::{self, MaskCompositeKind, MaskModeKind, MaskPaintSink, MaskSpec};
 use wave_paint::{
     BlendModeKind, BoxShadowParams, CanvasResource, ClipShape, FilterOp, GlyphRunStyle,
@@ -67,33 +67,74 @@ const SYNTHETIC_OBLIQUE_SKEW: f64 = 0.249_328_052_466_949_5;
 
 enum ResolvedClip {
     Rect(Rect),
+    Rounded(RoundedShape),
     Path(BezPath, Fill),
+}
+
+/// A rounded rect whose contour is built only when the scene has not recorded an equal one.
+struct RoundedShape {
+    rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    name: u64,
+}
+
+impl RoundedShape {
+    fn new(rect: PhysicalRect, radii: [CornerRadius; 4]) -> Self {
+        let mut name = 0x9e37_79b9_7f4a_7c15u64;
+        for value in [rect.x, rect.y, rect.width, rect.height] {
+            name = mix64(name ^ u64::from(value.to_bits()), 0);
+        }
+        for corner in radii {
+            name = mix64(name ^ u64::from(corner.rx.to_bits()), corner.ry.to_bits());
+        }
+        Self { rect, radii, name }
+    }
+
+    fn path(&self, scene: &mut RecordingScene, fold: bool) -> BezPath {
+        if scene.name_next_path(self.name, fold) {
+            BezPath::new()
+        } else {
+            build_contour_path_elliptical(self.rect, self.radii, CornerShape::Round)
+        }
+    }
 }
 
 impl ResolvedClip {
     fn from_clip(clip: ClipShape) -> Self {
         match clip {
             ClipShape::Rect(rect) => Self::Rect(to_kurbo_rect(rect)),
-            ClipShape::RoundedRect { rect, radii } => Self::Path(
-                build_contour_path(rect, radii, CornerShape::Round),
-                Fill::NonZero,
-            ),
-            ClipShape::RoundedRectElliptical { rect, radii } => Self::Path(
-                build_contour_path_elliptical(rect, radii, CornerShape::Round),
-                Fill::NonZero,
-            ),
+            ClipShape::RoundedRect { rect, radii } => {
+                Self::Rounded(RoundedShape::new(rect, radii.map(CornerRadius::circular)))
+            }
+            ClipShape::RoundedRectElliptical { rect, radii } => {
+                Self::Rounded(RoundedShape::new(rect, radii))
+            }
             ClipShape::Path(path) => Self::Path(path, Fill::NonZero),
             ClipShape::EvenOddPath(path) => Self::Path(path, Fill::EvenOdd),
         }
     }
 
     fn unbounded() -> Self {
-        Self::Rect(Rect::new(
-            -LAYER_CLIP_BOUND,
-            -LAYER_CLIP_BOUND,
-            LAYER_CLIP_BOUND,
-            LAYER_CLIP_BOUND,
-        ))
+        Self::Rect(unbounded_rect())
+    }
+}
+
+fn unbounded_rect() -> Rect {
+    Rect::new(
+        -LAYER_CLIP_BOUND,
+        -LAYER_CLIP_BOUND,
+        LAYER_CLIP_BOUND,
+        LAYER_CLIP_BOUND,
+    )
+}
+
+fn intersect_bounds(a: Rect, b: Rect) -> Rect {
+    let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
+    let (x1, y1) = (a.x1.min(b.x1), a.y1.min(b.y1));
+    if x0 <= x1 && y0 <= y1 {
+        Rect::new(x0, y0, x1, y1)
+    } else {
+        Rect::new(0.0, 0.0, 0.0, 0.0)
     }
 }
 
@@ -169,13 +210,12 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
 
     fn synthetic_oblique(
         &self,
-        cv: &::style::properties::ComputedValues,
+        families: &[FontFamilyEntry],
         weight: f32,
         style: FontStyle,
         stretch: f32,
     ) -> bool {
-        let box_style = extract_box_style(cv);
-        let families = font_family_refs(&box_style.font_families);
+        let families = font_family_refs(families);
         self.doc
             .text
             .fonts
@@ -366,9 +406,10 @@ pub(crate) struct WaveRecordingSink<'a> {
     transforms: smallvec::SmallVec<[Affine; 8]>,
     pending_layer_filter: Option<Arc<anyrender::Filter>>,
     part_stack: Vec<ActivePart>,
-    mask_ancestors: FxHashMap<NodeId, Option<NodeId>>,
-    /// Resolved masks per masked ancestor, valid while this sink records one frame.
-    mask_specs: FxHashMap<NodeId, Option<Rc<MaskSpec>>>,
+    /// Nearest masked ancestor's mask per node, valid while this sink records one frame.
+    part_masks: FxHashMap<NodeId, Option<Rc<MaskSpec>>>,
+    /// The last node asked for its mask and its answer, so its parts skip the map.
+    last_part_mask: Option<(NodeId, Option<Rc<MaskSpec>>)>,
     mask_layer_depth: u32,
     pseudo_depth: u32,
     shaper: Shaper,
@@ -384,6 +425,8 @@ pub(crate) struct WaveRecordingSink<'a> {
     /// The part of the scene that shows. Large SVGs are often only partly in it.
     /// It is `None` if that is not known.
     frame: Option<Rect>,
+    /// Device-space bounds of the open clip layers, intersected down the chain.
+    clip_bounds: Vec<Rect>,
     is_page_part: bool,
     /// How deep in the scene each open layer with a filter is. These can move what is drawn into
     /// the frame.
@@ -416,8 +459,8 @@ impl<'a> WaveRecordingSink<'a> {
             transforms: smallvec::SmallVec::from_slice(&[Affine::IDENTITY]),
             pending_layer_filter: None,
             part_stack: Vec::new(),
-            mask_ancestors: FxHashMap::default(),
-            mask_specs: FxHashMap::default(),
+            part_masks: FxHashMap::default(),
+            last_part_mask: None,
             mask_layer_depth: 0,
             pseudo_depth: 0,
             shaper: Shaper::new(),
@@ -431,6 +474,7 @@ impl<'a> WaveRecordingSink<'a> {
             pattern_stack: Vec::new(),
             images_by_hash: FxHashMap::default(),
             frame: None,
+            clip_bounds: Vec::new(),
             is_page_part: false,
             filter_depths: Vec::new(),
             font_bounds: FxHashMap::default(),
@@ -482,10 +526,15 @@ impl<'a> WaveRecordingSink<'a> {
         if !self.filter_depths.is_empty() {
             return false;
         }
+        let bounds = transform.transform_rect_bbox(bounds);
+        let clip = self.clip_bounds.last().copied();
+        if clip.is_some_and(|clip| !clip.overlaps(bounds)) {
+            return true;
+        }
         let Some(frame) = self.frame else {
             return false;
         };
-        !frame.overlaps(transform.transform_rect_bbox(bounds))
+        !frame.overlaps(bounds)
     }
 
     fn image_by_hash(&mut self, hash: u64) -> Option<HashedImage<'a>> {
@@ -517,6 +566,7 @@ impl<'a> WaveRecordingSink<'a> {
         let size = RenderSize::new(width, height).ok()?;
         let saved_scene = std::mem::replace(self.scene, RecordingScene::for_replay());
         let saved_transforms = std::mem::take(&mut self.transforms);
+        let saved_clips = std::mem::take(&mut self.clip_bounds);
         let saved_frame = self.frame.take();
         // The picture has whole pixels, so a tile with a fraction is stretched to fill them.
         let scale_x = f64::from(width) / f64::from(tile.width);
@@ -529,6 +579,7 @@ impl<'a> WaveRecordingSink<'a> {
         paint(self);
         let tile_scene = std::mem::replace(self.scene, saved_scene);
         self.transforms = saved_transforms;
+        self.clip_bounds = saved_clips;
         self.frame = saved_frame;
         let mut pixels = rasterize_recording(tile_scene, size).ok()?;
         unpremultiply_rgba(&mut pixels);
@@ -560,14 +611,25 @@ impl<'a> WaveRecordingSink<'a> {
         self.transforms.last().copied().unwrap_or(Affine::IDENTITY)
     }
 
-    fn masked_ancestor(&mut self, node: NodeId) -> Option<NodeId> {
+    fn part_mask_for(&mut self, node: NodeId) -> Option<Rc<MaskSpec>> {
+        match &self.last_part_mask {
+            Some((last_node, last_mask)) if *last_node == node => return last_mask.clone(),
+            _ => {}
+        }
+        let mask = self.lookup_part_mask(node);
+        self.last_part_mask = Some((node, mask.clone()));
+        mask
+    }
+
+    /// The mask of `node` or its nearest masked ancestor. One walk caches every node it passes.
+    fn lookup_part_mask(&mut self, node: NodeId) -> Option<Rc<MaskSpec>> {
         let doc = self.doc;
         let mut current = Some(node);
         let mut visited: smallvec::SmallVec<[NodeId; 8]> = smallvec::SmallVec::new();
         let mut found = None;
         while let Some(id) = current {
-            if let Some(&cached) = self.mask_ancestors.get(&id) {
-                found = cached;
+            if let Some(cached) = self.part_masks.get(&id) {
+                found = cached.clone();
                 break;
             }
             visited.push(id);
@@ -576,25 +638,15 @@ impl<'a> WaveRecordingSink<'a> {
                 .with_computed_style(id, effects_replaced::has_mask_image)
                 .unwrap_or(false);
             if has_mask {
-                found = Some(id);
+                found = self.compute_part_mask(id).map(Rc::new);
                 break;
             }
             current = doc.links(id).and_then(|links| links.parent);
         }
         for id in visited {
-            self.mask_ancestors.insert(id, found);
+            self.part_masks.insert(id, found.clone());
         }
         found
-    }
-
-    fn part_mask_for(&mut self, node: NodeId) -> Option<Rc<MaskSpec>> {
-        let masked = self.masked_ancestor(node)?;
-        if let Some(cached) = self.mask_specs.get(&masked) {
-            return cached.clone();
-        }
-        let spec = self.compute_part_mask(masked).map(Rc::new);
-        self.mask_specs.insert(masked, spec.clone());
-        spec
     }
 
     /// The mask of one masked ancestor, the same for every descendant part that asks for it.
@@ -732,15 +784,42 @@ impl<'a> WaveRecordingSink<'a> {
     }
 
     fn push_clip_shape(&mut self, clip: ClipShape) {
+        self.push_clip_bounds(&clip);
         let transform = self.current_transform();
         match ResolvedClip::from_clip(clip) {
             ResolvedClip::Rect(rect) => {
                 self.scene.push_clip_layer(Fill::NonZero, transform, &rect);
             }
+            ResolvedClip::Rounded(shape) => {
+                let path = shape.path(self.scene, true);
+                self.scene.push_clip_layer(Fill::NonZero, transform, &path);
+            }
             ResolvedClip::Path(path, fill) => {
                 self.scene.push_clip_layer(fill, transform, &path);
             }
         }
+    }
+
+    fn push_clip_bounds(&mut self, clip: &ClipShape) {
+        let rect = match clip {
+            ClipShape::Rect(rect)
+            | ClipShape::RoundedRect { rect, .. }
+            | ClipShape::RoundedRectElliptical { rect, .. } => to_kurbo_rect(*rect),
+            ClipShape::Path(path) | ClipShape::EvenOddPath(path) => path.bounding_box(),
+        };
+        let bounds = self
+            .current_transform()
+            .transform_rect_bbox(rect.inflate(1.0, 1.0));
+        let finite = bounds.x0.is_finite()
+            && bounds.y0.is_finite()
+            && bounds.x1.is_finite()
+            && bounds.y1.is_finite();
+        let bounds = if finite { bounds } else { unbounded_rect() };
+        let bounds = self
+            .clip_bounds
+            .last()
+            .map_or(bounds, |parent| intersect_bounds(*parent, bounds));
+        self.clip_bounds.push(bounds);
     }
 
     fn push_scene_layer(
@@ -763,6 +842,18 @@ impl<'a> WaveRecordingSink<'a> {
                     alpha,
                     transform,
                     &rect,
+                    filter,
+                    backdrop,
+                );
+            }
+            ResolvedClip::Rounded(shape) => {
+                let path = shape.path(self.scene, false);
+                self.scene.push_layer(
+                    Fill::NonZero,
+                    blend,
+                    alpha,
+                    transform,
+                    &path,
                     filter,
                     backdrop,
                 );
@@ -1528,7 +1619,7 @@ impl<'a> WaveRecordingSink<'a> {
             return;
         };
         let transform = self.current_transform();
-        if self.frame.is_some() && self.filter_depths.is_empty() {
+        if (self.frame.is_some() || !self.clip_bounds.is_empty()) && self.filter_depths.is_empty() {
             if let Some(bounds) = self.glyph_run_ink_bounds(&run, font_id, style) {
                 if self.is_outside(bounds, transform) {
                     return;
@@ -1610,6 +1701,7 @@ impl PaintSink for WaveRecordingSink<'_> {
     }
 
     fn pop_clip(&mut self) {
+        self.clip_bounds.pop();
         self.scene.pop_layer();
     }
 
@@ -1619,6 +1711,11 @@ impl PaintSink for WaveRecordingSink<'_> {
             ResolvedClip::Rect(rect) => {
                 self.scene
                     .push_mask_layer(Fill::NonZero, MaskMode::Alpha, transform, &rect);
+            }
+            ResolvedClip::Rounded(shape) => {
+                let path = shape.path(self.scene, false);
+                self.scene
+                    .push_mask_layer(Fill::NonZero, MaskMode::Alpha, transform, &path);
             }
             ResolvedClip::Path(path, fill) => {
                 self.scene
@@ -1685,6 +1782,9 @@ impl PaintSink for WaveRecordingSink<'_> {
     fn fill_rect(&mut self, rect: PhysicalRect, color: Rgba8) {
         let transform = self.current_transform();
         let shape = to_kurbo_rect(rect);
+        if self.is_outside(shape, transform) {
+            return;
+        }
         let rgba = peniko::color::Rgba8 {
             r: color.0[0],
             g: color.0[1],
@@ -1699,8 +1799,12 @@ impl PaintSink for WaveRecordingSink<'_> {
             self.fill_rect(rect, color);
             return;
         }
-        let path = build_contour_path(rect, radii, CornerShape::Round);
         let transform = self.current_transform();
+        if self.is_outside(to_kurbo_rect(rect), transform) {
+            return;
+        }
+        let shape = RoundedShape::new(rect, radii.map(CornerRadius::circular));
+        let path = shape.path(self.scene, true);
         self.scene.fill(
             Fill::NonZero,
             transform,
@@ -1727,6 +1831,11 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn fill_path(&mut self, path: &BezPath, color: Rgba8) {
         let transform = self.current_transform();
+        if (self.frame.is_some() || !self.clip_bounds.is_empty())
+            && self.is_outside(path.control_box(), transform)
+        {
+            return;
+        }
         self.scene.fill(
             Fill::NonZero,
             transform,
@@ -1753,6 +1862,12 @@ impl PaintSink for WaveRecordingSink<'_> {
     fn draw_box_shadow(&mut self, shadow: BoxShadowParams) {
         let transform = self.current_transform();
         let rect = to_kurbo_rect(shadow.rect);
+        // The blur is gone at 2.5 times its radius. An inset shadow stays in the box.
+        let offset = shadow.offset_x.abs().max(shadow.offset_y.abs());
+        let reach = offset + shadow.spread_radius.max(0.0) + 2.5 * shadow.blur_radius.max(0.0);
+        if self.is_outside(rect.inflate(f64::from(reach), f64::from(reach)), transform) {
+            return;
+        }
         let pairs = shadow.radii_xy.unwrap_or_else(|| {
             let mut pairs = [0.0_f32; 8];
             for (index, radius) in shadow.radii.iter().enumerate() {
@@ -2187,6 +2302,11 @@ impl MaskPaintSink for WaveRecordingSink<'_> {
                 self.scene
                     .push_mask_layer(Fill::NonZero, mask_mode, transform, &rect);
             }
+            ResolvedClip::Rounded(shape) => {
+                let path = shape.path(self.scene, false);
+                self.scene
+                    .push_mask_layer(Fill::NonZero, mask_mode, transform, &path);
+            }
             ResolvedClip::Path(path, fill) => {
                 self.scene
                     .push_mask_layer(fill, mask_mode, transform, &path);
@@ -2208,6 +2328,11 @@ impl MaskPaintSink for WaveRecordingSink<'_> {
             ResolvedClip::Rect(rect) => {
                 self.scene
                     .push_layer(Fill::NonZero, blend, 1.0, transform, &rect, None, None);
+            }
+            ResolvedClip::Rounded(shape) => {
+                let path = shape.path(self.scene, false);
+                self.scene
+                    .push_layer(Fill::NonZero, blend, 1.0, transform, &path, None, None);
             }
             ResolvedClip::Path(path, fill) => {
                 self.scene
@@ -3003,5 +3128,31 @@ mod tests {
             stats.count_by_tag[crate::paint::scene_record::TAG_LAYER_FILTER as usize],
             0
         );
+    }
+
+    #[test]
+    fn masked_ancestors_still_mask_descendant_parts() {
+        let css = "body{margin:0}#m{width:40px;height:20px;%MASK}\
+            #c{width:20px;height:10px;background:rgb(255,0,0)}";
+        let tag = crate::paint::scene_record::TAG_PUSH_MASK_LAYER as usize;
+        for (mask, expect_mask) in [
+            ("mask-image:linear-gradient(90deg,#000,transparent)", true),
+            ("", false),
+        ] {
+            let html = format!(
+                "<!doctype html><html><head><style>{}</style></head>\
+                 <body><div id=\"m\"><div id=\"c\"></div></div></body></html>",
+                css.replace("%MASK", mask)
+            );
+            let mut doc = WaveDoc::from_document(Document::from_html(&html), test_fonts());
+            doc.set_viewport(VIEWPORT.width, VIEWPORT.height);
+            doc.resolve_layout(0.0);
+            let mut scene = RecordingScene::for_replay();
+            scene.set_viewport(200, 120, 0, 0);
+            doc.paint_into_recording_scene(&mut scene, VIEWPORT, false);
+            let mut stats = StatsVisitor::default();
+            decode(&scene.finish_framed(), &mut stats).expect("decode");
+            assert_eq!(stats.count_by_tag[tag] != 0, expect_mask, "{mask}");
+        }
     }
 }

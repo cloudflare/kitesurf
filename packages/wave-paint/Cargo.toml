@@ -5,6 +5,8 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+markup5ever = "0.40"
+sand = { path = "../sand" }
 wave-dom = { path = "../wave-dom" }
 wave-layout = { path = "../wave-layout" }
 wave-text = { path = "../wave-text" }

@@ -39,12 +39,6 @@ const BORDER_COLORS: [PropertyId; 4] = [
     BorderBottomColor,
     BorderLeftColor,
 ];
-const BODY_MARGINS: [(&str, &[PropertyId]); 4] = [
-    ("marginwidth", &MARGIN_X),
-    ("marginheight", &MARGIN_Y),
-    ("leftmargin", &MARGIN_X),
-    ("topmargin", &MARGIN_Y),
-];
 
 pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "align",
@@ -255,9 +249,12 @@ const SVG_GEOMETRY_ATTRS: &[(&str, &[&str])] = &[
 ];
 
 // Tags that accept the `align` presentational attribute.
+const TABLE_CELL_PARTS: &[&str] = &[
+    "tr", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup",
+];
 const ALIGN_TAGS: &[&str] = &[
     "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "td", "th", "thead", "tbody",
-    "tfoot", "col", "colgroup", "caption", "hr", "img", "center",
+    "tfoot", "col", "colgroup", "caption", "hr", "img", "input", "center",
 ];
 const DIMENSION_TAGS: &[&str] = &[
     "table", "td", "th", "img", "iframe", "video", "hr", "col", "colgroup", "embed", "object",
@@ -279,24 +276,6 @@ const VALIGN_TAGS: &[&str] = &[
 const REPLACED_TAGS: &[&str] = &["img", "iframe", "embed", "object"];
 const BORDER_TAGS: &[&str] = &["img", "object"];
 const RULES_KEYWORDS: &[&str] = &["none", "groups", "rows", "cols", "all"];
-const ALIGN_OPTIONS: &[&str] = &[
-    "left",
-    "right",
-    "center",
-    "middle",
-    "top",
-    "bottom",
-    "absmiddle",
-    "justify",
-];
-const ALIGN_TEXT: &[(&str, &str)] = &[
-    ("left", "-webkit-left"),
-    ("right", "-webkit-right"),
-    ("center", "-webkit-center"),
-    ("middle", "-webkit-center"),
-    ("absmiddle", "-webkit-center"),
-    ("justify", "justify"),
-];
 const REPLACED_FLOAT: &[&str] = &["left", "right"];
 const REPLACED_VALIGN: &[(&str, &str)] = &[
     ("top", "top"),
@@ -623,19 +602,26 @@ fn validate_dimension_nonzero(raw: &str) -> Option<String> {
 fn validate_dimension(raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
     let bytes = value.as_bytes();
-    let digit = bytes.first().is_some_and(u8::is_ascii_digit);
-    if !digit || bytes.iter().any(|b| matches!(b, b';' | b'{' | b'}' | b':')) {
+    if !bytes.first().is_some_and(u8::is_ascii_digit)
+        || bytes.iter().any(|b| matches!(b, b';' | b'{' | b'}' | b':'))
+    {
         return None;
     }
-    let end = value
-        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
-        .unwrap_or(value.len());
-    let number = value.get(..end)?;
-    // Digit-and-dot text starting with a digit is a valid f32 iff it holds one dot.
-    if number.bytes().filter(|byte| *byte == b'.').count() > 1 {
-        return None;
+    let mut index = 0;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
     }
-    let unit = if value.get(end..) == Some("%") {
+    if bytes.get(index) == Some(&b'.') {
+        let mut end = index + 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end > index + 1 {
+            index = end;
+        }
+    }
+    let number = value.get(..index)?;
+    let unit = if bytes.get(index) == Some(&b'%') {
         "%"
     } else {
         "px"
@@ -650,14 +636,14 @@ fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         push_dimension(dom, node, out, "vspace", &MARGIN_Y, validate_dimension);
     }
     if tag == "body" {
-        for &(attr, props) in &BODY_MARGINS {
-            if let Some(value) = dom
-                .attr_value(node, attr)
-                .and_then(parse_html_nonnegative_integer)
-            {
-                push_all(out, props, &px_u32(value));
-            }
+        if !dom.has_attr(node, "marginwidth") {
+            push_body_margin(dom, node, out, "leftmargin", &MARGIN_X);
         }
+        push_body_margin(dom, node, out, "marginwidth", &MARGIN_X);
+        if !dom.has_attr(node, "marginheight") {
+            push_body_margin(dom, node, out, "topmargin", &MARGIN_Y);
+        }
+        push_body_margin(dom, node, out, "marginheight", &MARGIN_Y);
     }
     if is_image_input(dom, node, tag) || BORDER_TAGS.contains(&tag) {
         if let Some(raw) = dom.attr_value(node, "border") {
@@ -666,6 +652,21 @@ fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
             push_all(out, &BORDER_WIDTHS, &value);
             push_all(out, &BORDER_STYLES, "solid");
         }
+    }
+}
+
+fn push_body_margin<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    out: &mut Hints,
+    attr: &str,
+    props: &[PropertyId],
+) {
+    if let Some(value) = dom
+        .attr_value(node, attr)
+        .and_then(parse_html_nonnegative_integer)
+    {
+        push_all(out, props, &px_u32(value));
     }
 }
 
@@ -691,15 +692,26 @@ fn colors<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
 
 fn validate_background_image(raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    (!value.is_empty()).then(|| format!("url(\"{escaped}\")"))
+    if value.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len() + 7);
+    out.push_str("url(\"");
+    for ch in value.chars().filter(|ch| !ch.is_control()) {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push_str("\")");
+    Some(out)
 }
 
 fn validate_color(raw: &str) -> Option<String> {
-    if raw.is_empty() {
+    let value = raw.trim_ascii();
+    if value.is_empty() {
         return None;
     }
-    let value = raw.trim_ascii();
     if crate::ascii::eq_ci(value, "transparent") {
         return None;
     }
@@ -791,11 +803,12 @@ fn hex_digit(byte: u8) -> u8 {
 #[inline(never)]
 fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     if VALIGN_TAGS.contains(&tag) {
-        if let Some(raw) = dom.attr_value(node, "valign") {
-            let value = raw.trim_ascii();
-            if longhand_accepts(VerticalAlign, value, &StyleLimits::default()) {
-                push_vertical_align(out, value);
-            }
+        let keywords = ["top", "middle", "bottom", "baseline"];
+        if let Some(value) = dom
+            .attr_value(node, "valign")
+            .and_then(|raw| ci_pick(raw.trim_ascii(), &keywords))
+        {
+            push_vertical_align(out, value);
         }
     }
     let replaced = is_image_input(dom, node, tag) || REPLACED_TAGS.contains(&tag);
@@ -809,22 +822,34 @@ fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         push_replaced_align(raw, out);
         return;
     }
-    let align = ci_pick(raw.trim_ascii(), ALIGN_OPTIONS);
-    match (tag, align) {
-        ("table", Some(side @ ("left" | "right"))) => push_hint(out, Float, side),
-        ("table", Some("center" | "middle")) | ("hr", Some("center" | "middle")) => {
-            push_all(out, &MARGIN_X, "auto")
-        }
-        ("caption", Some(side @ ("top" | "bottom"))) => push_hint(out, CaptionSide, side),
-        ("hr", Some("left")) => push_margin_x(out, "0", "auto"),
-        ("hr", Some("right")) => push_margin_x(out, "auto", "0"),
-        (_, Some(side)) => {
-            if let Some(value) = ci_lookup(side, ALIGN_TEXT) {
-                push_hint(out, TextAlign, value);
-            }
-        }
-        (_, None) => {}
+    let align = raw.trim_ascii().to_ascii_lowercase();
+    match (tag, align.as_str()) {
+        ("table", side @ ("left" | "right")) => push_hint(out, Float, side),
+        ("table", "center") => push_all(out, &MARGIN_X, "auto"),
+        ("table", _) => {}
+        ("caption", side @ ("top" | "bottom")) => push_hint(out, CaptionSide, side),
+        ("caption", _) => {}
+        ("hr", "left") => push_margin_x(out, "0", "auto"),
+        ("hr", "right") => push_margin_x(out, "auto", "0"),
+        ("hr", "center") => push_all(out, &MARGIN_X, "auto"),
+        ("hr", _) => {}
+        _ => push_text_align(out, tag, &align),
     }
+}
+
+fn push_text_align(out: &mut Hints, tag: &str, align: &str) {
+    let blocks = matches!(tag, "p" | "div") || TABLE_CELL_PARTS.contains(&tag);
+    let value = match (align, blocks) {
+        ("left", true) => "-webkit-left",
+        ("right", true) => "-webkit-right",
+        ("center" | "middle", true) => "-webkit-center",
+        ("left", false) => "left",
+        ("right", false) => "right",
+        ("center" | "middle", false) | ("absmiddle", true) => "center",
+        ("justify", _) => "justify",
+        _ => return,
+    };
+    push_hint(out, TextAlign, value);
 }
 
 fn push_margin_x(out: &mut Hints, left: &str, right: &str) {
@@ -894,23 +919,17 @@ fn table_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
         push_all(out, &BORDER_WIDTHS, &value);
         push_all(out, &BORDER_STYLES, "outset");
     }
-    let framed = dom.attr_value(node, "frame");
-    let framed = framed.is_some_and(|value| push_frame(out, value));
+    if let Some(color) = dom.attr_value(node, "bordercolor").and_then(validate_color) {
+        push_all(out, &BORDER_STYLES, "solid");
+        push_all(out, &BORDER_COLORS, &color);
+    }
+    let framed = dom
+        .attr_value(node, "frame")
+        .is_some_and(|value| push_frame(out, value));
     if is_rules_keyword_attr(dom, node) {
         push_hint(out, BorderCollapse, "collapse");
-        if !framed && width == 0 {
+        if !framed && border.is_none() {
             push_all(out, &BORDER_STYLES, "hidden");
-        }
-    }
-    if let Some(raw) = dom
-        .attr_value(node, "bordercolor")
-        .filter(|raw| !raw.is_empty())
-    {
-        if width > 0 && !framed {
-            push_all(out, &BORDER_STYLES, "solid");
-        }
-        if let Some(color) = validate_color(raw) {
-            push_all(out, &BORDER_COLORS, &color);
         }
     }
     if let Some(value) = dom
@@ -954,19 +973,14 @@ fn cell_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     if dom.has_attr(node, "nowrap") {
         push_white_space(out, "collapse", "nowrap");
     }
-    let Some(raw) = table_cellpadding(dom, node) else {
-        return;
-    };
-    let padding = px_u32(parse_string_to_int_loose(raw));
-    push_all(out, &PADDING_SIDES, &padding);
+    if let Some(padding) = table_cellpadding(dom, node).and_then(validate_dimension) {
+        push_all(out, &PADDING_SIDES, &padding);
+    }
 }
-
-const CELLPADDING_WALK_STEPS: usize = 8;
 
 pub(crate) fn table_cellpadding<D: DomView>(dom: &D, node: NodeId) -> Option<&str> {
     let mut current = dom.parent_in_tree(node);
-    for _ in 0..CELLPADDING_WALK_STEPS {
-        let id = current?;
+    while let Some(id) = current {
         let is_table = dom.namespace(id) == NamespaceId::Html
             && dom
                 .tag_name(id)
@@ -1014,16 +1028,14 @@ fn font_size(raw: &str) -> Option<&'static str> {
 
 #[inline(never)]
 fn rule_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
-    if let Some(raw) = dom.attr_value(node, "color") {
+    let color = dom
+        .attr_value(node, "color")
+        .and_then(validate_color)
+        .or_else(|| dom.has_attr(node, "noshade").then(|| "gray".to_owned()));
+    if let Some(color) = color {
         push_all(out, &BORDER_STYLES, "solid");
-        if let Some(color) = validate_color(raw) {
-            push_all(out, &BORDER_COLORS, &color);
-            out.push((BackgroundColor, color));
-        }
-    } else if dom.has_attr(node, "noshade") {
-        push_all(out, &BORDER_STYLES, "solid");
-        push_all(out, &BORDER_COLORS, "gray");
-        push_hint(out, BackgroundColor, "gray");
+        push_all(out, &BORDER_COLORS, &color);
+        out.push((BackgroundColor, color));
     }
     if let Some(size) = dom.attr_value(node, "size").map(parse_string_to_int_loose) {
         if size <= 1 {
@@ -1359,469 +1371,4 @@ fn parse_string_to_int_loose(raw: &str) -> u32 {
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dom::TestDom;
-
-    fn hint(dom: &TestDom, node: NodeId, prop: PropertyId) -> Option<String> {
-        collect_presentational_hints(dom, node)
-            .into_iter()
-            .rfind(|(id, _)| *id == prop)
-            .map(|(_, value)| value)
-    }
-
-    fn assert_hint(dom: &TestDom, node: NodeId, prop: PropertyId, expected: &str) {
-        assert_eq!(hint(dom, node, prop).as_deref(), Some(expected));
-    }
-
-    fn check(tag: &str, attrs: &[(&str, &str)], expected: &[(PropertyId, &str)]) {
-        let mut dom = TestDom::new();
-        let node = element(&mut dom, tag, attrs);
-        for &(prop, value) in expected {
-            assert_hint(&dom, node, prop, value);
-        }
-    }
-
-    fn element(dom: &mut TestDom, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
-        let node = dom.create_element(tag);
-        for (name, value) in attrs {
-            dom.set_attr(node, name, value);
-        }
-        node
-    }
-
-    #[test]
-    fn presentational_hint_attr_names() {
-        for &attr in PRESENTATIONAL_HINT_ATTRS {
-            assert!(is_presentational_hint_attr(attr), "{attr}");
-            let upper = attr.to_ascii_uppercase();
-            assert!(is_presentational_hint_attr(&upper), "{upper}");
-        }
-        let plain = [
-            "",
-            "class",
-            "id",
-            "href",
-            "src",
-            "style",
-            "data-x",
-            "aria-label",
-            "role",
-            "name",
-            "value",
-            "title",
-            "alt",
-            "rel",
-            "target",
-            "tabindex",
-        ];
-        for attr in plain {
-            assert!(!is_presentational_hint_attr(attr), "{attr}");
-        }
-        assert!(SVG_PRESENTATION_ATTRS.is_sorted());
-        for attr in SVG_PRESENTATION_ATTRS {
-            assert!(is_presentational_hint_attr(attr), "{attr}");
-        }
-    }
-
-    #[test]
-    fn table_and_cell_hints() {
-        let mut dom = TestDom::new();
-        let attrs = [
-            ("border", "2"),
-            ("cellspacing", "5"),
-            ("cellpadding", "7"),
-            ("bgcolor", "ff0000"),
-        ];
-        let table = element(&mut dom, "table", &attrs);
-        let cell = element(&mut dom, "td", &[("width", "50%")]);
-        dom.append_child(table, cell);
-        assert_hint(&dom, table, BorderTopWidth, "2px");
-        assert_hint(&dom, table, BorderTopStyle, "outset");
-        assert_hint(&dom, table, BorderSpacing, "5px");
-        assert_hint(&dom, table, BackgroundColor, "#ff0000");
-        assert_hint(&dom, cell, Width, "50%");
-        assert_hint(&dom, cell, PaddingLeft, "7px");
-    }
-
-    #[test]
-    fn table_and_cell_parsers() {
-        check("table", &[("border", "+5")], &[(BorderTopWidth, "5px")]);
-        check("table", &[("border", " 5 ")], &[(BorderTopWidth, "5px")]);
-        check(
-            "table",
-            &[("rules", "rows")],
-            &[(BorderCollapse, "collapse"), (BorderTopStyle, "hidden")],
-        );
-        check(
-            "table",
-            &[("border", "0"), ("rules", "rows")],
-            &[(BorderTopStyle, "hidden")],
-        );
-        check(
-            "table",
-            &[("border", "5"), ("rules", "rows")],
-            &[(BorderTopWidth, "5px"), (BorderTopStyle, "outset")],
-        );
-        check(
-            "table",
-            &[("border", "1"), ("bordercolor", "transparent")],
-            &[(BorderTopStyle, "solid")],
-        );
-        check("table", &[("width", "0")], &[]);
-        check("table", &[("cellspacing", "5%")], &[]);
-        check("td", &[("width", "0")], &[]);
-        check("td", &[("height", "0%")], &[]);
-        let mut dom = TestDom::new();
-        let table = element(&mut dom, "table", &[("bordercolor", "red")]);
-        assert_eq!(hint(&dom, table, BorderTopStyle), None);
-        assert_hint(&dom, table, BorderTopColor, "red");
-        for (value, expected) in [
-            ("", "1px"),
-            ("1.5", "1px"),
-            ("+5", "5px"),
-            ("bogus", "0px"),
-            ("5%", "5px"),
-        ] {
-            let parent = element(&mut dom, "table", &[("cellpadding", value)]);
-            let cell = element(&mut dom, "td", &[]);
-            dom.append_child(parent, cell);
-            assert_hint(&dom, cell, PaddingLeft, expected);
-        }
-    }
-
-    #[test]
-    fn image_font_and_dir_hints() {
-        let mut dom = TestDom::new();
-        let img_attrs = [("width", "10"), ("hspace", "4"), ("align", "left")];
-        let img = element(&mut dom, "img", &img_attrs);
-        let font_attrs = [("color", "red"), ("face", "Arial"), ("size", "4")];
-        let font = element(&mut dom, "font", &font_attrs);
-        let dir = element(&mut dom, "div", &[("dir", "rtl")]);
-        assert_hint(&dom, img, Width, "10px");
-        assert_hint(&dom, img, MarginLeft, "4px");
-        assert_hint(&dom, img, Float, "left");
-        assert_hint(&dom, font, Color, "red");
-        assert_hint(&dom, font, FontFamily, "Arial");
-        assert_hint(&dom, font, FontSize, "18px");
-        assert_hint(&dom, dir, Direction, "rtl");
-    }
-
-    #[test]
-    fn body_color_and_svg_hints() {
-        let mut dom = TestDom::new();
-        let body = element(&mut dom, "body", &[("text", "#abc"), ("bgcolor", "white")]);
-        let svg_attrs = [("width", "100"), ("height", "50%"), ("display", "block")];
-        let svg = element(&mut dom, "svg", &svg_attrs);
-        dom.set_namespace(svg, NamespaceId::Svg);
-        let text = dom.create_text("hi");
-        assert!(collect_presentational_hints(&dom, text).is_empty());
-        assert_hint(&dom, body, Color, "#abc");
-        assert_hint(&dom, body, BackgroundColor, "white");
-        assert_hint(&dom, svg, Width, "100px");
-        assert_hint(&dom, svg, Height, "50%");
-        assert_hint(&dom, svg, Display, "block");
-    }
-
-    #[test]
-    fn body_background_hidden_and_dir_hints() {
-        check(
-            "body",
-            &[("marginwidth", "5%")],
-            &[(MarginLeft, "5px"), (MarginRight, "5px")],
-        );
-        check(
-            "body",
-            &[("marginwidth", "1.5")],
-            &[(MarginLeft, "1px"), (MarginRight, "1px")],
-        );
-        check(
-            "body",
-            &[("marginwidth", "+5")],
-            &[(MarginLeft, "5px"), (MarginRight, "5px")],
-        );
-        check(
-            "body",
-            &[("leftmargin", "1")],
-            &[(MarginLeft, "1px"), (MarginRight, "1px")],
-        );
-        check(
-            "body",
-            &[("topmargin", "3")],
-            &[(MarginTop, "3px"), (MarginBottom, "3px")],
-        );
-        let mut dom = TestDom::new();
-        let body = element(
-            &mut dom,
-            "body",
-            &[("rightmargin", "2"), ("bottommargin", "4")],
-        );
-        assert_eq!(hint(&dom, body, MarginRight), None);
-        assert_eq!(hint(&dom, body, MarginBottom), None);
-        let background = element(&mut dom, "body", &[("background", r#" a"b\c.png "#)]);
-        assert_hint(&dom, background, BackgroundImage, r#"url("a\"b\\c.png")"#);
-        let blank = element(&mut dom, "body", &[("background", "  ")]);
-        assert_eq!(hint(&dom, blank, BackgroundImage), None);
-        let hidden = element(&mut dom, "div", &[("hidden", "")]);
-        assert_hint(&dom, hidden, Display, "none");
-        let until = element(&mut dom, "div", &[("hidden", "UNTIL-FOUND")]);
-        assert_hint(&dom, until, ContentVisibility, "hidden");
-        assert_eq!(hint(&dom, until, Display), None);
-        let embed = element(&mut dom, "embed", &[("hidden", "")]);
-        assert_hint(&dom, embed, Width, "0px");
-        assert_hint(&dom, embed, Height, "0px");
-        assert_eq!(hint(&dom, embed, Display), None);
-        let auto = element(&mut dom, "div", &[("dir", "auto")]);
-        assert_hint(&dom, auto, UnicodeBidi, "isolate");
-        assert_hint(&dom, auto, Direction, "ltr");
-        let bdi = element(&mut dom, "bdi", &[]);
-        for (parent, text) in [(auto, "12 \u{5d0}bc"), (bdi, "\u{5d0}")] {
-            let text = dom.create_text(text);
-            dom.append_child(parent, text);
-            assert_hint(&dom, parent, Direction, "rtl");
-        }
-        let search = element(&mut dom, "input", &[("type", "SEARCH"), ("dir", "auto")]);
-        assert_hint(&dom, search, UnicodeBidi, "plaintext");
-        let bdo = element(&mut dom, "bdo", &[("dir", "auto")]);
-        assert_eq!(hint(&dom, bdo, UnicodeBidi), None);
-        let bad = element(&mut dom, "body", &[("dir", "bogus")]);
-        assert_hint(&dom, bad, Direction, "ltr");
-        let font = element(&mut dom, "font", &[("face", "'Arial'")]);
-        assert_hint(&dom, font, FontFamily, "'Arial'");
-        let bad_font = element(&mut dom, "font", &[("face", "Arial;")]);
-        assert_eq!(hint(&dom, bad_font, FontFamily), None);
-        let rule = element(&mut dom, "hr", &[("color", ""), ("noshade", "")]);
-        assert_hint(&dom, rule, BorderTopStyle, "solid");
-        assert_eq!(hint(&dom, rule, BorderTopColor), None);
-        assert_eq!(hint(&dom, rule, BackgroundColor), None);
-        let height = element(&mut dom, "hr", &[("height", "100")]);
-        assert_eq!(hint(&dom, height, Height), None);
-        let size = element(&mut dom, "hr", &[("size", "+3")]);
-        assert_hint(&dom, size, Height, "1px");
-    }
-
-    #[test]
-    fn added_presentational_hints() {
-        check(
-            "body",
-            &[("marginwidth", "10")],
-            &[(MarginLeft, "10px"), (MarginRight, "10px")],
-        );
-        check(
-            "body",
-            &[("marginheight", "4")],
-            &[(MarginTop, "4px"), (MarginBottom, "4px")],
-        );
-        check(
-            "body",
-            &[("leftmargin", "1")],
-            &[(MarginLeft, "1px"), (MarginRight, "1px")],
-        );
-        check(
-            "body",
-            &[("topmargin", "3")],
-            &[(MarginTop, "3px"), (MarginBottom, "3px")],
-        );
-        check(
-            "center",
-            &[("align", "center")],
-            &[(TextAlign, "-webkit-center")],
-        );
-        check("col", &[("bgcolor", "#abc")], &[(BackgroundColor, "#abc")]);
-        check("tr", &[("height", "30")], &[(Height, "30px")]);
-        let mut dom = TestDom::new();
-        let attrs = [("frame", "hsides"), ("bordercolor", "red")];
-        let table = element(&mut dom, "table", &attrs);
-        assert_hint(&dom, table, BorderRightStyle, "hidden");
-        assert_hint(&dom, table, BorderTopColor, "red");
-        check("table", &[("rules", "rows")], &[(BorderTopStyle, "hidden")]);
-        check(
-            "td",
-            &[("nowrap", "")],
-            &[(WhiteSpaceCollapse, "collapse"), (TextWrapMode, "nowrap")],
-        );
-        check("td", &[("valign", "bottom")], &[(VerticalAlign, "bottom")]);
-        check("td", &[("valign", "middle")], &[(VerticalAlign, "middle")]);
-        check("hr", &[("noshade", "")], &[(BackgroundColor, "gray")]);
-        check("hr", &[("align", "left")], &[(MarginLeft, "0")]);
-        check("br", &[("clear", "left")], &[(Clear, "left")]);
-        check("br", &[("clear", "all")], &[(Clear, "both")]);
-        check("table", &[("align", "center")], &[(MarginLeft, "auto")]);
-        let caption = element(&mut dom, "caption", &[("align", "bottom")]);
-        assert_hint(&dom, caption, CaptionSide, "bottom");
-        check("img", &[("border", "3")], &[(BorderLeftWidth, "3px")]);
-        let img = element(&mut dom, "img", &[("width", "20"), ("height", "10")]);
-        assert_hint(&dom, img, AspectRatio, "auto 20/10");
-        check("img", &[("align", "middle")], &[(VerticalAlign, "middle")]);
-        check("img", &[("align", "left")], &[(VerticalAlign, "top")]);
-        check("input", &[("vspace", "1")], &[(MarginTop, "1px")]);
-        let input = element(&mut dom, "input", &[("type", "image"), ("border", "2")]);
-        assert_hint(&dom, input, BorderTopWidth, "2px");
-    }
-
-    #[test]
-    fn legacy_and_named_colors() {
-        check("td", &[("bgcolor", "fff")], &[(BackgroundColor, "#0f0f0f")]);
-        check("td", &[("bgcolor", "#fff")], &[(BackgroundColor, "#fff")]);
-        check(
-            "td",
-            &[("bgcolor", "#abcd")],
-            &[(BackgroundColor, "#abcd00")],
-        );
-        let mut dom = TestDom::new();
-        let cell = element(&mut dom, "td", &[("bgcolor", "transparent")]);
-        assert_eq!(hint(&dom, cell, BackgroundColor), None);
-        let spaced = element(&mut dom, "td", &[("bgcolor", "  ff0000 ")]);
-        assert_hint(&dom, spaced, BackgroundColor, "#ff0000");
-    }
-
-    #[test]
-    fn svg_presentation_attributes() {
-        let mut dom = TestDom::new();
-        let attrs = [
-            ("fill", "red"),
-            ("stroke-width", "2"),
-            ("font-size", "12"),
-            ("x", "5"),
-            ("display", "none"),
-        ];
-        let rect = element(&mut dom, "rect", &attrs);
-        dom.set_namespace(rect, NamespaceId::Svg);
-        assert_hint(&dom, rect, Fill, "red");
-        assert_hint(&dom, rect, StrokeWidth, "2px");
-        assert_hint(&dom, rect, FontSize, "12px");
-        assert_hint(&dom, rect, X, "5px");
-        assert_hint(&dom, rect, Display, "none");
-        for tag in ["text", "marker", "pattern", "filter"] {
-            let node = element(&mut dom, tag, &[("x", "5"), ("width", "5")]);
-            dom.set_namespace(node, NamespaceId::Svg);
-            assert_eq!(hint(&dom, node, X), None, "{tag}");
-            assert_eq!(hint(&dom, node, Width), None, "{tag}");
-        }
-        let circle = element(&mut dom, "circle", &[("cx", "3")]);
-        dom.set_namespace(circle, NamespaceId::Svg);
-        assert_hint(&dom, circle, Cx, "3px");
-        let url = element(&mut dom, "rect", &[("fill", "url(#a)")]);
-        dom.set_namespace(url, NamespaceId::Svg);
-        assert_hint(&dom, url, Fill, "url(#a)");
-        let current = element(&mut dom, "rect", &[("fill", "currentColor")]);
-        dom.set_namespace(current, NamespaceId::Svg);
-        assert_hint(&dom, current, Fill, "currentColor");
-        let group = element(&mut dom, "g", &[("cx", "5")]);
-        dom.set_namespace(group, NamespaceId::Svg);
-        assert_eq!(hint(&dom, group, Cx), None);
-        let div = element(&mut dom, "div", &[("fill", "red")]);
-        assert_eq!(hint(&dom, div, Fill), None);
-    }
-
-    #[test]
-    fn svg_transform_attributes() {
-        let mut dom = TestDom::new();
-        let cases: &[(&str, &str, &str, &str)] = &[
-            (
-                "g",
-                "transform",
-                "translate(10,20)",
-                "translate(10px, 20px)",
-            ),
-            (
-                "g",
-                "transform",
-                "rotate(45 10 10)",
-                "translate(10px, 10px) rotate(45deg) translate(-10px, -10px)",
-            ),
-            (
-                "g",
-                "transform",
-                "matrix(1 0 0 1 5 5)",
-                "matrix(1, 0, 0, 1, 5, 5)",
-            ),
-            (
-                "g",
-                "transform",
-                "scale(2)skewX(10)",
-                "scale(2) skewX(10deg)",
-            ),
-            ("g", "transform", "translate(10, 0)", "translate(10px, 0px)"),
-            ("g", "transform", "scale(2,2)", "scale(2, 2)"),
-            (
-                "g",
-                "transform",
-                "translate (10 20)",
-                "translate(10px, 20px)",
-            ),
-            ("g", "transform", "translate(10px,20px)", ""),
-            ("g", "transform", "translate(10 20 30)", ""),
-            (
-                "linearGradient",
-                "gradientTransform",
-                "rotate(45)",
-                "rotate(45deg)",
-            ),
-            ("pattern", "patternTransform", "scale(2)", "scale(2)"),
-            ("rect", "gradientTransform", "rotate(45)", ""),
-            ("linearGradient", "transform", "scale(2)", ""),
-        ];
-        for &(tag, attr, value, expected) in cases {
-            let node = element(&mut dom, tag, &[(attr, value)]);
-            dom.set_namespace(node, NamespaceId::Svg);
-            let got = hint(&dom, node, Transform).unwrap_or_default();
-            assert_eq!(got, expected, "{tag} {attr}={value}");
-        }
-    }
-
-    #[test]
-    fn svg_shorthand_and_path_attributes() {
-        let mut dom = TestDom::new();
-        let path = element(&mut dom, "path", &[("d", "M 0 0 L 10 10")]);
-        dom.set_namespace(path, NamespaceId::Svg);
-        assert_hint(&dom, path, D, "M 0 0 L 10 10");
-        let dash = element(&mut dom, "path", &[("stroke-dasharray", "5 10")]);
-        dom.set_namespace(dash, NamespaceId::Svg);
-        assert_hint(&dom, dash, StrokeDasharray, "5 10");
-        let overflow = element(&mut dom, "g", &[("overflow", "hidden")]);
-        dom.set_namespace(overflow, NamespaceId::Svg);
-        assert_hint(&dom, overflow, OverflowX, "hidden");
-        assert_hint(&dom, overflow, OverflowY, "hidden");
-        let mask = element(&mut dom, "g", &[("mask", "url(#a)")]);
-        dom.set_namespace(mask, NamespaceId::Svg);
-        assert_hint(&dom, mask, MaskImage, "url(#a)");
-        let variant = element(&mut dom, "text", &[("font-variant", "small-caps")]);
-        dom.set_namespace(variant, NamespaceId::Svg);
-        assert_hint(&dom, variant, FontVariantCaps, "small-caps");
-        assert_hint(&dom, variant, FontVariantLigatures, "normal");
-        let decoration = element(&mut dom, "text", &[("text-decoration", "underline red")]);
-        dom.set_namespace(decoration, NamespaceId::Svg);
-        assert_hint(&dom, decoration, TextDecorationLine, "underline");
-        assert_hint(&dom, decoration, TextDecorationColor, "red");
-        let rendering = element(&mut dom, "path", &[("color-rendering", "optimizeSpeed")]);
-        dom.set_namespace(rendering, NamespaceId::Svg);
-        if let Some(prop) = lookup_property("color-rendering") {
-            assert_hint(&dom, rendering, prop, "optimizeSpeed");
-        }
-        let buffered = element(&mut dom, "path", &[("buffered-rendering", "dynamic")]);
-        dom.set_namespace(buffered, NamespaceId::Svg);
-        if let Some(prop) = lookup_property("buffered-rendering") {
-            assert_hint(&dom, buffered, prop, "dynamic");
-        }
-    }
-
-    #[test]
-    fn image_aspect_ratio_dimensions() {
-        let mut dom = TestDom::new();
-        let img = element(&mut dom, "img", &[("width", "100px"), ("height", "50px")]);
-        assert_hint(&dom, img, AspectRatio, "auto 100/50");
-        assert_hint(&dom, img, Width, "100px");
-        let percent = element(&mut dom, "img", &[("width", "50%"), ("height", "10")]);
-        assert_eq!(hint(&dom, percent, AspectRatio), None);
-        let zero = element(&mut dom, "img", &[("width", "0"), ("height", "10")]);
-        assert_hint(&dom, zero, AspectRatio, "auto 0/10");
-        let canvas = element(&mut dom, "canvas", &[("width", "5%"), ("height", "10%")]);
-        assert_eq!(hint(&dom, canvas, Width), None);
-        assert_hint(&dom, canvas, AspectRatio, "auto 5/10");
-        let valign = element(&mut dom, "img", &[("valign", "text-top")]);
-        assert_hint(&dom, valign, VerticalAlign, "text-top");
-        let table = element(&mut dom, "table", &[("hspace", "5")]);
-        assert_eq!(hint(&dom, table, MarginLeft), None);
-    }
-}
+mod tests;

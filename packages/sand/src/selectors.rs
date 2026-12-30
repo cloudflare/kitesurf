@@ -14,6 +14,7 @@ pub(crate) mod directionality;
 pub(crate) mod matcher;
 mod parser;
 mod prefilter;
+pub mod serialize;
 #[cfg(test)]
 mod tests;
 
@@ -22,11 +23,10 @@ pub use matcher::{
     matches_selector, matches_selector_list, matches_selector_with_has_cache, MatchCache,
 };
 pub(crate) use matcher::matches_selector_list_with_cache;
-pub use parser::parse_selector_list;
+pub use parser::{parse_selector_list, parse_selector_list_with_namespaces, NamespaceMap};
 pub(crate) use parser::{
     ancestor_mask, parse_selector_list_nesting_into, parse_selector_list_strict,
-    parse_selector_list_with_namespaces, parse_selector_list_with_namespaces_into, CommaSplitter,
-    NamespaceMap, NestingParent,
+    parse_selector_list_with_namespaces_into, CommaSplitter, NestingParent,
 };
 pub use prefilter::{filter_selector_list_text, filter_selector_list_text_limits, FilteredSelector};
 
@@ -1186,234 +1186,13 @@ fn parse_one(input: &str) -> CompiledSelector {
 }
 
 #[cfg(test)]
-mod presence_tests {
-    use super::*;
-    use crate::dom::{DomView, TestDom};
-
-    fn passes(dom: &TestDom, input: &str) -> bool {
-        let presence = scan_doc_presence(dom);
-        selector_passes_presence(&parse_one(input), &presence)
-    }
-
-    fn doc() -> TestDom {
-        let mut dom = TestDom::new();
-        let div = dom.create_element("div");
-        dom.set_attr(div, "class", "present");
-        dom.append_child(dom.root(), div);
-        dom
-    }
-
-    #[test]
-    fn absent_states_are_pruned() {
-        let dom = doc();
-        for input in [":hover", ":focus-visible", ":disabled"] {
-            assert!(!passes(&dom, input), "{input}");
-        }
-    }
-
-    #[test]
-    fn present_state_passes() {
-        let mut dom = doc();
-        let div = dom.first_child(dom.root()).expect("div");
-        dom.set_state(div, ElementState::HOVER);
-        assert!(passes(&dom, ":hover"));
-        assert!(!passes(&dom, ":focus-visible"));
-    }
-
-    #[test]
-    fn negated_missing_keeps_rule() {
-        let dom = doc();
-        assert!(passes(&dom, ":not(.missing)"));
-    }
-
-    #[test]
-    fn any_branch_present_keeps_rule() {
-        let dom = doc();
-        assert!(passes(&dom, ":is(.present, .missing)"));
-    }
-
-    #[test]
-    fn missing_ancestor_class_prunes_rule() {
-        let dom = doc();
-        assert!(!passes(&dom, ".missing .present"));
-    }
-}
+mod presence_tests;
 
 #[cfg(test)]
-mod rightmost_ref_tests {
-    use super::*;
-    use crate::dom::TestDom;
-
-    fn assert_key(input: &str, expected: RightmostKeyRef<'_>) {
-        assert_eq!(parse_one(input).rightmost_key(), expected, "{input}");
-    }
-
-    #[test]
-    fn borrowed_rightmost_keys_match_owned() {
-        for input in [".a", "#id", "div", "[href]", ":is(.a, .b)", "*"] {
-            let selector = parse_one(input);
-            let mut borrowed = Vec::new();
-            for_each_rightmost_key(&selector, |key| borrowed.push(key.to_owned_key()));
-            assert_eq!(
-                borrowed.as_slice(),
-                extract_rightmost_keys(&selector).as_slice(),
-                "{input}"
-            );
-        }
-    }
-
-    #[test]
-    fn wide_where_list_keeps_all_tag_keys() {
-        let selector = parse_one(":where(h1, h2, h3, h4, h5, h6, p, ul, ol, li, pre, code)");
-        let expected: Vec<RightmostKey> = [
-            "h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "pre", "code",
-        ]
-        .into_iter()
-        .map(|tag| RightmostKey::Tag(tag.to_owned()))
-        .collect();
-        assert_eq!(
-            extract_rightmost_keys(&selector).as_slice(),
-            expected.as_slice()
-        );
-    }
-
-    #[test]
-    fn duplicate_rightmost_keys_deduplicate() {
-        let selector = parse_one(":where(div a, p a, li a)");
-        let keys = extract_rightmost_keys(&selector);
-        assert_eq!(
-            keys.as_slice(),
-            [RightmostKey::Tag("a".to_owned())].as_slice()
-        );
-    }
-
-    #[test]
-    fn nested_is_lists_collect_keys_in_place() {
-        let selector = parse_one(":is(:is(.a, .b), :is(.c, .d))");
-        let keys = extract_rightmost_keys(&selector);
-        let expected: Vec<RightmostKey> = ["a", "b", "c", "d"]
-            .into_iter()
-            .map(|name| RightmostKey::Class(name.to_owned()))
-            .collect();
-        assert_eq!(keys, expected);
-        let deep = format!("{}:is(.a, .b){}", ":is(".repeat(20), ")".repeat(20));
-        let keys = extract_rightmost_keys(&parse_one(&deep));
-        let expected: Vec<RightmostKey> = ["a", "b"]
-            .into_iter()
-            .map(|name| RightmostKey::Class(name.to_owned()))
-            .collect();
-        assert_eq!(keys, expected);
-        let wide = format!(
-            ":is({}, .a0)",
-            (0..MAX_RIGHTMOST_KEYS)
-                .map(|i| format!(".a{i}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let keys = extract_rightmost_keys(&parse_one(&wide));
-        assert_eq!(keys.as_slice(), [RightmostKey::Universal].as_slice());
-    }
-
-    #[test]
-    fn rarest_rightmost_class_wins_with_presence() {
-        let mut presence = scan_doc_presence(&TestDom::new());
-        presence.class_freq[(hash_str("dir") as usize) & 2047] = 500;
-        presence.class_freq[(hash_str("atm_rare") as usize) & 2047] = 2;
-        let selector = parse_one(".dir.atm_rare");
-        let mut keys = Vec::new();
-        for_each_rightmost_key_with_presence(&selector, Some(&presence), |key| {
-            keys.push(key);
-        });
-        assert_eq!(keys.as_slice(), [RightmostKeyRef::Class("atm_rare")]);
-    }
-
-    #[test]
-    fn first_rightmost_class_kept_without_presence() {
-        let selector = parse_one(".a.b");
-        let mut keys = Vec::new();
-        for_each_rightmost_key(&selector, |key| keys.push(key));
-        assert_eq!(keys.as_slice(), [RightmostKeyRef::Class("a")]);
-    }
-
-    #[test]
-    fn rightmost_ranking_prefers_id_class_attr_tag() {
-        assert_key("div.cls[data-x]#id", RightmostKeyRef::Id("id"));
-        assert_key("div[data-x].cls", RightmostKeyRef::Class("cls"));
-        assert_key("div[data-x]", RightmostKeyRef::Attr("data-x"));
-        assert_key("div", RightmostKeyRef::Tag("div"));
-    }
-
-    #[test]
-    fn rightmost_first_wins_ties_and_stops_at_combinator() {
-        assert_key(".a.b", RightmostKeyRef::Class("a"));
-        assert_key("#a#b", RightmostKeyRef::Id("a"));
-        assert_key("div.foo span", RightmostKeyRef::Tag("span"));
-        for input in ["*", ".anc *", ":hover", ":is(.a, .b)"] {
-            assert_key(input, RightmostKeyRef::Universal);
-        }
-    }
-
-    #[test]
-    fn rightmost_key_borrows_from_ops_without_cloning() {
-        for input in [".a", "#id", "div", "[href]"] {
-            let selector = parse_one(input);
-            let op_str = selector.ops.iter().find_map(|op| match op {
-                SelectorOp::Id(value) => Some(&value[..]),
-                SelectorOp::Class(value) => Some(&value[..]),
-                SelectorOp::Attr(attr) => Some(&attr.name[..]),
-                SelectorOp::Tag { name, .. } => Some(&name[..]),
-                _ => None,
-            });
-            let op_str = op_str.unwrap_or_else(|| panic!("{input}: expected a keyed op"));
-            let borrowed = match selector.rightmost_key() {
-                RightmostKeyRef::Id(value)
-                | RightmostKeyRef::Class(value)
-                | RightmostKeyRef::Attr(value)
-                | RightmostKeyRef::Tag(value) => value,
-                RightmostKeyRef::Universal => panic!("{input}: unexpected universal key"),
-            };
-            assert_eq!(borrowed, op_str, "{input}");
-            assert!(std::ptr::eq(borrowed.as_ptr(), op_str.as_ptr()), "{input}");
-        }
-    }
-
-    #[test]
-    fn selector_equality_still_tracks_ops() {
-        assert_eq!(parse_one(".a.b"), parse_one(".a.b"));
-        assert_ne!(parse_one(".a.b"), parse_one(".b.a"));
-        assert_ne!(parse_one("#a"), parse_one(".a"));
-        assert_eq!(parse_one("*"), parse_one("*"));
-    }
-}
+mod rightmost_ref_tests;
 
 #[cfg(test)]
-mod anb_tests {
-    use super::*;
-
-    #[test]
-    fn anb_matches_large_negative_b_without_overflow() {
-        let even = AnPlusB { a: 2, b: i32::MIN };
-        assert!(even.matches(2));
-        assert!(!even.matches(1));
-        let three = AnPlusB { a: 0, b: 3 };
-        assert!(three.matches(3) && !three.matches(4));
-    }
-}
+mod anb_tests;
 
 #[cfg(test)]
-mod ancestor_filter_tests {
-    use super::*;
-
-    #[test]
-    fn union_combines_masks() {
-        let mut left = AncestorFilter::new();
-        let mut right = AncestorFilter::new();
-        let mut both = AncestorFilter::new();
-        left.push_str("alpha");
-        right.push_str("beta");
-        both.push_str("alpha");
-        both.push_str("beta");
-        assert_eq!(left.union(right), both);
-        assert_eq!(left.union(right), right.union(left));
-    }
-}
+mod ancestor_filter_tests;

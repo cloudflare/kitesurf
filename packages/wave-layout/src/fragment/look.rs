@@ -201,11 +201,14 @@ impl FragmentTree {
         }
         for index in before.alloc_order..self.alloc_order.len() {
             let added = self.alloc_order[index];
-            let stand_in = self
-                .get_mut(added)
-                .filter(|added| added.parent == Some(new));
-            if let Some(stand_in) = stand_in {
-                stand_in.parent = Some(old);
+            let is_moved = self
+                .get(added)
+                .is_some_and(|fragment| fragment.parent == Some(new));
+            if is_moved {
+                if let Some(stand_in) = self.get_mut(added) {
+                    stand_in.parent = Some(old);
+                }
+                self.marks_above(added);
             }
         }
         if let Some(layout) = layout {

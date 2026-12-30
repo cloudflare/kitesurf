@@ -467,7 +467,8 @@ fn the_ticks_of_an_animation_have_an_area_although_they_leave_no_damage() {
     // With one of its own, it keeps one when the animation ends.
     let base = "#x{background:#0f0;transform:translate(0)}";
     for name in ["fade", "slide"] {
-        let rules = format!("{keyframes}{base}#x{{animation:{name} 2s linear}}");
+        // `page` runs on the real clock, and a slow machine must not reach the end in there.
+        let rules = format!("{keyframes}{base}#x{{animation:{name} 2000s linear}}");
         let dom = page(&rules, "<div id=x></div>");
         // Only the test moves the clock, or drawing a frame would do so too.
         // The resolves in `page` started the animation.
@@ -478,11 +479,11 @@ fn the_ticks_of_an_animation_have_an_area_although_they_leave_no_damage() {
             doc.resolve_layout(now);
         };
         let running = frames(&dom, 0, |_| {
-            tick(0.5);
-            tick(0.5);
+            tick(500.0);
+            tick(500.0);
         });
         assert_covers(name, &running, 0, 0.05);
-        let ended = frames(&dom, 0, |_| tick(2.0));
+        let ended = frames(&dom, 0, |_| tick(2000.0));
         assert_covers(&format!("the end of {name}"), &ended, 0, 0.05);
         let idle = frames(&dom, 0, |_| tick(1.0));
         assert_eq!(idle.area, serde_json::json!([]), "{name}");
@@ -528,4 +529,52 @@ fn a_new_selection_is_damage_without_a_layout() {
         assert_is_whole_page("a new selection", &frames);
         assert!(frames.changed.is_some(), "the selection is painted");
     }
+}
+
+#[test]
+fn the_oldest_style_of_a_node_is_found_in_any_order() {
+    use crate::paint::damage::{in_node_order, oldest_index, oldest_style};
+    use wave_dom::NodeId;
+    let node = |index| NodeId::from_index(index).expect("a small index");
+    let sorted = [(node(1), 10), (node(3), 30), (node(3), 31), (node(5), 50)];
+    assert!(in_node_order(&sorted));
+    assert_eq!(oldest_style(&sorted, None, node(3)), Some(&30));
+    assert_eq!(oldest_style(&sorted, None, node(2)), None);
+    let unsorted = [(node(5), 50), (node(3), 30), (node(1), 10), (node(3), 31)];
+    assert!(!in_node_order(&unsorted));
+    let index = oldest_index(&unsorted);
+    assert_eq!(index, [(node(1), 2), (node(3), 1), (node(5), 0)]);
+    assert_eq!(oldest_style(&unsorted, Some(&index), node(3)), Some(&30));
+    assert_eq!(oldest_style(&unsorted, Some(&index), node(4)), None);
+    assert_eq!(oldest_style::<u32>(&[], None, node(1)), None);
+}
+
+#[test]
+fn a_walk_over_the_same_glyphs_in_another_node_reaches_as_far() {
+    let dom = page(
+        "#x.on{color:red}#y.on{color:red}",
+        "<p><b id=x>bold</b><p><b id=y>bold</b>",
+    );
+    let first = frames(&dom, 0, |dom| turn_on(dom, "#x"));
+    assert_covers("the first bold word", &first, 0, 0.05);
+    let second = frames(&dom, 0, |dom| turn_on(dom, "#y"));
+    assert_covers("the same word in another node", &second, 0, 0.05);
+    let size = |frames: &Frames| {
+        let area: Vec<f64> = serde_json::from_value(frames.area.clone()).expect("an area");
+        (area[2], area[3])
+    };
+    assert_eq!(size(&first), size(&second), "the same glyphs reach as far");
+}
+
+#[test]
+fn a_restyle_of_other_text_after_a_walk_is_no_larger() {
+    let dom = page(
+        "#x.on{color:red}#y{margin-top:120px}#y.on{color:red}",
+        "<p><b id=x>bold</b> text<p id=y>other words</p>",
+    );
+    let first = frames(&dom, 0, |dom| turn_on(dom, "#x"));
+    assert_covers("the first restyle", &first, 0, 0.05);
+    let second = frames(&dom, 0, |dom| turn_on(dom, "#y"));
+    assert_covers("a restyle of other text", &second, 0, 0.1);
+    assert_ne!(first.area, second.area, "each text has its own area");
 }

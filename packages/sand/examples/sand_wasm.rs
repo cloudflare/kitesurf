@@ -6,7 +6,7 @@
 
 #![deny(unsafe_code)]
 
-use sand::cascade::{apply::ResolveEnv, resolve_document, rule_index::build_rule_index, DocumentStyles};
+use sand::cascade::{resolve_document, resolve_env, rule_index::build_rule_index, DocumentStyles};
 use sand::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, NodeId, TestDom};
 use sand::ua_defaults::DEFAULT_HTML_UA_CSS;
 use sand::SandConfig;
@@ -83,22 +83,7 @@ pub extern "C" fn sand_wasm_bench(elem_count: u32, iters: u32) -> u32 {
         ..SandConfig::default()
     };
     let index = build_rule_index(&config.ua_stylesheet, &[BENCH_CSS], &media, &config.limits);
-    let env = ResolveEnv {
-        viewport_width: media.width,
-        viewport_height: media.height,
-        container_width: media.width,
-        container_height: media.height,
-        element_id: 0,
-        sibling_index: 1,
-        sibling_count: 1,
-        dark_mode: false,
-        root_font_size: 16.0,
-        ch_ratio: 0.5,
-        ex_ratio: 0.5,
-        ic_ratio: 1.0,
-        cap_ratio: 0.7,
-        is_root: false,
-    };
+    let env = resolve_env(&media, &DefaultFontMetrics);
     let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[BENCH_CSS]);
     if elem_count == 0 {
         styles.release_intern_tables();

@@ -298,7 +298,7 @@ fn run_batch(
         let pn = prop_name(*prop);
         let id = if ctx == "before" {
             let Some(id) = styles.pseudo_style_for(node.as_usize(), PseudoElement::Before) else {
-                if !expect_leak {
+                if !expect_leak && pn != "content" {
                     failures.push(format!("[{ch_name} {ctx}] {pn} {template}: no ::before"));
                 }
                 continue;

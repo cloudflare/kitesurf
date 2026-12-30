@@ -40,7 +40,9 @@ use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFami
 use wave_text::TextContext;
 
 use font_needs::FontNeeds;
-use crate::paint::damage::{damage_area, fills_screen, filter_reach, placed_outside, DamageArea};
+use crate::paint::damage::{
+    damage_area, fills_screen, filter_reach, placed_outside, DamageArea, GlyphExtents,
+};
 use crate::paint::scene_record::RecordingScene;
 use crate::layout::svg_geometry::SvgMeasurements;
 use crate::svg_snapshot::{
@@ -54,6 +56,16 @@ use crate::resources::net::{
 
 const DEFAULT_BASE_URL: &str = "https://kitesurf.local/";
 const MAX_IMAGE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(test)]
+thread_local! {
+    static FETCH_LOG: std::cell::RefCell<Vec<(String, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_fetch(url: &str, kind: &'static str) {
+    FETCH_LOG.with(|log| log.borrow_mut().push((url.to_owned(), kind)));
+}
 const MAX_IMAGE_DECODE_BYTES: u64 = MAX_IMAGE_RGBA_BYTES * 2;
 const DEFAULT_DECODE_MAX_DIM: u32 = 600;
 /// Margin beyond each viewport edge (in CSS pixels) within which `loading="lazy"` images load.
@@ -273,12 +285,14 @@ fn resolve_document_url(base_url: &str) -> Url {
         .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("static URL must parse"))
 }
 
-/// A document parse fed in pieces of UTF-8, so that the source never has to be in wasm memory
-/// whole. It becomes a [`WaveDoc`] when the last piece has been fed.
+/// A document parse fed in UTF-8 pieces whose live [`WaveDoc`] requests resources as they arrive.
 pub struct DocumentStream {
+    doc: WaveDoc,
     stream: wave_dom::parse::ParseStream,
-    dark: bool,
+    spare: Option<Document>,
     default_style: Option<String>,
+    open_styles: Vec<NodeId>,
+    pending: Vec<NodeId>,
 }
 
 impl DocumentStream {
@@ -290,22 +304,33 @@ impl DocumentStream {
         width: u32,
         height: u32,
         dark: bool,
+        fonts: FontRegistry,
+        net_provider: Arc<KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        dims_only_images: bool,
     ) -> Self {
         let viewport = Viewport {
             width: width.max(1) as f32,
             height: height.max(1) as f32,
             hidpi_scale: 1.0,
         };
-        let stream = wave_dom::parse::ParseStream::new(
+        let mut stream = wave_dom::parse::ParseStream::new(
             resolve_document_url(base_url),
             viewport,
             scripting,
             xml,
         );
+        let dom = stream.take_document();
+        let mut doc =
+            WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
+        doc.dom.set_color_scheme(dark);
         Self {
+            doc,
             stream,
-            dark,
+            spare: None,
             default_style: None,
+            open_styles: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -316,26 +341,100 @@ impl DocumentStream {
 
     /// Feed the next bytes of the source, which may end inside a character.
     pub fn feed(&mut self, bytes: &[u8]) {
+        let mut spare = self.spare.take().unwrap_or_else(Document::new);
+        std::mem::swap(&mut self.doc.dom, &mut spare);
+        self.stream.put_document(spare);
         self.stream.feed(bytes);
+        let live = self.stream.take_document();
+        self.spare = Some(std::mem::replace(&mut self.doc.dom, live));
+        let events = self.stream.take_events();
+        self.apply_events(events);
+        Self::retry_pending(&mut self.doc, &mut self.pending);
     }
 
-    /// Finish the parse, set the viewport, and enqueue initial subresources.
-    pub fn finish(
-        self,
-        fonts: FontRegistry,
-        net_provider: Arc<KitesurfNetProvider>,
-        pending_redraw: Arc<AtomicBool>,
-        dims_only_images: bool,
-    ) -> WaveDoc {
-        let mut dom = self.stream.finish();
-        dom.apply_initial_default_style(self.default_style.as_deref());
-        let mut doc =
-            WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
-        doc.dom.set_color_scheme(self.dark);
-        doc.scan_initial_resources();
+    /// Resolve styles and lay out what the parse has built so far, keeping an open style inert.
+    pub fn layout_partial(&mut self, now: f64) {
+        self.stream.mark_mutations();
+        Self::retry_pending(&mut self.doc, &mut self.pending);
+        let held = self.doc.dom.hold_pending_styles(&self.open_styles);
+        self.doc.resolve_layout(now);
+        self.doc.dom.restore_pending_styles(held);
+    }
+
+    /// Finish the parse and request whatever resources the last feed added.
+    pub fn finish(mut self) -> WaveDoc {
+        let mut spare = self.spare.take().unwrap_or_else(Document::new);
+        std::mem::swap(&mut self.doc.dom, &mut spare);
+        self.stream.put_document(spare);
+        let live = self.stream.finish();
+        let mut doc = self.doc;
+        let mut pending = self.pending;
+        doc.dom = live;
+        Self::retry_pending(&mut doc, &mut pending);
+        doc.dom.refresh_base_url();
+        doc.dom
+            .apply_initial_default_style(self.default_style.as_deref());
+        doc.queue_font_faces_from_document();
+        doc.last_font_face_style_epoch = doc.dom.style_text_epoch();
         doc.handle_messages();
         doc
     }
+
+    fn apply_events(&mut self, events: Vec<wave_dom::parse::ParseEvent>) {
+        for event in events {
+            match event {
+                wave_dom::parse::ParseEvent::Element(id) => {
+                    if is_html_style(&self.doc.dom, id) {
+                        self.open_styles.push(id);
+                    }
+                    if !is_parse_candidate(&self.doc.dom, id) {
+                        continue;
+                    }
+                    if self.doc.dom.is_in_document(id) {
+                        self.doc.scan_parsed_element(id);
+                    } else {
+                        self.pending.push(id);
+                    }
+                }
+                wave_dom::parse::ParseEvent::StyleClosed(id) => {
+                    self.open_styles.retain(|&style| style != id);
+                    self.doc.queue_owner_font_faces(id);
+                }
+            }
+        }
+    }
+
+    fn retry_pending(doc: &mut WaveDoc, pending: &mut Vec<NodeId>) {
+        if pending.is_empty() {
+            return;
+        }
+        let retry = std::mem::take(pending);
+        for id in retry {
+            if doc.dom.links(id).is_none() {
+                continue;
+            }
+            if doc.dom.is_in_document(id) {
+                doc.scan_parsed_element(id);
+            } else {
+                pending.push(id);
+            }
+        }
+    }
+}
+
+fn is_html_style(dom: &Document, node: NodeId) -> bool {
+    dom.html_tag(node).is_some_and(|tag| &**tag == "style")
+}
+
+/// Whether the parser has to act on the element at once. A `<source>` only counts for the `<img>`
+/// after it, which looks for it.
+fn is_parse_candidate(dom: &Document, node: NodeId) -> bool {
+    let Some(tag) = dom.html_tag(node) else {
+        return dom
+            .element(node)
+            .is_some_and(|el| el.ns().is_svg() && &**dom.tag_name(el) == "image");
+    };
+    matches!(&**tag, "link" | "img" | "base" | "meta")
 }
 
 /// Engine container bridging the wave crates to the recording paint scene.
@@ -397,6 +496,8 @@ pub struct WaveDoc {
     /// What was drawn before it changed, of the nodes in `last_resolve_ink_nodes` and of a text
     /// selection. New ink does not cover the old if something moves or loses a shadow.
     pub(crate) moved_ink: DamageArea,
+    /// Glyph ink extents read by the last damage walks, so the next one reads no font again.
+    pub(crate) glyph_extents: GlyphExtents,
     /// Elements with a filter that carries a change of what is under or in them to pixels around
     /// it, and how far.
     filter_reaches: FxHashMap<NodeId, f64>,
@@ -404,6 +505,10 @@ pub struct WaveDoc {
     /// checks this set instead of probing every table for every node.
     resource_nodes: FxHashSet<NodeId>,
     seen_scroll: ScrollState,
+    /// Scroll state and layout pass count when deferred lazy images were last checked.
+    lazy_image_check: Option<(ScrollState, u32)>,
+    /// Counts layout passes that rebuild fragments, so cached geometry can be reused.
+    layout_passes: u32,
     /// Counts the restyles that cut or move something without a layout, as a new `clip-path` does.
     /// Together with the layouts and the scroll offsets they tell whether a rect can be another.
     pub(crate) moves_without_layout: u32,
@@ -655,9 +760,12 @@ impl WaveDoc {
             replaced_layout_dirty: false,
             repainted_nodes: Vec::new(),
             moved_ink: DamageArea::Nothing,
+            glyph_extents: GlyphExtents::default(),
             filter_reaches: FxHashMap::default(),
             resource_nodes: FxHashSet::default(),
             seen_scroll: ScrollState::default(),
+            lazy_image_check: None,
+            layout_passes: 0,
             moves_without_layout: 0,
             field_to_reveal: None,
             background_attachment_changed: false,
@@ -781,46 +889,21 @@ impl WaveDoc {
 
     /// Detach `node` and drop resource state for its subtree.
     pub fn detach_node(&mut self, node: NodeId) {
-        let had_style = self.dom.has_owned_style_under(node, true);
         self.on_subtree_detached(node);
         self.dom.detach_node(node);
-        if had_style {
-            self.flush_style_invalidations();
-        }
     }
 
     /// Detach every child of `parent`, dropping their resource state first.
     pub fn detach_all_children(&mut self, parent: NodeId) -> Vec<NodeId> {
-        let had_style = self.dom.has_owned_style_under(parent, false);
         self.cleanup_detached_resources(parent, false);
-        let detached = self.dom.detach_all_children(parent);
-        if had_style {
-            self.flush_style_invalidations();
-        }
-        detached
+        self.dom.detach_all_children(parent)
     }
 
     /// Remove and free `node`'s subtree, dropping its resource state first.
     pub fn remove_node(&mut self, node: NodeId) {
-        let had_style = self.dom.has_owned_style_under(node, true);
         self.on_subtree_detached(node);
         self.dom.remove_node(node);
         self.dom.release_scratch();
-        if had_style {
-            self.flush_style_invalidations();
-        }
-    }
-
-    fn flush_style_invalidations(&mut self) {
-        self.clear_plan_style_cache();
-        let _ = self.dom.resolve_styles_at(self.last_resolve_now);
-        self.dom.mark_preserve_damage();
-        // The next resolution replaces this list, and nothing else names the markers that changed
-        // here. New boxes and a full paint need no names.
-        if !self.dom.restyled_markers().is_empty() {
-            self.dom
-                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        }
     }
 
     /// Parse HTML parts, set the viewport, and enqueue initial subresources.
@@ -922,6 +1005,7 @@ impl WaveDoc {
             self.refresh_responsive_images();
         }
         if old.width != width || old.height != height {
+            self.lazy_image_check = None;
             self.enqueue_visible_lazy_images();
         }
     }
@@ -1275,8 +1359,9 @@ impl WaveDoc {
                 }
             }
             let Some(old) = old_primary else {
+                // A new element without a box, such as a `<style>`, asks for no layout.
+                has_untracked_mutation |= !new.get_box().display.is_none();
                 drop(data);
-                has_untracked_mutation = true;
                 continue;
             };
             let pseudo = if no_pseudos {
@@ -1389,19 +1474,33 @@ impl WaveDoc {
         let mut explained = compared;
         explained.extend(style_dirty);
         let (_, post_layout_dirty) = collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS);
-        let mut marked = layout_dirty_nodes.iter().chain(&post_layout_dirty);
+        // A `<style>` or `<script>` that comes or goes makes no box, so neither the damage of its
+        // list of children nor the marks of the list and in it ask for a layout.
+        let hidden_changes = self
+            .dom
+            .child_changes()
+            .filter(|_| !self.dom.child_changes_make_boxes() && !self.dom.has_unplaced_change());
+        let has_hidden_changes = hidden_changes.is_some();
+        let is_shown = |id: NodeId| {
+            hidden_changes.is_none_or(|changes| {
+                !changes.iter().any(|change| change.parent == id) && !self.dom.is_hidden(id)
+            })
+        };
+        let marks = layout_dirty_nodes.iter().chain(&post_layout_dirty);
+        let marked: Vec<NodeId> = marks.copied().filter(|&id| is_shown(id)).collect();
         // A layout mark on something that has no style is not about one: a text has other content,
         // or the document other style sheets.
-        has_untracked_mutation |= self.dom.has_unstyled_change()
-            || marked.clone().any(|&id| self.dom.element(id).is_none());
+        has_untracked_mutation |= (self.dom.has_unstyled_change() && !has_hidden_changes)
+            || marked.iter().any(|&id| self.dom.element(id).is_none());
+        let asks_for_boxes = !has_hidden_changes
+            && (damage.contains(Damage::COUNTERS) || damage.contains(Damage::SLOTS));
         // Some effects, such as a transform, move what scripts measure without any new box. They
         // have to count as a layout, or whoever polls the layout epoch misses them.
-        let layout_from_style_only = marked.clone().next().is_some()
+        let layout_from_style_only = (has_hidden_changes || !marked.is_empty())
             && !has_untracked_mutation
             && !effects_need_layout
-            && marked.all(|id| explained.contains(*id))
-            && !damage.contains(Damage::COUNTERS)
-            && !damage.contains(Damage::SLOTS)
+            && marked.iter().all(|&id| explained.contains(id))
+            && !asks_for_boxes
             && !layout_style_changed
             && !replaced_dirty
             && !had_font_invalidation;
@@ -1427,6 +1526,9 @@ impl WaveDoc {
         if refined | Damage::PAINT == Damage::PAINT {
             self.note_moved_ink(&ink_nodes, &restyled);
         }
+        drop(redrawn);
+        drop(restyled);
+        self.dom.maybe_gc_rule_tree();
         let construct = refined.contains(Damage::CONSTRUCT_BOX);
         let root = self.dom.root();
         let layout_dirty = refined.contains(Damage::LAYOUT)
@@ -1438,6 +1540,9 @@ impl WaveDoc {
         if refined != damage {
             let _ = self.dom.take_damage();
             self.dom.restore_damage(refined);
+        }
+        if has_hidden_changes && layout_from_style_only {
+            self.dom.clear_unstyled_change();
         }
         self.background_attachment_changed = damage.contains(Damage::STYLE) || construct;
         self.last_resolve_had_construct_damage = construct;
@@ -1517,6 +1622,7 @@ impl WaveDoc {
         LAYOUT_PASSES.set(LAYOUT_PASSES.get() + 1);
         self.layout
             .layout_document_incremental(&mut self.dom, &mut self.text);
+        self.layout_passes = self.layout_passes.wrapping_add(1);
         self.note_generated_text();
         self.replaced_layout_dirty = false;
         self.seen_scroll = self.layout.scroll().clone();
@@ -1622,6 +1728,7 @@ impl WaveDoc {
         });
         if old.width != width || old.height != height {
             self.refresh_responsive_images();
+            self.lazy_image_check = None;
             self.enqueue_visible_lazy_images();
         }
     }
@@ -1635,7 +1742,7 @@ impl WaveDoc {
                     return None;
                 }
                 let el = self.dom.element(id)?;
-                if !(el.ns().is_html() && &**self.dom.tag_name(el) == "img") {
+                if *self.dom.tag_name(el) != local_name!("img") || !el.ns().is_html() {
                     return None;
                 }
                 let has_srcset = self.dom.attr(id, &local_name!("srcset")).is_some();
@@ -1645,7 +1752,7 @@ impl WaveDoc {
                     .and_then(|links| links.parent)
                     .is_some_and(|parent| {
                         self.dom.element(parent).is_some_and(|el| {
-                            el.ns().is_html() && &**self.dom.tag_name(el) == "picture"
+                            *self.dom.tag_name(el) == local_name!("picture") && el.ns().is_html()
                         })
                     });
                 (has_srcset || in_picture).then_some(id)
@@ -1891,6 +1998,7 @@ impl WaveDoc {
             && !self.is_lazy_image_near_viewport(node)
         {
             self.deferred_lazy_images.insert(node);
+            self.lazy_image_check = None;
             self.resource_nodes.insert(node);
             if self.image_node_urls.contains_key(&node) || self.images.contains_key(&node) {
                 self.clear_image_for_node(node);
@@ -1954,6 +2062,11 @@ impl WaveDoc {
         if self.deferred_lazy_images.is_empty() {
             return;
         }
+        let key = (self.layout.scroll().clone(), self.layout_passes);
+        if self.lazy_image_check.as_ref() == Some(&key) {
+            return;
+        }
+        self.lazy_image_check = Some(key);
         let candidates = in_id_order(self.deferred_lazy_images.iter().copied());
         let mut ready = Vec::new();
         for node in candidates {
@@ -2354,6 +2467,7 @@ impl WaveDoc {
         self.pending_font_invalidation = true;
         self.recheck_font_needs();
         self.svg_measurements.clear();
+        self.glyph_extents.clear();
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
         self.layout.release_scratch();
@@ -2378,6 +2492,7 @@ impl WaveDoc {
         self.pending_font_invalidation = true;
         self.recheck_font_needs();
         self.svg_measurements.clear();
+        self.glyph_extents.clear();
         self.text.release_scratch();
         self.svgs.outdate_text();
         for node in texts {
@@ -2808,6 +2923,9 @@ impl WaveDoc {
     }
 
     fn all_svg_roots(&self) -> Vec<NodeId> {
+        if !self.dom.has_svg_elements() {
+            return Vec::new();
+        }
         count_visits(self.dom.node_count());
         self.dom
             .iter_nodes()
@@ -3220,8 +3338,50 @@ impl WaveDoc {
             font_family,
             font_descriptors,
         });
+        #[cfg(test)]
+        record_fetch(&url, kind);
         if let Some(provider) = self.net_provider.as_ref() {
             provider.fetch(0, request, handler);
+        }
+    }
+
+    /// Request the resources of one element that a streaming parse just added.
+    fn scan_parsed_element(&mut self, node: NodeId) {
+        if !self.dom.is_in_document(node) {
+            return;
+        }
+        let Some(el) = self.dom.element(node) else {
+            return;
+        };
+        let html = el.ns().is_html();
+        let svg = el.ns().is_svg();
+        let name = self.dom.tag_name(el).clone();
+        if html {
+            match &*name {
+                "base" => self.dom.refresh_base_url(),
+                "meta" => self.dom.note_inserted_meta(node),
+                "link" => self.scan_link_node(node),
+                "img" => self.scan_img_node(node),
+                _ => {}
+            }
+        } else if svg && &*name == "image" {
+            let Some(root) = inline_svg_root(&self.dom, node) else {
+                return;
+            };
+            if !is_inline_svg_root(&self.dom, root) {
+                return;
+            }
+            let href = self
+                .dom
+                .attr(node, &local_name!("href"))
+                .or_else(|| {
+                    self.dom
+                        .attr_ns(node, NamespaceId::XLink, &local_name!("href"))
+                })
+                .map(str::to_string);
+            if let Some(href) = href {
+                self.request_svg_image_url(root, &href);
+            }
         }
     }
 
@@ -3324,40 +3484,48 @@ impl WaveDoc {
 
     fn cleanup_detached_resources(&mut self, root: NodeId, include_root: bool) {
         self.note_svg_change(root);
-        let targets: Vec<NodeId> = self
-            .resource_nodes
-            .iter()
-            .copied()
-            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-            .collect();
-        for node in targets {
-            self.resource_nodes.remove(&node);
-            self.detach_resource_node(node);
-        }
-        let svgs: Vec<NodeId> = self
-            .svgs
-            .keys()
-            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-            .collect();
-        for node in svgs {
-            self.svgs.leave(node);
-        }
-        let measured: Vec<NodeId> = self
-            .svg_measurements
-            .keys()
-            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-            .collect();
-        for node in measured {
-            self.svg_measurements.drop_svg(node);
-        }
-        if !self.svg_images.is_empty() {
-            let dom = &self.dom;
-            for image in self.svg_images.values_mut() {
-                image
-                    .refs
-                    .retain(|(r, _)| !dom.is_descendant_of(*r, root, include_root));
+        let has_nodes = !self.resource_nodes.is_empty()
+            || self.svgs.keys().next().is_some()
+            || !self.svg_measurements.is_empty();
+        if has_nodes {
+            let mut stack = Vec::new();
+            if include_root {
+                stack.push(root);
+            } else {
+                self.push_detached_children(root, &mut stack);
+            }
+            while let Some(node) = stack.pop() {
+                #[cfg(test)]
+                DETACH_VISITS.set(DETACH_VISITS.get() + 1);
+                self.push_detached_children(node, &mut stack);
+                if self.resource_nodes.remove(&node) {
+                    self.detach_resource_node(node);
+                }
+                self.svgs.leave(node);
+                self.svg_measurements.drop_svg(node);
             }
         }
+        for image in self.svg_images.values_mut() {
+            if image.refs.is_empty() {
+                continue;
+            }
+            let dom = &self.dom;
+            image
+                .refs
+                .retain(|(r, _)| !dom.is_descendant_of(*r, root, include_root));
+        }
+    }
+
+    /// Push the light children, shadow root and template contents of `id`, which are the
+    /// descendants that `is_descendant_of` counts under it.
+    fn push_detached_children(&self, id: NodeId, stack: &mut Vec<NodeId>) {
+        let mut child = self.dom.links(id).and_then(|links| links.first_child());
+        while let Some(cid) = child {
+            stack.push(cid);
+            child = self.dom.links(cid).and_then(|links| links.next_sibling);
+        }
+        stack.extend(self.dom.attached_shadow_root_id(id));
+        stack.extend(self.dom.template_contents(id));
     }
 
     /// Drop every node-keyed resource entry of `node`, which left the document tree.
@@ -3719,6 +3887,20 @@ impl WaveDoc {
             }
         }
         drop(guard);
+        self.add_font_faces(faces);
+    }
+
+    fn queue_owner_font_faces(&mut self, owner: NodeId) {
+        let mut faces = Vec::new();
+        self.dom.for_each_owner_font_face(owner, |descriptors| {
+            if let Some(face) = pending_font_face_from_descriptors(descriptors) {
+                faces.push(face);
+            }
+        });
+        self.add_font_faces(faces);
+    }
+
+    fn add_font_faces(&mut self, faces: Vec<PendingFontFace>) {
         let mut has_new = false;
         for face in faces {
             let key = face.key();
@@ -3981,6 +4163,8 @@ thread_local! {
     pub(crate) static LAYOUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static BOX_STYLE_COMPARISONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    // Detach visits removed nodes; tests count them to bound work against page resources.
+    pub(crate) static DETACH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // A flush looks at nodes in several steps, and any that looks at all of them makes one new color
@@ -5216,6 +5400,255 @@ mod tests {
         assert!(log.has(node(5, 2)));
         assert!(log.has(node(5, 3)));
         assert!(!log.has(node(5, 4)));
+    }
+
+    fn stream_variant(
+        html: &str,
+        sizes: &[usize],
+        partial: bool,
+    ) -> (String, Vec<String>, Vec<Option<[i64; 4]>>) {
+        FETCH_LOG.with(|log| log.borrow_mut().clear());
+        let mut stream = DocumentStream::open(
+            "https://stream.test/",
+            true,
+            false,
+            800,
+            600,
+            false,
+            FontRegistry::new(),
+            Arc::new(KitesurfNetProvider::new()),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let bytes = html.as_bytes();
+        let mut at = 0;
+        let mut index = 0;
+        while at < bytes.len() {
+            let wanted = sizes
+                .get(index % sizes.len())
+                .copied()
+                .unwrap_or(bytes.len());
+            let end = (at + wanted.max(1)).min(bytes.len());
+            stream.feed(&bytes[at..end]);
+            at = end;
+            index += 1;
+            if partial && at < bytes.len() {
+                stream.layout_partial(0.0);
+            }
+        }
+        let mut doc = stream.finish();
+        let dom = doc.dom.inner_html(doc.dom.root());
+        let requests = FETCH_LOG.with(|log| {
+            log.borrow_mut()
+                .drain(..)
+                .map(|(url, kind)| format!("{kind} {url}"))
+                .collect()
+        });
+        doc.resolve_layout(0.0);
+        let mut rects = Vec::new();
+        for (id, links) in doc.dom.iter_nodes() {
+            if links.kind != NodeKind::Element {
+                continue;
+            }
+            let rect = doc.layout.bounding_client_rect(id).map(|rect| {
+                let round = |value: f32| (value * 1000.0).round() as i64;
+                [
+                    round(rect.x),
+                    round(rect.y),
+                    round(rect.width),
+                    round(rect.height),
+                ]
+            });
+            rects.push(rect);
+        }
+        (dom, requests, rects)
+    }
+
+    const STREAM_PAGE: &str = concat!(
+        "<!doctype html><html><head><link rel=stylesheet href=/a.css>",
+        "<style>p{color:rgb(1,2,3)} @font-face{font-family:F;src:url(/f.woff2)}</style>",
+        "</head><body><p id=p>caf\u{e9} \u{4e2d}\u{6587} \u{1f600}</p>",
+        "<img src=/a.png><svg viewBox='0 0 10 10'><image href=/b.png/></svg>",
+        "<table>foster<tr><td>cell</td></tr></table>",
+        "<p><b>bold <i>italic</p> tail</p></body></html>"
+    );
+
+    #[test]
+    fn streaming_chunks_match_one_shot_dom_resources_and_rects() {
+        let one = stream_variant(STREAM_PAGE, &[STREAM_PAGE.len()], false);
+        let bytes = stream_variant(STREAM_PAGE, &[1], false);
+        let random = stream_variant(STREAM_PAGE, &[1, 2, 5, 3, 11, 7, 4, 13, 2, 9], false);
+        assert_eq!(bytes.0, one.0, "1-byte DOM");
+        assert_eq!(random.0, one.0, "random DOM");
+        assert_eq!(bytes.1, one.1, "1-byte resources");
+        assert_eq!(random.1, one.1, "random resources");
+        assert_eq!(bytes.2, one.2, "1-byte rects");
+        assert_eq!(random.2, one.2, "random rects");
+        let partial = stream_variant(STREAM_PAGE, &[3, 7, 2, 11, 5], true);
+        assert_eq!(partial.0, one.0, "partial DOM");
+        assert_eq!(partial.1, one.1, "partial resources");
+        assert_eq!(partial.2, one.2, "partial rects");
+    }
+
+    fn open_stream() -> DocumentStream {
+        DocumentStream::open(
+            "https://stream.test/",
+            true,
+            false,
+            800,
+            600,
+            false,
+            FontRegistry::new(),
+            Arc::new(KitesurfNetProvider::new()),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+    }
+
+    fn element_rects(doc: &WaveDoc) -> Vec<Option<[i64; 4]>> {
+        let mut rects = Vec::new();
+        for (id, links) in doc.dom.iter_nodes() {
+            if links.kind != NodeKind::Element {
+                continue;
+            }
+            let rect = doc.layout.bounding_client_rect(id).map(|rect| {
+                let round = |value: f32| (value * 1000.0).round() as i64;
+                [
+                    round(rect.x),
+                    round(rect.y),
+                    round(rect.width),
+                    round(rect.height),
+                ]
+            });
+            rects.push(rect);
+        }
+        rects
+    }
+
+    fn boxes_laid_out(doc: &WaveDoc) -> u32 {
+        (doc.layout.boxes().len() as u32).saturating_sub(doc.layout.last_cache_hits())
+    }
+
+    fn count_pass(doc: &WaveDoc, last_pass: &mut usize) -> u32 {
+        let pass = LAYOUT_PASSES.get();
+        if pass == *last_pass {
+            return 0;
+        }
+        *last_pass = pass;
+        boxes_laid_out(doc)
+    }
+
+    fn stream_chunked(html: &str, size: usize, stride: usize) -> (Vec<Option<[i64; 4]>>, u32) {
+        LAYOUT_PASSES.set(0);
+        let mut stream = open_stream();
+        let bytes = html.as_bytes();
+        let mut at = 0;
+        let mut chunks = 0;
+        let mut laid_out = 0;
+        let mut last_pass = 0;
+        while at < bytes.len() {
+            let end = (at + size).min(bytes.len());
+            stream.feed(&bytes[at..end]);
+            at = end;
+            chunks += 1;
+            if at < bytes.len() && chunks % stride == 0 {
+                stream.layout_partial(0.0);
+                laid_out += count_pass(&stream.doc, &mut last_pass);
+            }
+        }
+        let mut doc = stream.finish();
+        doc.resolve_layout(0.0);
+        laid_out += count_pass(&doc, &mut last_pass);
+        (element_rects(&doc), laid_out)
+    }
+
+    const STREAM_DOCS: [&str; 12] = [
+        "<!doctype html><style>li:last-child{padding-right:11px} ul li:nth-last-child(2){padding-left:7px}</style><ul><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ul>",
+        "<!doctype html><style>table{border-collapse:collapse} td{padding:3px} tr:last-child td{padding-bottom:15px}</style><div>before</div><table>stray text<div>block</div><tr><td>cell</td><td>two</td></tr><tr><td>three</td><td>four</td></tr></table>",
+        "<!doctype html><style>b{font-weight:bold} i{font-style:italic} p{padding:2px}</style><p><b>bold <i>italic</b> after</i> tail</p><div><b>a<i>b</b>c</i></div>",
+        "<!doctype html><style>div>span:last-child{padding-right:20px} p:nth-last-child(2){margin-bottom:7px} h1+p{margin-top:13px} h1~p{padding-left:5px}</style><div><span>1</span><span>2</span><span>3</span></div><section><p>a</p><p>b</p><p>c</p></section><h1>t</h1><p>x</p><h1>u</h1><p>y</p>",
+        "<!doctype html><body><p class=a>one</p><style>.a{color:red;padding:5px} p:last-child{margin-top:9px}</style><p class=a>two</p></body>",
+        "<!doctype html><style>p{font-size:17px;width:120px}</style><p>hello world caf\u{e9} \u{4e2d}\u{6587} \u{1f600} end</p><p>supercalifragilistic word</p>",
+        "<!doctype html><style>details{padding:4px} summary{font-weight:bold}</style><details open><summary>open</summary><p>inside open</p></details><details><summary>closed</summary><p>hidden</p></details>",
+        "<!doctype html><style>.f{float:left;width:45px;height:20px} .c{clear:both} p{margin:0}</style><div class=f>a</div><div class=f>b</div><p>text beside floats and more text to wrap around them</p><div class=c>cleared</div>",
+        "<!doctype html><style>.row{display:flex;gap:6px} .row>div{flex:1;padding:3px}</style><div class=row><div>a</div><div>bb</div><div>ccc</div></div>",
+        "<!doctype html><html><head><style>html[lang=fr] p{padding-left:11px} body[class=late] p{margin-top:5px}</style></head><body><p>first</p><html lang=fr><body class=late><p>second</p></body></html>",
+        "<!doctype html><style>p:empty{height:23px} h1+p{margin-top:13px} h1~p{padding-left:7px}</style><h1>t</h1><p></p><p>a</p><h1>u</h1><p>b</p><div></div>",
+        "<!doctype html><style>table{width:200px} tr:last-child td{padding-bottom:15px} td:first-child{width:60px}</style><table>stray<b>bold<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>",
+    ];
+
+    #[test]
+    fn partial_layout_chunks_match_one_shot_rects() {
+        for (index, base) in STREAM_DOCS.iter().enumerate() {
+            let mut html = String::from(*base);
+            for _ in 0..24 {
+                html.push_str("<p class=pad>padding text for streaming layout checks</p>");
+            }
+            let one = stream_chunked(&html, html.len(), 1).0;
+            for size in [1usize, 7, 64, 1000] {
+                let stride = if size <= 7 { 16 } else { 1 };
+                let chunked = stream_chunked(&html, size, stride).0;
+                assert_eq!(
+                    chunked, one,
+                    "document {index} differs with {size}-byte chunks every {stride}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_layout_does_not_relay_out_the_page() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>p{margin:0;line-height:16px}</style></head><body>",
+        );
+        for index in 0..2000 {
+            html.push_str(&format!("<p>paragraph number {index} with some text</p>"));
+        }
+        html.push_str("</body></html>");
+        let one_shot = stream_chunked(&html, html.len(), 1).1;
+        let chunk = (html.len() + 19) / 20;
+        assert_eq!((html.len() + chunk - 1) / chunk, 20, "twenty chunks");
+        let chunked = stream_chunked(&html, chunk, 1).1;
+        assert!(
+            chunked < one_shot * 2,
+            "chunked laid out {chunked} boxes, one shot {one_shot}"
+        );
+    }
+
+    #[test]
+    fn an_open_style_waits_for_its_end_tag_during_partial_layout() {
+        let mut stream = DocumentStream::open(
+            "https://stream.test/",
+            false,
+            false,
+            800,
+            600,
+            false,
+            FontRegistry::new(),
+            Arc::new(KitesurfNetProvider::new()),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        stream.feed(b"<!doctype html><html><head><style>@font-face{font-family:F;src:url(/f.woff2)}p{color:rgb(1,2,3)}");
+        stream.layout_partial(0.0);
+        assert!(
+            stream.doc.declared_font_faces.is_empty(),
+            "an open style must not parse"
+        );
+        stream.feed(b"</style></head><body><p id=p>x</p></body></html>");
+        assert_eq!(stream.doc.declared_font_faces.len(), 1);
+        let mut doc = stream.finish();
+        doc.resolve_layout(0.0);
+        let paragraph = doc.dom.get_element_by_id("p").expect("paragraph");
+        let color = *doc
+            .dom
+            .computed_style(paragraph)
+            .expect("style")
+            .get_color();
+        assert_eq!(
+            color,
+            style::color::AbsoluteColor::srgb_legacy(1, 2, 3, 1.0)
+        );
     }
 
     #[test]

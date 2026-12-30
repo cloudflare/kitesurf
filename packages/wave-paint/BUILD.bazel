@@ -8,11 +8,13 @@ exports_files(
 )
 
 _DEPS = [
+    "//packages/sand",
     "//packages/wave-dom:wave_dom",
     "//packages/wave-layout:wave_layout",
     "//packages/wave-text:wave_text",
     "@crates//:data-url",
     "@crates//:kurbo",
+    "@crates//:markup5ever",
     "@crates//:roxmltree",
     "@crates//:rustc-hash",
     "@crates//:stylo",

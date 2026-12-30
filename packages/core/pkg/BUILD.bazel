@@ -37,7 +37,7 @@ _FILES = [
             "--postprocess",
             exec_path(core),
         ] + (
-            ["--keep-names"] if prefix else select({
+            ["--keep-names"] if True else select({
                 "//scripts/hotpath:wasm_enabled": ["--keep-names"],
                 "//conditions:default": [],
             })

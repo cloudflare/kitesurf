@@ -17,8 +17,9 @@ const INLINE_LANG_BYTES: usize = 16;
 struct Slot {
     key: u64,
     font_key: u64,
-    text: [u8; INLINE_TEXT_BYTES],
-    lang: [u8; INLINE_LANG_BYTES],
+    /// The text bytes packed little-endian, so equal keys mean equal strings.
+    text: (u64, u64, u64),
+    lang: (u64, u64),
     /// Text length in bits 0..8, language length in bits 8..16.
     lens: u16,
     font: u32,
@@ -28,12 +29,30 @@ struct Slot {
 const EMPTY: Slot = Slot {
     key: 0,
     font_key: 0,
-    text: [0; INLINE_TEXT_BYTES],
-    lang: [0; INLINE_LANG_BYTES],
+    text: (0, 0, 0),
+    lang: (0, 0),
     lens: 0,
     font: NO_FONT,
     weight: 0.0,
 };
+
+/// Pack up to 24 bytes little-endian, with no string compare on a hit.
+fn pack_text(bytes: &[u8]) -> (u64, u64, u64) {
+    let mut words = [0u64; 3];
+    for (index, &byte) in bytes.iter().enumerate() {
+        words[index / 8] |= u64::from(byte) << ((index % 8) * 8);
+    }
+    (words[0], words[1], words[2])
+}
+
+/// Pack up to 16 bytes little-endian, with no string compare on a hit.
+fn pack_lang(bytes: &[u8]) -> (u64, u64) {
+    let mut words = [0u64; 2];
+    for (index, &byte) in bytes.iter().enumerate() {
+        words[index / 8] |= u64::from(byte) << ((index % 8) * 8);
+    }
+    (words[0], words[1])
+}
 
 /// Direct-mapped cache of font lookups, valid for one state of the registry.
 #[derive(Clone, Debug)]
@@ -42,8 +61,8 @@ pub struct FontChoices {
     fonts: usize,
     /// Empty until the first lookup, then `SLOTS` long.
     slots: Vec<Slot>,
-    /// The answer given last, so a repeated piece skips the hash and the probe.
-    last: Slot,
+    /// Index of the slot that answered last, so a repeated piece skips the hash and the probe.
+    last: Option<usize>,
 }
 
 impl Default for FontChoices {
@@ -52,7 +71,7 @@ impl Default for FontChoices {
             generation: 0,
             fonts: 0,
             slots: Vec::new(),
-            last: EMPTY,
+            last: None,
         }
     }
 }
@@ -65,19 +84,20 @@ impl FontChoices {
             self.generation = fonts.generation();
             self.fonts = fonts.len();
             self.slots.clear();
-            self.last = EMPTY;
+            self.last = None;
         }
     }
 
-    /// Whether `self.last` holds the answer for this key and text.
+    /// Whether `slot` holds the answer for this key and text.
     #[inline]
-    fn is_last(&self, font_key: u64, text: &str, lang: &str, lens: u16) -> bool {
-        let last = &self.last;
-        last.key != 0
-            && last.font_key == font_key
-            && last.lens == lens
-            && &last.text[..text.len()] == text.as_bytes()
-            && &last.lang[..lang.len()] == lang.as_bytes()
+    fn matches(
+        slot: &Slot,
+        font_key: u64,
+        text: (u64, u64, u64),
+        lang: (u64, u64),
+        lens: u16,
+    ) -> bool {
+        slot.font_key == font_key && slot.lens == lens && slot.text == text && slot.lang == lang
     }
 
     /// The font and weight for `text` in a style whose font selection hashes to `font_key`.
@@ -95,8 +115,13 @@ impl FontChoices {
             return resolve();
         }
         let lens = text.len() as u16 | ((lang.len() as u16) << 8);
-        if self.is_last(font_key, text, lang, lens) {
-            return FontId::from_index(self.last.font).map(|font| (font, self.last.weight));
+        let text_key = pack_text(text.as_bytes());
+        let lang_key = pack_lang(lang.as_bytes());
+        if let Some(last) = self.last {
+            let slot = &self.slots[last];
+            if Self::matches(slot, font_key, text_key, lang_key, lens) {
+                return FontId::from_index(slot.font).map(|font| (font, slot.weight));
+            }
         }
         if self.slots.is_empty() {
             self.slots.resize(SLOTS, EMPTY);
@@ -104,32 +129,26 @@ impl FontChoices {
         // Zero marks an empty slot.
         let key = lookup_key(font_key, text, language) | 1;
         let index = (key >> 1) as usize & (SLOTS - 1);
-        let slot = self.slots[index];
-        if slot.key != key
-            || slot.font_key != font_key
-            || slot.lens != lens
-            || &slot.text[..text.len()] != text.as_bytes()
-            || &slot.lang[..lang.len()] != lang.as_bytes()
-        {
+        let slot = &self.slots[index];
+        if slot.key != key || !Self::matches(slot, font_key, text_key, lang_key, lens) {
             let found = resolve();
             let (font, weight) =
                 found.map_or((NO_FONT, 0.0), |(font, weight)| (font.index(), weight));
-            let mut entry = Slot {
+            let entry = Slot {
                 key,
                 font_key,
-                text: [0; INLINE_TEXT_BYTES],
-                lang: [0; INLINE_LANG_BYTES],
+                text: text_key,
+                lang: lang_key,
                 lens,
                 font,
                 weight,
             };
-            entry.text[..text.len()].copy_from_slice(text.as_bytes());
-            entry.lang[..lang.len()].copy_from_slice(lang.as_bytes());
             self.slots[index] = entry;
-            self.last = entry;
+            self.last = Some(index);
             return found;
         }
-        self.last = slot;
+        self.last = Some(index);
+        let slot = &self.slots[index];
         FontId::from_index(slot.font).map(|font| (font, slot.weight))
     }
 }
@@ -161,65 +180,4 @@ pub fn fnv1a(hash: u64, bytes: impl Iterator<Item = u8>) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{lookup_key, FontChoices, EMPTY, SLOTS};
-    use crate::fonts::FontId;
-
-    #[test]
-    fn choice_for_a_tag_with_script_and_region_is_kept() {
-        let mut choices = FontChoices::default();
-        let found = Some((FontId::from_index(0).expect("id"), 400.0));
-        choices.get_or_resolve(1, "a", Some("zh-Hans-CN"), || found);
-        let again = choices.get_or_resolve(1, "a", Some("zh-Hans-CN"), || panic!("not kept"));
-        assert_eq!(again.map(|(font, _)| font.index()), Some(0));
-        let other = choices.get_or_resolve(1, "a", Some("zh-Hant-TW"), || None);
-        assert!(other.is_none());
-    }
-
-    #[test]
-    fn repeated_style_and_text_reuses_the_last_answer() {
-        let mut choices = FontChoices::default();
-        let first = choices.get_or_resolve(1, "w", None, || {
-            Some((FontId::from_index(2).expect("id"), 400.0))
-        });
-        let again = choices.get_or_resolve(1, "w", None, || panic!("not reused"));
-        assert_eq!(
-            again.map(|(font, weight)| (font.index(), weight)),
-            first.map(|(font, weight)| (font.index(), weight))
-        );
-        assert!(choices.get_or_resolve(2, "w", None, || None).is_none());
-        assert!(choices.get_or_resolve(1, "x", None, || None).is_none());
-        assert!(choices
-            .get_or_resolve(1, "w", Some("fr"), || None)
-            .is_none());
-    }
-
-    #[test]
-    fn colliding_key_does_not_reuse_another_text() {
-        let mut choices = FontChoices::default();
-        let first = choices.get_or_resolve(1, "a", None, || {
-            Some((FontId::from_index(0).expect("id"), 400.0))
-        });
-        assert_eq!(
-            first.map(|(font, weight)| (font.index(), weight)),
-            Some((0, 400.0))
-        );
-        let key = lookup_key(1, "b", None) | 1;
-        let index = (key >> 1) as usize & (SLOTS - 1);
-        let mut forged = EMPTY;
-        forged.key = key;
-        forged.font_key = 1;
-        forged.text[0] = b'a';
-        forged.lens = 1;
-        forged.font = 0;
-        forged.weight = 400.0;
-        choices.slots[index] = forged;
-        let second = choices.get_or_resolve(1, "b", None, || {
-            Some((FontId::from_index(1).expect("id"), 700.0))
-        });
-        assert_eq!(
-            second.map(|(font, weight)| (font.index(), weight)),
-            Some((1, 700.0))
-        );
-    }
-}
+mod tests;

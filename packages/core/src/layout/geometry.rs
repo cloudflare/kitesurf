@@ -7,7 +7,7 @@
 
 use std::panic;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use kurbo::Affine;
 use serde::Serialize;
@@ -33,6 +33,7 @@ use crate::layout::scroll::{
 };
 use crate::wave_doc::WaveDoc;
 use crate::{emulated_color_scheme, DomHandle, LayoutMode};
+type ClipMemo = FxHashMap<NodeId, Option<(bool, bool, Option<[f32; 4]>, Option<[f32; 4]>)>>;
 
 pub(crate) fn svg_natural_dimensions(
     width: Option<f32>,
@@ -57,7 +58,7 @@ pub(crate) fn svg_natural_dimensions(
     }
 }
 
-// The TypeScript shape of a serialized Rect (getBoundingClientRect).
+// The TypeScript shape of a rect as PageScript builds it (getBoundingClientRect).
 #[wasm_bindgen(typescript_custom_section)]
 const TS_RECT: &str = r#"
 export interface KsLayoutRect {
@@ -69,55 +70,43 @@ export interface KsLayoutRect {
 }
 "#;
 
-#[derive(Serialize)]
 pub(crate) struct Rect {
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) width: f32,
     pub(crate) height: f32,
-    #[serde(rename = "hasBox", skip_serializing_if = "Option::is_none")]
     pub(crate) has_box: Option<bool>,
 }
 
-/// A rect widened to f64 so JSON round-trips to the same JS number as `JsValue::from(f32)`.
-#[derive(Serialize)]
-struct JsonRect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    #[serde(rename = "hasBox", skip_serializing_if = "Option::is_none")]
-    has_box: Option<bool>,
+/// Each rect is `x, y, width, height` and a `hasBox` code: 0 none, 1 false, 2 true.
+const RECT_NUMBERS: usize = 5;
+
+pub(super) fn push_rect_numbers(rect: &Rect, numbers: &mut Vec<f64>) {
+    numbers.extend([
+        f64::from(rect.x),
+        f64::from(rect.y),
+        f64::from(rect.width),
+        f64::from(rect.height),
+    ]);
+    numbers.push(match rect.has_box {
+        None => 0.0,
+        Some(false) => 1.0,
+        Some(true) => 2.0,
+    });
 }
 
-impl JsonRect {
-    fn from_rect(rect: &Rect) -> Option<Self> {
-        let finite = [rect.x, rect.y, rect.width, rect.height]
-            .iter()
-            .all(|value| value.is_finite());
-        finite.then(|| Self {
-            x: f64::from(rect.x),
-            y: f64::from(rect.y),
-            width: f64::from(rect.width),
-            height: f64::from(rect.height),
-            has_box: rect.has_box,
-        })
-    }
+fn rect_to_numbers(rect: &Rect) -> Vec<f64> {
+    let mut numbers = Vec::with_capacity(RECT_NUMBERS);
+    push_rect_numbers(rect, &mut numbers);
+    numbers
 }
 
-fn rect_to_js(rect: &Rect) -> Result<JsValue, JsError> {
-    match JsonRect::from_rect(rect) {
-        Some(json) => crate::json_js::to_js(&json),
-        None => serde_wasm_bindgen::to_value(rect).map_err(|e| JsError::new(&e.to_string())),
+fn rects_to_numbers(rects: &[Rect]) -> Vec<f64> {
+    let mut numbers = Vec::with_capacity(rects.len() * RECT_NUMBERS);
+    for rect in rects {
+        push_rect_numbers(rect, &mut numbers);
     }
-}
-
-fn rects_to_js(rects: &[Rect]) -> Result<JsValue, JsError> {
-    let json: Option<Vec<JsonRect>> = rects.iter().map(JsonRect::from_rect).collect();
-    match json {
-        Some(json) => crate::json_js::to_js(&json),
-        None => serde_wasm_bindgen::to_value(rects).map_err(|e| JsError::new(&e.to_string())),
-    }
+    numbers
 }
 
 /// Left, top, width and height from the corner of the screen. They are doubles, so that the edges
@@ -317,27 +306,62 @@ fn text_piece(view: LayoutView<'_>, piece: Piece) -> Piece {
 /// The evicted text that `node` is in, or else the nearest element around it. An element can be in
 /// several, because blocks in an inline element split it.
 fn evicted_inline_fragments(doc: &Document, view: LayoutView<'_>, node: NodeId) -> Vec<FragmentId> {
-    let mut current = Some(node);
+    let mut evicted = Vec::new();
+    let mut has_inline = false;
+    note_fragment_lookup();
+    collect_evicted_pieces(view, node, &mut evicted, &mut has_inline);
+    // A node with its own inline root is in an inline context here, so an evicted text that it
+    // needs is in that root; only nodes without one look for an ancestor's.
+    if !evicted.is_empty() || has_inline {
+        return evicted;
+    }
+    let mut current = flat_tree_parent(doc, node);
     let mut seen = FxHashSet::default();
     while let Some(id) = current.filter(|&id| seen.insert(id)) {
-        let mut evicted = Vec::new();
+        let mut has_inline = false;
         note_fragment_lookup();
-        for piece in view.own_pieces(id).map(|piece| text_piece(view, piece)) {
-            if view.is_evicted_inline(piece) {
-                evicted.push(FragmentId::from(piece));
-            }
-        }
-        for piece in view.inline_pieces(id) {
-            if view.is_evicted_inline(piece) {
-                evicted.push(FragmentId::from(piece));
-            }
-        }
+        collect_evicted_pieces(view, id, &mut evicted, &mut has_inline);
         if !evicted.is_empty() {
             return evicted;
         }
         current = flat_tree_parent(doc, id);
     }
     Vec::new()
+}
+
+/// Add the evicted pieces of `node` to `evicted`, and note whether it has an inline root.
+fn collect_evicted_pieces(
+    view: LayoutView<'_>,
+    node: NodeId,
+    evicted: &mut Vec<FragmentId>,
+    has_inline: &mut bool,
+) {
+    for piece in view.own_pieces(node).map(|piece| text_piece(view, piece)) {
+        if view.is_evicted_inline(piece) {
+            evicted.push(FragmentId::from(piece));
+        }
+    }
+    for piece in view.inline_pieces(node) {
+        *has_inline = true;
+        if view.is_evicted_inline(piece) {
+            evicted.push(FragmentId::from(piece));
+        }
+    }
+}
+
+/// Whether `id` is in columns that may have cut evicted text.
+fn fragment_in_columns(view: LayoutView<'_>, id: FragmentId) -> bool {
+    let mut current = Some(view.piece(id));
+    let mut found = false;
+    while let Some(piece) = current {
+        if view.column_info(piece).is_some() {
+            found = true;
+        } else if view.is_evicted_inline(piece) {
+            found = false;
+        }
+        current = view.parent(piece);
+    }
+    found
 }
 
 /// Whether the piece has a sized box of its own. What stands in for the lines of an inline element
@@ -394,14 +418,34 @@ fn node_shape_state(doc: &WaveDoc, node: NodeId) -> NodeShape {
 /// needs none, so reading every paragraph of a page leaves the offscreen ones evicted.
 pub(crate) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
     let has_evicted = doc.layout.with_view(&doc.dom, |view| view.has_evicted());
-    if !has_evicted && !doc.layout.has_freed_blocks() {
+    let has_freed = doc.layout.has_freed_blocks();
+    if !has_evicted && !has_freed {
+        return;
+    }
+    let state = node_shape_state(doc, node);
+    let (evicted, in_columns) = doc.layout.with_view(&doc.dom, |view| {
+        let evicted = if state.sized || !state.has_evicted {
+            Vec::new()
+        } else {
+            evicted_inline_fragments(&doc.dom, view, node)
+        };
+        let in_columns =
+            state.has_evicted && state.first.is_some_and(|id| fragment_in_columns(view, id));
+        (evicted, in_columns)
+    });
+    let needs_block = !state.live && has_freed;
+    if !needs_block && !in_columns && evicted.is_empty() {
         return;
     }
     // A script can read all of a long page between two frames. Callers read one node at a time, so
     // no text that this takes the lines from is still needed.
     doc.layout.evict_far_text();
-    let mut state = node_shape_state(doc, node);
-    if !state.live && doc.layout.has_freed_blocks() {
+    let mut state = if has_freed {
+        node_shape_state(doc, node)
+    } else {
+        state
+    };
+    if !state.live && has_freed {
         {
             let WaveDoc {
                 dom, layout, text, ..
@@ -1049,6 +1093,7 @@ fn clip_path_edges(doc: &WaveDoc, node: NodeId, [l, t, r, b]: [f32; 4]) -> Optio
 
 fn clip_to_containing_blocks(
     doc: &WaveDoc,
+    memo: &mut ClipMemo,
     target: NodeId,
     root: Option<NodeId>,
     scroll_margin: &[f32],
@@ -1083,13 +1128,18 @@ fn clip_to_containing_blocks(
         if Some(node) == root_element || (is_body && body_propagates) {
             continue;
         }
-        let (clip_x, clip_y) = overflow_clips(&doc.dom, node);
-        let border_box =
-            has_clip_path(&doc.dom, node).then(|| rect_edges(&bounding_rect_for_node(doc, node)));
-        let shape_clip = match border_box {
-            Some(edges) => Some(clip_path_edges(doc, node, edges)?),
-            None => None,
-        };
+        let cached = *memo.entry(node).or_insert_with(|| {
+            let (clip_x, clip_y) = overflow_clips(&doc.dom, node);
+            let has_shape = has_clip_path(&doc.dom, node);
+            let border_box = (has_shape || clip_x || clip_y)
+                .then(|| rect_edges(&bounding_rect_for_node(doc, node)));
+            let shape_clip = match border_box {
+                Some(edges) if has_shape => Some(clip_path_edges(doc, node, edges)?),
+                _ => None,
+            };
+            Some((clip_x, clip_y, border_box, shape_clip))
+        });
+        let (clip_x, clip_y, border_box, shape_clip) = cached?;
         if !clip_x && !clip_y && shape_clip.is_none() {
             continue;
         }
@@ -1205,19 +1255,14 @@ fn in_rendered_flat_tree(doc: &Document, node: NodeId) -> bool {
 }
 
 fn is_fixed_offset_parent(doc: &Document, node: NodeId) -> bool {
-    if doc.element(node).is_none() || !generates_box(doc, node) {
-        return false;
-    }
     let Some(styles) = doc.primary_styles(node) else {
         return false;
     };
     !is_display_contents(doc, node) && establishes_fixed_containing_block(&styles)
 }
 
+/// The offset parent of `node`, which must generate a box: then each flat-tree ancestor does too.
 fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Option<NodeId> {
-    if !in_rendered_flat_tree(doc, node) {
-        return None;
-    }
     // Without shadow roots, each flat-tree ancestor is a DOM ancestor too.
     // Only slotted content needs the extra walk to exclude shadow-only parents.
     let has_shadow_roots = doc.has_shadow_roots();
@@ -1244,7 +1289,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
         let Some(p) = doc.links(pid) else {
             break;
         };
-        if p.kind == NodeKind::Element && generates_box(doc, pid) {
+        if p.kind == NodeKind::Element {
             let styles = doc.primary_styles(pid);
             let p_position = styles
                 .as_deref()
@@ -1353,19 +1398,16 @@ impl DomHandle {
         ]
     }
 
-    #[wasm_bindgen(
-        js_name = "getBoundingClientRect",
-        unchecked_return_type = "KsLayoutRect | null"
-    )]
-    pub fn get_bounding_client_rect(&self, node_id: u32) -> Result<JsValue, JsError> {
+    #[wasm_bindgen(js_name = "getBoundingClientRect")]
+    pub fn get_bounding_client_rect(&self, node_id: u32) -> Option<Vec<f64>> {
         if self.layout_mode.get() == LayoutMode::Off {
-            return rect_to_js(&Rect::ZERO);
+            return Some(rect_to_numbers(&Rect::ZERO));
         }
         let internal_id = self.resolve_node_id(node_id);
         self.materialize_skipped_ancestors(internal_id);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(doc) => doc,
-            Err(_) => return Ok(JsValue::NULL),
+            Err(_) => return None,
         };
         let rect_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let Some(node) = internal_id else {
@@ -1376,28 +1418,28 @@ impl DomHandle {
         }));
         drop(doc);
         let rect = rect_result.unwrap_or(Rect::ZERO);
-        rect_to_js(&rect)
+        Some(rect_to_numbers(&rect))
     }
 
     /// Per-line content rects for `DOM.getContentQuads`: one rect per line box
     /// for an inline node, and the single border box otherwise.
-    #[wasm_bindgen(js_name = "getContentRects", unchecked_return_type = "KsLayoutRect[]")]
-    pub fn get_content_rects(&self, node_id: u32) -> Result<JsValue, JsError> {
+    #[wasm_bindgen(js_name = "getContentRects")]
+    pub fn get_content_rects(&self, node_id: u32) -> Option<Vec<f64>> {
         if self.layout_mode.get() == LayoutMode::Off {
-            return rects_to_js(&[]);
+            return Some(Vec::new());
         }
         let internal_id = self.resolve_node_id(node_id);
         self.materialize_skipped_ancestors(internal_id);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(doc) => doc,
-            Err(_) => return Ok(JsValue::NULL),
+            Err(_) => return None,
         };
         let rects = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             internal_id.map_or_else(Vec::new, |node| content_rects(&mut doc, node))
         }))
         .unwrap_or_default();
         drop(doc);
-        rects_to_js(&rects)
+        Some(rects_to_numbers(&rects))
     }
 
     /// ResizeObserver's two boxes in one call: `[contentWidth, contentHeight, borderWidth,
@@ -1453,6 +1495,7 @@ impl DomHandle {
         let mut numbers = Vec::with_capacity(targets.len() * NUMBERS_PER_TARGET);
         let mut targets = targets.iter();
         let margins = margins.chunks_exact(VALUES_PER_OBSERVER);
+        let mut clip_memo = ClipMemo::default();
         for (observer, margins) in observers.chunks_exact(2).zip(margins) {
             let connected = |doc: &WaveDoc, id: u32| {
                 let id = self.resolve_node_id(id)?;
@@ -1471,6 +1514,7 @@ impl DomHandle {
                     }
                     intersection_geometry_for(
                         doc,
+                        &mut clip_memo,
                         target,
                         root,
                         root_margin,
@@ -1516,6 +1560,7 @@ fn node_connected(doc: &Document, node: NodeId) -> bool {
 
 fn intersection_geometry_for(
     doc: &WaveDoc,
+    clip_memo: &mut ClipMemo,
     target_internal: Option<NodeId>,
     root_internal: Option<NodeId>,
     root_margin: &[f32],
@@ -1593,6 +1638,7 @@ fn intersection_geometry_for(
         .then(|| {
             clip_to_containing_blocks(
                 doc,
+                clip_memo,
                 target_node,
                 root_internal,
                 scroll_margin,

@@ -5,7 +5,7 @@
 //! Elements that come, go or move in a list of blocks: a message, a line of a log, a row of a feed.
 //! Only the boxes in the gap that the change left are built again.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
 use wave_dom::child_changes::{ChildChange, ChildPlace};
 use wave_dom::flat_tree::flat_parent;
@@ -14,7 +14,7 @@ use wave_text::TextContext;
 
 use super::blocks::NewContent;
 use crate::box_builder::{build_children, list_around, number_before_first, NewChildren};
-use crate::box_tree::is_inline_level_box;
+use crate::box_tree::{is_inline_level_box, BoxKind};
 use crate::dirty_nodes::DirtyNodes;
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 use crate::{BoxId, LayoutEngine};
@@ -34,6 +34,12 @@ pub(super) struct Edits<'a> {
     changes: Vec<ChildChange>,
     rebuilt: FxHashSet<NodeId>,
     doc: &'a Document,
+    /// A change patched boxes without laying them out, so the rest only patch too.
+    pub(super) patched: bool,
+    /// Blocks that a change of this edit made. They have no fragment to be found by yet.
+    made: FxHashMap<NodeId, BoxId>,
+    /// A change laid out a block in place, which a later patch makes stale.
+    pub(super) laid_out: bool,
 }
 
 /// Neighbors in a list of children, and what is between them. Both keep their boxes, and a missing
@@ -102,6 +108,9 @@ impl<'a> Edits<'a> {
             rebuilt,
             changes: live,
             doc,
+            patched: false,
+            made: FxHashMap::default(),
+            laid_out: false,
         };
         // A node comes after those around it in the list. So if one of them is built again, that is
         // known here.
@@ -205,7 +214,7 @@ fn is_small(doc: &Document, root: NodeId) -> bool {
 
 /// The children of the elements that are left out do not all go into the box of the element, one
 /// after the other.
-fn is_plain_parent(doc: &Document, node: NodeId) -> bool {
+pub(crate) fn is_plain_parent(doc: &Document, node: NodeId) -> bool {
     doc.element(node).is_some_and(|element| {
         let name: &str = doc.tag_name(element);
         element.shadow_root().is_none()
@@ -213,11 +222,29 @@ fn is_plain_parent(doc: &Document, node: NodeId) -> bool {
     })
 }
 
-fn is_hidden(doc: &Document, node: NodeId) -> bool {
+fn is_hidden(doc: &Document, node: NodeId, details_opened: &FxHashSet<NodeId>) -> bool {
+    let unopened = |id: &NodeId| !details_opened.contains(id);
+    if crate::box_builder::closed_details_ancestors(doc, node)
+        .iter()
+        .any(unopened)
+    {
+        return true;
+    }
     let parent = |&node: &NodeId| flat_parent(doc, node);
     std::iter::successors(Some(node), parent).any(|node| {
         doc.with_computed_style(node, |cv| cv.get_box().display.is_none())
             .unwrap_or(false)
+    })
+}
+
+/// Whether `node` or an element around it has a `::first-letter` or `::first-line`. The first
+/// letter or line can come from a child far below, and an edit can move it to another element.
+fn has_pseudo_around(doc: &Document, node: NodeId) -> bool {
+    let parent = |&node: &NodeId| flat_parent(doc, node);
+    std::iter::successors(Some(node), parent).any(|node| {
+        [PseudoElement::FirstLetter, PseudoElement::FirstLine]
+            .into_iter()
+            .any(|pseudo| doc.probe_pseudo_style(node, pseudo).is_some())
     })
 }
 
@@ -230,26 +257,56 @@ impl LayoutEngine {
         edits: &mut Edits<'_>,
     ) -> bool {
         let doc = edits.doc;
-        let has_far_rules = [PseudoElement::FirstLetter, PseudoElement::FirstLine]
-            .iter()
-            .any(|pseudo| doc.may_have_pseudo_rules(pseudo));
-        if has_far_rules || self.is_full_of_dropped() {
+        // First-line styles come from a pass, so a page with one cannot lay out in place.
+        if doc.may_have_pseudo_rules(&PseudoElement::FirstLine) || self.is_full_of_dropped() {
             return false;
         }
+        let has_far_rules = doc.may_have_pseudo_rules(&PseudoElement::FirstLetter);
+        let mut changes = Vec::with_capacity(edits.changes.len());
         for change in std::mem::take(&mut edits.changes) {
             let is_done = matches!(
                 change.place,
                 ChildPlace::New { first, last }
                     if !edits.rebuilt.contains(&first) && !edits.rebuilt.contains(&last)
             );
-            if is_done || is_hidden(doc, change.parent) {
+            if is_done || is_hidden(doc, change.parent, &self.details_opened) {
                 continue;
             }
+            if has_far_rules && has_pseudo_around(doc, change.parent) {
+                return false;
+            }
+            changes.push(change);
+        }
+        // Refuse any list that cannot stay in place before the first one lays out a block.
+        for &change in &changes {
+            if self.refuses_before_boxes(doc, edits, change) {
+                return false;
+            }
+        }
+        for change in changes {
             if self.lay_out_gap(text, edits, change).is_none() {
                 return false;
             }
         }
         true
+    }
+
+    /// Whether a change is refused without building its boxes. The checks on the new boxes run
+    /// in `lay_out_gap`, after every list here has passed.
+    fn refuses_before_boxes(&self, doc: &Document, edits: &Edits<'_>, change: ChildChange) -> bool {
+        let Some((block, _)) = self.block_of(doc, change.parent) else {
+            return true;
+        };
+        let Some(gap) = edits.gap_at(change.place, |node| self.child_block(block, node)) else {
+            return true;
+        };
+        let is_inline_dom = self
+            .boxes
+            .get(block)
+            .is_some_and(|node| node.is_inline_dom_direct());
+        is_inline_dom
+            || !self.is_every_question_known(block)
+            || self.boxes_in_gap(block, gap).is_none()
     }
 
     /// Dropped boxes and fragments keep their memory until a pass, so there must not be more of
@@ -282,8 +339,12 @@ impl LayoutEngine {
         change: ChildChange,
     ) -> Option<()> {
         let doc = edits.doc;
-        let block = self.block_of(doc, change.parent)?;
-        let gap = edits.gap_at(change.place, |node| self.child_block(block, node))?;
+        let (block, has_flow) = self.block_of(doc, change.parent)?;
+        let known = |node| {
+            let made = edits.made.get(&node).copied();
+            made.or_else(|| self.child_block(block, node))
+        };
+        let gap = edits.gap_at(change.place, known)?;
         let (gap, removed) = self.boxes_in_gap(block, gap)?;
         let list = list_around(doc, change.parent);
         let own_list = list.filter(|&list| list == change.parent);
@@ -303,11 +364,18 @@ impl LayoutEngine {
         if removed.is_empty() && new.boxes.is_empty() {
             return Some(());
         }
+        // A box that reads its inline subtree from the DOM has no boxes for these children.
         let is_plain = self.are_plain_blocks(&gap, &new)
-            && !self.boxes.has_ruby()
-            && !self.boxes.has_split_inlines()
+            && !self
+                .boxes
+                .get(block)
+                .is_some_and(|node| node.is_inline_dom_direct())
+            && !self.meets_ruby_or_split(block, &gap, &removed, &new.boxes)
             && !self.boxes.uses_anchors();
         if !is_plain {
+            return None;
+        }
+        if !has_flow && !self.can_patch(block, &gap, &new) {
             return None;
         }
         let is_at_end = gap.after.is_none();
@@ -327,6 +395,17 @@ impl LayoutEngine {
         self.boxes
             .replace_between(block, gap.before, gap.after, &new.boxes);
         let dropped = self.boxes.drop_boxes(&removed);
+        if edits.patched || !has_flow {
+            edits.patched = true;
+            for &id in &new.boxes {
+                let node = self.boxes.get(id).and_then(|node| node.node_id);
+                if let Some(node) = node.filter(|_| self.is_block_in_flow(id)) {
+                    edits.made.insert(node, id);
+                }
+            }
+            self.drop_removed_layouts(&removed);
+            return Some(());
+        }
         // Waiting boxes go in front of the first layer after them. That stays the first if there is
         // one in the box before the gap.
         let has_layers = dropped.has_layers || self.boxes.may_have_layers(&new.boxes);
@@ -339,7 +418,76 @@ impl LayoutEngine {
             is_at_end,
             changes_layers: has_layers && is_first,
         };
-        self.lay_out_block(doc, text, block, content).then_some(())
+        if self.lay_out_block(doc, text, block, content) {
+            edits.laid_out = true;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    /// Whether new children of a box without a flow get the boxes that a full build would make. In
+    /// a flex or grid container that is not so for text, ordered items and generated boxes.
+    fn can_patch(&self, block: BoxId, gap: &Gap, new: &NewChildren) -> bool {
+        match self.boxes.get(block).map(|node| node.kind) {
+            // Inline content gets anonymous blocks around it once there is a block next to it.
+            Some(BoxKind::Block) => return !self.has_loose_inline(block),
+            Some(BoxKind::Flex | BoxKind::Grid) => {}
+            _ => return false,
+        }
+        let no_pseudo = gap
+            .before
+            .into_iter()
+            .chain(gap.after)
+            .all(|id| self.boxes.made_by(id).is_none());
+        // Text between the elements that makes no box, such as a line break, is no item.
+        let is_of_element = |&id: &BoxId| self.boxes.get(id).is_some_and(|b| b.node_id.is_some());
+        let all_elements = new.boxes.iter().all(is_of_element);
+        let in_flow = new.boxes.iter().all(|&id| self.is_block_in_flow(id));
+        let no_order = self
+            .boxes
+            .children(block)
+            .chain(new.boxes.iter().copied())
+            .all(|id| self.boxes.style(id).is_none_or(|style| style.order() == 0));
+        no_pseudo && all_elements && in_flow && no_order
+    }
+
+    /// Whether inline boxes are directly in the block. All of its content in flow is of one kind,
+    /// so the first such box tells.
+    fn has_loose_inline(&self, block: BoxId) -> bool {
+        for id in self.boxes.children(block) {
+            if self.is_block_in_flow(id) {
+                return false;
+            }
+            let is_inline = self.boxes.get(id).is_some_and(|node| {
+                let style = self.boxes.style_by_id(node.style_id);
+                is_inline_level_box(node.kind, style.display)
+            });
+            if is_inline {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drop the layouts and fragments of boxes that a patched child list removed. The pass that
+    /// follows lays their block out again.
+    fn drop_removed_layouts(&mut self, removed: &[BoxId]) {
+        for &box_id in removed {
+            let Some(id) = self.cache.last_fragment(box_id) else {
+                self.cache.invalidate_box(box_id);
+                continue;
+            };
+            let own = self.fragments.get(id).map(|fragment| fragment.box_id);
+            let boxes = self.fragments.boxes_in(id);
+            for other in boxes.into_iter().chain(own) {
+                self.cache.invalidate_box(other);
+                self.cache.prepared.forget(other);
+            }
+            self.fragments.drop_subtree(id);
+            self.cache.invalidate_box(box_id);
+            self.cache.prepared.forget(box_id);
+        }
     }
 
     /// The number that new items of a list go on from, if it shows any. Only an item in front of
@@ -356,16 +504,16 @@ impl LayoutEngine {
         counters.number_after(self.boxes.get(before)?.node_id?)
     }
 
-    /// The box of an element with nothing but blocks in it, if that can be laid out in place. Boxes
-    /// that did more than that in the last layout have no flow.
-    fn block_of(&self, doc: &Document, node: NodeId) -> Option<BoxId> {
+    /// The box of an element with nothing but blocks in it, if that can be laid out in place. The
+    /// bool is whether the box kept a flow, which a block with floats or a flex container has not.
+    fn block_of(&self, doc: &Document, node: NodeId) -> Option<(BoxId, bool)> {
         let &[id] = self.fragments.fragments_for_node(node) else {
             return None;
         };
-        self.fragments.flow(id)?;
+        let has_flow = self.fragments.flow(id).is_some();
         let box_id = self.fragments.get(id)?.box_id;
         let is_own = self.boxes.get(box_id)?.node_id == Some(node);
-        (is_own && is_plain_parent(doc, node)).then_some(box_id)
+        (is_own && is_plain_parent(doc, node)).then_some((box_id, has_flow))
     }
 
     /// The box of a child that text beside it can never be in one line with. Everything on the
@@ -380,7 +528,7 @@ impl LayoutEngine {
         (is_child && self.is_block_in_flow(box_id)).then_some(box_id)
     }
 
-    fn is_block_in_flow(&self, id: BoxId) -> bool {
+    pub(crate) fn is_block_in_flow(&self, id: BoxId) -> bool {
         self.boxes.get(id).is_some_and(|node| {
             let style = self.boxes.style_by_id(node.style_id);
             !is_inline_level_box(node.kind, style.display)
@@ -429,5 +577,44 @@ impl LayoutEngine {
             .chain(new.boxes.iter().copied())
             .any(is_block_of_element);
         has_block && new.boxes.iter().all(is_known)
+    }
+
+    /// Whether the change meets ruby or a split inline, which a layout in place cannot lay out
+    /// again: around the block, directly in it, in a box that comes or goes, or in the box after
+    /// the gap, as ruby there takes space from what is above it. Those deeper in others stay.
+    fn meets_ruby_or_split(
+        &self,
+        block: BoxId,
+        gap: &Gap,
+        removed: &[BoxId],
+        added: &[BoxId],
+    ) -> bool {
+        if !self.boxes.has_ruby() && !self.boxes.has_split_inlines() {
+            return false;
+        }
+        let is_special = |id: BoxId| {
+            let Some(node) = self.boxes.get(id) else {
+                return false;
+            };
+            let is_ruby = node.kind == BoxKind::Ruby
+                || self.boxes.style(id).is_some_and(|style| {
+                    style.display.is_ruby_part() || style.display == DisplayMode::BlockRuby
+                });
+            let is_split = self.boxes.split_block_node(id).is_some()
+                || node
+                    .node_id
+                    .is_some_and(|node| self.boxes.is_split_inline(node));
+            is_ruby || is_split
+        };
+        let has_special = |id: BoxId| self.boxes.subtree_has_ruby_or_split(id);
+        let is_piece = |id: BoxId| {
+            let node = self.boxes.get(id);
+            let is_anonymous = node.is_some_and(|node| node.kind == BoxKind::AnonymousBlock);
+            is_special(id) || (is_anonymous && has_special(id))
+        };
+        self.boxes_around(block).any(is_special)
+            || removed.iter().chain(added).any(|&id| has_special(id))
+            || self.boxes.children(block).any(is_piece)
+            || (self.boxes.has_ruby() && gap.after.is_some_and(has_special))
     }
 }

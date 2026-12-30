@@ -9,7 +9,8 @@ use wave_dom::{Document, NodeId};
 use wave_text::fonts::FontRegistry;
 
 use super::{list_attrs, Builder};
-use crate::box_tree::{BoxKind, BoxTree};
+use crate::box_tree::splice::Counters;
+use crate::box_tree::BoxTree;
 use crate::BoxId;
 
 pub(crate) struct NewChildren {
@@ -17,6 +18,7 @@ pub(crate) struct NewChildren {
     pub(crate) has_loose_items: bool, // List items that count for a list around the block.
     pub(crate) has_loose_numbers: bool,
     pub(crate) reads_outside: bool, // A counter or a quote depends on the page in front of them.
+    pub(crate) changed_after: Counters, // Changed for what follows the block, if they fill it.
 }
 
 /// The number in front of the first item of a list. `None` if the list counts down, because each
@@ -55,7 +57,7 @@ pub(crate) fn build_children(
         builder.ordinals.go_on_in(list, number);
     }
     for &node in nodes {
-        builder.build_node(node, block.style_id, BoxKind::Block);
+        builder.build_node(node, block.style_id, block.kind);
     }
     let children = std::mem::take(&mut builder.child_stack);
     let children = builder.wrap_orphan_table_children(children, block.style_id, block.kind);
@@ -65,6 +67,7 @@ pub(crate) fn build_children(
         has_loose_items: builder.has_loose_items,
         has_loose_numbers: builder.has_loose_numbers,
         reads_outside: builder.reads_outside,
+        changed_after: builder.changed,
     };
     *tree = builder.tree;
     tree.clear_computed_style_cache();

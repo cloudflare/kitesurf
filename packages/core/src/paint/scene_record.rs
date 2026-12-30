@@ -225,6 +225,14 @@ const FONT_GLYPH_ADVANCE_BYTES: usize = 2;
 const INITIAL_BUF_CAPACITY: usize = 8 * 1024;
 const RETAINED_BUF_CAPACITY: usize = 256 * 1024;
 const RETAINED_MAP_CAPACITY: usize = 256;
+/// Header plus the optional scene meta op, reserved at the front of `buf`.
+const PREFIX_BYTES: usize = HEADER_SIZE + 5;
+
+fn empty_op_buf() -> Vec<u8> {
+    let mut buf = Vec::with_capacity(INITIAL_BUF_CAPACITY);
+    buf.resize(PREFIX_BYTES, 0);
+    buf
+}
 
 pub struct RecordingScene {
     buf: Vec<u8>,
@@ -282,7 +290,7 @@ impl Default for RecordingScene {
 impl RecordingScene {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(INITIAL_BUF_CAPACITY),
+            buf: empty_op_buf(),
             op_count: 0,
             op_counts: [0; OP_KIND_COUNT],
             glyph_run_count: 0,
@@ -358,7 +366,7 @@ impl RecordingScene {
     }
 
     pub fn finish_framed(mut self) -> Vec<u8> {
-        let op_len = self.buf.len();
+        let op_len = self.buf.len() - PREFIX_BYTES;
         let emit_meta = self.op_count > 0;
         let meta_len = if emit_meta { 5 } else { 0 };
         let has_resources = self.has_resources();
@@ -372,32 +380,21 @@ impl RecordingScene {
         } else {
             0
         };
-        let prefix = HEADER_SIZE + meta_len;
-        let total = prefix + op_len + resource_bytes;
         let header = self.header_bytes(resource_offset);
         let flags = emit_meta.then(|| self.meta_flags());
         let mut buf = std::mem::take(&mut self.buf);
-        if total > buf.capacity() {
-            let mut out = Vec::with_capacity(total);
-            out.extend_from_slice(&header);
-            if let Some(flags) = flags {
-                out.push(TAG_SCENE_META);
-                out.extend_from_slice(&flags.to_le_bytes());
-            }
-            out.extend_from_slice(&buf);
-            if has_resources {
-                write_scene_resources(&mut out, &self.images, &self.fonts);
-            }
-            return out;
-        }
-        buf.resize(prefix + op_len, 0);
-        buf.copy_within(0..op_len, prefix);
         buf[..HEADER_SIZE].copy_from_slice(&header);
         if let Some(flags) = flags {
             buf[HEADER_SIZE] = TAG_SCENE_META;
-            buf[HEADER_SIZE + 1..HEADER_SIZE + 5].copy_from_slice(&flags.to_le_bytes());
+            buf[HEADER_SIZE + 1..PREFIX_BYTES].copy_from_slice(&flags.to_le_bytes());
+        } else if op_len > 0 {
+            buf.copy_within(PREFIX_BYTES..PREFIX_BYTES + op_len, HEADER_SIZE);
+            buf.truncate(HEADER_SIZE + op_len);
+        } else {
+            buf.truncate(HEADER_SIZE);
         }
         if has_resources {
+            buf.reserve(resource_bytes);
             write_scene_resources(&mut buf, &self.images, &self.fonts);
         }
         buf
@@ -428,7 +425,11 @@ impl RecordingScene {
         } else {
             0
         };
-        HEADER_SIZE + meta_len + self.buf.len() + resources
+        HEADER_SIZE + meta_len + self.op_bytes().len() + resources
+    }
+
+    fn op_bytes(&self) -> &[u8] {
+        &self.buf[PREFIX_BYTES..]
     }
 
     fn meta_flags(&self) -> u32 {
@@ -466,8 +467,9 @@ impl RecordingScene {
         let has_resources = self.has_resources();
         let emit_meta = self.op_count > 0;
         let meta_len = if emit_meta { 5 } else { 0 };
+        let ops = self.op_bytes();
         let resource_offset: u32 = if has_resources {
-            (HEADER_SIZE + meta_len + self.buf.len()) as u32
+            (HEADER_SIZE + meta_len + ops.len()) as u32
         } else {
             0
         };
@@ -481,7 +483,7 @@ impl RecordingScene {
             out.extend_from_slice(&self.meta_flags().to_le_bytes());
         }
 
-        out.extend_from_slice(&self.buf);
+        out.extend_from_slice(ops);
 
         if has_resources {
             write_scene_resources(out, &self.images, &self.fonts);
@@ -510,7 +512,7 @@ impl RecordingScene {
 
     fn trim_retained_buffers(&mut self) {
         if self.buf.capacity() > RETAINED_BUF_CAPACITY {
-            self.buf = Vec::with_capacity(INITIAL_BUF_CAPACITY);
+            self.buf = empty_op_buf();
         }
         if self.paths.capacity() > RETAINED_MAP_CAPACITY {
             self.paths = FxHashMap::default();
@@ -591,7 +593,7 @@ impl RecordingScene {
 
     #[cfg(test)]
     pub fn op_stream(&self) -> &[u8] {
-        &self.buf
+        self.op_bytes()
     }
 
     #[cfg(test)]
@@ -616,18 +618,16 @@ impl RecordingScene {
         use flate2::Compression;
         use std::io::Write;
 
+        let ops = self.op_bytes();
         let gzipped_len = {
-            let mut gz = GzEncoder::new(
-                Vec::with_capacity(self.buf.len() / 2),
-                Compression::default(),
-            );
-            let _ = gz.write_all(&self.buf);
+            let mut gz = GzEncoder::new(Vec::with_capacity(ops.len() / 2), Compression::default());
+            let _ = gz.write_all(ops);
             gz.finish().map_or(0, |bytes| bytes.len())
         };
 
-        let mut framed = Vec::with_capacity(HEADER_SIZE + self.buf.len());
+        let mut framed = Vec::with_capacity(HEADER_SIZE + ops.len());
         self.write_header(&mut framed, 0);
-        framed.extend_from_slice(&self.buf);
+        framed.extend_from_slice(ops);
         let mut vis = crate::paint::scene_decode::StatsVisitor::default();
         let _ = crate::paint::scene_decode::decode(&framed, &mut vis);
         let bb = |tag: u8| -> (u64, u64) {
@@ -683,7 +683,7 @@ impl RecordingScene {
                 "\"droppedPaths\":{dp}",
                 "}}"
             ),
-            sb = self.buf.len(),
+            sb = ops.len(),
             gb = gzipped_len,
             oc = self.op_count,
             k0 = self.op_counts[OP_PUSH_LAYER],
@@ -1927,7 +1927,7 @@ impl anyrender::PaintScene for RecordingScene {
     }
 
     fn reset(&mut self) {
-        self.buf.clear();
+        self.buf.truncate(PREFIX_BYTES);
         self.op_count = 0;
         self.op_counts = [0; OP_KIND_COUNT];
         self.glyph_run_count = 0;
@@ -2750,13 +2750,13 @@ mod tests {
             .collect();
         let mut scene = RecordingScene::for_replay();
         scene.w_compact_glyphs(&glyphs);
-        assert_eq!(scene.buf, compact, "compact glyphs");
+        assert_eq!(scene.op_stream(), compact, "compact glyphs");
         let mut scene = RecordingScene::for_replay();
         scene.w_full_glyphs(&glyphs);
-        assert_eq!(scene.buf, full, "full glyphs");
+        assert_eq!(scene.op_stream(), full, "full glyphs");
         let mut scene = RecordingScene::for_replay();
         scene.w_text_ranges(&ranges);
-        assert_eq!(scene.buf, text, "text ranges");
+        assert_eq!(scene.op_stream(), text, "text ranges");
     }
 
     #[test]

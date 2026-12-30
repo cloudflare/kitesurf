@@ -6,21 +6,24 @@
 
 use std::mem::size_of;
 
-use style::properties::ComputedValues;
-use style::selector_parser::PseudoElement;
-use style::servo_arc::Arc as ServoArc;
 use thin_vec::ThinVec;
 use wave_dom::{Document, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList, ListStyleType};
+use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList};
 use crate::{BoxId, DenseBits};
 use kept_boxes::KeptBoxes;
 use style_table::StyleTable;
 
+mod content_visibility;
 pub(crate) mod kept_boxes;
+mod pseudo;
 pub(crate) mod splice;
+mod split_inline;
 mod style_table;
+mod stylo;
+
+pub use pseudo::PseudoSource;
 
 /// Index into [`BoxTree`]'s deduplicated [`BoxStyle`] table.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -273,30 +276,6 @@ pub const fn is_inline_level_box(kind: BoxKind, display: DisplayMode) -> bool {
     }
 }
 
-/// The pseudo-element that generated a box and the element it belongs to. Paint reads the style
-/// through it, so a restyle that only changes colors needs no new boxes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PseudoSource {
-    pub origin: NodeId,
-    pub pseudo: PseudoElement,
-    /// What the style inherits from when it is not `origin`: a `::first-letter` continues the
-    /// inline element, or the `::before` of an element, that its text belongs to.
-    pub parent: Option<(NodeId, Option<PseudoElement>)>,
-}
-
-impl PseudoSource {
-    pub fn style(&self, doc: &Document) -> Option<ServoArc<ComputedValues>> {
-        let parent = self.parent.and_then(|(node, pseudo)| match pseudo {
-            Some(pseudo) => doc.probe_pseudo_style(node, pseudo),
-            None => doc.computed_style(node),
-        });
-        match parent {
-            Some(parent) => doc.nested_pseudo_style(self.origin, self.pseudo, &parent),
-            None => doc.probe_pseudo_style(self.origin, self.pseudo),
-        }
-    }
-}
-
 /// The part of a DOM text node that one text box shows, after `::first-letter` split the node.
 /// `collapsed_start` is its offset in the collapsed text, which is what text runs count in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -527,6 +506,10 @@ pub struct BoxTree {
     auto_materialized: FxHashSet<NodeId>,
     /// Last rendered content size of the `auto` elements that were rendered.
     auto_sizes: FxHashMap<NodeId, (f32, f32)>,
+    /// Closed `<details>` elements whose content the builder lays out.
+    pub(crate) details_opened: FxHashSet<NodeId>,
+    /// Whether the last build left out the content of a closed `<details>` element.
+    pub(crate) skipped_details: bool,
     counters: splice::CounterUse,
     dropped: usize,
     root: Option<BoxId>,
@@ -567,68 +550,6 @@ impl BoxTree {
         self.computed_style_ids.shrink_to_fit();
     }
 
-    /// Record an element whose computed `content-visibility` is `auto`.
-    #[inline]
-    pub(crate) fn record_auto_node(&mut self, node: NodeId) {
-        self.auto_nodes.insert(node);
-    }
-
-    /// The elements whose computed `content-visibility` is `auto`.
-    #[inline]
-    pub fn auto_nodes(&self) -> &FxHashSet<NodeId> {
-        &self.auto_nodes
-    }
-
-    /// Set the `auto` elements whose contents the box styles skip.
-    #[inline]
-    pub(crate) fn set_auto_skipped(&mut self, skipped: FxHashSet<NodeId>) {
-        self.auto_skipped = skipped;
-    }
-
-    /// The `auto` elements whose contents the current box styles skip.
-    #[inline]
-    pub fn auto_skipped(&self) -> &FxHashSet<NodeId> {
-        &self.auto_skipped
-    }
-
-    /// Whether the box of `node` skips its contents while it is off screen.
-    #[inline]
-    pub(crate) fn skips_auto(&self, node: NodeId) -> bool {
-        self.auto_skipped.contains(&node)
-    }
-
-    /// Set the skipped `auto` elements whose children a geometry read materialized.
-    #[inline]
-    pub(crate) fn set_auto_materialized(&mut self, materialized: FxHashSet<NodeId>) {
-        self.auto_materialized = materialized;
-    }
-
-    /// Whether the box of `node` builds no children because it skips its contents off screen.
-    /// A box whose descendants a geometry read measured keeps its children, and still skips its
-    /// contents for paint, hit testing and `innerText`.
-    #[inline]
-    pub(crate) fn skips_auto_children(&self, node: NodeId) -> bool {
-        self.auto_skipped.contains(&node) && !self.auto_materialized.contains(&node)
-    }
-
-    /// The last rendered content size of an `auto` element.
-    #[inline]
-    pub(crate) fn auto_size(&self, node: NodeId) -> Option<(f32, f32)> {
-        self.auto_sizes.get(&node).copied()
-    }
-
-    /// Set the remembered sizes that the next box styles may use.
-    #[inline]
-    pub(crate) fn set_auto_sizes(&mut self, sizes: FxHashMap<NodeId, (f32, f32)>) {
-        self.auto_sizes = sizes;
-    }
-
-    /// Remember the content size of one rendered `auto` element.
-    #[inline]
-    pub(crate) fn set_auto_size(&mut self, node: NodeId, size: (f32, f32)) {
-        self.auto_sizes.insert(node, size);
-    }
-
     /// Look up or insert a [`StyleId`] keyed by a Stylo `ComputedValues` pointer.
     #[inline]
     pub fn style_id_for_computed(&self, ptr: usize) -> Option<StyleId> {
@@ -658,20 +579,20 @@ impl BoxTree {
 
     /// Cache the inline text override style for `base`.
     #[inline]
-    pub fn cache_inline_text_style(&mut self, base: StyleId, inline: StyleId) {
+    pub(crate) fn cache_inline_text_style(&mut self, base: StyleId, inline: StyleId) {
         self.styles.set_inline_text(base, inline);
     }
 
     /// Append a [`BoxStyle`] to the style table and return its [`StyleId`].
     #[inline]
-    pub fn push_style(&mut self, style: BoxStyle) -> StyleId {
+    pub(crate) fn push_style(&mut self, style: BoxStyle) -> StyleId {
         let hash = style.hash64();
         self.push_style_hashed(style, hash)
     }
 
     /// Append a [`BoxStyle`] with a precomputed layout hash.
     #[inline]
-    pub fn push_style_hashed(&mut self, style: BoxStyle, hash: u64) -> StyleId {
+    pub(crate) fn push_style_hashed(&mut self, style: BoxStyle, hash: u64) -> StyleId {
         let ruby =
             u8::from(style.display.is_ruby_part() || style.display == DisplayMode::BlockRuby);
         let id = self.styles.push(style, hash);
@@ -821,13 +742,13 @@ impl BoxTree {
 
     /// Allocate a detached box and return its id.
     #[inline(always)]
-    pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
+    pub(crate) fn alloc_box(&mut self, node: BoxNode) -> BoxId {
         self.alloc_box_with_extra(node, NO_EXTRA)
     }
 
     /// Allocate a detached box whose side-table index is `extra`, [`NO_EXTRA`] for none.
     #[inline(always)]
-    pub fn alloc_box_with_extra(&mut self, mut node: BoxNode, extra: u32) -> BoxId {
+    pub(crate) fn alloc_box_with_extra(&mut self, mut node: BoxNode, extra: u32) -> BoxId {
         let style_index = node.style_id.0 as usize;
         let is_ruby = self
             .style_is_ruby
@@ -917,7 +838,7 @@ impl BoxTree {
     }
 
     /// Allocate a text box backed by synthetic text (when no DOM text node owns it).
-    pub fn alloc_synthetic_text(&mut self, text: String, style_id: StyleId) -> BoxId {
+    pub(crate) fn alloc_synthetic_text(&mut self, text: String, style_id: StyleId) -> BoxId {
         let idx = u32::try_from(self.synthetic_texts.len()).expect("synthetic text table exceeded");
         if !text.is_ascii() {
             self.synthetic_non_ascii
@@ -933,7 +854,12 @@ impl BoxTree {
 
     /// Allocate a text box that shows only `slice` of DOM text `node`. The box keeps the node,
     /// so hits, selections and ranges still land in the text that the page wrote.
-    pub fn alloc_text_slice(&mut self, node: NodeId, style: StyleId, slice: TextSlice) -> BoxId {
+    pub(crate) fn alloc_text_slice(
+        &mut self,
+        node: NodeId,
+        style: StyleId,
+        slice: TextSlice,
+    ) -> BoxId {
         let mut text = BoxNode::new(BoxKind::Text, Some(node), style);
         text.flags = BOX_FLAG_TEXT_SLICE;
         let extra = self.push_text_slice(slice);
@@ -956,41 +882,6 @@ impl BoxTree {
             .copied()
     }
 
-    /// Record that `pseudo` of `origin` generated box `id`, since generated boxes carry no DOM
-    /// node and both hit testing and paint must still reach their element.
-    pub fn set_pseudo_source(&mut self, id: BoxId, origin: NodeId, pseudo: PseudoElement) {
-        let source = PseudoSource {
-            origin,
-            pseudo,
-            parent: None,
-        };
-        self.store_pseudo_source(id, source);
-    }
-
-    /// Record `source` in the side record of a synthetic text box, or in the map for other boxes.
-    fn store_pseudo_source(&mut self, id: BoxId, source: PseudoSource) {
-        let index = self
-            .get(id)
-            .and_then(|node| self.synthetic_text_index(id, node));
-        if let Some(entry) = index.and_then(|index| self.synthetic_texts.get_mut(index)) {
-            entry.source = Some(source);
-        } else {
-            self.pseudo_sources.insert(id, source);
-        }
-    }
-
-    /// The pseudo source of `id`, wherever the box keeps it.
-    fn pseudo_source_of(&self, id: BoxId) -> Option<&PseudoSource> {
-        let node = self.get(id)?;
-        if let Some(index) = self.synthetic_text_index(id, node) {
-            return self
-                .synthetic_texts
-                .get(index)
-                .and_then(|text| text.source.as_ref());
-        }
-        self.pseudo_sources.get(&id)
-    }
-
     /// The index of `id` in `synthetic_texts`, if the box is a synthetic text box.
     fn synthetic_text_index(&self, id: BoxId, node: &BoxNode) -> Option<usize> {
         let is_synthetic = node.kind == BoxKind::Text && node.flags & BOX_FLAG_TEXT_SLICE == 0;
@@ -998,116 +889,6 @@ impl BoxTree {
             return None;
         }
         Some(self.extra_of(id, node) as usize)
-    }
-
-    /// Record the image URL of a generated replaced box, which has no DOM node to find it by.
-    pub fn set_content_image_url(&mut self, id: BoxId, url: String) {
-        self.content_images.insert(id, url);
-    }
-
-    /// The image URL of the generated replaced box id, for paint.
-    pub fn content_image_url(&self, id: BoxId) -> Option<&str> {
-        self.content_images.get(&id).map(String::as_str)
-    }
-
-    /// Allocate the box of a `::first-letter`, to which the caller appends the text box. Unlike
-    /// `set_pseudo_source`, this takes a source that can inherit from another box than `origin`.
-    pub fn alloc_first_letter(
-        &mut self,
-        kind: BoxKind,
-        style_id: StyleId,
-        source: PseudoSource,
-    ) -> BoxId {
-        let id = self.alloc_box(BoxNode::new(kind, None, style_id));
-        self.store_pseudo_source(id, source);
-        id
-    }
-
-    /// Allocate the detached pseudo box paint uses to resolve a `::first-line` style.
-    pub fn alloc_first_line_box(&mut self, origin: NodeId, style_id: StyleId) -> BoxId {
-        if let Some(&id) = self.first_line_boxes.get(&origin) {
-            return id;
-        }
-        let id = self.alloc_box(BoxNode::new(BoxKind::Inline, None, style_id));
-        self.store_pseudo_source(
-            id,
-            PseudoSource {
-                origin,
-                pseudo: PseudoElement::FirstLine,
-                parent: None,
-            },
-        );
-        self.first_line_boxes.insert(origin, id);
-        id
-    }
-
-    /// The detached `::first-line` pseudo box of `origin`, if it has one.
-    pub fn first_line_box(&self, origin: NodeId) -> Option<BoxId> {
-        self.first_line_boxes.get(&origin).copied()
-    }
-
-    /// The `::first-letter` box that text box `node` fills, if any. Runs of that text have a DOM
-    /// node, so they need this to paint in the style of the letter.
-    pub fn first_letter_box(&self, node: &BoxNode) -> Option<BoxId> {
-        let parent = node.parent?;
-        let source = self.pseudo_source_of(parent)?;
-        source.pseudo.is_first_letter().then_some(parent)
-    }
-
-    /// The pseudo-element whose principal box is `id`. Bare text boxes (text markers, and text of
-    /// a `display: contents` pseudo) are not one: they have no background, border or effects.
-    pub fn pseudo_box(&self, id: BoxId) -> Option<PseudoSource> {
-        let source = self.pseudo_source_of(id)?;
-        let is_text = self.get(id)?.kind == BoxKind::Text;
-        (!is_text).then_some(*source)
-    }
-
-    /// Whether `id` is the text box of an inside `disc`, `circle` or `square` marker. Such a
-    /// marker takes its advance from the font size, not from the glyph it holds.
-    pub fn is_symbol_marker_text(&self, id: BoxId) -> bool {
-        let Some(node) = self.get(id) else {
-            return false;
-        };
-        if node.kind != BoxKind::Text || node.is_outside_marker() {
-            return false;
-        }
-        let is_marker = matches!(
-            self.pseudo_source_of(id).map(|source| source.pseudo),
-            Some(PseudoElement::Marker | PseudoElement::PickerIcon)
-        );
-        is_marker
-            && matches!(
-                self.style_by_id(node.style_id).list_style_type(),
-                ListStyleType::Disc
-                    | ListStyleType::Circle
-                    | ListStyleType::Square
-                    | ListStyleType::DisclosureOpen
-                    | ListStyleType::DisclosureClosed
-            )
-    }
-
-    /// The element that a hit on generated box `id` targets. A hit on bare generated text has
-    /// none and resolves through the box's parent instead.
-    #[inline]
-    pub fn pseudo_origin(&self, id: BoxId) -> Option<NodeId> {
-        Some(self.pseudo_box(id)?.origin)
-    }
-
-    /// The pseudo-element that generated box `id` or the pseudo box around it. The nearest DOM
-    /// ancestor cannot stand in for its origin, which may be `display: contents`.
-    pub fn generating_pseudo(&self, id: BoxId) -> Option<PseudoSource> {
-        let mut current = Some(id);
-        while let Some(id) = current {
-            if let Some(source) = self.pseudo_source_of(id) {
-                return Some(*source);
-            }
-            let node = self.get(id)?;
-            if node.node_id.is_some() {
-                return None;
-            }
-            current = node.parent;
-        }
-        None
     }
 
     /// Distinct non-ASCII characters of the synthetic texts, collected at allocation so that font
@@ -1250,39 +1031,6 @@ impl BoxTree {
             *style.grid_template_columns() == GridTrackList::Subgrid
                 || *style.grid_template_rows() == GridTrackList::Subgrid
         })
-    }
-
-    /// Record that `id` holds block children of the inline element `node`.
-    pub fn set_split_block(&mut self, id: BoxId, node: NodeId) {
-        self.split_blocks.insert(id, node);
-        self.split_nodes.entry(node).or_insert(id);
-        self.split_node_bits.insert(node.index());
-    }
-
-    /// The inline element whose block children `id` holds.
-    #[inline]
-    pub fn split_block_node(&self, id: BoxId) -> Option<NodeId> {
-        if self.split_blocks.is_empty() {
-            return None;
-        }
-        self.split_blocks.get(&id).copied()
-    }
-
-    /// Whether blocks inside the inline element `node` split it.
-    #[inline]
-    pub fn is_split_inline(&self, node: NodeId) -> bool {
-        self.split_node_bits.contains(node.index()) && self.split_nodes.contains_key(&node)
-    }
-
-    /// Whether blocks split any inline element.
-    #[inline]
-    pub fn has_split_inlines(&self) -> bool {
-        !self.split_nodes.is_empty()
-    }
-
-    /// The box that holds every piece of the split inline element `node`.
-    pub fn split_container(&self, node: NodeId) -> Option<BoxId> {
-        self.get(*self.split_nodes.get(&node)?)?.parent
     }
 
     /// Iterate direct children of `parent` without allocating.

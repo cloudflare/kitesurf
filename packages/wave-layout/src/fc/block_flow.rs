@@ -310,7 +310,7 @@ impl LayoutCtx<'_> {
             && style.position != PositionKind::Sticky
             && !space.orthogonal
             && space.fragmentainer_block_size.is_none();
-        if is_plain && self.cache_enabled && !self.suppress_cache && !self.boxes.has_ruby() {
+        if is_plain && self.cache_enabled && !self.suppress_cache {
             self.fragments.keep_flow(fragment, space, ends);
         }
     }
@@ -374,6 +374,15 @@ impl LayoutCtx<'_> {
         if space.keeps_inline_block(abs_y + ink.y, ink.height.max(height)) {
             return;
         }
+        let has_size_container = self.doc.is_some_and(|doc| doc.has_size_container());
+        if has_size_container
+            && node
+                .node_id
+                .zip(self.doc)
+                .is_some_and(|(node, doc)| doc.is_size_container(node))
+        {
+            return;
+        }
         let uses_anchors = self.boxes.uses_anchors();
         let has_split_inlines = self.boxes.has_split_inlines();
         let may_have_first_line = self
@@ -417,6 +426,16 @@ impl LayoutCtx<'_> {
                     can_free = false;
                     break;
                 }
+            }
+            // A size query needs the fragment of its container, also while it is far away.
+            if has_size_container
+                && child_box
+                    .node_id
+                    .zip(self.doc)
+                    .is_some_and(|(node, doc)| doc.is_size_container(node))
+            {
+                can_free = false;
+                break;
             }
             if has_special {
                 if uses_anchors

@@ -70,6 +70,54 @@ fn an_append_costs_the_same_in_a_longer_list() {
     }
 }
 
+/// The list looks again at its own style, as `:has()` is in front of the subject. If that stays
+/// the same, nothing in the list is laid out again.
+#[test]
+fn an_append_that_changes_no_style_leaves_the_list_laid_out() {
+    let css = "ul:has(> .on) b{color:red} ul:has(> .on){width:9px}";
+    let (mut doc, list) = list(css, 3);
+    doc.clear_all_layout_dirty();
+    append(&mut doc, list);
+    doc.settle_child_lists();
+    doc.resolve_styles();
+    assert!(!doc.is_layout_dirty(list));
+
+    let row = create(&mut doc, "li");
+    doc.set_attr(row, local_name!("class"), NamespaceId::None, None, "on");
+    assert!(doc.append_child(list, row));
+    doc.settle_child_lists();
+    doc.resolve_styles();
+    assert!(doc.is_layout_dirty(list));
+}
+
+/// The body restyles itself for a `:has()` rule on every child it gains. Only a style that comes
+/// out another one lays the page out again.
+#[test]
+fn a_body_has_restyle_lays_the_page_out_only_for_a_style_change() {
+    let css = "body:has(.x) :is(#y){color:red} body:has(.x){padding:9px}";
+    let mut doc = Document::from_html(&format!(
+        "<!doctype html><style>{css}</style><body><div id=y></div>"
+    ));
+    doc.resolve_styles();
+    let body = doc
+        .query_selector(doc.root(), "body")
+        .expect("a valid selector")
+        .expect("the body");
+    doc.clear_all_layout_dirty();
+    let paragraph = create(&mut doc, "p");
+    assert!(doc.append_child(body, paragraph));
+    doc.settle_child_lists();
+    doc.resolve_styles();
+    assert!(!doc.is_layout_dirty(body));
+
+    let span = create(&mut doc, "span");
+    doc.set_attr(span, local_name!("class"), NamespaceId::None, None, "x");
+    assert!(doc.append_child(body, span));
+    doc.settle_child_lists();
+    doc.resolve_styles();
+    assert!(doc.is_layout_dirty(body));
+}
+
 /// These have to look at every sibling for the types, but only the last ones can match otherwise.
 /// The rows before them keep their styles.
 #[test]

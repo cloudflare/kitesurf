@@ -56,9 +56,7 @@ impl RoundBackup {
             }
         }
         for (&id, backup) in &self.cells {
-            if let Some(fragment) = tree.get_mut(id) {
-                fragment.set_payload(backup.payload);
-            }
+            tree.set_payload_above(id, backup.payload);
             tree.set_border(id, backup.border);
             tree.set_padding(id, backup.padding);
         }
@@ -240,9 +238,7 @@ fn shift_fragment_lines(tree: &mut FragmentTree, id: FragmentId, dx: f32, dy: f3
         shifted_lines.push(shifted);
     }
     let (start, len) = tree.push_lines(shifted_lines);
-    if let Some(fragment) = tree.get_mut(id) {
-        fragment.set_payload(FragmentPayload::LineRange { start, len });
-    }
+    tree.set_payload_above(id, FragmentPayload::LineRange { start, len });
 }
 
 fn apply_cell_grid(
@@ -454,22 +450,7 @@ pub(crate) fn round_moved(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::DenseBits;
-
-    #[test]
-    fn id_bits_trim_to_the_ids_that_were_set() {
-        let mut bits = DenseBits::default();
-        bits.insert(3);
-        bits.insert(1000);
-        assert_eq!(bits.last_set(), 1001);
-        bits.remove(1000);
-        assert_eq!(bits.last_set(), 4);
-        bits.trim_to(4);
-        assert!(!bits.contains(1000));
-        assert!(bits.contains(3));
-    }
-}
+mod tests;
 
 /// Snap a reshaped subtree using the parent's cumulative unrounded and rounded origins.
 pub(crate) fn round_subtree(

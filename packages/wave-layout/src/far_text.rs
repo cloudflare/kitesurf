@@ -23,9 +23,17 @@ impl LayoutEngine {
             return;
         }
         // Text that has to stay can be over the budget alone. Waiting until there is twice as much
-        // keeps the walk through the page as rare as it is for other pages.
+        // keeps the walk through the page as rare as it is for other pages. So can one block that
+        // a read laid out, and dropping it would lay it out again for the next node in it.
         let (bytes, room) = self.fragments.text_capacity();
-        let limit = TEXT_BUDGET.max(2 * self.text_left);
+        // That block only stays while the page does: a frame at another scroll reads other blocks.
+        let is_same_view = |state: &TextView| state.scroll == self.scroll;
+        let read_block = if self.far_state.as_ref().is_some_and(is_same_view) {
+            self.largest_thaw
+        } else {
+            0
+        };
+        let limit = TEXT_BUDGET.max(2 * (self.text_left + read_block));
         if bytes > limit || room > limit {
             self.drop_far_lines();
         } else if room > bytes.saturating_mul(2) {
@@ -60,6 +68,7 @@ impl LayoutEngine {
         {
             self.fragments.shrink_text();
             self.text_left = self.fragments.text_bytes();
+            self.largest_thaw = 0;
             self.shaped_text.clear();
             self.far_state = Some(state);
             return;
@@ -67,6 +76,7 @@ impl LayoutEngine {
         self.shaped_view = None;
         let mut cache = self.evicted_inlines.take();
         if let Some(cache) = cache.as_mut() {
+            self.follow_scroll(cache);
             let ids: FxHashSet<FragmentId> = far.iter().map(|&(id, _, _)| id).collect();
             cache.remove_ids(&ids);
         }
@@ -82,12 +92,12 @@ impl LayoutEngine {
         let freed = self.fragments.compact(&mut self.round_backup);
         if let Some(cache) = cache.as_mut() {
             cache.remove_ids(&freed);
+            cache.transformed = self.transformed_ancestors();
             for &(id, frame, is_complex) in &far {
-                let Some(fragment) = self.fragments.get(id) else {
+                if self.fragments.get(id).is_none() {
                     continue;
-                };
-                let is_moving = self.frame_moves_at(id, frame, is_complex);
-                cache.insert_entry(id, frame.y, is_complex, is_moving, &self.fragments);
+                }
+                self.insert_evicted(cache, id, frame, is_complex);
             }
         }
         self.evicted_inlines = cache;
@@ -95,6 +105,7 @@ impl LayoutEngine {
         self.cache.forget_freed(&freed, &boxes);
         self.scroll.forget(&freed);
         self.text_left = self.fragments.text_bytes();
+        self.largest_thaw = 0;
         self.shaped_text.clear();
         self.far_state = Some(TextView {
             scroll: self.scroll.clone(),

@@ -14,7 +14,7 @@ use sand::properties::ext::ExtValue;
 use sand::properties::PropertyId;
 use sand::values::calc::{AnchorSide as SandAnchorSide, AnchorSideKeyword, AnchorSizeKeyword, CalcNode};
 use smallvec::SmallVec;
-use style::Atom;
+use super::counter_styles::IdentName;
 use super::lengths;
 use super::position_area::position_area;
 use crate::style_extract::{
@@ -30,7 +30,8 @@ macro_rules! map_variants {
     };
 }
 
-fn is_none(value: Option<&ExtValue>) -> bool {
+/// Whether a value is `none`, which Sand also stores as no value.
+pub fn is_none(value: Option<&ExtValue>) -> bool {
     matches!(value, None | Some(ExtValue::Keyword("none")))
 }
 
@@ -189,7 +190,7 @@ fn sand_scale(value: &ExtValue) -> Option<TransformOp> {
     })
 }
 
-fn sand_transform_op(pool: &StylePool, op: &SandTransformOp) -> Option<TransformOp> {
+pub fn sand_transform_op(pool: &StylePool, op: &SandTransformOp) -> Option<TransformOp> {
     let (kind, is_3d) = match op {
         SandTransformOp::Translate(x, y) => (
             TransformOpKind::Translate(transform_length(pool, x)?, transform_length(pool, y)?, 0.0),
@@ -389,19 +390,19 @@ fn anchor_fn(pool: &StylePool, value: SAuto, kind: AnchorKind) -> Option<AnchorF
         _ => return None,
     };
     Some(AnchorFn {
-        name: name.filter(|n| !n.is_empty()).map(Atom::from),
+        name: name.filter(|n| !n.is_empty()).map(IdentName::from),
         kind: fn_kind,
         fallback: fallback.map(|fb| anchor_fallback_value(pool, fb, kind)),
     })
 }
 
-fn ext_atoms(value: Option<&ExtValue>) -> Box<[Atom]> {
+fn ext_names(value: Option<&ExtValue>) -> Box<[IdentName]> {
     match value {
-        Some(ExtValue::Ident(name)) => Box::new([Atom::from(&**name)]),
+        Some(ExtValue::Ident(name)) => Box::new([IdentName::from(&**name)]),
         Some(ExtValue::List { items, .. }) => items
             .iter()
             .filter_map(|item| match item {
-                ExtValue::Ident(name) => Some(Atom::from(&**name)),
+                ExtValue::Ident(name) => Some(IdentName::from(&**name)),
                 _ => None,
             })
             .collect(),
@@ -409,11 +410,11 @@ fn ext_atoms(value: Option<&ExtValue>) -> Box<[Atom]> {
     }
 }
 
-fn anchor_scope(value: Option<&ExtValue>) -> (Box<[Atom]>, bool) {
+fn anchor_scope(value: Option<&ExtValue>) -> (Box<[IdentName]>, bool) {
     match value {
         Some(ExtValue::Keyword("all")) => (Vec::new().into_boxed_slice(), true),
         Some(ExtValue::Keyword("none")) | None => (Vec::new().into_boxed_slice(), false),
-        other => (ext_atoms(other), false),
+        other => (ext_names(other), false),
     }
 }
 
@@ -430,10 +431,10 @@ fn anchor_rare(
         .map(|value| anchor_fn(pool, value, AnchorKind::Margin));
     let sizes = [box_.width, box_.height].map(|value| anchor_fn(pool, value, AnchorKind::Size));
     let ext_value = |prop| pool.ext_value(box_.ext, prop);
-    let names = ext_atoms(ext_value(PropertyId::AnchorName));
+    let names = ext_names(ext_value(PropertyId::AnchorName));
     let (scope, scope_all) = anchor_scope(ext_value(PropertyId::AnchorScope));
     let default = match ext_value(PropertyId::PositionAnchor) {
-        Some(ExtValue::Ident(name)) => Some(Atom::from(&**name)),
+        Some(ExtValue::Ident(name)) => Some(IdentName::from(&**name)),
         _ => None,
     };
     let area = position_area(ext_value(PropertyId::PositionArea));
@@ -467,79 +468,4 @@ fn anchor_rare(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use sand::cascade::resolve_document;
-    use sand::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
-    use sand::SandConfig;
-    use sand::DomView;
-
-    fn sand_style(declarations: &str) -> BoxStyle {
-        let mut dom = TestDom::new();
-        let div = dom.create_element("div");
-        dom.set_attr(div, "style", declarations);
-        dom.append_child(dom.root(), div);
-        let config = SandConfig::default();
-        let styles = resolve_document(
-            &dom,
-            &DefaultMediaEnv::default(),
-            &DefaultFontMetrics,
-            &config,
-            &[],
-        );
-        crate::sand_style::box_style(&styles.pool, styles.style_for(1))
-    }
-
-    fn stylo_style(declarations: &str) -> BoxStyle {
-        use markup5ever::LocalName;
-        use wave_dom::element::NamespaceId;
-        use wave_dom::Document;
-        let mut doc = Document::new();
-        let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
-        let attr = LocalName::from("style");
-        doc.set_attr(div, attr, NamespaceId::None, None, declarations);
-        doc.append_child(doc.root(), div);
-        doc.resolve_styles();
-        let computed = doc.computed_style(div).expect("computed style");
-        crate::style_extract::extract_box_style(&computed)
-    }
-
-    #[test]
-    fn sand_deferred_transform_matches_stylo() {
-        let css = "translate: 50% 10px; rotate: 90deg;";
-        let sand = sand_style(css);
-        let stylo = stylo_style(css);
-        sand.resolve_deferred_transform(100.0, 40.0);
-        stylo.resolve_deferred_transform(100.0, 40.0);
-        let expected = stylo.transform().expect("stylo matrix");
-        let actual = sand.transform().expect("sand matrix");
-        for (a, b) in actual.iter().zip(expected.iter()) {
-            assert!(
-                (a - b).abs() < 1e-4,
-                "expected {expected:?}, got {actual:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn sand_anchor_fields_match_stylo() {
-        let cases = [
-            "left: anchor(left, 5px);",
-            "top: anchor(--a bottom);",
-            "left: calc(anchor(--x left, calc(anchor(--x left, 20%) + 20px)) + 20px);",
-            "height: anchor-size(--x height, anchor-size(--a1 width));",
-            "width: anchor-size(--a width, 50%);",
-            "position-area: top left;",
-            "margin-left: anchor-size(width);",
-        ];
-        for css in cases {
-            let sand = sand_style(css);
-            let stylo = stylo_style(css);
-            assert_eq!(sand.anchor_rare(), stylo.anchor_rare(), "{css}");
-            assert_eq!(sand.inset(), stylo.inset(), "{css}");
-            assert_eq!(sand.margin, stylo.margin, "{css}");
-            assert_eq!(sand.width, stylo.width, "{css}");
-            assert_eq!(sand.height, stylo.height, "{css}");
-        }
-    }
-}
+mod tests;
