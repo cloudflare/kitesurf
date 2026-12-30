@@ -91,7 +91,8 @@ pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, 
         if f64::from(new_len) != crate::builtins::to_num(vm, host, raw)? { return Err(err(ErrorKind::RangeError, "Invalid array length")); }
         requested = Some(new_len);
     }
-    let current_len = crate::builtins::array_len(vm, id); let writable = array_length_writable(vm, id, atom);
+    let current_len = crate::vm::property::current_array_length_u32(vm, id, vm.heap.header(id));
+    let writable = array_length_writable(vm, id, atom);
     let normalized = Desc { value: requested.map(|len| Value::from_number(f64::from(len))), get: None, set: None, writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable };
     let cur = OwnEntry { flags: if writable { WRITE } else { PropertyFlags::NONE }, value: Value::from_number(f64::from(current_len)), setter: Value::UNDEFINED };
     let Some(merged) = merge_desc(vm, cur, &normalized) else { return Ok(false) };

@@ -703,3 +703,136 @@ fn warm_local_typed_length_stays_fast_after_external_mix_and_externalize() {
         assert_eq!(misses, 0);
     }
 }
+
+#[test]
+fn dictionary_array_length_tracks_index_and_method_mutations() {
+    let source = r#"
+        (() => {
+          const mk = () => {
+            const a = [1, 2, 3];
+            for (let i = 0; i < 70; i++) a['k' + i] = i;
+            a.length = 6;
+            return a;
+          };
+          const lens = (a) => [a.length, a['length'], Reflect.get(a, 'length'),
+            Object.getOwnPropertyDescriptor(a, 'length').value].join(',');
+          const out = [];
+          let a = mk();
+          a[10] = 9;
+          out.push(lens(a));
+          a.length = a.length - 1;
+          out.push(lens(a), 10 in a, a[10]);
+          a = mk(); a.push(9); out.push(lens(a));
+          a = mk(); a.unshift(9); out.push(lens(a));
+          a = mk(); a.splice(1, 1, 7, 8, 9); out.push(lens(a));
+          a = mk(); a[10] = 9; out.push(a.pop(), a.shift(), lens(a));
+          a = mk(); Object.defineProperty(a, '10', { value: 9 }); out.push(lens(a));
+          a = mk(); out.push(Reflect.set(a, '10', 9), lens(a));
+          a = mk(); a.length = 0; out.push(lens(a));
+          a.length = 20; out.push(lens(a));
+          a = mk();
+          Object.defineProperty(a, 'length', { writable: false });
+          out.push(Object.getOwnPropertyDescriptor(a, 'length').writable);
+          a[4] = 99;
+          let threw = '';
+          try { (function () { 'use strict'; a[10] = 9; })(); } catch (e) { threw = e.name; }
+          out.push(threw, Reflect.set(a, '10', 9),
+            Reflect.defineProperty(a, '10', { value: 9 }));
+          threw = '';
+          try { a.push(9); } catch (e) { threw = e.name; }
+          out.push(threw, lens(a), 10 in a);
+          a = mk();
+          Object.defineProperty(a, '10', { value: 9, configurable: false });
+          a.length = 2;
+          out.push(lens(a), a[10]);
+          a = mk();
+          const c = Object.create(a);
+          a[10] = 9;
+          out.push(c.length);
+          return out.join('|');
+        })()
+    "#;
+    assert_eq!(
+        eval(source),
+        "11,11,11,11|10,10,10,10|false||7,7,7,7|7,7,7,7|8,8,8,8|9|1|9,9,9,9|\
+         11,11,11,11|true|11,11,11,11|0,0,0,0|20,20,20,20|false|TypeError|false|\
+         false|TypeError|6,6,6,6|false|11,11,11,11|9|11"
+    );
+}
+
+#[test]
+fn dictionary_array_length_ic_modes_and_large_lengths() {
+    let source = r#"
+        (() => {
+          const out = [];
+          const mkDict = () => {
+            const d = {};
+            for (let i = 0; i < 70; i++) d['k' + i] = i;
+            return d;
+          };
+          const mkArray = (len) => {
+            const a = [1, 2, 3];
+            for (let i = 0; i < 70; i++) a['k' + i] = i;
+            a.length = len;
+            return a;
+          };
+          const getMono = (o) => o.length;
+          const d = mkDict();
+          d.length = 5;
+          for (let i = 0; i < 8; i++) getMono(d);
+          let a = mkArray(6);
+          a[10] = 9;
+          out.push(getMono(a), getMono(d));
+          const getPoly = (o) => o.length;
+          const p1 = { a: 1, length: 1 };
+          const p2 = [1, 2];
+          for (let i = 0; i < 8; i++) { getPoly(p1); getPoly(p2); getPoly(d); }
+          out.push(getPoly(a));
+          const getMega = (o) => o.length;
+          const megas = [];
+          for (let i = 0; i < 10; i++) {
+            const o = { length: i };
+            o['s' + i] = i;
+            megas.push(o);
+          }
+          for (let i = 0; i < 4; i++) for (const o of megas) getMega(o);
+          out.push(getMega(a));
+          a = mkArray(2000000);
+          a[10] = 9;
+          out.push(a.length, a[10]);
+          a = mkArray(2000000);
+          Object.defineProperty(a, '10', { value: 9 });
+          out.push(a.length);
+          a = mkArray(2000000);
+          Object.defineProperty(a, '10', {
+            value: 9, writable: true, enumerable: true, configurable: true
+          });
+          out.push(a.length);
+          a = mkArray(2000000);
+          Object.defineProperty(a, 'length', { writable: false });
+          out.push(a.length);
+          (function () { 'use strict'; a[5] = 42; })();
+          out.push(a[5]);
+          let threw = '';
+          try { (function () { 'use strict'; a[2000000] = 1; })(); } catch (e) { threw = e.name; }
+          out.push(threw, 2000000 in a);
+          a = mkArray(2000000);
+          a[2000005] = 7;
+          out.push(a.length);
+          Object.defineProperty(a, '2000005', { value: 7, configurable: true });
+          Object.defineProperty(a, 'length', { value: 5 });
+          out.push(a.length, 2000005 in a);
+          a = mkArray(2000000);
+          a[4294967294] = 1;
+          out.push(a.length);
+          a[4294967295] = 2;
+          out.push(a.length, a[4294967295]);
+          return out.join('|');
+        })()
+    "#;
+    assert_eq!(
+        eval(source),
+        "11|5|11|11|2000000|9|2000000|2000000|2000000|42|TypeError|false|\
+         2000006|5|false|4294967295|4294967295|2"
+    );
+}
