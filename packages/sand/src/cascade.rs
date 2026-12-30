@@ -35,11 +35,11 @@ pub use crate::cascade::rule_index::{
     build_rule_index, build_rule_index_with_owners, AuthorSheet, UrlResolver,
 };
 use crate::cascade::rule_index::{
-    build_rule_index_with_presence, expand_raw_decl_into,
-    pseudo_slot_for, with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink,
-    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta,
-    ScopeDef, ScopeRoot, TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG,
-    ATOM_FLAG_REFERENCED_ID, ATOM_FLAG_STRUCTURAL_ATTR,
+    build_rule_index_with_presence, expand_raw_decl_into, pseudo_slot_for, with_ascii_lower,
+    AttrTests, CascadeKey, CompiledValue, CustomNameSink, CustomNames, IndexedDecl, IndexedRule,
+    Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta, ScopeDef, ScopeRoot, TextSpan,
+    ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG, ATOM_FLAG_REFERENCED_ID,
+    ATOM_FLAG_STRUCTURAL_ATTR,
 };
 use crate::computed::{
     ComputedBox, Content, DisplayMode, ExtId, FontFamilyId, StyleId, StylePool, FLAG_IN_RUBY,
@@ -921,7 +921,13 @@ pub fn declaring_tree<D: DomView>(
             };
             hops
         } else {
-            if !matches_selector_presence_checked(dom, node, &rule.selector, &ctx, &mut r.match_cache) {
+            if !matches_selector_presence_checked(
+                dom,
+                node,
+                &rule.selector,
+                &ctx,
+                &mut r.match_cache,
+            ) {
                 continue;
             }
             UNSCOPED_HOPS
@@ -947,7 +953,10 @@ pub fn declaring_tree<D: DomView>(
             let base = index.custom_names.len() as u32;
             let (names, arena) = (&mut r.cache.lazy_custom_names, &mut r.cache.decl_arena);
             let mut custom = CustomNameSink::new(names, base, arena);
-            let ctx = Context { quirks, ..Context::default() };
+            let ctx = Context {
+                quirks,
+                ..Context::default()
+            };
             let decls = parse_inline_decls(text, limits, &mut custom, ctx);
             let tree = Some(node_tree).filter(|&tree| tree != root);
             for (i, decl) in decls.iter().enumerate() {
