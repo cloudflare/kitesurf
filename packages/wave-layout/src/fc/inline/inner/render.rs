@@ -9,8 +9,8 @@ use crate::fragment::{LineBox, LineItem};
 use crate::geometry::{ceil_to_layout_unit, Direction, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode};
 use super::{
-    ATOMIC_PLACEHOLDER, Edges, FIT_SLACK, Item, LineRenderInput, Plan, short_paths, Visual,
-    VisualItem,
+    ATOMIC_PLACEHOLDER, Edges, FIT_SLACK, ITEM_DIRECT, ITEM_EDGE, ITEM_VISIBLE, Item,
+    LineRenderInput, Plan, short_paths, Visual, VisualItem,
 };
 #[cfg(test)]
 use super::BIDI_SKIP_HITS;
@@ -110,16 +110,22 @@ pub(super) fn render_line(
             plan.own_extents,
         );
     }
-    let has_atomic_or_oof = s.items[plan.start..plan.end]
-        .iter()
-        .any(|i| matches!(i, Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..)));
+    // Out-of-flow items carry only ITEM_DIRECT in the cached flags; a plain text item has none.
+    let has_oof = s
+        .item_flags
+        .get(plan.start..plan.end)
+        .map_or(true, |flags| {
+            flags
+                .iter()
+                .any(|flag| flag & (ITEM_DIRECT | ITEM_VISIBLE | ITEM_EDGE) == ITEM_DIRECT)
+        });
     let (item_start, item_len) = emit_line_items(
         ctx,
         s,
         input,
         origin,
         block,
-        has_atomic_or_oof,
+        has_oof,
         ascent,
         descent,
         line_height,
@@ -311,7 +317,7 @@ fn emit_line_items(
     input: LineRenderInput<'_>,
     origin: f32,
     block: f32,
-    has_atomic_or_oof: bool,
+    has_oof: bool,
     line_ascent: f32,
     line_descent: f32,
     line_height: f32,
@@ -423,15 +429,25 @@ fn emit_line_items(
             s.order.reverse();
         }
     }
-    for span in s.active_spans.iter_mut() {
-        span.min_x = f32::INFINITY;
-        span.max_x = f32::NEG_INFINITY;
+    // Spans and their extents matter only on lines with an edge or an open span, so a plain
+    // text line skips both buffers.
+    let has_spans = !s.active_spans.is_empty()
+        || (!s.edges_pool.is_empty()
+            && s.item_flags
+                .get(plan.start..plan.end)
+                .map_or(true, |flags| flags.iter().any(|flag| flag & ITEM_EDGE != 0)));
+    let needs_extents = has_spans || !s.relative_owners.is_empty();
+    if has_spans {
+        for span in s.active_spans.iter_mut() {
+            span.min_x = f32::INFINITY;
+            span.max_x = f32::NEG_INFINITY;
+        }
+        s.item_extents.clear();
+        s.item_extents.resize(
+            plan.end.saturating_sub(plan.start),
+            (f32::INFINITY, f32::NEG_INFINITY),
+        );
     }
-    s.item_extents.clear();
-    s.item_extents.resize(
-        plan.end.saturating_sub(plan.start),
-        (f32::INFINITY, f32::NEG_INFINITY),
-    );
     let line_used = ceil_to_layout_unit(s.visuals.iter().map(|entry| entry.width).sum());
     let container_inline = if style.writing_mode.is_vertical() {
         container.height
@@ -552,14 +568,18 @@ fn emit_line_items(
             }
             _ => {}
         }
-        if let Some((owner, offset, x0, x1)) =
-            visual_item_extent(s, entry, cursor, style.writing_mode)
-        {
-            // Relative offsets move a box without making the boxes around it any wider.
-            record_item_extent(s, plan, entry, x0 - offset, x1 - offset);
-            if let Some(owner) = owner {
-                let (x0, x1) = inside_edge_border(s, entry, x0, x1);
-                record_relative_line_extent(s, owner, x0, x1);
+        if needs_extents {
+            if let Some((owner, offset, x0, x1)) =
+                visual_item_extent(s, entry, cursor, style.writing_mode)
+            {
+                // Relative offsets move a box without making the boxes around it any wider.
+                if has_spans {
+                    record_item_extent(s, plan, entry, x0 - offset, x1 - offset);
+                }
+                if let Some(owner) = owner {
+                    let (x0, x1) = inside_edge_border(s, entry, x0, x1);
+                    record_relative_line_extent(s, owner, x0, x1);
+                }
             }
         }
         previous_extra = entry.extra;
@@ -605,27 +625,31 @@ fn emit_line_items(
             line_height,
         );
     }
-    record_relative_fragments(
-        s,
-        ctx.boxes,
-        &ctx.text.fonts,
-        block,
-        line_ascent,
-        line_descent,
-        container,
-        style,
-    );
-    apply_line_span_decorations(
-        s,
-        plan,
-        block,
-        line_ascent,
-        line_descent,
-        container,
-        style,
-        tail_ellipsis,
-    );
-    if has_atomic_or_oof {
+    if !s.relative_line_owners.is_empty() {
+        record_relative_fragments(
+            s,
+            ctx.boxes,
+            &ctx.text.fonts,
+            block,
+            line_ascent,
+            line_descent,
+            container,
+            style,
+        );
+    }
+    if has_spans {
+        apply_line_span_decorations(
+            s,
+            plan,
+            block,
+            line_ascent,
+            line_descent,
+            container,
+            style,
+            tail_ellipsis,
+        );
+    }
+    if has_oof {
         collect_line_oofs(
             s,
             ctx.boxes,
