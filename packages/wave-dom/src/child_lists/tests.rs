@@ -11,6 +11,11 @@ use crate::flat_tree::flat_children;
 use crate::stylo_bridge::{computed_style, reset_restyle_count, restyle_count};
 use crate::{Document, NamespaceId, NodeId, ShadowRootMode, LINK_READS};
 
+fn sand_color(doc: &Document, node: NodeId) -> Option<String> {
+    let style = doc.style_id(node)?;
+    doc.styles().pool.serialize_property(style, "color")
+}
+
 fn create(doc: &mut Document, tag: &str) -> NodeId {
     doc.create_element(LocalName::from(tag), NamespaceId::Html, None)
 }
@@ -522,4 +527,37 @@ fn rows_in_a_shadow_tree_and_in_a_slot_follow_their_position() {
             assert_eq!(colors(&doc, node), colors(&fresh, node), "step {last}");
         }
     }
+}
+
+#[test]
+fn auto_dir_scope_reads_sand_dir_state() {
+    let mut doc = Document::from_html(
+        "<!doctype html><body><div id=a dir=auto>x</div><div id=r dir=rtl>x</div>\
+         <bdi id=b>x</bdi></body>",
+    );
+    doc.resolve_styles();
+    let by_id = |id: &str| doc.get_element_by_id(id).expect(id);
+    assert!(doc.is_auto_dir_scope(by_id("a")));
+    assert!(doc.is_auto_dir_scope(by_id("b")));
+    assert!(!doc.is_auto_dir_scope(by_id("r")));
+}
+
+#[test]
+fn child_and_text_changes_feed_sand() {
+    let (mut doc, list) = list("li{color:red}", 2);
+    let row = create(&mut doc, "li");
+    assert!(doc.append_child(list, row));
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, row).as_deref(), Some("rgb(255, 0, 0)"));
+
+    let mut doc = Document::from_html(
+        "<!doctype html><style>#d:empty{color:rgb(255, 0, 0)}</style><div id=d>x</div>",
+    );
+    doc.resolve_styles();
+    let div = doc.get_element_by_id("d").expect("the div");
+    assert_ne!(sand_color(&doc, div).as_deref(), Some("rgb(255, 0, 0)"));
+    let text = doc.children(div)[0];
+    assert!(doc.set_text(text, ""));
+    doc.resolve_styles();
+    assert_eq!(sand_color(&doc, div).as_deref(), Some("rgb(255, 0, 0)"));
 }

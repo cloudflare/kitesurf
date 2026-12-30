@@ -1,7 +1,7 @@
 //! Node dirty bits, dirty marking walks and dirty-set collection.
 use crate::Document;
-use crate::stylo_bridge;
 use crate::child_lists::ChildChange;
+use crate::stylo_bridge;
 use crate::{
     FxHashSet, NODE_LAYOUT_DESCENDANT_DIRTY, NODE_LAYOUT_DIRTY, NODE_STYLE_DESCENDANT_DIRTY,
     NODE_STYLE_DIRTY, NODE_STYLE_SUBTREE_DIRTY, NodeId, NodeKind,
@@ -371,8 +371,8 @@ impl Document {
         if !el.ns().is_html() {
             return false;
         }
-        match stylo_bridge::dir_state(self, node) {
-            Some(state) => state == stylo_bridge::DirState::Auto,
+        match crate::sand_dom::dir_state(self, node) {
+            Some(state) => state == crate::sand_dom::DirState::Auto,
             None => &**self.tag_name(el) == "bdi",
         }
     }

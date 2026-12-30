@@ -288,3 +288,126 @@ fn edited_link_sheet_reaches_sand() {
     doc.resolve_styles();
     assert_props_same(&doc, &["color", "display", "width"]);
 }
+
+fn elements_under(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if doc.element(node).is_some() {
+            out.push(node);
+            stack.extend(doc.children(node));
+        }
+    }
+    out
+}
+
+fn text_nodes_under(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        for child in doc.children(node) {
+            if doc.text(child).is_some() {
+                out.push(child);
+            } else {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn random_child_and_text_changes_match_stylo() {
+    let html = r#"<!doctype html><html><head><style>
+      .a + p { color: rgb(255, 0, 0); }
+      .a ~ p { width: 30px; }
+      div:nth-child(2) { color: rgb(0, 128, 0); }
+      p:only-child { color: rgb(0, 0, 255); }
+      span:empty { display: none; }
+      div:has(> p) { width: 50px; }
+      #d { unicode-bidi: isolate; }
+    </style></head><body>
+      <div id=root><div class=a>a</div><p>p</p><span></span><div>abc</div></div>
+      <div id=d dir=auto>abc</div>
+    </body></html>"#;
+    let mut doc = Document::from_html(html);
+    doc.resolve_styles();
+    let root = by_id(&doc, "root");
+    let d = by_id(&doc, "d");
+    let tags = ["div", "p", "span"];
+    let texts = ["", "abc", "\u{5d0}\u{5d1}\u{5d2}"];
+    let mut state = 0x2545_f491u32;
+    let mut next = |below: usize| -> usize {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as usize % below
+    };
+    for step in 0..40 {
+        match next(4) {
+            0 => {
+                let parents = elements_under(&doc, root);
+                let parent = parents[next(parents.len())];
+                let tag = tags[next(tags.len())];
+                let node = doc.create_element(LocalName::from(tag), NamespaceId::Html, None);
+                if next(2) == 0 {
+                    set_attr(&mut doc, node, "class", "a");
+                }
+                let children = doc.children(parent);
+                let at = next(children.len() + 1);
+                if let Some(&before) = children.get(at) {
+                    doc.insert_before(before, node);
+                } else {
+                    doc.append_child(parent, node);
+                }
+            }
+            1 => {
+                let elements = elements_under(&doc, root);
+                if elements.len() > 1 {
+                    let pick = 1 + next(elements.len() - 1);
+                    doc.remove_node(elements[pick]);
+                }
+            }
+            2 => {
+                let elements = elements_under(&doc, root);
+                if elements.len() > 1 {
+                    let pick = 1 + next(elements.len() - 1);
+                    let node = elements[pick];
+                    let parents = elements_under(&doc, root);
+                    let parent = parents[next(parents.len())];
+                    let children = doc.children(parent);
+                    let at = next(children.len() + 1);
+                    if let Some(&before) = children.get(at) {
+                        doc.insert_before(before, node);
+                    } else {
+                        doc.append_child(parent, node);
+                    }
+                }
+            }
+            _ => {
+                let value = texts[next(texts.len())];
+                let texts = text_nodes_under(&doc, root);
+                if texts.is_empty() {
+                    let parents = elements_under(&doc, root);
+                    let parent = parents[next(parents.len())];
+                    let text = doc.create_text(value);
+                    doc.append_child(parent, text);
+                } else {
+                    let text = texts[next(texts.len())];
+                    doc.set_text(text, value);
+                }
+            }
+        }
+        if step % 3 == 0 {
+            let value = texts[next(texts.len())];
+            let child = doc
+                .children(d)
+                .into_iter()
+                .find(|&child| doc.text(child).is_some())
+                .expect("the dir element keeps its text");
+            doc.set_text(child, value);
+        }
+        doc.resolve_styles();
+        assert_props_same(&doc, &["color", "display", "width", "direction"]);
+    }
+}

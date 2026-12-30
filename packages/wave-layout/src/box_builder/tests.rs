@@ -2,6 +2,8 @@ use super::*;
 use crate::style_extract::VerticalAlign;
 use wave_dom::NaturalSize;
 use wave_dom::Viewport;
+use wave_dom::{NamespaceId, ShadowRootMode};
+use markup5ever::LocalName;
 
 fn parse_doc(html: &str) -> Document {
     let base_url = Document::new().base_url().clone();
@@ -1349,4 +1351,29 @@ fn a_block_deep_in_nested_inlines_keeps_the_boxes() {
     let tree = build_box_tree(&doc);
     let host = box_for(&tree, &doc, "a");
     assert!(tree.get(host).expect("box").flags & BOX_FLAG_INLINE_DOM_DIRECT != 0);
+}
+
+#[test]
+fn an_unslotted_element_has_no_box() {
+    let mut doc = parse_doc("<!doctype html><body><div id=h><span id=a>a</span></div>");
+    let host = find_by_id(&doc, "h");
+    let a = find_by_id(&doc, "a");
+    let shadow = doc
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow");
+    let slot = doc.create_element(LocalName::from("slot"), NamespaceId::Html, None);
+    assert!(doc.append_child(shadow, slot));
+    doc.resolve_styles();
+    let tree = build_box_tree(&doc);
+    assert!(
+        find_box(&tree, a).is_some(),
+        "the slotted element has a box"
+    );
+    doc.remove_node(slot);
+    doc.resolve_styles();
+    let tree = build_box_tree(&doc);
+    assert!(
+        find_box(&tree, a).is_none(),
+        "an element without a slot has no box"
+    );
 }

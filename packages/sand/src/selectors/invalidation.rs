@@ -170,6 +170,8 @@ pub struct RuleFeatureSet {
     pub has_empty: bool,
     /// Whether any rule uses `:dir()`, read by direction and text changes.
     pub has_dir: bool,
+    /// Whether any rule reads sibling position or sibling combinators.
+    pub has_structural: bool,
     /// Set once the entry cap was hit; queries then invalidate conservatively.
     pub overflowed: bool,
     entry_count: usize,
@@ -282,7 +284,11 @@ impl RuleFeatureSet {
                 }
             }
             Change::Children => {
-                mark(node, DirtyMark::Subtree);
+                if self.has_structural {
+                    mark(node, DirtyMark::Subtree);
+                } else if self.has_empty {
+                    mark(node, DirtyMark::SelfOnly);
+                }
                 if self.has_dir {
                     mark(dom.root(), DirtyMark::Subtree);
                 }
@@ -461,6 +467,12 @@ impl RuleFeatureSet {
             }
             match op {
                 SelectorOp::Combinator(comb) => {
+                    if matches!(
+                        comb,
+                        Combinator::NextSibling | Combinator::SubsequentSibling
+                    ) {
+                        self.has_structural = true;
+                    }
                     relation = Relation::from_combinator(*comb, relation);
                 }
                 SelectorOp::Has(list) => {
@@ -487,13 +499,8 @@ impl RuleFeatureSet {
                         self.collect_ops(&selector.ops, relation, subject, seen);
                     }
                 }
-                SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
-                | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                    for selector in list.iter() {
-                        self.collect_ops(&selector.ops, relation, subject, seen);
-                    }
-                }
                 SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
+                    self.has_structural = true;
                     if let Some(of) = &nth.of {
                         self.collect_parent_children(of.as_slice());
                     }
@@ -521,6 +528,7 @@ impl RuleFeatureSet {
                 .for_each(|name| self.record(KeyKind::Attr, name, relation, subject)),
             Dependency::Part => self.record(KeyKind::Attr, "part", relation, subject),
             Dependency::State(states) => self.record_state(states, relation, subject),
+            Dependency::SiblingPosition => self.has_structural = true,
             _ => {}
         }
     }

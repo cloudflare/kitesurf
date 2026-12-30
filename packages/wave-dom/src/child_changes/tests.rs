@@ -4,8 +4,10 @@
 
 use markup5ever::LocalName;
 
-use super::{ChildChange, ChildPlace, MAX_CHANGES};
+use super::{ChildChange, ChildPlace, MAX_CHANGES, is_hidden, makes_box_itself};
 use crate::element::NamespaceId;
+use crate::sand_damage::display_is_none;
+use crate::sand_dom::styled_by_both;
 use crate::{Damage, Document, NodeId};
 
 struct List {
@@ -345,4 +347,40 @@ fn detach_all_children_clears_recorded_runs_and_gaps() {
     assert!(page.doc.append_child(body, page.list));
     let changes = page.doc.child_changes().expect("changes");
     assert!(changes.iter().all(|change| change.parent != page.list));
+}
+
+#[test]
+fn hidden_and_contents_boxes_read_sand_styles() {
+    let html = "<!doctype html><style>.h{display:none}.c{display:contents}</style>\
+                <body><div id=h class=h><p id=inside>x</p></div>\
+                <div id=c class=c><p id=child>x</p></div><div id=ok>x</div></body>";
+    let (doc, styles) = styled_by_both(html);
+    let by_id = |id: &str| doc.get_element_by_id(id).expect(id);
+    for id in ["h", "inside", "c", "child", "ok"] {
+        let node = by_id(id);
+        let sand = styles.style_for(node.index() as usize);
+        match doc.computed_style(node) {
+            Some(stylo) => {
+                let display = stylo.get_box().display;
+                assert_eq!(
+                    display_is_none(&styles.pool, sand),
+                    display.is_none(),
+                    "{id} display none"
+                );
+                let is_contents =
+                    styles.pool.get(sand).display == sand::computed::DisplayMode::Contents;
+                assert_eq!(is_contents, display.is_contents(), "{id} display contents");
+            }
+            None => assert!(
+                is_hidden(&doc, node),
+                "{id} has no Stylo style and must be hidden"
+            ),
+        }
+    }
+    assert!(is_hidden(&doc, by_id("inside")));
+    assert!(!is_hidden(&doc, by_id("child")));
+    assert!(!makes_box_itself(&doc, by_id("h")));
+    assert!(makes_box_itself(&doc, by_id("child")));
+    assert!(!doc.can_rebuild_text_parent(by_id("c")));
+    assert!(doc.can_rebuild_text_parent(by_id("child")));
 }

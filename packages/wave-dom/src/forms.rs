@@ -255,11 +255,11 @@ impl Document {
 
     /// With `field-sizing: content` another text gives the field another size.
     fn note_field_size(&mut self, node: NodeId) {
-        use style::values::computed::FieldSizing;
-        let is_content = |cv: &style::properties::ComputedValues| {
-            cv.get_ui().field_sizing == FieldSizing::Content
-        };
-        if self.with_computed_style(node, is_content) == Some(true) {
+        let is_content = self.style_id(node).is_some_and(|style| {
+            let styles = self.styles();
+            crate::sand_damage::field_sizing_is_content(&styles.pool, style)
+        });
+        if is_content {
             self.mark_layout_dirty(node);
             self.mark_damage(Damage::LAYOUT);
         }
