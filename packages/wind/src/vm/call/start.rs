@@ -221,7 +221,7 @@ fn load_for_entry(vm: &mut Vm, chunk: ChunkId, flags: u64) {
 }
 
 #[inline(always)]
-fn closure_upval_list(
+pub(super) fn closure_upval_list(
     heap: &crate::heap::Heap,
     index: u32,
     marks: u16,

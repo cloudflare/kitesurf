@@ -14,6 +14,7 @@ pub(crate) mod decode;
 pub(crate) mod entry;
 pub(crate) mod fuse;
 mod isa;
+pub(crate) mod leaf_plan;
 mod known_error;
 pub(crate) mod layout;
 pub(crate) mod number;

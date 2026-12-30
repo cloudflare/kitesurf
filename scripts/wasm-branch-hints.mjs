@@ -41,6 +41,8 @@ const NON_COLD_CALL_PATTERNS = [
   "vm::call::call_map_slot$",
   "vm::call::spread::push_apply_arguments_fast(?:_slot)?$",
   "vm::call::enter::push_fn_call_fast(?:_slot)?$",
+  "vm::call::leaf::run_leaf_proto$",
+  "vm::call::leaf::run_leaf_call$",
   "vm::call_cold::return_value$",
   "vm::call::leave::finish_trap_unusual$",
   "vm::instance_of::instance_of_function$",

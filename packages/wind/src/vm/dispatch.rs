@@ -70,6 +70,12 @@ enum MethodOutcome {
     Miss,
 }
 
+enum MethodPushOutcome {
+    Pushed(Resume),
+    Returned(Value),
+    Fallback(Value, u32),
+}
+
 #[inline(always)]
 fn try_push_fn_call(vm: &mut Vm, pin: &Pin, a: u8, argc: u8, next: u32) -> Option<Resume> {
     let caller_base = ((pin.regs as usize).wrapping_sub(vm.regs.as_ptr() as usize) >> 3) as u32;
@@ -120,7 +126,7 @@ fn push_method_or_fn_call(
     argc: u8,
     next: u32,
     call: MethodPush,
-) -> Result<Resume, (Value, u32)> {
+) -> MethodPushOutcome {
     match super::call::push_closure_fast::<true>(
         vm,
         call.callee,
@@ -129,18 +135,19 @@ fn push_method_or_fn_call(
         call.call_argc,
         next,
     ) {
-        FastCall::Pushed(resume) => Ok(resume),
+        FastCall::Pushed(resume) => MethodPushOutcome::Pushed(resume),
+        FastCall::Returned(value) => MethodPushOutcome::Returned(value),
         FastCall::Other(_) if call.inline_fn_call => {
             restore_fn_call_inline(pin, usize::from(a), argc, call.callee, call.saved_this);
-            Err((Value::EMPTY, super::call::SHORTCUT_FN_CALL))
+            MethodPushOutcome::Fallback(Value::EMPTY, super::call::SHORTCUT_FN_CALL)
         }
         FastCall::Other(other_sc) => {
             if other_sc == super::call::SHORTCUT_FN_CALL
                 && let Some(resume) = try_push_fn_call(vm, pin, a, argc, next)
             {
-                return Ok(resume);
+                return MethodPushOutcome::Pushed(resume);
             }
-            Err((call.callee, other_sc))
+            MethodPushOutcome::Fallback(call.callee, other_sc)
         }
     }
 }
@@ -693,6 +700,10 @@ impl Vm {
                             pc = resume.pc;
                             continue;
                         }
+                        FastCall::Returned(value) => {
+                            pin.set_reg(usize::from(a), value);
+                            continue;
+                        }
                         FastCall::Other(shortcut) => shortcut,
                     };
                     if shortcut == super::call::SHORTCUT_FN_CALL
@@ -755,6 +766,10 @@ impl Vm {
                                     pc = resume.pc;
                                     continue;
                                 }
+                                ProtoMethodCall::Returned(value) => {
+                                    pin.set_reg(usize::from(a), value);
+                                    continue;
+                                }
                                 ProtoMethodCall::Callee(callee) => {
                                     MethodOutcome::Direct(callee, 0u32)
                                 }
@@ -772,12 +787,16 @@ impl Vm {
                     let (callee, shortcut) = match outcome {
                         MethodOutcome::Push(call) => {
                             match push_method_or_fn_call(self, &mut pin, a, argc, next, call) {
-                                Ok(resume) => {
+                                MethodPushOutcome::Pushed(resume) => {
                                     pin = resume.pin;
                                     pc = resume.pc;
                                     continue;
                                 }
-                                Err(pair) => pair,
+                                MethodPushOutcome::Returned(value) => {
+                                    pin.set_reg(usize::from(a), value);
+                                    continue;
+                                }
+                                MethodPushOutcome::Fallback(callee, shortcut) => (callee, shortcut),
                             }
                         }
                         MethodOutcome::Direct(callee, sc) => (callee, sc),

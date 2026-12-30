@@ -154,6 +154,198 @@ fn store_own(
     true
 }
 
+#[inline(always)]
+pub(super) fn leaf_get_prop(vm: &Vm, ic: &InlineCache, pics: &[PicTable], obj: Value) -> Value {
+    let Some(id) = obj.as_object() else {
+        return Value::EMPTY;
+    };
+    let cells = vm.heap.cells.as_ptr() as *mut u64;
+    let slot_aux = ic.slot_aux;
+    let aux = slot_aux as u32;
+    let kind = aux & 0xFF;
+    if is_own(aux) {
+        return view_own_id(vm, cells, ic.shape, slot_aux, id);
+    }
+    if kind == IcKind::ArrayLength as u32 {
+        let shape_word = header_word(cells, id, 0);
+        if (shape_word as u32) != ic.shape.0 || ic.shape == ShapeId::DICT {
+            return Value::EMPTY;
+        }
+        let word3 = header_word(cells, id, 3);
+        if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
+            return Value::EMPTY;
+        }
+        let len = match ElementsId::from_raw(header_word(cells, id, 1) as u32) {
+            Some(elements) => vm.heap.elements.len(elements),
+            None => 0,
+        };
+        return Value::from_u32(len);
+    }
+    leaf_get_prop_other(vm, cells, ic, pics, id, slot_aux)
+}
+
+#[inline(never)]
+fn leaf_get_prop_other(
+    vm: &Vm,
+    cells: *mut u64,
+    ic: &InlineCache,
+    pics: &[PicTable],
+    id: ObjectId,
+    slot_aux: u64,
+) -> Value {
+    let aux = slot_aux as u32;
+    let kind = aux & 0xFF;
+    if kind == IcKind::ProtoConst as u32 {
+        let shape_word = header_word(cells, id, 0);
+        if (shape_word as u32) != ic.shape.0 {
+            return Value::EMPTY;
+        }
+        let Some(proto) = ObjectId::from_raw((shape_word >> 32) as u32) else {
+            return Value::EMPTY;
+        };
+        if header_word(cells, proto, 0) as u32 != (slot_aux >> 32) as u32 {
+            return Value::EMPTY;
+        }
+        let word3 = header_word(cells, proto, 3);
+        return own_value(vm, cells, proto, word3, aux >> 8);
+    }
+    if kind != IcKind::Polymorphic as u32 {
+        return Value::EMPTY;
+    }
+    let Some(table) = pics.get(((slot_aux >> 32) as u32) as usize) else {
+        return Value::EMPTY;
+    };
+    let shape_word = header_word(cells, id, 0);
+    let shape = shape_word as u32;
+    let e0 = table.shape_aux[0];
+    if e0 as u32 == shape {
+        let e_aux = (e0 >> 32) as u32;
+        if is_own(e_aux) {
+            let word3 = header_word(cells, id, 3);
+            return own_value(vm, cells, id, word3, table.slot_or_target[0] & 0x7FFF);
+        }
+    }
+    let e1 = table.shape_aux[1];
+    if e1 == PicEntry::EMPTY_SHAPE_AUX {
+        return Value::EMPTY;
+    }
+    if e1 as u32 == shape {
+        let e_aux = (e1 >> 32) as u32;
+        if is_own(e_aux) {
+            let word3 = header_word(cells, id, 3);
+            return own_value(vm, cells, id, word3, table.slot_or_target[1] & 0x7FFF);
+        }
+    }
+    let proto = ObjectId::from_raw((shape_word >> 32) as u32);
+    for index in 0..table.shape_aux.len() {
+        let shape_aux = table.shape_aux[index];
+        if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
+            break;
+        }
+        if shape_aux as u32 != shape {
+            continue;
+        }
+        let e_aux = (shape_aux >> 32) as u32;
+        let e_kind = e_aux & 0xFF;
+        if is_own(e_aux) {
+            let word3 = header_word(cells, id, 3);
+            return own_value(vm, cells, id, word3, table.slot_or_target[index] & 0x7FFF);
+        }
+        if e_kind == IcKind::ArrayLength as u32 {
+            let word3 = header_word(cells, id, 3);
+            if shape != ShapeId::DICT.0 && ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64 {
+                let len = match ElementsId::from_raw(header_word(cells, id, 1) as u32) {
+                    Some(elements) => vm.heap.elements.len(elements),
+                    None => 0,
+                };
+                return Value::from_u32(len);
+            }
+            return Value::EMPTY;
+        }
+        if e_kind == IcKind::ProtoConst as u32 {
+            let Some(proto) = proto else {
+                return Value::EMPTY;
+            };
+            let holder = table.slot_or_target[index];
+            if holder != proto_cache::NO_HOLDER.0 && header_word(cells, proto, 0) as u32 == holder {
+                let word3 = header_word(cells, proto, 3);
+                return own_value(vm, cells, proto, word3, e_aux >> 8);
+            }
+            return Value::EMPTY;
+        }
+        return Value::EMPTY;
+    }
+    Value::EMPTY
+}
+
+#[inline(always)]
+pub(super) fn leaf_find_writable_own(
+    vm: &Vm,
+    ic: &InlineCache,
+    pics: &[PicTable],
+    target: Value,
+) -> Option<(ObjectId, ShapeId, u32)> {
+    let id = target.as_object()?;
+    let cells = vm.heap.cells.as_ptr() as *mut u64;
+    let shape = header_word(cells, id, 0) as u32;
+    let slot_aux = ic.slot_aux;
+    let aux = slot_aux as u32;
+    if is_own(aux) {
+        if aux & (1 << 8) != 0 && shape == ic.shape.0 {
+            return Some((id, ic.shape, ((slot_aux >> 32) as u32) & 0x7FFF));
+        }
+        return None;
+    }
+    if (aux & 0xFF) == IcKind::Polymorphic as u32 {
+        return leaf_find_writable_pic(ic, pics, id, shape);
+    }
+    None
+}
+
+#[inline(never)]
+fn leaf_find_writable_pic(
+    ic: &InlineCache,
+    pics: &[PicTable],
+    id: ObjectId,
+    shape: u32,
+) -> Option<(ObjectId, ShapeId, u32)> {
+    let table = pics.get(((ic.slot_aux >> 32) as u32) as usize)?;
+    for index in 0..table.shape_aux.len() {
+        let shape_aux = table.shape_aux[index];
+        if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
+            break;
+        }
+        if shape_aux as u32 != shape {
+            continue;
+        }
+        let e_aux = (shape_aux >> 32) as u32;
+        if is_own(e_aux) && (e_aux >> 8) & 1 != 0 {
+            return Some((id, ShapeId(shape), table.slot_or_target[index] & 0x7FFF));
+        }
+        return None;
+    }
+    None
+}
+
+#[inline(always)]
+pub(super) fn leaf_store_own(
+    vm: &mut Vm,
+    id: ObjectId,
+    expected_shape: ShapeId,
+    slot: u32,
+    value: Value,
+) -> bool {
+    let mut cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    if header_word(cells, id, 0) as u32 != expected_shape.0 {
+        return false;
+    }
+    let word3 = header_word(cells, id, 3);
+    if word3 & u64::from(FLAG_IS_PROTO) != 0 {
+        return false;
+    }
+    admits_write(vm, &mut cells, id, word3) && store_own(vm, cells, id, word3, slot, value)
+}
+
 /// Extracts one matching PIC entry so the chunk borrow ends before the VM is mutated.
 /// Out-of-range table indices return `None`, leaving the caller to fall back to the slow path.
 #[inline(always)]

@@ -11,6 +11,10 @@ use super::start::Target;
 
 const LEN: usize = 1024;
 const MASK: usize = LEN - 1;
+const LEAF_MISS_LEN: usize = 128;
+const LEAF_MISS_LIMIT: u8 = 32;
+const LEAF_PLAN_LEN: usize = 256;
+const LEAF_PLAN_MASK: usize = LEAF_PLAN_LEN - 1;
 
 pub(crate) use crate::platform::PairPtr;
 
@@ -100,6 +104,8 @@ pub(crate) struct CallCache {
     code_epoch: u32,
     entries: Option<Box<[CallEntry; LEN]>>,
     methods: Option<Box<[MethodEntry; METHOD_LEN]>>,
+    leaf_misses: Option<Box<[(u32, u8); LEAF_MISS_LEN]>>,
+    leaf_plans: Option<Box<[(u64, u64); LEAF_PLAN_LEN]>>,
 }
 
 impl CallCache {
@@ -110,6 +116,8 @@ impl CallCache {
             code_epoch: 0,
             entries: Some(Box::new([CallEntry::EMPTY; LEN])),
             methods: None,
+            leaf_misses: None,
+            leaf_plans: None,
         }
     }
 
@@ -121,6 +129,8 @@ impl CallCache {
             code_epoch: 0,
             entries: None,
             methods: None,
+            leaf_misses: None,
+            leaf_plans: None,
         }
     }
 
@@ -132,8 +142,67 @@ impl CallCache {
         if let Some(entries) = self.entries.as_deref_mut() {
             entries.fill(CallEntry::EMPTY);
         }
+        if let Some(misses) = self.leaf_misses.as_deref_mut() {
+            misses.fill((0, 0));
+        }
+        if let Some(plans) = self.leaf_plans.as_deref_mut() {
+            plans.fill((0, 0));
+        }
         self.code_epoch = 0;
         self.clear_methods();
+    }
+
+    #[inline(always)]
+    pub(super) fn leaf_plan_at(&self, chunk: ChunkId, evictions: u32) -> Option<u64> {
+        let key = (u64::from(evictions) << 32) | u64::from(chunk.0.get());
+        let plans = self.leaf_plans.as_deref()?;
+        let (stored, plan) = plans[(chunk.0.get() as usize) & LEAF_PLAN_MASK];
+        (stored == key).then_some(plan)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_leaf_plan(&mut self, chunk: ChunkId, evictions: u32, plan: u64) {
+        let key = (u64::from(evictions) << 32) | u64::from(chunk.0.get());
+        let plans = self
+            .leaf_plans
+            .get_or_insert_with(|| Box::new([(0, 0); LEAF_PLAN_LEN]));
+        plans[(chunk.0.get() as usize) & LEAF_PLAN_MASK] = (key, plan);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_leaf_bailout(&mut self, chunk: ChunkId, method_slot: Option<usize>) -> bool {
+        let raw = chunk.0.get();
+        let idx = (raw as usize) & (LEAF_MISS_LEN - 1);
+        let misses = self
+            .leaf_misses
+            .get_or_insert_with(|| Box::new([(0, 0); LEAF_MISS_LEN]));
+        let slot = &mut misses[idx];
+        if slot.0 != raw {
+            *slot = (raw, 1);
+            return false;
+        }
+        slot.1 = slot.1.saturating_add(1);
+        if slot.1 < LEAF_MISS_LIMIT {
+            return false;
+        }
+        *slot = (raw, 0);
+        if let Some(entries) = self.entries.as_deref_mut() {
+            let entry = &mut entries[(raw as usize) & MASK];
+            if (entry.key as u32) == raw {
+                entry.entry = entry.entry.without_leaf();
+            }
+        }
+        if let Some(ms) = method_slot
+            && let Some(methods) = self.methods.as_deref_mut()
+        {
+            let cached = &mut methods[ms & METHOD_MASK];
+            if cached.chunk == Some(chunk) {
+                cached.entry = cached.entry.without_leaf();
+            }
+        }
+        true
     }
 
     /// Clears cached monomorphic method targets when code or prototype epochs reset.

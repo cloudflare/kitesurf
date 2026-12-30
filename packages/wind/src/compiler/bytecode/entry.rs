@@ -58,6 +58,21 @@ impl Entry {
         (self.0 >> TRIVIAL_ARG_SHIFT) as u16
     }
 
+    #[inline(always)]
+    pub(crate) const fn is_leaf(self) -> bool {
+        self.0 & TRIVIAL_TAG_MASK != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_general_leaf(self) -> bool {
+        self.trivial_tag() == TRIVIAL_LEAF
+    }
+
+    #[inline(always)]
+    pub(crate) const fn without_leaf(self) -> Self {
+        Self(self.0 & !(TRIVIAL_TAG_MASK | ((u16::MAX as u64) << TRIVIAL_ARG_SHIFT)))
+    }
+
     /// Returns `Some(descending)` when the function only returns `a - b` (`false`) or `b - a`
     /// (`true`), and `None` for any other function.
     #[inline(always)]
@@ -138,6 +153,19 @@ impl Entry {
                 word |= trivial_sub_bits_of(body);
             }
         }
+        if !is_lazy && !flags.has(UNUSUAL) && word & TRIVIAL_TAG_MASK == 0 {
+            let eligible = !flags.has(
+                ChunkFlags::CONSTRUCTOR
+                    | ChunkFlags::DERIVED_CTOR
+                    | ChunkFlags::NEEDS_ARGUMENTS
+                    | ChunkFlags::HAS_DYNAMIC_ENV,
+            ) && scan & (SCAN_NEW_TARGET | SCAN_AWAIT | SCAN_EXTRA_ARGS) == 0
+                && body.handlers().is_empty()
+                && !body.code.is_empty();
+            if eligible {
+                word |= leaf_bits_of(body);
+            }
+        }
         Some(Self(word))
     }
 
@@ -203,9 +231,14 @@ impl TrivialTag {
 
 const TRIVIAL_TAG_SHIFT: u32 = 45;
 const TRIVIAL_ARG_SHIFT: u32 = 48;
-// Reserves tag 6 for `(a, b) => a - b` and `b - a` so getter binding still sees `None`.
-// Leaves tag 7 free while keeping `Entry` within one 64-bit word.
-const TRIVIAL_SUB_ARGS: u8 = 6;
+// Tag 6 is the `(a, b) => a - b` comparator; tag 7 marks functions that run without a frame.
+// Both fit beside the getter tag in one 64-bit word.
+pub(crate) const TRIVIAL_SUB_ARGS: u8 = 6;
+pub(crate) const TRIVIAL_LEAF: u8 = 7;
+const TRIVIAL_TAG_MASK: u64 = 0b111 << TRIVIAL_TAG_SHIFT;
+pub(crate) const LEAF_ARG_PLAN: u16 = 0;
+pub(crate) const LEAF_ARG_RETURN_UNDEFINED: u16 = 256;
+pub(crate) const LEAF_ARG_RETURN_THIS: u16 = 257;
 
 /// Whether a constant can stand in for running a getter: no object, and not the empty sentinel.
 #[inline(always)]
@@ -309,6 +342,38 @@ fn trivial_sub_bits_of(body: &ChunkBody) -> u64 {
         (1, 2) => u64::from(TRIVIAL_SUB_ARGS) << TRIVIAL_TAG_SHIFT,
         (2, 1) => (u64::from(TRIVIAL_SUB_ARGS) << TRIVIAL_TAG_SHIFT) | (1u64 << TRIVIAL_ARG_SHIFT),
         _ => 0,
+    }
+}
+
+#[inline(always)]
+const fn pack_leaf(arg: u16) -> u64 {
+    ((TRIVIAL_LEAF as u64) << TRIVIAL_TAG_SHIFT) | ((arg as u64) << TRIVIAL_ARG_SHIFT)
+}
+
+fn leaf_bits_of(body: &ChunkBody) -> u64 {
+    let code = &body.code[..];
+    let Some(&first) = code.first() else {
+        return 0;
+    };
+    if decode_op(first) == Opcode::Return {
+        let bx = decode_bx(first);
+        if bx == RETURN_UNDEFINED {
+            return pack_leaf(LEAF_ARG_RETURN_UNDEFINED);
+        }
+        if bx == 0 {
+            let reg = decode_a(first);
+            if reg == 0 {
+                return pack_leaf(LEAF_ARG_RETURN_THIS);
+            }
+            if u16::from(reg) <= body.param_count {
+                return pack_leaf(u16::from(reg));
+            }
+        }
+    }
+    if super::leaf_plan::decode_leaf_plan(body).is_some() {
+        pack_leaf(LEAF_ARG_PLAN)
+    } else {
+        0
     }
 }
 
@@ -751,7 +816,10 @@ mod tests {
             (TrivialTag::UpvalIdx as u8, 1)
         );
         let none = TrivialTag::None as u8;
-        assert_eq!(make(0, 1, vec![ret(0, 0)], Vec::new()).trivial_tag(), none);
+        assert_eq!(
+            TrivialTag::from_raw(make(0, 1, vec![ret(0, 0)], Vec::new()).trivial_tag()),
+            TrivialTag::None
+        );
         let generator = make(ChunkFlags::GENERATOR, 0, vec![ret(0, 0)], Vec::new());
         assert_eq!(generator.trivial_tag(), none);
     }
