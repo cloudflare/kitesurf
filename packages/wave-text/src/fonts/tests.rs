@@ -1739,3 +1739,110 @@ fn over_long_language_tag_is_ignored() {
         .language_fallback_families(Some('ก'), Some(&"x".repeat(100_000)))
         .is_empty());
 }
+
+fn add(registry: &mut FontRegistry, font: &str, family: &str) -> FontId {
+    registry
+        .register_font_bytes(real_font_bytes(font), Some(family), Vec::new())
+        .expect("font registers")[0]
+}
+
+fn cluster_face(registry: &FontRegistry, family: &str, cluster: &str) -> Option<FontId> {
+    registry
+        .resolve_ordered_detailed_cluster(
+            &[FontFamilyRef::Named(family)],
+            400.0,
+            Normal,
+            100.0,
+            cluster,
+            Default::default(),
+        )
+        .map(|resolved| resolved.id)
+}
+
+#[test]
+fn covers_text_agrees_with_per_cluster_resolution() {
+    let mut registry = FontRegistry::new();
+    let cyrillic = add(&mut registry, "NotoSans.ttf", "Cyrillic");
+    let cjk = add(&mut registry, "NotoSansCJKjp-Regular.woff2", "CJK");
+    let mut buf = [0u8; 4];
+    for (id, family, text) in [
+        (cyrillic, "Cyrillic", "привет"),
+        (cyrillic, "Cyrillic", "привет world"),
+        (cjk, "CJK", "你好世界"),
+        (cjk, "CJK", "你好 world"),
+        (cyrillic, "Cyrillic", "привет 你好"),
+    ] {
+        let all = text
+            .chars()
+            .all(|ch| cluster_face(&registry, family, ch.encode_utf8(&mut buf)) == Some(id));
+        assert_eq!(registry.covers_text(id, text), all, "text={text}");
+    }
+    assert!(registry.covers_text(cyrillic, "привет world"));
+    assert!(registry.covers_text(cjk, "你好世界"));
+    assert!(!registry.covers_text(cyrillic, "привет 你好"));
+    let missing = FontId::from_index(99).expect("id builds");
+    assert!(!registry.covers_text(missing, "abc"));
+}
+
+#[test]
+fn covers_text_declines_combining_mark_the_face_lacks() {
+    let mut registry = FontRegistry::new();
+    let face = add(&mut registry, "Arimo.ttf", "Base");
+    let mark = ['\u{0301}', '\u{1DC0}', '\u{0489}', '\u{20DD}']
+        .into_iter()
+        .find(|mark| !registry.covers(face.index() as usize, Some(*mark)))
+        .expect("the face lacks a combining mark");
+    assert!(registry.covers(face.index() as usize, Some('a')));
+    let text = format!("a{mark}");
+    assert!(!registry.covers_text(face, &text));
+    assert_eq!(cluster_face(&registry, "Base", &text), Some(face));
+}
+
+#[test]
+fn covers_text_declines_emoji_joiners_and_selectors() {
+    let mut registry = FontRegistry::new();
+    let text_face = add(&mut registry, "NotoSans.ttf", "Text");
+    let emoji = add(&mut registry, "noto-color-emoji.woff2", "Emoji");
+    assert!(!registry.covers_text(text_face, "привет😀"));
+    assert!(registry.covers(emoji.index() as usize, Some('😀')));
+    for (id, text) in [
+        (emoji, "😀"),
+        (emoji, "🇺🇸"),
+        (emoji, "👨\u{200D}👩"),
+        (emoji, "❤\u{FE0F}"),
+        (text_face, "привет\u{200D}"),
+    ] {
+        assert!(!registry.covers_text(id, text), "text={text}");
+    }
+}
+
+#[test]
+fn covers_text_declines_unicode_range_faces_and_later_overrides() {
+    let bytes = real_font_bytes("Arimo.ttf");
+    let mut registry = FontRegistry::new();
+    let ranged = |family: &str, start, end| FontFaceDescriptors {
+        family: Some(family.into()),
+        unicode_ranges: vec![UnicodeRange { start, end }],
+        ..regular_face(family)
+    };
+    let subset = registry
+        .register_font_with_descriptors(bytes.clone(), ranged("Ranged", 0x61, 0x7a))
+        .expect("ranged registers")[0];
+    assert!(!registry.covers_text(subset, "abc"));
+    let plain = add(&mut registry, "Arimo.ttf", "Over");
+    let over = registry
+        .register_font_with_descriptors(bytes, ranged("Over", 0x61, 0x61))
+        .expect("override registers")[0];
+    assert_eq!(
+        registry.resolve(
+            &["Over"],
+            GenericFamily::SansSerif,
+            400.0,
+            Normal,
+            Some('a')
+        ),
+        Some(over)
+    );
+    assert!(!registry.covers_text(plain, "abc"));
+    assert!(registry.covers_text(plain, "bcd"));
+}

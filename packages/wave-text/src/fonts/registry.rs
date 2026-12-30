@@ -7,6 +7,8 @@
 use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 
+use icu_properties::props::EmojiPresentation;
+use icu_properties::CodePointSetData;
 use linebender_resource_handle::Blob;
 use skrifa::attribute::Style as SkrifaStyle;
 use skrifa::instance::{LocationRef, Size};
@@ -608,6 +610,41 @@ impl FontRegistry {
                 .all(|byte| face.accepts(char::from(byte)) && face.covers_ascii(u32::from(byte)))
     }
 
+    /// Whether `id` draws every character of `text`, so one cluster's face can shape the run.
+    /// Characters whose cluster resolution is not plain coverage keep the per-cluster path.
+    /// Reuses the memoized per-face 256-code-point coverage pages, capped at 4096 per registry.
+    pub fn covers_text(&self, id: FontId, text: &str) -> bool {
+        let Some(face) = self.active_font(id) else {
+            return false;
+        };
+        if !face.unicode_ranges.is_empty() || self.later_face_overrides(id, face, text) {
+            return false;
+        }
+        if text.is_ascii() {
+            if face.covers_ascii_graphic && text.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return true;
+            }
+        } else if text.chars().any(needs_cluster_path) {
+            return false;
+        }
+        let mut memo = self.memo.lock();
+        let memo = memo.at_generation(self.generation);
+        let face = id.index();
+        text.chars()
+            .all(|ch| memo.covers(&self.fonts, face, Some(ch)))
+    }
+
+    /// A later face of the same family with `unicode-range` would win for characters it accepts.
+    fn later_face_overrides(&self, id: FontId, face: &RegisteredFont, text: &str) -> bool {
+        let start = id.index() as usize + 1;
+        self.fonts[start..].iter().any(|later| {
+            later.active
+                && later.family_lower == face.family_lower
+                && !later.unicode_ranges.is_empty()
+                && text.chars().any(|ch| later.accepts(ch))
+        })
+    }
+
     pub(super) fn best_across_registered(
         &self,
         weight: f32,
@@ -627,6 +664,23 @@ impl FontRegistry {
         }
         best.and_then(|(index, _)| FontId::from_index(index as u32))
     }
+}
+
+/// Characters whose cluster resolution can differ from plain coverage, so they keep today's path.
+fn needs_cluster_path(ch: char) -> bool {
+    if ch.is_ascii() {
+        return false;
+    }
+    matches!(
+        ch,
+        '\u{FE00}'..='\u{FE0F}'
+            | '\u{200C}'
+            | '\u{200D}'
+            | '\u{20E3}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{1F1E6}'..='\u{1F1FF}'
+            | '\u{E0100}'..='\u{E01EF}'
+    ) || CodePointSetData::new::<EmojiPresentation>().contains(ch)
 }
 
 fn variation_axis(font: &FontRef<'_>, tag: Tag) -> Option<(f32, f32)> {
