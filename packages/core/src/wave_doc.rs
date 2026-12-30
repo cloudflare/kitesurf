@@ -377,9 +377,9 @@ pub struct WaveDoc {
     marker_image_urls: FxHashSet<String>,
     content_image_urls: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
-    // The conditions of each import waiting for its stylesheet, by URL.
-    import_placements: FxHashMap<String, Vec<ImportPlacement>>,
-    next_import_layer: u32,
+    import_placements: FxHashMap<String, Vec<NodeId>>,
+    delivered_imports: FxHashMap<String, Arc<str>>,
+    sheet_source_css: FxHashMap<NodeId, Arc<str>>,
     pub pending_redraw: Arc<AtomicBool>,
     pub last_resolve_layout_changed: bool,
     pub last_resolve_had_construct_damage: bool,
@@ -646,7 +646,8 @@ impl WaveDoc {
             content_image_urls: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
             import_placements: FxHashMap::default(),
-            next_import_layer: 0,
+            delivered_imports: FxHashMap::default(),
+            sheet_source_css: FxHashMap::default(),
             pending_redraw: Arc::new(AtomicBool::new(false)),
             last_resolve_layout_changed: false,
             last_resolve_had_construct_damage: false,
@@ -1489,6 +1490,7 @@ impl WaveDoc {
             self.restyled.is_resolved = true;
             return false;
         }
+        self.sync_edited_imports();
         self.dom.flush_slot_assignments();
         self.resolve_style_and_svgs(now, update);
         self.start_needed_font_faces();
@@ -2880,7 +2882,6 @@ impl WaveDoc {
 
     /// Deliver a fetched stylesheet and queue its imports and font faces.
     pub fn deliver_stylesheet(&mut self, node_id: Option<NodeId>, url: &str, css: &str) {
-        let mut shadow = None;
         let mut placements = Vec::new();
         if let Some(node) = node_id {
             let media = self
@@ -2891,45 +2892,112 @@ impl WaveDoc {
             self.dom.add_linked_stylesheet(node, css, media.as_deref());
             let index = self.dom.author_stylesheets().count().saturating_sub(1);
             self.loaded_stylesheets.insert(node, index);
-            self.loaded_stylesheet_media.insert(node, media.clone());
+            self.loaded_stylesheet_media.insert(node, media);
             self.resource_nodes.insert(node);
-            shadow = wave_dom::flat_tree::containing_shadow_root(&self.dom, node);
-            placements.push(ImportPlacement {
-                shadow,
-                media: media
-                    .filter(|text| !text.trim().is_empty())
-                    .into_iter()
-                    .collect(),
-                layer: None,
-            });
+            self.sheet_source_css.insert(node, Arc::from(css));
+            placements.push(node);
         } else {
+            self.delivered_imports
+                .insert(url.to_string(), Arc::from(css));
             placements = self.import_placements.remove(url).unwrap_or_default();
-            if placements.is_empty() {
-                placements.push(ImportPlacement::default());
-            }
-            for placement in &placements {
-                let wrapped = wrap_import_css(css, placement);
-                if let Some(root) = placement.shadow {
-                    if self.dom.links(root).is_none() {
-                        continue;
-                    }
-                    self.dom.add_shadow_stylesheet(root, &wrapped);
-                } else {
-                    self.dom.add_author_stylesheet(&wrapped);
-                }
-            }
         }
-        self.queue_font_faces_from_document();
         // An imported sheet applies on its own, whatever the state of the one that imports it.
         // So one that is not in use must not bring any.
         if node_id.and_then(|node| self.dom.stylesheet_disabled(node)) != Some(true) {
-            for placement in &placements {
-                self.request_css_imports(url, css, placement);
+            for &owner in &placements {
+                self.request_css_imports(url, css, owner);
+            }
+            for &owner in &placements {
+                self.refresh_imported_sheets(owner);
             }
         }
+        self.queue_font_faces_from_document();
         // A local sheet restyles only what its rules match, and the restyle reports the layout,
         // box and counter damage of what changed. Any other sheet sets the full damage itself.
         self.dom.mark_damage(Damage::STYLE | Damage::PAINT);
+    }
+
+    /// The text of the sheet of `node` with its delivered imports in place of their `@import`s.
+    fn sheet_with_imports(&self, node: NodeId) -> Option<String> {
+        let source = self.sheet_source_css.get(&node)?;
+        let url = self.dom.linked_stylesheet_url(node)?;
+        let effective = self.resolve_imports(source, url, 0);
+        (effective != source.as_ref()).then_some(effective)
+    }
+
+    /// Rewrite the sheet of `node` with its delivered imports in place of their `@import` rules.
+    fn refresh_imported_sheets(&mut self, node: NodeId) {
+        let Some(effective) = self.sheet_with_imports(node) else {
+            return;
+        };
+        if self.dom.replace_linked_sheet_css(node, &effective) {
+            return;
+        }
+        let media = self
+            .dom
+            .attr(node, &local_name!("media"))
+            .map(str::to_string);
+        self.dom
+            .add_linked_stylesheet(node, &effective, media.as_deref());
+    }
+
+    /// Adopt a script's edit of a linked sheet and splice its delivered imports into it again.
+    fn sync_edited_imports(&mut self) {
+        self.dom.settle_style_elements();
+        let owners: Vec<NodeId> = self.sheet_source_css.keys().copied().collect();
+        for node in owners {
+            let Some(source) = self.sheet_source_css.get(&node).cloned() else {
+                continue;
+            };
+            let Some(current) = self.dom.linked_sheet_css(node) else {
+                continue;
+            };
+            let expected = self
+                .sheet_with_imports(node)
+                .unwrap_or_else(|| source.to_string());
+            if current != expected {
+                self.sheet_source_css
+                    .insert(node, Arc::from(current.as_str()));
+                self.refresh_imported_sheets(node);
+            }
+        }
+    }
+
+    /// The text of `css` with the delivered imports in place of their `@import` rules.
+    fn resolve_imports(&self, css: &str, sheet_url: &str, depth: u32) -> String {
+        let imports = extract_css_imports(css);
+        if imports.is_empty() || depth > 16 {
+            return css.to_string();
+        }
+        let base = Url::parse(sheet_url).ok();
+        let limits = sand::limits::StyleLimits::default();
+        let (mut out, mut last) = (String::with_capacity(css.len()), 0);
+        for import in imports {
+            let supported = import
+                .supports
+                .as_deref()
+                .is_none_or(|text| sand::conditional::eval_supports_condition(text, &limits));
+            let resolved = base
+                .as_ref()
+                .and_then(|base| base.join(&import.url).ok())
+                .map(|url| url.to_string())
+                .or_else(|| self.resolve_url(&import.url));
+            let child = resolved
+                .as_deref()
+                .and_then(|url| self.delivered_imports.get(url));
+            let (Some(resolved), Some(child)) = (resolved.as_deref(), child) else {
+                continue;
+            };
+            if !supported {
+                continue;
+            }
+            let child = self.resolve_imports(child, resolved, depth + 1);
+            out.push_str(&css[last..import.span.start]);
+            out.push_str(&wrap_import_css(&child, &import, depth));
+            last = import.span.end;
+        }
+        out.push_str(&css[last..]);
+        out
     }
 
     /// Deliver decoded image bytes for a node or background URL.
@@ -3731,7 +3799,7 @@ impl WaveDoc {
     }
 
     /// Fetch what a sheet imports. The rules of a sheet in a shadow tree stay in that tree.
-    fn request_css_imports(&mut self, sheet_url: &str, css: &str, parent: &ImportPlacement) {
+    fn request_css_imports(&mut self, sheet_url: &str, css: &str, owner: NodeId) {
         let imports = extract_css_imports(css);
         if imports.is_empty() {
             return;
@@ -3752,27 +3820,12 @@ impl WaveDoc {
             let Some(resolved) = resolved else {
                 continue;
             };
-            let mut media = parent.media.clone();
-            if let Some(condition) = import.media {
-                media.push(condition);
-            }
-            let layer = combine_layer(
-                parent.layer.as_deref(),
-                import.layer.as_deref(),
-                &mut self.next_import_layer,
-            );
-            let placement = ImportPlacement {
-                shadow: parent.shadow,
-                media,
-                layer,
-            };
             if self.requested_stylesheets.insert(resolved.clone()) {
-                self.import_placements
-                    .insert(resolved.clone(), vec![placement]);
+                self.import_placements.insert(resolved.clone(), vec![owner]);
                 self.fetch_resource(resolved, "Stylesheet", None, None);
             } else if let Some(list) = self.import_placements.get_mut(&resolved) {
-                if !list.contains(&placement) {
-                    list.push(placement);
+                if !list.contains(&owner) {
+                    list.push(owner);
                 }
             }
         }
@@ -4861,14 +4914,7 @@ struct CssImport {
     /// `None` for no layer, `Some("")` for an anonymous layer, else the layer name.
     layer: Option<String>,
     supports: Option<String>,
-}
-
-/// Where an imported sheet belongs and the conditions that gate it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ImportPlacement {
-    shadow: Option<NodeId>,
-    media: Vec<String>,
-    layer: Option<String>,
+    span: std::ops::Range<usize>,
 }
 
 fn skip_css_trivia(mut text: &str) -> &str {
@@ -4965,7 +5011,11 @@ fn parse_import_prelude(mut prelude: &str) -> (Option<String>, Option<String>, O
                 break;
             };
             let text = rest[1..1 + inner].trim();
-            *slot = Some(text.to_string());
+            if name == "supports" {
+                *slot = Some(format!("({text})"));
+            } else {
+                *slot = Some(text.to_string());
+            }
             prelude = &rest[inner + 2..];
             keyword = Some(());
             break;
@@ -5003,56 +5053,33 @@ fn extract_css_imports(css: &str) -> Vec<CssImport> {
             continue;
         };
         let (layer, supports, media) = parse_import_prelude(after_url);
+        let from = at.prelude_span.end as usize;
+        let end = css[from..].find(';').map_or(from, |index| from + index + 1);
+        let span = at.name_span.start as usize..end;
         imports.push(CssImport {
             url,
             media,
             layer,
             supports,
+            span,
         });
     }
     imports
 }
 
-fn combine_layer(parent: Option<&str>, own: Option<&str>, next: &mut u32) -> Option<String> {
-    match (parent, own) {
-        (None, None) => None,
-        (Some(parent), None) => Some(parent.to_string()),
-        (Some(parent), Some("")) => {
-            let id = *next;
-            *next += 1;
-            Some(format!("{parent}.__ks_import_layer_{id}"))
-        }
-        (_, Some("")) => {
-            let id = *next;
-            *next += 1;
-            Some(format!("__ks_import_layer_{id}"))
-        }
-        (None, Some(name)) => Some(name.to_string()),
-        (Some(parent), Some(name)) => Some(format!("{parent}.{name}")),
+/// Wrap an imported sheet in the layer and media conditions of the `@import` that brought it.
+fn wrap_import_css(css: &str, import: &CssImport, depth: u32) -> String {
+    let layer = match import.layer.as_deref() {
+        None => None,
+        Some("") => Some(format!("__ks_import_layer_{depth}_{}", import.span.start)),
+        Some(name) => Some(name.to_string()),
+    };
+    let mut out = css.to_string();
+    if let Some(media) = &import.media {
+        out = format!("@media {media} {{ {out} }}");
     }
-}
-
-fn wrap_import_css(css: &str, placement: &ImportPlacement) -> String {
-    if placement.media.is_empty() && placement.layer.is_none() {
-        return css.to_string();
-    }
-    let mut out = String::with_capacity(css.len() + 64);
-    if let Some(layer) = &placement.layer {
-        out.push_str("@layer ");
-        out.push_str(layer);
-        out.push_str(" { ");
-    }
-    for media in &placement.media {
-        out.push_str("@media ");
-        out.push_str(media);
-        out.push_str(" { ");
-    }
-    out.push_str(css);
-    for _ in &placement.media {
-        out.push_str(" }");
-    }
-    if placement.layer.is_some() {
-        out.push_str(" }");
+    if let Some(layer) = &layer {
+        out = format!("@layer {layer} {{ {out} }}");
     }
     out
 }

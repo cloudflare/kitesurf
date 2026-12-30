@@ -117,3 +117,124 @@ fn imports_follow_media_supports_and_layer_conditions() {
         .unwrap_or_default();
     assert_eq!(background, "rgb(9, 9, 9)");
 }
+
+fn by_id(doc: &WaveDoc, id: &str) -> NodeId {
+    doc.query_selector(doc.root(), &format!("#{id}"))
+        .expect("selector parses")
+        .expect("element exists")
+}
+
+fn resolve_property(doc: &mut WaveDoc, id: &str, name: &str) -> String {
+    let _ = doc.resolve_style_only(0.0);
+    let styles = doc.dom.styles();
+    let style = styles.style_for(by_id(doc, id).index() as usize);
+    styles
+        .pool
+        .serialize_property(style, name)
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_import_stands_before_the_rules_of_the_sheet_that_imports_it() {
+    let mut doc = open(
+        "<!doctype html><link rel=stylesheet href=main.css><p id=p>x</p>",
+        800.0,
+    );
+    deliver_link(&mut doc, "@import url(a.css); p { color: rgb(0, 0, 255) }");
+    doc.deliver_stylesheet(
+        None,
+        "https://test.example/a.css",
+        "p { color: rgb(255, 0, 0) }",
+    );
+    assert_eq!(resolve_property(&mut doc, "p", "color"), "rgb(0, 0, 255)");
+}
+
+#[test]
+fn an_import_that_arrives_late_still_stands_before_the_importing_sheet() {
+    let mut doc = open(
+        "<!doctype html><link rel=stylesheet href=main.css><p id=p>x</p>",
+        800.0,
+    );
+    deliver_link(&mut doc, "@import url(a.css); p { color: rgb(0, 0, 255) }");
+    assert_eq!(resolve_property(&mut doc, "p", "color"), "rgb(0, 0, 255)");
+    doc.deliver_stylesheet(
+        None,
+        "https://test.example/a.css",
+        "p { color: rgb(255, 0, 0) }",
+    );
+    assert_eq!(resolve_property(&mut doc, "p", "color"), "rgb(0, 0, 255)");
+}
+
+#[test]
+fn nested_imports_keep_their_source_order() {
+    let mut doc = open(
+        "<!doctype html><link rel=stylesheet href=main.css><p id=p>x</p><q id=q>y</q>",
+        800.0,
+    );
+    deliver_link(&mut doc, "@import url(b.css); p { color: rgb(0, 0, 255) }");
+    doc.deliver_stylesheet(
+        None,
+        "https://test.example/b.css",
+        "@import url(c.css); p { color: rgb(255, 0, 0) } q { color: rgb(255, 0, 0) }",
+    );
+    doc.deliver_stylesheet(
+        None,
+        "https://test.example/c.css",
+        "p { color: rgb(0, 128, 0) } q { color: rgb(0, 128, 0) }",
+    );
+    assert_eq!(resolve_property(&mut doc, "p", "color"), "rgb(0, 0, 255)");
+    assert_eq!(resolve_property(&mut doc, "q", "color"), "rgb(255, 0, 0)");
+}
+
+#[test]
+fn layer_order_follows_the_import_place() {
+    let mut doc = open(
+        "<!doctype html><link rel=stylesheet href=one.css><link rel=stylesheet href=two.css>\
+         <p id=a>x</p><p id=b>y</p>",
+        800.0,
+    );
+    let links: Vec<NodeId> = doc
+        .query_selector_all(doc.root(), "link")
+        .expect("selector parses");
+    doc.deliver_stylesheet(
+        Some(links[0]),
+        "https://test.example/one.css",
+        "@layer a; @import url(x.css) layer(b); @layer a { #a { color: rgb(255, 0, 0) } }",
+    );
+    doc.deliver_stylesheet(
+        Some(links[1]),
+        "https://test.example/two.css",
+        "@import url(x.css) layer(b); @layer a; @layer a { #b { color: rgb(255, 0, 0) } }",
+    );
+    doc.deliver_stylesheet(
+        None,
+        "https://test.example/x.css",
+        "#a, #b { color: rgb(0, 128, 0) }",
+    );
+    // In one.css, layer a is declared before layer b, so b wins.
+    assert_eq!(resolve_property(&mut doc, "a", "color"), "rgb(0, 128, 0)");
+    // In two.css, layer b comes from the import before layer a, so a wins.
+    assert_eq!(resolve_property(&mut doc, "b", "color"), "rgb(255, 0, 0)");
+}
+
+#[test]
+fn an_import_still_applies_where_the_importer_has_no_rule() {
+    let mut doc = open(
+        "<!doctype html><link rel=stylesheet href=main.css><p id=p>x</p>",
+        800.0,
+    );
+    deliver_link(
+        &mut doc,
+        "@import url(a.css); p { background-color: rgb(0, 128, 0) }",
+    );
+    doc.deliver_stylesheet(
+        None,
+        "https://test.example/a.css",
+        "p { color: rgb(255, 0, 0) }",
+    );
+    assert_eq!(resolve_property(&mut doc, "p", "color"), "rgb(255, 0, 0)");
+    assert_eq!(
+        resolve_property(&mut doc, "p", "background-color"),
+        "rgb(0, 128, 0)"
+    );
+}

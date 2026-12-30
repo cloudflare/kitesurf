@@ -407,6 +407,45 @@ impl Document {
             .map(String::as_str)
     }
 
+    /// The CSS text of the sheet owned by `node`, `None` when it owns none.
+    pub fn linked_sheet_css(&self, node: NodeId) -> Option<String> {
+        if let Some(entry) = self
+            .author_stylesheets
+            .iter()
+            .find(|e| e.owner == Some(node))
+        {
+            return Some(entry.css.to_string());
+        }
+        let shadow = self.containing_shadow_root_for(node)?;
+        self.shadow_sheet_css(shadow, node)
+            .map(|css| css.to_string())
+    }
+
+    /// Give the sheet of `node` other CSS text, keeping its place, load and any script edits.
+    pub fn replace_linked_sheet_css(&mut self, node: NodeId, css: &str) -> bool {
+        let Some(index) = self
+            .author_stylesheets
+            .iter()
+            .position(|entry| entry.owner == Some(node))
+        else {
+            return false;
+        };
+        let old = &self.author_stylesheets[index];
+        let (load, disabled) = (old.load, old.disabled);
+        let (media, base) = (old.media.clone(), old.base_url.clone());
+        self.remove_parsed_stylesheet(node);
+        let arrival = SheetArrival {
+            disabled,
+            replaced: true,
+        };
+        self.insert_stylesheet_entry(node, css, media.as_deref(), index, base.as_ref(), arrival);
+        let entry = &mut self.author_stylesheets[index];
+        entry.load = load;
+        entry.disabled = disabled;
+        entry.sheet.set_disabled(disabled);
+        true
+    }
+
     /// Record the URL a `<link rel=stylesheet>` was requested with.
     pub fn set_linked_stylesheet_url(&mut self, node: NodeId, url: &str) {
         if url.is_empty() {
