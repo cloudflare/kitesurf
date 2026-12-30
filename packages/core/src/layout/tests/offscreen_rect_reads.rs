@@ -7,7 +7,9 @@
 
 use super::inline_eviction::{is_evicted, page, setup_with};
 use crate::layout::client_rects::{element_rects, range_rects};
-use crate::layout::geometry::{bounding_rect_for_node, content_rects, ensure_node_inline_shaped, Rect};
+use crate::layout::geometry::{
+    bounding_rect_for_node, content_rects, ensure_node_inline_shaped, push_rect_numbers, Rect,
+};
 use crate::test_support::{intersection, query_selector_id};
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
@@ -281,4 +283,40 @@ fn a_link_far_below_reads_like_one_without_eviction() {
             assert_eq!(want, got, "{name} of {selector}");
         }
     }
+}
+
+#[test]
+fn rect_numbers_keep_the_f32_values_and_has_box() {
+    let rects = [
+        Rect {
+            x: -0.0,
+            y: 1.5,
+            width: f32::INFINITY,
+            height: f32::NAN,
+            has_box: None,
+        },
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            has_box: Some(false),
+        },
+        Rect::resolved(1.0, 2.0, 3.0, 4.0),
+    ];
+    let mut numbers = Vec::new();
+    for rect in &rects {
+        push_rect_numbers(rect, &mut numbers);
+    }
+    assert_eq!(numbers.len(), rects.len() * 5);
+    assert!(
+        numbers[0] == 0.0 && numbers[0].is_sign_negative(),
+        "keeps -0"
+    );
+    assert_eq!(numbers[1], 1.5);
+    assert_eq!(numbers[2], f64::INFINITY);
+    assert!(numbers[3].is_nan());
+    assert_eq!(numbers[4], 0.0, "no hasBox");
+    assert_eq!(&numbers[5..10], &[0.0, 0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(&numbers[10..15], &[1.0, 2.0, 3.0, 4.0, 2.0]);
 }
