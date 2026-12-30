@@ -28,7 +28,8 @@ import {
   ks_snapshot_v8_intrinsics,
   XmlDocument,
 } from "./wasm-glue.js";
-import { matchWasmByUrl, matchWasmByBytes, matchWasmByBytesSync } from "./wasm-baked.ts";
+import { matchWasmByBytes, matchWasmByBytesSync, matchWasmStreaming } from "./wasm-baked.ts";
+import { wasmCompileDirective } from "./script-policy.ts";
 import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
@@ -451,6 +452,15 @@ function installWebAssemblyShim(): void {
       const nativeInstantiate = webAssembly.instantiate.bind(webAssembly);
       const nativeCompile =
         typeof webAssembly.compile === "function" ? webAssembly.compile.bind(webAssembly) : null;
+      const NativeCompileError = webAssembly.CompileError;
+      const compileRefusal = (): Error | null => {
+        const directive = wasmCompileDirective();
+        if (directive === null) return null;
+        return new NativeCompileError(
+          "Compiling or instantiating WebAssembly module violates the following Content Security " +
+            `Policy directive: "${directive}".`,
+        );
+      };
 
       webAssembly.instantiate = stampFunction(
         function (source: any, imports?: any) {
@@ -458,6 +468,8 @@ function installWebAssemblyShim(): void {
             if (NativeModule && source instanceof NativeModule) {
               return Promise.resolve(new webAssembly.Instance(source, imports));
             }
+            const refusal = compileRefusal();
+            if (refusal) return Promise.reject(refusal);
             return matchWasmByBytes(source).then((module: any) => {
               if (module) {
                 return {
@@ -477,6 +489,8 @@ function installWebAssemblyShim(): void {
 
       webAssembly.compile = stampFunction(
         function (source: any) {
+          const refusal = compileRefusal();
+          if (refusal) return Promise.reject(refusal);
           try {
             return matchWasmByBytes(source).then((module: any) => {
               if (module) return module;
@@ -493,27 +507,29 @@ function installWebAssemblyShim(): void {
 
       webAssembly.compileStreaming = stampFunction(
         async (source: any) => {
+          const refusal = compileRefusal();
+          if (refusal) throw refusal;
           const response = await Promise.resolve(source);
-          const byUrl = matchWasmByUrl(response ? responseFollowedUrl(response) : null);
+          const byUrl = await matchWasmStreaming(response);
           if (byUrl) return byUrl;
-          const bytes = await responseArrayBuffer(response);
-          return webAssembly.compile(bytes);
+          return webAssembly.compile(await responseArrayBuffer(response));
         },
         "compileStreaming",
         1,
       );
       webAssembly.instantiateStreaming = stampFunction(
         async (source: any, importObject?: any) => {
+          const refusal = compileRefusal();
+          if (refusal) throw refusal;
           const response = await Promise.resolve(source);
-          const byUrl = matchWasmByUrl(response ? responseFollowedUrl(response) : null);
+          const byUrl = await matchWasmStreaming(response);
           if (byUrl) {
             return {
               module: byUrl,
               instance: new webAssembly.Instance(byUrl, importObject),
             };
           }
-          const bytes = await responseArrayBuffer(response);
-          return webAssembly.instantiate(bytes, importObject);
+          return webAssembly.instantiate(await responseArrayBuffer(response), importObject);
         },
         "instantiateStreaming",
         1,
@@ -521,6 +537,8 @@ function installWebAssemblyShim(): void {
 
       if (typeof NativeModule === "function") {
         const ModuleShim: any = function Module(bytes: any) {
+          const refusal = compileRefusal();
+          if (refusal) throw refusal;
           const module = matchWasmByBytesSync(bytes);
           if (module) return module;
           return new NativeModule(bytes);

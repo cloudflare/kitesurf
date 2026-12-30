@@ -101,6 +101,7 @@ const nativeResponseUrl = protoGetter(responseProto, "url");
 const nativeResponseOk = protoGetter(responseProto, "ok");
 const nativeResponseHeaders = protoGetter(responseProto, "headers");
 const nativeResponseArrayBuffer = protoMethod(responseProto, "arrayBuffer");
+const nativeResponseBodyUsed = protoGetter(responseProto, "bodyUsed");
 
 const nativeResponseStatus = protoGetter(responseProto, "status");
 const nativeResponseType = protoGetter(responseProto, "type");
@@ -113,6 +114,10 @@ const nativeStreamCancel = protoMethod(
 const nativeStreamGetReader = protoMethod(
   typeof ReadableStream === "function" ? ReadableStream.prototype : undefined,
   "getReader",
+);
+const nativeStreamLocked = protoGetter(
+  typeof ReadableStream === "function" ? ReadableStream.prototype : undefined,
+  "locked",
 );
 const nativeReaderRead = protoMethod(
   typeof ReadableStreamDefaultReader === "function"
@@ -168,6 +173,9 @@ function requireIntrinsic<T>(value: T | undefined, name: string): T {
 const nativeMapGet = requireIntrinsic(Map.prototype.get, "Map.prototype.get");
 const nativeMapSet = requireIntrinsic(Map.prototype.set, "Map.prototype.set");
 const nativeMapDelete = requireIntrinsic(Map.prototype.delete, "Map.prototype.delete");
+const nativeWeakMapGet = requireIntrinsic(WeakMap.prototype.get, "WeakMap.prototype.get");
+const nativeWeakMapSet = requireIntrinsic(WeakMap.prototype.set, "WeakMap.prototype.set");
+const engineResponseUrls = new WeakMap<object, string>();
 
 export function mapGet<K, V>(map: Map<K, V>, key: K): V | undefined {
   return nativeApply(nativeMapGet, map, [key]) as V | undefined;
@@ -409,6 +417,19 @@ export function responseUrl(response: Response): string {
   return String(nativeResponseRead<string | null>(nativeResponseUrl, response) ?? "");
 }
 
+export function recordResponseUrl(response: Response, url: string): void {
+  nativeApply(nativeWeakMapSet, engineResponseUrls, [response, url]);
+}
+
+/** The URL the engine assigned to a response, ignoring a page-defined own `url` property. */
+export function responseEngineUrl(response: Response): string {
+  const recorded = nativeApply(nativeWeakMapGet, engineResponseUrls, [response]) as
+    | string
+    | undefined;
+  if (recorded !== undefined) return recorded;
+  return responseUrl(response);
+}
+
 /**
  * The URL after redirects. The page fetch shim records the followed URL as an own `url` property;
  * the native accessor only reports a URL the runtime itself assigned to the response.
@@ -422,6 +443,17 @@ export function responseFollowedUrl(response: Response): string {
 export function responseBody(response: Response): ReadableStream<Uint8Array> | null {
   const getter = requireIntrinsic(nativeResponseBody, "Response.prototype.body");
   return nativeApply(getter, response, []) as ReadableStream<Uint8Array> | null;
+}
+
+export function responseBodyUsed(response: Response): boolean {
+  return nativeResponseRead<boolean>(nativeResponseBodyUsed, response);
+}
+
+export function responseBodyLocked(response: Response): boolean {
+  const body = responseBody(response);
+  if (!body) return false;
+  const getter = requireIntrinsic(nativeStreamLocked, "ReadableStream.prototype.locked");
+  return nativeApply(getter, body, []) as boolean;
 }
 
 export function streamGetReader<T>(stream: ReadableStream<T>): ReadableStreamDefaultReader<T> {

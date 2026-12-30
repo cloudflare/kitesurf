@@ -336,6 +336,25 @@ export function cspAllowsScript(
   return { allowed: true };
 }
 
+/** CSP3 wasm-unsafe-eval: script-src, falling back to default-src; script-src-elem does not
+ *  govern wasm. 'unsafe-eval' admits compilation too, as Chrome does. */
+export function cspAllowsWasm(policies: readonly CspPolicy[]): CspVerdict {
+  for (const policy of policies) {
+    const name = policy.directives.has("script-src") ? "script-src" : "default-src";
+    const sourceList = policy.directives.get(name);
+    if (sourceList === undefined) continue;
+    const sources = sourceList.map((source) => source.toLowerCase());
+    if (!sources.includes("'wasm-unsafe-eval'") && !sources.includes("'unsafe-eval'")) {
+      return {
+        allowed: false,
+        policyText: policy.text,
+        directive: `${name} ${sourceList.join(" ")}`.trim(),
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 function handlerSourceList(policy: CspPolicy): { name: string; list: string[] } | null {
   const names = ["script-src-attr", "script-src", "default-src"];
   for (let index = 0; index < names.length; index++) {

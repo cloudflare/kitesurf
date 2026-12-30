@@ -8,7 +8,16 @@ import { bakedWasm, manifest, emptyModule } from "./__ks_wasm_registry.js";
 import type { BakedWasmModule } from "./__ks_wasm_registry.js";
 import { sha256HexSync } from "./sha256.ts";
 import { state } from "./state.ts";
-import { base64ToBytes as b64ToBytes, bytesToBase64 as bytesToB64 } from "./native-http.ts";
+import {
+  base64ToBytes as b64ToBytes,
+  bytesToBase64 as bytesToB64,
+  responseArrayBuffer,
+  responseBodyLocked,
+  responseBodyUsed,
+  responseEngineUrl,
+  responseHeaderGet,
+  responseStatus,
+} from "./native-http.ts";
 
 const EMPTY_WASM = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
@@ -69,6 +78,38 @@ export function matchWasmByUrl(url: unknown): BakedWasmModule | null {
     }
   } catch {}
   return null;
+}
+
+export function validateStreamingResponse(response: unknown): Response {
+  if (typeof response !== "object" || response === null) {
+    throw new TypeError("WebAssembly.compileStreaming(): argument must be a Response");
+  }
+  const resp = response as Response;
+  let status = 0;
+  try {
+    status = responseStatus(resp);
+  } catch {
+    throw new TypeError("WebAssembly.compileStreaming(): argument must be a Response");
+  }
+  if (status < 200 || status > 299) {
+    throw new TypeError("WebAssembly.compileStreaming(): HTTP status code is not ok");
+  }
+  const contentType = responseHeaderGet(resp, "content-type");
+  if (typeof contentType !== "string" || contentType.trim().toLowerCase() !== "application/wasm") {
+    throw new TypeError("WebAssembly.compileStreaming(): Incorrect response MIME type");
+  }
+  if (responseBodyUsed(resp) || responseBodyLocked(resp)) {
+    throw new TypeError("WebAssembly.compileStreaming(): Response body is already used");
+  }
+  return resp;
+}
+
+export async function matchWasmStreaming(response: unknown): Promise<BakedWasmModule | null> {
+  const resp = validateStreamingResponse(response);
+  const byUrl = matchWasmByUrl(responseEngineUrl(resp));
+  if (!byUrl) return null;
+  await responseArrayBuffer(resp);
+  return byUrl;
 }
 
 function fingerprintCandidates(u8: Uint8Array): DecodedEntry[] {

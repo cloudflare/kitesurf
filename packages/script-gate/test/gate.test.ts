@@ -13,7 +13,12 @@ import {
   checkScriptRedirect,
   checkScriptResponse,
 } from "../src/gate.ts";
-import { cspAllowsInlineHandler, cspAllowsScript, parseCspPolicies } from "../src/csp.ts";
+import {
+  cspAllowsInlineHandler,
+  cspAllowsScript,
+  cspAllowsWasm,
+  parseCspPolicies,
+} from "../src/csp.ts";
 import { blockedByNosniff, hasNosniff, isJavaScriptMime, isModuleMime } from "../src/mime.ts";
 import { digestBase64, integrityMatches, parseIntegrity } from "../src/sri.ts";
 import { embeddingPolicyVerdict } from "../src/frame-policy.ts";
@@ -35,6 +40,17 @@ function cspHash(algorithm: "sha256" | "sha384", source: string): string {
 function sriFor(source: string): string {
   return `sha384-${hashBase64("sha384", source)}`;
 }
+
+test("wasm compilation requires wasm-unsafe-eval in script-src or default-src", () => {
+  const allows = (csp: string) => cspAllowsWasm(parseCspPolicies([csp])).allowed;
+  assert.equal(allows("script-src 'unsafe-inline'"), false);
+  assert.equal(allows("script-src 'wasm-unsafe-eval'"), true);
+  assert.equal(allows("script-src 'unsafe-eval'"), true);
+  assert.equal(allows("default-src 'wasm-unsafe-eval'"), true);
+  assert.equal(allows("default-src 'none'"), false);
+  assert.equal(allows("script-src-elem 'wasm-unsafe-eval'; script-src 'self'"), false);
+  assert.equal(allows("script-src-elem 'none'; script-src 'wasm-unsafe-eval'"), true);
+});
 
 test("integrity metadata narrows to the strongest algorithm", () => {
   const parsed = parseIntegrity("sha256-aaa sha512-bbb sha384-ccc sha512-ddd");

@@ -22,6 +22,7 @@ import {
   newNativeResponseLike,
   readerCancel,
   readerRead,
+  recordResponseUrl,
   requestArrayBuffer,
   requestBody,
   requestCache,
@@ -125,9 +126,10 @@ function applyCacheMode(headers: Headers, cache: string): void {
 function withRequestUrl(response: Response, url: string): void {
   // Captured accessors only: a redirect shell still carries its Location and must never
   // reach a page-installed getter.
-  if (responseUrl(response)) return;
   const hash = url.indexOf("#");
   const value = hash === -1 ? url : url.slice(0, hash);
+  recordResponseUrl(response, value);
+  if (responseUrl(response)) return;
   try {
     defineOwn(response, "url", { value, configurable: true, enumerable: true });
   } catch {}
