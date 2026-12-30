@@ -314,6 +314,23 @@ fn sparse_search_skips_holes_and_keeps_order() {
 }
 
 #[test]
+fn sparse_search_stays_direct_after_a_prototype_change() {
+    let source = r#"(() => {
+        const a = [1];
+        a[4000000000] = 2;
+        const results = [];
+        for (let i = 0; i < 3; i++) {
+            Array.prototype["name" + i] = i;
+            results.push(a.indexOf(2), a.lastIndexOf(1), a.includes(3));
+        }
+        return results.join();
+    })()"#;
+    let round = "4000000000,0,false";
+    let expected = [round; 3].join(",");
+    assert_eq!(crate::eval_fresh(source).unwrap(), expected);
+}
+
+#[test]
 fn sparse_search_reads_inherited_indices_and_getters() {
     let source = r#"(() => {
         const a = [1];

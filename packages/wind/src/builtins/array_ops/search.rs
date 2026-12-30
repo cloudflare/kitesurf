@@ -200,7 +200,8 @@ fn search_sparse<const REV: bool>(
     mode: IndexEqMode,
     proto: Option<ObjectId>,
 ) -> DenseHit {
-    if !crate::vm::inherits_no_index(vm, proto) {
+    // The first call after any prototype change only takes note of the chain.
+    if !crate::vm::inherits_no_index(vm, proto) && !crate::vm::inherits_no_index(vm, proto) {
         return DenseHit::BAIL;
     }
     let heap = &vm.heap;
