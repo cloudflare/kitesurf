@@ -70,11 +70,13 @@ const INITIAL_BUCKETS: usize = 16;
 /// Control byte of a slot that holds no string.
 pub(super) const EMPTY: u8 = 0x80;
 
-/// The seven hash bits a control byte keeps for every occupied slot.
+/// The seven hash bits a control byte keeps for every occupied slot. They come from the low word:
+/// on wasm32 `FxHasher` gives only 32 bits, so the top of the `u64` is zero there.
 #[inline]
 fn h2(hash: u64) -> u8 {
-    (hash >> 57) as u8
+    ((hash as u32) >> 25) as u8
 }
+
 /// Per-document deduplicated string pool backed by a [`TextBuffer`].
 #[derive(Debug, Default)]
 pub struct StringInterner {
@@ -85,7 +87,7 @@ pub struct StringInterner {
     deferred: Box<DeferredTexts>,
     /// SwissTable control bytes: one per slot plus a 16-byte tail mirroring the first 16, so a
     /// group load never wraps or leaves the vector. `EMPTY` marks a free slot; an occupied one
-    /// holds the top seven hash bits. A string is never removed before `clear`.
+    /// holds the seven bits of [`h2`]. A string is never removed before `clear`.
     pub(super) ctrl: Vec<u8>,
     /// Raw id of the string in each slot; zero where `ctrl` is `EMPTY`.
     pub(super) slots: Vec<u32>,
