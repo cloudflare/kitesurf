@@ -114,6 +114,7 @@ impl Compiler<'_> {
                 return Ok(());
             }
             ExprKind::Binary { op, left, right } => {
+                #[cfg(not(target_arch = "wasm32"))]
                 if op == BinaryOp::Instanceof {
                     return self.emit_instanceof_jump((left, right), label, when, node.span);
                 }
@@ -379,6 +380,7 @@ impl Compiler<'_> {
         self.ctx_mut().emit_test(header, test, label, when, span);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[optimize(size)]
     fn emit_instanceof_jump(
         &mut self,

@@ -1109,6 +1109,9 @@ impl Vm {
                         pc = pc.wrapping_add((payload & !JUMP_WHEN_TRUE) as usize);
                     }
                 }
+                // Compiled native-only so Wasm `run_u32` keeps its 72-entry dispatch table
+                // and avoids register spills in sibling `CallMethodIc` primitive-method paths.
+                #[cfg(not(target_arch = "wasm32"))]
                 number::InstanceOfJmp => {
                     let left = pin.reg(usize::from(decode_a(word)));
                     let right = pin.reg(usize::from(decode_b(word)));

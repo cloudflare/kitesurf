@@ -12,10 +12,12 @@ use crate::builtins::symbol::SYMBOL_HAS_INSTANCE;
 use crate::compiler::bytecode::entry::TrivialTag;
 use crate::compiler::bytecode::{Entry, Opcode, RETURN_UNDEFINED, decode_a, decode_bx, decode_op};
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, ShapeId, TAG_OBJECT, Value};
 
 use super::Vm;
+#[cfg(not(target_arch = "wasm32"))]
 use super::dispatch_cold::CompareVerdict;
 use super::call::{PairPtr, Target, closure_flags, fast_prototype};
 use super::call_cold::BOUND_CHUNK_FLAG;
@@ -615,6 +617,7 @@ pub(super) fn cache_builtin_ctor_entry(
 
 /// Checks cached non-dict constructors for primitive or 1-2 hop chains inside `run_u32`.
 /// Misses, dict constructors, proxies, hosts, and deeper chains return `None` for the slow path.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub(super) fn instance_of_inline(vm: &Vm, value: Value, constructor: Value) -> Option<bool> {
     let key = constructor.0 ^ TAG_OBJECT;
@@ -679,6 +682,7 @@ pub(super) fn instance_of_inline(vm: &Vm, value: Value, constructor: Value) -> O
 
 /// Cold fallback for `InstanceOfJmp` when `instance_of_inline` misses or needs page code.
 /// Keeps cache refill, deep prototype walks, and `JsError` paths out of `run_u32`.
+#[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
 pub(super) fn instance_of_slow(

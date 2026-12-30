@@ -26,9 +26,14 @@ numbers! {
     BinaryConst LtJmpFalseImm LeJmpFalseImm EqJmpFalseImm AddIntImmJmp UpdateNumeric
     UpdateNumericJmp GetElemRef DefinePropIc CmpJmp CmpImmJmp CmpPrimJmp CompileLazy
     GetGlobalSlot SetGlobalSlot KeepArguments ApplyArguments GetElemAt SetElemAt AddWrap Switch
-    StepLtJmp CmpConstJmp LoadPrims InstanceOfJmp
+    StepLtJmp CmpConstJmp LoadPrims
 }
 
-// `Invalid` is the only one without an arm of its own.
-// Verified code never contains it.
-const _: () = assert!(COUNT + 1 == Opcode::COUNT);
+// Kept native-only so Wasm `run_u32` keeps its 72-entry dispatch table and register layout.
+// `verify_chunk` rejects `InstanceOfJmp` on Wasm so stored native code cannot reach it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const InstanceOfJmp: u8 = Opcode::InstanceOfJmp as u8;
+
+// `Invalid` and native-only `InstanceOfJmp` sit outside `numbers!`.
+// Verified code never executes either without its matching dispatch arm.
+const _: () = assert!(COUNT + 2 == Opcode::COUNT);
