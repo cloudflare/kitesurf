@@ -204,6 +204,14 @@ fn exclusion_space_clearance_and_fingerprint() {
     assert_ne!(empty_fp, one_float_fp);
     assert_ne!(one_float_fp, space.fingerprint());
     assert_eq!(space.fingerprint(), space.clone().fingerprint());
+    let mut mirrored = space.clone();
+    mirrored.toggle_mirror(200.0);
+    assert_ne!(space.fingerprint(), mirrored.fingerprint());
+    let mut open = ExclusionSpace::new();
+    open.add_open_float(exclusion(0.0, 0.0, 80.0, 30.0, FloatBandSide::Left), 0.0);
+    let mut settled = open.clone();
+    let _ = settled.settle(0.0);
+    assert_ne!(open.fingerprint(), settled.fingerprint());
     assert_eq!(space.max_float_block_end(), 50.0);
     assert_eq!(space.clearance_offset(true, false, 10.0), 30.0);
     assert_eq!(space.clearance_offset(false, true, 10.0), 50.0);

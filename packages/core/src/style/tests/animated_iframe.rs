@@ -18,6 +18,19 @@ const ANIMATED_HTML: &str = r#"<!doctype html>
 </style>
 <div id="box"></div>"#;
 
+const IFRAME_HTML: &str = r#"<!doctype html>
+<style>
+  html, body { margin: 0 }
+  iframe { border: 0; display: block; width: 100px; height: 100px }
+</style>
+<iframe sandbox srcdoc="
+  <style>
+    html, body { margin: 0 }
+    @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+    div { width: 100px; height: 100px; background: red; animation: fade 2s linear forwards }
+  </style>
+  <div id='box'></div>"></iframe>"#;
+
 fn box_opacity(dom: &DomHandle) -> f32 {
     let doc = dom.doc_for_test().borrow();
     let root = doc.root();
@@ -134,11 +147,16 @@ fn iframe_bitmap_replacing_a_subdocument_leaves_no_stale_node() {
         let iframe = dom.query_selector("iframe").expect("iframe exists");
         {
             let doc = dom.doc.borrow();
+            let root = doc.root();
             let node = doc
-                .query_selector("iframe")
+                .query_selector(root, "iframe")
                 .unwrap()
                 .expect("iframe exists");
-            assert!(doc.subdoc(node).is_some(), "iframe subdocument loaded");
+            let srcdoc = doc.attr(node, &html5ever::LocalName::from("srcdoc"));
+            assert!(
+                srcdoc.is_some_and(|html| !html.is_empty()),
+                "iframe subdocument loaded"
+            );
         }
         if replace_with_bitmap {
             let red = [255, 0, 0, 255].repeat(2);
@@ -146,6 +164,10 @@ fn iframe_bitmap_replacing_a_subdocument_leaves_no_stale_node() {
         }
         assert!(dom.drop_node(iframe as u32));
         let mut doc = dom.doc.borrow_mut();
-        doc.resolve(0.5);
+        doc.resolve_layout(0.5);
+        assert!(
+            doc.iframe_images.is_empty(),
+            "dropping the iframe must not leave a stale bitmap node"
+        );
     }
 }

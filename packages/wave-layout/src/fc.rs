@@ -63,7 +63,7 @@ pub(crate) use box_queries::is_out_of_flow;
 pub(crate) use cache::{
     CACHE_FLAG_EVICTED, CACHE_FLAG_SHAPED, CACHE_FLAG_SOLID, CACHE_FLAG_UNRESOLVED_OOF,
 };
-use cache::{has_evicted_in_band, is_as_laid_out};
+use cache::{combine_cache_hash, has_evicted_in_band, is_as_laid_out};
 pub(crate) use list_marker::DISCLOSURE_MARKER_EM;
 pub(crate) use overflow::{
     body_overflow_propagates, clips_own_overflow, overflow_establishes_bfc, ScrollEnd,
@@ -138,15 +138,25 @@ impl<'a> LayoutCtx<'a> {
             (node.kind, node.node_id, node.style_id, node.parent);
         let exclusions_before = exclusions.len();
         let clear_of_floats = exclusions.ends_above(space.fragmentainer_offset);
-        let cache_hash = self.cache_hash_of(box_id, style_id, Some(node), space);
-        if let Some(kept) = self.kept_child(box_id, cache_hash, space) {
+        let float_key = if clear_of_floats {
+            0
+        } else {
+            combine_cache_hash(
+                exclusions.fingerprint(),
+                u64::from(space.fragmentainer_offset.to_bits()),
+            )
+        };
+        let cache_hash = combine_cache_hash(
+            self.cache_hash_of(box_id, style_id, Some(node), space),
+            float_key,
+        );
+        if let Some(kept) = self.kept_child(box_id, cache_hash, float_key, space) {
             return kept;
         }
         self.note_trial(box_id, style_id, space);
         let style_changed = self.cache_enabled && self.box_style_changed(node_id);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;
-        let clean = clear_of_floats
-            && self.cache_enabled
+        let clean = self.cache_enabled
             && !invalidate_descendants
             && !self.is_moved_by_ruby(box_id)
             && self.doc.is_some_and(|doc| self.is_clean(doc, box_id));
@@ -214,7 +224,6 @@ impl<'a> LayoutCtx<'a> {
             box_id,
             frag_id,
             cache_hash,
-            clear_of_floats,
             added_uncontained_floats,
             block_solid,
             oof_mark,

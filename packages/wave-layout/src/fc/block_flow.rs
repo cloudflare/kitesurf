@@ -11,6 +11,7 @@ use style::selector_parser::PseudoElement;
 
 use super::replaced_oof::PlacedOof;
 use super::waiting::{PlacedBefore, PlacedBox, Waiting};
+use super::cache::combine_cache_hash;
 use super::{
     has_evicted_in_band, is_as_laid_out, LayoutCtx, CACHE_FLAG_EVICTED, CACHE_FLAG_SHAPED,
     CACHE_FLAG_SOLID, CACHE_FLAG_UNRESOLVED_OOF,
@@ -491,6 +492,7 @@ impl LayoutCtx<'_> {
         &mut self,
         box_id: BoxId,
         cache_hash: u64,
+        float_key: u64,
         space: &ConstraintSpace,
     ) -> Option<FragmentId> {
         let (block, is_waiting) = {
@@ -513,7 +515,7 @@ impl LayoutCtx<'_> {
         let id = self.cache.last_fragment(box_id);
         let mut entry = self.cache.lookup(box_id, cache_hash);
         if is_waiting && entry.is_none() {
-            entry = self.waiting_entry(box_id, cache_hash, space);
+            entry = self.waiting_entry(box_id, cache_hash, float_key, space);
         }
         let in_place = self.in_place.as_mut()?;
         in_place.has_moved |= in_place.first_moved == Some(box_id);
@@ -558,10 +560,14 @@ impl LayoutCtx<'_> {
         &mut self,
         box_id: BoxId,
         cache_hash: u64,
+        float_key: u64,
         space: &ConstraintSpace,
     ) -> Option<LayoutCacheEntry> {
         let style = self.boxes.get(box_id)?.style_id;
-        let before = self.cache_hash(box_id, style, &self.space_before(space)?);
+        let before = combine_cache_hash(
+            self.cache_hash(box_id, style, &self.space_before(space)?),
+            float_key,
+        );
         self.cache.lookup(box_id, before)?;
         self.cache.rekey_layout(box_id, cache_hash);
         self.cache.lookup(box_id, cache_hash)

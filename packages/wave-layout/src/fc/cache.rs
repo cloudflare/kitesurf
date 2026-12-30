@@ -177,14 +177,12 @@ impl<'a> LayoutCtx<'a> {
         box_id: BoxId,
         frag_id: FragmentId,
         cache_hash: u64,
-        clear_of_floats: bool,
         added_uncontained_floats: bool,
         block_solid: bool,
         oof_mark: usize,
     ) {
         if self.cache_enabled
             && !self.suppress_cache
-            && clear_of_floats
             && !self.fragments.has_subgrid_baselines(frag_id)
         {
             let mut flags = self.flags_of_layout(box_id, frag_id);
@@ -391,7 +389,7 @@ pub(super) fn has_evicted_in_band(
     false
 }
 
-fn combine_cache_hash(constraint_hash: u64, style_hash: u64) -> u64 {
+pub(super) fn combine_cache_hash(constraint_hash: u64, style_hash: u64) -> u64 {
     let mut hash = constraint_hash ^ style_hash.rotate_left(32);
     hash ^= hash >> 33;
     hash = hash.wrapping_mul(0xff51afd7ed558ccd);

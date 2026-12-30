@@ -527,10 +527,16 @@ impl ExclusionSpace {
         let [left_end, right_end] = self.floats.ends_before(self.floats.len());
         left_end.max(right_end).max(0.0)
     }
-    /// Return a deterministic fingerprint of all tracked floats.
+    /// Return a deterministic fingerprint of every float band input that layout reads.
     pub fn fingerprint(&self) -> u64 {
         let mut hasher = KeyHasher::new();
         hasher.write_len(self.floats.len());
+        hasher.write_len(self.open_from);
+        hasher.write_f32(self.open_margin);
+        hasher.write_f32(self.max_block_start);
+        hasher.write_f32(self.closed_max_block_start);
+        hasher.write_f32(self.open_max_block_start);
+        hasher.write_option_f32(self.mirror);
         for exclusion in self.floats.as_slice() {
             hasher.write_u64(exclusion.side as u64);
             hasher.write_rect(exclusion.rect);

@@ -1158,6 +1158,141 @@ fn list_items_with_outside_markers_stay_cacheable() {
 }
 
 #[test]
+fn paragraphs_beside_a_float_stay_cacheable() {
+    let mut html = String::from(
+        "<!doctype html><style>body,p{margin:0}</style>\
+         <div id='f' style='float:left;width:50px;height:4000px'></div>",
+    );
+    for i in 0..200 {
+        html.push_str(&format!("<p id='p{i}'>word {i}</p>"));
+    }
+    let mut doc = Document::from_html(&html);
+    doc.resolve_styles();
+    let mut text = TextContext::new();
+    let mut engine = LayoutEngine::new();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    let p = node_id(&doc, "p100");
+    let text_node = doc
+        .links(p)
+        .and_then(|links| links.first_child())
+        .expect("text child");
+    assert!(doc.set_text(text_node, "changed"));
+    doc.resolve_styles();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    assert_eq!(
+        engine.last_cache_misses(),
+        0,
+        "clean paragraphs beside a float stay"
+    );
+    assert!(
+        engine.last_cache_hits() >= 199,
+        "{} hits",
+        engine.last_cache_hits()
+    );
+    // A changed float band must lay the clean paragraphs out again.
+    let float = node_id(&doc, "f");
+    assert!(doc.set_attr(
+        float,
+        markup5ever::LocalName::from("style"),
+        wave_dom::element::NamespaceId::None,
+        None,
+        "float:left;width:50px;height:2000px"
+    ));
+    doc.resolve_styles();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    assert!(
+        engine.last_cache_misses() >= 199,
+        "{} misses",
+        engine.last_cache_misses()
+    );
+}
+
+fn mutate_float_band(
+    html: &str,
+    style: &str,
+    ids: &[&str],
+) -> (Vec<PhysicalRect>, Vec<PhysicalRect>, u32) {
+    let (mut doc, mut text, mut engine) = incremental_layout(html);
+    let before: Vec<_> = ids.iter().map(|id| rect_of(&doc, &engine, id)).collect();
+    let node = node_id(&doc, "f");
+    assert!(doc.set_attr(
+        node,
+        style_attr(),
+        wave_dom::element::NamespaceId::None,
+        None,
+        style
+    ));
+    doc.resolve_styles();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    let mut fresh = LayoutEngine::new();
+    let _ = fresh.layout_document(&doc, &mut TextContext::new());
+    for id in ids {
+        assert_eq!(
+            rect_of(&doc, &engine, id),
+            rect_of(&doc, &fresh, id),
+            "{id} after {style}"
+        );
+    }
+    let after: Vec<_> = ids.iter().map(|id| rect_of(&doc, &engine, id)).collect();
+    (before, after, engine.last_cache_hits())
+}
+
+#[test]
+fn float_band_controls_match_a_fresh_layout() {
+    let page = |body: String| {
+        format!(
+            "<!doctype html><style>body,p{{margin:0;font:10px/10px monospace}}\
+             #wrap{{width:300px}}</style><div id='wrap'>{body}</div>"
+        )
+    };
+    // The float ends inside the box, above the later paragraph.
+    let p = "word word word word word word word word word word word word word word \
+             word word word word word word word word word word word word word word";
+    let (before, after, _) = mutate_float_band(
+        &page(format!(
+            "<div id='f' style='float:left;width:100px;height:20px'></div>\
+             <p id='p0'>{p}</p><p id='p1'>{p}</p>"
+        )),
+        "float:left;width:100px;height:60px",
+        &["p0", "p1"],
+    );
+    assert_ne!(before, after, "a float that ends inside the box");
+    // The float moves down with the same width and height.
+    let (before, after, _) = mutate_float_band(
+        &page(format!(
+            "<div id='f' style='float:left;width:100px;height:40px'></div>\
+             <p id='p0'>{p}</p><p id='p1'>{p}</p>"
+        )),
+        "float:left;width:100px;height:40px;margin-top:30px",
+        &["p0", "p1"],
+    );
+    assert_ne!(before, after, "a float that moves with the same size");
+    // A cleared box below the float moves with the float's end.
+    let (before, after, _) = mutate_float_band(
+        &page(format!(
+            "<div id='f' style='float:left;width:100px;height:30px'></div>\
+             <div id='c' style='clear:both'>clear</div><p id='p1'>{p}</p>"
+        )),
+        "float:left;width:100px;height:70px",
+        &["c", "p1"],
+    );
+    assert_ne!(before, after, "clear");
+    // A float in a later sibling leaves the earlier sibling's cache alone.
+    let (before, after, hits) = mutate_float_band(
+        &page(format!(
+            "<div id='a'><p id='p0'>{p}</p></div>\
+             <div id='b'><div id='f' style='float:left;width:100px;height:30px'></div>\
+             <p id='p1'>{p}</p></div>"
+        )),
+        "float:left;width:100px;height:90px",
+        &["p0", "p1"],
+    );
+    assert_eq!(before[0], after[0], "the earlier sibling stays put");
+    assert_ne!(before[1], after[1], "the later sibling moves");
+    assert!(hits > 0, "the earlier sibling is reused: {hits}");
+}
+
+#[test]
 fn counter_changes_relay_out_the_markers_of_clean_list_items() {
     let mut doc = Document::from_html(
         "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
