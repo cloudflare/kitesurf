@@ -1047,11 +1047,20 @@ pub(crate) fn hash_selector(selector: &CompiledSelector, hasher: &mut impl std::
     selector.slotted.hash(hasher);
 }
 
+pub(crate) fn hash_selector_list(list: &[CompiledSelector], hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    list.len().hash(hasher);
+    for selector in list {
+        hash_selector(selector, hasher);
+    }
+}
+
 fn hash_selector_ops(ops: &[SelectorOp], hasher: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     for op in ops {
         std::mem::discriminant(op).hash(hasher);
         match op {
+            SelectorOp::Universal | SelectorOp::Anchor => {}
             SelectorOp::Tag { name, ns } => {
                 name.as_str().hash(hasher);
                 ns.hash(hasher);
@@ -1066,11 +1075,10 @@ fn hash_selector_ops(ops: &[SelectorOp], hasher: &mut impl std::hash::Hasher) {
                 attr.case_insensitive.hash(hasher);
             }
             SelectorOp::Pseudo(pseudo) => hash_pseudo_class(pseudo, hasher),
-            _ => {}
-        }
-        if let Some(list) = nested_selector_list(op) {
-            for selector in list {
-                hash_selector_ops(&selector.ops, hasher);
+            SelectorOp::Is(list) => hash_selector_list(&list.branches[..], hasher),
+            SelectorOp::Not(list) | SelectorOp::Has(list) => hash_selector_list(&list[..], hasher),
+            SelectorOp::Combinator(combinator) => {
+                std::mem::discriminant(combinator).hash(hasher);
             }
         }
     }
@@ -1080,6 +1088,24 @@ fn hash_pseudo_class(pseudo: &PseudoClass, hasher: &mut impl std::hash::Hasher) 
     use std::hash::Hash;
     std::mem::discriminant(pseudo).hash(hasher);
     match pseudo {
+        PseudoClass::Root
+        | PseudoClass::Empty
+        | PseudoClass::FirstChild
+        | PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::FirstOfType
+        | PseudoClass::LastOfType
+        | PseudoClass::OnlyOfType
+        | PseudoClass::Scope
+        | PseudoClass::AnyLink => {}
+        PseudoClass::Host(list) => match list {
+            Some(list) => {
+                true.hash(hasher);
+                hash_selector_list(list.as_slice(), hasher);
+            }
+            None => false.hash(hasher),
+        },
+        PseudoClass::HostContext(list) => hash_selector_list(list.as_slice(), hasher),
         PseudoClass::State(state) => state.0.hash(hasher),
         PseudoClass::Lang(tag) => tag.as_str().hash(hasher),
         PseudoClass::Dir(direction) => direction.hash(hasher),
@@ -1087,8 +1113,14 @@ fn hash_pseudo_class(pseudo: &PseudoClass, hasher: &mut impl std::hash::Hasher) 
             std::mem::discriminant(&nth.kind).hash(hasher);
             nth.anb.a.hash(hasher);
             nth.anb.b.hash(hasher);
+            match &nth.of {
+                Some(list) => {
+                    true.hash(hasher);
+                    hash_selector_list(list.as_slice(), hasher);
+                }
+                None => false.hash(hasher),
+            }
         }
-        _ => {}
     }
 }
 

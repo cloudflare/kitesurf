@@ -82,10 +82,10 @@ fn fix_meta(meta: &mut RuleMeta, shift: &Lengths) {
 }
 
 fn fix_decl(decl: &mut IndexedDecl, shift: &Lengths) {
-    if decl.value.start >= shift[DECL_TEXT] {
+    if decl.value != TextSpan::default() {
         decl.value.start -= shift[DECL_TEXT];
     }
-    if decl.property == PropertyId::Custom && decl.custom_id >= shift[CUSTOM_NAMES] {
+    if decl.property == PropertyId::Custom {
         decl.custom_id -= shift[CUSTOM_NAMES];
     }
 }

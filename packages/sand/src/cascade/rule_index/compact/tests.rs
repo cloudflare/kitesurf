@@ -176,3 +176,32 @@ fn compaction_keeps_ancestor_masks_of_surviving_rules() {
         assert_eq!(filter.ancestor_mask(&index.ancestor_masks), expected);
     }
 }
+
+#[test]
+fn compaction_shifts_only_real_declaration_offsets() {
+    let mut index = RuleIndex::default();
+    let gone = add_sheet(&mut index, ".gone{color:red;--gone:1}");
+    add_sheet(&mut index, ".keep{color:blue;--keep:2}");
+    index.publish();
+    assert!(index.remove_sheet(gone));
+    index.publish();
+    let meta = &index.rule_meta[index.rules_for_class("keep")[0] as usize];
+    let decls = &index.decls[meta.decl_start as usize..][..meta.decl_len as usize];
+    let color = decls
+        .iter()
+        .find(|decl| decl.property == PropertyId::Color)
+        .expect("color");
+    assert_eq!(color.value, TextSpan::default());
+    let custom = decls
+        .iter()
+        .find(|decl| decl.property == PropertyId::Custom)
+        .expect("custom");
+    assert_eq!(custom.value.get(&index.decl_arena), Some("2"));
+    let names = CustomNames {
+        eager: &index.custom_names,
+        lazy: &[],
+        eager_arena: &index.decl_arena,
+        lazy_arena: "",
+    };
+    assert_eq!(names.get(custom.custom_id), Some("--keep"));
+}

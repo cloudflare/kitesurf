@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -1061,9 +1062,16 @@ impl RuleIndex {
         true
     }
     /// A fingerprint per rule in `from..to`, to compare which rules a sheet keeps.
-    pub fn rule_fingerprints(&self, from: usize, to: usize) -> Vec<u64> {
+    pub fn rule_fingerprints(&mut self, from: usize, to: usize) -> Vec<u64> {
         use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
+        self.rebuild_layers();
+        let mut layer_parents: Vec<(Option<u16>, Option<AtomId>)> =
+            vec![(None, None); self.layers.len()];
+        for (&(_, parent, atom), &node) in &self.layer_index {
+            if let Some(entry) = layer_parents.get_mut(node as usize) {
+                *entry = (parent, Some(atom));
+            }
+        }
         let names = CustomNames {
             eager: &self.custom_names,
             lazy: &[],
@@ -1084,14 +1092,33 @@ impl RuleIndex {
             meta.flags.hash(&mut hasher);
             meta.origin.hash(&mut hasher);
             meta.decl_len.hash(&mut hasher);
-            (meta.layer != NO_LAYER).hash(&mut hasher);
-            (meta.scope_id != RuleMeta::NONE).hash(&mut hasher);
-            (meta.container_query_id != RuleMeta::NONE).hash(&mut hasher);
+            if meta.layer == NO_LAYER {
+                false.hash(&mut hasher);
+            } else {
+                true.hash(&mut hasher);
+                self.hash_layer(meta.layer, &layer_parents, &mut hasher);
+            }
+            match meta.scope_id() {
+                Some(id) => {
+                    true.hash(&mut hasher);
+                    self.hash_scope(id, &mut hasher);
+                }
+                None => false.hash(&mut hasher),
+            }
+            match meta.container_query_id() {
+                Some(id) => {
+                    true.hash(&mut hasher);
+                    self.hash_container_query(id, &mut hasher);
+                }
+                None => false.hash(&mut hasher),
+            }
             let start = meta.decl_start as usize;
             let end = start.saturating_add(meta.decl_len as usize);
             for decl in self.decls.get(start..end).unwrap_or(&[]) {
                 decl.property.hash(&mut hasher);
                 decl.important.hash(&mut hasher);
+                decl.border_image_reset.hash(&mut hasher);
+                decl.pending_shorthand.hash(&mut hasher);
                 format!("{:?}", decl.compiled).hash(&mut hasher);
                 if let Some(value) = decl.value.get(&self.decl_arena) {
                     value.hash(&mut hasher);
@@ -1110,6 +1137,48 @@ impl RuleIndex {
             out.push(hasher.finish());
         }
         out
+    }
+
+    fn hash_layer(
+        &self,
+        node: u16,
+        parents: &[(Option<u16>, Option<AtomId>)],
+        hasher: &mut impl Hasher,
+    ) {
+        let mut path: Vec<Option<&str>> = Vec::new();
+        let mut current = Some(node);
+        while let Some(id) = current {
+            let Some(&(parent, atom)) = parents.get(id as usize) else {
+                break;
+            };
+            path.push(atom.map(|atom| self.atoms.resolve(atom)));
+            current = parent;
+        }
+        path.len().hash(hasher);
+        for segment in path.iter().rev() {
+            segment.hash(hasher);
+        }
+        self.layer_rank(node).hash(hasher);
+    }
+
+    fn hash_scope(&self, id: u32, hasher: &mut impl Hasher) {
+        let mut current = Some(id);
+        while let Some(scope) = current.and_then(|id| self.scopes.get(id as usize)) {
+            1u8.hash(hasher);
+            format!("{:?}|{:?}", scope.root, scope.limit).hash(hasher);
+            current = scope.parent;
+        }
+        0u8.hash(hasher);
+    }
+
+    fn hash_container_query(&self, id: u32, hasher: &mut impl Hasher) {
+        let mut current = Some(id);
+        while let Some(query) = current.and_then(|id| self.container_queries.get(id as usize)) {
+            1u8.hash(hasher);
+            format!("{:?}|{:?}", query.name, query.condition).hash(hasher);
+            current = query.parent;
+        }
+        0u8.hash(hasher);
     }
 
     pub fn append_rules(
