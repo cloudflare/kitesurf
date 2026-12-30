@@ -1416,13 +1416,14 @@ fn lighter_weight(parent: f32) -> f32 {
 }
 
 pub fn generic_family(name: &str) -> Option<GenericFamily> {
-    const GENERICS: [GenericFamily; 6] = [
+    const GENERICS: [GenericFamily; 7] = [
         GenericFamily::Serif,
         GenericFamily::SansSerif,
         GenericFamily::Monospace,
         GenericFamily::Cursive,
         GenericFamily::Fantasy,
         GenericFamily::SystemUi,
+        GenericFamily::Emoji,
     ];
     find_ci(&GENERICS, GenericFamily::as_str, name)
 }

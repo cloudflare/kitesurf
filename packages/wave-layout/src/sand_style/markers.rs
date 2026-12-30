@@ -45,6 +45,21 @@ pub fn computed_inline_check(
     InlineCheck::Other
 }
 
+/// Whether an inline box has a filter or backdrop filter, even one that changes no pixels.
+pub fn is_filtered_inline(pool: &StylePool, style: StyleId) -> bool {
+    let b = pool.get(style);
+    let effects = pool.effects(pool.paint(b.paint).effects);
+    let filtered = !effects.filters.is_empty()
+        || !super::is_none(pool.ext_value(b.ext, PropertyId::BackdropFilter));
+    filtered && box_style(pool, style).display.is_inline_element()
+}
+
+/// Whether an inline box is positioned relatively.
+pub fn is_relative_inline(pool: &StylePool, style: StyleId) -> bool {
+    pool.get(style).position == sc::PositionKind::Relative
+        && box_style(pool, style).display.is_inline_element()
+}
+
 pub fn element_box_style(
     doc: &Document,
     node: NodeId,

@@ -1993,7 +1993,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
     /// Pushes one matched rule's declarations, keyed by origin, layer, specificity and hops.
     #[inline]
-    fn push_rule_winners(&mut self, index: &RuleIndex, rule_idx: usize, hops: u16) {
+    fn push_rule_winners(
+        &mut self,
+        index: &RuleIndex,
+        rule_idx: usize,
+        hops: u16,
+        page_look: &mut bool,
+    ) {
         let Some(meta) = index.rule_meta.get(rule_idx) else {
             return;
         };
@@ -2018,6 +2024,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 (decls, src_handle(SRC_EAGER, meta.decl_start))
             }
         };
+        if matches!(meta.origin, Origin::Author | Origin::Inline) {
+            let arena: &str = if lazy_range.is_some() {
+                &self.cache.decl_arena
+            } else {
+                &index.decl_arena
+            };
+            *page_look |= decls.iter().any(|decl| decl.sets_page_look(arena));
+        }
         let specificity = meta.specificity;
         let layer_rank = index.layer_rank(meta.layer);
         let sheet_rank = index.sheet_rank(meta.sheet_slot());
@@ -3804,13 +3818,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let has_attr = self.matched_reads_attr() || inline_attr;
         self.cache.winners.clear();
+        let mut page_look = false;
         let mut pos = 0;
         while pos < match_count {
             let Some(&(idx, hops)) = self.cache.matched.get(pos) else {
                 break;
             };
             pos += 1;
-            self.push_rule_winners(index, idx as usize, hops);
+            self.push_rule_winners(index, idx as usize, hops, &mut page_look);
         }
         if PSEUDO && self.cache.winners.is_empty() {
             return None;
@@ -3863,6 +3878,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 let src = src_handle(SRC_INLINE, order as u32);
                 push_winner(&mut self.cache.winners, key, src, decl);
             }
+            let arena: &str = &self.cache.decl_arena;
+            page_look |= inline.iter().any(|decl| decl.sets_page_look(arena));
         }
         let hints: &[(PropertyId, String)] = if PSEUDO { &[] } else { &self.cache.hints };
         let inline_arena: &str = if PSEUDO { "" } else { &self.cache.decl_arena };
@@ -3916,6 +3933,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             },
             &mut self.cache.custom_atoms,
             &self.metrics_used,
+            page_look,
         );
         if inline_overflow {
             self.rollback_inline_arena(saved_names, saved_arena);

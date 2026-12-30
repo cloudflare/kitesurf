@@ -43,7 +43,7 @@ use crate::computed::{
     TextWrapMode as TextWrapModeValue, WhiteSpaceCollapse as WhiteSpaceCollapseValue,
     WhiteSpaceMode, WritingMode, COLOR_SCHEME_DARK, COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK,
     FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK, FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC,
-    FLAG_IN_RUBY, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_RESOLVED, FLAG_WEBKIT_BOX,
+    FLAG_IN_RUBY, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_PAGE_LOOK, FLAG_RESOLVED, FLAG_WEBKIT_BOX,
     FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword,
     set_font_size_keyword, FLAG_USES_VIEWPORT_UNITS,
 };
@@ -1035,6 +1035,7 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
     names: CustomNames<'a>,
     atoms: &mut CustomAtoms,
     used: &'a Cell<bool>,
+    page_look: bool,
 ) -> StyleId {
     let mut scratch: ApplyScratch<'a> = ApplyScratch {
         cache: None,
@@ -1042,6 +1043,9 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
     };
     VIEWPORT_UNIT_USED.with(|used| used.set(false));
     let mut state = ApplyState::new(parent, parent_facts, pool, cold_scratch);
+    if page_look {
+        state.box_style.flags |= FLAG_PAGE_LOOK;
+    }
     if env.font_relative {
         state = state.with_metrics(MetricsCtx {
             fonts: env.fonts,

@@ -97,7 +97,7 @@ pub fn is_resized_by_paint(
 }
 
 /// Whether `style` paints a box of its own: a background, an outline or a box shadow.
-fn paints_own_box(pool: &StylePool, style: StyleId) -> bool {
+pub fn paints_own_box(pool: &StylePool, style: StyleId) -> bool {
     let paint = pool.paint(pool.get(style).paint);
     if background_alpha(pool, paint) > 0 {
         return true;

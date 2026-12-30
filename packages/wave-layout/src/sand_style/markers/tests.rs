@@ -1,6 +1,6 @@
 use super::{
     add_quotes, computed_inline_check, counter_ops_from_computed, element_box_style,
-    list_style_type, marker_image_size, ListStyle,
+    is_filtered_inline, is_relative_inline, list_style_type, marker_image_size, ListStyle,
 };
 use rustc_hash::FxHashSet;
 use sand::cascade::DocumentStyles;
@@ -119,5 +119,25 @@ fn counter_ops_match_stylo() {
         let style = styles.style_for(node.index() as usize);
         let actual = counter_ops_from_computed(&styles.pool, style);
         assert_eq!(actual, expected, "{css}");
+    }
+}
+
+#[test]
+fn inline_flags_match_stylo() {
+    let cases = [
+        "",
+        "#x{display:block}",
+        "#x{filter:blur(1px)}",
+        "#x{backdrop-filter:blur(1px)}",
+        "#x{position:relative}",
+    ];
+    for css in cases {
+        let (doc, styles, node) = both(css, "<span id=x>t</span>");
+        let cv = doc.computed_style(node).expect("stylo");
+        let style = styles.style_for(node.index() as usize);
+        let filtered = crate::style_extract::is_filtered_inline(&cv);
+        assert!(is_filtered_inline(&styles.pool, style) == filtered, "{css}");
+        let relative = crate::style_extract::is_relative_inline(&cv);
+        assert!(is_relative_inline(&styles.pool, style) == relative, "{css}");
     }
 }

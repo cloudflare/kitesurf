@@ -199,6 +199,23 @@ pub struct IndexedDecl {
     pub compiled: CompiledValue,
 }
 
+impl IndexedDecl {
+    /// Whether this declaration sets a border or background property, other than `revert`.
+    pub fn sets_page_look(&self, arena: &str) -> bool {
+        if self.property == PropertyId::Custom {
+            return false;
+        }
+        let name = crate::properties::property_meta(self.property).name();
+        if !(name.starts_with("border-") || name.starts_with("background-")) {
+            return false;
+        }
+        let Some(value) = self.value.get(arena) else {
+            return false;
+        };
+        !crate::ascii::eq_ci(value.trim(), "revert")
+    }
+}
+
 /// Shared text arena and custom property names for expanded declarations.
 pub struct CustomNameSink<'a> {
     names: &'a mut Vec<TextSpan>,
@@ -903,6 +920,18 @@ impl RuleIndex {
         for bucket in &mut self.pseudo_buckets {
             bucket.shrink_to_fit();
         }
+    }
+
+    /// Whether any rule in the index targets `pseudo`.
+    pub fn may_have_pseudo_rules(&self, pseudo: PseudoElement) -> bool {
+        let Some(slot) = pseudo_slot_for(Some(pseudo)) else {
+            return false;
+        };
+        self.has_pseudo_rules
+            && self
+                .pseudo_buckets
+                .get(slot)
+                .is_some_and(|bucket| !bucket.is_empty())
     }
 
     pub fn append_sheet(

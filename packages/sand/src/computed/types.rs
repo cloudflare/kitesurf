@@ -913,7 +913,7 @@ keyword_enum! {
     WordBreak default Normal { Normal => "normal", BreakAll => "break-all", KeepAll => "keep-all", BreakWord => "break-word", AutoPhrase => "auto-phrase", Manual => "manual" };
     OverflowWrap default Normal { Normal => "normal", BreakWord => "break-word", Anywhere => "anywhere" };
     LineBreakMode default Auto { Auto => "auto", Loose => "loose", Normal => "normal", Strict => "strict", Anywhere => "anywhere", AfterWhiteSpace => "after-white-space" };
-    GenericFamily default Serif { Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace", Cursive => "cursive", Fantasy => "fantasy", SystemUi => "system-ui" };
+    GenericFamily default Serif { Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace", Cursive => "cursive", Fantasy => "fantasy", SystemUi => "system-ui", Emoji => "emoji" };
     BorderStyle default None { None => "none", Hidden => "hidden", Dotted => "dotted", Dashed => "dashed", Solid => "solid", Double => "double", Groove => "groove", Ridge => "ridge", Inset => "inset", Outset => "outset" };
     Visibility default Visible { Visible => "visible", Hidden => "hidden", Collapse => "collapse" };
     FlexDirection default Row { Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse" };
@@ -1119,6 +1119,8 @@ pub const COLOR_SCHEME_NONE: u8 = 1 << 4;
 pub const COLOR_SCHEME_ONLY: u8 = 1 << 5;
 /// Set while the element or an ancestor has a zoom other than 1.
 pub const FLAG_ZOOMED: u32 = 1 << 27;
+/// Set when an author rule matched the element and sets a border or background.
+pub const FLAG_PAGE_LOOK: u32 = 1 << 29;
 /// Set on every resolved box so no element interns to `StyleId::INITIAL`.
 pub const FLAG_RESOLVED: u32 = 1 << 30;
 /// Set while display is an authored -webkit-box or -webkit-inline-box.
