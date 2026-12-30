@@ -376,6 +376,12 @@ impl<'a> Compiler<'a> {
 
     #[optimize(size)]
     fn emit_super_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
+        // Claim the first-statement proof before compiling arguments so a nested conditional
+        // `super()` inside an argument cannot mark `this` initialized for later arguments.
+        let prove_after = self.ctx().prove_this_initialized;
+        if prove_after {
+            self.ctx_mut().prove_this_initialized = false;
+        }
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len();
@@ -393,11 +399,9 @@ impl<'a> Compiler<'a> {
         let dest = u16::from(dst) | (u16::from(this) << 8);
         let payload = payload | (u32::from(new_target) << 24);
         self.emit_ext(ExtOp::SuperConstruct, dest, payload, span);
-        if self.ctx().prove_this_initialized {
+        if prove_after {
             let cur = self.cur;
-            let ctx = self.ctx_mut();
-            ctx.this_initialized = true;
-            ctx.prove_this_initialized = false;
+            self.ctx_mut().this_initialized = true;
             self.invalidate_snapshot(cur);
         }
         // Derived constructors run field init immediately after their own super() call.

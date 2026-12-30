@@ -573,6 +573,8 @@ impl<'a> Compiler<'a> {
             u8::from(in_params),
             total
         );
+        let uninitialized_this =
+            self.funcs[cur].checks_uninitialized_this && !self.funcs[cur].this_initialized;
         for (index, entry) in entries.into_iter().enumerate() {
             let slot = entry
                 .binding
@@ -586,7 +588,10 @@ impl<'a> Compiler<'a> {
                     self.ensure_upvalue(cur, entry.binding.owner, entry.binding.id, slot)?;
                 (true, index)
             };
-            let tdz = entry.binding.needs_tdz && entry.binding.kind.has_tdz();
+            // Derived constructors track `this` readiness on FuncCtx instead of binding.needs_tdz.
+            // Mark `this` as TDZ so direct eval and nested arrows check it before `super()`.
+            let tdz = (entry.binding.needs_tdz && entry.binding.kind.has_tdz())
+                || (uninitialized_this && entry.binding.atom == self.atom_this);
             let flags = u32::from(eval_kind(entry.binding.kind).code())
                 | (u32::from(upvalue) << 4)
                 | (u32::from(tdz) << 5)

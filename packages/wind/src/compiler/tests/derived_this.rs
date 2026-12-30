@@ -9,6 +9,8 @@ use alloc::string::ToString;
 
 use super::compile_source;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_op};
+use crate::compiler::lazy_store::LazyPolicy;
+use crate::realm::RealmOptions;
 
 fn check_tdz_checks(source: &str) -> usize {
     let (chunks, _, _) = compile_source(source).expect("compile");
@@ -144,4 +146,159 @@ fn super_call_order_and_receiver_checks() {
             "ReferenceError",
         ),
     ]);
+}
+
+#[test]
+fn direct_eval_checks_uninitialized_this_before_super() {
+    check(&[
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("this") } catch(e) { r = e.name + ":" + e.message } super(); } }; new C(); r"#,
+            "ReferenceError:Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("typeof this") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("this.x") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("this.x = 1") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("var t = this") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("super.x") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("super[0]") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("super.x = 1") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("super.x++") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("delete super.x") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { (() => eval("this"))() } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("(() => this)()") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("eval('this')") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("eval('typeof this')") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ const f = eval("() => this"); var a; try { f() } catch(e) { a = e.name } super(); r = a + "," + (f() === this); } }; new C(); r"#,
+            "ReferenceError,true",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ const f = eval("() => eval('this')"); var a; try { f() } catch(e) { a = e.name } super(); r = a + "," + (f() === this); } }; new C(); r"#,
+            "ReferenceError,true",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ r = String(eval("super(); this") === this); } }; new C(); r"#,
+            "true",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ super(); r = String(eval("this") === this); } }; new C(); r"#,
+            "true",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(a = eval("this")){ super(); } }; try { new C() } catch(e) { r = e.name } r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(a = (() => eval("this"))()){ super(); } }; try { new C() } catch(e) { r = e.name } r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ r = String(eval("function f(){ return this }; f()")); super(); } }; new C(); r"#,
+            "undefined",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ r = String(eval("(function(){ return eval('this') })()")); super(); } }; new C(); r"#,
+            "undefined",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ r = String((function(){ return eval('this') })()); super(); } }; new C(); r"#,
+            "undefined",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ r = String((0, eval)("this") === globalThis); super(); } }; new C(); r"#,
+            "true",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ try { eval("class D extends (this, B) {}") } catch(e) { r = e.name } super(); } }; new C(); r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var f, r; class B{}; class C extends B { constructor(){ f = () => eval("this"); return {}; } }; new C(); try { f() } catch(e) { r = e.name } r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var f, r; class B{}; class C extends B { constructor(){ f = eval("() => this"); return {}; } }; new C(); try { f() } catch(e) { r = e.name } r"#,
+            "ReferenceError",
+        ),
+    ]);
+}
+
+#[test]
+fn super_arg_conditional_super_preserves_this_check() {
+    check(&[
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ super(false && super(), this); } }; try { new C() } catch(e) { r = e.name } r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ super(false ? super() : this); } }; try { new C() } catch(e) { r = e.name } r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ super(false && super(), eval("this")); } }; try { new C() } catch(e) { r = e.name } r"#,
+            "ReferenceError",
+        ),
+        (
+            r#"var r; class B{}; class C extends B { constructor(){ super(true ? super() : 0, this); } }; try { new C() } catch(e) { r = e.name } r"#,
+            "ReferenceError",
+        ),
+    ]);
+}
+
+#[test]
+fn lazy_arrow_in_direct_eval_checks_uninitialized_this() {
+    let pad = "/* pad */ ".repeat(600);
+    let eval_source = format!("const f = () => {{ {pad}return this; }}; f");
+    let source = format!(
+        r#"var r; class B{{}}; class C extends B {{ constructor(){{ const f = eval({eval_source:?}); var a; try {{ f() }} catch(e) {{ a = e.name }} super(); r = a + "," + (f() === this); }} }}; new C(); r"#
+    );
+    let options = RealmOptions {
+        lazy: LazyPolicy {
+            min_bytes: 0,
+            force: true,
+        },
+        ..RealmOptions::default()
+    };
+    let got =
+        crate::eval_fresh_with_options(&source, options).unwrap_or_else(|error| error.to_string());
+    assert_eq!(got, "ReferenceError,true");
 }

@@ -860,7 +860,17 @@ fn prepare_direct_eval(
         }
     }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
-    Ok((closure, read_reg(vm, frame.reg_base() as usize, 0)))
+    // Direct eval reads caller `this` through its upvalue; avoid putting EMPTY in frame reg 0.
+    // Leaving reg 0 defined keeps call_value_weighted from receiving an uninitialized value.
+    let this = read_reg(vm, frame.reg_base() as usize, 0);
+    Ok((
+        closure,
+        if this.is_empty() {
+            Value::UNDEFINED
+        } else {
+            this
+        },
+    ))
 }
 
 #[optimize(size)]
