@@ -243,11 +243,24 @@ pub(super) fn relative_cb_rect(
     })
 }
 
-fn absorb_span_extents(spans: &mut [ActiveSpan], x0: f32, x1: f32) {
-    for span in spans {
+/// Extend the innermost open span; children fold their extents up when they close.
+fn absorb_span_extents_top(spans: &mut [ActiveSpan], x0: f32, x1: f32) {
+    if let Some(span) = spans.last_mut() {
         span.min_x = span.min_x.min(x0);
         span.max_x = span.max_x.max(x1);
     }
+}
+
+/// Fold a closed or line-ending span's horizontal extents into its parent span.
+fn fold_span_extents_up(spans: &mut [ActiveSpan], index: usize, min_x: f32, max_x: f32) {
+    let Some(parent) = index
+        .checked_sub(1)
+        .and_then(|parent| spans.get_mut(parent))
+    else {
+        return;
+    };
+    parent.min_x = parent.min_x.min(min_x);
+    parent.max_x = parent.max_x.max(max_x);
 }
 
 /// Block-axis range of a span's own padding, border and font box on this line.
@@ -327,6 +340,14 @@ pub(super) fn apply_line_span_decorations(
     ellipsis: Option<(f32, f32)>,
 ) {
     let mode = style.writing_mode;
+    // A line with no open span and no edge item has nothing to decorate.
+    let has_edge = s
+        .items
+        .get(plan.start..plan.end)
+        .is_some_and(|items| items.iter().any(|item| matches!(item, Item::Edge(_))));
+    if s.active_spans.is_empty() && !has_edge {
+        return;
+    }
     // A span that continues from the previous line starts this one with its own box alone.
     for span in &mut s.active_spans {
         span.shift = s.alignment.resolve(span.base);
@@ -355,7 +376,7 @@ pub(super) fn apply_line_span_decorations(
                 let Some(edge) = s.edges_pool.get(index as usize).copied() else {
                     continue;
                 };
-                absorb_span_extents(&mut s.active_spans, x0, x1);
+                absorb_span_extents_top(&mut s.active_spans, x0, x1);
                 let mut span = ActiveSpan {
                     node: edge.node_id,
                     generated_by: edge.generated_by,
@@ -392,14 +413,20 @@ pub(super) fn apply_line_span_decorations(
                 let Some(edge) = s.edges_pool.get(index as usize).copied() else {
                     continue;
                 };
-                absorb_span_extents(&mut s.active_spans, x0, x1);
+                absorb_span_extents_top(&mut s.active_spans, x0, x1);
                 let is_own = |span: &ActiveSpan| {
                     span.node == edge.node_id && span.generated_by == edge.generated_by
                 };
                 let Some(pos) = s.active_spans.iter().rposition(is_own) else {
                     continue;
                 };
+                // A span still open inside this one has not passed its extents up yet.
+                for inner in (pos + 1..s.active_spans.len()).rev() {
+                    let raw = s.active_spans[inner];
+                    fold_span_extents_up(&mut s.active_spans, inner, raw.min_x, raw.max_x);
+                }
                 let mut span = s.active_spans.remove(pos);
+                fold_span_extents_up(&mut s.active_spans, pos, span.min_x, span.max_x);
                 if span.clone && span.carried {
                     span.min_x -= span.carried_start;
                 }
@@ -419,7 +446,7 @@ pub(super) fn apply_line_span_decorations(
                 push_span_up(&mut s.active_spans, pos, &span, range);
                 emit_span_decoration(s, span, range, container, style, edge.cut_end);
             }
-            _ => absorb_span_extents(&mut s.active_spans, x0, x1),
+            _ => absorb_span_extents_top(&mut s.active_spans, x0, x1),
         }
     }
     let mut end_sum = 0.0f32;
@@ -430,7 +457,9 @@ pub(super) fn apply_line_span_decorations(
         span.carried_end = end_sum;
     }
     for index in (0..s.active_spans.len()).rev() {
-        let mut span = s.active_spans[index];
+        let raw = s.active_spans[index];
+        fold_span_extents_up(&mut s.active_spans, index, raw.min_x, raw.max_x);
+        let mut span = raw;
         if span.max_x < span.min_x {
             continue;
         }
@@ -1296,5 +1325,75 @@ pub(super) fn build_visuals(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use super::*;
+    #[derive(Clone, Copy)]
+    enum Step { Item(f32, f32), Start(f32, f32), End(f32, f32) }
+    fn span(min_x: f32, max_x: f32) -> ActiveSpan {
+        ActiveSpan { node: None, generated_by: None, min_x, max_x, opacity: 1.0, offset_x: 0.0, offset_y: 0.0, ascent: 0.0, descent: 0.0, base: BaselineShift::default(), shift: 0.0, cut_start: false, clone: false, clone_start: 0.0, clone_end: 0.0, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: false, stand_in: false, counts_up: false, has_margin: false, union_ok: true, top: 0.0, bottom: 0.0 } }
+    fn old_absorb(spans: &mut [ActiveSpan], x0: f32, x1: f32) { for span in spans { span.min_x = span.min_x.min(x0); span.max_x = span.max_x.max(x1); } }
+    fn old_line(mut spans: Vec<ActiveSpan>, steps: &[Step]) -> (Vec<ActiveSpan>, Vec<(f32, f32)>) {
+        let mut closed = Vec::new();
+        for step in steps {
+            match *step {
+                Step::Item(x0, x1) => old_absorb(&mut spans, x0, x1),
+                Step::Start(x0, x1) => { old_absorb(&mut spans, x0, x1); spans.push(span(x0, x1)); }
+                Step::End(x0, x1) => {
+                    old_absorb(&mut spans, x0, x1);
+                    if let Some(span) = spans.pop() { closed.push((span.min_x, span.max_x)); }
+                }
+            }
+        }
+        (spans, closed)
+    }
+    fn new_line(mut spans: Vec<ActiveSpan>, steps: &[Step]) -> (Vec<ActiveSpan>, Vec<(f32, f32)>) {
+        let mut closed = Vec::new();
+        for step in steps {
+            match *step {
+                Step::Item(x0, x1) => absorb_span_extents_top(&mut spans, x0, x1),
+                Step::Start(x0, x1) => { absorb_span_extents_top(&mut spans, x0, x1); spans.push(span(x0, x1)); }
+                Step::End(x0, x1) => {
+                    absorb_span_extents_top(&mut spans, x0, x1);
+                    if let Some(span) = spans.pop() {
+                        fold_span_extents_up(&mut spans, spans.len(), span.min_x, span.max_x);
+                        closed.push((span.min_x, span.max_x));
+                    }
+                }
+            }
+        }
+        for index in (0..spans.len()).rev() {
+            let raw = spans[index];
+            fold_span_extents_up(&mut spans, index, raw.min_x, raw.max_x);
+        }
+        (spans, closed)
+    }
+    fn extents(spans: &[ActiveSpan]) -> Vec<(f32, f32)> { spans.iter().map(|span| (span.min_x, span.max_x)).collect() }
+    fn check_line(spans: &[ActiveSpan], steps: &[Step]) -> Vec<ActiveSpan> {
+        let (old_spans, old_closed) = old_line(spans.to_vec(), steps);
+        let (new_spans, new_closed) = new_line(spans.to_vec(), steps);
+        assert_eq!(old_closed, new_closed);
+        assert_eq!(extents(&old_spans), extents(&new_spans));
+        new_spans
+    }
+    #[test]
+    fn folded_span_extents_match_absorbing_every_span() {
+        let carried = [span(f32::INFINITY, f32::NEG_INFINITY)];
+        let mut line = check_line(&carried, &[
+            Step::Item(2.0, 5.0), Step::Start(6.0, 8.0), Step::Item(9.0, 10.0), Step::Start(11.0, 11.0),
+            Step::End(11.0, 11.0), Step::End(6.0, 8.0), Step::Item(13.0, 14.0),
+        ]);
+        for span in &mut line { span.min_x = f32::INFINITY; span.max_x = f32::NEG_INFINITY; }
+        let closed = check_line(&line, &[
+            Step::Item(1.0, 3.0), Step::Start(4.0, 5.0), Step::Item(6.0, 7.0), Step::End(4.0, 5.0),
+            Step::End(0.0, 20.0),
+        ]);
+        assert!(closed.is_empty());
+        let empty = check_line(&carried, &[]);
+        assert_eq!(extents(&empty), vec![(f32::INFINITY, f32::NEG_INFINITY)]);
     }
 }
