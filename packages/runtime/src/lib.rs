@@ -45,8 +45,8 @@ use wind::vm::Vm;
 
 use crate::events::{EventRegistry, TargetKey};
 use crate::state::{
-    StateGuard, TimerQueue, WaveWindHost, WaveWindState, install_ctor, install_data, make_proto,
-    type_error, with_state, with_state_mut,
+    SandboxFlags, StateGuard, TimerQueue, WaveWindHost, WaveWindState, install_ctor, install_data,
+    make_proto, type_error, with_state, with_state_mut,
 };
 use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode, WavePage};
 
@@ -697,7 +697,7 @@ impl WaveWindEngine {
     }
 
     /// Drops the previous page's DOM and per-page state so a new load starts clean.
-    fn reset_page_state(&mut self, url_str: &str) {
+    fn reset_page_state(&mut self, url_str: &str, sandbox: SandboxFlags) {
         clear_started_scripts();
         {
             let mut s = self.state.borrow_mut();
@@ -706,6 +706,7 @@ impl WaveWindEngine {
             s.page.doc.set_viewport(viewport);
             s.url = parse_page_url(url_str);
             s.ready_state = "loading";
+            s.sandbox = sandbox;
             s.reflectors.clear();
             s.host_objs.clear_node_caches();
             s.events = EventRegistry::default();
@@ -759,10 +760,30 @@ impl WaveWindEngine {
         run_scripts: bool,
         paint: bool,
     ) -> PageMetrics {
+        self.load_page_with_sandbox(
+            url_str,
+            html,
+            extra_css,
+            run_scripts,
+            paint,
+            SandboxFlags::ALL,
+        )
+    }
+
+    /// Same as `load_page`, installing the document's iframe sandbox flags before scripts run.
+    pub fn load_page_with_sandbox(
+        &mut self,
+        url_str: &str,
+        html: &str,
+        extra_css: &[&str],
+        run_scripts: bool,
+        paint: bool,
+        sandbox: SandboxFlags,
+    ) -> PageMetrics {
         let mut host = WaveWindHost::new(Rc::clone(&self.state));
         {
             let _guard = StateGuard::enter(&self.state);
-            self.reset_page_state(url_str);
+            self.reset_page_state(url_str, sandbox);
             // Free the previous page's wrappers and script garbage before parsing the new document.
             let _ = self.realm.vm.collect_garbage(&mut host);
             self.state.borrow_mut().page.load_html(html, url_str);
@@ -781,6 +802,7 @@ impl WaveWindEngine {
         let mut host = WaveWindHost::new(Rc::clone(&self.state));
         let _guard = StateGuard::enter(&self.state);
         let _anim_guard = web_apis::LoadPageAnimGuard::enter();
+        let run_scripts = run_scripts && self.state.borrow().sandbox.scripts;
         let page_url = parse_page_url(url_str);
         {
             let mut s = self.state.borrow_mut();
@@ -1432,11 +1454,11 @@ fn scan_chunk_iframe(pending: &mut PendingParse, bytes: &[u8]) {
 
 impl WaveWindEngine {
     /// Tears down the previous page state and opens a streaming parse for `url_str`.
-    fn begin_parse(&mut self, url_str: &str) -> PendingParse {
+    fn begin_parse(&mut self, url_str: &str, sandbox: SandboxFlags) -> PendingParse {
         let mut host = WaveWindHost::new(Rc::clone(&self.state));
         {
             let _guard = StateGuard::enter(&self.state);
-            self.reset_page_state(url_str);
+            self.reset_page_state(url_str, sandbox);
             let _ = self.realm.vm.collect_garbage(&mut host);
         }
         let (url, viewport) = {
@@ -1676,7 +1698,11 @@ fn store_page_metrics(m: &PageMetrics) -> usize {
 /// # Safety
 /// `url` pointer/length must be a valid UTF-8 slice for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rt_parse_begin(url_ptr: *const u8, url_len: usize) -> i32 {
+pub unsafe extern "C" fn rt_parse_begin(
+    url_ptr: *const u8,
+    url_len: usize,
+    sandbox_bits: u32,
+) -> i32 {
     let url = unsafe { ffi::text(url_ptr, url_len) };
     WASM_PARSE_STREAM.with(|slot| *slot.borrow_mut() = None);
     WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
@@ -1685,7 +1711,7 @@ pub unsafe extern "C" fn rt_parse_begin(url_ptr: *const u8, url_len: usize) -> i
         let Some(engine) = borrow.as_mut() else {
             return -1;
         };
-        let pending = engine.begin_parse(url);
+        let pending = engine.begin_parse(url, SandboxFlags::from_bits(sandbox_bits));
         WASM_PARSE_STREAM.with(|slot| *slot.borrow_mut() = Some(pending));
         0
     })
@@ -1748,6 +1774,7 @@ pub unsafe extern "C" fn rt_load_page(
     html_len: usize,
     run_scripts: u32,
     paint: u32,
+    sandbox_bits: u32,
 ) -> usize {
     let url = unsafe { ffi::text(url_ptr, url_len) };
     let html = unsafe { ffi::text(html_ptr, html_len) };
@@ -1757,7 +1784,14 @@ pub unsafe extern "C" fn rt_load_page(
         let Some(engine) = borrow.as_mut() else {
             return 0;
         };
-        let m = engine.load_page(url, html, &[], run_scripts != 0, paint != 0);
+        let m = engine.load_page_with_sandbox(
+            url,
+            html,
+            &[],
+            run_scripts != 0,
+            paint != 0,
+            SandboxFlags::from_bits(sandbox_bits),
+        );
         store_page_metrics(&m)
     })
 }
@@ -1852,6 +1886,7 @@ mod tests {
     use super::*;
 
     mod gc_roots;
+    mod sandbox;
     mod script_gate;
 
     #[test]

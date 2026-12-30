@@ -24,7 +24,7 @@ use super::url_pattern::install_url_pattern;
 use super::url_search_params::install_url_search_params;
 use super::observable::install_observable;
 use super::location_history::{install_history, install_location};
-use super::storage::install_storage;
+use super::storage::{install_storage, install_storage_proto_accessors};
 use super::match_media::install_match_media;
 use super::range_overrides::install_range;
 use super::selection::install_selection;
@@ -219,6 +219,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_network(vm, host);
     install_worker(vm, host);
     install_window(vm, host);
+    install_storage_proto_accessors(vm, host);
     install_model_context(vm, host);
     let global = global_object_value(vm);
     install_audio(vm, host, global);

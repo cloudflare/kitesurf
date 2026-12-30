@@ -762,6 +762,9 @@ pub(super) fn form_submit(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if !with_state(|s| s.sandbox.forms) {
+        return Ok(Value::UNDEFINED);
+    }
     let target = attr_string(vm, node, "target").unwrap_or_default();
     if let Some(iframe) = find_target_iframe(vm, &target)
         && submit_form_to_iframe(vm, host, node, iframe)
@@ -779,6 +782,9 @@ pub(super) fn form_request_submit(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if !with_state(|s| s.sandbox.forms) {
+        return Ok(Value::UNDEFINED);
+    }
     let submitter = arg(args, 0);
     let event = crate::web_apis::create_event_obj(vm, host, "SubmitEvent", "submit", true, true);
     if submitter.is_object() {

@@ -511,12 +511,28 @@ pub(super) fn window_get_selection(
     Ok(get_selection(vm, host))
 }
 
+pub(super) fn window_alert(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !with_state(|s| s.sandbox.modals) {
+        return Ok(Value::UNDEFINED);
+    }
+    // No dialog backend; Chrome headless dismisses dialogs without a visible result.
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) fn window_confirm(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if !with_state(|s| s.sandbox.modals) {
+        return Ok(Value::FALSE);
+    }
     Ok(Value::FALSE)
 }
 
@@ -526,6 +542,9 @@ pub(super) fn window_prompt(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if !with_state(|s| s.sandbox.modals) {
+        return Ok(Value::NULL);
+    }
     Ok(Value::NULL)
 }
 
@@ -547,6 +566,9 @@ pub(super) fn window_open(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    if !with_state(|s| s.sandbox.popups) {
+        return Ok(Value::NULL);
+    }
     let url = if arg(args, 0).is_undefined() {
         String::new()
     } else {
@@ -857,7 +879,7 @@ pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 
     install_method(vm, host, global, "reportError", window_report_error);
     install_method(vm, host, global, "postMessage", window_post_message);
-    install_method(vm, host, global, "alert", window_noop);
+    install_method(vm, host, global, "alert", window_alert);
     install_method(vm, host, global, "confirm", window_confirm);
     install_method(vm, host, global, "prompt", window_prompt);
     install_method(vm, host, global, "focus", window_noop);

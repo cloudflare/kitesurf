@@ -78,6 +78,14 @@ import type {
   WasmRuntime,
 } from "./types.ts";
 import { createWasm } from "./wasm-host.ts";
+import {
+  intersectSandboxFlags,
+  parseSandboxAttributeFull,
+  sandboxBits,
+  sandboxFromOption,
+  SANDBOX_ALL,
+  type RuntimeSandbox,
+} from "./sandbox.ts";
 
 interface LockTask {
   fn: () => Promise<unknown> | unknown;
@@ -167,6 +175,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
   scrollX = 0;
   scrollY = 0;
   scriptExecutionDisabled = false;
+  sandbox: RuntimeSandbox = SANDBOX_ALL;
   layoutMode = "full";
   preloaded = new Set<string>();
   preloadTasks = new Map<string, Promise<unknown>>();
@@ -375,16 +384,22 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
   drainReply(): DrainFields {
     const documentReopened = this.pendingDocumentReopened;
     this.pendingDocumentReopened = false;
+    const cookieWrites = this.pendingCookieWrites.splice(0);
     return {
       console: this.pendingConsole.splice(0),
-      cookieWrites: this.pendingCookieWrites.splice(0),
+      cookieWrites: this.sandbox.sameOrigin ? cookieWrites : [],
       cdpMutations: this.pendingMutations.splice(0),
       documentReopened,
     };
   }
 
   ksCall(method: string, params?: JsonRecord): JsonRecord | null {
-    const resp = this.wasm.cdp(method, params || {});
+    let p = params || {};
+    if (method === "__ks.installIframeContent") p = this.sandboxInstall(p);
+    if (!this.sandbox.sameOrigin && method === "__ks.webStorage") {
+      return p.op === "entries" ? { seq: 0, entries: [] } : { seq: 0 };
+    }
+    const resp = this.wasm.cdp(method, p);
     if (!resp || resp.error) return null;
     if (Object.prototype.hasOwnProperty.call(resp, "result")) {
       return resp.result ?? null;
@@ -522,6 +537,17 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
   }
 
   emitUpstream(event: string, params: unknown): void {
+    if (!this.sandbox.sameOrigin) {
+      if (event === "kitesurf.localStorage" || event === "kitesurf.sessionStorage") return;
+      if (params && typeof params === "object" && "cookieWrites" in params) {
+        const copy: JsonRecord = { ...(params as JsonRecord) };
+        delete copy.cookieWrites;
+        this.pendingUpstream.push({ event, params: copy });
+        return;
+      }
+    }
+    if (event === "kitesurf.formSubmitNavigate" && !this.sandbox.forms) return;
+    if (event === "kitesurf.traverseHistory" && !this.sandbox.topNavigation) return;
     this.pendingUpstream.push({ event, params });
   }
 
@@ -746,11 +772,34 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
     } catch {}
   }
 
+  private sandboxInstall(params: JsonRecord): JsonRecord {
+    const raw = typeof params.sandbox === "string" ? params.sandbox : null;
+    const child = intersectSandboxFlags(this.sandbox, parseSandboxAttributeFull(raw));
+    return child.sameOrigin || params.crossOrigin === true
+      ? params
+      : { ...params, crossOrigin: true };
+  }
+
   private configureNavigateOptions(o: JsonRecord): void {
-    this.wasm.setDocumentGate(o.documentGate);
+    this.sandbox = sandboxFromOption(o.sandbox);
+    const flags = this.sandbox;
+    const rawGate = o.documentGate;
+    if (rawGate && typeof rawGate === "object") {
+      const gate = rawGate as JsonRecord;
+      this.wasm.setDocumentGate({
+        ...gate,
+        sandboxScripts: gate.sandboxScripts === true && flags.scripts,
+      });
+    } else {
+      this.wasm.setDocumentGate(rawGate);
+    }
     this.scriptExecutionDisabled =
       o.scriptExecutionDisabled === true || this.scriptExecutionDisabled;
-    this.cookies = typeof o.cookies === "string" ? o.cookies : this.cookies;
+    this.cookies = flags.sameOrigin
+      ? typeof o.cookies === "string"
+        ? o.cookies
+        : this.cookies
+      : "";
     this.ksCall("__ks.syncCookies", { cookies: this.cookies });
     const initScripts = this.initScripts.slice();
     if (o.expectIframeInstalls === true) {
@@ -762,10 +811,10 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
     if (this.referrer) initParams.referrer = this.referrer;
     if (o.history && typeof o.history === "object") initParams.history = o.history;
     this.ksCall("__ks.setInitScripts", initParams);
-    if (Array.isArray(o.localStorage)) {
+    if (Array.isArray(o.localStorage) && flags.sameOrigin) {
       this.ksCall("__ks.webStorage", { op: "seed", area: "local", entries: o.localStorage });
     }
-    if (Array.isArray(o.sessionStorage)) {
+    if (Array.isArray(o.sessionStorage) && flags.sameOrigin) {
       this.ksCall("__ks.webStorage", { op: "seed", area: "session", entries: o.sessionStorage });
     }
     if (Array.isArray(o.bindingNames) && o.bindingNames.length > 0) {
@@ -872,8 +921,9 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
     const metrics = this.wasm.loadPage(
       docUrl,
       effectiveHtml,
-      !this.scriptExecutionDisabled,
+      !this.scriptExecutionDisabled && this.sandbox.scripts,
       false,
+      sandboxBits(this.sandbox),
     );
     this.pageLoaded = true;
     if (this.loadGatePending) {
@@ -976,7 +1026,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
   }
 
   syncCookies(cookies: unknown): JsonRecord {
-    this.cookies = typeof cookies === "string" ? cookies : "";
+    this.cookies = this.sandbox.sameOrigin && typeof cookies === "string" ? cookies : "";
     this.ksCall("__ks.syncCookies", { cookies: this.cookies });
     return { ok: true };
   }
@@ -1015,6 +1065,10 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
 
   async webStorage(params?: JsonRecord): Promise<JsonRecord> {
     const p = params || {};
+    if (!this.sandbox.sameOrigin) {
+      if (p.op === "entries") return { seq: 0, entries: [] };
+      return { seq: 0 };
+    }
     if (p.op === "flush") {
       await this.flushHostEvents({ pumpAsync: false });
     }

@@ -836,6 +836,46 @@ pub struct TextDragSelection {
 /// Complete per-page Drop-V8 runtime state.
 pub type FetchHook = Box<dyn FnMut(&str, &str) -> Option<FetchResponse>>;
 
+/// Iframe sandbox capabilities for the current document, set when the document starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxFlags {
+    pub scripts: bool,
+    pub same_origin: bool,
+    pub forms: bool,
+    pub top_navigation: bool,
+    pub popups: bool,
+    pub modals: bool,
+}
+
+impl SandboxFlags {
+    pub const ALL: Self = Self {
+        scripts: true,
+        same_origin: true,
+        forms: true,
+        top_navigation: true,
+        popups: true,
+        modals: true,
+    };
+
+    /// Bit order matches `sandboxBits` in `packages/runtime/ts/sandbox.ts`.
+    pub fn from_bits(bits: u32) -> Self {
+        Self {
+            scripts: (bits & 1) != 0,
+            same_origin: (bits & 2) != 0,
+            forms: (bits & 4) != 0,
+            top_navigation: (bits & 8) != 0,
+            popups: (bits & 16) != 0,
+            modals: (bits & 32) != 0,
+        }
+    }
+}
+
+impl Default for SandboxFlags {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 pub struct WaveWindState {
     pub page: WavePage,
     pub strings: StringBridge,
@@ -851,6 +891,7 @@ pub struct WaveWindState {
     pub cookie: String,
     pub user_agent: String,
     pub ready_state: &'static str,
+    pub sandbox: SandboxFlags,
     pub current_script: Option<NodeId>,
     pub local_storage: FxHashMap<String, String>,
     pub session_storage: FxHashMap<String, String>,
@@ -1057,6 +1098,7 @@ impl WaveWindState {
             cookie: String::new(),
             user_agent: "Kitesurf/0.0.1".to_owned(),
             ready_state: "loading",
+            sandbox: SandboxFlags::ALL,
             current_script: None,
             local_storage: FxHashMap::default(),
             session_storage: FxHashMap::default(),

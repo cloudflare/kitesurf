@@ -73,12 +73,30 @@ fn record_hash_navigation(old_url: &str, new_url: &Url) {
     });
 }
 
+fn ensure_top_navigation_allowed(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<(), JsError> {
+    let is_self = this.is_undefined()
+        || with_state(|s| {
+            this.as_object()
+                .is_some_and(|obj| Some(obj) == s.location_obj || Some(obj) == s.window_obj)
+        });
+    if is_self || with_state(|s| s.sandbox.top_navigation) {
+        return Ok(());
+    }
+    let message = "Failed to set the 'href' property on 'Location': The current window does not have permission to navigate the target frame.";
+    Err(throw_dom_exception(vm, host, "SecurityError", message))
+}
+
 pub(super) fn location_href_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    ensure_top_navigation_allowed(vm, host, this)?;
     let input = arg_string(vm, host, args, 0)?;
     let resolved = with_state(|s| s.resolve_url(&input));
     let Some(new_url) = resolved else {
@@ -210,9 +228,10 @@ pub(super) fn location_origin_getter(
 pub(super) fn location_hash_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    ensure_top_navigation_allowed(vm, host, this)?;
     let input = arg_string(vm, host, args, 0)?;
     let old_url = with_state(|s| s.url.clone());
     let mut new_url = old_url.clone();
@@ -246,9 +265,10 @@ fn record_location_navigation(old_url: &str, new_url: &Url) {
 pub(super) fn location_pathname_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    ensure_top_navigation_allowed(vm, host, this)?;
     let input = arg_string(vm, host, args, 0)?;
     let old_url = with_state(|s| s.url.clone());
     let mut new_url = old_url.clone();
@@ -262,9 +282,10 @@ pub(super) fn location_pathname_setter(
 pub(super) fn location_search_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    ensure_top_navigation_allowed(vm, host, this)?;
     let input = arg_string(vm, host, args, 0)?;
     let old_url = with_state(|s| s.url.clone());
     let mut new_url = old_url.clone();

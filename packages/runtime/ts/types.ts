@@ -62,8 +62,9 @@ export interface WasmExports {
     hl: number,
     runFlag: number,
     paintFlag: number,
+    sandboxBits: number,
   ): number;
-  rt_parse_begin?(up: number, ul: number): number;
+  rt_parse_begin?(up: number, ul: number, sandboxBits: number): number;
   rt_parse_chunk?(ptr: number, len: number): number;
   rt_parse_finish?(runFlag: number, paintFlag: number): number;
   rt_render_ksc0(): number;
@@ -79,7 +80,13 @@ export interface WasmRuntime {
   setDocumentGate(gate: unknown): void;
   init(width: number, height: number): boolean;
   preload(url: string, status: number, contentType: string, body: Uint8Array | string): void;
-  loadPage(url: string, html: string, runScripts: boolean, paint: boolean): LoadPageResult;
+  loadPage(
+    url: string,
+    html: string,
+    runScripts: boolean,
+    paint: boolean,
+    sandboxBits: number,
+  ): LoadPageResult;
   renderKsc0(): Uint8Array;
   takeLastScene(): Uint8Array;
   cdp(method: string, params?: JsonRecord): CdpResponse;

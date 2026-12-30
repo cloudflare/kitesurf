@@ -740,8 +740,9 @@ export function createWasm(): WasmRuntime {
     html: string,
     runFlag: number,
     paintFlag: number,
+    sandboxFlag: number,
   ): number => {
-    if (ex.rt_parse_begin!(urlPtr, urlLen) !== 0) return 0;
+    if (ex.rt_parse_begin!(urlPtr, urlLen, sandboxFlag) !== 0) return 0;
     const scratchLen = STREAM_PARSE_CHUNK;
     const scratchPtr = ex.rt_alloc(scratchLen);
     try {
@@ -771,23 +772,30 @@ export function createWasm(): WasmRuntime {
       ex.rt_dealloc(cp, c.length);
       ex.rt_dealloc(bp, b.length);
     },
-    loadPage(url: string, html: string, runScripts: boolean, paint: boolean): LoadPageResult {
+    loadPage(
+      url: string,
+      html: string,
+      runScripts: boolean,
+      paint: boolean,
+      sandboxBits: number,
+    ): LoadPageResult {
       const u = textEncoder.encode(url);
       const up = writeBytes(u);
       const runFlag = runScripts ? 1 : 0;
       const paintFlag = paint ? 1 : 0;
+      const sandboxFlag = sandboxBits >>> 0;
       let len = 0;
       if (
         typeof html === "string" &&
         html.length > STREAM_PARSE_THRESHOLD &&
         typeof ex.rt_parse_begin === "function"
       ) {
-        len = streamLoadPage(up, u.length, html, runFlag, paintFlag);
+        len = streamLoadPage(up, u.length, html, runFlag, paintFlag, sandboxFlag);
       }
       if (!len) {
         const h = textEncoder.encode(html);
         const hp = writeBytes(h);
-        len = ex.rt_load_page(up, u.length, hp, h.length, runFlag, paintFlag);
+        len = ex.rt_load_page(up, u.length, hp, h.length, runFlag, paintFlag, sandboxFlag);
         ex.rt_dealloc(hp, h.length);
       }
       ex.rt_dealloc(up, u.length);

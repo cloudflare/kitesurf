@@ -6,6 +6,14 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import type { DocumentGate } from "@kitesurf/jsrpc-types/page-script";
+import {
+  intersectSandboxFlags,
+  parseSandboxAttributeFull,
+  sandboxBits,
+  sandboxFromOption,
+  SANDBOX_ALL,
+  type RuntimeSandbox,
+} from "./sandbox.ts";
 import { decideDocumentGate } from "./script-gate.ts";
 
 const hash = (text: string) => `sha256-${createHash("sha256").update(text).digest("base64")}`;
@@ -98,4 +106,81 @@ test("nonce, hash, unsafe-hashes, sandbox, disabled and missing gate", () => {
     false,
   );
   assert.equal(decideDocumentGate(null, "inline-script", "1", null).allowed, false);
+});
+
+test("sandbox tokens and ancestor intersection follow Chrome", () => {
+  const none = parseSandboxAttributeFull("");
+  assert.deepEqual(parseSandboxAttributeFull(null), SANDBOX_ALL);
+  assert.deepEqual(none, {
+    scripts: false,
+    sameOrigin: false,
+    forms: false,
+    topNavigation: false,
+    popups: false,
+    modals: false,
+  });
+  const cases: Array<[string, keyof RuntimeSandbox]> = [
+    ["allow-scripts", "scripts"],
+    ["allow-same-origin", "sameOrigin"],
+    ["allow-forms", "forms"],
+    ["allow-popups", "popups"],
+    ["allow-top-navigation", "topNavigation"],
+    ["allow-modals", "modals"],
+  ];
+  for (const [attr, flag] of cases) {
+    const parsed = parseSandboxAttributeFull(attr);
+    for (const key of Object.keys(none) as Array<keyof RuntimeSandbox>) {
+      assert.equal(parsed[key], key === flag, `${attr}:${key}`);
+    }
+  }
+  assert.deepEqual(parseSandboxAttributeFull("  ALLOW-SCRIPTS\tallow-FORMS "), {
+    scripts: true,
+    sameOrigin: false,
+    forms: true,
+    topNavigation: false,
+    popups: false,
+    modals: false,
+  });
+  assert.equal(parseSandboxAttributeFull("allow-unknown").scripts, false);
+  const option = sandboxFromOption({
+    scripts: true,
+    sameOrigin: true,
+    forms: false,
+    topNavigation: true,
+  });
+  assert.equal(option.popups, false);
+  assert.equal(option.modals, false);
+  assert.equal(sandboxFromOption({ scripts: true }).sameOrigin, false);
+  assert.deepEqual(sandboxFromOption(undefined), SANDBOX_ALL);
+  assert.deepEqual(
+    intersectSandboxFlags(
+      { ...SANDBOX_ALL, forms: false, sameOrigin: false },
+      { ...SANDBOX_ALL, scripts: false },
+    ),
+    {
+      scripts: false,
+      sameOrigin: false,
+      forms: false,
+      topNavigation: true,
+      popups: true,
+      modals: true,
+    },
+  );
+});
+
+test("sandboxBits encodes every flag for the runtime document start", () => {
+  assert.equal(sandboxBits(SANDBOX_ALL), 63);
+  const none = parseSandboxAttributeFull("");
+  assert.equal(sandboxBits(none), 0);
+  const cases: Array<[string, number]> = [
+    ["allow-scripts", 1],
+    ["allow-same-origin", 2],
+    ["allow-forms", 4],
+    ["allow-top-navigation", 8],
+    ["allow-popups", 16],
+    ["allow-modals", 32],
+  ];
+  for (const [attr, bits] of cases) {
+    assert.equal(sandboxBits(parseSandboxAttributeFull(attr)), bits, attr);
+  }
 });

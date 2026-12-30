@@ -32,6 +32,44 @@ use super::timers::timer_schedule;
 const STORAGE_QUOTA_BYTES: usize = 5 * 1024 * 1024;
 const STORAGE_SESSION_KEY: &str = "__ks_storage_session";
 
+fn storage_same_origin() -> bool {
+    with_state(|s| s.sandbox.same_origin)
+}
+
+fn sandbox_storage_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, message: &str) -> JsError {
+    throw_dom_exception(vm, host, "SecurityError", message)
+}
+
+fn window_local_storage_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !storage_same_origin() {
+        let message = "Failed to read the 'localStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+        return Err(sandbox_storage_error(vm, host, message));
+    }
+    Ok(with_state(|s| s.local_storage_obj)
+        .map(Value::from_object)
+        .unwrap_or(Value::NULL))
+}
+
+fn window_session_storage_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !storage_same_origin() {
+        let message = "Failed to read the 'sessionStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+        return Err(sandbox_storage_error(vm, host, message));
+    }
+    Ok(with_state(|s| s.session_storage_obj)
+        .map(Value::from_object)
+        .unwrap_or(Value::NULL))
+}
+
 // ---------------------------------------------------------------------------
 // Stored string encoding and map helpers
 // ---------------------------------------------------------------------------
@@ -295,10 +333,14 @@ fn storage_event_deliver(
 // ---------------------------------------------------------------------------
 
 pub(super) fn storage_is_session(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
 ) -> Result<(ObjectId, bool), JsError> {
+    if !storage_same_origin() {
+        let message = "Failed to access 'Storage': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+        return Err(sandbox_storage_error(vm, host, message));
+    }
     let obj = this_obj(this)?;
     let (is_local, is_session) = with_state(|s| {
         (
@@ -422,13 +464,21 @@ pub(super) fn storage_length_getter(
 // Storage proxy traps
 // ---------------------------------------------------------------------------
 
-fn handler_is_session(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, handler: Value) -> bool {
+fn handler_is_session(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: Value,
+) -> Result<bool, JsError> {
+    if !storage_same_origin() {
+        let message = "Failed to access 'Storage': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+        return Err(sandbox_storage_error(vm, host, message));
+    }
     let Some(obj) = handler.as_object() else {
-        return false;
+        return Ok(false);
     };
-    get_hidden(vm, host, obj, STORAGE_SESSION_KEY)
+    Ok(get_hidden(vm, host, obj, STORAGE_SESSION_KEY)
         .map(|v| v == Value::TRUE)
-        .unwrap_or(false)
+        .unwrap_or(false))
 }
 
 fn proto_has(
@@ -515,7 +565,7 @@ fn storage_trap_get(
     if let Some(value) = proto_lookup(vm, host, target_obj, receiver, key)? {
         return Ok(value);
     }
-    let session = handler_is_session(vm, host, this);
+    let session = handler_is_session(vm, host, this)?;
     Ok(match storage_map_get(session, &text) {
         Some(value) => decode_storage_string(vm, &value),
         None => Value::UNDEFINED,
@@ -538,7 +588,7 @@ fn storage_trap_set(
     let Some(text) = property_key_string(vm, key) else {
         return Ok(Value::FALSE);
     };
-    let session = handler_is_session(vm, host, this);
+    let session = handler_is_session(vm, host, this)?;
     let converted = storage_string_from_value(vm, host, value)?;
     storage_map_insert(vm, host, session, text, converted)?;
     Ok(Value::TRUE)
@@ -563,7 +613,7 @@ fn storage_trap_has(
     let Some(text) = property_key_string(vm, key) else {
         return Ok(Value::FALSE);
     };
-    let session = handler_is_session(vm, host, this);
+    let session = handler_is_session(vm, host, this)?;
     if storage_map_get(session, &text).is_some() {
         return Ok(Value::TRUE);
     }
@@ -585,7 +635,7 @@ fn storage_trap_delete(
     let Some(text) = property_key_string(vm, key) else {
         return Ok(Value::TRUE);
     };
-    let session = handler_is_session(vm, host, this);
+    let session = handler_is_session(vm, host, this)?;
     storage_map_remove(vm, host, session, &text);
     Ok(Value::TRUE)
 }
@@ -600,7 +650,7 @@ fn storage_trap_own_keys(
     let Some(target_obj) = target.as_object() else {
         return Ok(make_js_array(vm, host, &[], None));
     };
-    let session = handler_is_session(vm, host, this);
+    let session = handler_is_session(vm, host, this)?;
     let mut keys: Vec<Value> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for stored in storage_map_keys(session) {
@@ -703,7 +753,7 @@ fn storage_trap_get_own_desc(
     if proto_has(vm, host, target_obj, key)? {
         return Ok(Value::UNDEFINED);
     }
-    let session = handler_is_session(vm, host, this);
+    let session = handler_is_session(vm, host, this)?;
     let Some(stored) = storage_map_get(session, &text) else {
         return Ok(Value::UNDEFINED);
     };
@@ -728,7 +778,7 @@ fn storage_trap_define(
     let Some(text) = property_key_string(vm, key) else {
         return Ok(Value::FALSE);
     };
-    let session = handler_is_session(vm, host, this);
+    let session = handler_is_session(vm, host, this)?;
     if let Some(value) = desc.value {
         let converted = storage_string_from_value(vm, host, value)?;
         storage_map_insert(vm, host, session, text, converted)?;
@@ -931,20 +981,20 @@ fn hidden_proto_id(vm: &mut Vm, name: &str) -> Option<ObjectId> {
 
 fn iframe_local_storage_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
 ) -> Result<Value, JsError> {
-    Ok(global_value(vm, "localStorage"))
+    window_local_storage_get(vm, host, this, args)
 }
 
 fn iframe_session_storage_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
 ) -> Result<Value, JsError> {
-    Ok(global_value(vm, "sessionStorage"))
+    window_session_storage_get(vm, host, this, args)
 }
 
 fn iframe_storage_ctor_get(
@@ -1027,25 +1077,21 @@ pub(super) fn install_storage(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         s.session_storage_obj = Some(session_proxy);
     });
     let global = global_object_id(vm);
-    install_data(
+    install_accessor(
         vm,
         host,
         global,
         "localStorage",
-        Value::from_object(local_proxy),
-        true,
-        true,
-        true,
+        Some(window_local_storage_get),
+        None,
     );
-    install_data(
+    install_accessor(
         vm,
         host,
         global,
         "sessionStorage",
-        Value::from_object(session_proxy),
-        true,
-        true,
-        true,
+        Some(window_session_storage_get),
+        None,
     );
 
     let atom = vm.intern("storageEventDeliver");
@@ -1053,4 +1099,27 @@ pub(super) fn install_storage(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let _ = registry_set(vm, host, "storageEventDeliver", deliver);
     install_storage_event_override(vm, host);
     install_storage_iframe(vm, host);
+}
+
+/// Mirrors the storage getters on `Window.prototype`; the page can delete the global ones.
+pub(super) fn install_storage_proto_accessors(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let Ok(Some(proto)) = proto_of_global(vm, host, "Window") else {
+        return;
+    };
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "localStorage",
+        Some(window_local_storage_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "sessionStorage",
+        Some(window_session_storage_get),
+        None,
+    );
 }

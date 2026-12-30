@@ -17,7 +17,8 @@ use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 use super::collections::{collection_refresh_if_stale, make_collection_object};
 use super::helpers::{
     arg, arg_str, attr_string, get_internal, global_proto, make_plain_object, noop_method,
-    resolved_promise, set_attr_raw, set_internal, str_of, str_value, wrap_node, wrap_opt,
+    resolved_promise, set_attr_raw, set_internal, str_of, str_value, throw_dom_exception,
+    wrap_node, wrap_opt,
 };
 use super::html_elements::style_sheet_object;
 
@@ -247,10 +248,14 @@ pub(super) fn doc_base_uri(
 }
 pub(super) fn doc_cookie_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if !with_state(|s| s.sandbox.same_origin) {
+        let message = "Failed to read the 'cookie' property from 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+        return Err(throw_dom_exception(vm, host, "SecurityError", message));
+    }
     let cookie = with_state(|s| s.cookie.clone());
     Ok(str_value(vm, &cookie))
 }
@@ -260,6 +265,10 @@ pub(super) fn doc_cookie_set(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    if !with_state(|s| s.sandbox.same_origin) {
+        let message = "Failed to set the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+        return Err(throw_dom_exception(vm, host, "SecurityError", message));
+    }
     let value = arg_str(vm, host, args, 0);
     with_state_mut(|s| {
         s.cookie_writes.push(value.clone());
