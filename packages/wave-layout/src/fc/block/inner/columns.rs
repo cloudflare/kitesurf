@@ -60,11 +60,12 @@ pub(super) fn layout_balanced_columns(
     fragment
 }
 
-/// Drop the cached layouts inside a box whose fragments were rolled back.
+/// Drop this pass's cached layouts inside a box whose fragments were rolled back. The layouts of
+/// the last pass stay, so the next trial can find them.
 fn forget_layouts(ctx: &mut LayoutCtx<'_>, box_id: BoxId) {
     let mut stack = vec![box_id];
     while let Some(id) = stack.pop() {
-        ctx.cache.invalidate_box(id);
+        ctx.cache.forget_current(id);
         stack.extend(ctx.boxes.children(id));
     }
 }
