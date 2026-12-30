@@ -54,6 +54,7 @@ pub(super) use intact::{
 #[cfg(test)]
 pub(super) use intact::{ARRAY_INTACT, GENERATOR_INTACT, MAP_INTACT, SET_INTACT, STRING_INTACT};
 pub(in crate::vm::iter) use intact::typed_array_is_intact;
+pub(in crate::vm::iter) use intact::generator_is_intact;
 use intact::{
     creates_iterators, has_no_return, inherits_no_return, iteration_flags,
     plain_generator_next_header,
