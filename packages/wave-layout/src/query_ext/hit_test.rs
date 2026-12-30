@@ -10,8 +10,8 @@ use wave_dom::NodeId;
 use crate::fragment::{Fragment, FragmentTree, LineItem};
 use crate::geometry::PhysicalPoint;
 use crate::query::{
-    collect_stacking_order, point_in_clipping_ancestors, rect, rect_contains, viewport_to_local,
-    HitTestResult, ScrollState, StackingWalk,
+    collect_stacking_order, point_in_clipping_ancestors, rect, rect_contains, rects_overlap,
+    viewport_pixel_to_local, viewport_to_local, HitTestResult, ScrollState, StackingWalk,
 };
 use crate::FragmentId;
 
@@ -128,7 +128,7 @@ fn hits_in_fragment(
         return None;
     }
     let (lx, ly) = viewport_to_local(tree, frag_id, Some(scroll), hit_point.x, hit_point.y)?;
-    let local_point = crate::query::point(lx, ly);
+    let pixel = viewport_pixel_to_local(tree, frag_id, Some(scroll), hit_point.x, hit_point.y)?;
     let own = crate::query::own_line_scroll(tree, frag_id, scroll);
     let line_point = crate::query::point(lx + own.x, ly + own.y);
     let local = rect(
@@ -137,7 +137,7 @@ fn hits_in_fragment(
         fragment.border_rect.width,
         fragment.border_rect.height,
     );
-    if !rect_contains(local, local_point)
+    if !rects_overlap(local, pixel)
         || !point_in_clipping_ancestors(tree, frag_id, hit_point, scroll)
     {
         return None;
