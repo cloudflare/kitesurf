@@ -312,15 +312,9 @@ impl<'a> Compiler<'a> {
             ExprKind::TaggedTemplate { tag, parts } => {
                 self.emit_tagged_template(dst, *tag, *parts, span)
             }
-            ExprKind::Function(func) => self.emit_function_expr(expr, *func, dst, span),
-            ExprKind::Arrow(func) => {
-                self.compile_closure_into(*func, dst, span)?;
-                self.emit_closure_default_name(expr, dst, span)
-            }
-            ExprKind::Class(class) => {
-                self.compile_class_into(*class, dst, span)?;
-                self.emit_closure_default_name(expr, dst, span)
-            }
+            ExprKind::Function(func) => self.emit_function_expr(*func, dst, span),
+            ExprKind::Arrow(func) => self.compile_closure_into(*func, dst, span),
+            ExprKind::Class(class) => self.compile_class_into(*class, dst, span),
             ExprKind::Unary { op, arg } => {
                 let (op, arg) = (*op, *arg);
                 if self.try_emit_folded(dst, expr, span)? {

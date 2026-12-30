@@ -61,10 +61,7 @@ impl<'a> Compiler<'a> {
         self.emit_load_prim(PrimKind::Undefined, cmp, span);
         self.emit_abc(Opcode::StrictEq, cmp, value_reg, cmp, span);
         self.emit_jmp_if_false_label(cmp, skip, span);
-        self.compile_expr_to(init, value_reg)?;
-        if let Some(atom) = name {
-            self.emit_define_function_name(value_reg, atom, span)?;
-        }
+        self.compile_named_initializer(init, value_reg, name, span)?;
         self.bind_label(skip);
         self.free_temps(mark);
         Ok(())
@@ -874,12 +871,10 @@ impl<'a> Compiler<'a> {
             AssignOp::Or => self.emit_jmp_if_true_label(dst, end, span),
             _ => self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, dst, end, span),
         }
-        self.compile_expr_to(value, dst)?;
-        if let Some(atom) = self.identifier_name(target)
-            && self.is_anonymous_function_definition(value)
-        {
-            self.emit_define_function_name(dst, atom, span)?;
-        }
+        let name = self
+            .identifier_name(target)
+            .filter(|_| self.is_anonymous_function_definition(value));
+        self.compile_named_initializer(value, dst, name, span)?;
         self.store_lvalue(&lv, dst, span)?;
         self.bind_label(end);
         self.free_temps(mark);

@@ -13,6 +13,7 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
+use crate::compiler::class::ClassFnName;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{pattern_names, BindingKind, NameList};
@@ -371,7 +372,7 @@ impl<'a> Compiler<'a> {
         let node = self.arena.expr(unwrap_paren(self.arena, expr));
         if let ExprKind::Class(class) = node.kind {
             let class_span = node.span;
-            self.compile_named_class_into(class, tmp, Some(name), class_span)?;
+            self.compile_named_class_into(class, tmp, ClassFnName::Atom(name), class_span)?;
         } else {
             self.compile_expr_to(expr, tmp)?;
             if self.is_anonymous_function_definition(expr) {
@@ -493,7 +494,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         let name = self.atoms.intern("default");
-        self.compile_named_class_into(class, tmp, Some(name), span)?;
+        self.compile_named_class_into(class, tmp, ClassFnName::Atom(name), span)?;
         let target = self.global_atom(target);
         let idx = self.chunk_atom_idx(target)?;
         self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
@@ -885,10 +886,7 @@ impl<'a> Compiler<'a> {
             let value_reg = self.alloc_temp(span)?;
             self.compile_expr_to(key_expr, key_reg)?;
             self.emit_ext(ExtOp::ToPropertyKey, key_reg as u16, key_reg as u32, span);
-            self.compile_expr_to(value, value_reg)?;
-            if self.is_anonymous_function_definition(value) {
-                self.apply_computed_member_name(value_reg, key_reg, MethodKind::Method, span)?;
-            }
+            self.compile_computed_named_initializer(value, value_reg, key_reg, span)?;
             let payload = obj as u32 | ((key_reg as u32) << 8) | ((value_reg as u32) << 16);
             self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
             self.free_temps(mark);
@@ -913,7 +911,7 @@ impl<'a> Compiler<'a> {
             };
             let tmp = self.alloc_temp(span)?;
             if let Some(class) = class_kind {
-                self.compile_named_class_into(class, tmp, Some(atom), node_span)?;
+                self.compile_named_class_into(class, tmp, ClassFnName::Atom(atom), node_span)?;
             } else if let Some(func) = func_kind {
                 self.compile_named_closure(func, tmp, 0, Some(atom), span)?;
             } else {

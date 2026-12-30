@@ -108,26 +108,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn emit_closure_default_name(
-        &mut self,
-        expr: ExprId,
-        dst: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let id = super::unwrap_paren(self.arena, expr);
-        match &self.arena.expr(id).kind {
-            ExprKind::Class(class) => {
-                let named = self.arena.classes[class.0 as usize].name;
-                if named.is_some() || !self.is_anonymous_function_definition(expr) {
-                    return Ok(());
-                }
-            }
-            _ => return Ok(()),
-        }
-        let atom = self.atoms.intern("");
-        self.emit_define_function_name(dst, atom, span)
-    }
-
     /// Throws a TypeError unless `reg` holds an object. `what` is one of the `CHECK` constants.
     pub(crate) fn emit_check_object(&mut self, reg: u8, what: u32, span: Span) {
         self.emit_ext(ExtOp::CheckObject, u16::from(reg), what, span);
