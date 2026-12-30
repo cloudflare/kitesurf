@@ -319,6 +319,7 @@ fn push_escape(raw: &str, i: usize, out: &mut String) -> usize {
         out.push('\u{FFFD}');
         return i;
     };
+    // An escaped line break continues a string on the next line and adds nothing to it.
     if is_newline(b) {
         return skip_ws_byte(bytes, i);
     }
