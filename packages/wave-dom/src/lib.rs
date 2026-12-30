@@ -33,8 +33,6 @@ mod node_free;
 pub mod parse;
 mod pools;
 mod presentational_hints;
-#[cfg(test)]
-pub mod range_pool;
 mod recascade;
 #[cfg(test)]
 mod restyle_reads_tests;

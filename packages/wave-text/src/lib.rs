@@ -8,8 +8,6 @@
 
 mod ascii_shape;
 pub mod bidi_segment;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod eviction;
 pub mod first_letter;
 pub mod font_choice;
 pub mod fonts;
