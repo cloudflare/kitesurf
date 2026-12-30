@@ -1409,18 +1409,10 @@ fn scan_chunk_iframe(pending: &mut PendingParse, bytes: &[u8]) {
 }
 
 impl WaveWindEngine {
-    /// Tears down the previous page state and opens a streaming parse for `url_str`.
+    /// Opens a streaming parse for `url_str`; the live page stays until `install_parse`.
     fn begin_parse(&mut self, url_str: &str) -> PendingParse {
-        let mut host = WaveWindHost::new(Rc::clone(&self.state));
-        {
-            let _guard = StateGuard::enter(&self.state);
-            self.reset_page_state(url_str);
-            let _ = self.realm.vm.collect_garbage(&mut host);
-        }
-        let (url, viewport) = {
-            let s = self.state.borrow();
-            (s.url.clone(), s.page.doc.viewport())
-        };
+        let url = parse_page_url(url_str);
+        let viewport = self.state.borrow().page.doc.viewport();
         let url_string = url.to_string();
         let stream = wave_dom::parse::ParseStream::new(url, viewport, true, false);
         PendingParse {
@@ -1430,6 +1422,20 @@ impl WaveWindEngine {
             scan_tail: [0; IFRAME_TAIL_LEN],
             scan_tail_len: 0,
         }
+    }
+
+    /// Replaces the page with a finished stream parse, dropping the previous page first.
+    fn install_parse(&mut self, url_str: &str, doc: wave_dom::Document, has_iframe: bool) {
+        let mut host = WaveWindHost::new(Rc::clone(&self.state));
+        {
+            let _guard = StateGuard::enter(&self.state);
+            self.reset_page_state(url_str);
+            let _ = self.realm.vm.collect_garbage(&mut host);
+        }
+        self.state
+            .borrow_mut()
+            .page
+            .install_parsed_document(doc, has_iframe);
     }
 }
 
@@ -1669,8 +1675,18 @@ pub unsafe extern "C" fn rt_parse_begin(url_ptr: *const u8, url_len: usize) -> i
     })
 }
 
+/// Encodes a paused script as its node id, `0` while running, `-1` when no parse exists.
+fn pause_status(script: Option<NodeId>) -> i32 {
+    match script {
+        Some(node) => node.raw() as i32,
+        None => 0,
+    }
+}
+
 /// # Safety
 /// `ptr` must point to `len` readable bytes for the call.
+///
+/// Returns the paused script node id, `0` when the parse is running, `-1` when no parse exists.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_parse_chunk(ptr: *const u8, len: usize) -> i32 {
     if ptr.is_null() || len == 0 {
@@ -1683,9 +1699,47 @@ pub unsafe extern "C" fn rt_parse_chunk(ptr: *const u8, len: usize) -> i32 {
             return -1;
         };
         scan_chunk_iframe(pending, bytes);
-        pending.stream.feed(bytes);
-        0
+        pause_status(pending.stream.feed_paused(bytes))
     })
+}
+
+/// Continues a paused parse: the next paused script node id, `0` at the end, `-1` without a parse.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_parse_resume() -> i32 {
+    WASM_PARSE_STREAM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(pending) = slot.as_mut() else {
+            return -1;
+        };
+        pause_status(pending.stream.resume())
+    })
+}
+
+/// # Safety
+/// `ptr` must point to `len` readable bytes of valid UTF-8 for the call.
+///
+/// Inserts text at the paused script. Returns `1` when written, `0` when not paused, `-1` without a parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_parse_write(ptr: *const u8, len: usize) -> i32 {
+    let text = unsafe { ffi::text(ptr, len) };
+    WASM_PARSE_STREAM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(pending) = slot.as_mut() else {
+            return -1;
+        };
+        let written = pending.stream.write_document(text);
+        if written {
+            scan_chunk_iframe(pending, text.as_bytes());
+        }
+        i32::from(written)
+    })
+}
+
+/// Drops the active parse without installing it; the live page stays as it was.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_parse_abort() -> i32 {
+    let pending = WASM_PARSE_STREAM.with(|slot| slot.borrow_mut().take());
+    if pending.is_some() { 0 } else { -1 }
 }
 
 #[unsafe(no_mangle)]
@@ -1707,10 +1761,7 @@ pub extern "C" fn rt_parse_finish(run_scripts: u32, paint: u32) -> usize {
         let Some(engine) = borrow.as_mut() else {
             return 0;
         };
-        {
-            let mut s = engine.state.borrow_mut();
-            s.page.install_parsed_document(doc, has_iframe);
-        }
+        engine.install_parse(&url, doc, has_iframe);
         let m = engine.finish_load_page(&url, &[], run_scripts != 0, paint != 0);
         store_page_metrics(&m)
     })
@@ -1830,6 +1881,7 @@ mod tests {
     use super::*;
 
     mod gc_roots;
+    mod parse_stream;
 
     #[test]
     fn tiny_page_runs_script_layout_and_computed_style() {

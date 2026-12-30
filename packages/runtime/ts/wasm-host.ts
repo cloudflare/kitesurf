@@ -647,15 +647,19 @@ export function createWasm(): WasmRuntime {
     }
     return end;
   };
-  const encodeChunkSlice = (
-    scratchPtr: number,
-    piece: string,
-    offset: number,
-  ): number | null => {
+  const resumeParseToEnd = (status: number): boolean => {
+    let code = status;
+    while (code > 0) {
+      if (typeof ex.rt_parse_resume !== "function") return false;
+      code = ex.rt_parse_resume();
+    }
+    return code === 0;
+  };
+  const encodeChunkSlice = (scratchPtr: number, piece: string, offset: number): number | null => {
     const slice = offset === 0 ? piece : piece.slice(offset);
     const view = new Uint8Array(mem.buffer, scratchPtr, STREAM_PARSE_CHUNK);
     const encoded = textEncoder.encodeInto(slice, view);
-      if (encoded.written > 0 && ex.rt_parse_chunk!(scratchPtr, encoded.written) !== 0) {
+    if (encoded.written > 0 && !resumeParseToEnd(ex.rt_parse_chunk!(scratchPtr, encoded.written))) {
       return null;
     }
     return encoded.read;
@@ -687,14 +691,17 @@ export function createWasm(): WasmRuntime {
     runFlag: number,
     paintFlag: number,
   ): number => {
-      if (ex.rt_parse_begin!(urlPtr, urlLen) !== 0) return 0;
+    if (ex.rt_parse_begin!(urlPtr, urlLen) !== 0) return 0;
     const scratchLen = STREAM_PARSE_CHUNK;
-      const scratchPtr = ex.rt_alloc(scratchLen);
+    const scratchPtr = ex.rt_alloc(scratchLen);
     try {
-      if (!streamChunks(html, scratchPtr)) return 0;
-        return ex.rt_parse_finish!(runFlag, paintFlag);
+      if (!streamChunks(html, scratchPtr)) {
+        if (typeof ex.rt_parse_abort === "function") ex.rt_parse_abort();
+        return 0;
+      }
+      return ex.rt_parse_finish!(runFlag, paintFlag);
     } finally {
-        ex.rt_dealloc(scratchPtr, scratchLen);
+      ex.rt_dealloc(scratchPtr, scratchLen);
     }
   };
   return {

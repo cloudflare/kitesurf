@@ -65,6 +65,9 @@ export interface WasmExports {
   ): number;
   rt_parse_begin?(up: number, ul: number): number;
   rt_parse_chunk?(ptr: number, len: number): number;
+  rt_parse_resume?(): number;
+  rt_parse_write?(ptr: number, len: number): number;
+  rt_parse_abort?(): number;
   rt_parse_finish?(runFlag: number, paintFlag: number): number;
   rt_render_ksc0(): number;
   rt_take_last_scene(): number;
