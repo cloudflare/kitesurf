@@ -26,6 +26,7 @@ pub const MAX_TIME_VALUE: f64 = 8.64e15;
 const MONTH_START: [f64; 12] = [
     0.0, 31.0, 59.0, 90.0, 120.0, 151.0, 181.0, 212.0, 243.0, 273.0, 304.0, 334.0,
 ];
+const MONTH_START_I32: [i32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTH_NAMES: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -63,6 +64,20 @@ pub fn days_in_year(y: f64) -> f64 {
     }
     if is_leap_year(y) { 366.0 } else { 365.0 }
 }
+#[inline]
+fn day_from_year_i64(y: i64) -> i64 {
+    365 * (y - 1970) + (y - 1969).div_euclid(4) - (y - 1901).div_euclid(100)
+        + (y - 1601).div_euclid(400)
+}
+
+#[inline]
+pub(crate) fn make_day_i64(year: i64, month: i64, date: i64) -> i64 {
+    let ym = year + month.div_euclid(12);
+    let mn = month.rem_euclid(12) as usize;
+    let leap = i64::from(mn >= 2 && (ym & 3) == 0 && (ym % 100 != 0 || ym % 400 == 0));
+    day_from_year_i64(ym) + i64::from(MONTH_START_I32[mn]) + leap + date - 1
+}
+
 /// ECMAScript `DayFromYear(y)`.
 pub fn day_from_year(y: f64) -> f64 {
     if !y.is_finite() {
@@ -162,6 +177,9 @@ pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     let y = math::trunc(year);
     let m = math::trunc(month);
     let dt = math::trunc(date);
+    if y.abs() <= 1.0e9 && m.abs() <= 1.0e9 && dt.abs() <= 1.0e9 {
+        return make_day_i64(y as i64, m as i64, dt as i64) as f64;
+    }
     let ym = y + math::floor(m / 12.0);
     let index = modulo(m, 12.0);
     let mn = if index >= 12.0 { 0.0 } else { index };

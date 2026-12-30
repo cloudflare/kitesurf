@@ -289,6 +289,89 @@ fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc
     Ok(unbase_time(host, dm::make_date(day, time), !utc))
 }
 
+#[inline(never)]
+pub(crate) fn construct_date_fields_fast(
+    vm: &mut Vm,
+    host: &dyn HostHooks<Vm>,
+    date_proto: ObjectId,
+    slot: usize,
+    argc: u8,
+) -> bool {
+    let n = usize::from(argc.min(7));
+    if n < 2 {
+        return false;
+    }
+    let clipped = {
+        let Some(args) = vm.regs.get(slot + 1..slot + 1 + n) else {
+            return false;
+        };
+        if args.iter().all(|v| v.is_i32()) {
+            let y0 = i64::from(args[0].as_i32_unchecked());
+            let year = if (0..=99).contains(&y0) {
+                1900 + y0
+            } else {
+                y0
+            };
+            let month = i64::from(args[1].as_i32_unchecked());
+            let date = args
+                .get(2)
+                .map_or(1i64, |v| i64::from(v.as_i32_unchecked()));
+            let hours = args
+                .get(3)
+                .map_or(0i64, |v| i64::from(v.as_i32_unchecked()));
+            let minutes = args
+                .get(4)
+                .map_or(0i64, |v| i64::from(v.as_i32_unchecked()));
+            let seconds = args
+                .get(5)
+                .map_or(0i64, |v| i64::from(v.as_i32_unchecked()));
+            let millis = args
+                .get(6)
+                .map_or(0i64, |v| i64::from(v.as_i32_unchecked()));
+            let day = dm::make_day_i64(year, month, date);
+            let local_ms = i128::from(day) * 86_400_000
+                + i128::from(hours) * 3_600_000
+                + i128::from(minutes) * 60_000
+                + i128::from(seconds) * 1_000
+                + i128::from(millis);
+            const MAX_LOCAL_MS: i128 = 8_640_000_000_000_000 + i32::MAX as i128;
+            if local_ms.abs() <= MAX_LOCAL_MS {
+                dm::time_clip(unbase_time(host, local_ms as f64, true))
+            } else {
+                f64::NAN
+            }
+        } else if args.iter().all(|v| v.is_number() || v.is_undefined()) {
+            if args
+                .iter()
+                .any(|v| v.is_undefined() || !v.as_number_unchecked().is_finite())
+            {
+                f64::NAN
+            } else {
+                let year = adjust_year(args[0].as_number_unchecked());
+                let month = args[1].as_number_unchecked();
+                let date = args.get(2).map_or(1.0, |v| v.as_number_unchecked());
+                let hours = args.get(3).map_or(0.0, |v| v.as_number_unchecked());
+                let minutes = args.get(4).map_or(0.0, |v| v.as_number_unchecked());
+                let seconds = args.get(5).map_or(0.0, |v| v.as_number_unchecked());
+                let millis = args.get(6).map_or(0.0, |v| v.as_number_unchecked());
+                dm::time_clip(unbase_time(
+                    host,
+                    dm::make_date(
+                        dm::make_day(year, month, date),
+                        dm::make_time(hours, minutes, seconds, millis),
+                    ),
+                    true,
+                ))
+            }
+        } else {
+            return false;
+        }
+    };
+    let id = alloc_date_object(vm, date_proto, clipped.to_bits());
+    vm.regs[slot] = Value::from_object(id);
+    true
+}
+
 fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         return parse_string_id(vm, host, id);
@@ -996,6 +1079,233 @@ mod tests {
             new Date(new Date(undefined)), new Date('')].map((d) => d.getTime()).join()";
         let times = realm.eval_value(source, &mut host).expect("times");
         let times = realm.vm.heap.strings.to_rust_string_lossy(times.as_string().expect("text"));
-        assert_eq!(times, "5,NaN,NaN,0,NaN,NaN,NaN");
+         assert_eq!(times, "5,NaN,NaN,0,NaN,NaN,NaN");
+    }
+
+    #[test]
+    fn date_fields_fast_path_edge_cases_and_timezones() {
+        assert_eq!(
+            eval(
+                r#"(() => {
+                    const y = (year, month, date) => {
+                        const d = new Date(year, month, date);
+                        return d.getUTCFullYear() + '/' + d.getUTCMonth() + '/' + d.getUTCDate();
+                    };
+                    return [
+                        y(2000, 1, 29), y(1900, 1, 29), y(2024, 1, 29),
+                        y(-4, 1, 29), y(-100, 1, 29), y(-400, 1, 29),
+                        y(0, 0, 1), y(99, 0, 1), y(-0.5, 0, 1), y(-1, 0, 1), y(100, 0, 1),
+                    ].join('|');
+                })()"#
+            ),
+            "2000/1/29|1900/2/1|2024/1/29|-4/1/29|-100/2/1|-400/1/29|\
+             1900/0/1|1999/0/1|1900/0/1|-1/0/1|100/0/1"
+        );
+        assert_eq!(
+            eval(
+                r#"(() => {
+                    const ok = (d, args) => d.getTime() === Date.UTC(...args);
+                    const log = [];
+                    const d8 = new Date(2024, 0, 1, 0, 0, 0, 0, {
+                        valueOf() { log.push('extra'); return 99; }
+                    });
+                    return [
+                        ok(new Date(2024, 0), [2024, 0]),
+                        ok(new Date(2024, 1, 29), [2024, 1, 29]),
+                        ok(new Date(2023, 1, 29), [2023, 2, 1]),
+                        ok(new Date(2024, 5, 15, 10, 20, 30, 40), [2024, 5, 15, 10, 20, 30, 40]),
+                        d8.getTime() === Date.UTC(2024, 0, 1), log.length,
+                        ok(new Date(1970, -1, 1), [1969, 11, 1]),
+                        ok(new Date(2024, 13, 0), [2025, 1, 0]),
+                        ok(new Date(2024, 0, 0), [2023, 11, 31]),
+                    ].join('|');
+                })()"#
+            ),
+            "true|true|true|true|true|0|true|true|true"
+        );
+        assert_eq!(
+            eval(
+                r#"(() => {
+                    const out = [
+                        new Date(275760, 8, 13, 0, 0, 0, 0).getTime(),
+                        new Date(275760, 8, 13, 0, 0, 0, 1).getTime(),
+                        new Date(-271821, 3, 20, 0, 0, 0, 0).getTime(),
+                        new Date(-271821, 3, 20, 0, 0, 0, -1).getTime(),
+                        new Date(100000000, 0, 1).getTime(),
+                        new Date(1e12, 0, 1).getTime(),
+                        new Date(2024, 0, undefined).getTime(),
+                        new Date(NaN, 0, 1).getTime(),
+                        new Date(2024, Infinity, 1).getTime(),
+                        new Date(2024, 0, -Infinity).getTime(),
+                    ].map(String);
+                    return out.join('|');
+                })()"#
+            ),
+            "8640000000000000|NaN|-8640000000000000|NaN|NaN|NaN|NaN|NaN|NaN|NaN"
+        );
+        assert_eq!(
+            eval(
+                r#"(() => {
+                    const log = [];
+                    const o = (tag, val) => ({ valueOf() { log.push(tag); return val; } });
+                    const d = new Date(
+                        o('y', 2024), o('m', 0), o('d', 1), o('h', 2),
+                        o('mi', 3), o('s', 4), o('ms', 5),
+                    );
+                    const err = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };
+                    class SubDate extends Date {}
+                    const sub = new SubDate(2024, 5, 15);
+                    return [
+                        d.getTime() === Date.UTC(2024, 0, 1, 2, 3, 4, 5),
+                        log.join(','),
+                        err(() => new Date(Symbol(), 0)),
+                        err(() => new Date(1n, 0)),
+                        sub instanceof SubDate,
+                        Object.getPrototypeOf(sub) === SubDate.prototype,
+                        sub.getTime() === Date.UTC(2024, 5, 15),
+                    ].join('|');
+                })()"#
+            ),
+            "true|y,m,d,h,mi,s,ms|TypeError|TypeError|true|true|true"
+        );
+        for (offset, expected) in [(3_600_000, -3_600_000), (-19_800_000, 19_800_000)] {
+            let mut realm = Realm::new().expect("realm");
+            let mut host = ClockHost { now: 0.0, offset };
+            let value = realm
+                .eval_value(
+                    "new Date(2024, 0, 1, 12, 0, 0).getTime() - Date.UTC(2024, 0, 1, 12, 0, 0)",
+                    &mut host,
+                )
+                .expect("offset date");
+            assert_eq!(value.as_f64(), Some(f64::from(expected)), "{offset}");
+        }
+        struct DstHost {
+            transition: f64,
+        }
+        impl HostHooks<Vm> for DstHost {
+            fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
+                if utc_ms >= self.transition {
+                    7_200_000
+                } else {
+                    3_600_000
+                }
+            }
+        }
+        let mut realm = Realm::new().expect("realm");
+        let mut host = DstHost {
+            transition: 3_600_000.0,
+        };
+        let first = realm
+            .eval_value("new Date(1970, 0, 1, 1, 0, 0).getTime()", &mut host)
+            .expect("dst first");
+        assert_eq!(first.as_f64(), Some(0.0));
+        let second = realm
+            .eval_value("new Date(1970, 0, 1, 2, 0, 0).getTime()", &mut host)
+            .expect("dst second");
+        assert_eq!(second.as_f64(), Some(3_600_000.0));
+
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"
+                    var gcDates = [];
+                    var gcCustomDates = [];
+                    for (var gi = 0; gi < 8; gi++) {
+                        gcDates.push(new Date(2024, gi % 12, 1 + gi, gi, 0, 0, 0));
+                        var c = new Date(2024, gi % 12, 1 + gi, 0, 0, 0, 0);
+                        c.tag = 'k' + gi;
+                        c.extra = { n: gi };
+                        gcCustomDates.push(c);
+                    }
+                    0
+                "#,
+            )
+            .expect("date gc setup");
+        for round in 0..3 {
+            engine
+                .eval_script(
+                    r#"
+                        (() => {
+                            for (let i = 0; i < 12; i++) {
+                                const d = new Date(2024, i % 12, 1);
+                                d.tag = 'd' + i;
+                                d.extra = { n: i };
+                            }
+                            return 0;
+                        })()
+                    "#,
+                )
+                .expect("date churn");
+            engine
+                .realm_mut()
+                .vm
+                .collect_young(&mut crate::DefaultHost);
+            engine.realm_mut().vm.heap.complete_sweep();
+            assert!(
+                engine.realm().vm.heap.miscounted().is_empty(),
+                "young round {round}"
+            );
+            engine
+                .realm_mut()
+                .vm
+                .collect_garbage(&mut crate::DefaultHost);
+            engine.realm_mut().vm.heap.complete_sweep();
+            assert!(
+                engine.realm().vm.heap.miscounted().is_empty(),
+                "full round {round}"
+            );
+        }
+        assert_eq!(
+            engine
+                .eval_script(
+                    r#"(() => {
+                        for (let i = 0; i < 8; i++) {
+                            const d = gcDates[i];
+                            if (d.getTime() !== Date.UTC(2024, i % 12, 1 + i, i, 0, 0, 0)) {
+                                return 'bad date ' + i;
+                            }
+                            const c = gcCustomDates[i];
+                            if (c.getTime() !== Date.UTC(2024, i % 12, 1 + i, 0, 0, 0, 0)
+                                || c.tag !== 'k' + i || c.extra.n !== i) {
+                                return 'bad custom ' + i;
+                            }
+                        }
+                        return 'ok';
+                    })()"#
+                )
+                .expect("date gc check"),
+            "ok"
+        );
+        engine
+            .eval_script(
+                r#"
+                    function runDates(n) {
+                        let sum = 0;
+                        for (let i = 0; i < n; i++) {
+                            const d = new Date(2024, i % 12, 15);
+                            sum += d.getTime();
+                        }
+                        return sum;
+                    }
+                    runDates(4);
+                "#,
+            )
+            .expect("date loop setup");
+        if !cfg!(feature = "gc_zeal") {
+            let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+            assert_eq!(
+                engine.eval_script("runDates(20) > 0").expect("date loop"),
+                "true"
+            );
+            assert_eq!(
+                crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+                0
+            );
+        } else {
+            assert_eq!(
+                engine.eval_script("runDates(20) > 0").expect("date loop"),
+                "true"
+            );
+        }
     }
 }

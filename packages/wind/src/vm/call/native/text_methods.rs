@@ -29,7 +29,6 @@ pub(super) fn run(
         Shortcut::STRING_SUBSTRING => substring(vm, argc, this, first, second),
         Shortcut::STRING_SUBSTR => substr(vm, argc, this, first, second),
         Shortcut::STRING_REPEAT => repeat(vm, argc, this, first),
-        Shortcut::STRING_PAD_START => pad_start(vm, argc, this, first, second),
         Shortcut::STRING_REPLACE_ALL => replace_all(vm, this, first, second),
         Shortcut::STRING_CONCAT => concat(vm, argc, this, first, second),
         Shortcut::FROM_CODE_POINT => from_code_point(vm, argc, first),
@@ -171,6 +170,32 @@ fn repeat(vm: &mut Vm, argc: u8, this: Value, first: Value) -> Value {
     Value::from_string(vm.heap.strings.adopt_latin1_chunk(out, is_ascii))
 }
 
+#[inline(never)]
+pub(super) fn pad_start_window(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    let base = window + 1;
+    let (this, first, second) = match argc {
+        0 => {
+            let Some(&this) = vm.regs.get(base) else {
+                return Value::EMPTY;
+            };
+            (this, Value::UNDEFINED, Value::UNDEFINED)
+        }
+        1 => {
+            let Some(&[this, first]) = vm.regs.get(base..base + 2) else {
+                return Value::EMPTY;
+            };
+            (this, first, Value::UNDEFINED)
+        }
+        _ => {
+            let Some(&[this, first, second]) = vm.regs.get(base..base + 3) else {
+                return Value::EMPTY;
+            };
+            (this, first, second)
+        }
+    };
+    pad_start(vm, argc, this, first, second)
+}
+
 fn pad_start(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) -> Value {
     let Some(id) = this.as_string() else {
         return Value::EMPTY;
@@ -200,6 +225,16 @@ fn pad_start(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) ->
     }
     if target > vm.heap.strings.max_string_units() as usize {
         return Value::EMPTY;
+    }
+    if len == 1 && target == 2 && !id.is_gc_managed() && !fill_id.is_gc_managed() {
+        if vm.fuel != u64::MAX && vm.charge_work(2).is_err() {
+            return Value::EMPTY;
+        }
+        return Value::from_string(
+            vm.heap
+                .strings
+                .intern_pair_bytes((fill_id.0 - 1) as u8, (id.0 - 1) as u8),
+        );
     }
     if vm.fuel != u64::MAX
         && (flat_latin1(&vm.heap.strings, id).is_none()

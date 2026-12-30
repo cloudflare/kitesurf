@@ -499,7 +499,8 @@ impl Heap {
             || header.kind == ObjectKind::NativeFn
             || (header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED)
             || (header.kind == ObjectKind::Closure && header.payload as u32 == 0)
-            || (header.kind == ObjectKind::TypedArray && header.flags & FLAG_INLINE_TYPED != 0);
+            || (header.kind == ObjectKind::TypedArray && header.flags & FLAG_INLINE_TYPED != 0)
+            || header.kind == ObjectKind::Date;
         inline_kind
             && header.elements.is_none()
             && header.aux == 0

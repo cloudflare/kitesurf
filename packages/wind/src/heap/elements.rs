@@ -694,6 +694,9 @@ impl ElementsArena {
         if let ElementsKind::PackedF64(data) = slot {
             return data.get(pos).map(|&v| Value::from_f64(v));
         }
+        if let ElementsKind::InlineI32 { len, data } = slot {
+            return (pos < usize::from(*len)).then(|| Value::from_i32(data[pos]));
+        }
         None
     }
 

@@ -944,3 +944,283 @@ fn hot_parse_int_fast_path_and_fallbacks_match_v8() {
         "NaN|42|42|42|42|42|-2147483648|0|NaN|7|NaN|16|0|-42|1000000000|42|5|99|123"
     );
 }
+
+#[test]
+fn date_format_inline_rounds_and_pad_start_fast_paths() {
+    assert_eq!(
+        eval(
+            r#"(() => {
+                const fmt = (d) => [d.getDate(), d.getMonth() + 1]
+                    .map((n) => String(n).padStart(2, "0")).join("/");
+                return [fmt(new Date(2024, 0, 5)), fmt(new Date(2024, 11, 25))].join("|");
+            })()"#
+        ),
+        "05/01|25/12"
+    );
+    assert_eq!(
+        eval(
+            r#"(() => {
+                const out = [];
+                for (const a of [[1], [1, 2], [1, 2, 3]]) {
+                    out.push(a.map((x) => x * 2).join(','));
+                    out.push(a.filter((x) => x % 2 === 1).join(','));
+                    let sum = 0;
+                    a.forEach((x) => { sum += x; });
+                    out.push(String(sum));
+                    out.push(String(a.reduce((acc, x) => acc + x, 0)));
+                }
+                const m = [1, 2, 3];
+                const mapRes = m.map((x, i) => { if (i === 0) m.length = 1; return x; });
+                const f = [1, 2, 3];
+                const filterRes = f.filter((x, i) => { if (i === 0) f.length = 1; return true; });
+                const each = [1, 2, 3];
+                const seen = [];
+                each.forEach((x, i) => { seen.push(x); if (i === 0) each.length = 1; });
+                const r = [1, 2, 3];
+                const reduceRes = r.reduce((acc, x, i) => {
+                    if (i === 0) r.length = 1;
+                    return acc + x;
+                }, 0);
+                out.push(mapRes.join(','));
+                out.push(filterRes.join(','));
+                out.push(seen.join(','));
+                out.push(String(reduceRes));
+                return out.join('|');
+            })()"#
+        ),
+        "2|1|1|1|2,4|1|3|3|2,4,6|1,3|6|6|1,,|1|1|1"
+    );
+    assert_eq!(
+        eval(
+            r#"(() => {
+                const origPad = String.prototype.padStart;
+                const origJoin = Array.prototype.join;
+                const origString = String;
+                const log = [];
+                let result = '';
+                try {
+                    const base = [
+                        "5".padStart(2, "0"),
+                        "a".padStart(2),
+                        "15".padStart(2, "0"),
+                        "5".padStart(5, "ab"),
+                        "5".padStart(4, ""),
+                        "x".padStart(3, "\u00e9") === "\u00e9\u00e9x",
+                        "x".padStart(3, "\u20ac") === "\u20ac\u20acx",
+                    ].join('|');
+                    String.prototype.padStart = function() { log.push('pad'); return 'P'; };
+                    Array.prototype.join = function() { log.push('join'); return 'J'; };
+                    String = function(x) { log.push('string'); return 'S' + x; };
+                    const p = "5".padStart(2, "0");
+                    const j = [1, 2].join("/");
+                    const s = String(5);
+                    result = base + '#' + p + '|' + j + '|' + s + '|'
+                        + log[0] + ':' + log[1] + ':' + log[2];
+                } finally {
+                    String.prototype.padStart = origPad;
+                    Array.prototype.join = origJoin;
+                    String = origString;
+                }
+                return result;
+            })()"#
+        ),
+        "05| a|15|abab5|5|true|true#P|J|S5|pad:join:string"
+    );
+
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+                var when = new Date(2024, 11, 25);
+                function fmt(d) {
+                    return [d.getDate(), d.getMonth() + 1]
+                        .map((n) => String(n).padStart(2, "0")).join("/");
+                }
+                fmt(when);
+            "#,
+        )
+        .expect("setup");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("fmt(when)").expect("fmt"), "25/12");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    } else {
+        assert_eq!(engine.eval_script("fmt(when)").expect("fmt"), "25/12");
+    }
+}
+
+#[test]
+fn array_fill_direct_shortcut_semantics_and_zero_calls() {
+    assert_eq!(
+        eval(
+            r#"(() => {
+                const out = [];
+                const full = new Array(16).fill(0);
+                out.push(full.length, full.every((v) => v === 0));
+                out.push([1, 2, 3, 4, 5].fill(9, 1, 3).join(','));
+                out.push([1, 2, 3, 4, 5].fill(7, -2).join(','));
+                out.push([1, 2, 3, 4, 5].fill(7, 1, -1).join(','));
+                out.push([1, 2, 3].fill(9, 2, 1).join(','));
+                out.push([1, 2, 3].fill(4, undefined, undefined).join(','));
+                const undef = [1, 2, 3].fill();
+                out.push(undef.every((v) => v === undefined));
+                const inl = [1, 2, 3]; inl.fill(5); out.push(inl.join(','));
+                const inlf = [1, 2]; inlf.fill(1.5); out.push(inlf.join(','));
+                const inlv = ["x"]; inlv.fill("y"); out.push(inlv.join(','));
+                const pi = [1, 2, 3, 4]; pi.fill(7); out.push(pi.join(','));
+                const pf = [1.5, 2.5, 3.5]; pf.fill(4.5); out.push(pf.join(','));
+                const pv = ["a", "b", "c"]; pv.fill("z"); out.push(pv.join(','));
+                out.push([].fill(1).length);
+                const big = new Array(128).fill(7);
+                out.push(big.length, big[0], big[127], big.every((v) => v === 7));
+                return out.join('|');
+            })()"#
+        ),
+        "16|true|1,9,9,4,5|1,2,3,7,7|1,7,7,7,5|1,2,3|4,4,4|true|5,5,5|1.5,1.5|\
+         y|7,7,7,7|4.5,4.5,4.5|z,z,z|0|128|7|7|true"
+    );
+    assert_eq!(
+        eval(
+            r#"(() => {
+                const err = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };
+                const sealed = err(() => Object.seal(new Array(4)).fill(0));
+                const frozen = err(() => Object.freeze(new Array(4)).fill(0));
+                const prevented = err(() => Object.preventExtensions(new Array(4)).fill(0));
+                function mk() { return [1, 2, 3]; }
+                const a = mk(), b = mk(), c = mk();
+                a.fill(9);
+                const shared = [a.join(','), b.join(','), c.join(','), mk().join(',')].join('|');
+                const desc = Object.getOwnPropertyDescriptor(Array.prototype, '1');
+                const plog = [];
+                let protoResult = '';
+                Object.defineProperty(Array.prototype, '1', {
+                    configurable: true,
+                    set(v) { plog.push('set:' + v); },
+                });
+                try {
+                    const pa = new Array(3);
+                    pa.fill(7);
+                    protoResult = [String(pa[0]), String(pa[1]), String(pa[2]), plog.join(',')]
+                        .join('|');
+                } finally {
+                    if (desc) Object.defineProperty(Array.prototype, '1', desc);
+                    else delete Array.prototype[1];
+                }
+                const vlog = [];
+                const va = [1, 2, 3, 4];
+                va.fill(9, { valueOf() { vlog.push('s'); return 1; } },
+                    { valueOf() { vlog.push('e'); return 3; } });
+                const valOf = va.join(',') + '|' + vlog.join(':');
+                const s = [];
+                s[100000] = 1;
+                s.fill(5, 99999, 100001);
+                const sparse = [s.length, s[99999], s[100000], String(s[100001])].join('|');
+                const like = { length: 3 };
+                Array.prototype.fill.call(like, 7);
+                const arrayLike = [like.length, like[0], like[1], like[2]].join('|');
+                const origFill = Array.prototype.fill;
+                let patched = '';
+                try {
+                    Array.prototype.fill = function() { return 'patched'; };
+                    patched = [1, 2, 3].fill(9);
+                } finally {
+                    Array.prototype.fill = origFill;
+                }
+                return [sealed, frozen, prevented, shared, protoResult, valOf, sparse,
+                    arrayLike, patched].join('#');
+            })()"#
+        ),
+        "TypeError#TypeError#TypeError#9,9,9|1,2,3|1,2,3|1,2,3#7|undefined|7|set:7\
+         #1,9,9,4|s:e#100001|5|5|undefined#3|7|7|7#patched"
+    );
+
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+                var fillArrays = [];
+                for (var i = 0; i < 8; i++) {
+                    var a = new Array(16);
+                    var obj = { id: i };
+                    var str = 's' + i + '_xxxxxxxx';
+                    a.fill(obj, 0, 8);
+                    a.fill(str, 8, 16);
+                    fillArrays.push(a);
+                }
+                0
+            "#,
+        )
+        .expect("fill gc setup");
+    for round in 0..3 {
+        engine
+            .eval_script(
+                r#"
+                    (() => {
+                        for (let i = 0; i < 12; i++) {
+                            const d = new Array(4);
+                            d.fill({ n: i });
+                        }
+                        return 0;
+                    })()
+                "#,
+            )
+            .expect("fill churn");
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        engine.realm_mut().vm.heap.complete_sweep();
+        assert!(
+            engine.realm().vm.heap.miscounted().is_empty(),
+            "fill young round {round}"
+        );
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine.realm_mut().vm.heap.complete_sweep();
+        assert!(
+            engine.realm().vm.heap.miscounted().is_empty(),
+            "fill full round {round}"
+        );
+    }
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"(() => {
+                    for (let i = 0; i < 8; i++) {
+                        const a = fillArrays[i];
+                        const str = 's' + i + '_xxxxxxxx';
+                        if (a[0].id !== i || a[7].id !== i
+                            || a[8] !== str || a[15] !== str) {
+                            return 'bad ' + i;
+                        }
+                    }
+                    return 'ok';
+                })()"#
+            )
+            .expect("fill gc check"),
+        "ok"
+    );
+    engine
+        .eval_script(
+            r#"
+                var fillArr = new Array(16);
+                function fillLoop(n) {
+                    let sum = 0;
+                    for (let i = 0; i < n; i++) {
+                        const a = new Array(16).fill(0);
+                        fillArr.fill(3, 2, 10);
+                        sum += a.length + a[0] + a[15] + fillArr[2] + fillArr[9];
+                    }
+                    return sum;
+                }
+                fillLoop(2);
+            "#,
+        )
+        .expect("fill loop setup");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("fillLoop(8)").expect("fill loop"), "176");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    } else {
+        assert_eq!(engine.eval_script("fillLoop(4)").expect("fill loop"), "88");
+    }
+}

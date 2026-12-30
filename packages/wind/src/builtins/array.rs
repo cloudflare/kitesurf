@@ -46,7 +46,10 @@ use crate::builtins::symbol::{
     SYMBOL_UNSCOPABLES,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind, SlabClass, SparseElements};
+use crate::heap::{
+    ElementsKind, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
+    ObjectKind, SlabClass, SparseElements,
+};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
@@ -878,6 +881,97 @@ fn fill_dense_large(vm: &mut Vm, elements: ElementsId, start: u32, end: u32, val
             array_ops::fill_dense_pack(kind, start, end, value)
         })
         .unwrap_or(false)
+}
+
+#[inline(never)]
+pub(crate) fn fill_fast(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    let Some(&this) = vm.regs.get(window + 1) else {
+        return Value::EMPTY;
+    };
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.flags
+            & (FLAG_EXTENSIBLE | FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS | FLAG_IS_PROTO)
+            != FLAG_EXTENSIBLE
+        || !crate::vm::inherits_no_index(vm, header.proto)
+    {
+        return Value::EMPTY;
+    }
+    let value = if argc >= 1 {
+        vm.regs.get(window + 2).copied().unwrap_or(Value::UNDEFINED)
+    } else {
+        Value::UNDEFINED
+    };
+    let Some(elements) = vm.heap.elements_of(id) else {
+        return this;
+    };
+    let len = {
+        let Some(kind) = vm.heap.elements.get(elements) else {
+            return Value::EMPTY;
+        };
+        if matches!(kind, ElementsKind::Sparse(_)) {
+            return Value::EMPTY;
+        }
+        kind.len()
+    };
+    let normalize = |v: Value, default: u32| -> Option<u32> {
+        if v.is_undefined() {
+            return Some(default);
+        }
+        let n = v.as_i32()?;
+        if n >= 0 {
+            Some((n as u32).min(len))
+        } else {
+            let shifted = i64::from(len) + i64::from(n);
+            Some(if shifted <= 0 { 0 } else { shifted as u32 })
+        }
+    };
+    let start = if argc >= 2 {
+        let Some(v) = vm.regs.get(window + 3).copied() else {
+            return Value::EMPTY;
+        };
+        let Some(s) = normalize(v, 0) else {
+            return Value::EMPTY;
+        };
+        s
+    } else {
+        0
+    };
+    let end = if argc >= 3 {
+        let Some(v) = vm.regs.get(window + 4).copied() else {
+            return Value::EMPTY;
+        };
+        let Some(e) = normalize(v, len) else {
+            return Value::EMPTY;
+        };
+        e
+    } else {
+        len
+    };
+    if start >= end {
+        return this;
+    }
+    if vm.fuel != u64::MAX && !vm.try_charge_work(end - start) {
+        return Value::EMPTY;
+    }
+    if end - start >= array_ops::PACK_FILL_MIN_LEN as u32 {
+        if fill_dense_large(vm, elements, start, end, value) {
+            return this;
+        }
+        return Value::EMPTY;
+    }
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
+        return Value::EMPTY;
+    };
+    if array_ops::fill_dense(&mut kind, start, end, value) {
+        this
+    } else {
+        Value::EMPTY
+    }
 }
 
 fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {

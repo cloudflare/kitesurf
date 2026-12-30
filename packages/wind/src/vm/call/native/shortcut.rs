@@ -48,7 +48,6 @@ impl Shortcut {
     pub(in crate::vm::call) const MATH_SIGN: Self = Self(22);
     pub(in crate::vm::call) const INDEX_OF: Self = Self(23);
     pub(in crate::vm::call) const INCLUDES: Self = Self(24);
-    pub(in crate::vm::call) const JOIN: Self = Self(25);
     pub(in crate::vm::call) const FN_CALL: Self = Self(26);
     pub(in crate::vm::call) const FN_CALL_NATIVE: Self = Self(27);
     pub(in crate::vm::call) const WEAK_MAP_SET: Self = Self(29);
@@ -60,7 +59,6 @@ impl Shortcut {
     pub(in crate::vm::call) const REFLECT_HAS: Self = Self(33);
     pub(in crate::vm::call) const REFLECT_SET: Self = Self(34);
     pub(in crate::vm::call) const TO_FIXED: Self = Self(35);
-    pub(in crate::vm::call) const STRING_CALL: Self = Self(48);
     pub(in crate::vm::call) const TO_LOWER_CASE: Self = Self(49);
     pub(in crate::vm::call) const TO_UPPER_CASE: Self = Self(50);
     pub(in crate::vm::call) const REPLACE: Self = Self(51);
@@ -103,7 +101,6 @@ impl Shortcut {
     pub(in crate::vm::call) const STRING_SUBSTRING: Self = Self(113);
     pub(in crate::vm::call) const STRING_SUBSTR: Self = Self(114);
     pub(in crate::vm::call) const STRING_REPEAT: Self = Self(115);
-    pub(in crate::vm::call) const STRING_PAD_START: Self = Self(116);
     pub(in crate::vm::call) const STRING_REPLACE_ALL: Self = Self(117);
     pub(in crate::vm::call) const STRING_CONCAT: Self = Self(118);
     pub(in crate::vm::call) const FROM_CODE_POINT: Self = Self(119);
@@ -185,6 +182,10 @@ impl Shortcut {
     pub(in crate::vm::call) const DV_SET_32: Self = Self(0xDF);
     pub(in crate::vm::call) const DV_SET_F32: Self = Self(0xE0);
     pub(in crate::vm::call) const DV_SET_F64: Self = Self(0xE1);
+    pub(in crate::vm::call) const STRING_CALL: Self = Self(0xE2);
+    pub(in crate::vm::call) const STRING_PAD_START: Self = Self(0xE3);
+    pub(in crate::vm::call) const JOIN: Self = Self(0xE4);
+    pub(in crate::vm::call) const ARRAY_FILL: Self = Self(0xE5);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
