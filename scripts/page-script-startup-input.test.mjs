@@ -77,6 +77,7 @@ const engine = execute(
     "./host-clock.ts": dependency({ makeWallClock: () => () => 0 }),
     "./walk-module-graph.ts": dependency({ FALLBACK_MODULE_RESOLVER_SOURCE: "resolver" }),
     "../cdp/font-profile.ts": dependency({ DEFAULT_FONT_PROFILE: "noto" }),
+    "./gate-service.ts": dependency(),
     "./page-isolate-host.ts": dependency({
       dropStashedPageModules: () => {},
       stashPageModules: () => "test-modules-id",

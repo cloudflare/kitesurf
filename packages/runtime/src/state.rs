@@ -867,6 +867,7 @@ pub struct WaveWindState {
     pub history_stack: Vec<(String, Value)>,
     pub history_index: usize,
     pub history_before: usize,
+    pub history_after: usize,
     pub history_length_override: Option<usize>,
     /// History entries from `__ks.setInitScripts`, applied on the next load.
     pub pending_history_seed: Option<HistorySeed>,
@@ -1083,6 +1084,8 @@ impl WaveWindState {
             history_stack: vec![("about:blank".to_owned(), Value::NULL)],
             history_index: 0,
             history_before: 0,
+            history_after: 0,
+            pending_history_traversals: Vec::new(),
             history_length_override: None,
             pending_history_seed: None,
             same_doc_navigations: Vec::new(),

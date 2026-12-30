@@ -4,7 +4,6 @@
 
 //! Input tests for UTF-16 selection offsets over UTF-8 storage.
 use crate::WaveWindEngine;
-use crate::traits::WaveDocument;
 use super::super::dispatch_cdp;
 
 fn page(value: &str) -> WaveWindEngine {

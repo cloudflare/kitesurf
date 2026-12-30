@@ -34,7 +34,7 @@ use super::runtime::{
     cdp_runtime_call_function_on, cdp_runtime_evaluate, cdp_runtime_get_properties,
     cdp_runtime_release_object,
 };
-use super::{mutations, paint, pdf};
+use super::{diagnostics, mutations, paint, pdf};
 
 /// Dispatches one CDP method call and returns a JSON envelope (`result` or `error`).
 pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_json: &str) -> String {

@@ -26,7 +26,7 @@ describe("KITESURF_RUNTIME switch", () => {
 
   it("throws when the runtime bundle or wasm is missing", () => {
     const modules: WorkerLoaderWorkerCode["modules"] = {};
-    const wasm = new WebAssembly.Module(EMPTY_WASM);
+    const wasm: WebAssembly.Module = Reflect.construct(WebAssembly.Module, [EMPTY_WASM]);
     expect(() => addRuntimeStaticPageModules(modules, null, wasm)).toThrow(/runtime bundle/);
     expect(() => addRuntimeStaticPageModules(modules, "page", null)).toThrow(/runtime wasm/);
     expect(modules["page.js"]).toBeUndefined();
@@ -34,7 +34,7 @@ describe("KITESURF_RUNTIME switch", () => {
 
   it("loads the runtime bundle and wasm instead of the V8 page script", () => {
     const modules: WorkerLoaderWorkerCode["modules"] = {};
-    const wasm = new WebAssembly.Module(EMPTY_WASM);
+    const wasm: WebAssembly.Module = Reflect.construct(WebAssembly.Module, [EMPTY_WASM]);
     addRuntimeStaticPageModules(modules, "runtime page", wasm);
     expect(modules["page.js"]).toBe("runtime page");
     expect(modules["runtime.wasm"]).toEqual({ wasm });
