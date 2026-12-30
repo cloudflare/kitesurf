@@ -626,33 +626,38 @@ pub(crate) fn node_language(
     node_id: Option<NodeId>,
 ) -> Option<&str> {
     let mut cache = LanguageCache::default();
+    cache.scattered = Some(true);
     find_language(doc, node_id, &markup5ever::LocalName::from("lang"), &mut cache)
 }
+/// A trimmed `lang` value: the interned text and the byte range kept for it.
+type LangAnswer = (InternedStr, usize, usize);
 /// Answers of the `lang` walk, by the element the walk starts from. The scratch owns one for
 /// a whole layout pass; the document is immutable during it, and the next pass starts a new one.
+#[derive(Default)]
 struct LanguageCache {
-    slots: [Option<(NodeId, Option<InternedStr>)>; 64],
-    last: Option<(NodeId, Option<InternedStr>)>,
-}
-impl Default for LanguageCache {
-    fn default() -> Self {
-        Self { slots: [None; 64], last: None }
-    }
+    /// `None` until the pass checks whether any element but the root has a language;
+    /// `Some(false)` means only the root element can carry one.
+    scattered: Option<bool>,
+    root: Option<NodeId>,
+    root_answer: Option<LangAnswer>,
+    answers: FxHashMap<NodeId, Option<LangAnswer>>,
+    trimmed: FxHashMap<InternedStr, Option<(usize, usize)>>,
+    /// Whether every element is in the root element's flat subtree, so every answer is the root's.
+    all_below: bool,
 }
 impl LanguageCache {
-    #[inline]
-    fn get(&self, node: NodeId) -> Option<Option<InternedStr>> {
-        if let Some((_, answer)) = self.last.filter(|(last, _)| *last == node) {
-            return Some(answer);
-        }
-        let (last, answer) = self.slots[node.index() as usize & 63]?;
-        (last == node).then_some(answer)
+    fn trimmed_answer(&mut self, doc: &wave_dom::Document, value: InternedStr) -> Option<LangAnswer> {
+        let range = *self.trimmed.entry(value).or_insert_with(|| {
+            let text = doc.strings().get(value);
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| (text.len() - text.trim_start().len(), trimmed.len()))
+        });
+        range.map(|(start, len)| (value, start, len))
     }
-    #[inline]
-    fn put(&mut self, node: NodeId, answer: Option<InternedStr>) {
-        self.last = Some((node, answer));
-        self.slots[node.index() as usize & 63] = Some((node, answer));
-    }
+}
+fn answer_str<'a>(doc: &'a wave_dom::Document, answer: Option<LangAnswer>) -> Option<&'a str> {
+    let (value, start, len) = answer?;
+    Some(&doc.strings().get(value)[start..start + len])
 }
 /// The interned no-namespace `lang` value of `node`, as `Document::attr` reads it.
 fn lang_interned(doc: &wave_dom::Document, node: NodeId, lang: &markup5ever::LocalName) -> Option<InternedStr> {
@@ -662,6 +667,56 @@ fn lang_interned(doc: &wave_dom::Document, node: NodeId, lang: &markup5ever::Loc
         .find(|attr| attr.name.ns() == NamespaceId::None && pool.names.name(attr.name) == lang)
         .map(|attr| attr.value)
 }
+/// Whether `node` is in `root`'s flat subtree.
+fn is_below_root(doc: &wave_dom::Document, mut node: NodeId, root: NodeId) -> bool {
+    while node != root {
+        let Some(parent) = flat_parent(doc, node) else { return false };
+        node = parent;
+    }
+    true
+}
+/// Find whether any element but the root element has `lang` or `xml:lang`, once per pass.
+fn scan_language(doc: &wave_dom::Document, lang: &markup5ever::LocalName, cache: &mut LanguageCache) {
+    let root = doc.children(doc.root()).into_iter().find(|&id| doc.element(id).is_some());
+    let pool = doc.attr_pool();
+    let mut total = 0usize;
+    let mut scattered = root.is_none();
+    for (id, links) in doc.iter_nodes() {
+        if links.kind != wave_dom::NodeKind::Element || Some(id) == root {
+            continue;
+        }
+        total += 1;
+        if doc.element(id).is_some_and(|el| {
+            pool.attrs(el).iter().any(|attr| {
+                matches!(attr.name.ns(), NamespaceId::None | NamespaceId::Xml)
+                    && pool.names.name(attr.name) == lang
+            })
+        }) {
+            scattered = true;
+            break;
+        }
+    }
+    let answer = root
+        .filter(|_| !scattered)
+        .and_then(|id| lang_interned(doc, id, lang))
+        .and_then(|v| cache.trimmed_answer(doc, v));
+    cache.scattered = Some(scattered);
+    cache.root = root;
+    cache.root_answer = answer;
+    cache.all_below = answer.is_some() && root.is_some_and(|id| all_below_root(doc, id, total));
+}
+/// Whether every element other than `root` is reachable in `root`'s flat subtree.
+fn all_below_root(doc: &wave_dom::Document, root: NodeId, total: usize) -> bool {
+    let mut stack = vec![root];
+    let mut reached = 0usize;
+    while let Some(node) = stack.pop() {
+        if node != root && doc.element(node).is_some() {
+            reached += 1;
+        }
+        wave_dom::flat_tree::for_each_flat_child(doc, node, |child| stack.push(child));
+    }
+    reached == total
+}
 /// The language of `node_id`. Every element the walk passes through gets the same answer.
 fn find_language<'a>(
     doc: Option<&'a wave_dom::Document>,
@@ -670,37 +725,38 @@ fn find_language<'a>(
     cache: &mut LanguageCache,
 ) -> Option<&'a str> {
     let (Some(doc), Some(node)) = (doc, node_id) else { return None };
-    let start = if doc.element(node).is_some() {
-        node
-    } else {
-        flat_parent(doc, node)?
-    };
-    let mut walked = [None; 32];
-    let mut count = 0usize;
+    let start = if doc.element(node).is_some() { node } else { flat_parent(doc, node)? };
+    if doc.element(start).is_none() { return None; }
+    if cache.scattered.is_none() {
+        scan_language(doc, lang, cache);
+    }
+    if cache.scattered == Some(false) {
+        let (Some(root), answer) = (cache.root, cache.root_answer) else { return None };
+        if answer.is_none() { return None; }
+        if start == root || cache.all_below {
+            return answer_str(doc, answer);
+        }
+        let entry = *cache.answers.entry(start).or_insert(is_below_root(doc, start, root).then_some(answer).flatten());
+        return answer_str(doc, entry);
+    }
+    if let Some(&cached) = cache.answers.get(&start) {
+        return answer_str(doc, cached);
+    }
     let mut node = start;
     let answer = loop {
-        if let Some(known) = cache.get(node) {
+        if let Some(&known) = cache.answers.get(&node) {
             break known;
         }
-        if let Some(slot) = walked.get_mut(count) {
-            *slot = Some(node);
-            count += 1;
-        }
         if let Some(value) = lang_interned(doc, node, lang) {
-            break Some(value);
+            break cache.trimmed_answer(doc, value);
         }
         match flat_parent(doc, node) {
             Some(parent) => node = parent,
             None => break None,
         }
     };
-    // The nearest nodes go in last: the next text is most likely to share one of them.
-    for visited in walked.iter().take(count).rev().flatten() {
-        cache.put(*visited, answer);
-    }
-    answer
-        .map(|value| doc.strings().get(value).trim())
-        .filter(|value| !value.is_empty())
+    cache.answers.insert(start, answer);
+    answer_str(doc, answer)
 }
 fn lang_is_ja_zh_text(language: Option<&str>) -> bool {
     language.is_some_and(|lang| {

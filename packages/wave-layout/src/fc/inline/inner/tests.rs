@@ -1,6 +1,7 @@
 use super::*;
 use super::bidi::{
     compute_edge_ranges, inner_visual_span, place_empty_span_edge, reorder_inline_edges_for_bidi,
+    reorder_large, reorder_small,
 };
 use super::collect::resolve_dom_style;
 use super::fonts::{choose_font, RESOLVE_CORE_CALLS};
@@ -2106,6 +2107,80 @@ fn lang_change_between_passes_updates_breaks() {
     assert_eq!(line_count(&doc, &engine, "#root"), 3);
 }
 #[test]
+fn root_only_lang_answers_flat_subtree_and_detached_nodes_get_none() {
+    let mut doc = wave_dom::Document::from_html(
+        "<html lang='ja'><body><div id='host'><b id='slotted'>x</b></div></body></html>",
+    );
+    let host = query(&doc, "#host");
+    let slotted = query(&doc, "#slotted");
+    let shadow = doc
+        .attach_shadow(host, wave_dom::ShadowRootMode::Open)
+        .expect("shadow");
+    let plain = doc.create_element(markup5ever::LocalName::from("i"), NamespaceId::Html, None);
+    let slot = doc.create_element(
+        markup5ever::LocalName::from("slot"),
+        NamespaceId::Html,
+        None,
+    );
+    doc.append_child(shadow, slot);
+    doc.append_child(shadow, plain);
+    doc.flush_slot_assignments();
+    doc.resolve_styles();
+    let lang = markup5ever::LocalName::from("lang");
+    let mut cache = LanguageCache::default();
+    for node in [
+        query(&doc, "html"),
+        query(&doc, "body"),
+        host,
+        slotted,
+        plain,
+        slot,
+    ] {
+        assert_eq!(
+            find_language(Some(&doc), Some(node), &lang, &mut cache),
+            Some("ja")
+        );
+    }
+    let detached = doc.create_element(markup5ever::LocalName::from("div"), NamespaceId::Html, None);
+    assert_eq!(
+        find_language(Some(&doc), Some(detached), &lang, &mut cache),
+        None
+    );
+}
+#[test]
+fn lang_empty_value_xml_lang_and_unknown_values_keep_their_results() {
+    let mut doc = wave_dom::Document::from_html(
+        "<html lang=' ja '><body lang=''><div id='a'>x</div><span id='x' xml:lang='en'>y</span></body></html>",
+    );
+    doc.resolve_styles();
+    assert_eq!(node_language(Some(&doc), Some(query(&doc, "#a"))), None);
+    assert_eq!(node_language(Some(&doc), Some(query(&doc, "#x"))), None);
+    let lang = markup5ever::LocalName::from("lang");
+    let mut cache = LanguageCache::default();
+    assert_eq!(
+        find_language(Some(&doc), Some(query(&doc, "#a")), &lang, &mut cache),
+        None
+    );
+    assert_eq!(
+        find_language(Some(&doc), Some(query(&doc, "html")), &lang, &mut cache),
+        Some("ja")
+    );
+    let mut doc = wave_dom::Document::from_html(
+        "<html lang='en'><body lang='zh-CN'><p id='a'>x</p></body><div id='b' lang='xx'>y</div></html>",
+    );
+    doc.resolve_styles();
+    assert_eq!(
+        node_language(Some(&doc), Some(query(&doc, "#a"))),
+        Some("zh-CN")
+    );
+    assert_eq!(
+        node_language(Some(&doc), Some(query(&doc, "#b"))),
+        Some("xx")
+    );
+    assert!(lang_is_ja_zh(Some(&doc), Some(query(&doc, "#a"))));
+    assert!(!lang_is_ja_zh(Some(&doc), Some(query(&doc, "#b"))));
+}
+#[test]
 fn span_edges_preserve_space_break_opportunity() {
     let (doc, engine) = layout_document("<div id='root' style='width:20px;font-size:10px;line-height:12px'><span>foo</span> <span>bar</span></div>");
     let node = query(&doc, "#root");
@@ -3272,6 +3347,63 @@ fn reorder_inline_edges_matches_old_algorithm() {
         assert_eq!(new, old);
     }
 }
+#[test]
+fn reorder_inline_edges_small_matches_large_on_generated_levels() {
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..32 {
+        let n = 24 + (rnd() % 24) as usize;
+        let items = vec![Item::Atomic(0); n];
+        let mut visuals = Vec::with_capacity(n);
+        let mut levels = Vec::with_capacity(n);
+        for item_idx in 0..n {
+            let level = (rnd() % 4) as u8;
+            levels.push(level);
+            let item = if rnd() % 3 == 0 {
+                Visual::Edge(item_idx)
+            } else {
+                Visual::Atomic(item_idx)
+            };
+            visuals.push(VisualItem {
+                level,
+                width: 1.0,
+                extra: 0.0,
+                trim_trailing: false,
+                item,
+            });
+        }
+        let mut order = Vec::new();
+        wave_text::bidi_segment::visual_reorder_levels_into(&levels, &mut order);
+        let edge_visuals: Vec<(usize, usize)> = visuals
+            .iter()
+            .enumerate()
+            .filter_map(|(visual, entry)| match entry.item {
+                Visual::Edge(item_idx) => Some((visual, item_idx)),
+                _ => None,
+            })
+            .collect();
+        let mut edges = Vec::new();
+        for _ in 0..edge_visuals.len().min(40).saturating_sub(1) {
+            let (visual_idx, item_idx) = edge_visuals[(rnd() as usize) % edge_visuals.len()];
+            let (_, partner) = edge_visuals[(rnd() as usize) % edge_visuals.len()];
+            let (lo, hi) = if item_idx <= partner {
+                (item_idx, partner)
+            } else {
+                (partner, item_idx)
+            };
+            edges.push((hi - lo, item_idx, visual_idx, lo, hi, rnd() & 1 == 0));
+        }
+        let (mut small, mut large) = (order.clone(), order.clone());
+        reorder_small(&items, &[], &visuals, &mut small, &edges);
+        reorder_large(&items, &[], &visuals, &mut large, (0, n), &edges);
+        assert_eq!(small, large);
+    }
+}
 fn evicted_page(
     body: &str,
     width: f32,
@@ -3813,4 +3945,23 @@ fn kerning_across_spaces_is_gated_by_face_and_kerning() {
             }
         }
     }
+}
+
+#[test]
+fn nested_inline_containing_blocks_carry_to_absolute_descendants() {
+    let (doc, engine) = layout_document(
+        "<!doctype html><style>body{margin:0}</style><div id='root' style='margin-left:30px;width:200px'>\
+         <span id='outer' style='position:relative;left:5px'>a<span id='inner' style='position:relative;left:10px'>b\
+         <span style='display:contents'><i id='abs' style='position:absolute;width:4px;height:4px'></i></span></span></span>\
+         <span id='filtered' style='filter:opacity(0.5)'>c<i id='fabs' style='position:absolute;width:4px;height:4px'></i></span></div>",
+    );
+    let rect = |id: &str| engine.bounding_client_rect(query(&doc, id)).expect("rect");
+    let (outer, inner, abs) = (rect("#outer"), rect("#inner"), rect("#abs"));
+    assert!(inner.x > outer.x, "outer={outer:?} inner={inner:?}");
+    assert!((abs.x - inner.x).abs() < 0.5, "inner={inner:?} abs={abs:?}");
+    let (filtered, fabs) = (rect("#filtered"), rect("#fabs"));
+    assert!(
+        (fabs.x - filtered.x).abs() < 0.5,
+        "filtered={filtered:?} fabs={fabs:?}"
+    );
 }
