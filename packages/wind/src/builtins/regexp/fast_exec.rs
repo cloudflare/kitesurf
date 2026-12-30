@@ -807,4 +807,107 @@ mod tests {
             "5|hello5:hello5|abc7:abc:7|false|true|M|S|z|gi"
         );
     }
+
+    #[test]
+    fn exec_ascii_shortcut_single_borrow_captures_and_scratch_reuse() {
+        let source = r#"(() => {
+            const out = [];
+            const input = "http://example.com/a/b?q=1#h";
+            const re1 = /(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?/;
+            const m = re1.exec(input);
+            out.push([m[0] === input, m.length, m[1], m[2], m[3], m[4],
+                m[5] === undefined, m[6] === undefined, m[7], m[8], m[9], m[10], m[11]]
+                .join(","));
+            out.push([RegExp.$1, RegExp.$2, RegExp.$3, RegExp.$4, RegExp.$5,
+                RegExp.$6, RegExp.$7, RegExp.$8, RegExp.$9].join(","));
+            out.push(RegExp.lastParen + "," + RegExp.lastMatch);
+            const miss = /^ba/.exec("hello");
+            out.push(String(miss));
+            const w = /\w+/.exec("hi");
+            out.push([w[0], w.length, RegExp.$1, RegExp.$2].join(","));
+            const pair = /(\d+)-(\w+)/.exec("12-ab");
+            out.push([pair[0], pair[1], pair[2], pair.length, RegExp.$1, RegExp.$2,
+                RegExp.lastParen].join(","));
+            const again = re1.exec("http://x/y");
+            out.push([again[0], again[1], again[3], again[4], again[7],
+                RegExp.$1, RegExp.$3].join(","));
+            const g = /(\w)(\d)/g;
+            const g1 = g.exec("a1 b2");
+            const l1 = g.lastIndex;
+            const g2 = g.exec("a1 b2");
+            const l2 = g.lastIndex;
+            const g3 = g.exec("a1 b2");
+            out.push([g1[0], g1[1], g1[2], g1.index, l1, g2[0], g2.index, l2,
+                g3 === null, g.lastIndex].join(","));
+            const gb = g.exec("a1 b2");
+            out.push([gb[0], gb.index, g.lastIndex].join(","));
+            const y = /(\w)(\d)/y;
+            y.lastIndex = 1;
+            const y1 = y.exec("a1 b2");
+            out.push([y1 === null, y.lastIndex].join(","));
+            y.lastIndex = 3;
+            const y2 = y.exec("a1 b2");
+            out.push([y2[0], y2[1], y2[2], y2.index, y.lastIndex].join(","));
+            const y3 = y.test("a1 b2");
+            out.push([y3, y.lastIndex].join(","));
+            const gtest = /(\w)(\d)/g;
+            gtest.lastIndex = 0;
+            const t1 = gtest.test("a1 b2");
+            const tl1 = gtest.lastIndex;
+            const t2 = gtest.test("a1 b2");
+            const tl2 = gtest.lastIndex;
+            const t3 = gtest.test("a1 b2");
+            out.push([t1, tl1, t2, tl2, t3, gtest.lastIndex].join(","));
+            const oob = /(\w)(\d)/g;
+            oob.lastIndex = 99;
+            out.push([oob.exec("a1 b2"), oob.lastIndex, oob.test("a1 b2"),
+                oob.lastIndex].join(","));
+            const u = /(caf.)/.exec("caf\u00e9");
+            out.push([u[0], u[1], u.index, RegExp.$1].join(","));
+            out.push(["caf\u00e9".match(/(caf.)/)[1], "caf\u00e9".match(/caf./)[0]]
+                .join(","));
+            return out.join(" ; ");
+        })()"#;
+        let expected = concat!(
+            "true,12,http://example.com,http://,http,example.com,true,true,/a/b,",
+            "?q=1,q=1,#h,h ; http://example.com,http://,http,example.com,,,/a/b,?q=1,q=1 ; ",
+            "h,http://example.com/a/b?q=1#h ; null ; hi,1,, ; ",
+            "12-ab,12,ab,3,12,ab,ab ; http://x/y,http://x,http,x,/y,http://x,http ; ",
+            "a1,a,1,0,2,b2,3,5,true,0 ; a1,0,2 ; true,0 ; b2,b,2,3,5 ; false,0 ; ",
+            "true,2,true,5,false,0 ; ,0,true,2 ; caf\u{e9},caf\u{e9},0,caf\u{e9} ; ",
+            "caf\u{e9},caf\u{e9}"
+        );
+        assert_eq!(eval_fresh(source).expect("unbounded"), expected);
+        assert_eq!(eval_finite(source), expected);
+
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"var rx = /b/g; rx.exec("b"); var hay = "a".repeat(200) + "b";
+                   var longCap = "a".repeat(8000) + "-b";
+                   var cap = /(\w+)-(\w+)/g; cap.exec("ab-cd");"#,
+            )
+            .expect("warmup");
+        engine.realm_mut().vm.reset_fuel(10_000);
+        assert_eq!(
+            engine
+                .eval_script(r#"rx.lastIndex = 0; rx.exec(hay).index"#)
+                .expect("hit"),
+            "200"
+        );
+        assert!(engine.realm().vm.fuel < 10_000);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        engine.realm_mut().vm.reset_fuel(500);
+        let error = engine
+            .eval_script("cap.lastIndex = 0; cap.exec(longCap)")
+            .expect_err("exhaust");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(
+            engine
+                .eval_script("cap.lastIndex = 0; cap.exec('xy-zw')[2]")
+                .expect("recover"),
+            "zw"
+        );
+    }
 }
