@@ -56,9 +56,10 @@ fn registered_dictionaries_match_baked_and_rules_hold() {
         );
     }
     assert!(!register_line_dictionary("Latn", vec![1, 2, 3]));
+    configured_breaks_match_dictionary_segmenter_for_six_scripts();
 }
 
-#[test]
+/// Registers dictionaries for the whole process, so it runs after the checks without them.
 fn configured_breaks_match_dictionary_segmenter_for_six_scripts() {
     use crate::bidi_segment::{line_break_opportunities_configured, LineBreakConfig};
 
