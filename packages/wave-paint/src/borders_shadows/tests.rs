@@ -503,6 +503,41 @@ fn assert_painted_paths(sink: &RecordingSink, expected: &[(Rgba8, (f32, f32, f32
     }
 }
 #[test]
+fn collapsed_band_uses_local_row_indices() {
+    let blue = Rgba8::new(0, 0, 255, 255);
+    let green = Rgba8::new(0, 128, 0, 255);
+    let red = Rgba8::new(255, 0, 0, 255);
+    let black = Rgba8::BLACK;
+    let white = Rgba8::new(255, 255, 255, 255);
+    let mut h = vec![EMPTY_COLLAPSED_CANDIDATE; 4];
+    let mut v = vec![EMPTY_COLLAPSED_CANDIDATE; 3];
+    h[0] = collapsed_edge(10.0, blue, 0);
+    h[1] = collapsed_edge(10.0, blue, 0);
+    h[2] = collapsed_edge(10.0, red, 2);
+    h[3] = collapsed_edge(10.0, red, 2);
+    v[0] = collapsed_edge(10.0, green, 3);
+    v[1] = collapsed_edge(10.0, black, 1);
+    v[2] = collapsed_edge(10.0, white, 1);
+    let xs = [0.0, 10.0, 20.0];
+    let ys = [0.0, 10.0, 20.0, 30.0];
+    let origin = PhysicalPoint { x: 0.0, y: 0.0 };
+    let mut sink = RecordingSink::default();
+    paint_collapsed_edges(&mut sink, &h, &v, &xs, &ys, origin, 2, 3, false, 1, 2);
+    assert_painted_paths(
+        &sink,
+        &[
+            (green, (-5.0, 5.0, 10.0, 20.0)),
+            (blue, (-5.0, 5.0, 20.0, 10.0)),
+            (blue, (15.0, 5.0, 10.0, 10.0)),
+            (black, (5.0, 5.0, 10.0, 20.0)),
+            (white, (15.0, 5.0, 10.0, 20.0)),
+            (red, (-5.0, 15.0, 20.0, 10.0)),
+            (red, (15.0, 15.0, 10.0, 10.0)),
+        ],
+    );
+}
+
+#[test]
 fn collapsed_border_corners_follow_width_then_side_order() {
     let blue = Rgba8::new(0, 0, 255, 255);
     let green = Rgba8::new(0, 128, 0, 255);

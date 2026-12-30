@@ -4,6 +4,8 @@
 
 //! Collapsed table border model and table-part border suppression.
 
+use std::cell::RefCell;
+
 use super::border_paint::{border_side_visible, paint_border_side, side_geometries};
 use super::BorderStyleKind;
 use crate::style_extract::{current_color, resolve_color, resolve_element_node};
@@ -17,7 +19,6 @@ use style::values::computed::{
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::RunText;
-use wave_layout::sort::stable_by;
 use wave_layout::view::{LayoutView, Piece, Rounded, ViewItem};
 
 /// Whether a table part cannot paint individual borders in the separated model.
@@ -491,7 +492,7 @@ fn collect_collapsed_cells(
     doc: &Document,
     view: LayoutView,
     grid: Piece,
-    out: &mut Vec<CollapsedPaintCell>,
+    mut visit: impl FnMut(CollapsedPaintCell),
 ) {
     for child in view.children(grid) {
         let node = view.node(child);
@@ -506,14 +507,14 @@ fn collect_collapsed_cells(
                     continue;
                 };
                 for row in view.children(child) {
-                    collect_collapsed_row(doc, view, row, node, border.x, border.y, out);
+                    collect_collapsed_row(view, row, node, border.x, border.y, &mut visit);
                 }
             }
             Some(Display::TableRow) | None => {
-                collect_collapsed_row(doc, view, child, None, 0.0, 0.0, out);
+                collect_collapsed_row(view, child, None, 0.0, 0.0, &mut visit);
             }
             Some(Display::TableCell) => {
-                collect_collapsed_cell(doc, view, child, 0.0, 0.0, None, None, out);
+                collect_collapsed_cell(view, child, 0.0, 0.0, None, None, &mut visit);
             }
             _ => {}
         }
@@ -521,13 +522,12 @@ fn collect_collapsed_cells(
 }
 
 fn collect_collapsed_row(
-    doc: &Document,
     view: LayoutView,
     row: Piece,
     group_node: Option<NodeId>,
     gx: f32,
     gy: f32,
-    out: &mut Vec<CollapsedPaintCell>,
+    visit: &mut impl FnMut(CollapsedPaintCell),
 ) {
     let Some(Rounded(row_box)) = view.border_box(row) else {
         return;
@@ -536,20 +536,19 @@ fn collect_collapsed_row(
     let rx = gx + row_box.x;
     let ry = gy + row_box.y;
     for cell in view.children(row) {
-        collect_collapsed_cell(doc, view, cell, rx, ry, row_node, group_node, out);
+        collect_collapsed_cell(view, cell, rx, ry, row_node, group_node, visit);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_collapsed_cell(
-    doc: &Document,
     view: LayoutView,
     cell: Piece,
     ox: f32,
     oy: f32,
     row_node: Option<NodeId>,
     group_node: Option<NodeId>,
-    out: &mut Vec<CollapsedPaintCell>,
+    visit: &mut impl FnMut(CollapsedPaintCell),
 ) {
     let Some(Rounded(cell_box)) = view.border_box(cell) else {
         return;
@@ -557,24 +556,14 @@ fn collect_collapsed_cell(
     if view.visibility_hidden(cell) {
         return;
     }
-    let node = view.node(cell);
-    let collapsed = node.is_some_and(|n| {
-        doc.with_computed_style(n, |cv| {
-            matches!(cv.get_inherited_box().visibility, Visibility::Collapse)
-        })
-        .unwrap_or(false)
-    });
-    if collapsed {
-        return;
-    }
-    out.push(CollapsedPaintCell {
+    visit(CollapsedPaintCell {
         rect: PhysicalRect {
             x: ox + cell_box.x,
             y: oy + cell_box.y,
             width: cell_box.width,
             height: cell_box.height,
         },
-        node,
+        node: view.node(cell),
         row_node,
         group_node,
     });
@@ -630,7 +619,7 @@ fn collect_collapsed_columns(doc: &Document, table: NodeId) -> Vec<CollapsedColu
 }
 
 fn sorted_unique(values: &mut Vec<f32>) {
-    stable_by(values, &mut |a: &f32, b: &f32| a.total_cmp(b));
+    values.sort_by(|a, b| a.total_cmp(b));
     values.dedup_by(|a, b| (*a - *b).abs() <= 0.05);
 }
 
@@ -695,8 +684,9 @@ impl CollapsedOffer<'_> {
         edge: CollapsedEdge,
     ) {
         let order = paint_horizontal_order(side);
+        let base = (line - self.row_start) * self.cols;
         for c in c0..c1 {
-            let index = line * self.cols + c;
+            let index = base + c;
             offer_collapsed(self.h, index, CollapsedCandidate { edge, elem, order });
         }
     }
@@ -714,7 +704,7 @@ impl CollapsedOffer<'_> {
         let order = paint_vertical_order(self.rtl, side);
         let stride = self.cols + 1;
         for r in r0..r1 {
-            let index = r * stride + col;
+            let index = (r - self.row_start) * stride + col;
             offer_collapsed(self.v, index, CollapsedCandidate { edge, elem, order });
         }
     }
@@ -842,22 +832,31 @@ fn collapsed_edge_paintable(edge: &CollapsedEdge) -> bool {
 fn collapsed_h_extent(
     c: usize,
     r: usize,
+    row_start: usize,
     cols: usize,
     rows: usize,
+    band_rows: usize,
     x0: f32,
     x1: f32,
     h: &[CollapsedCandidate],
     v: &[CollapsedCandidate],
     rtl: bool,
 ) -> (f32, f32) {
-    let side = h[r * cols + c].edge.side;
+    let side = h[(r - row_start) * cols + c].edge.side;
     let vr = if side == 0 {
         r.min(rows.saturating_sub(1))
     } else {
         r.saturating_sub(1)
     };
-    let left_half = v[vr * (cols + 1) + c].edge.width.max(0.0) * 0.5;
-    let right_half = v[vr * (cols + 1) + c + 1].edge.width.max(0.0) * 0.5;
+    let v_row = vr as isize - row_start as isize;
+    let v_width = |col: usize| {
+        if v_row < 0 || v_row as usize >= band_rows {
+            return 0.0;
+        }
+        v[v_row as usize * (cols + 1) + col].edge.width.max(0.0)
+    };
+    let left_half = v_width(c) * 0.5;
+    let right_half = v_width(c + 1) * 0.5;
     if rtl {
         let left = x0 - left_half;
         let right = if c + 1 == cols {
@@ -879,20 +878,22 @@ fn collapsed_h_extent(
 fn collapsed_v_extent(
     c: usize,
     r: usize,
+    row_start: usize,
     cols: usize,
     y0: f32,
     y1: f32,
     h: &[CollapsedCandidate],
     v: &[CollapsedCandidate],
 ) -> (f32, f32) {
-    let side = v[r * (cols + 1) + c].edge.side;
+    let local_r = r - row_start;
+    let side = v[local_r * (cols + 1) + c].edge.side;
     let hc = if side == 3 {
         c.min(cols.saturating_sub(1))
     } else {
         c.saturating_sub(1)
     };
-    let top_half = h[r * cols + hc].edge.width.max(0.0) * 0.5;
-    let bottom_half = h[(r + 1) * cols + hc].edge.width.max(0.0) * 0.5;
+    let top_half = h[local_r * cols + hc].edge.width.max(0.0) * 0.5;
+    let bottom_half = h[(local_r + 1) * cols + hc].edge.width.max(0.0) * 0.5;
     (y0 - top_half, y1 + bottom_half)
 }
 
@@ -968,15 +969,17 @@ impl CollapsedGrid<'_> {
         row_end: usize,
     ) {
         let (cols, rows, rtl) = (self.cols, self.rows, self.rtl);
+        let band_rows = row_end - row_start;
         let (row_limit, col_limit) = match axis {
             CollapsedAxis::Horizontal => (row_end + 1, cols),
             CollapsedAxis::Vertical => (row_end, cols + 1),
         };
         for r in row_start..row_limit {
+            let local_r = r - row_start;
             for c in 0..col_limit {
                 let edge = match axis {
-                    CollapsedAxis::Horizontal => self.h[r * cols + c].edge,
-                    CollapsedAxis::Vertical => self.v[r * (cols + 1) + c].edge,
+                    CollapsedAxis::Horizontal => self.h[local_r * cols + c].edge,
+                    CollapsedAxis::Vertical => self.v[local_r * (cols + 1) + c].edge,
                 };
                 if !collapsed_edge_paintable(&edge) {
                     continue;
@@ -986,8 +989,10 @@ impl CollapsedGrid<'_> {
                         let (x0, x1) = collapsed_h_extent(
                             c,
                             r,
+                            row_start,
                             cols,
                             rows,
+                            band_rows,
                             self.origin.x + self.xs[c],
                             self.origin.x + self.xs[c + 1],
                             self.h,
@@ -1007,6 +1012,7 @@ impl CollapsedGrid<'_> {
                         let (y0, y1) = collapsed_v_extent(
                             c,
                             r,
+                            row_start,
                             cols,
                             self.origin.y + self.ys[r],
                             self.origin.y + self.ys[r + 1],
@@ -1087,7 +1093,7 @@ pub fn table_grid_axes(
     grid: Piece,
 ) -> Option<(Vec<f32>, Vec<f32>)> {
     let mut cells = Vec::new();
-    collect_collapsed_cells(doc, view, grid, &mut cells);
+    collect_collapsed_cells(doc, view, grid, |cell| cells.push(cell));
     if cells.is_empty() {
         return None;
     }
@@ -1098,7 +1104,7 @@ pub fn table_grid_axes(
 /// Border boxes of the table cells under a grid fragment, in grid coordinates.
 pub fn table_grid_cell_rects(doc: &Document, view: LayoutView, grid: Piece) -> Vec<PhysicalRect> {
     let mut cells = Vec::new();
-    collect_collapsed_cells(doc, view, grid, &mut cells);
+    collect_collapsed_cells(doc, view, grid, |cell| cells.push(cell));
     cells
         .into_iter()
         .map(|cell| cell.rect)
@@ -1377,6 +1383,23 @@ fn named_collapsed_table_grid(
     Some((table, grid, grid_origin))
 }
 
+#[derive(Default)]
+struct TableBorderScratch {
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    mapped: Vec<CollapsedMappedCell>,
+    row_nodes: Vec<Option<NodeId>>,
+    row_groups: Vec<Option<NodeId>>,
+    h: Vec<CollapsedCandidate>,
+    v: Vec<CollapsedCandidate>,
+    cells: Vec<CollapsedPaintCell>,
+}
+
+thread_local! {
+    static TABLE_BORDER_SCRATCH: RefCell<TableBorderScratch> =
+        RefCell::new(TableBorderScratch::default());
+}
+
 /// Resolve and paint all collapsed border edges for one table grid.
 pub fn paint_collapsed_table_borders<S: PaintSink>(
     sink: &mut S,
@@ -1402,6 +1425,10 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
             let Some(table_cv) = doc.primary_styles(table) else {
                 return;
             };
+            let collapse = table_cv.get_inherited_table().border_collapse;
+            if !matches!(collapse, BorderCollapse::Collapse) {
+                return;
+            }
             let rtl = matches!(
                 *table_cv.get_inherited_box().get_direction(),
                 DirectionProperty::Rtl
@@ -1427,12 +1454,31 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
             (rtl, [CollapsedEdge::EMPTY; 4], columns)
         }
     };
-    let mut cells = Vec::new();
-    collect_collapsed_cells(doc, view, grid, &mut cells);
-    if cells.is_empty() {
-        return;
+    let mut columns = columns;
+    if rtl {
+        columns.reverse();
     }
-    let (xs, ys) = collect_collapsed_axes(&cells);
+    let mut scratch = TABLE_BORDER_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    let TableBorderScratch {
+        xs,
+        ys,
+        cells,
+        mapped,
+        row_nodes,
+        row_groups,
+        h,
+        v,
+    } = &mut scratch;
+    xs.clear();
+    ys.clear();
+    collect_collapsed_cells(doc, view, grid, |cell| {
+        xs.push(cell.rect.x);
+        xs.push(cell.rect.x + cell.rect.width);
+        ys.push(cell.rect.y);
+        ys.push(cell.rect.y + cell.rect.height);
+    });
+    sorted_unique(xs);
+    sorted_unique(ys);
     if xs.len() < 2 || ys.len() < 2 {
         return;
     }
@@ -1441,10 +1487,8 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     if (rows + 1) * cols + rows * (cols + 1) > 100_000 {
         return;
     }
-    let mut columns = columns;
-    if rtl {
-        columns.reverse();
-    }
+    let xs: &[f32] = xs;
+    let ys: &[f32] = ys;
     let band_top = clip.y - grid_origin.y;
     let band_bottom = band_top + clip.height;
     let (mut first, mut end) = (
@@ -1464,20 +1508,30 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     }
     let row_start = first.saturating_sub(1);
     let row_end = (end + 1).min(rows);
-    let mut mapped = Vec::new();
-    let mut row_nodes: Vec<Option<NodeId>> = vec![None; rows];
-    let mut row_groups: Vec<Option<NodeId>> = vec![None; rows];
-    for cell in &cells {
-        let Some(c0) = boundary_index(&xs, cell.rect.x) else {
+    let y_min = ys[row_start.saturating_sub(1)];
+    let y_max = ys[(row_end + 1).min(rows)];
+    cells.clear();
+    collect_collapsed_cells(doc, view, grid, |cell| {
+        if cell.rect.y < y_max && cell.rect.y + cell.rect.height > y_min {
+            cells.push(cell);
+        }
+    });
+    mapped.clear();
+    row_nodes.clear();
+    row_nodes.resize(rows, None);
+    row_groups.clear();
+    row_groups.resize(rows, None);
+    for cell in cells.iter() {
+        let Some(c0) = boundary_index(xs, cell.rect.x) else {
             continue;
         };
-        let Some(c1) = boundary_index(&xs, cell.rect.x + cell.rect.width) else {
+        let Some(c1) = boundary_index(xs, cell.rect.x + cell.rect.width) else {
             continue;
         };
-        let Some(r0) = boundary_index(&ys, cell.rect.y) else {
+        let Some(r0) = boundary_index(ys, cell.rect.y) else {
             continue;
         };
-        let Some(r1) = boundary_index(&ys, cell.rect.y + cell.rect.height) else {
+        let Some(r1) = boundary_index(ys, cell.rect.y + cell.rect.height) else {
             continue;
         };
         if c0 >= c1 || r0 >= r1 {
@@ -1505,11 +1559,14 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     if mapped.is_empty() {
         return;
     }
-    let mut h = vec![EMPTY_COLLAPSED_CANDIDATE; (rows + 1) * cols];
-    let mut v = vec![EMPTY_COLLAPSED_CANDIDATE; rows * (cols + 1)];
+    let band_rows = row_end - row_start;
+    h.clear();
+    h.resize((band_rows + 1) * cols, EMPTY_COLLAPSED_CANDIDATE);
+    v.clear();
+    v.resize(band_rows * (cols + 1), EMPTY_COLLAPSED_CANDIDATE);
     let mut grid = CollapsedOffer {
-        h: &mut h,
-        v: &mut v,
+        h: h.as_mut_slice(),
+        v: v.as_mut_slice(),
         cols,
         rows,
         rtl,
@@ -1520,10 +1577,12 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     for c in 0..cols {
         offer_collapsed_column_edges(doc, &mut grid, c, &columns);
     }
+    let row_nodes: &[Option<NodeId>] = row_nodes;
+    let row_groups: &[Option<NodeId>] = row_groups;
     for r in row_start..row_end {
-        offer_collapsed_row_edges(doc, &mut grid, r, &row_nodes, &row_groups);
+        offer_collapsed_row_edges(doc, &mut grid, r, row_nodes, row_groups);
     }
-    for cell in &mapped {
+    for cell in mapped.iter() {
         offer_collapsed_cell_edges(&mut grid, cell);
     }
     drop(grid);
@@ -1532,10 +1591,10 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     }
     paint_collapsed_edges(
         sink,
-        &h,
-        &v,
-        &xs,
-        &ys,
+        h.as_slice(),
+        v.as_slice(),
+        xs,
+        ys,
         grid_origin,
         cols,
         rows,
@@ -1546,4 +1605,5 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     if table_node.is_some() {
         sink.end_part();
     }
+    TABLE_BORDER_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
 }
