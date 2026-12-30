@@ -5,6 +5,7 @@
 //! Pure 64-bit limb arithmetic for BigUint.
 //! Keeps hot loops free of u32 packing and shrink reallocations.
 
+#[cfg(target_arch = "wasm32")]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -12,17 +13,20 @@ use super::{BigIntOverflow, try_vec_with_capacity, try_vec_zeroed};
 
 const KARATSUBA_THRESHOLD: usize = 24;
 
+#[cfg(target_arch = "wasm32")]
 enum U32DigitsSource<'a> {
     Inline([u32; 2]),
     Heap(&'a [u64]),
 }
 
+#[cfg(target_arch = "wasm32")]
 pub struct U32Digits<'a> {
     source: U32DigitsSource<'a>,
     front: usize,
     back: usize,
 }
 
+#[cfg(target_arch = "wasm32")]
 impl<'a> U32Digits<'a> {
     pub(super) fn from_inline(lo: u32, hi: u32) -> Self {
         U32Digits {
@@ -61,6 +65,37 @@ impl<'a> U32Digits<'a> {
                     (limb >> 32) as u32
                 }
             }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct U32Digits<'a> {
+    limbs: &'a [u64],
+    front: usize,
+    back: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> U32Digits<'a> {
+    pub(super) fn from_limbs(limbs: &'a [u64]) -> Self {
+        let back = match limbs.last() {
+            None => 0,
+            Some(&top) => limbs.len() * 2 - usize::from(top <= u64::from(u32::MAX)),
+        };
+        U32Digits {
+            limbs,
+            front: 0,
+            back,
+        }
+    }
+
+    fn digit_at(&self, index: usize) -> u32 {
+        let limb = self.limbs[index / 2];
+        if index.is_multiple_of(2) {
+            limb as u32
+        } else {
+            (limb >> 32) as u32
         }
     }
 }
@@ -169,6 +204,51 @@ pub(super) fn add_limbs(a: &[u64], b: &[u64]) -> Result<Vec<u64>, BigIntOverflow
     Ok(out)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn add_limbs_small(a: &[u64], b: &[u64]) -> super::Limbs {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let mut buf = [0u64; super::INLINE_LIMBS + 1];
+    let mut carry = false;
+    for (i, (&x, &y)) in long.iter().zip(short).enumerate() {
+        let (s1, c1) = x.overflowing_add(y);
+        let (s2, c2) = s1.overflowing_add(u64::from(carry));
+        buf[i] = s2;
+        carry = c1 || c2;
+    }
+    for (i, &x) in long.iter().enumerate().skip(short.len()) {
+        let (sum, wrapped) = x.overflowing_add(u64::from(carry));
+        buf[i] = sum;
+        carry = wrapped;
+    }
+    if carry {
+        buf[long.len()] = 1;
+    }
+    let out_len = long.len() + usize::from(carry);
+    super::Limbs::from_trimmed_slice(trim_slice(&buf[..out_len]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn sub_limbs_small(a: &[u64], b: &[u64]) -> Result<super::Limbs, BigIntOverflow> {
+    if b.len() > a.len() {
+        return Err(BigIntOverflow);
+    }
+    let mut buf = [0u64; super::INLINE_LIMBS];
+    let mut borrow = false;
+    for (i, &x) in a.iter().enumerate() {
+        let y = b.get(i).copied().unwrap_or(0);
+        let (d1, b1) = x.overflowing_sub(y);
+        let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+        buf[i] = d2;
+        borrow = b1 || b2;
+    }
+    if borrow {
+        return Err(BigIntOverflow);
+    }
+    Ok(super::Limbs::from_trimmed_slice(trim_slice(
+        &buf[..a.len()],
+    )))
+}
+
 pub(super) fn sub_limbs(a: &[u64], b: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
     let (mut a, mut b) = (a, b);
     if a.len() == b.len() {
@@ -239,6 +319,35 @@ pub(super) fn mul_by_u64_portable(limbs: &[u64], scalar: u64) -> Result<Vec<u64>
         out.push(carry);
     }
     Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn mul_by_u64_small(limbs: &[u64], scalar: u64) -> super::Limbs {
+    if scalar == 0 || limbs.is_empty() {
+        return super::Limbs::from_u64(0);
+    }
+    if scalar == 1 {
+        return super::Limbs::from_trimmed_slice(limbs);
+    }
+    let mut buf = [0u64; super::INLINE_LIMBS + 1];
+    #[cfg(target_arch = "x86_64")]
+    let carry = super::wide::mul_by_u64_into(limbs, scalar, &mut buf[..limbs.len()]);
+    #[cfg(not(target_arch = "x86_64"))]
+    let carry = {
+        let (s_lo, s_hi) = (scalar & 0xffff_ffff, scalar >> 32);
+        let mut carry = 0u64;
+        for (slot, &limb) in buf[..limbs.len()].iter_mut().zip(limbs) {
+            let (prod_hi, prod_lo) = mul_wide_split(limb, s_lo, s_hi);
+            let (lo, c) = prod_lo.overflowing_add(carry);
+            *slot = lo;
+            carry = prod_hi + u64::from(c);
+        }
+        carry
+    };
+    if carry != 0 {
+        buf[limbs.len()] = carry;
+    }
+    super::Limbs::from_trimmed_slice(trim_slice(&buf[..limbs.len() + usize::from(carry != 0)]))
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -543,6 +652,7 @@ pub(crate) fn sqr_schoolbook_into(a: &[u64], out: &mut [u64]) -> usize {
     super::wide::sqr_schoolbook_into(a, out)
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(super) fn mul_small_heap(a: &[u64], b: &[u64]) -> Box<[u64]> {
     let (outer, inner) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let mut buf = [0u64; 20];
@@ -550,10 +660,26 @@ pub(super) fn mul_small_heap(a: &[u64], b: &[u64]) -> Box<[u64]> {
     Box::from(trim_slice(&buf[..len]))
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(super) fn sqr_small_heap(a: &[u64]) -> Box<[u64]> {
     let mut buf = [0u64; 20];
     let len = sqr_schoolbook_into(a, &mut buf[..2 * a.len()]);
     Box::from(trim_slice(&buf[..len]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn mul_small_limbs(a: &[u64], b: &[u64]) -> super::Limbs {
+    let (outer, inner) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut buf = [0u64; 20];
+    let len = mul_schoolbook_into(outer, inner, &mut buf[..outer.len() + inner.len()]);
+    super::Limbs::from_trimmed_slice(trim_slice(&buf[..len]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn sqr_small_limbs(a: &[u64]) -> super::Limbs {
+    let mut buf = [0u64; 20];
+    let len = sqr_schoolbook_into(a, &mut buf[..2 * a.len()]);
+    super::Limbs::from_trimmed_slice(trim_slice(&buf[..len]))
 }
 
 fn add_into(out: &mut [u64], src: &[u64], offset: usize) {

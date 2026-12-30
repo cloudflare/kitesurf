@@ -13,15 +13,24 @@ fn from_limbs(sign: Sign, limbs: &[u64]) -> BigInt {
 }
 
 fn check_canonical(v: &BigInt) {
+    let digits = v.magnitude().to_u64_digits();
     if v.is_zero() {
         assert_eq!(v.sign(), Sign::Zero);
+        assert!(digits.is_empty());
         assert!(v.magnitude().heap_limbs().is_none());
     }
-    if let Some(limbs) = v.magnitude().heap_limbs() {
-        assert!(limbs.len() >= 2);
-        assert_ne!(*limbs.last().unwrap(), 0);
+    if let Some(&top) = digits.last() {
+        assert_ne!(top, 0);
+    }
+    if digits.len() > super::INLINE_LIMBS {
+        assert_eq!(v.magnitude().heap_limbs(), Some(digits.as_slice()));
+        assert_eq!(v.magnitude().limb_bytes(), digits.len() * 8);
+    } else {
+        assert!(v.magnitude().heap_limbs().is_none());
+        assert_eq!(v.magnitude().limb_bytes(), 0);
     }
     if v.magnitude().to_u64().is_some() {
+        assert!(digits.len() <= 1);
         assert!(v.magnitude().heap_limbs().is_none());
     }
 }

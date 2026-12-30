@@ -186,7 +186,7 @@ pub(crate) fn rem_slices(
 #[cfg(test)]
 #[inline(never)]
 pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
-    let y_buf = y.magnitude().heap_limbs()?;
+    let y_buf = y.magnitude().multi_limbs()?;
     let n = y_buf.len();
     if !(2..=MAX_MODULUS_LIMBS).contains(&n) {
         return None;

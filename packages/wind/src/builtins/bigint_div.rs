@@ -161,7 +161,7 @@ fn div_or_rem_fast(
                 from_u64_word(x.sign(), a % d)
             }));
         }
-        let Some(x_slice) = x.magnitude().heap_limbs() else {
+        let Some(x_slice) = x.magnitude().multi_limbs() else {
             return Err(BigIntOverflow);
         };
         if d & (d - 1) == 0 {
@@ -190,11 +190,11 @@ fn div_or_rem_fast(
         scratch.release_large_buffers();
         return Ok(Some(result));
     }
-    let Some(y_slice) = y.magnitude().heap_limbs() else {
+    let Some(y_slice) = y.magnitude().multi_limbs() else {
         return Err(BigIntOverflow);
     };
     let divisor_len = y_slice.len();
-    let Some(x_slice) = x.magnitude().heap_limbs() else {
+    let Some(x_slice) = x.magnitude().multi_limbs() else {
         return Ok(if want_quotient {
             Some(BigInt::ZERO)
         } else {
@@ -449,7 +449,7 @@ pub(crate) fn try_mul_mod_fast(
     if modulus.magnitude().to_u64() == Some(1) {
         return Ok(Some(BigInt::ZERO));
     }
-    let Some(m_slice) = modulus.magnitude().heap_limbs() else {
+    let Some(m_slice) = modulus.magnitude().multi_limbs() else {
         return Ok(None);
     };
     if m_slice.len() > MAX_DIVISOR_LIMBS {
