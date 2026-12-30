@@ -130,6 +130,87 @@ fn records_are_shared_across_the_whole_page() {
 }
 
 #[test]
+fn many_padded_boxes_share_one_edge_record() {
+    let mut tree = FragmentTree::new();
+    let ids: Vec<FragmentId> = (0..2000)
+        .map(|index| padded(&mut tree, 20.0 + (index % 7) as f32, 1.0))
+        .collect();
+    let first = tree
+        .get(ids[0])
+        .and_then(|fragment| fragment.rare(&tree))
+        .map(|record| record.edges);
+    assert!(first.is_some());
+    for &id in &ids {
+        let shared = tree
+            .get(id)
+            .and_then(|fragment| fragment.rare(&tree))
+            .map(|record| record.edges);
+        assert_eq!(shared, first);
+        assert_eq!(padding(&tree, id), edges(1.0));
+    }
+    assert_eq!(tree.rare.len(), 1);
+}
+
+#[test]
+fn unique_edges_per_box_read_back_right() {
+    let mut tree = FragmentTree::new();
+    let ids: Vec<FragmentId> = (0..200)
+        .map(|index| padded(&mut tree, 20.0, 1.0 + index as f32))
+        .collect();
+    for (index, &id) in ids.iter().enumerate() {
+        assert_eq!(padding(&tree, id), edges(1.0 + index as f32));
+    }
+    tree.set_padding(ids[0], edges(50.0));
+    assert_eq!(padding(&tree, ids[0]), edges(50.0));
+    for (index, &id) in ids.iter().enumerate().skip(1) {
+        assert_eq!(padding(&tree, id), edges(1.0 + index as f32));
+    }
+    tree.set_border(ids[1], edges(2.0));
+    let border = tree.get(ids[1]).expect("fragment").border(&tree);
+    assert_eq!(border, edges(2.0));
+}
+
+#[test]
+fn a_rollback_in_a_trial_restores_the_edge_records() {
+    let mut tree = FragmentTree::new();
+    let kept = padded(&mut tree, 20.0, 1.0);
+    let before = tree
+        .get(kept)
+        .and_then(|fragment| fragment.rare(&tree))
+        .copied();
+    let mark = tree.mark();
+    let trial = padded(&mut tree, 20.0, 7.0);
+    assert_eq!(padding(&tree, trial), edges(7.0));
+    tree.rollback(mark);
+    assert_eq!(tree.rare.len(), 1);
+    let after_rollback = tree
+        .get(kept)
+        .and_then(|fragment| fragment.rare(&tree))
+        .copied();
+    assert_eq!(after_rollback, before);
+    assert_eq!(padding(&tree, kept), edges(1.0));
+    let after = padded(&mut tree, 20.0, 7.0);
+    assert_eq!(padding(&tree, after), edges(7.0));
+    assert_eq!(tree.rare.len(), 2);
+}
+
+#[test]
+fn a_rollback_keeps_the_edges_of_a_record_that_a_trial_changed() {
+    let mut tree = FragmentTree::new();
+    let kept = padded(&mut tree, 20.0, 1.0);
+    let mark = tree.mark();
+    tree.set_padding(kept, edges(7.0));
+    tree.rollback(mark);
+    assert_eq!(padding(&tree, kept), edges(7.0));
+    for record in &tree.rare {
+        let past_end = record.edges != super::NO_EDGES && record.edges as usize >= tree.edges.len();
+        assert!(!past_end, "edge id {} past end", record.edges);
+    }
+    let other = padded(&mut tree, 20.0, 7.0);
+    assert_eq!(padding(&tree, other), edges(7.0));
+    assert_eq!(padding(&tree, kept), edges(7.0));
+}
+
 fn copies_share_the_records_that_their_originals_do() {
     let mut old = FragmentTree::new();
     let parent = padded(&mut old, 90.0, 0.0);
@@ -160,6 +241,23 @@ fn records_stay_shared_and_right_when_a_compaction_moves_them() {
     tree.set_padding(ids[0], edges(4.0));
     let paddings = ids.map(|id| padding(&tree, id));
     assert_eq!(paddings, [4.0, 1.0, 2.0, 2.0].map(edges));
+}
+
+#[test]
+fn compaction_drops_edge_records_that_no_live_fragment_names() {
+    let mut tree = FragmentTree::new();
+    let ids: Vec<FragmentId> = (0..50)
+        .map(|index| padded(&mut tree, 20.0, 1.0 + index as f32))
+        .collect();
+    assert_eq!(tree.edges.len(), 50);
+    for &id in &ids[25..] {
+        tree.replaced.insert(id, None);
+    }
+    tree.compact(&mut RoundBackup::default());
+    assert!(tree.edges.len() <= 25);
+    for (index, &id) in ids[..25].iter().enumerate() {
+        assert_eq!(padding(&tree, id), edges(1.0 + index as f32));
+    }
 }
 
 #[test]
@@ -272,10 +370,10 @@ fn a_layout_leaves_no_undo_log_behind() {
         .iter(SlotKind::Inline)
         .count();
     assert!(texts >= 40, "{texts} links and texts");
-    assert_eq!(page.engine.fragments().inline_log.capacity(), 0);
+    assert_eq!(page.engine.fragments().inline_log.bytes_held(), 0);
     let changed = page.select(".row")[9];
     page.set_style(changed, "width: 300px");
-    assert_eq!(page.engine.fragments().inline_log.capacity(), 0);
+    assert_eq!(page.engine.fragments().inline_log.bytes_held(), 0);
 }
 
 #[test]

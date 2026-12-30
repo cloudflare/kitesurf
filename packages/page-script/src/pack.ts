@@ -186,6 +186,8 @@ export function packException(err: unknown): PackedException {
       if (typeof name === "string" && name) className = name;
     } catch {}
   }
+  // As in Chrome, an error whose stack was deleted is described by its class and message.
+  if (!stack && err instanceof Error) stack = message ? `${className}: ${message}` : className;
   return {
     ok: false,
     exception: {

@@ -2036,6 +2036,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sand"
+version = "0.1.0"
+dependencies = [
+ "rustc-hash",
+ "smallvec",
+]
+
+[[package]]
 name = "scene-host-wasm"
 version = "0.0.1"
 dependencies = [
@@ -3041,9 +3049,11 @@ dependencies = [
  "atomic_refcell",
  "cssparser",
  "euclid",
+ "foldhash",
  "html5ever",
  "markup5ever",
  "rustc-hash",
+ "sand",
  "selectors",
  "servo_arc",
  "smallvec",
@@ -3064,6 +3074,7 @@ dependencies = [
  "app_units",
  "markup5ever",
  "rustc-hash",
+ "sand",
  "smallvec",
  "stylo",
  "thin-vec",
@@ -3077,8 +3088,10 @@ version = "0.0.1"
 dependencies = [
  "data-url",
  "kurbo",
+ "markup5ever",
  "roxmltree",
  "rustc-hash",
+ "sand",
  "stylo",
  "wave-dom",
  "wave-layout",

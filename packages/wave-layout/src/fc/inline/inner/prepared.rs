@@ -807,6 +807,8 @@ struct Content {
     style_count: usize,
     /// Index in the store's style pool, or 0 for none.
     styles: u32,
+    /// Measured content that only the layout after it may read.
+    one_shot: bool,
     data: Option<Box<ContentData>>,
 }
 
@@ -1158,8 +1160,15 @@ pub(super) fn prepare(
     let style_count = ctx.boxes.style_count();
     if let Some((content, styles)) = ctx.cache.prepared.get(root) {
         if content.fits(&key, style_count) && ctx.cache.measures.holds(root, content.prepared) {
+            let used = content.one_shot && key.available.is_some();
             restore(content, styles, s);
+            if used {
+                ctx.cache.prepared.recent.remove(root);
+            }
             return;
+        }
+        if content.one_shot && key.available.is_some() {
+            ctx.cache.prepared.recent.remove(root);
         }
     }
     let space = ConstraintSpace {
@@ -1169,11 +1178,20 @@ pub(super) fn prepare(
     collect(ctx, root, &space, key.relative_block, s);
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
     // The first line gets its style from sources that every pass collects again.
-    let can_outlive_pass = ctx.first_line_sources.is_empty() || !ctx.first_line_sources.contains_key(&root);
-    // Only boxes that a flex, grid, table or shrink-to-fit context can ask again keep content.
-    if can_outlive_pass && !may_repeat(ctx.boxes, ctx.doc, root, &mut ctx.cache.prepared) {
-        return;
-    }
+    let can_outlive_pass =
+        ctx.first_line_sources.is_empty() || !ctx.first_line_sources.contains_key(&root);
+    // A box that cannot repeat keeps measured content only until the layout that follows uses it.
+    let measured = key.available.is_none();
+    let repeat = if can_outlive_pass {
+        let repeat = may_repeat(ctx.boxes, ctx.doc, root, &mut ctx.cache.prepared);
+        if !repeat && !measured {
+            return;
+        }
+        repeat
+    } else {
+        true
+    };
+    let one_shot = measured && can_outlive_pass && !repeat;
     // Ruby overhang reads the raw items after a restore; nothing else does.
     let keep_raw = s.raw.iter().any(|raw| matches!(raw, Raw::Ruby(..)));
     let has_data = !s.collapsed_buf.is_empty()
@@ -1252,11 +1270,12 @@ pub(super) fn prepare(
         size_use: s.size_use,
         style_count,
         styles: 0,
+        one_shot,
         data,
     };
     // A large page drops them all at the end of the pass, so there they only have to last from the
     // measuring of a box to its layout.
-    let keep = can_outlive_pass && ctx.boxes.len() <= crate::PREPARED_CACHE_BOXES;
+    let keep = can_outlive_pass && repeat && ctx.boxes.len() <= crate::PREPARED_CACHE_BOXES;
     ctx.cache
         .prepared
         .insert(root, content, &s.dom_styles, keep);
@@ -1349,7 +1368,9 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
     data.glyphs.restore(&mut s.shaped.glyphs);
     s.sync_item_soa();
     s.refresh_pass_flags(content.key.base_rtl);
-    if s.has_clone { s.refresh_clone_widths(); }
+    if s.has_clone {
+        s.refresh_clone_widths();
+    }
     if data.para_bidi.is_empty() {
         if !data.text.is_empty() {
             s.para_bidi.push(BidiRun {
@@ -1382,3 +1403,6 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         s.rubies.extend_from_slice(&rare.rubies);
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -4,7 +4,6 @@
 
 // Provides approximate block-flow geometry when full layout is disabled or unavailable.
 
-import type { KsLayoutRect } from "../../../core/pkg/kitesurf_core";
 import { dom, getRectByAuthId } from "../state.js";
 import { getInternalState } from "../internal-state.js";
 import {
@@ -347,10 +346,34 @@ export function isContentSkipped(nodeId: number): boolean {
   }
 }
 
+interface WasmRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  hasBox?: boolean;
+}
+
+// Wasm returns each rect as x, y, width, height and a hasBox code: 0 none, 1 false, 2 true.
+function rectFromNumbers(numbers: Float64Array | undefined): WasmRect | null {
+  if (!numbers || numbers.length < 5) return null;
+  const rect: WasmRect = {
+    x: numbers[0],
+    y: numbers[1],
+    width: numbers[2],
+    height: numbers[3],
+  };
+  if (numbers[4] === 1) rect.hasBox = false;
+  else if (numbers[4] === 2) rect.hasBox = true;
+  return rect;
+}
+
 export function hasLayoutBox(nodeId: number): boolean {
   if (typeof nodeId !== "number" || nodeId < 0) return true;
   try {
-    const rect = getRectByAuthId ? getRectByAuthId(nodeId) : dom.getBoundingClientRect(nodeId);
+    const rect = getRectByAuthId
+      ? getRectByAuthId(nodeId)
+      : rectFromNumbers(dom.getBoundingClientRect(nodeId));
     if (rect && (rect.width < 0 || rect.height < 0)) return false;
   } catch {}
   return true;
@@ -395,9 +418,9 @@ export function getRect(nodeId: number): { x: number; y: number; width: number; 
     if (rect) return toViewport({ x: rect.x, y: rect.y, width: rect.w, height: rect.h });
     return { x: 0, y: 0, width: 0, height: 0 };
   }
-  let rect: KsLayoutRect | null = null;
+  let rect: WasmRect | null = null;
   try {
-    rect = dom.getBoundingClientRect(nodeId);
+    rect = rectFromNumbers(dom.getBoundingClientRect(nodeId));
   } catch {}
   if (rect) {
     if (rect.width < 0 || rect.height < 0) {

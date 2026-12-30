@@ -166,10 +166,6 @@
     "expected": "SKIP",
     "reason": "no kitesurf screenshot baseline"
   },
-  "expect-misc.spec.ts::strict mode violation error format": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
-  },
   "expect-misc.spec.ts::toHaveCount › eventually pass not non-zero": {
     "expected": "SKIP",
     "reason": "fails slowly (11s): Error: expect(locator).not.toHaveCount(expected) failed"
@@ -437,10 +433,6 @@
   "page-add-locator-handler.spec.ts::should work with toHaveScreenshot": {
     "expected": "SKIP",
     "reason": "no kitesurf screenshot baseline"
-  },
-  "page-add-script-tag.spec.ts::should include sourceURL when path is provided": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
   "page-add-script-tag.spec.ts::should work with a content and type=module": {
     "expected": "SKIP",
@@ -782,22 +774,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-drop.spec.ts::should drop a file by local path": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-drop.spec.ts::should drop a file payload": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
-  "page-drop.spec.ts::should drop files and data together": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-drop.spec.ts::should drop multiple file payloads": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "page-emulate-media.spec.ts::should change the actual colors in css": {
     "expected": "PASS",
     "reason": null
@@ -882,21 +858,9 @@
     "expected": "SKIP",
     "reason": "fails slowly (21s): Error: page.evaluate: PanicError: capacity overflow"
   },
-  "page-evaluate.spec.ts::should work even when JSON is set to null": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
-  "page-evaluate.spec.ts::should work with a using declaration": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-evaluate.spec.ts::should work with busted Array.prototype.map/push": {
     "expected": "SKIP",
     "reason": "times out"
-  },
-  "page-evaluate.spec.ts::should work with overwritten Promise": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-event-console.spec.ts::should format the message correctly with time/timeLog/timeEnd": {
     "expected": "FAIL",
@@ -1086,10 +1050,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-filechooser.spec.ts::should not trim big uploaded files": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-filechooser.spec.ts::should return the same file chooser when there are many watchdogs simultaneously": {
     "expected": "SKIP",
     "reason": "times out"
@@ -1149,10 +1109,6 @@
   "page-fill.spec.ts::should not double-fill in contenteditable with beforeinput handler in Firefox": {
     "expected": "SKIP",
     "reason": "times out"
-  },
-  "page-fill.spec.ts::should throw nice error without injected script stack when element is not an <input>": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
   "page-fill.spec.ts::should throw on unsupported inputs": {
     "expected": "SKIP",
@@ -1634,10 +1590,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-route.spec.ts::should work with encoded server - 2": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-route.spec.ts::should work with redirect inside sync XHR": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
@@ -1908,10 +1860,6 @@
   "page-set-input-files.spec.ts::should emit input and change events": {
     "expected": "FAIL",
     "reason": "Error: Cannot set input files to detached element"
-  },
-  "page-set-input-files.spec.ts::should not trim big uploaded files": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-set-input-files.spec.ts::should throw an error if the file does not exist": {
     "expected": "FAIL",

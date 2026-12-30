@@ -12,6 +12,7 @@ import { globalizeForBoa } from "./boa-classic.ts";
 import { getInternalState, sendUpstreamEvent } from "./internal-state.js";
 import { importModule, startupInsertedBaked } from "./startup-probe.ts";
 import { nativeSetTimeout } from "./native-scheduling.ts";
+import { blobText } from "./native-http.ts";
 import {
   decodeClassicScriptSource,
   fetchInsertedScript,
@@ -37,6 +38,7 @@ import {
   reportOnly,
 } from "./script-policy.ts";
 import { state } from "./state.ts";
+import { nativeDateNow } from "./internals.ts";
 
 // HTML's "already started" flag belongs to the script element, not its URL: a second
 // element for a URL that already ran still fetches and runs, while re-inserting the same
@@ -179,11 +181,11 @@ const writtenIdle = (): Promise<void> =>
 // A written script can write more, so the drain re-checks instead of awaiting
 // a snapshot. On timeout DCL goes ahead without the stragglers.
 export async function drainWrittenScripts(timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + (timeoutMs > 0 ? timeoutMs : 0);
+  const deadline = nativeDateNow() + (timeoutMs > 0 ? timeoutMs : 0);
   while (writtenCurrent || writtenQueue.length > 0) {
-    if (Date.now() > deadline) return false;
+    if (nativeDateNow() > deadline) return false;
     const expired = new Promise<"t">((r) => {
-      nativeSetTimeout(() => r("t"), Math.max(1, deadline - Date.now()));
+      nativeSetTimeout(() => r("t"), Math.max(1, deadline - nativeDateNow()));
     });
     const idle = writtenIdle().then(() => "d" as const);
     if ((await Promise.race([idle, expired])) === "t") return false;
@@ -201,14 +203,20 @@ export async function drainWrittenScripts(timeoutMs: number): Promise<boolean> {
 const moduleFetchNonces = new Map<string, string | null>();
 let modulePreloadIntegrity = new Map<string, string | null>();
 
+type ModuleGateAttributes = { nonce: string | null; integrity: string | null; parser: boolean };
+
+// The gate attributes of the first requester for each module fetch in this document. An entry
+// element clears its attributes when it settles, but a later element for the same module must
+// still keep the first one's integrity and nonce.
+const moduleRequestAttributes = new Map<string, ModuleGateAttributes>();
+
 export function setModulePreloadPins(pins: readonly ModulePreloadPin[]): void {
   modulePreloadIntegrity = new Map(pins.map(({ url, integrity }) => [url, integrity]));
+  // A navigation resets the preload pins and every other module fetch record with them.
+  moduleRequestAttributes.clear();
 }
 
-function moduleGateAttributes(
-  url: string,
-  referrer: string | undefined,
-): { nonce: string | null; integrity: string | null; parser: boolean } {
+function moduleGateAttributes(url: string, referrer: string | undefined): ModuleGateAttributes {
   const entry = entryModuleGateAttributes(url);
   const nonce = entry
     ? entry.nonce
@@ -323,17 +331,22 @@ function fetchGatedModuleBody(
       })
       .finally(() => releaseBlobModule(url));
   }
-  const attributes = moduleGateAttributes(url, referrer);
+  const freshAttributes = moduleGateAttributes(url, referrer);
+  // A parser entry and a runtime insert at one URL are authorized by different rules, so they
+  // never share a fetch: an insert must not lend 'strict-dynamic' to a parser entry. A typed
+  // request is a different load too: the gate checks the requested type.
+  const key =
+    (freshAttributes.parser ? "parser:" : "inserted:") +
+    (expectedModuleType === undefined ? "" : `${expectedModuleType}:`) +
+    url;
+  let attributes = moduleRequestAttributes.get(key);
+  if (!attributes) {
+    attributes = freshAttributes;
+    moduleRequestAttributes.set(key, attributes);
+  }
   moduleFetchNonces.set(url, attributes.nonce);
   const inline = takeInlineModuleSource(url);
   if (inline !== undefined) return Promise.resolve({ source: inline, moduleType: "javascript" });
-  // A parser entry and a runtime insert at one URL are authorized by different rules, so they
-  // never share an in-flight fetch: an insert must not lend 'strict-dynamic' to a parser entry.
-  // A typed request is a different load too: the gate checks the requested type.
-  const key =
-    (attributes.parser ? "parser:" : "inserted:") +
-    (expectedModuleType === undefined ? "" : `${expectedModuleType}:`) +
-    url;
   let pending = moduleBodyInflight.get(key);
   if (!pending) {
     pending = fetchGatedModuleBodyOnce(url, attributes, expectedModuleType)
@@ -372,7 +385,7 @@ async function fetchBlobModuleBody(
   const blob = pendingBlobModules.get(url) ?? state.blobUrls.get(url);
   pendingBlobModules.delete(url);
   if (!blob) throw new TypeError(`Failed to fetch dynamically imported module: ${url}`);
-  return { source: await blob.text(), moduleType: expectedModuleType ?? "javascript" };
+  return { source: await blobText(blob), moduleType: expectedModuleType ?? "javascript" };
 }
 
 const moduleBodyInflight = new Map<string, Promise<GatedModuleBody>>();

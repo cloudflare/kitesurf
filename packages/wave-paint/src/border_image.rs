@@ -20,14 +20,15 @@ use crate::backgrounds_text::{linear_gradient_endpoints, BackgroundLayer};
 use crate::{rect, ClipShape, GradientSpace, GradientStop, PaintResourceProvider, PaintSink, Rgba8};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RepeatMode {
+pub(crate) enum RepeatMode {
     Stretch,
     Repeat,
     Round,
     Space,
 }
 
-enum Source {
+#[derive(Debug)]
+pub(crate) enum Source {
     Image {
         hash: u64,
         size: [f32; 2],
@@ -123,7 +124,49 @@ fn clamp_pair(first: f32, second: f32, total: f32) -> (f32, f32) {
     (a, b)
 }
 
-fn source_from_layer(layer: BackgroundLayer) -> Option<Source> {
+/// The resolved border image of one box, before it is drawn.
+#[derive(Debug)]
+pub(crate) struct BorderImageSpec {
+    pub(crate) source: Source,
+    pub(crate) source_rect: PhysicalRect,
+    pub(crate) area: PhysicalRect,
+    /// Top, right, bottom and left slice offsets, clamped to `source_rect`.
+    pub(crate) slice: [f32; 4],
+    /// Top, right, bottom and left border widths, clamped to `area`.
+    pub(crate) widths: [f32; 4],
+    pub(crate) repeat: [RepeatMode; 2],
+    pub(crate) fill: bool,
+}
+
+/// Clamp the raw slice and width sides into the spec's side order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn border_image_spec(
+    source: Source,
+    source_rect: PhysicalRect,
+    area: PhysicalRect,
+    raw_slice: [f32; 4],
+    raw_widths: [f32; 4],
+    repeat: [RepeatMode; 2],
+    fill: bool,
+) -> BorderImageSpec {
+    let [raw_top, raw_right, raw_bottom, raw_left] = raw_slice;
+    let [width_top, width_right, width_bottom, width_left] = raw_widths;
+    let (st, sb) = clamp_pair(raw_top, raw_bottom, source_rect.height);
+    let (sl, sr) = clamp_pair(raw_left, raw_right, source_rect.width);
+    let (wt, wb) = clamp_pair(width_top, width_bottom, area.height);
+    let (wl, wr) = clamp_pair(width_left, width_right, area.width);
+    BorderImageSpec {
+        source,
+        source_rect,
+        area,
+        slice: [st, sr, sb, sl],
+        widths: [wt, wr, wb, wl],
+        repeat,
+        fill,
+    }
+}
+
+pub(crate) fn source_from_layer(layer: BackgroundLayer) -> Option<Source> {
     match layer {
         BackgroundLayer::Solid { color, .. } => Some(Source::Solid(color)),
         BackgroundLayer::LinearGradient {
@@ -381,15 +424,14 @@ fn ratio(destination: f32, source: f32) -> f32 {
     }
 }
 
-/// Paint the border image of `cv` into `bounds`; false when there is nothing to paint.
-pub fn paint_border_image<S: PaintSink>(
-    sink: &mut S,
+/// Resolve the border image of `cv` into the shared paint spec.
+pub(crate) fn resolve_border_image(
     cv: &ComputedValues,
     node: Option<NodeId>,
     bounds: PhysicalRect,
     border: PhysicalEdges,
     provider: Option<&dyn PaintResourceProvider>,
-) -> bool {
+) -> Option<BorderImageSpec> {
     let style = cv.get_border();
     let border_widths = [border.top, border.right, border.bottom, border.left];
     let outset: &NonNegativeLengthOrNumberRect = &style.border_image_outset;
@@ -404,20 +446,20 @@ pub fn paint_border_image<S: PaintSink>(
         bounds.height + out_top + out_bottom,
     );
     if !valid_rect(area) {
-        return false;
+        return None;
     }
     let current = crate::style_extract::current_color(cv);
     let (source, source_rect) = match &style.border_image_source {
-        Image::None => return false,
+        Image::None => return None,
         Image::Url(url) => {
             let url_str = url.url().map(|u| u.as_str()).unwrap_or("");
             let Some((hash, natural_width, natural_height)) =
                 provider.and_then(|p| node.and_then(|n| p.background_image(n, url_str)))
             else {
-                return false;
+                return None;
             };
             if non_positive(natural_width) || non_positive(natural_height) {
-                return false;
+                return None;
             }
             (
                 Source::Image {
@@ -428,24 +470,19 @@ pub fn paint_border_image<S: PaintSink>(
             )
         }
         image => {
-            let Some(layer) =
-                crate::style_extract::image_layer_filling(image, node, area, &current, provider)
-            else {
-                return false;
-            };
-            let Some(source) = source_from_layer(layer) else {
-                return false;
-            };
+            let layer =
+                crate::style_extract::image_layer_filling(image, node, area, &current, provider)?;
+            let source = source_from_layer(layer)?;
             (source, area)
         }
     };
     let slice: &BorderImageSlice = &style.border_image_slice;
-    let raw_top = resolve_slice_side(&slice.offsets.0, source_rect.height);
-    let raw_right = resolve_slice_side(&slice.offsets.1, source_rect.width);
-    let raw_bottom = resolve_slice_side(&slice.offsets.2, source_rect.height);
-    let raw_left = resolve_slice_side(&slice.offsets.3, source_rect.width);
-    let (st, sb) = clamp_pair(raw_top, raw_bottom, source_rect.height);
-    let (sl, sr) = clamp_pair(raw_left, raw_right, source_rect.width);
+    let raw_slice = [
+        resolve_slice_side(&slice.offsets.0, source_rect.height),
+        resolve_slice_side(&slice.offsets.1, source_rect.width),
+        resolve_slice_side(&slice.offsets.2, source_rect.height),
+        resolve_slice_side(&slice.offsets.3, source_rect.width),
+    ];
     let widths: &BorderImageWidth = &style.border_image_width;
     let raw_widths = [
         resolve_width_side(&widths.0, border_widths[0], area.height),
@@ -453,21 +490,45 @@ pub fn paint_border_image<S: PaintSink>(
         resolve_width_side(&widths.2, border_widths[2], area.height),
         resolve_width_side(&widths.3, border_widths[3], area.width),
     ];
-    let (wt, wb) = clamp_pair(raw_widths[0], raw_widths[2], area.height);
-    let (wl, wr) = clamp_pair(raw_widths[3], raw_widths[1], area.width);
     let repeat = &style.border_image_repeat;
-    let modes = [repeat_mode(repeat.0), repeat_mode(repeat.1)];
-    let fill = slice.fill;
+    Some(border_image_spec(
+        source,
+        source_rect,
+        area,
+        raw_slice,
+        raw_widths,
+        [repeat_mode(repeat.0), repeat_mode(repeat.1)],
+        slice.fill,
+    ))
+}
+
+/// Draw a resolved border image into its area.
+pub(crate) fn paint_border_image_spec<S: PaintSink>(sink: &mut S, spec: &BorderImageSpec) {
     paint_slices(
         sink,
-        &source,
-        area,
-        source_rect,
-        [st, sr, sb, sl],
-        [wt, wr, wb, wl],
-        modes,
-        fill,
+        &spec.source,
+        spec.area,
+        spec.source_rect,
+        spec.slice,
+        spec.widths,
+        spec.repeat,
+        spec.fill,
     );
+}
+
+/// Paint the border image of `cv` into `bounds`; false when there is nothing to paint.
+pub fn paint_border_image<S: PaintSink>(
+    sink: &mut S,
+    cv: &ComputedValues,
+    node: Option<NodeId>,
+    bounds: PhysicalRect,
+    border: PhysicalEdges,
+    provider: Option<&dyn PaintResourceProvider>,
+) -> bool {
+    let Some(spec) = resolve_border_image(cv, node, bounds, border, provider) else {
+        return false;
+    };
+    paint_border_image_spec(sink, &spec);
     true
 }
 
@@ -589,17 +650,4 @@ fn paint_slices<S: PaintSink>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{non_positive, tile_axis, RepeatMode};
-
-    #[test]
-    fn non_finite_axis_and_rects_are_rejected() {
-        assert!(non_positive(f32::NAN));
-        assert!(non_positive(f32::INFINITY));
-        assert!(non_positive(0.0));
-        assert!(!non_positive(1.0));
-        assert_eq!(tile_axis(RepeatMode::Repeat, 0.0, f32::NAN, 10.0).count, 0);
-        assert_eq!(tile_axis(RepeatMode::Repeat, 0.0, 100.0, f32::NAN).count, 1);
-        assert_eq!(tile_axis(RepeatMode::Repeat, 0.0, 100.0, 10.0).count, 10);
-    }
-}
+mod tests;

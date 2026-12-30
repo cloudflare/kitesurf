@@ -18,6 +18,7 @@ import type {
   NodeListCls,
   scopedQuerySelector as ScopedQuerySelectorImpl,
   scopedQuerySelectorAll as ScopedQuerySelectorAllImpl,
+  scopedQueryElements as ScopedQueryElementsImpl,
 } from "./collections.js";
 import {
   CDATA_SECTION_NODE,
@@ -406,16 +407,26 @@ export interface FastpathHost {
     brand: (obj: unknown) => number,
     revalidate: (op?: number) => number,
     wrapper: (nid: number) => unknown,
-    peek?: (nid: number) => unknown,
+    peek?: (nid: number, epoch: number) => unknown,
     nodeList?: (ids: number[]) => unknown,
+    elementProto?: object,
+    document?: object,
   ) => void;
   fastpathMarkSpecial?: (nodeId: number) => void;
+  fastpathEvictNode?: (nodeId: number) => void;
   fastpathStats?: () => string;
 }
 
 export function fastpathMarkSpecial(nodeId: number): void {
   try {
     (dom as FastpathHost | null)?.fastpathMarkSpecial?.(nodeId);
+  } catch {}
+}
+
+// Drops cached fast-path brand verdicts that name `nodeId`, after adoption moves a wrapper.
+export function fastpathEvictNode(nodeId: number): void {
+  try {
+    (dom as FastpathHost | null)?.fastpathEvictNode?.(nodeId);
   } catch {}
 }
 
@@ -514,14 +525,14 @@ export function mintedNode<K extends keyof WrapperByNodeType>(
   // nodeFor chose the class from this nodeType (see WrapperByNodeType).
   return node as WrapperByNodeType[K];
 }
-// nodeFor's cache hit and nothing else (null on a miss). Pure by contract: the
-// boa fast path runs it without re-arming revalidation, see fastpath.ts.
-let nodePeekFn: ((nodeId: number) => NodeBase | null) | null = null;
-export function setNodePeek(fn: (nodeId: number) => NodeBase | null): void {
+// nodeFor's cache hit and nothing else (null on a miss), plus its peek info.
+// Pure by contract: the Wind fast path runs it without re-arming, see fastpath.ts.
+let nodePeekFn: ((nodeId: number, epoch: number) => unknown) | null = null;
+export function setNodePeek(fn: (nodeId: number, epoch: number) => unknown): void {
   nodePeekFn = fn;
 }
-export function nodePeek(nodeId: number): NodeBase | null {
-  return nodePeekFn ? nodePeekFn(nodeId) : null;
+export function nodePeek(nodeId: number, epoch: number): unknown {
+  return nodePeekFn ? nodePeekFn(nodeId, epoch) : null;
 }
 
 export type CollectionSeqKind =
@@ -694,11 +705,18 @@ export function parseFragmentInContext(...args: Parameters<ParseFragmentInContex
 
 type ScopedQuerySelector = typeof ScopedQuerySelectorImpl;
 type ScopedQuerySelectorAll = typeof ScopedQuerySelectorAllImpl;
+type ScopedQueryElements = typeof ScopedQueryElementsImpl;
 let scopedQuerySelectorFn: ScopedQuerySelector | null = null;
 let scopedQuerySelectorAllFn: ScopedQuerySelectorAll | null = null;
-export function setScopedQueries(qs: ScopedQuerySelector, qsa: ScopedQuerySelectorAll): void {
+let scopedQueryElementsFn: ScopedQueryElements | null = null;
+export function setScopedQueries(
+  qs: ScopedQuerySelector,
+  qsa: ScopedQuerySelectorAll,
+  qse: ScopedQueryElements,
+): void {
   scopedQuerySelectorFn = qs;
   scopedQuerySelectorAllFn = qsa;
+  scopedQueryElementsFn = qse;
 }
 export function scopedQuerySelector(
   ...args: Parameters<ScopedQuerySelector>
@@ -709,6 +727,11 @@ export function scopedQuerySelectorAll(
   ...args: Parameters<ScopedQuerySelectorAll>
 ): ReturnType<ScopedQuerySelectorAll> {
   return wired(scopedQuerySelectorAllFn, "scopedQuerySelectorAll")(...args);
+}
+export function scopedQueryElements(
+  ...args: Parameters<ScopedQueryElements>
+): ReturnType<ScopedQueryElements> {
+  return wired(scopedQueryElementsFn, "scopedQueryElements")(...args);
 }
 
 export let AttrCls: AttrConstructor;

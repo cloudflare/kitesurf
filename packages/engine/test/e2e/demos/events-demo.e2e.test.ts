@@ -22,18 +22,18 @@ test("events-demo", async ({ page }) => {
   await page.goto(FIXTURE_URL, { timeout: 15000 });
 
   await page.evaluate(() => {
-    globalThis.__ks_path = [];
-    globalThis.__ks_clickBtn();
+    globalThis.__test_path = [];
+    globalThis.__test_clickBtn();
   });
   const after1 = await page.evaluate(() => ({
-    path: globalThis.__ks_path,
+    path: globalThis.__test_path,
     counter: document.querySelector("#counter").textContent,
   }));
   expect(after1.path, "el.click()").toStrictEqual(expectedPath);
   expect(after1.counter, "counter after click 1").toBe("1");
 
   const btnRect = await page.evaluate(() => {
-    globalThis.__ks_path = [];
+    globalThis.__test_path = [];
     const r = document.querySelector("#btn").getBoundingClientRect();
     return { x: r.x, y: r.y, width: r.width, height: r.height };
   });
@@ -51,7 +51,7 @@ test("events-demo", async ({ page }) => {
     clickCount: 1,
   });
 
-  const path2 = await page.evaluate(() => globalThis.__ks_path);
+  const path2 = await page.evaluate(() => globalThis.__test_path);
 
   const expectedCdpPath = [
     "window:capture",
@@ -64,10 +64,10 @@ test("events-demo", async ({ page }) => {
   expect(path2, "CDP dispatchMouseEvent path").toStrictEqual(expectedCdpPath);
 
   await page.evaluate(() => {
-    globalThis.__ks_path = [];
-    globalThis.__ks_clickBtn();
+    globalThis.__test_path = [];
+    globalThis.__test_clickBtn();
   });
-  const path3 = await page.evaluate(() => globalThis.__ks_path);
+  const path3 = await page.evaluate(() => globalThis.__test_path);
   const expectedPath3 = [
     "window:capture",
     "btn:target",

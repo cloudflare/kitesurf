@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import { nativeDateNow } from "./internals.ts";
 // Tags synchronous operations and reports long PageScript event-loop stalls.
 
 let ops: Map<string, number> | null = null;
@@ -25,14 +26,14 @@ export function installLagWatchdog(): void {
   if (installed) return;
   installed = true;
   ops = new Map();
-  let last = Date.now();
+  let last = nativeDateNow();
   let ticks = 0;
   let maxLag = 0;
-  nativeLog(`[ks-lag] watchdog installed at ${Date.now()}`);
+  nativeLog(`[ks-lag] watchdog installed at ${nativeDateNow()}`);
   setInterval(() => {
     const opsMap = ops;
     if (!opsMap) return;
-    const now = Date.now();
+    const now = nativeDateNow();
     const lag = now - last - TICK_MS;
     last = now;
     ticks++;

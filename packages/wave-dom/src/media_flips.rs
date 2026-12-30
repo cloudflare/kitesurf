@@ -162,6 +162,9 @@ impl Document {
         let guard = self.shared_lock.read();
         self.stylist.flush(&StylesheetGuards::same(&guard));
         drop(guard);
+        if rules.0.is_empty() {
+            return;
+        }
         let found = self.elements_matching(rules);
         if found.is_empty() {
             return;

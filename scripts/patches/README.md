@@ -71,28 +71,15 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 
 | Crate                        | Version        | Upstream                                                  | Source           |
 | ---------------------------- | -------------- | --------------------------------------------------------- | ---------------- |
-| `parley`                     | `0.14.0`       | `linebender/parley`, path `parley/`                       | registry tarball |
-| `parley_engine`              | `0.14.0`       | `linebender/parley`, path `parley_engine/`                | registry tarball |
-| `blitz-dom`                  | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-dom/`            | registry tarball |
-| `blitz-paint`                | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-paint/`          | registry tarball |
-| `blitz-html`                 | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-html/`           | registry tarball |
-| `blitz-traits`               | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-traits/`         | registry tarball |
 | `anyrender`                  | `0.16.0`       | `DioxusLabs/anyrender`, path `crates/anyrender/`          | registry tarball |
 | `anyrender_vello_cpu`        | `0.20.0`       | `DioxusLabs/anyrender`                                    | registry tarball |
-| `taffy`                      | `0.16.1`       | `DioxusLabs/taffy`                                        | registry tarball |
-| `stylo_taffy`                | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/stylo_taffy/`          | registry tarball |
 | `stylo`                      | `0.25.0`       | servo `stylo`                                             | registry tarball |
 | `selectors`                  | `0.43.0`       | servo `selectors`                                         | registry tarball |
 | `string_cache`               | `0.11.0`       | servo `string-cache`                                      | registry tarball |
-| `boa_ast`                    | `0.22.0`       | `boa-dev/boa`, path `core/ast/`                           | registry tarball |
-| `boa_interner`               | `0.22.0`       | `boa-dev/boa`, path `core/interner/`                      | registry tarball |
-| `boa_gc`                     | `0.22.0`       | `boa-dev/boa`, path `core/gc/`                            | registry tarball |
-| `boa_engine`                 | `0.22.0`       | `boa-dev/boa`, path `core/engine/`                        | registry tarball |
-| `boa_parser`                 | `0.22.0`       | `boa-dev/boa`, path `core/parser/`                        | registry tarball |
-| `boa_string`                 | `0.22.0`       | `boa-dev/boa`, path `core/string/`                        | registry tarball |
 | `usvg`                       | `0.51.0`       | `linebender/resvg`, path `crates/usvg/`                   | registry tarball |
 | `vello_common`               | `0.5.0`        | `linebender/vello`, path `vello_common/`                  | registry tarball |
 | `vello_cpu`                  | `0.5.0`        | `linebender/vello`, path `vello_cpu/`                     | registry tarball |
+| `regress`                    | `0.12.0`       | `ridiculousfish/regress`                                  | registry tarball |
 | `jpeg-encoder`               | `0.7.0`        | `vstroebel/jpeg-encoder`                                  | registry tarball |
 | `html5ever`                  | `0.40.1`       | `servo/html5ever`, path `html5ever/`                      | registry tarball |
 | `xml5ever`                   | `0.40.0`       | `servo/html5ever`, path `xml5ever/`                       | registry tarball |
@@ -100,20 +87,13 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `wasm-bindgen-macro-support` | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/macro-support/` | registry tarball |
 | `wasm-bindgen-cli-support`   | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/cli-support/`   | registry tarball |
 | `js-sys`                     | `0.3.107`      | `wasm-bindgen/wasm-bindgen`, path `crates/js-sys/`        | registry tarball |
+| `futures-util`               | `0.3.32`       | `rust-lang/futures-rs`, path `futures-util/`              | registry tarball |
 | `icu_segmenter`              | `2.4.0`        | `unicode-org/icu4x`, path `components/segmenter/`         | registry tarball |
 
 fontique is no longer patched: 0.12 offers every face with the best match's
 attributes, which is what our unicode-range-subset patch did. anyrender_svg is
 no longer patched either: 0.16 composites SVG masks through
 `PaintScene::push_mask_layer`, which our mask patch approximated.
-
-blitz 0.3.0-beta.7 absorbed three more series' worth of work. Its
-`set_stylesheet_media` and `update_stylesheet_media` replace our `<style media>`
-and `<link media>` patches. Its `SvgFontResolver` shapes SVG `<text>` through the
-document's `FontContext`, which replaces our separate usvg font database. usvg
-0.51 applies `pathLength` to dashes itself, so its `pathLength` patch is gone.
-The boa_engine and boa_parser series widen their `icu_normalizer` and
-`icu_properties` pins to 2.4, which parley_engine 0.14 needs.
 
 ## What each series carries
 
@@ -127,38 +107,6 @@ git -C packages/core/target/vendor-patched/<crate>-<version> log
 
 One-line orientation (see each series' patches for the full why):
 
-- **parley** — inline-span box decorations (padding/border/background/
-  radius on text spans) + the per-line span-fragment sidecar the
-  painter consumes; tab-size stops, per-paragraph `dir=auto`,
-  `first_strong_direction`, `truncate_lines` for line-clamp; compact layout
-  buffers, font-family reuse, and replayable line-break summaries.
-- **parley_engine** — the engine halves of the base-direction and tab
-  patches: parley 0.12 moved analysis, bidi and shaping into this crate;
-  packed character flags and compact shaped-text storage.
-- **blitz-dom** — stylo→parley decoration extraction, driving stylo's
-  relative-selector invalidator so `:has()` invalidates, + assorted layout
-  and robustness fixes (placeholder polyfill, float paint-order gate,
-  inline metrics/positioning, font loading, `clear_style_snapshots`
-  cascade-panic recovery, …); compact node storage, offscreen inline-layout
-  eviction and summary replay, release of hidden subtree box state, box-only
-  derived child lists, and compact resident and evicted inline text state;
-  `BlitzNode` exported for embedders that call Stylo's DOM APIs.
-- **blitz-html** — the XHTML sniff stops at the first non-root start
-  tag outside comments and quoted literals, so text later on a minified
-  one-line page cannot route it to the XML parser (`core/src/dom/scan.rs`
-  mirrors the rule); parser accessors for compact element names and attributes;
-  and an opt-in parser scripting flag (`ScriptingHtmlProvider`), so a document
-  whose scripts run keeps `<noscript>` content as text.
-- **blitz-traits** — `NodeId` stored as two `u32` halves, so node storage
-  is 4-byte aligned on wasm32 and node slots carry no padding.
-- **blitz-paint** — paints the span-fragment decorations; canvas
-  background propagation, filled only over the painted surface; SVG
-  background-repeat tiling; unblurred shadows of corner-shaped boxes
-  along their shape; and the
-  `begin_part`/`end_part` markers a consumer needs to know what a rect
-  is FOR (see `anyrender` below); accessors for compact element data,
-  on-demand rebuilding of evicted inline layouts and box-only child-list
-  accessors.
 - **anyrender** — `PaintScene::begin_part`/`end_part`, defaulted to
   no-ops, so the painter can name which part of which element it is
   about to draw instead of the consumer inferring it back from
@@ -173,27 +121,24 @@ One-line orientation (see each series' patches for the full why):
   layer composite (`core/src/paint/scene_replay.rs`). Also skips premultiplying
   opaque images, such as canvas frames, and blurs box shadows with CSS's
   Gaussian deviation and each corner's own radius.
-- **taffy** — layout fixes for floats, grid sizing, absolute grid
-  placement, a host rounding step, lazy per-node cache allocation, and packed
-  populated measurement-cache slots.
-- **stylo_taffy** — map anchor-dependent values to their fallback (or
-  the property's initial value) instead of panicking.
+- **regress** — takes an execution-step budget in its classical backtracker so regex
+  matching charges VM fuel and stops unbounded backtracking deterministically.
+  The later patches make matching faster: ASCII text is matched as bytes, a match is
+  only tried where its first character allows one, and loops and alternatives look at
+  the next character before they save a way back. `Regex::without_hints` turns the
+  last two off, as the reference for Wind's differential tests.
 - **stylo** — `@page` descriptors for the servo build, which omits Gecko-only longhands,
   unstyled-snapshot invalidation tolerance, and a finished
   animation keeping its `animation-fill-mode: forwards` contribution.
 - **string_cache** — `Atom::hash_str` and `precomputed_hash_str`, which hash a
   string as an atom would without interning it, for stylo's id lookups.
-- **boa_ast / boa_parser / boa_string / boa_interner / boa_gc / boa_engine** —
-  load-bearing fixes for the eval-less runtime path (runtime eval always runs on boa),
-  plus interpreter speed and memory work (each patch's message carries
-  its measurements).
 - **jpeg-encoder** — wasm SIMD128 color conversion and fused block
   sampling, DCT, quantization and zigzag, plus portable Huffman writer
   speedups, plus even-pixel-only chroma conversion on 4:2:0 rows, for
   screencast JPEG encoding. Output stays byte-identical
   to upstream.
 - **vello_common** — consecutive fills of one gradient share one colour
-  lookup table, so the thousands of tiles blitz-paint draws for a
+  lookup table, so the thousands of tiles wave-paint draws for a
   repeating gradient do not each allocate their own.
 - **html5ever** — safe `wasm32 +simd128` data-state scanner, cursor-based
   whole-tag/entity fast path in `states::Data`, zero-copy `FastTreeSink` hooks,
@@ -209,7 +154,7 @@ One-line orientation (see each series' patches for the full why):
   `self`, which the glue copies before it returns; `passStringToWasm`
   encodes strings longer than 64 units with `encodeInto`; and strings
   cross as UTF-16 or Latin-1 units (`JsValue::from_utf16`, `from_latin1`,
-  `JsString::to_latin1_or_utf16`, `copy_utf16_into`, …), so boa strings
+  `JsString::to_latin1_or_utf16`, `copy_utf16_into`, …), so Wind strings
   skip UTF-8 and keep lone surrogates. The halves only work together:
   `scripts/wasm-bindgen` builds the CLI from the patched support crate, and
   Bazel and `get-wasm-bindgen.mjs` both use it instead of the upstream
@@ -226,19 +171,19 @@ plain git:
 pnpm run vendor:apply
 
 # Edit, e.g.:
-$EDITOR packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.7/src/document.rs
+$EDITOR packages/core/target/vendor-patched/stylo-0.25.0/src/lib.rs
 
 # Iterate: cargo picks up edits in place. Bazel does not, until the regen.
 (cd packages/core && cargo check --target wasm32-unknown-unknown)
 
 # Once the fix is good, COMMIT it in the vendor tree. The commit
 # message becomes the patch — subject + body explaining why.
-git -C packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.7 add -A
-git -C packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.7 commit
+git -C packages/core/target/vendor-patched/stylo-0.25.0 add -A
+git -C packages/core/target/vendor-patched/stylo-0.25.0 commit
 
 # Write the series back out:
 pnpm run vendor:regen                 # all crates
-pnpm run vendor:regen -- blitz-dom    # one crate only
+pnpm run vendor:regen -- stylo       # one crate only
 
 # Review and commit (in the kitesurf repo):
 git diff -- scripts/patches/
@@ -269,10 +214,10 @@ Run `vendor:regen` before any operation that might wipe the tree
 
 When upstream releases a new version we want:
 
-1. `cargo update -p parley` (or whichever crate) from the repo root
+1. `cargo update -p stylo` (or whichever crate) from the repo root
    to refresh the root `Cargo.lock` against the registry.
 2. Rename the series dir to the new version, e.g.
-   `git mv scripts/patches/parley-0.12.0 scripts/patches/parley-0.12.1`,
+   `git mv scripts/patches/stylo-0.25.0 scripts/patches/stylo-0.25.1`,
    and update the `CRATES` array in
    `scripts/get-patched-vendor-crates.mjs` plus the path in
    the repo-root `Cargo.toml`'s `[patch.crates-io]` block.
@@ -319,9 +264,6 @@ When upstream releases a new version we want:
 ## Why not contribute upstream
 
 We will. Several fixes are marked "should land upstream" in their
-commit messages (stylo invalidation, boa_ast scope analysis, boa_gc
-worklist). The per-commit series makes that mechanical: each patch is
-already a self-contained commit with rationale, ready to cherry-pick
-onto an upstream clone. The parley inline-decoration work goes as a
-follow-up to linebender/parley#208 ("Tracking: Features for Blitz")
-with the algorithm spelled out in a design doc.
+commit messages (stylo invalidation). The per-commit series makes that mechanical:
+each patch is already a self-contained commit with rationale, ready to cherry-pick
+onto an upstream clone.

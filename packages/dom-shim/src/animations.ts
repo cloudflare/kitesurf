@@ -11,7 +11,7 @@ import { isEventListenerAllowed } from "./events/dispatch.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { dom, ksGlobal } from "./state.js";
 import { pageNodeId } from "./registries.js";
-import { ksInternals } from "./internals.js";
+import { ksInternals, nativeDateNow } from "./internals.js";
 
 type TaskScheduler = (fn: () => void, ms: number) => unknown;
 type Direction = "normal" | "reverse" | "alternate" | "alternate-reverse";
@@ -35,7 +35,6 @@ export function setAnimationTaskScheduler(scheduler: TaskScheduler): void {
 // over and the time Rust measures from it agree. In production Date.now freezes within a
 // turn, so deltas around synchronous work read 0.
 // Captured at load: a page that moves Date.now must not latch the timeline's high-water mark.
-const nativeDateNow = Date.now.bind(Date);
 
 function clockMs(): number {
   // updateClockFloor only ever stores a finite number.

@@ -203,6 +203,39 @@ export function rectWithScrollOffset<R extends { x: number; y: number }>(rect: R
   };
 }
 
+export interface WasmRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  hasBox?: boolean;
+}
+
+// Wasm returns each rect as x, y, width, height and a hasBox code: 0 none, 1 false, 2 true.
+function rectAt(numbers: ArrayLike<number>, at: number): WasmRect {
+  const rect: WasmRect = {
+    x: numbers[at],
+    y: numbers[at + 1],
+    width: numbers[at + 2],
+    height: numbers[at + 3],
+  };
+  if (numbers[at + 4] === 1) rect.hasBox = false;
+  else if (numbers[at + 4] === 2) rect.hasBox = true;
+  return rect;
+}
+
+export function rectFromNumbers(numbers: Float64Array | undefined): WasmRect | null {
+  if (!numbers || numbers.length < 5) return null;
+  return rectAt(numbers, 0);
+}
+
+export function rectsFromNumbers(numbers: Float64Array | undefined): WasmRect[] | null {
+  if (!numbers) return null;
+  const rects: WasmRect[] = [];
+  for (let at = 0; at + 5 <= numbers.length; at += 5) rects.push(rectAt(numbers, at));
+  return rects;
+}
+
 export function readGeometry<T>(read: (dom: DomHandle) => T): T | null {
   const dom = geometryDom();
   if (!dom) return null;

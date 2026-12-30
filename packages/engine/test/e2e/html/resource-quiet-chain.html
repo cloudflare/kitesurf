@@ -8,13 +8,13 @@ https://opensource.org/licenses/Apache-2.0
 <h1 id="h">quiet</h1>
 <script>
   var el = document.getElementById("h");
-  globalThis.__ks_mine++;
+  globalThis.__test_mine++;
   setTimeout(function () {
     el.setAttribute("data-step", "1");
-    globalThis.__ks_mine++;
+    globalThis.__test_mine++;
     setTimeout(function () {
       el.setAttribute("data-step", "2");
-      globalThis.__ks_mine++;
+      globalThis.__test_mine++;
       setTimeout(function () {
         el.setAttribute("data-step", "3");
         document.title = "RESOURCE_QUIET_SETTLED";

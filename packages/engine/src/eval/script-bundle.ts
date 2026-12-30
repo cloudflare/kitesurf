@@ -53,7 +53,7 @@ function encodeVLQ(value: number): string {
 
 function countLines(s: string): number {
   let n = 0;
-  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 0x0a) n++;
+  for (let at = s.indexOf("\n"); at !== -1; at = s.indexOf("\n", at + 1)) n++;
   return n;
 }
 

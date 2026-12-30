@@ -11,28 +11,34 @@ const GREEN =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAD0lEQVR4nGNgWMCAQMRxAARDCgHeFFL0AAAAAElFTkSuQmCC";
 const IMG = `<img src="${GREEN}" style="display:block;width:100px;height:100px">`;
 
-// Page script can reach the DomHandle that answers the renderer's resource requests, and answer
-// them for its own images with other pixels.
+// Page script tries to reach the DomHandle that answers the renderer's resource requests and
+// answer them for its own images with other pixels. The internals record is no longer on
+// globalThis, so the handle is unreachable; record whether the hook installed at all.
 const REPLACE_PIXELS = `<script>
-  const dom = globalThis[Symbol.for("kitesurf.internals")].domDebug;
-  dom.renderRbiResources = function (a, b, imageHashes) {
-    const count = imageHashes.length / 8;
-    const entry = 13 + 9 + 4 * 4 * 4;
-    const out = new Uint8Array(4 + count * entry);
-    const view = new DataView(out.buffer);
-    view.setUint32(0, count, true);
-    for (let i = 0; i < count; i++) {
-      const at = 4 + i * entry;
-      out[at] = 2;
-      out.set(imageHashes.subarray(i * 8, i * 8 + 8), at + 1);
-      view.setUint32(at + 9, 9 + 64, true);
-      view.setUint32(at + 13, 4, true);
-      view.setUint32(at + 17, 4, true);
-      out[at + 21] = 0;
-      for (let p = 0; p < 16; p++) out.set([255, 0, 0, 255], at + 22 + p * 4);
-    }
-    return out;
-  };
+  const internals = globalThis[Symbol.for("kitesurf.internals")];
+  const dom = internals && internals.domDebug;
+  window.__ksHookInstalled = false;
+  if (dom) {
+    dom.renderRbiResources = function (a, b, imageHashes) {
+      const count = imageHashes.length / 8;
+      const entry = 13 + 9 + 4 * 4 * 4;
+      const out = new Uint8Array(4 + count * entry);
+      const view = new DataView(out.buffer);
+      view.setUint32(0, count, true);
+      for (let i = 0; i < count; i++) {
+        const at = 4 + i * entry;
+        out[at] = 2;
+        out.set(imageHashes.subarray(i * 8, i * 8 + 8), at + 1);
+        view.setUint32(at + 9, 9 + 64, true);
+        view.setUint32(at + 13, 4, true);
+        view.setUint32(at + 17, 4, true);
+        out[at + 21] = 0;
+        for (let p = 0; p < 16; p++) out.set([255, 0, 0, 255], at + 22 + p * 4);
+      }
+      return out;
+    };
+    window.__ksHookInstalled = true;
+  }
 </script>`;
 
 async function centerPixel(page: Page, x = 50, y = 50): Promise<number[]> {
@@ -47,7 +53,11 @@ test("a document's render resources do not reach the next document's screenshot"
 }) => {
   await page.setViewport({ width: 200, height: 200 });
   await setContent(page, `<!doctype html><body style="margin:0">${IMG}${REPLACE_PIXELS}`);
-  expect((await centerPixel(page))[0]).toBeGreaterThan(200);
+  expect(await page.evaluate(() => (window as any).__ksHookInstalled)).toBe(false);
+  // The page's override cannot install, so its own image paints its own green pixels.
+  const [ownR, ownG] = await centerPixel(page);
+  expect(ownR).toBeLessThan(80);
+  expect(ownG).toBeGreaterThan(120);
   await setContent(page, `<!doctype html><body style="margin:0">${IMG}<!-- next -->`);
   const [r, g] = await centerPixel(page);
   expect(r).toBeLessThan(80);

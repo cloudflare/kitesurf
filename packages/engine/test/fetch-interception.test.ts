@@ -8,6 +8,7 @@ import type { DispatchCtx } from "../src/cdp/dispatch.ts";
 import type { CdpRequest } from "../src/cdp/types.ts";
 import { fetchDomain } from "../src/cdp/fetch.ts";
 import {
+  drainInterception,
   ensureInterception,
   getInterception,
   interceptionMatches,
@@ -132,6 +133,85 @@ function sessionScopeCtx(connectionId: string): DispatchCtx {
     browser: { targets },
   } as unknown as DispatchCtx;
 }
+
+describe("requestPaused delivery", () => {
+  const info = {
+    url: "https://ks.invalid/immediate.json",
+    method: "GET",
+    headers: {},
+    resourceType: "XHR",
+    frameId: "frame-1",
+    networkId: "",
+  };
+
+  it("emits requestPaused once and queues only a failed emit", () => {
+    const connection = "immediate-once";
+    const st = ensureInterception(connection);
+    st.patterns = [{ pattern: "*" }];
+    const sent: string[] = [];
+    let attempts = 0;
+    st.emit = (ev) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("send failed");
+      sent.push(ev.requestId);
+    };
+    try {
+      const failed = registerParked(st, info);
+      expect(attempts).toBe(1);
+      expect(st.pendingEmits.map((e) => e.requestId)).toEqual([failed.interceptionId]);
+      const direct = registerParked(st, info);
+      expect(attempts).toBe(2);
+      expect(sent).toEqual([direct.interceptionId]);
+      expect(st.pendingEmits.map((e) => e.requestId)).toEqual([failed.interceptionId]);
+      drainInterception(connection);
+      expect(sent).toEqual([direct.interceptionId, failed.interceptionId]);
+      expect(st.pendingEmits).toEqual([]);
+      drainInterception(connection);
+      expect(sent).toEqual([direct.interceptionId, failed.interceptionId]);
+      expect(attempts).toBe(3);
+    } finally {
+      unregisterInterception(connection);
+    }
+  });
+
+  it("does not send a queued emit after the connection unregisters", () => {
+    const connection = "immediate-closed";
+    const st = ensureInterception(connection);
+    st.patterns = [{ pattern: "*" }];
+    const sent: string[] = [];
+    let attempts = 0;
+    st.emit = (ev) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("socket closed");
+      sent.push(ev.requestId);
+    };
+    try {
+      registerParked(st, info);
+      expect(attempts).toBe(1);
+      expect(st.pendingEmits.length).toBe(1);
+      unregisterInterception(connection);
+      drainInterception(connection);
+      expect(sent).toEqual([]);
+    } finally {
+      unregisterInterception(connection);
+    }
+  });
+
+  it("queues a request parked before Fetch.enable sets the emit", () => {
+    const connection = "before-enable";
+    const st = ensureInterception(connection);
+    st.patterns = [{ pattern: "*" }];
+    const seen: string[] = [];
+    const early = registerParked(st, info);
+    expect(st.pendingEmits.map((e) => e.requestId)).toEqual([early.interceptionId]);
+    st.emit = (ev) => seen.push(ev.requestId);
+    const later = registerParked(st, info);
+    expect(seen).toEqual([later.interceptionId]);
+    drainInterception(connection);
+    expect(seen).toEqual([later.interceptionId, early.interceptionId]);
+    unregisterInterception(connection);
+  });
+});
 
 describe("fetch interception session scope", () => {
   const url = "https://ks.invalid/data.json";

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 13:03:26 +0000
+Subject: [PATCH] restore a closed group when backtracking
+
+Closing a group did not save its state, so a backreference inside the group, as in /(a?\1)a/, read a
+stale end after backtracking and missed matches.
+---
+ src/classicalbacktrack.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index 981c1f9..857fce8 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -882,6 +882,11 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
+                     &Insn::EndCaptureGroup(cg_idx) => {
+                         let cg = self.s.groups.mat(cg_idx as usize);
++                        // A backreference inside this group must see it open again after backtracking.
++                        self.bts.push(BacktrackInsn::SetCaptureGroup {
++                            id: cg_idx,
++                            data: *cg,
++                        });
+                         if Dir::FORWARD {
+                             debug_assert!(
+                                 cg.start_matched(),

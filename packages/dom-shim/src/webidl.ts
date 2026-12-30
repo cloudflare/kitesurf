@@ -53,7 +53,7 @@ const isNodeLike = (v: unknown): v is object =>
   !hasOwn.call(v, "constructor") &&
   typeof Reflect.get(v, "nodeType") === "number";
 
-function makeBrandCheck(proto: object, duck: boolean | undefined): BrandCheck {
+export function makeBrandCheck(proto: object, duck: boolean | undefined): BrandCheck {
   return {
     // isPrototypeOf answers false for a primitive, so `v != null` keeps
     // the result and gives the call its Object.
@@ -109,7 +109,7 @@ const unwrappedOps = new WeakMap<Function, Function>();
 
 // The wrappers are method shorthand: a function expression would have a prototype property and
 // could be called with new, which tells a page that an operation is not native.
-function brandWrapOp(
+export function brandWrapOp(
   fn: Function,
   key: string,
   required: number | undefined,
@@ -156,7 +156,7 @@ function brandWrapOp(
   return wrapped;
 }
 
-function brandWrapAccessor(
+export function brandWrapAccessor(
   fn: Function,
   kind: "get" | "set",
   key: string,

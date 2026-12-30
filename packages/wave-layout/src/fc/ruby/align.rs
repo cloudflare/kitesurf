@@ -36,10 +36,9 @@ fn nested_column(fragments: &FragmentTree, id: FragmentId) -> Option<NestedColum
 }
 
 fn run_glyphs(fragments: &FragmentTree, start: u32, len: u32) -> &[FragmentGlyph] {
-    let glyphs = fragments.glyphs();
-    let from = (start as usize).min(glyphs.len());
-    let to = from.saturating_add(len as usize).min(glyphs.len());
-    &glyphs[from..to]
+    let from = start as usize;
+    let to = from.saturating_add(len as usize);
+    fragments.glyphs().get(from..to).unwrap_or(&[])
 }
 
 /// The characters of a part and which of them belong to each line item. The items of a nested
@@ -257,9 +256,8 @@ impl Stretch {
             line.item_start = line.item_start.saturating_add(item_base);
         }
         let (start, len) = ctx.fragments.push_lines(lines);
-        if let Some(fragment) = ctx.fragments.get_mut(frag) {
-            fragment.set_payload(FragmentPayload::LineRange { start, len });
-        }
+        ctx.fragments
+            .set_payload_above(frag, FragmentPayload::LineRange { start, len });
     }
 
     fn move_item(&mut self, ctx: &mut LayoutCtx<'_>, item: &mut LineItem, (from, to): (f32, f32)) {

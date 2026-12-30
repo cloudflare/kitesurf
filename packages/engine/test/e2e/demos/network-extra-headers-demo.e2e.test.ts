@@ -16,7 +16,7 @@ test("network-extra-headers-demo", async ({ page }) => {
 
   await page.goto(ECHO, { timeout: 15000 });
 
-  const docHeaders = await page.evaluate(() => globalThis.__ks_doc_headers);
+  const docHeaders = await page.evaluate(() => globalThis.__test_doc_headers);
   expect(docHeaders["x-test-flavour"] === "salty", "doc fetch carries x-test-flavour").toBeTruthy();
   expect(
     docHeaders["x-custom-auth"] === "Bearer demo-token",
@@ -29,8 +29,8 @@ test("network-extra-headers-demo", async ({ page }) => {
   ).toBeTruthy();
 
   const subHeaders = await page.evaluate(async () => {
-    await globalThis.__ks_fetch_ready;
-    return globalThis.__ks_fetch_headers;
+    await globalThis.__test_fetch_ready;
+    return globalThis.__test_fetch_headers;
   });
   expect(
     subHeaders["x-test-flavour"] === "salty",
@@ -48,7 +48,7 @@ test("network-extra-headers-demo", async ({ page }) => {
 
   await page.setExtraHTTPHeaders({});
   await page.goto(ECHO, { timeout: 15000 });
-  const docHeaders2 = await page.evaluate(() => globalThis.__ks_doc_headers);
+  const docHeaders2 = await page.evaluate(() => globalThis.__test_doc_headers);
   expect(
     docHeaders2["x-test-flavour"] === undefined && docHeaders2["x-custom-auth"] === undefined,
     "extras cleared on next navigate",

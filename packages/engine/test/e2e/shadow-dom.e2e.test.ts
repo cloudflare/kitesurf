@@ -8,7 +8,7 @@ import html from "./html/shadow-dom.html?raw";
 
 test("shadow DOM: attach semantics + encapsulation + scoped styles", async ({ page }) => {
   await setContent(page, html, { waitUntil: "domcontentloaded" });
-  const flags = await page.evaluate(() => (globalThis as any).__ks_shadow);
+  const flags = await page.evaluate(() => (globalThis as any).__test_shadow);
   expect(flags.litTplChild).toBe(true);
   expect(flags.litTplMarkerData).toBe("?lit$999$");
   expect(flags.litWalk).toBe("e:p|c:?lit$999$");
@@ -42,7 +42,7 @@ test("shadow DOM: attach semantics + encapsulation + scoped styles", async ({ pa
   });
 
   const slots = await page.evaluate(() => {
-    const out = (globalThis as any).__ks_shadow;
+    const out = (globalThis as any).__test_shadow;
     const card: any = document.querySelector("x-card");
     const _rootText = card.shadowRoot.host === card ? card.shadowRoot.textContent || "" : "";
     return {

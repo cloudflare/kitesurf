@@ -4,6 +4,8 @@
 
 //! Break collection and fragment slicing for multi-column layout.
 
+use core::cmp::Ordering;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::box_tree::{BoxKind, BoxTree};
@@ -446,21 +448,51 @@ fn is_monolithic(kind: BoxKind, style: &BoxStyle) -> bool {
         || is_scroll_container(style.overflow_y)
 }
 
+/// Sort one list of break positions and drop the ones within `EPS` of their neighbour.
+fn sort_positions(values: &mut Vec<f32>, dedup: bool) {
+    if values.len() < 2 {
+        return;
+    }
+    let ordered = values
+        .windows(2)
+        .all(|pair| pair[0].total_cmp(&pair[1]) != Ordering::Greater);
+    if !ordered {
+        values.sort_unstable_by(f32::total_cmp);
+    }
+    if dedup {
+        values.dedup_by(|a, b| (*a - *b).abs() < EPS);
+    }
+}
+
+/// Sort pairs by their start, keeping equal starts in the order they came.
+fn sort_by_start(values: &mut [(f32, f32)]) {
+    if values.len() < 2 {
+        return;
+    }
+    let ordered = values
+        .windows(2)
+        .all(|pair| pair[0].0.total_cmp(&pair[1].0) != Ordering::Greater);
+    if !ordered {
+        stable_by(values, &mut |a: &(f32, f32), b: &(f32, f32)| {
+            a.0.total_cmp(&b.0)
+        });
+    }
+}
+
 pub(super) fn sort_breaks(breaks: &mut Breaks) {
-    let mut total = |a: &f32, b: &f32| a.total_cmp(b);
-    stable_by(&mut breaks.cuts, &mut total);
-    breaks.cuts.dedup_by(|a, b| (*a - *b).abs() < EPS);
-    stable_by(&mut breaks.forced, &mut total);
-    breaks.forced.dedup_by(|a, b| (*a - *b).abs() < EPS);
-    stable_by(&mut breaks.avoid_before, &mut total);
-    breaks.avoid_before.dedup_by(|a, b| (*a - *b).abs() < EPS);
-    stable_by(&mut breaks.glued, &mut total);
-    stable_by(&mut breaks.content_ends, &mut total);
-    stable_by(&mut breaks.bottoms, &mut total);
-    let mut pair = |a: &(f32, f32), b: &(f32, f32)| a.0.total_cmp(&b.0);
-    stable_by(&mut breaks.edges, &mut pair);
-    stable_by(&mut breaks.margins, &mut pair);
-    breaks.open_cuts = open_cuts(breaks);
+    sort_positions(&mut breaks.cuts, true);
+    sort_positions(&mut breaks.forced, true);
+    sort_positions(&mut breaks.avoid_before, true);
+    sort_positions(&mut breaks.glued, false);
+    sort_positions(&mut breaks.content_ends, false);
+    sort_positions(&mut breaks.bottoms, false);
+    sort_by_start(&mut breaks.edges);
+    sort_by_start(&mut breaks.margins);
+    breaks.open_cuts = if breaks.cuts.is_empty() {
+        Vec::new()
+    } else {
+        open_cuts(breaks)
+    };
 }
 
 /// Where the rows of a table are, in order, with the space around them left out.
@@ -504,9 +536,7 @@ fn note_row_spacing(
 ) -> Option<f32> {
     let mut spans = Vec::new();
     row_spans(boxes, tree, id, top, axis, &mut spans);
-    stable_by(&mut spans, &mut |a: &(f32, f32), b: &(f32, f32)| {
-        a.0.total_cmp(&b.0)
-    });
+    sort_by_start(&mut spans);
     let (first, last) = (spans.first()?.0, spans.last()?.1);
     if first > top + EPS {
         breaks.edges.push((top, first));
@@ -590,9 +620,7 @@ fn note_rows(
             }
         }
     }
-    stable_by(&mut spans, &mut |a: &(f32, f32), b: &(f32, f32)| {
-        a.0.total_cmp(&b.0)
-    });
+    sort_by_start(&mut spans);
     let &(first, mut last) = spans.first()?;
     for &(start, end) in &spans {
         breaks.note_margin(Some(last), start);
@@ -876,9 +904,7 @@ fn earlier_cut(breaks: &Breaks, start: f32, avoided: f32) -> Option<f32> {
 fn open_cuts(breaks: &Breaks) -> Vec<f32> {
     let ranges = breaks.avoid.iter().chain(&breaks.monolithic);
     let mut ranges: Vec<(f32, f32)> = ranges.chain(&breaks.edges).copied().collect();
-    stable_by(&mut ranges, &mut |a: &(f32, f32), b: &(f32, f32)| {
-        a.0.total_cmp(&b.0)
-    });
+    sort_by_start(&mut ranges);
     let mut ranges = ranges.into_iter().peekable();
     let mut covered_to = f32::NEG_INFINITY;
     let is_open = |cut: &f32| {
@@ -1793,11 +1819,9 @@ fn split_fragment_at(
         } else {
             top.border_rect.height = top_extent;
         }
-        top.set_payload(top_payload);
     }
-    if let Some(bottom) = tree.get_mut(bottom_id) {
-        bottom.set_payload(bottom_payload);
-    }
+    tree.set_payload_above(frag_id, top_payload);
+    tree.set_payload_above(bottom_id, bottom_payload);
     if matches!(bottom_payload, FragmentPayload::LineRange { .. }) {
         made.fresh.insert(bottom_id);
     }

@@ -8,6 +8,7 @@
 // Named-globals helpers live at module scope.
 
 import { makeStyleDeclaration, type StyleDeclarationBackend } from "./style-declaration.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 import {
   ksGlobal,
   ksGlobalByKey,
@@ -75,28 +76,75 @@ import {
   WINDOW_EVENT_HANDLERS,
   EXTRA_EVENT_HANDLERS,
 } from "./event-handler-names.js";
+import { nativeDate, nativeDateNow } from "./internals.js";
+import { brandWrapAccessor, brandWrapOp, makeBrandCheck } from "./webidl.js";
 
 const runtimeToString = Function.prototype.toString;
 
-// History validation must not read URL intrinsics after page code can replace them.
+// Window URL parsing must not read URL intrinsics after page code can replace them.
 const HistoryURL = URL;
 const historyString = String;
 const historyApply = Reflect.apply;
-function historyUrlGetter(name: "href" | "origin" | "protocol"): (this: URL) => string {
+type HistoryUrlPart =
+  | "href"
+  | "origin"
+  | "protocol"
+  | "host"
+  | "hostname"
+  | "port"
+  | "pathname"
+  | "search"
+  | "hash";
+function historyUrlGetter(name: HistoryUrlPart): (this: URL) => string {
   const getter = Object.getOwnPropertyDescriptor(HistoryURL.prototype, name)?.get;
   if (typeof getter !== "function") throw new Error(`URL ${name} getter unavailable`);
   return getter;
 }
-const historyHref = historyUrlGetter("href");
-const historyOrigin = historyUrlGetter("origin");
-const historyProtocol = historyUrlGetter("protocol");
+function historyUrlSetter(
+  name: "hash" | "pathname" | "search",
+): (this: URL, value: string) => void {
+  const setter = Object.getOwnPropertyDescriptor(HistoryURL.prototype, name)?.set;
+  if (typeof setter !== "function") throw new Error(`URL ${name} setter unavailable`);
+  return setter;
+}
+const historyUrlParts: Record<HistoryUrlPart, (this: URL) => string> = {
+  href: historyUrlGetter("href"),
+  origin: historyUrlGetter("origin"),
+  protocol: historyUrlGetter("protocol"),
+  host: historyUrlGetter("host"),
+  hostname: historyUrlGetter("hostname"),
+  port: historyUrlGetter("port"),
+  pathname: historyUrlGetter("pathname"),
+  search: historyUrlGetter("search"),
+  hash: historyUrlGetter("hash"),
+};
+const historyHref = historyUrlParts.href;
+const historyOrigin = historyUrlParts.origin;
+const historyProtocol = historyUrlParts.protocol;
+const historyHashSetter = historyUrlSetter("hash");
+const historyPathnameSetter = historyUrlSetter("pathname");
+const historySearchSetter = historyUrlSetter("search");
+const historyToString = HistoryURL.prototype.toString;
 
-export function locUrl(): URL | null {
+function historyUrlText(url: URL): string {
+  return historyApply(historyToString, url, []);
+}
+
+function historyUrlPart(url: URL | null, part: HistoryUrlPart): string {
+  if (!url) return "";
+  return historyApply(historyUrlParts[part], url, []);
+}
+
+function parseHistoryUrl(input: string, base?: string): URL | null {
   try {
-    return new URL(getCurrentUrl());
+    return base === undefined ? new HistoryURL(input) : new HistoryURL(input, base);
   } catch {
     return null;
   }
+}
+
+export function locUrl(): URL | null {
+  return parseHistoryUrl(getCurrentUrl());
 }
 
 export function locationMutate(
@@ -109,27 +157,29 @@ export function locationMutate(
   if (!cur) return;
   let next: URL;
   let kind: "hash" | "navigate";
+  const curText = historyUrlText(cur);
   try {
     if (component === "href") {
-      next = new URL(value, cur.toString());
-      const samePage = next.toString().split("#")[0] === cur.toString().split("#")[0];
+      next = new HistoryURL(value, curText);
+      const nextText = historyUrlText(next);
+      const samePage = nextText.split("#")[0] === curText.split("#")[0];
       // The current URL loads again only when it has no fragment to navigate to.
-      const reloads = next.toString() === cur.toString() && !next.toString().includes("#");
+      const reloads = nextText === curText && !nextText.includes("#");
       kind = samePage && !reloads ? "hash" : "navigate";
     } else {
-      next = new URL(cur.toString());
+      next = new HistoryURL(curText);
       if (component === "hash") {
         const stripped = value.startsWith("#") ? value.slice(1) : value;
-        next.hash = stripped;
+        historyApply(historyHashSetter, next, [stripped]);
         // Setting the fragment that is already there does not navigate, so `:target` stays even
         // when pushState brought that fragment.
-        if (next.toString() === cur.toString()) return;
+        if (historyUrlText(next) === curText) return;
         kind = "hash";
       } else if (component === "pathname") {
-        next.pathname = value;
+        historyApply(historyPathnameSetter, next, [value]);
         kind = "navigate";
       } else if (component === "search") {
-        next.search = value;
+        historyApply(historySearchSetter, next, [value]);
         kind = "navigate";
       } else {
         return;
@@ -138,11 +188,11 @@ export function locationMutate(
   } catch {
     return;
   }
-  const url = next.toString();
+  const url = historyUrlText(next);
   // A document that is still loading takes no new entry unless the user acts, so a page that
   // redirects does not trap the back button. https://html.spec.whatwg.org/#location-object-navigate
   const redirects = readyState !== "complete" && !getInternalState().dispatchingUserEvent;
-  const replaces = replace || redirects || url === cur.toString();
+  const replaces = replace || redirects || url === curText;
   if (kind === "navigate") {
     if (replaces) setCurrentUrl(url, kind, "replace");
     else setCurrentUrl(url, kind);
@@ -174,7 +224,9 @@ type LocationSurface = Pick<
   | "toString"
 >;
 
-export const location: LocationSurface = Object.create(Object.prototype);
+const locationBrand = Object.create(Object.prototype);
+export const location: LocationSurface = Object.create(locationBrand);
+const isLocation = makeBrandCheck(locationBrand, false);
 
 // Shared callbacks preserve getter identity across DocumentImpl instances.
 export function __ks_documentImpl_location_get(): LocationSurface {
@@ -191,7 +243,20 @@ function requireUrl(method: "assign" | "replace", present: number): void {
   );
 }
 
-Object.defineProperties(location, {
+const locationMethods = {
+  assign(url: unknown): void {
+    // eslint-disable-next-line prefer-rest-params
+    requireUrl("assign", arguments.length);
+    locationMutate("href", String(url));
+  },
+  replace(url: unknown): void {
+    // eslint-disable-next-line prefer-rest-params
+    requireUrl("replace", arguments.length);
+    locationMutate("href", String(url), true);
+  },
+};
+
+const locationDescriptors: PropertyDescriptorMap = {
   href: {
     get: () => getCurrentUrl(),
     set: (v: unknown) => locationMutate("href", String(v)),
@@ -199,28 +264,36 @@ Object.defineProperties(location, {
     configurable: false,
   },
   origin: {
-    get: () => (documentOpaqueOrigin ? "null" : (locUrl()?.origin ?? "")),
+    get: () => (documentOpaqueOrigin ? "null" : historyUrlPart(locUrl(), "origin")),
     enumerable: true,
     configurable: false,
   },
-  protocol: { get: () => locUrl()?.protocol ?? "", enumerable: true, configurable: false },
-  host: { get: () => locUrl()?.host ?? "", enumerable: true, configurable: false },
-  hostname: { get: () => locUrl()?.hostname ?? "", enumerable: true, configurable: false },
-  port: { get: () => locUrl()?.port ?? "", enumerable: true, configurable: false },
+  protocol: {
+    get: () => historyUrlPart(locUrl(), "protocol"),
+    enumerable: true,
+    configurable: false,
+  },
+  host: { get: () => historyUrlPart(locUrl(), "host"), enumerable: true, configurable: false },
+  hostname: {
+    get: () => historyUrlPart(locUrl(), "hostname"),
+    enumerable: true,
+    configurable: false,
+  },
+  port: { get: () => historyUrlPart(locUrl(), "port"), enumerable: true, configurable: false },
   pathname: {
-    get: () => locUrl()?.pathname ?? "",
+    get: () => historyUrlPart(locUrl(), "pathname"),
     set: (v: unknown) => locationMutate("pathname", String(v)),
     enumerable: true,
     configurable: false,
   },
   search: {
-    get: () => locUrl()?.search ?? "",
+    get: () => historyUrlPart(locUrl(), "search"),
     set: (v: unknown) => locationMutate("search", String(v)),
     enumerable: true,
     configurable: false,
   },
   hash: {
-    get: () => locUrl()?.hash ?? "",
+    get: () => historyUrlPart(locUrl(), "hash"),
     set: (v: unknown) => locationMutate("hash", String(v)),
     enumerable: true,
     configurable: false,
@@ -238,19 +311,13 @@ Object.defineProperties(location, {
     configurable: false,
   },
   assign: {
-    value(url: unknown) {
-      requireUrl("assign", arguments.length);
-      locationMutate("href", String(url));
-    },
+    value: locationMethods.assign,
     writable: false,
     enumerable: true,
     configurable: false,
   },
   replace: {
-    value(url: unknown) {
-      requireUrl("replace", arguments.length);
-      locationMutate("href", String(url), true);
-    },
+    value: locationMethods.replace,
     writable: false,
     enumerable: true,
     configurable: false,
@@ -264,7 +331,16 @@ Object.defineProperties(location, {
     enumerable: true,
     configurable: false,
   },
-});
+};
+for (const [key, desc] of Object.entries(locationDescriptors)) {
+  if (desc.get) desc.get = brandWrapAccessor(desc.get, `get ${key}`, isLocation);
+  if (desc.set) desc.set = brandWrapAccessor(desc.set, `set ${key}`, isLocation);
+  // valueOf is Object.prototype.valueOf, which does not brand-check its receiver.
+  if (key !== "valueOf" && typeof desc.value === "function") {
+    desc.value = brandWrapOp(desc.value, undefined, isLocation);
+  }
+}
+Object.defineProperties(location, locationDescriptors);
 
 Object.defineProperty(location, Symbol.toPrimitive, {
   value: undefined,
@@ -326,13 +402,13 @@ export function applyLocalCookieWrite(raw: unknown): void {
     const attrVal = seg.slice(seqEq + 1).trim();
     if (attrName === "max-age") {
       const ma = Number(attrVal);
-      if (Number.isFinite(ma)) expiresAt = Date.now() + ma * MS_PER_SECOND;
+      if (Number.isFinite(ma)) expiresAt = nativeDateNow() + ma * MS_PER_SECOND;
     } else if (attrName === "expires" && expiresAt == null) {
-      const t = Date.parse(attrVal);
+      const t = nativeDate.parse(attrVal);
       if (Number.isFinite(t)) expiresAt = t;
     }
   }
-  const isDelete = expiresAt != null && expiresAt <= Date.now();
+  const isDelete = expiresAt != null && expiresAt <= nativeDateNow();
 
   const parts = cookieString ? cookieString.split("; ").filter(Boolean) : [];
   let replaced = false;
@@ -727,7 +803,7 @@ function buildWindow(document: DocumentImpl) {
     onLine: true,
     cookieEnabled: false,
     sendBeacon(url: string, _data?: string | object | null) {
-      new URL(url, getCurrentUrl());
+      new HistoryURL(url, getCurrentUrl());
       return true;
     },
   };
@@ -832,7 +908,7 @@ function buildWindow(document: DocumentImpl) {
       });
     },
     get fetch() {
-      return globalThis.fetch;
+      return ksGlobal.fetch;
     },
     getComputedStyle(element: Idl.Element, pseudoArg?: string | null) {
       return windowObj[GET_COMPUTED_STYLE_INTERNAL](element, pseudoArg, false);
@@ -1038,10 +1114,9 @@ function buildWindow(document: DocumentImpl) {
         },
         getOwnPropertyDescriptor(_t, prop) {
           if (typeof prop !== "string") return undefined;
-          const map = resolve();
-          if (!map) return undefined;
           const value = lookup(prop);
-          if (value === "" && !map.has(prop)) return undefined;
+          // Wind asks for the descriptor of each property it reads; `resolve` computes them all.
+          if (value === "" && !resolve()?.has(prop)) return undefined;
           return {
             value,
             writable: false,
@@ -1145,7 +1220,8 @@ function buildWindow(document: DocumentImpl) {
     get requestAnimationFrame(): unknown {
       const g = ksGlobal.requestAnimationFrame;
       if (typeof g === "function") return g;
-      return (rafFallbackFn ??= (cb) => setTimeout(() => cb(Date.now()), RAF_FALLBACK_DELAY_MS));
+      return (rafFallbackFn ??= (cb) =>
+        setTimeout(() => cb(nativeDateNow()), RAF_FALLBACK_DELAY_MS));
     },
     set requestAnimationFrame(v: unknown) {
       ksGlobalByKey.requestAnimationFrame = v;
@@ -1177,7 +1253,7 @@ function buildWindow(document: DocumentImpl) {
           ? windowObj.document.baseURI
           : undefined;
       try {
-        new URL(raw, base);
+        new HistoryURL(raw, base);
       } catch {
         throw new ksGlobal.DOMException(
           "Failed to execute 'open' on 'Window': '" + raw + "' is not a valid URL.",
@@ -1319,11 +1395,7 @@ function buildWindow(document: DocumentImpl) {
   // matches an opaque origin, and MessageEvent.origin serializes it as "null".
   const ownOrigin = (() => {
     if (documentOpaqueOrigin) return "null";
-    try {
-      return new URL(getCurrentUrl() || pageUrl || "").origin;
-    } catch {
-      return "";
-    }
+    return historyUrlPart(parseHistoryUrl(getCurrentUrl() || pageUrl || ""), "origin");
   })();
   type PmDomExceptionCtor = new (message?: string, name?: string) => Error;
   type PmStructuredClone = (value: unknown, options?: { transfer: ArrayBuffer[] }) => unknown;
@@ -1333,7 +1405,7 @@ function buildWindow(document: DocumentImpl) {
     __ksTransfer?: () => object;
   }
   const pmDomException = (msg: string, name: string): Error => {
-    const DE = (globalThis as { DOMException?: PmDomExceptionCtor }).DOMException;
+    const DE = (ksGlobal as { DOMException?: PmDomExceptionCtor }).DOMException;
     return typeof DE === "function" ? new DE(msg, name) : Object.assign(new Error(msg), { name });
   };
   const pmDataCloneError = (msg: string): Error => pmDomException(msg, "DataCloneError");
@@ -1347,14 +1419,14 @@ function buildWindow(document: DocumentImpl) {
   const pmCheckTargetOrigin = (t: unknown): string => {
     const s = t === undefined ? "/" : String(t);
     if (s === "*" || s === "/") return s;
-    try {
-      return new URL(s).origin;
-    } catch {
+    const parsed = parseHistoryUrl(s);
+    if (!parsed) {
       throw pmDomException(
         `Failed to execute 'postMessage' on 'Window': Invalid target origin '${s}'.`,
         "SyntaxError",
       );
     }
+    return historyApply(historyOrigin, parsed, []);
   };
   const pmConvertTransfer = (raw: unknown): object[] => {
     if (raw === undefined) return [];
@@ -1407,7 +1479,7 @@ function buildWindow(document: DocumentImpl) {
     message: unknown,
     transfer: readonly object[],
   ): { cloned: unknown; ports: Idl.MessagePort[] } => {
-    const MP = (globalThis as { MessagePort?: unknown }).MessagePort;
+    const MP = (ksGlobal as { MessagePort?: unknown }).MessagePort;
     const seen = new Set<object>();
     const buffers: ArrayBuffer[] = [];
     const ports: PmTransferablePort[] = [];
@@ -1428,7 +1500,7 @@ function buildWindow(document: DocumentImpl) {
         throw pmDataCloneError("Value is not transferable.");
       }
     }
-    const SC = (globalThis as { structuredClone?: PmStructuredClone }).structuredClone;
+    const SC = (ksGlobal as { structuredClone?: PmStructuredClone }).structuredClone;
     let cloned: unknown;
     if (typeof SC === "function") {
       cloned = buffers.length ? SC(message, { transfer: buffers }) : SC(message);
@@ -1524,9 +1596,13 @@ function buildWindow(document: DocumentImpl) {
   // These setters stand in for writable data members and assign the page global itself, so an
   // heir's write must not reach them: it lands on the heir, as a data member's would.
   const globalSetters = new WeakSet<object>();
-  for (const name of ["requestAnimationFrame", "cancelAnimationFrame"]) {
-    const set = Reflect.getOwnPropertyDescriptor(windowObj, name)?.set;
-    if (set) globalSetters.add(set);
+  // The getters of those members and of fetch. Their descriptors read as the data members they are
+  // in a browser, because an heir's write in evaluated code follows the descriptor.
+  const dataMemberGetters = new WeakSet<object>();
+  for (const name of ["fetch", "requestAnimationFrame", "cancelAnimationFrame"]) {
+    const member = Reflect.getOwnPropertyDescriptor(windowObj, name);
+    if (member?.set) globalSetters.add(member.set);
+    if (member?.get) dataMemberGetters.add(member.get);
   }
   // A transparent Proxy over the window is no heir: its writes still land on the window itself.
   // The walk is bounded because a prototype chain through a Proxy can be cyclic.
@@ -1577,6 +1653,16 @@ function buildWindow(document: DocumentImpl) {
       configurable: true,
     });
   };
+  // Block engine-internal symbols and non-allowlisted `__ks_*`/`__memprof*` keys on Window.
+  const isBlockedInternalKey = (prop: PropertyKey): boolean => {
+    if (typeof prop === "symbol") {
+      if (prop === KS_INTERNALS_SYM || prop === KS_PAGE_PROXIES_SYM) return true;
+      const key = origSymbolKeyFor(prop);
+      return typeof key === "string" && key.startsWith("kitesurf.");
+    }
+    if (typeof prop !== "string") return false;
+    return isBlockedHostKey(prop);
+  };
   // Preserve target descriptors before global fallback to satisfy Window's Proxy invariants.
   // Assigning "__proto__" must define a normal member instead of replacing the prototype.
   const assignMember = (target: object, prop: PropertyKey, value: unknown): void => {
@@ -1594,14 +1680,30 @@ function buildWindow(document: DocumentImpl) {
 
   const window: WindowObj = new Proxy(windowObj, {
     has(_t, prop) {
-      if (prop in windowObj || prop in globalThis) return true;
+      if (isBlockedInternalKey(prop)) return false;
+      if (prop in windowObj || prop in ksGlobal) return true;
       return namedAccess(prop) !== undefined;
     },
+    ownKeys(t) {
+      const keys = Reflect.ownKeys(t).filter((key) => !isBlockedInternalKey(key));
+      if (windowGlobalBaseline === null || !Reflect.isExtensible(t)) return keys;
+      const seen = new Set(keys);
+      for (const key of Reflect.ownKeys(ksGlobal)) {
+        if (isBlockedInternalKey(key) || windowGlobalBaseline.has(key) || seen.has(key)) continue;
+        keys.push(key);
+      }
+      return keys;
+    },
     get(_t, prop) {
+      if (isBlockedInternalKey(prop)) return undefined;
       if (prop in windowObj) {
         const v = windowObj[prop];
         if (typeof v !== "function") return v;
-        if (Reflect.get(v, KS_NO_BIND) || pageAssigned.has(v)) return v;
+        if (isReadOnlyImportKey(prop) || Reflect.get(v, KS_NO_BIND) || pageAssigned.has(v)) {
+          return v;
+        }
+        // Pages call a bare `hasOwnProperty.call(other, key)`, so these keep the caller's receiver.
+        if (v === Reflect.get(Object.prototype, prop)) return v;
         if (typeof prop === "string" && windowHandlerNames.has(prop)) return v;
         try {
           if (v.prototype && v.prototype.constructor === v) return v;
@@ -1614,7 +1716,7 @@ function buildWindow(document: DocumentImpl) {
         return own;
       }
       const v = ksGlobalByKey[prop];
-      if (v === undefined && !(prop in globalThis)) {
+      if (v === undefined && !(prop in ksGlobal)) {
         const named = namedAccess(prop);
         if (named !== undefined) return named;
         return undefined;
@@ -1622,29 +1724,32 @@ function buildWindow(document: DocumentImpl) {
       if (typeof v !== "function") return v;
       if (pageAssigned.has(v)) return v;
       try {
-        if (Object.prototype.hasOwnProperty.call(v, "prototype") && v.prototype != null) {
+        if (origHasOwnProperty.call(v, "prototype") && v.prototype != null) {
           return v;
         }
       } catch {}
       const cached = boundFromGlobal.get(v);
       if (cached) return cached;
       if (!isRuntimeNative(v)) return v;
-      // Preserve globalThis as receiver for runtime-native functions exposed through this fallback.
-      const bound = bindKeepingIdlShape(v, globalThis);
+      // Keep the realm global as receiver for runtime-native functions exposed by this fallback.
+      const bound = bindKeepingIdlShape(v, ksGlobal);
       getInternalState().markNative?.(bound, typeof prop === "string" ? prop : "");
       boundFromGlobal.set(v, bound);
       return bound;
     },
     getOwnPropertyDescriptor(t, prop) {
+      if (isBlockedInternalKey(prop)) return undefined;
       const own = Object.getOwnPropertyDescriptor(t, prop);
-      if (own) return own;
-      const el = namedAccess(prop);
-      if (el !== undefined) {
-        return { value: el, writable: true, enumerable: false, configurable: true };
+      if (own?.get && dataMemberGetters.has(own.get)) {
+        const { enumerable, configurable } = own;
+        return { value: Reflect.get(window, prop), writable: true, enumerable, configurable };
       }
-      return undefined;
+      if (own) return own;
+      // Names of elements are inherited, not own, so a page variable can take the same name.
+      return pageGlobalDescriptor(prop, Reflect.isExtensible(t));
     },
     set(_t, prop, value, receiver) {
+      if (isBlockedInternalKey(prop) || isReadOnlyImportKey(prop)) return false;
       const guard = Reflect.getOwnPropertyDescriptor(windowObj, prop);
       if (receiver !== window && inheritsFromWindow(receiver)) {
         return setOnHeir(guard, prop, value, receiver);
@@ -1667,9 +1772,22 @@ function buildWindow(document: DocumentImpl) {
           return false;
         }
       }
+      if (prop === "globalThis") {
+        try {
+          Object.defineProperty(windowObj, prop, {
+            value,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        } catch {}
+        return true;
+      }
       const onWindow = prop in windowObj;
       const onGlobal = prop in ksGlobal;
       if (typeof value === "function") pageAssigned.add(value);
+      // Only a setter can throw here. An assignment would also throw for a read-only property, and
+      // V8 parses a whole script again to give such an error its position.
       if (onWindow) {
         try {
           assignMember(windowObj, prop, value);
@@ -1677,17 +1795,22 @@ function buildWindow(document: DocumentImpl) {
       }
       if (onGlobal || !onWindow) {
         try {
-          assignMember(ksGlobalByKey, prop, value);
+          assignMember(ksGlobal, prop, value);
         } catch {}
       }
       return true;
     },
+    deleteProperty(t, prop) {
+      if (isBlockedInternalKey(prop) || isReadOnlyImportKey(prop)) return false;
+      return Reflect.deleteProperty(t, prop);
+    },
     defineProperty(_t, prop, desc) {
+      if (isBlockedInternalKey(prop) || isReadOnlyImportKey(prop)) return false;
       const mirror =
         typeof prop === "string" &&
         desc &&
         ("value" in desc || desc.get !== undefined || desc.set !== undefined) &&
-        !Object.prototype.hasOwnProperty.call(windowObj, prop) &&
+        !origHasOwnProperty.call(windowObj, prop) &&
         !(prop in ksGlobal);
       if (desc && typeof desc.value === "function") pageAssigned.add(desc.value);
       const ok = Reflect.defineProperty(windowObj, prop, desc);
@@ -1699,7 +1822,7 @@ function buildWindow(document: DocumentImpl) {
       if (ok && mirror) {
         try {
           if ("value" in desc) {
-            assignMember(ksGlobalByKey, prop, desc.value);
+            assignMember(ksGlobal, prop, desc.value);
           } else {
             Reflect.defineProperty(ksGlobal, prop, {
               get: desc.get ? () => windowObj[prop] : undefined,
@@ -1714,10 +1837,18 @@ function buildWindow(document: DocumentImpl) {
           }
         } catch {}
       }
+      // The bridge compares V8's descriptor to tell a page replacement from Wind's own, so the
+      // page's flags must reach V8's realm for a language name.
+      if (ok && typeof prop === "string" && prop in ksGlobal && languageGlobalNames.has(prop)) {
+        try {
+          Reflect.defineProperty(ksGlobal, prop, desc);
+        } catch {}
+      }
       return ok;
     },
   });
 
+  markPageProxy(window);
   setWindowObj(windowObj);
   setWindowProxy(window);
 
@@ -1744,21 +1875,99 @@ interface NamedProperties {
 const origHasOwnProperty = Object.prototype.hasOwnProperty;
 // Captured at module load before installNativeToString patches Function.prototype.toString.
 const origFnToString = Function.prototype.toString;
+const origSymbolKeyFor = Symbol.keyFor;
+const KS_INTERNALS_SYM = Symbol.for("kitesurf.internals");
+const KS_PAGE_PROXIES_SYM = Symbol.for("kitesurf.bridge.pageProxies");
 let namedGetterSource: string | null = null;
 let namedSetterSource: string | null = null;
 
 // Reused across Object.defineProperty calls so large documents avoid one descriptor object per id.
-const NAMED_PROP_DESC: PropertyDescriptor = {
-  configurable: true,
-  // Chrome keeps named properties off the global's own keys, and every enumeration here
-  // already skips them; enumerating this object would only add ids to a for-in over the
-  // global.
-  enumerable: false,
-  get: undefined,
-  set: undefined,
-};
+// A null prototype keeps page getters and setters on Object.prototype out of descriptor conversion.
+const NAMED_PROP_DESC: PropertyDescriptor = Object.create(null);
+NAMED_PROP_DESC.configurable = true;
+// Chrome keeps named properties off the global's own keys, and every enumeration here already
+// skips them; enumerating this object would only add ids to a for-in over the global.
+NAMED_PROP_DESC.enumerable = false;
+NAMED_PROP_DESC.get = undefined;
+NAMED_PROP_DESC.set = undefined;
 
 let namedProperties: NamedProperties | null = null;
+
+// Globals the host had before page scripts ran; later globalThis own properties are page globals.
+let windowGlobalBaseline: Set<PropertyKey> | null = null;
+
+// Mirrors is_language_global in packages/wind/src/vm/global_declarations.rs. A define on one of
+// these names through the window must reach V8's realm too, so the bridge can compare descriptors.
+const languageGlobalNames = new Set(
+  (
+    "Object Function Array String Number Boolean Symbol BigInt Math JSON Reflect Proxy Promise " +
+    "Date RegExp Map Set WeakMap WeakSet WeakRef FinalizationRegistry Iterator ArrayBuffer " +
+    "SharedArrayBuffer DataView Atomics Intl Int8Array Uint8Array Uint8ClampedArray Int16Array " +
+    "Uint16Array Int32Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array " +
+    "BigUint64Array Error TypeError RangeError ReferenceError SyntaxError EvalError URIError " +
+    "AggregateError SuppressedError DisposableStack AsyncDisposableStack parseInt parseFloat " +
+    "isNaN isFinite encodeURI encodeURIComponent decodeURI decodeURIComponent escape unescape " +
+    "eval globalThis undefined NaN Infinity"
+  ).split(" "),
+);
+/** Returns whether a string key is an engine-rewritten page import helper allowed on globalThis. */
+export function isAllowedImportKey(key: string): boolean {
+  if (key === "__ks_import" || key === "__ks_resolve_import_map") return true;
+  if (!key.startsWith("__ks_import_") || key.length <= 12) return false;
+  for (let i = 12; i < key.length; i++) {
+    const code = key.charCodeAt(i);
+    const hex =
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x46) ||
+      (code >= 0x61 && code <= 0x66);
+    if (!hex) return false;
+  }
+  return true;
+}
+
+/** Returns whether a global host key must stay non-writable and non-configurable for page code. */
+export function isReadOnlyImportKey(prop: PropertyKey): boolean {
+  return prop === "__ks_import" || prop === "__ks_resolve_import_map";
+}
+
+/** Returns whether a string key on Window is a blocked engine-internal name. */
+export function isBlockedHostKey(key: string): boolean {
+  if (isAllowedImportKey(key)) return false;
+  return (
+    key.startsWith("__ks_") ||
+    key.startsWith("__KS_") ||
+    key.startsWith("__Ks_") ||
+    key.startsWith("__memprof")
+  );
+}
+
+/** Snapshots the host globals so page-added globalThis properties show as window own properties. */
+export function captureWindowGlobalBaseline(): void {
+  windowGlobalBaseline = new Set(Reflect.ownKeys(ksGlobal));
+}
+
+function pageGlobalDescriptor(
+  prop: PropertyKey,
+  extensible: boolean,
+): PropertyDescriptor | undefined {
+  if (!extensible) return undefined;
+  const desc = Reflect.getOwnPropertyDescriptor(ksGlobal, prop);
+  if (desc === undefined) return undefined;
+  if (desc.get !== undefined || desc.set !== undefined) {
+    return {
+      get: desc.get,
+      set: desc.set,
+      enumerable: desc.enumerable ?? false,
+      configurable: true,
+    };
+  }
+  return {
+    value: desc.value,
+    writable: desc.writable ?? false,
+    enumerable: desc.enumerable ?? false,
+    configurable: true,
+  };
+}
 
 function isOwnedNamedAccessor(desc: PropertyDescriptor | undefined): boolean {
   if (
@@ -2149,6 +2358,6 @@ function markNoBind<F extends object>(fn: F, idlName?: string): F {
 
 function assertWindowReceiver(self: unknown) {
   if (self === null || self === undefined) return;
-  if (self === stateWindowObj || self === windowProxy || self === globalThis) return;
+  if (self === stateWindowObj || self === windowProxy || self === ksGlobal) return;
   throw new TypeError("Illegal invocation");
 }

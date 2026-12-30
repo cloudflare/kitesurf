@@ -37,9 +37,9 @@ test("page-script-demo", async ({ page }) => {
 
   expect(messages[2]?.text, "message[2] reports helper(3) = 30").toContain("helper(3) = 30");
 
-  const marker = await page.evaluate(() => globalThis.__ks_marker);
-  console.log("[ps] globalThis.__ks_marker via page.evaluate =", marker);
-  expect(marker, "globalThis.__ks_marker shared with Runtime.evaluate").toBe(2);
+  const marker = await page.evaluate(() => globalThis.__test_marker);
+  console.log("[ps] globalThis.__test_marker via page.evaluate =", marker);
+  expect(marker, "globalThis.__test_marker shared with Runtime.evaluate").toBe(2);
 
   const h1 = await page.evaluate(() => {
     const el = document.querySelector("#hdr");

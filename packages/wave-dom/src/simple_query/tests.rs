@@ -1,0 +1,246 @@
+use markup5ever::{local_name, LocalName};
+use style::context::QuirksMode;
+use url::Url;
+
+use super::SimpleQuery;
+use crate::parse::parse_xml;
+use crate::{Document, NamespaceId, NodeId, ShadowRootMode, Viewport};
+
+fn page(body: &str) -> Document {
+    Document::from_html(&format!("<!doctype html><body>{body}</body>"))
+}
+
+fn by_id(doc: &Document, id: &str) -> NodeId {
+    doc.get_element_by_id(id).expect(id)
+}
+
+fn create(doc: &mut Document, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
+    let node = doc.create_element(LocalName::from(tag), NamespaceId::Html, None);
+    for (name, value) in attrs {
+        doc.set_attr(node, LocalName::from(*name), NamespaceId::None, None, value);
+    }
+    node
+}
+
+/// The ids `selector` matches below `scope`, once the direct walk, the public entry points
+/// and Stylo's own walk over the parsed selector have all agreed on them.
+fn matched_in<'a>(doc: &'a Document, scope: NodeId, selector: &str) -> Vec<&'a str> {
+    let list = doc.try_parse_selector_list(selector).expect(selector);
+    let stylo = doc.query_selector_all_in_raw(scope, &list);
+    let stylo_first = doc.query_selector_in_raw(scope, &list);
+    let query = SimpleQuery::parse(doc, selector).expect(selector);
+    assert_eq!(query.all(doc, scope), stylo, "all {selector:?}");
+    assert_eq!(query.first(doc, scope), stylo_first, "first {selector:?}");
+    assert_eq!(stylo.first().copied(), stylo_first, "order {selector:?}");
+    assert_eq!(doc.query_selector_all(scope, selector), Ok(stylo.clone()));
+    assert_eq!(doc.query_selector(scope, selector), Ok(stylo_first));
+    stylo
+        .into_iter()
+        .map(|node| doc.attr(node, &local_name!("id")).unwrap_or(""))
+        .collect()
+}
+
+fn matched<'a>(doc: &'a Document, selector: &str) -> Vec<&'a str> {
+    matched_in(doc, doc.root(), selector)
+}
+
+#[test]
+fn class_tokens_split_on_ascii_whitespace_only() {
+    let doc = page(concat!(
+        "<a id=one class=foo></a><b id=two class='foo foo'></b>",
+        "<a id=tab class='x\tfoo'></a><a id=newline class='foo\ny'></a>",
+        "<a id=feed class='x\x0cfoo\x0cy'></a><a id=padded class='  foo  '></a>",
+        "<a id=none></a><a id=empty class=''></a><a id=blank class=' \t'></a>",
+        "<a id=prefix class='foobar foo-bar'></a><a id=upper class=FOO></a>",
+        "<a id=nbsp class='foo\u{a0}x'></a><a id=vt class='foo\x0bx'></a>",
+    ));
+    let all = ["one", "two", "tab", "newline", "feed", "padded"];
+    assert_eq!(matched(&doc, ".foo"), all);
+    assert_eq!(matched(&doc, " \t.foo\n\x0c"), all);
+    let links = ["one", "tab", "newline", "feed", "padded"];
+    assert_eq!(matched(&doc, "a.foo"), links);
+    assert_eq!(matched(&doc, "A.foo"), links);
+    assert_eq!(matched(&doc, "b.foo"), ["two"]);
+    assert_eq!(matched(&doc, ".FOO"), ["upper"]);
+    assert_eq!(matched(&doc, ".foo-bar"), ["prefix"]);
+    assert!(matched(&doc, ".missing").is_empty());
+    assert!(matched(&doc, "i.foo").is_empty());
+}
+
+#[test]
+fn class_queries_see_later_attribute_changes() {
+    let mut doc = page("<p id=a class='foo a-long-class-name'></p><p id=b></p>");
+    let (a, b) = (by_id(&doc, "a"), by_id(&doc, "b"));
+    assert_eq!(matched(&doc, "p.a-long-class-name"), ["a"]);
+    let class = local_name!("class");
+    doc.set_attr(b, class.clone(), NamespaceId::None, None, "foo");
+    assert_eq!(matched(&doc, ".foo"), ["a", "b"]);
+    doc.remove_attr(a, &class, NamespaceId::None);
+    assert_eq!(matched(&doc, ".foo"), ["b"]);
+    assert!(matched(&doc, ".a-long-class-name").is_empty());
+}
+
+#[test]
+fn only_quirks_mode_folds_class_case() {
+    let mut doc = page("<p id=a class=Foo></p><p id=b class=foo></p><i id=c class=FOO></i>");
+    for mode in [QuirksMode::NoQuirks, QuirksMode::LimitedQuirks] {
+        doc.set_quirks_mode(mode);
+        assert_eq!(matched(&doc, ".foo"), ["b"]);
+        assert_eq!(matched(&doc, "P.Foo"), ["a"]);
+    }
+    doc.set_quirks_mode(QuirksMode::Quirks);
+    for selector in [".foo", ".Foo", ".fOO"] {
+        assert_eq!(matched(&doc, selector), ["a", "b", "c"]);
+    }
+    assert_eq!(matched(&doc, "p.FOO"), ["a", "b"]);
+    assert_eq!(matched(&doc, "I.foo"), ["c"]);
+    assert!(matched(&doc, ".fo").is_empty());
+}
+
+#[test]
+fn foreign_names_fold_case_and_verbatim_names_do_not() {
+    let mut doc = page(concat!(
+        "<svg id=svg class=k><linearGradient id=grad class='k g'></linearGradient>",
+        "<foreignObject id=fo class=k><div id=div class=k></div></foreignObject></svg>",
+        "<math id=math class=k></math>",
+    ));
+    let verbatim = create(&mut doc, "DIV", &[("id", "verbatim"), ("class", "k")]);
+    assert!(doc.append_child(by_id(&doc, "svg"), verbatim));
+    let all = ["svg", "grad", "fo", "div", "verbatim", "math"];
+    assert_eq!(matched(&doc, ".k"), all);
+    assert_eq!(matched(&doc, "linearGradient.g"), ["grad"]);
+    assert_eq!(matched(&doc, "lineargradient.g"), ["grad"]);
+    assert_eq!(matched(&doc, "linearGradient"), ["grad"]);
+    assert_eq!(matched(&doc, "lineargradient"), ["grad"]);
+    assert_eq!(matched(&doc, "div"), ["div"]);
+    assert_eq!(matched(&doc, "DIV"), ["div"]);
+    assert_eq!(matched(&doc, "div.k"), ["div"]);
+    assert_eq!(matched(&doc, "MATH.k"), ["math"]);
+}
+
+#[test]
+fn xml_documents_compare_names_exactly() {
+    let doc = parse_xml(
+        concat!(
+            "<html xmlns='http://www.w3.org/1999/xhtml'><Foo id='upper' class='k'/>",
+            "<foo id='lower' class='k K'/><o:Foo xmlns:o='urn:o' id='other' class='k'/></html>",
+        ),
+        Url::parse("about:blank").expect("static URL"),
+        Viewport::default(),
+    );
+    assert_eq!(matched(&doc, "Foo"), ["upper", "other"]);
+    assert_eq!(matched(&doc, "foo"), ["lower"]);
+    assert_eq!(matched(&doc, "Foo.k"), ["upper", "other"]);
+    assert_eq!(matched(&doc, "foo.k"), ["lower"]);
+    assert_eq!(matched(&doc, ".k"), ["upper", "lower", "other"]);
+    assert_eq!(matched(&doc, ".K"), ["lower"]);
+}
+
+#[test]
+fn template_contents_replace_children_only_with_scripting() {
+    let mut doc = page(concat!(
+        "<div id=a><template id=t1 class=k><p id=p1 class=k></p><template id=t2>",
+        "<p id=p2 class=k></p></template><p id=p3 class=k></p></template>",
+        "<template id=t3></template><p id=p4 class=k></p></div><p id=p5 class=k></p>",
+    ));
+    let (t1, t3) = (by_id(&doc, "t1"), by_id(&doc, "t3"));
+    for template in [t1, t3] {
+        let child = create(&mut doc, "p", &[("id", "child"), ("class", "k")]);
+        assert!(doc.append_child(template, child));
+    }
+    let (root, a) = (doc.root(), by_id(&doc, "a"));
+    let within = ["p1", "p2", "p3", "p4"];
+    assert_eq!(matched_in(&doc, a, "p.k"), within);
+    assert_eq!(matched_in(&doc, root, "p.k")[4..], ["p5"]);
+    assert_eq!(matched_in(&doc, a, ".k")[0], "t1");
+    assert_eq!(matched_in(&doc, t1, ".k"), ["p1", "p2", "p3"]);
+    assert!(matched_in(&doc, t3, ".k").is_empty());
+
+    doc.set_scripting(false);
+    assert_eq!(matched_in(&doc, a, "p.k"), ["child", "child", "p4"]);
+    assert_eq!(matched_in(&doc, t3, ".k"), ["child"]);
+}
+
+#[test]
+fn shadow_roots_and_slot_assignments_are_not_followed() {
+    let mut doc = page("<div id=host><i id=light class=k></i></div><i id=after class=k></i>");
+    let host = by_id(&doc, "host");
+    let shadow = doc
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow root attaches");
+    let slot = create(&mut doc, "slot", &[("id", "slot"), ("class", "k")]);
+    let fallback = create(&mut doc, "i", &[("id", "fallback"), ("class", "k")]);
+    assert!(doc.append_child(slot, fallback));
+    assert!(doc.append_child(shadow, slot));
+    doc.flush_slot_assignments();
+    assert_eq!(doc.assigned_slot(by_id(&doc, "light")), Some(slot));
+
+    assert_eq!(matched(&doc, ".k"), ["light", "after"]);
+    assert_eq!(matched_in(&doc, host, "i.k"), ["light"]);
+    assert_eq!(matched_in(&doc, shadow, ".k"), ["slot", "fallback"]);
+    assert_eq!(matched_in(&doc, slot, ".k"), ["fallback"]);
+}
+
+#[test]
+fn subtree_queries_exclude_the_scope_and_its_siblings() {
+    let mut doc = page("<p id=attached class=k></p>");
+    let holder = create(&mut doc, "div", &[("id", "holder"), ("class", "k")]);
+    let scope = create(&mut doc, "div", &[("id", "scope"), ("class", "k")]);
+    let inner = create(&mut doc, "p", &[("id", "inner"), ("class", "k")]);
+    let sibling = create(&mut doc, "p", &[("id", "sibling"), ("class", "k")]);
+    assert!(doc.append_child(holder, scope));
+    assert!(doc.append_child(scope, inner));
+    assert!(doc.append_child(holder, sibling));
+    assert_eq!(matched_in(&doc, scope, ".k"), ["inner"]);
+    let in_holder = matched_in(&doc, holder, ".k");
+    assert_eq!(in_holder, ["scope", "inner", "sibling"]);
+    assert_eq!(matched_in(&doc, holder, "p.k"), ["inner", "sibling"]);
+    assert!(matched_in(&doc, inner, ".k").is_empty());
+    assert_eq!(matched(&doc, ".k"), ["attached"]);
+}
+
+#[test]
+fn the_walk_stops_at_the_first_match() {
+    let doc = page("<p id=a></p><p id=b class=k></p><p id=c class=k></p>");
+    let query = SimpleQuery::parse(&doc, "p.k").expect("simple");
+    let mut seen = Vec::new();
+    let found = query.visit(&doc, doc.root(), |id| {
+        seen.push(id);
+        true
+    });
+    assert_eq!(found, Some(by_id(&doc, "b")));
+    assert_eq!(seen, [by_id(&doc, "b")]);
+    assert_eq!(query.first(&doc, doc.root()), found);
+}
+
+#[test]
+fn other_selectors_still_meet_the_parser() {
+    let mut doc = page("<p id=a class=k></p>");
+    let a = by_id(&doc, "a");
+    let digit = create(&mut doc, "i", &[("class", "1a")]);
+    let accent = create(&mut doc, "i", &[("class", "\u{e9}t\u{e9}")]);
+    let dash = create(&mut doc, "i", &[("class", "-x")]);
+    for child in [digit, accent, dash] {
+        assert!(doc.append_child(a, child));
+    }
+    let root = doc.root();
+    for invalid in ["", ".", "p.", ". k", ".1a", "1p.k", ".k.", ".k,", "p..k"] {
+        assert!(SimpleQuery::parse(&doc, invalid).is_none(), "{invalid}");
+        assert!(doc.query_selector(root, invalid).is_err(), "{invalid}");
+        assert!(doc.query_selector_all(root, invalid).is_err(), "{invalid}");
+    }
+    for (parsed, node) in [
+        (".\\31 a", digit),
+        (".\u{e9}t\u{e9}", accent),
+        (".-x", dash),
+        (".\\6b", a),
+        ("p.k.k", a),
+        ("*.k", a),
+        ("body .k", a),
+        (".k:first-child", a),
+    ] {
+        assert!(SimpleQuery::parse(&doc, parsed).is_none(), "{parsed:?}");
+        assert_eq!(doc.query_selector(root, parsed), Ok(Some(node)));
+        assert_eq!(doc.query_selector_all(root, parsed), Ok(vec![node]));
+    }
+}

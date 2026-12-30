@@ -5,7 +5,7 @@
 // Tracks DOM and paint mutation sequences and runs post-mutation hooks.
 
 import { getInternalState } from "../internal-state.js";
-import { ksInternals } from "../internals.js";
+import { ksInternals, nativeDateNow } from "../internals.js";
 import {
   bumpSelectSeq,
   liveAdoptedWrapper,
@@ -147,6 +147,7 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
   if (typeof hint !== "object" && hint !== "data" && hint !== "paint" && hint !== "style") {
     cs.childSeq = (cs.childSeq | 0) + 1;
   }
+  cs.lastMutationAt = nativeDateNow();
   if (typeof hint === "object") {
     if (hint.attribute === "style") {
       inlineStyleInvalidator?.(typeof hint.node === "number" ? hint.node : -1);

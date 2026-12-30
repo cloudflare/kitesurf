@@ -51,8 +51,8 @@ test("<name>", async ({ page }) => {
 - **Assert with vitest `expect()`** — not a hand-rolled `check()` /
   `process.exitCode`.
 - `page.evaluate(fn)` runs `fn` in the page (browser globals: `document`,
-  `window`, …). Under the pool, page eval goes through **boa** (the prod
-  path), not native V8 — write assertions that hold under boa.
+  `window`, …). Under the pool, page eval goes through **Wind** (the prod
+  path), not native V8 — write assertions that hold under Wind.
 
 ## Fixtures
 

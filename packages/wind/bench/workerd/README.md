@@ -1,0 +1,44 @@
+# Benchmarks of the engine alone
+
+They run Wind in `workerd`, as Wasm with explicit bounds checks and the allocator of the shipped
+core, and compare two builds of it.
+
+| Suite        | Programs                                                               |
+| ------------ | ---------------------------------------------------------------------- |
+| `octane`     | the 15 benchmarks of Octane 2                                          |
+| `jetstream`  | JetStream 3, without the workloads that need Wasm, workers or `Intl`   |
+| `operations` | `operations/basic.js`, and groups of everyday operations on small data |
+
+Bazel downloads Octane, JetStream and `workerd` at fixed versions (`MODULE.bazel`). Their files stay
+in the download: some of Octane's are under the GPL and must not be copied into this repository.
+
+## Compare two builds
+
+```bash
+git switch --detach <base>
+node packages/wind/bench/workerd/bench.mjs --save-baseline
+git switch <branch>
+node packages/wind/bench/workerd/bench.mjs --warm
+node packages/wind/bench/workerd/bench.mjs octane-richards operations-json --warm
+```
+
+The base needs this directory too. Without a saved baseline, the command only reports the times of
+the current build. `bazel test //packages/wind/bench/workerd:octane` runs a suite once, as a check.
+
+- **Cold** is the first run in a new process. **`--warm`** runs the workload in another instance
+  first, so V8 has compiled the code, as for most sessions of a long-lived process.
+- One test measures both builds on one machine, and the order changes with every run. `--pairs`
+  repeats the test, usually on other machines.
+- Every build does the same fixed amount of work (`steps.mjs`).
+
+## Read the result
+
+A row shows the median change over all pairs and in how many of them the new build was faster. It
+counts as `faster` or `SLOWER` from 5% on, if three quarters of at least 24 pairs agree. Anything
+else is noise. With this many rows, a few cross that line by chance, so repeat a run before you trust
+one. Fewer pairs give no verdict: with 8, a build compared with itself had 69 such rows of 629.
+
+Compare numbers from the same run only: machines differ more than builds do.
+
+The last table has the size of the Wasm memory, and the live bytes at their peak. The size depends on
+when the collector runs, so a difference below 5% says little; the live bytes are steadier.

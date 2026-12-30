@@ -53,13 +53,17 @@ fn chunks(table: &LayoutTable) -> usize {
 #[test]
 fn a_page_of_any_size_keeps_a_small_layout_for_each_box() {
     assert_eq!(size_of::<LayoutCacheEntry>(), 24);
+    assert_eq!(
+        size_of::<crate::fragment::chunked_map::Chunk<LayoutCacheEntry>>(),
+        56
+    );
     let count = 300_000;
     let layouts: Vec<_> = (0..count).map(|index| (index, 7, index)).collect();
     let cache = cache_of(&layouts);
     assert_eq!(cache.len(), count as usize);
     assert_eq!(found(&cache, count - 1, 7), Some(fragment(count - 1)));
     let bytes = cache.last.heap_bytes();
-    assert!(bytes <= 27 * count as usize, "{bytes} bytes");
+    assert!(bytes <= 25 * count as usize, "{bytes} bytes");
     assert_eq!(cache.laid_out.capacity(), 0);
 }
 
@@ -70,7 +74,7 @@ fn boxes_without_a_layout_take_almost_no_memory() {
     let cache = cache_of(&layouts);
     assert_eq!(cache.len(), count as usize);
     let bytes = cache.last.heap_bytes();
-    assert!(bytes <= 34 * count as usize, "{bytes} bytes");
+    assert!(bytes <= 27 * count as usize, "{bytes} bytes");
 }
 
 #[test]

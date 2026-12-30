@@ -10,6 +10,7 @@ import { getInternalState } from "./internal-state.js";
 import { ksEventCtors, ksGlobal, ksGlobalByKey, state } from "./state.ts";
 import { pushException } from "./exception-buffer.ts";
 import type { DomRect as Rect } from "./types.ts";
+import { nativeDateNow } from "./internals.ts";
 
 const MIN_VISIBILITY_DELAY_MS = 100;
 
@@ -395,7 +396,7 @@ function emptyEntry(observer: ObserverInstance, target: any): EntryData {
   // Nothing in another document has a place in this one, and there the root has no rect either.
   const isElsewhere = root?.nodeType === 9 && root !== target.ownerDocument;
   return {
-    time: Number(ksGlobal.performance?.now?.()) || Date.now(),
+    time: Number(ksGlobal.performance?.now?.()) || nativeDateNow(),
     target,
     rootBounds: isElsewhere ? zeroRect() : rootBounds(observer, installedWindow),
     boundingClientRect: zeroRect(),
@@ -414,7 +415,7 @@ function rectAt(numbers: Float64Array, at: number): Rect {
 function entryAt(numbers: Float64Array, observer: ObserverInstance, target: any): EntryData {
   const intersectionRatio = numbers[RATIO_AT];
   return {
-    time: Number(ksGlobal.performance?.now?.()) || Date.now(),
+    time: Number(ksGlobal.performance?.now?.()) || nativeDateNow(),
     target,
     rootBounds: numbers[0] === 1 ? rectAt(numbers, ROOT_RECT_AT) : null,
     boundingClientRect: rectAt(numbers, TARGET_RECT_AT),
@@ -568,7 +569,7 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
     return;
   }
   if (kind === "layout") return;
-  const now = Date.now();
+  const now = nativeDateNow();
   if (now - lastForcedAt < forcedBackoffMs) {
     stats.skipped++;
     return;

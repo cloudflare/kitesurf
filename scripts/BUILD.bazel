@@ -122,8 +122,11 @@ js_library(
 js_library(
     name = "wasm_build_helpers",
     srcs = [
+        "bridge-glue.mjs",
         "get-patched-vendor-crates.mjs",
         "get-wasm-bindgen.mjs",
+        "own-collections.mjs",
+        "wasm-branch-hints.mjs",
         "wasm-opt.mjs",
         "wasm-str-glue.mjs",
     ],
@@ -140,11 +143,58 @@ js_library(
     visibility = ["//visibility:public"],
 )
 
+js_library(
+    name = "captured_builtins",
+    srcs = ["captured-builtins.mjs"],
+    visibility = ["//visibility:public"],
+)
+
+js_library(
+    name = "own_collections",
+    srcs = ["own-collections.mjs"],
+    visibility = ["//visibility:public"],
+)
+
+# Bazel's Node has the exception handling that the core Wasm uses behind this flag.
+_CORE_WASM_NODE_OPTIONS = ["--experimental-wasm-exnref"]
+
 js_binary(
     name = "build_wasm",
-    data = [":wasm_build_helpers"],
+    data = [
+        ":wasm_build_helpers",
+        "//packages/dom-shim:minify",
+        ":captured_builtins",
+    ],
     entry_point = "build-wasm.mjs",
+    node_options = _CORE_WASM_NODE_OPTIONS,
     visibility = ["//packages/core/pkg:__pkg__"],
+)
+
+js_binary(
+    name = "wasm_branch_hints",
+    entry_point = "wasm-branch-hints.mjs",
+    node_options = _CORE_WASM_NODE_OPTIONS,
+    visibility = ["//visibility:public"],
+)
+
+js_binary(
+    name = "realm_image",
+    entry_point = "realm-image.mjs",
+    node_options = _CORE_WASM_NODE_OPTIONS,
+    visibility = ["//packages/core/pkg:__pkg__"],
+)
+
+js_test(
+    name = "realm_image_test",
+    size = "medium",
+    data = [
+        "realm-image.mjs",
+        "//packages/core/pkg",
+        "//packages/core/pkg:wasm_pkg_unprepared",
+    ],
+    entry_point = "realm-image.test.mjs",
+    node_options = _CORE_WASM_NODE_OPTIONS,
+    visibility = ["//:__pkg__"],
 )
 
 js_binary(
@@ -435,12 +485,14 @@ js_library(
 
 _HELPERS_DATA = glob(["*.mjs"]) + [
     "lint/scope.mjs",
+    "//packages/dom-shim:minify",
     # wasm-opt.test.mjs compares the JS sha256 pin with the Bazel pin.
     "//:module_bazel",
     # check-public-imports.mjs parses imports with the TypeScript compiler, and
     # engine-e2e-config.test.mjs loads the engine's e2e vitest config.
     "//:node_modules/typescript",
     "//packages/engine:e2e_config",
+    "//scripts/hotpath:bridge_cases_source",
     # wpt-engine.test.mjs serves a dist through the engine server, and workerd-config.test.mjs
     # reads wrangler.jsonc with wrangler and runs the generated config on the server's workerd.
     "//packages/engine-server:pkg",
@@ -463,6 +515,7 @@ node_test(
             "page-renderer-pdf-stream.test.mjs",
             "page-script-startup-input.test.mjs",
             "page-script-frame-bitmap-gate.test.mjs",
+            "realm-image.test.mjs",
             "page-script-document-url.test.mjs",
             "wpt-compare.test.mjs",
         ],

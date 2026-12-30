@@ -449,22 +449,21 @@ fn thirty_nested_percent_svgs_finish() {
 
 #[test]
 fn deeply_nested_svgs_return_a_matrix_without_overflow() {
-    let dom = page("<!DOCTYPE html><style>body { margin: 0 }</style><body></body>");
-    let body = query_selector_id(&dom, "body");
-    let mut node = add(
-        &dom,
-        body,
-        "svg",
-        &[("width", "400"), ("height", "200")],
-        "",
-    );
-    for _ in 0..5_000 {
-        let attributes = [("width", "50%"), ("height", "50%")];
-        node = add(&dom, node, "svg", &attributes, "");
-    }
-    let matrix = dom.svg_matrix(node, true);
-    assert_eq!(matrix.len(), 6);
-    assert!(matrix.iter().all(|number| number.is_finite()), "{matrix:?}");
+    // Box building goes one level deeper per element, and only the wasm stops before the stack ends.
+    let run = std::thread::Builder::new().stack_size(256 << 20).spawn(|| {
+        let dom = page("<!DOCTYPE html><style>body { margin: 0 }</style><body></body>");
+        let body = query_selector_id(&dom, "body");
+        let size = [("width", "400"), ("height", "200")];
+        let mut node = add(&dom, body, "svg", &size, "");
+        for _ in 0..5_000 {
+            let attributes = [("width", "50%"), ("height", "50%")];
+            node = add(&dom, node, "svg", &attributes, "");
+        }
+        let matrix = dom.svg_matrix(node, true);
+        assert_eq!(matrix.len(), 6);
+        assert!(matrix.iter().all(|number| number.is_finite()), "{matrix:?}");
+    });
+    run.expect("thread").join().expect("test");
 }
 
 #[test]

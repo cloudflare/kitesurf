@@ -29,6 +29,7 @@ import {
   DOCUMENT_ID,
   scopedQuerySelector,
   scopedQuerySelectorAll,
+  scopedQueryElements,
   nextSyntheticId,
   fastpathMarkSpecial,
   createElementInternal,
@@ -113,7 +114,6 @@ import {
   KsMessageEvent,
   KsStorageEvent,
   KsTextEvent,
-  KsTouchEvent,
   eventState,
 } from "./events/event.js";
 import {
@@ -154,7 +154,7 @@ import {
   usableBaseURL,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
-import { ksInternals } from "./internals.js";
+import { ksInternals, nativeDate } from "./internals.js";
 import {
   deferReactions,
   enterSuppressedCloneUpgrades,
@@ -1089,7 +1089,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
     return makeClassCollection(() => {
       try {
-        return Array.from<Element>(scopedQuerySelectorAll(DOCUMENT_ID, sel));
+        return scopedQueryElements(DOCUMENT_ID, sel);
       } catch {
         return [];
       }
@@ -3055,7 +3055,7 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
   // The response's Last-Modified header isn't kept, so this is the current
   // time, in the spec's format.
   get lastModified() {
-    return formatLastModified(new Date());
+    return formatLastModified(new nativeDate());
   },
   // The legacy colors reflect the body's text, link, vlink, alink and
   // bgcolor attributes, with null as "". Without a body they read "" and
@@ -3277,9 +3277,6 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
         break;
       case "textevent":
         ev = new KsTextEvent("");
-        break;
-      case "touchevent":
-        ev = new KsTouchEvent("");
         break;
       default:
         throw new DOMException(

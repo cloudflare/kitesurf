@@ -5,10 +5,9 @@
 //! What font lookups found before. Text outside ASCII picks a font for every cluster, and pages
 //! repeat the same few families and characters all the time.
 
-use std::hash::Hasher;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::FxHashMap;
 use skrifa::{FontRef, MetadataProvider};
 
 use super::{FontStyle, RegisteredFont};
@@ -18,9 +17,7 @@ const SLOTS: usize = 512;
 const SLOT_MIX: u64 = 0x517c_c1b7_2722_0a95;
 const PAGE_BITS: u32 = 8;
 const PAGE_WORDS: usize = 1 << (PAGE_BITS - 6);
-const RESULT_SLOTS: usize = 32;
 const MAX_COVERAGE_PAGES: usize = 4096;
-const INLINE_FAMILY_BYTES: usize = 24;
 const NO_FACE: u32 = u32::MAX;
 
 /// The style that a family is asked for.
@@ -59,17 +56,6 @@ fn ch_key(ch: Option<char>) -> u32 {
     ch.map_or(0, |ch| ch as u32 + 1)
 }
 
-/// A final (family, query, char) answer, so a repeated lookup skips the face scan and coverage.
-#[derive(Clone, Copy, Debug, Default)]
-struct ResultSlot {
-    family: [u8; INLINE_FAMILY_BYTES],
-    family_len: u8,
-    query: QueryKey,
-    ch: u32,
-    face: u32,
-    valid: bool,
-}
-
 #[derive(Clone, Debug)]
 struct FamilyFaces {
     query: FaceQuery,
@@ -78,6 +64,8 @@ struct FamilyFaces {
     faces: Box<[u32]>,
     /// The winning face for each printable ASCII byte, or NO_FACE.
     ascii: [u32; ASCII_COUNT],
+    /// The face that covers each character looked up for this family and query.
+    chars: FxHashMap<u32, u32>,
 }
 
 /// For 256 characters in a row, which ones were looked up and which of those the face has.
@@ -111,7 +99,6 @@ pub(super) struct FaceMemo {
     generation: u32,
     families: Vec<Option<Box<FamilyFaces>>>,
     pub(super) coverage: FxHashMap<(u32, u32), CoveragePage>,
-    results: Vec<ResultSlot>,
 }
 
 impl FaceMemo {
@@ -120,53 +107,21 @@ impl FaceMemo {
             self.generation = generation;
             self.families.clear();
             self.coverage.clear();
-            self.results.clear();
         }
         self
     }
 
-    /// The first of the best faces of family that has ch. find lists the best faces.
-    pub(super) fn best_face(
-        &mut self,
-        fonts: &[RegisteredFont],
-        family: &str,
-        query: FaceQuery,
-        ch: Option<char>,
-        find: impl FnOnce() -> Box<[u32]>,
-    ) -> Option<u32> {
-        let key = QueryKey::of(query);
-        let ch_key = ch_key(ch);
-        let cache_slot = result_slot_for(family, key, ch_key);
-        if let Some(entry) = cache_slot.and_then(|slot| self.results.get(slot)) {
-            if entry.valid
-                && entry.family_len as usize == family.len()
-                && entry.family[..family.len()] == family.as_bytes()[..]
-                && entry.query == key
-                && entry.ch == ch_key
-            {
-                return (entry.face != NO_FACE).then_some(entry.face);
-            }
-        }
-        let face = self.find_best_face(fonts, family, query, ch, find);
-        if let Some(slot) = cache_slot {
-            if self.results.is_empty() {
-                self.results.resize(RESULT_SLOTS, ResultSlot::default());
-            }
-            let mut entry = ResultSlot {
-                family_len: family.len() as u8,
-                query: key,
-                ch: ch_key,
-                face: face.unwrap_or(NO_FACE),
-                valid: true,
-                ..ResultSlot::default()
-            };
-            entry.family[..family.len()].copy_from_slice(family.as_bytes());
-            self.results[slot] = entry;
-        }
-        face
+    #[cfg(test)]
+    pub(super) fn cached_chars(&self) -> usize {
+        self.families
+            .iter()
+            .flatten()
+            .map(|entry| entry.chars.len())
+            .sum()
     }
 
-    fn find_best_face(
+    /// The first of the best faces of family that has ch. find lists the best faces.
+    pub(super) fn best_face(
         &mut self,
         fonts: &[RegisteredFont],
         family: &str,
@@ -197,13 +152,14 @@ impl FaceMemo {
                 family: family.into(),
                 faces,
                 ascii,
+                chars: FxHashMap::default(),
             }));
             first
         };
         let Self {
             families, coverage, ..
         } = self;
-        let entry = families[slot].as_ref()?;
+        let entry = families[slot].as_mut()?;
         let ascii = ch
             .and_then(|ch| u8::try_from(ch).ok())
             .filter(|byte| (ASCII_MIN..=ASCII_MAX).contains(byte));
@@ -211,11 +167,17 @@ impl FaceMemo {
             let face = entry.ascii[usize::from(byte - ASCII_MIN)];
             return (face != NO_FACE).then_some(face);
         }
-        entry
+        let key = ch_key(ch);
+        if let Some(&face) = entry.chars.get(&key) {
+            return (face != NO_FACE).then_some(face);
+        }
+        let face = entry
             .faces
             .iter()
             .copied()
-            .find(|&face| covers(coverage, fonts, face, ch))
+            .find(|&face| covers(coverage, fonts, face, ch));
+        entry.chars.insert(key, face.unwrap_or(NO_FACE));
+        face
     }
 
     pub(super) fn covers(&mut self, fonts: &[RegisteredFont], face: u32, ch: Option<char>) -> bool {
@@ -239,20 +201,6 @@ fn ascii_winners(
         }
     }
     winners
-}
-
-fn result_slot_for(family: &str, key: QueryKey, ch: u32) -> Option<usize> {
-    if family.len() > INLINE_FAMILY_BYTES {
-        return None;
-    }
-    let mut hasher = FxHasher::default();
-    hasher.write(family.as_bytes());
-    hasher.write_u32(key.weight);
-    hasher.write_u32(key.stretch);
-    hasher.write_u32(u32::from(key.style));
-    hasher.write_u32(key.oblique);
-    hasher.write_u32(ch);
-    Some((hasher.finish() as usize) & (RESULT_SLOTS - 1))
 }
 
 /// The family address is only a hash hint; a hit still compares the bytes.

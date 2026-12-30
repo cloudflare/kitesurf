@@ -11,7 +11,7 @@ import { getInternalState } from "../internal-state.js";
 import { runAsOwnOperation } from "../custom-element-reactions.js";
 import { KsEvent } from "../events/event.js";
 import { isEventListenerAllowed } from "../events/dispatch.js";
-import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
+import { ATTRIBUTE_NODE, DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
 const REL_LOADABLE = /(?:^|\s)(?:stylesheet|preload|modulepreload)(?:\s|$)/i;
@@ -1005,6 +1005,13 @@ function observableTarget(target: Idl.Node): ObservableTarget | null {
   return isObservable(host) ? host : null;
 }
 
+// Attr is a Node; browsers accept it as an observe target and deliver no records for it.
+function isAttrNode(value: unknown): boolean {
+  return (
+    typeof value === "object" && value !== null && Reflect.get(value, "nodeType") === ATTRIBUTE_NODE
+  );
+}
+
 type MutationCallback = (records: MutationRecord[], observer: MutationObserverImpl) => void;
 
 let queueObserverRecord!: (observer: MutationObserverImpl, record: MutationRecord) => void;
@@ -1042,8 +1049,10 @@ export class MutationObserverImpl implements Idl.MutationObserver {
    */
   observe(target: Idl.Node, options?: Idl.MutationObserverInit) {
     const parsed = parsedRegistrations(target);
-    const targetId = parsed ? NO_PAGE_NODE : observableTarget(target)?._id;
-    if (targetId === undefined) {
+    const observed = observableTarget(target);
+    const targetId = parsed ? NO_PAGE_NODE : observed?._id;
+    const attrTarget = !parsed && !observed && isAttrNode(target);
+    if (targetId === undefined && !attrTarget) {
       throw new TypeError("MutationObserver.observe: invalid target");
     }
     const opts = options || {};
@@ -1088,6 +1097,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
         "MutationObserver.observe: at least one of attributes/childList/characterData must be true",
       );
     }
+    if (!observed && !parsed) return; // Attr target: options validated, no records are delivered.
 
     const normalized: NormalizedObserverOptions = {
       attributes,

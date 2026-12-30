@@ -8,10 +8,12 @@ exports_files(
 )
 
 _DEPS = [
+    "//packages/sand",
     "@crates//:app_units",
     "@crates//:atomic_refcell",
     "@crates//:cssparser",
     "@crates//:euclid",
+    "@crates//:foldhash",
     "@crates//:html5ever",
     "@crates//:markup5ever",
     "@crates//:rustc-hash",

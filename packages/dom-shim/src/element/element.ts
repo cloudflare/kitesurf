@@ -8,6 +8,7 @@ import type { KsAttributeNamespace } from "../../../core/pkg/kitesurf_core";
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import type { StyleDeclaration } from "../style-declaration.js";
+import { markPageProxy } from "../page-proxy-hooks.js";
 import type { EventHandlerName } from "../event-handler-names.js";
 import type { AttrCls as AttrImpl, DOMTokenListCls, DocumentFragmentImpl } from "../collections.js";
 import {
@@ -31,6 +32,7 @@ import {
   isShadowRootNode,
   scopedQuerySelector,
   scopedQuerySelectorAll,
+  scopedQueryElements,
   filterByQualifiedName,
   windowObj,
   liveWindow,
@@ -2365,7 +2367,7 @@ class Element extends NodeBase implements Idl.Element {
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
     return makeClassCollection(() => {
       try {
-        return Array.from<Element>(scopedQuerySelectorAll(id, sel));
+        return scopedQueryElements(id, sel);
       } catch {
         return [];
       }
@@ -2928,7 +2930,7 @@ class Element extends NodeBase implements Idl.Element {
     let cached = datasetCache.get(this)?.deref();
     if (!cached) {
       const backing: Record<string, string> = Object.create(defaultDatasetProto());
-      cached = new Proxy(backing, new DatasetHandler(this));
+      cached = markPageProxy(new Proxy(backing, new DatasetHandler(this)));
       datasetCache.set(this, new WeakRef(cached));
     }
     return cached;

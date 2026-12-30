@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Wed, 23 Dec 2026 18:07:14 +0000
+Subject: [PATCH] speed up pattern parsing, case folding, and optimization
+
+---
+ src/optimizer.rs | 139 ++++++++++++++++++++++++--------
+ src/parse.rs     |  16 ++++
+ src/unicode.rs   | 203 +++++++++++++++++++++++++++++++++++------------
+ 3 files changed, 274 insertions(+), 84 deletions(-)
+
+diff --git a/src/optimizer.rs b/src/optimizer.rs
+index ced6a86..e3815a8 100644
+--- a/src/optimizer.rs
++++ b/src/optimizer.rs
+@@ -94,15 +94,18 @@ where
+         )
+     }
+
+-    fn run_to_fixpoint(&mut self, n: &mut Node) {
++    fn run_to_fixpoint(&mut self, n: &mut Node) -> bool {
+         debug_assert!(!self.changed, "Pass has already been run");
++        let mut any_changed = false;
+         loop {
+             self.changed = false;
+             self.run_postorder(n);
++            any_changed |= self.changed;
+             if !self.changed {
+                 break;
+             }
+         }
++        any_changed
+     }
+ }
+
+@@ -113,8 +116,7 @@ where
+     F: FnMut(&mut Node, &Walk) -> PassAction,
+ {
+     let mut p = Pass::new(func, r.flags.unicode);
+-    p.run_to_fixpoint(&mut r.node);
+-    p.changed
++    p.run_to_fixpoint(&mut r.node)
+ }
+
+ // Here are some optimizations we support.
+@@ -209,29 +211,32 @@ fn contains_capture_groups(node: &Node) -> bool {
+
+ // If a node can never match, replace it with an always fails node.
+ fn propagate_early_fails(n: &mut Node, _w: &Walk) -> PassAction {
+-    // Don't optimize nodes containing capture groups to preserve user-visible group numbers
+-    if contains_capture_groups(n) {
+-        return PassAction::Keep;
+-    }
+-
+     match n {
+         Node::Cat(nodes) => {
+             // If any child is an early fail, we are an early fail.
+             // Note this assumes that there is no node after a Goal node.
+-            if nodes.iter().any(|nn| nn.match_always_fails()) {
+-                PassAction::Replace(Node::make_always_fails())
+-            } else {
+-                PassAction::Keep
++            let fails = nodes.iter().any(|nn| nn.match_always_fails());
++            if !fails {
++                return PassAction::Keep;
+             }
++            if contains_capture_groups(n) {
++                return PassAction::Keep;
++            }
++            PassAction::Replace(Node::make_always_fails())
+         }
+         Node::Alt(left, right) => {
+             // If both sides are early fails, we are an early fail.
+             let left_fails = left.match_always_fails();
+             let right_fails = right.match_always_fails();
++            if !left_fails && !right_fails {
++                return PassAction::Keep;
++            }
++            if contains_capture_groups(left) || contains_capture_groups(right) {
++                return PassAction::Keep;
++            }
+             match (left_fails, right_fails) {
+                 (true, true) => PassAction::Replace(Node::make_always_fails()),
+-                (false, false) => PassAction::Keep,
+-                (true, false) | (false, true) => {
++                _ => {
+                     // Here either our left or right node always fails.
+                     // "Steal" the other and return it, replacing us.
+                     let mut new_node = Node::Empty;
+@@ -248,11 +253,11 @@ fn propagate_early_fails(n: &mut Node, _w: &Walk) -> PassAction {
+             quant,
+             enclosed_groups,
+         } => {
+-            if enclosed_groups.start < enclosed_groups.end {
+-                return PassAction::Keep;
+-            }
+-            // If the loop body always fails, we always fail.
+-            if quant.min > 0 && loopee.match_always_fails() {
++            if enclosed_groups.start >= enclosed_groups.end
++                && quant.min > 0
++                && loopee.match_always_fails()
++                && !contains_capture_groups(loopee)
++            {
+                 PassAction::Replace(Node::make_always_fails())
+             } else {
+                 PassAction::Keep
+@@ -497,21 +502,89 @@ fn simplify_brackets(n: &mut Node, _walk: &Walk) -> PassAction {
+     }
+ }
+
+-pub fn optimize(r: &mut Regex) {
+-    run_pass(r, &mut simplify_brackets);
+-    loop {
+-        let mut changed = false;
+-        changed |= run_pass(r, &mut decat);
+-        changed |= run_pass(r, &mut unroll_loops);
+-        changed |= run_pass(r, &mut promote_1char_loops);
+-        #[cfg(not(feature = "utf16"))]
+-        {
+-            changed |= run_pass(r, &mut form_literal_bytes);
++#[derive(Default)]
++struct TreeFacts {
++    has_nested_cat: bool,
++    has_loop: bool,
++    has_unrollable_loop: bool,
++    has_empty_candidate: bool,
++    has_always_fail: bool,
++}
++
++fn record_tree_facts(n: &Node, facts: &mut TreeFacts) {
++    match n {
++        Node::Empty => facts.has_empty_candidate = true,
++        Node::ByteSequence(v) if v.is_empty() => facts.has_empty_candidate = true,
++        Node::Cat(nodes) => {
++            if nodes.len() <= 1 || nodes.iter().any(|nn| nn.is_cat()) {
++                facts.has_nested_cat = true;
++            }
++            if nodes.iter().any(|nn| nn.is_empty()) {
++                facts.has_empty_candidate = true;
++            }
+         }
+-        changed |= run_pass(r, &mut remove_empties);
+-        changed |= run_pass(r, &mut propagate_early_fails);
+-        if !changed {
+-            break;
++        Node::Loop {
++            quant,
++            enclosed_groups,
++            ..
++        } => {
++            facts.has_loop = true;
++            if enclosed_groups.start >= enclosed_groups.end
++                && quant.min > 0
++                && quant.min <= LOOP_UNROLL_THRESHOLD
++            {
++                facts.has_unrollable_loop = true;
++            }
++            if quant.max == Some(0) {
++                facts.has_empty_candidate = true;
++            }
+         }
++        Node::LookaroundAssertion {
++            negate: false,
++            contents,
++            ..
++        } if contents.is_empty() => facts.has_empty_candidate = true,
++        _ => {}
++    }
++    if n.match_always_fails() {
++        facts.has_always_fail = true;
++    }
++}
++
++pub fn optimize(r: &mut Regex) {
++    let mut facts = TreeFacts::default();
++    walk_mut(
++        true,
++        r.flags.unicode,
++        &mut r.node,
++        &mut |n: &mut Node, walk: &mut Walk| {
++            match simplify_brackets(n, walk) {
++                PassAction::Keep | PassAction::Modified => {}
++                PassAction::Remove => *n = Node::Empty,
++                PassAction::Replace(new_node) => *n = new_node,
++            }
++            record_tree_facts(n, &mut facts);
++        },
++    );
++    if facts.has_nested_cat {
++        run_pass(r, &mut decat);
++    }
++    if facts.has_unrollable_loop && run_pass(r, &mut unroll_loops) {
++        run_pass(r, &mut decat);
++        facts.has_empty_candidate = true;
++    }
++    if facts.has_loop {
++        run_pass(r, &mut promote_1char_loops);
++    }
++    #[cfg(not(feature = "utf16"))]
++    {
++        run_pass(r, &mut form_literal_bytes);
++        facts.has_empty_candidate = true;
++    }
++    if facts.has_empty_candidate && run_pass(r, &mut remove_empties) {
++        run_pass(r, &mut decat);
++    }
++    if facts.has_always_fail {
++        run_pass(r, &mut propagate_early_fails);
+     }
+ }
+diff --git a/src/parse.rs b/src/parse.rs
+index 276b01d..d04e146 100644
+--- a/src/parse.rs
++++ b/src/parse.rs
+@@ -477,6 +477,22 @@ where
+         if !self.flags.icase {
+             return ir::Node::Char { c };
+         }
++        if c < 128 {
++            if !(c as u8).is_ascii_alphabetic() {
++                return ir::Node::Char { c };
++            }
++            let upper = c & !0x20;
++            let lower = c | 0x20;
++            if self.flags.unicode {
++                if upper == b'K' as u32 {
++                    return ir::Node::CharSet(vec![upper, lower, 0x212A]);
++                }
++                if upper == b'S' as u32 {
++                    return ir::Node::CharSet(vec![upper, lower, 0x017F]);
++                }
++            }
++            return ir::Node::CharSet(vec![upper, lower]);
++        }
+         let class = unicode::expand_code_point(c, self.flags.icase, self.flags.unicode);
+         match class.len() {
+             1 => ir::Node::Char { c: class[0] },
+diff --git a/src/unicode.rs b/src/unicode.rs
+index a99c1fa..de8f975 100644
+--- a/src/unicode.rs
++++ b/src/unicode.rs
+@@ -148,6 +148,13 @@ pub(crate) fn fold_code_point(cu: u32, unicode: bool) -> u32 {
+ }
+
+ pub fn fold(cu: u32) -> u32 {
++    if cu < 128 {
++        return if (b'A' as u32..=b'Z' as u32).contains(&cu) {
++            cu | 0x20
++        } else {
++            cu
++        };
++    }
+     let searched = FOLDS.binary_search_by(|fr| {
+         if fr.first() > cu {
+             Ordering::Greater
+@@ -170,6 +177,13 @@ pub fn fold(cu: u32) -> u32 {
+ }
+
+ fn uppercase(cu: u32) -> u32 {
++    if cu < 128 {
++        return if (b'a' as u32..=b'z' as u32).contains(&cu) {
++            cu & !0x20
++        } else {
++            cu
++        };
++    }
+     let searched = TO_UPPERCASE.binary_search_by(|fr| {
+         if fr.first() > cu {
+             Ordering::Greater
+@@ -217,11 +231,11 @@ fn fold_interval(iv: Interval, recv: &mut CodePointSet) {
+         let modulo = fr.predicate_mask() + 1;
+         if modulo == 1 {
+             // Optimization: when modulo is 1, every character in range gets transformed
+-            for cu in first_trans..(last_trans + 1) {
+-                let cs = fr.add_delta(cu);
+-                if cs != cu {
+-                    recv.add_one(cs);
+-                }
++            if fr.delta() != 0 {
++                recv.add(Interval::new(
++                    fr.add_delta(first_trans),
++                    fr.add_delta(last_trans),
++                ));
+             }
+         } else {
+             // Optimization: walk by modulo amount instead of checking every character
+@@ -244,31 +258,22 @@ fn unfold_interval(iv: Interval, recv: &mut CodePointSet) {
+     // Note: We still need to check all ranges because the relationship between
+     // transformed_from and transformed_to intervals can be complex
+     for tr in FOLDS.iter() {
+-        if !iv.overlaps(tr.transformed_to()) {
++        let to = tr.transformed_to();
++        if !iv.overlaps(to) {
+             continue;
+         }
+-
++        let to_lo = to.first.max(iv.first);
++        let to_hi = to.last.min(iv.last);
++        let from_lo = (to_lo as i32 - tr.delta()) as u32;
++        let from_hi = (to_hi as i32 - tr.delta()) as u32;
+         let modulo = tr.predicate_mask() + 1;
+-        let first_source = tr.first();
+-        let last_source = tr.last();
+-
+-        let mut process_cp = |cp| {
+-            let tcp = tr.apply(cp);
+-            if tcp != cp && iv.contains(tcp) {
+-                recv.add_one(cp);
+-            }
+-        };
+-
+         if modulo == 1 {
+-            // Optimization: when modulo is 1, every character in range gets transformed
+-            for cp in first_source..(last_source + 1) {
+-                process_cp(cp);
+-            }
++            recv.add(Interval::new(from_lo, from_hi));
+         } else {
+-            // Walk by modulo amount instead of checking every character
+-            let mut cp = first_source;
+-            while cp <= last_source {
+-                process_cp(cp);
++            let rem = (from_lo - tr.first()) % modulo;
++            let mut cp = if rem == 0 { from_lo } else { from_lo + (modulo - rem) };
++            while cp <= from_hi {
++                recv.add_one(cp);
+                 cp += modulo;
+             }
+         }
+@@ -279,22 +284,30 @@ fn unfold_interval(iv: Interval, recv: &mut CodePointSet) {
+ /// This is a linear search across all ranges.
+ /// The result always contains c.
+ pub fn unfold_char(c: u32) -> Vec<u32> {
++    if c < 128 {
++        if !(c as u8).is_ascii_alphabetic() {
++            return vec![c];
++        }
++        let upper = c & !0x20;
++        let lower = c | 0x20;
++        return match upper as u8 {
++            b'K' => vec![upper, lower, 0x212A],
++            b'S' => vec![upper, lower, 0x017F],
++            _ => vec![upper, lower],
++        };
++    }
+     let mut res = vec![c];
+     let fcp = fold(c);
+     if fcp != c {
+         res.push(fcp);
+     }
+-    // TODO: optimize ASCII case.
+     for tr in FOLDS.iter() {
+         if !tr.transformed_to().contains(fcp) {
+             continue;
+         }
+-        for cp in tr.transformed_from().codepoints() {
+-            // TODO: this can be optimized.
+-            let tcp = tr.apply(cp);
+-            if tcp == fcp {
+-                res.push(cp);
+-            }
++        let cp = (fcp as i32 - tr.delta()) as u32;
++        if tr.can_apply(cp) && tr.apply(cp) == fcp {
++            res.push(cp);
+         }
+     }
+     res.sort_unstable();
+@@ -303,6 +316,12 @@ pub fn unfold_char(c: u32) -> Vec<u32> {
+ }
+
+ pub(crate) fn unfold_uppercase_char(c: u32) -> Vec<u32> {
++    if c < 128 {
++        if !(c as u8).is_ascii_alphabetic() {
++            return vec![c];
++        }
++        return vec![c & !0x20, c | 0x20];
++    }
+     let mut res = vec![c];
+     let fcp = uppercase(c);
+     if fcp != c {
+@@ -312,11 +331,9 @@ pub(crate) fn unfold_uppercase_char(c: u32) -> Vec<u32> {
+         if !tr.transformed_to().contains(fcp) {
+             continue;
+         }
+-        for cp in tr.transformed_from().codepoints() {
+-            let tcp = uppercase(cp);
+-            if tcp == fcp {
+-                res.push(cp);
+-            }
++        let cp = (fcp as i32 - tr.delta()) as u32;
++        if tr.can_apply(cp) && tr.apply(cp) == fcp && !(cp >= 128 && fcp < 128) {
++            res.push(cp);
+         }
+     }
+     res.sort_unstable();
+@@ -336,8 +353,53 @@ pub(crate) fn expand_code_point(c: u32, icase: bool, unicode: bool) -> Vec<u32>
+     }
+ }
+
++fn add_ascii_icase(input: &mut CodePointSet, unicode: bool) {
++    let mut mask = 0u32;
++    for iv in input.intervals() {
++        if iv.last < b'A' as u32 || iv.first > b'z' as u32 {
++            continue;
++        }
++        let lo_u = iv.first.max(b'A' as u32);
++        let hi_u = iv.last.min(b'Z' as u32);
++        if lo_u <= hi_u {
++            let count = hi_u - lo_u + 1;
++            mask |= ((1u32 << count) - 1) << (lo_u - b'A' as u32);
++        }
++        let lo_l = iv.first.max(b'a' as u32);
++        let hi_l = iv.last.min(b'z' as u32);
++        if lo_l <= hi_l {
++            let count = hi_l - lo_l + 1;
++            mask |= ((1u32 << count) - 1) << (lo_l - b'a' as u32);
++        }
++    }
++    if mask == 0 {
++        return;
++    }
++    let mut rem = mask;
++    while rem != 0 {
++        let start = rem.trailing_zeros();
++        let len = (!(rem >> start)).trailing_zeros();
++        let end = start + len - 1;
++        input.add(Interval::new(b'A' as u32 + start, b'A' as u32 + end));
++        input.add(Interval::new(b'a' as u32 + start, b'a' as u32 + end));
++        rem &= !(((1u32 << len) - 1) << start);
++    }
++    if unicode {
++        if mask & (1u32 << (b'K' - b'A')) != 0 {
++            input.add_one(0x212A);
++        }
++        if mask & (1u32 << (b'S' - b'A')) != 0 {
++            input.add_one(0x017F);
++        }
++    }
++}
++
+ // Fold every character in \p input, then find all the prefolds.
+ pub fn add_icase_code_points(mut input: CodePointSet, unicode: bool) -> CodePointSet {
++    if input.intervals().last().is_none_or(|iv| iv.last < 128) {
++        add_ascii_icase(&mut input, unicode);
++        return input;
++    }
+     if !unicode {
+         return add_uppercase_code_points(input);
+     }
+@@ -356,28 +418,67 @@ pub fn add_icase_code_points(mut input: CodePointSet, unicode: bool) -> CodePoin
+
+ /// Adds every character with the same uppercase form as one in \p input.
+ fn add_uppercase_code_points(input: CodePointSet) -> CodePointSet {
+-    let overlaps =
+-        |set: &CodePointSet, range: Interval| set.intervals().iter().any(|iv| iv.overlaps(range));
+-    let contains = |set: &CodePointSet, cp: u32| set.intervals().iter().any(|iv| iv.contains(cp));
+     let mut upper = input.clone();
+-    for tr in TO_UPPERCASE.iter() {
+-        if !overlaps(&input, tr.transformed_from()) {
+-            continue;
+-        }
+-        for cp in tr.transformed_from().codepoints() {
+-            if contains(&input, cp) {
+-                upper.add_one(uppercase(cp));
++    for iv in input.intervals() {
++        let overlaps = TO_UPPERCASE.equal_range_by(|fr| {
++            if fr.first() > iv.last {
++                Ordering::Greater
++            } else if fr.last() < iv.first {
++                Ordering::Less
++            } else {
++                Ordering::Equal
++            }
++        });
++        for fr in &TO_UPPERCASE[overlaps] {
++            let to = fr.transformed_to();
++            if fr.first() >= 128 && to.first < 128 {
++                continue;
++            }
++            let lo = fr.first().max(iv.first);
++            let hi = fr.last().min(iv.last);
++            let modulo = fr.predicate_mask() + 1;
++            if modulo == 1 {
++                upper.add(Interval::new(fr.add_delta(lo), fr.add_delta(hi)));
++            } else {
++                let rem = (lo - fr.first()) % modulo;
++                let mut cp = if rem == 0 { lo } else { lo + (modulo - rem) };
++                while cp <= hi {
++                    upper.add_one(fr.add_delta(cp));
++                    cp += modulo;
++                }
+             }
+         }
+     }
+     let mut result = upper.clone();
+     for tr in TO_UPPERCASE.iter() {
+-        if !overlaps(&upper, tr.transformed_to()) {
++        let to = tr.transformed_to();
++        if tr.first() >= 128 && to.first < 128 {
+             continue;
+         }
+-        for cp in tr.transformed_from().codepoints() {
+-            if contains(&upper, uppercase(cp)) {
+-                result.add_one(cp);
++        let overlaps = upper.intervals().equal_range_by(|iv| {
++            if iv.last < to.first {
++                Ordering::Less
++            } else if iv.first > to.last {
++                Ordering::Greater
++            } else {
++                Ordering::Equal
++            }
++        });
++        for iv in &upper.intervals()[overlaps] {
++            let to_lo = to.first.max(iv.first);
++            let to_hi = to.last.min(iv.last);
++            let from_lo = (to_lo as i32 - tr.delta()) as u32;
++            let from_hi = (to_hi as i32 - tr.delta()) as u32;
++            let modulo = tr.predicate_mask() + 1;
++            if modulo == 1 {
++                result.add(Interval::new(from_lo, from_hi));
++            } else {
++                let rem = (from_lo - tr.first()) % modulo;
++                let mut cp = if rem == 0 { from_lo } else { from_lo + (modulo - rem) };
++                while cp <= from_hi {
++                    result.add_one(cp);
++                    cp += modulo;
++                }
+             }
+         }
+     }

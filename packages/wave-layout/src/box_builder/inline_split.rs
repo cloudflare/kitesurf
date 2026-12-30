@@ -9,13 +9,14 @@
 use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 
+use super::style_sync::split_block_style_of;
 use super::Builder;
 use crate::box_tree::{
     is_inline_level_box, BoxKind, BoxNode, StyleId, BOX_FLAG_INLINE_CONTENT,
     BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_PIECE_CUT_END, BOX_FLAG_PIECE_CUT_START,
 };
 use crate::geometry::{LogicalEdges, PhysicalEdges};
-use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto, PositionKind};
+use crate::style_extract::{BoxStyle, FloatSide, LengthPct, LengthPctAuto, PositionKind};
 use crate::BoxId;
 
 #[derive(Default)]
@@ -184,18 +185,7 @@ impl Builder<'_> {
         if let Some(&cached) = self.inline_split.block_styles.get(&style) {
             return cached;
         }
-        let element = self.tree.style_by_id(style);
-        let mut block = BoxStyle::inherited_for_anonymous(element, DisplayMode::Block);
-        if matches!(
-            element.position,
-            PositionKind::Relative | PositionKind::Sticky
-        ) {
-            block.position = element.position;
-            block.set_rare(|rare| {
-                rare.inset = element.inset();
-                rare.z_index = element.z_index();
-            });
-        }
+        let block = split_block_style_of(self.tree.style_by_id(style));
         let id = self.tree.push_style(block);
         self.inline_split.block_styles.insert(style, id);
         id

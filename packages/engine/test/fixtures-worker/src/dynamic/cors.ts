@@ -155,7 +155,7 @@ cors.all("/echo-headers-frame.html", (c) =>
 );
 
 // echo-headers.html: HTML page that captures the incoming request
-// headers as __ks_doc_headers + fetches echo-headers.json. Two contexts,
+// headers as __test_doc_headers + fetches echo-headers.json. Two contexts,
 // two escapes: the <pre> is HTML text, the <script> is a JS string.
 cors.all("/echo-headers.html", (c) => {
   const docHeaders = requestHeaders(c.req.raw);
@@ -165,14 +165,14 @@ cors.all("/echo-headers.html", (c) => {
 <body>
 <pre id="doc-headers">${escapeHtmlText(JSON.stringify(docHeaders))}</pre>
 <script>
-globalThis.__ks_doc_headers = ${jsonForScript(docHeaders)};
-globalThis.__ks_fetch_headers = null;
-globalThis.__ks_fetch_ready = (async () => {
+globalThis.__test_doc_headers = ${jsonForScript(docHeaders)};
+globalThis.__test_fetch_headers = null;
+globalThis.__test_fetch_ready = (async () => {
   try {
     const res = await fetch("/__fixtures/echo-headers.json");
-    globalThis.__ks_fetch_headers = await res.json();
+    globalThis.__test_fetch_headers = await res.json();
   } catch (err) {
-    globalThis.__ks_fetch_headers = { error: String(err) };
+    globalThis.__test_fetch_headers = { error: String(err) };
   }
 })();
 </script>

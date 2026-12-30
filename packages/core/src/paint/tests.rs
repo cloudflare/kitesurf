@@ -9,6 +9,7 @@ mod backdrop_children;
 mod background_clip_text;
 mod border_image;
 mod box_shadow_blur_accuracy;
+mod box_shadow_cull;
 mod box_decoration_break_clone;
 mod box_shadow_corner_shapes;
 mod canvas2d_text_and_metrics;

@@ -21,7 +21,7 @@ use super::{
     union_rects,
 };
 use crate::fc::inline::run_font_box;
-use crate::fragment::{FragmentGlyph, FragmentTree, LineBox, LineItem};
+use crate::fragment::{FragmentGlyph, FragmentTree, LineBox, LineItem, SpanView};
 use crate::geometry::PhysicalRect;
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{extract_box_style, text_white_space, BoxStyle};
@@ -128,6 +128,22 @@ pub(crate) struct NearCaret {
     pub(crate) is_after: bool,
 }
 
+trait GlyphSlice<'a> {
+    fn slice(self, range: Range<usize>) -> Option<&'a [FragmentGlyph]>;
+}
+
+impl<'a> GlyphSlice<'a> for SpanView<'a, FragmentGlyph> {
+    fn slice(self, range: Range<usize>) -> Option<&'a [FragmentGlyph]> {
+        self.get(range)
+    }
+}
+
+impl<'a> GlyphSlice<'a> for &'a [FragmentGlyph] {
+    fn slice(self, range: Range<usize>) -> Option<&'a [FragmentGlyph]> {
+        self.get(range)
+    }
+}
+
 pub(crate) struct Run<'a> {
     glyphs: &'a [FragmentGlyph],
     pub(crate) source: Range<usize>,
@@ -141,7 +157,7 @@ pub(crate) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    pub(crate) fn new(glyphs: &'a [FragmentGlyph], item: &LineItem) -> Option<Self> {
+    pub(crate) fn new(glyphs: impl GlyphSlice<'a>, item: &LineItem) -> Option<Self> {
         let LineItem::TextRun {
             generated_by,
             font_id,
@@ -160,7 +176,7 @@ impl<'a> Run<'a> {
             return None;
         };
         let first = *glyph_start as usize;
-        let glyphs = glyphs.get(first..first.saturating_add(*glyph_len as usize));
+        let glyphs = glyphs.slice(first..first.saturating_add(*glyph_len as usize));
         Some(Self {
             glyphs: glyphs.unwrap_or_default(),
             source: *source_start as usize..*source_end as usize,

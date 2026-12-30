@@ -1,0 +1,16 @@
+[package]
+name = "sand"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Single-threaded, arena-backed, Wasm-first CSS engine."
+
+[dependencies]
+rustc-hash = "2"
+smallvec = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+mod_module_files = "warn"

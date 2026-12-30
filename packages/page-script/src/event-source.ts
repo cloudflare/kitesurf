@@ -14,6 +14,7 @@ import {
   responseStatus,
   streamGetReader,
 } from "./native-http.ts";
+import { textDecoderDecode } from "./native-http.ts";
 import { ksGlobal, ksGlobalByKey, shimEventCtor } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
 import { mediaTypeEssence } from "@kitesurf/script-gate/mime";
@@ -367,7 +368,7 @@ export function installEventSource(): void {
             const step = await readerRead(reader);
             if (this.closed) return;
             if (step.done) break;
-            const events = parser.push(decoder.decode(step.value, { stream: true }));
+            const events = parser.push(textDecoderDecode(decoder, step.value, { stream: true }));
             this.lastEventId = parser.lastEventId;
             if (parser.reconnectionTimeMs !== null) {
               this.reconnectionTimeMs = parser.reconnectionTimeMs;

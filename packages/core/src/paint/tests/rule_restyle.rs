@@ -374,6 +374,47 @@ fn a_rule_costs_as_much_in_a_large_page_as_in_a_small_one() {
 }
 
 #[test]
+fn an_outline_rule_through_a_scope_costs_no_layout() {
+    let added = format!("{RULES}@scope (#block){{b{{outline:2px solid red}}}}");
+    let live = page(RULES);
+    for (step, text) in [("added", added.as_str()), ("removed", RULES)] {
+        let count = passes(|| {
+            write(&live, text);
+            live.resolve_layout();
+        });
+        assert_eq!(count, 0, "layouts, {step} outline rule");
+    }
+    assert_eq!(differences(&live, &view(&page(RULES))), [""; 0]);
+}
+
+#[test]
+fn rules_that_build_boxes_or_change_markers_match_a_fresh_page() {
+    let rules = [
+        ("display", "#stack{display:inline-block}"),
+        ("before", "#hover::before{content:'new'}"),
+        (
+            "counter style",
+            "@counter-style own{system:cyclic;symbols:x}#item{list-style-type:own}",
+        ),
+    ];
+    let plain = view(&page(RULES));
+    for (name, rule) in rules {
+        let live = page(RULES);
+        let css = format!("{RULES}{rule}");
+        write(&live, &css);
+        live.resolve_layout();
+        assert_eq!(
+            differences(&live, &view(&page(&css))),
+            [""; 0],
+            "added {name}"
+        );
+        write(&live, RULES);
+        live.resolve_layout();
+        assert_eq!(differences(&live, &plain), [""; 0], "removed {name}");
+    }
+}
+
+#[test]
 fn an_attribute_that_a_pending_rule_shows_is_up_to_date() {
     let rule = "#part::after{content:attr(title)}";
     let live = page(RULES);
@@ -413,6 +454,37 @@ fn a_removed_style_element_leaves_nothing_behind_for_the_next_change() {
         assert!(live.remove_node(style));
         color(&live);
         assert_eq!(differences(&live, &plain), [""; 0], "{rule}");
+    }
+}
+
+#[test]
+fn a_style_element_that_comes_or_goes_costs_what_its_rules_change() {
+    for (rule, layouts) in [
+        (".missing{height:9px}", 0),
+        ("#part{color:red}", 0),
+        ("#part{height:40px}", 1),
+    ] {
+        let live = page(RULES);
+        let style = live.create_element("style");
+        assert!(live.set_node_text(style, rule));
+        let body = query_selector_id(&live, "body");
+        let added = passes(|| {
+            assert!(live.append_child_node(body, style));
+            live.resolve_layout();
+        });
+        assert_eq!(added, layouts, "added {rule}");
+        let fresh = view(&page(&format!("{RULES}{rule}")));
+        assert_eq!(differences(&live, &fresh), [""; 0], "added {rule}");
+        let removed = passes(|| {
+            assert!(live.remove_node(style));
+            live.resolve_layout();
+        });
+        assert_eq!(removed, layouts, "removed {rule}");
+        assert_eq!(
+            differences(&live, &view(&page(RULES))),
+            [""; 0],
+            "removed {rule}"
+        );
     }
 }
 

@@ -448,9 +448,7 @@ fn parse_counter_style(
     complete: bool,
     context: &ParserContext,
 ) -> Result<ParsedCounterStyle, String> {
-    let body = |name: CustomIdent,
-                    input: &mut Parser|
-     -> Result<ParsedCounterStyle, ParseError> {
+    let body = |name: CustomIdent, input: &mut Parser| -> Result<ParsedCounterStyle, ParseError> {
         if complete {
             let location = input.current_source_location();
             parse_counter_style_body(name, context, input, location).map(ParsedCounterStyle::Rule)

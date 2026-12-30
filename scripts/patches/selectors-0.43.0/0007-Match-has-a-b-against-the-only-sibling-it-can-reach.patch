@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 29 Dec 2026 19:46:09 +0000
+Subject: [PATCH] Match :has(+ a + b) against the only sibling it can reach
+
+Every following sibling was tried as the last compound, which is quadratic on a long flat page. With only + combinators the distance from the anchor is fixed, so the walk stops there.
+---
+ matching.rs | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/matching.rs b/matching.rs
+index 023c26f..bbd0c44 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -553,6 +553,20 @@ fn matches_complex_selector_list<E: Element>(
+     })
+ }
+
++/// The distance from the anchor to the only sibling that a selector like `:has(+ a + b)` can
++/// match, or `None` if it has another combinator than `+`.
++fn fixed_sibling_distance<Impl: SelectorImpl>(selector: &Selector<Impl>) -> Option<usize> {
++    let mut distance = 0;
++    for component in selector.iter_raw_match_order() {
++        match component {
++            Component::Combinator(Combinator::NextSibling) => distance += 1,
++            Component::Combinator(_) => return None,
++            _ => {},
++        }
++    }
++    Some(distance)
++}
++
+ fn matches_relative_selector<E: Element>(
+     relative_selector: &RelativeSelector<E::Impl>,
+     element: E,
+@@ -611,8 +625,11 @@ fn matches_relative_selector<E: Element>(
+         } else {
+             ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING
+         };
++        let only_distance = fixed_sibling_distance(&relative_selector.selector);
++        let mut distance = 0;
+         let mut next_element = element.next_sibling_element();
+         while let Some(el) = next_element {
++            distance += 1;
+             if context.needs_selector_flags() {
+                 el.apply_selector_flags(sibling_flag);
+             }
+@@ -624,13 +641,19 @@ fn matches_relative_selector<E: Element>(
+                     rightmost,
+                 )
+             } else {
+-                matches_complex_selector(relative_selector.selector.iter(), el, context, rightmost)
++                only_distance.is_none_or(|only| only == distance)
++                    && matches_complex_selector(
++                        relative_selector.selector.iter(),
++                        el,
++                        context,
++                        rightmost,
++                    )
+                     .to_bool(true)
+             };
+             if matched {
+                 return true;
+             }
+-            if relative_selector.match_hint.is_next_sibling() {
++            if relative_selector.match_hint.is_next_sibling() || only_distance == Some(distance) {
+                 break;
+             }
+             next_element = el.next_sibling_element();

@@ -9,7 +9,7 @@ use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use stylo_dom::ElementState;
 
-use crate::stylo_bridge::{computed_style, reset_restyle_count, restyle_count};
+use crate::stylo_bridge::{computed_style, matches_selector, reset_restyle_count, restyle_count};
 use crate::{Document, NamespaceId, NodeId, NodeKind, ShadowRootMode};
 
 fn create_with_attrs(doc: &mut Document, tag: &str, attrs: &[(String, String)]) -> NodeId {
@@ -225,6 +225,9 @@ const SELECTORS: &[&str] = &[
     ":has(> .a) > .b",
     ".a:has(+ .b)",
     ".a:has(~ .b)",
+    ":has(+ .a + .b)",
+    ".a:has(+ .b + .c + .a)",
+    ".a:has(+ .b ~ .a)",
     ":nth-child(3n)",
     ":nth-last-child(2)",
     ":last-child",
@@ -2310,4 +2313,54 @@ fn narrowed_ancestor_sibling_edits_match_fresh_restyle() {
             doc.remove_node(flag);
         },
     );
+}
+
+#[test]
+fn auto_dir_scope_added_after_load_still_restyles_text() {
+    for cloned in [false, true] {
+        let mut doc = Document::from_html(
+            "<!doctype html><body><div id=box><span id=t>abc</span></div></body>",
+        );
+        doc.resolve_styles();
+        let box_node = doc.get_element_by_id("box").expect("box");
+        let span = doc.get_element_by_id("t").expect("t");
+        let text = direct_text_child(&doc, span).expect("text");
+        if cloned {
+            let bdi = create(&mut doc, "bdi");
+            let copy = doc.deep_clone_node(bdi);
+            doc.append_child(box_node, copy);
+            doc.append_child(copy, span);
+        } else {
+            set_attr(&mut doc, box_node, "dir", "AUTO");
+        }
+        assert!(doc.set_text(text, "\u{05d0}"));
+        doc.resolve_styles();
+        assert_eq!(matches_selector(&doc, span, ":dir(rtl)"), Ok(true));
+        assert!(doc.set_text(text, "abc"));
+        doc.resolve_styles();
+        assert_eq!(matches_selector(&doc, span, ":dir(rtl)"), Ok(false));
+    }
+}
+
+/// Each element keeps its old map of variables when the new one is equal, but never by giving up
+/// the style it shares with a sibling: the children would no longer share theirs.
+#[test]
+fn equal_variables_keep_their_map_and_siblings_still_share_a_style() {
+    let mut doc = Document::from_html(
+        "<!doctype html><style>.a{--x:1} .b{--x:1;color:red} .c{--x:1;color:blue}</style>\
+         <body><p id=one class=a></p><p id=two class=b></p></body>",
+    );
+    doc.resolve_styles();
+    let one = doc.get_element_by_id("one").expect("one");
+    let two = doc.get_element_by_id("two").expect("two");
+    let old = doc.computed_style(one).expect("old style");
+    set_attr(&mut doc, one, "class", "c");
+    set_attr(&mut doc, two, "class", "c");
+    doc.resolve_styles();
+    let new = doc.computed_style(one).expect("new style");
+    let shared = doc.computed_style(two).expect("shared style");
+    assert!(new
+        .custom_properties()
+        .inherits_from(old.custom_properties()));
+    assert!(std::ptr::eq(&*new, &*shared));
 }

@@ -5,6 +5,7 @@
 // CSSStyleDeclaration is a Proxy over a bare target: prototype members route
 // to the backend, while CSS property names route to the handler.
 import type * as Idl from "./idl/types.generated.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 import { dom } from "./state.js";
 import { cssPropCamelToKebab } from "./util/strings.js";
 
@@ -121,7 +122,8 @@ class DeclarationTraps implements ProxyHandler<StyleDeclaration> {
     target: StyleDeclaration,
     prop: string | symbol,
   ): PropertyDescriptor | undefined {
-    if (ownsProp(target, prop) || !this.#css.getOwnPropertyDescriptor) {
+    // The members are on the prototype, so no CSS property has to be computed for them.
+    if (isMember(target, prop) || !this.#css.getOwnPropertyDescriptor) {
       return Reflect.getOwnPropertyDescriptor(target, prop);
     }
     return this.#css.getOwnPropertyDescriptor(target, prop);
@@ -139,7 +141,7 @@ function declarationProxy(
 ): StyleDeclaration {
   const target: StyleDeclaration = Object.create(CSSStyleDeclarationCls.prototype);
   const proxy = new Proxy(target, traps);
-  backends.set(proxy, backend);
+  markPageProxy(proxy);
   return proxy;
 }
 

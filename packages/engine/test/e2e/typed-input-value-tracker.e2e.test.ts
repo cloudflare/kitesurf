@@ -18,21 +18,21 @@ test("typed input bypasses a framework value descriptor", async ({ page }) => {
   const installSpy = () =>
     page.evaluate(() => {
       const node = document.querySelector("#i") as HTMLInputElement;
-      const w = globalThis as typeof globalThis & { __ks_spy: Spy; __ks_spyBound?: boolean };
-      w.__ks_spy = { setterCalls: 0, inputEvents: 0 };
+      const w = globalThis as typeof globalThis & { __test_spy: Spy; __test_spyBound?: boolean };
+      w.__test_spy = { setterCalls: 0, inputEvents: 0 };
       Object.defineProperty(node, "value", {
         configurable: true,
         get() {
           return "(spied)";
         },
         set() {
-          w.__ks_spy.setterCalls++;
+          w.__test_spy.setterCalls++;
         },
       });
-      if (!w.__ks_spyBound) {
-        w.__ks_spyBound = true;
+      if (!w.__test_spyBound) {
+        w.__test_spyBound = true;
         node.addEventListener("input", () => {
-          w.__ks_spy.inputEvents++;
+          w.__test_spy.inputEvents++;
         });
       }
       node.focus();
@@ -41,8 +41,8 @@ test("typed input bypasses a framework value descriptor", async ({ page }) => {
   const realValue = () =>
     page.evaluate(() => {
       const node = document.querySelector("#i") as HTMLInputElement;
-      const w = globalThis as typeof globalThis & { __ks_spy: Spy };
-      const spy = { ...w.__ks_spy };
+      const w = globalThis as typeof globalThis & { __test_spy: Spy };
+      const spy = { ...w.__test_spy };
       const valueSlot: { value?: unknown } = node;
       delete valueSlot.value;
       return { value: node.value, ...spy };

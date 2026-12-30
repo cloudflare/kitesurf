@@ -22,7 +22,8 @@ import {
 import { dispatchTrustedEvent } from "./events/dispatch.js";
 import { installCurrentScriptHook } from "./current-script.js";
 import { initState } from "./state.js";
-import { installFastpath } from "./fastpath.js";
+import { fastpathPeek, installFastpath } from "./fastpath.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 
 import {
   cdpMutations,
@@ -34,6 +35,7 @@ import {
 } from "./state.js";
 import { elementAttributes } from "./element/element.js";
 import {
+  captureWindowGlobalBaseline,
   installInitialNamedGlobals,
   installNamedPropertiesObject,
   namedPropertiesObject,
@@ -65,6 +67,7 @@ import {
   CommentNode,
   DocumentTypeNode,
   GenericNode,
+  installEventTargetReceiverFallback,
   SHARED_TEXT_INFO,
 } from "./node-base.js";
 import {
@@ -146,6 +149,7 @@ import {
   makeNamedNodeMap,
   scopedQuerySelector,
   scopedQuerySelectorAll,
+  scopedQueryElements,
 } from "./collections.js";
 import {
   KsEvent,
@@ -215,10 +219,18 @@ import {
   KsDocumentTimeline,
   KsKeyframeEffect,
 } from "./animations.js";
+import { nativeDateNow } from "./internals.js";
 
 // nodePeek bypasses fastpath revalidation, so capture its intrinsics before page scripts run.
-const peekMapGet = Map.prototype.get;
-const peekApply = Reflect.apply;
+const nativeCall = Function.prototype.call;
+const nativeBind = Function.prototype.bind;
+const uncurriedBinder = Reflect.apply(nativeBind, nativeBind, [nativeCall]) as (
+  fn: unknown,
+) => unknown;
+function bindPeekCall<T>(fn: unknown): T {
+  return uncurriedBinder(fn) as T;
+}
+const peekMapGet = bindPeekCall<<K, V>(map: Map<K, V>, key: K) => V | undefined>(Map.prototype.get);
 
 // SVG elements that keep the HTML interface of their name when they come from markup. Following
 // links and running scripts relies on the members of that.
@@ -413,6 +425,7 @@ function installPrototypeSurface(): void {
 
   installEventTargetWhen(KsEventTarget.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
+  installEventTargetReceiverFallback();
   finalizeObservableInterfaces();
   finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
   // shadow.ts adds attachShadow/shadowRoot/getHTML/setHTMLUnsafe to Element.prototype after
@@ -595,7 +608,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   installCurrentScriptHook();
   const getCurrentUrl =
     typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl : () => opts.pageUrl;
-  ksState().lastMutationAt = Date.now();
+  ksState().lastMutationAt = nativeDateNow();
 
   function makeNamedAccessProxy(node: Element, localName: string) {
     const isForm = localName === "form";
@@ -677,6 +690,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         return undefined;
       },
     });
+    markPageProxy(proxy);
     if (isForm) registerFormProxy(proxy, node);
     return proxy;
   }
@@ -825,7 +839,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setNodeFor(nodeFor);
   setNamedAccess(makeNamedAccessProxy);
   // Pure: reads the wrapper cache through captured Map.prototype.get without touching page code.
-  setNodePeek((nodeId) => peekApply(peekMapGet, cache, [nodeId]) ?? null);
+  setNodePeek((nodeId, epoch) => {
+    const cached: NodeBase | undefined = peekMapGet(cache, nodeId);
+    if (!cached) return null;
+    return fastpathPeek(cached, nodeId, epoch);
+  });
 
   const DOCUMENT_ID = dom.documentNodeId();
 
@@ -840,13 +858,14 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setAdoptionStep(adoptControlState);
   setParseFragmentInContext(parseFragmentInContext);
   setDocumentId(DOCUMENT_ID);
-  setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
+  setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll, scopedQueryElements);
 
   const document = new DocumentImpl();
   cache.set(DOCUMENT_ID, document);
   setDocumentImpl(document);
 
   const { window, Window } = installWindow(document);
+  Object.setPrototypeOf(Window.prototype, KsEventTarget.prototype);
   installNamedPropertiesObject();
   const startupScan: KsStartupScan = dom.startupScan();
   installInitialNamedGlobals(startupScan.namedIds);
@@ -1036,6 +1055,7 @@ export const buildDocument: (
   opts: BuildDocumentOpts,
 ) => ReturnType<typeof buildDocumentBody> = buildDocumentBody;
 
+export { captureWindowGlobalBaseline };
 export {
   listModelContextTools,
   stopModelContextToolWatch,

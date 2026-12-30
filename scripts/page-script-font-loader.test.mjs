@@ -223,6 +223,12 @@ function loadFontLoader(
   const modules = {
     "./wasm-glue.js": dependency(wasmGlue),
     "./native-scheduling.ts": dependency({ NativePromise: Promise }),
+    "./internals.ts": dependency({ nativeDateNow: Date.now }),
+    "./native-http.ts": dependency({
+      responseOk: (r) => r.ok,
+      responseStatus: (r) => r.status,
+      responseArrayBuffer: (r) => r.arrayBuffer(),
+    }),
     "./startup-probe.ts": dependency({
       startupFontDefer: true,
       startupFontProfile: "noto",

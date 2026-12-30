@@ -16,8 +16,8 @@ import settleTimerTicker from "./html/settle-timer-ticker.html?raw";
 import settleMutationTicker from "./html/settle-mutation-ticker.html?raw";
 
 const TURNS_EXPR = `JSON.stringify({
-  turns: (globalThis.__ks_zeroTurns | 0) - (globalThis.__ks_mine | 0),
-  mine: globalThis.__ks_mine | 0,
+  turns: (globalThis.__test_zeroTurns | 0) - (globalThis.__test_mine | 0),
+  mine: globalThis.__test_mine | 0,
   step: (document.getElementById("h") || {}).getAttribute
     ? document.getElementById("h").getAttribute("data-step")
     : null,

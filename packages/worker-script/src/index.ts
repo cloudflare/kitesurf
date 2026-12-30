@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Runs page-created dedicated workers in their own loaded-worker isolate.
-// The script runs on V8 as sloppy CJS, without native eval or a boa fallback; there is no DOM or
+// The script runs on V8 as sloppy CJS, without native eval or a Wind fallback; there is no DOM or
 // core wasm. `fetch` uses the page's fetch shim, so worker requests take the page's gateway route.
 
 import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";

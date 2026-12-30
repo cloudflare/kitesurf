@@ -3,9 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 (function () {
-  globalThis.__ks_hostileDropped = 0;
+  globalThis.__test_hostileDropped = 0;
   globalThis.setTimeout = function () {
-    globalThis.__ks_hostileDropped++;
+    globalThis.__test_hostileDropped++;
     return 0;
   };
   globalThis.setInterval = function () { return 0; };

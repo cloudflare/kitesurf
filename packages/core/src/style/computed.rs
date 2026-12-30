@@ -16,12 +16,13 @@ use ::style::values::computed::{
 use ::style::values::specified::box_::{Display, DisplayInside, DisplayOutside};
 use serde::Serialize;
 use std::cell::{Ref, RefCell};
-use std::fmt::Write as _;
 use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree;
 use wave_dom::{Document, NodeId};
-use wave_layout::style_extract::{
-    BoxStyle, DisplayMode, GridLine, GridLineNameList, GridTrackList, PositionKind, TrackSize,
+use wave_layout::sand_style::computed::{
+    containing_block_size, grid_template_resolved, is_replaced_element,
+    layout_parent_is_flex_or_grid, node_layout_size, push_number_g6, raw_sticky_insets,
+    snap_near_zero,
 };
 use wave_layout::view::Rounded;
 
@@ -88,300 +89,6 @@ fn in_undisplayed_subtree(doc: &Document, node: NodeId) -> bool {
     false
 }
 
-struct ExpandedAxis {
-    len: usize,
-    before: usize,
-    repeated: usize,
-    auto_count: usize,
-}
-
-fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Option<String> {
-    let view = doc.layout.view();
-    let piece = view.grid_piece(node_id)?;
-    let info = view.grid_info(piece)?;
-    let boxes = doc.layout.boxes();
-    let box_id = view.box_id(piece)?;
-    let style = boxes.style(box_id)?;
-    let Rounded(border) = view.border_box(piece)?;
-    let (list, sizes, extent, start, end, gap) = if columns {
-        (
-            style.grid_template_columns(),
-            &info.col_sizes,
-            border.width,
-            1,
-            3,
-            style.column_gap(),
-        )
-    } else {
-        (
-            style.grid_template_rows(),
-            &info.row_sizes,
-            border.height,
-            0,
-            2,
-            style.row_gap(),
-        )
-    };
-    if matches!(list, GridTrackList::Subgrid) {
-        return None;
-    }
-    let padding = style.padding()[start].resolve_or_zero(Some(extent))
-        + style.padding()[end].resolve_or_zero(Some(extent));
-    let content = (extent - padding - style.border[start] - style.border[end]).max(0.0);
-    let gap = gap.resolve(content).max(0.0);
-    let mut expanded = expand_axis(list, content, gap)?;
-    expanded.len = expanded.len.max(area_extent(style, columns));
-    let explicit_len = expanded.len;
-    let mut has_items = false;
-    let mut least_start = 0isize;
-    let index = |line: GridLine| match line {
-        GridLine::Line(n) if n > 0 => Some(isize::from(n) - 1),
-        GridLine::Line(n) if n < 0 => Some(explicit_len as isize + 1 + isize::from(n)),
-        _ => None,
-    };
-    for child in boxes.children(box_id) {
-        let Some(child_style) = boxes.style(child) else {
-            continue;
-        };
-        if matches!(
-            child_style.position,
-            PositionKind::Absolute | PositionKind::Fixed
-        ) {
-            continue;
-        }
-        has_items = true;
-        let (start_line, end_line) = if columns {
-            child_style.grid_column()
-        } else {
-            child_style.grid_row()
-        };
-        let start = index(start_line)
-            .or_else(|| index(end_line).map(|end| end - 1))
-            .unwrap_or(0);
-        least_start = least_start.min(start);
-    }
-    if explicit_len == 0 && !has_items {
-        return None;
-    }
-    let total = sizes.len();
-    let leading = usize::try_from(least_start.saturating_neg())
-        .unwrap_or(0)
-        .min(total);
-    let kept_explicit = total - leading;
-    let kept_explicit_len = kept_explicit.min(explicit_len);
-    let explicit_sizes = build_explicit_sizes(&expanded, sizes, leading, kept_explicit_len);
-    let names = axis_names(style, columns, explicit_len, expanded.auto_count);
-    let mut tokens: Vec<String> = sizes[..leading]
-        .iter()
-        .map(|&size| format_px(size))
-        .collect();
-    for (idx, &size) in explicit_sizes.iter().enumerate() {
-        push_names(&mut tokens, names.get(idx));
-        tokens.push(format_px(size));
-    }
-    push_names(&mut tokens, names.get(explicit_sizes.len()));
-    tokens.extend(
-        sizes
-            .iter()
-            .skip(leading + explicit_len)
-            .map(|&size| format_px(size)),
-    );
-    Some(tokens.join(" "))
-}
-
-fn format_px(size: f32) -> String {
-    let snapped = (size * 60.0).round() / 60.0;
-    let snapped = if snapped == 0.0 { 0.0 } else { snapped };
-    format!("{snapped}px")
-}
-
-fn push_names(tokens: &mut Vec<String>, names: Option<&Vec<String>>) {
-    if let Some(names) = names {
-        if !names.is_empty() {
-            tokens.push(format!("[{}]", names.join(" ")));
-        }
-    }
-}
-
-fn area_extent(style: &BoxStyle, columns: bool) -> usize {
-    style.grid_rare().map_or(0, |grid| {
-        grid.areas
-            .iter()
-            .map(|area| {
-                let end = if columns { area.col_end } else { area.row_end };
-                end.saturating_sub(1) as usize
-            })
-            .max()
-            .unwrap_or(0)
-    })
-}
-
-fn auto_repeat_px(track: &TrackSize, basis: f32) -> Option<f32> {
-    match track {
-        TrackSize::Px(px) => Some((*px).max(0.0)),
-        TrackSize::Percent(pct) => Some((basis * pct).max(0.0)),
-        TrackSize::Calc { px, pct } => Some((px + basis * pct).max(0.0)),
-        TrackSize::Math(math) => Some(math.resolve(basis).max(0.0)),
-        TrackSize::MinMax(min, max) => {
-            let min_px = auto_repeat_px(min, basis);
-            match auto_repeat_px(max, basis) {
-                Some(max_px) => Some(max_px.max(min_px.unwrap_or(0.0))),
-                None => min_px,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn expand_axis(list: &GridTrackList, basis: f32, gap: f32) -> Option<ExpandedAxis> {
-    match list {
-        GridTrackList::Tracks(tracks) => {
-            let len = tracks.len();
-            Some(ExpandedAxis {
-                len,
-                before: len,
-                repeated: 0,
-                auto_count: 0,
-            })
-        }
-        GridTrackList::AutoRepeat {
-            before,
-            repeated,
-            after,
-            ..
-        } => {
-            let repeat_sum: f32 = repeated
-                .iter()
-                .map(|track| auto_repeat_px(track, basis).unwrap_or(0.0))
-                .sum();
-            let fixed_non_repeat: f32 = before
-                .iter()
-                .chain(after.iter())
-                .filter_map(|track| auto_repeat_px(track, basis))
-                .sum();
-            let fixed_count = before.len() + after.len();
-            let denominator = repeat_sum + gap.max(0.0) * repeated.len() as f32;
-            let count = if repeated.is_empty() || denominator <= 0.0 {
-                1
-            } else {
-                let numerator =
-                    basis - fixed_non_repeat - gap.max(0.0) * (fixed_count as f32 - 1.0);
-                let raw = (numerator / denominator).max(0.0);
-                // Matches MAX_REPEAT_TRACKS in wave-layout/src/style_extract.rs.
-                (raw.floor() as usize).max(1).min(10_000)
-            };
-            let repeated_len = repeated.len().saturating_mul(count);
-            Some(ExpandedAxis {
-                len: before.len() + repeated_len + after.len(),
-                before: before.len(),
-                repeated: repeated_len,
-                auto_count: count,
-            })
-        }
-        GridTrackList::Subgrid => None,
-    }
-}
-
-fn build_explicit_sizes(
-    expanded: &ExpandedAxis,
-    sizes: &[f32],
-    leading: usize,
-    kept_len: usize,
-) -> Vec<f32> {
-    let end = leading.saturating_add(kept_len).min(sizes.len());
-    let kept = &sizes[leading.min(end)..end];
-    if expanded.repeated == 0 {
-        let mut out = kept.to_vec();
-        out.resize(expanded.len, 0.0);
-        return out;
-    }
-    let after_len = expanded
-        .len
-        .saturating_sub(expanded.before + expanded.repeated);
-    let mut out = Vec::with_capacity(expanded.len);
-    let mut cursor = 0usize;
-    let mut take = || {
-        let value = kept.get(cursor).copied().unwrap_or(0.0);
-        cursor += 1;
-        value
-    };
-    out.extend((0..expanded.before).map(|_| take()));
-    let kept_repeat = kept.len().saturating_sub(expanded.before + after_len);
-    out.extend((0..expanded.repeated).map(|index| if index < kept_repeat { take() } else { 0.0 }));
-    out.extend((0..after_len).map(|_| take()));
-    out
-}
-
-fn expand_names(raw: &GridLineNameList, auto_count: usize) -> Vec<Vec<String>> {
-    if !raw.auto_repeat {
-        return raw.before.clone();
-    }
-    let mut out = raw.before.clone();
-    if out.is_empty() {
-        out.push(Vec::new());
-    }
-    let rlen = raw.repeated.len().saturating_sub(1);
-    for _ in 0..auto_count {
-        if let (Some(first), Some(last)) = (raw.repeated.first(), out.last_mut()) {
-            last.extend(first.iter().cloned());
-        }
-        for index in 0..rlen {
-            out.push(raw.repeated.get(index + 1).cloned().unwrap_or_default());
-        }
-    }
-    if let (Some(first), Some(last)) = (raw.after.first(), out.last_mut()) {
-        last.extend(first.iter().cloned());
-    }
-    for boundary in raw.after.iter().skip(1) {
-        out.push(boundary.clone());
-    }
-    out
-}
-
-fn axis_names(
-    style: &BoxStyle,
-    columns: bool,
-    explicit_len: usize,
-    auto_count: usize,
-) -> Vec<Vec<String>> {
-    let grid = style.grid_rare();
-    let mut names = match grid {
-        Some(grid) => {
-            let raw = if columns {
-                &grid.col_names
-            } else {
-                &grid.row_names
-            };
-            expand_names(raw, auto_count)
-        }
-        None => vec![Vec::new(); explicit_len + 1],
-    };
-    if names.len() < explicit_len + 1 {
-        names.resize_with(explicit_len + 1, Vec::new);
-    }
-    if let Some(grid) = grid {
-        for area in &grid.areas {
-            let (start, end) = if columns {
-                (area.col_start, area.col_end)
-            } else {
-                (area.row_start, area.row_end)
-            };
-            let start = start.saturating_sub(1) as usize;
-            let end = end.saturating_sub(1) as usize;
-            for (index, suffix) in [(start, "start"), (end, "end")] {
-                let Some(slot) = names.get_mut(index) else {
-                    continue;
-                };
-                let name = format!("{}-{}", area.name, suffix);
-                if !slot.contains(&name) {
-                    slot.push(name);
-                }
-            }
-        }
-    }
-    names
-}
-
 /// Per-element facts that decide whether a longhand reports a used value from layout.
 #[derive(Clone, Copy)]
 struct LonghandContext {
@@ -413,7 +120,7 @@ fn display_is_boxless(display: Display) -> bool {
 }
 
 /// Whether the element generates a box at all: `display: none` and `contents` do not.
-fn has_own_box(styles: &ComputedValues) -> bool {
+pub(crate) fn has_own_box(styles: &ComputedValues) -> bool {
     !display_is_boxless(*styles.get_box().get_display())
 }
 
@@ -461,17 +168,6 @@ fn rendered_layout_box(doc: &Document, node: NodeId, styles: &ComputedValues) ->
         cur = doc.links(pid).and_then(|links| links.parent);
     }
     has_box && connected
-}
-
-/// Whether the element is replaced by tag, matching the layout engine's leaf boxes.
-fn is_replaced_element(doc: &Document, node: NodeId) -> bool {
-    let Some(el) = doc.element(node) else {
-        return false;
-    };
-    matches!(
-        &**doc.tag_name(el),
-        "img" | "svg" | "canvas" | "video" | "embed" | "iframe"
-    )
 }
 
 /// Whether a width resolves here. An element styled on demand has no box, and layout needs
@@ -592,7 +288,7 @@ fn computed_style_overrides(id: LonghandId) -> bool {
 
 /// Serialize CSSOM's resolved transform as Blink's `matrix()` or `matrix3d()` value.
 /// Percentages use the border box; numbers use six significant digits.
-fn resolved_transform(transform: &Transform, width: f32, height: f32) -> String {
+pub(crate) fn resolved_transform(transform: &Transform, width: f32, height: f32) -> String {
     if transform.0.is_empty() {
         return "none".to_string();
     }
@@ -630,56 +326,6 @@ fn resolved_transform(transform: &Transform, width: f32, height: f32) -> String 
     }
     out.push(')');
     out
-}
-
-/// Snap trigonometric residue so quarter-turn rotations match Blink.
-fn snap_near_zero(v: f64) -> f64 {
-    if v.abs() < 1e-12 {
-        0.0
-    } else {
-        v
-    }
-}
-
-/// C's `%.6g`, which Blink's resolved-value numbers follow, with near-zero snapped to 0.
-/// Writes into `out` so one matrix shares a buffer instead of allocating per number.
-fn push_number_g6(out: &mut String, v: f64) {
-    let v = snap_near_zero(v);
-    if v == 0.0 {
-        out.push('0');
-        return;
-    }
-    let start = out.len();
-    let _ = write!(out, "{v:.5e}");
-    let (exponent, mantissa_len) = {
-        let sci = &out[start..];
-        let (mantissa, exponent) = sci.split_once('e').unwrap_or((sci, "0"));
-        let exponent: i32 = exponent.parse().unwrap_or(0);
-        let len = if mantissa.contains('.') {
-            mantissa.trim_end_matches('0').trim_end_matches('.').len()
-        } else {
-            mantissa.len()
-        };
-        (exponent, len)
-    };
-    if !(-4..6).contains(&exponent) {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        out.truncate(start + mantissa_len);
-        let _ = write!(out, "e{sign}{:02}", exponent.abs());
-        return;
-    }
-    out.truncate(start);
-    let decimals = (5 - exponent).max(0) as usize;
-    let _ = write!(out, "{v:.decimals$}");
-    let kept = {
-        let digits = &out[start..];
-        if digits.contains('.') {
-            digits.trim_end_matches('0').trim_end_matches('.').len()
-        } else {
-            digits.len()
-        }
-    };
-    out.truncate(start + kept);
 }
 
 /// C's `%.6g` value on its own, as the resolved-transform test pins it.
@@ -874,19 +520,9 @@ impl DomHandle {
         }
         let wm = WritingMode::new(styles.get_inherited_box());
         let index = physical_side_index(inset_side(id, wm)?);
-        let insets =
-            Self::raw_sticky_insets(doc, node).or_else(|| self.sticky_resolved_insets(node))?;
+        let insets = raw_sticky_insets(doc, &doc.layout, node)
+            .or_else(|| self.sticky_resolved_insets(node))?;
         Some(Length::new(insets[index]?).to_css_string())
-    }
-
-    /// Sticky insets resolved against the per-axis scrollport before adjustment.
-    fn raw_sticky_insets(doc: &WaveDoc, node: NodeId) -> Option<[Option<f32>; 4]> {
-        let viewport = doc.viewport();
-        let viewport = wave_layout::geometry::PhysicalSize {
-            width: viewport.width,
-            height: viewport.height,
-        };
-        doc.layout.view().sticky_raw_insets(node, viewport)
     }
 
     // `--name`'s computed value with var() substituted, "" when unset. Scripts parseInt() CSS
@@ -930,12 +566,20 @@ impl DomHandle {
         if let Some(custom) = name.strip_prefix("--") {
             return self.computed_custom_property(node_id, custom);
         }
-        let id = PropertyId::parse_enabled_for_all_content(name)
-            .ok()?
-            .longhand_id()?;
+        let property = PropertyId::parse_enabled_for_all_content(name).ok()?;
+        if let Ok(shorthand) = property.as_shorthand() {
+            return self.computed_shorthand(node_id, shorthand, name);
+        }
+        let id = property.longhand_id()?;
         if NonCustomPropertyId::from(id).name() != name {
             return None;
         }
+        self.computed_longhand(node_id, id)
+    }
+}
+
+impl DomHandle {
+    fn computed_longhand(&self, node_id: u32, id: LonghandId) -> Option<String> {
         if computed_style_overrides(id) {
             // Used values: lay out and resolve exactly as the bulk computedStyle does.
             self.ensure_layout();
@@ -958,6 +602,30 @@ impl DomHandle {
             resolved_value(&styles, id)
         })
     }
+
+    /// A shorthand put together from its own longhands. `None` leaves the answer to the bulk list:
+    /// `text-decoration` reads its color in another form, and `all` has no value.
+    fn computed_shorthand(&self, node_id: u32, id: ShorthandId, name: &str) -> Option<String> {
+        if NonCustomPropertyId::from(id).name() != name
+            || matches!(id, ShorthandId::TextDecoration | ShorthandId::All)
+        {
+            return None;
+        }
+        let mut css = String::new();
+        for longhand in id.longhands() {
+            let value = self.computed_longhand(node_id, longhand)?;
+            let longhand = cssom_property_name(longhand);
+            // `-webkit-line-clamp` is also the name of the longhand that it sets.
+            if longhand == name {
+                return Some(value);
+            }
+            css.push_str(longhand);
+            css.push_str(": ");
+            css.push_str(&value);
+            css.push_str("; ");
+        }
+        Some(crate::style::cssom::ks_get_property_value(&css, name))
+    }
 }
 
 /// Longhands for the physical and logical inset offsets.
@@ -975,7 +643,7 @@ fn own_value_longhand(
     match id {
         LonghandId::GridTemplateColumns | LonghandId::GridTemplateRows => {
             let columns = id == LonghandId::GridTemplateColumns;
-            let value = grid_template_resolved(doc, node, columns)?;
+            let value = grid_template_resolved(&doc.layout, node, columns)?;
             Some((NonCustomPropertyId::from(id).name(), value))
         }
         LonghandId::Transform => Some(("transform", transform_value(doc, node, styles))),
@@ -987,26 +655,18 @@ fn own_value_longhand(
     }
 }
 
-fn node_layout_size(doc: &WaveDoc, node: NodeId) -> (f32, f32) {
-    let view = doc.layout.view();
-    view.own_pieces(node)
-        .next()
-        .and_then(|piece| view.border_box(piece))
-        .map_or((0.0, 0.0), |Rounded(rect)| (rect.width, rect.height))
-}
-
 /// Blink's resolved `transform`: `none` without a box, else the matrix of the used size.
 fn transform_value(doc: &WaveDoc, node: NodeId, styles: &ComputedValues) -> String {
     if display_is_boxless(*styles.get_box().get_display()) {
         return "none".to_string();
     }
-    let (width, height) = node_layout_size(doc, node);
+    let (width, height) = node_layout_size(&doc.layout, node);
     resolved_transform(styles.get_box().get_transform(), width, height)
 }
 
 /// `transform-origin` or `perspective-origin` resolved against the used border box.
 fn origin_value(doc: &WaveDoc, node: NodeId, styles: &ComputedValues, id: LonghandId) -> String {
-    let (width, height) = node_layout_size(doc, node);
+    let (width, height) = node_layout_size(&doc.layout, node);
     let box_style = styles.get_box();
     let px = |l: Length| l.to_css_string();
     let (x, y, depth) = if id == LonghandId::TransformOrigin {
@@ -1058,7 +718,7 @@ fn resolved_value_with(
 }
 
 /// Stylo's CSSOM resolved value for one longhand.
-fn resolved_value(styles: &ComputedValues, id: LonghandId) -> Option<String> {
+pub(crate) fn resolved_value(styles: &ComputedValues, id: LonghandId) -> Option<String> {
     resolved_value_with(styles, id, PropertyId::NonCustom(id.into()))
 }
 
@@ -1143,23 +803,6 @@ fn used_box_metric(
             None => unreachable!(),
         },
     })
-}
-
-fn containing_block_size(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
-    let view = doc.layout.view();
-    let piece = view.own_pieces(node).next()?;
-    let box_id = view.box_id(piece)?;
-    let parent = view.parent(piece)?;
-    let boxes = doc.layout.boxes();
-    let oof = boxes.style(box_id).is_some_and(|style| {
-        matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
-    });
-    let rect = if oof {
-        view.padding_box(parent)?.0
-    } else {
-        view.content_box(parent)?.0
-    };
-    Some((rect.width.max(0.0), rect.height.max(0.0)))
 }
 
 fn resolve_lp_px(lp: &LengthPercentage, basis: f32) -> Option<f32> {
@@ -1255,7 +898,7 @@ fn resolved_box_edge(
 ) -> Option<String> {
     let wm = WritingMode::new(styles.get_inherited_box());
     let side = box_edge_side(id, wm)?;
-    let (width, height) = containing_block_size(doc, node)?;
+    let (width, height) = containing_block_size(&doc.layout, node)?;
     let basis = if wm.is_vertical() { height } else { width };
     let px = if is_margin_longhand(id) {
         if !cx.layout_margin_available {
@@ -1309,7 +952,7 @@ fn resolved_definite_axis(
             return None;
         }
     }
-    let (width, height) = containing_block_size(doc, node)?;
+    let (width, height) = containing_block_size(&doc.layout, node)?;
     let basis = if horizontal { width } else { height };
     let raw = lp.0.resolve(Length::new(basis)).px();
     if !raw.is_finite() {
@@ -1377,32 +1020,10 @@ fn min_size_used_value(
     if !cx.has_box || value != "auto" {
         return None;
     }
-    if !is_min_size_longhand(id) || layout_parent_is_flex_or_grid(doc, node) {
+    if !is_min_size_longhand(id) || layout_parent_is_flex_or_grid(&doc.layout, node) {
         return None;
     }
     Some("0px".to_string())
-}
-
-fn layout_parent_is_flex_or_grid(doc: &WaveDoc, node: NodeId) -> bool {
-    let view = doc.layout.view();
-    let boxes = doc.layout.boxes();
-    let parent = view
-        .own_pieces(node)
-        .next()
-        .and_then(|piece| view.box_id(piece))
-        .and_then(|box_id| boxes.get(box_id))
-        .and_then(|b| b.parent);
-    parent.is_some_and(|parent| {
-        boxes.style(parent).is_some_and(|style| {
-            matches!(
-                style.display,
-                DisplayMode::Flex
-                    | DisplayMode::InlineFlex
-                    | DisplayMode::Grid
-                    | DisplayMode::InlineGrid
-            )
-        })
-    })
 }
 
 /// Typed OM's `computed` alternative for `text-decoration-color`, when the shorthand differs.

@@ -6,12 +6,15 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import { expect, test } from "../harness";
 
-// Runs in the page: puppeteer serializes it, so it can't close over imports.
-function readClockFloor(): number | undefined {
-  const internals: unknown = Reflect.get(globalThis, Symbol.for("kitesurf.internals"));
-  if (typeof internals !== "object" || internals === null) return undefined;
-  const floor: unknown = Reflect.get(internals, "clockFloorMs");
-  return typeof floor === "number" ? floor : undefined;
+// Runs in the page: puppeteer serializes it, so it can't close over imports. The document
+// timeline's clock is max(Date.now(), clockFloorMs), so adding performance.timeOrigin yields
+// the epoch millisecond stamp the parent sends with each message.
+function readTimelineClock(): number | undefined {
+  const current: unknown = document.timeline.currentTime;
+  const origin: unknown = performance.timeOrigin;
+  if (typeof current !== "number" || !Number.isFinite(current)) return undefined;
+  if (typeof origin !== "number" || !Number.isFinite(origin)) return undefined;
+  return origin + current;
 }
 
 test("clock-floor-stamp-demo", async ({ page }) => {
@@ -23,12 +26,12 @@ test("clock-floor-stamp-demo", async ({ page }) => {
   });
   await sleep(50);
 
-  const read1 = await page.evaluate(readClockFloor);
-  expect(typeof read1, "floor must be stamped by the first message").toBe("number");
+  const read1 = await page.evaluate(readTimelineClock);
+  expect(typeof read1, "timeline clock must be stamped by the first message").toBe("number");
   expect(read1!).toBeGreaterThan(Date.now() - 5 * 60_000);
   expect(read1!).toBeLessThanOrEqual(Date.now() + 5_000);
 
   await sleep(300);
-  const read2 = await page.evaluate(readClockFloor);
+  const read2 = await page.evaluate(readTimelineClock);
   expect(read2!).toBeGreaterThan(read1!);
 });

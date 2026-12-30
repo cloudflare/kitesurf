@@ -11,6 +11,7 @@ import {
   responseIsOpaque,
 } from "@kitesurf/script-gate/gateway-headers";
 import { encodingFromContentType, stylesheetUtf8Bytes } from "@kitesurf/dom-shim/html-encoding";
+import { stringToLowerCase } from "@kitesurf/script-gate/intrinsics";
 import { __setBridgeFetchResource, DomHandle } from "./wasm-glue.js";
 import {
   CLASS_IMAGE_VIEWPORT,
@@ -22,7 +23,7 @@ import {
 import { NativePromise, nativeClearTimeout, nativeSetTimeout } from "./native-scheduling.ts";
 import { runPageTaskWhenUnpaused } from "./page-tasks.ts";
 import { getInternalState } from "./internal-state.js";
-import { cascadeSeq, invalidatePaintDom } from "./paint.ts";
+import { cascadeSeq, invalidatePaintDom, rectFromNumbers } from "./paint.ts";
 import { noteSyncOp } from "./lag-monitor.ts";
 import { keepSheetText, sheetText } from "./sheet-texts.ts";
 import {
@@ -37,6 +38,7 @@ import {
   NativeUint8Array,
   base64ToBytes,
 } from "./native-http.ts";
+import { decodeBytes, responseFollowedUrl, responseStatus } from "./native-http.ts";
 import { state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
 import { extractMimeType } from "@kitesurf/script-gate/mime";
@@ -46,6 +48,7 @@ import {
   setParkedFontReleaseHook,
   coreStripsAuthorFonts,
 } from "./font-loader.ts";
+import { nativeDateNow } from "./internals.ts";
 
 // The page can replace this method, and it must not decide what is same-origin.
 const nativeStartsWith = String.prototype.startsWith;
@@ -357,7 +360,7 @@ function addInflight(url: string): void {
   inflightRefcount.set(url, refCount);
   if (refCount === 1) {
     resourceInflight.add(url);
-    inflightStartedAt.set(url, Date.now());
+    inflightStartedAt.set(url, nativeDateNow());
   }
 }
 
@@ -448,7 +451,7 @@ export function invalidateDeferredReevaluation(): void {
 export function reevaluateDeferredUrls(): void {
   const seq = getInternalState().mutationSeq | 0;
   if (seq === reevaluateDeferredSeq) return;
-  const now = Date.now();
+  const now = nativeDateNow();
   if (now - reevaluateDeferredAt < DEFERRED_REEVALUATE_MIN_INTERVAL_MS) return;
   reevaluateDeferredSeq = seq;
   reevaluateDeferredAt = now;
@@ -556,7 +559,7 @@ fetchSlots.setBoostProbe((url: string) => {
   }
   const cascadeSequence = cascadeSeq() | 0;
   if (cascadeSequence !== boostVerdictSeq) {
-    const now = Date.now();
+    const now = nativeDateNow();
     if (now - boostFlushedAt < BOOST_VERDICT_MAX_AGE_MS) {
       const stale = boostVerdicts.get(url);
       return stale === undefined ? null : stale;
@@ -569,9 +572,7 @@ fetchSlots.setBoostProbe((url: string) => {
   if (cached !== undefined) return cached;
   const dom = state.dom as {
     pendingImageNodes?: (url: string) => ArrayLike<number>;
-    getBoundingClientRect?: (
-      id: number,
-    ) => { x?: number; y?: number; width?: number; height?: number } | null;
+    getBoundingClientRect?: (id: number) => Float64Array | undefined;
   } | null;
   if (!dom?.pendingImageNodes || !dom.getBoundingClientRect) return null;
   let verdict: number | null = null;
@@ -581,7 +582,7 @@ fetchSlots.setBoostProbe((url: string) => {
     const viewportWidth = state.paintViewportW;
     const viewportHeight = state.paintViewportH;
     for (const id of Array.from(dom.pendingImageNodes(url))) {
-      const range = dom.getBoundingClientRect(id);
+      const range = rectFromNumbers(dom.getBoundingClientRect(id));
       if (!range) continue;
       const rangeX = Number(range.x) || 0;
       const rangeY = Number(range.y) || 0;
@@ -653,9 +654,9 @@ async function doRealFetch(
   corsMode: string = "",
   storeFont: boolean = false,
 ): Promise<FetchResult> {
-  const queuedAt = Date.now();
+  const queuedAt = nativeDateNow();
   await acquireFetchSlot(url, kind);
-  const slotStartedAt = Date.now();
+  const slotStartedAt = nativeDateNow();
   let released = false;
   const release = (): void => {
     if (released) return;
@@ -688,7 +689,7 @@ async function doRealFetch(
     );
     // Release at response headers so body reads do not hold admission capacity.
     release();
-    const headersMs = Date.now() - slotStartedAt;
+    const headersMs = nativeDateNow() - slotStartedAt;
     if (!responseOk(response)) {
       fetchPhaseStats.errors++;
       cancelResponseBody(response);
@@ -710,7 +711,7 @@ async function doRealFetch(
       );
     }
     const slotMs = slotStartedAt - queuedAt;
-    const fetchMs = Date.now() - slotStartedAt;
+    const fetchMs = nativeDateNow() - slotStartedAt;
     fetchPhaseStats.count++;
     fetchPhaseStats.slotMs += slotMs;
     fetchPhaseStats.fetchMs += fetchMs;
@@ -746,7 +747,7 @@ async function doRealFetch(
 // UTF-8. Module and worker sources stay on UTF-8, so they keep fetchInsertedScript's decode.
 export function decodeClassicScriptSource(bytes: Uint8Array, contentType: string | null): string {
   const encoding = encodingFromContentType(extractMimeType(contentType)) ?? "utf-8";
-  return new TextDecoder(encoding).decode(bytes);
+  return decodeBytes(bytes, encoding);
 }
 
 export async function fetchInsertedScript(
@@ -784,7 +785,7 @@ export async function fetchInsertedScript(
         ? { "x-kitesurf-credentials": "include" }
         : {
             "x-kitesurf-credentials":
-              crossOrigin.toLowerCase() === "use-credentials" ? "include" : "same-origin",
+              stringToLowerCase(crossOrigin) === "use-credentials" ? "include" : "same-origin",
           }),
     };
     // The engine's opaque bypass requires this marker for no-cors scripts.
@@ -804,9 +805,9 @@ export async function fetchInsertedScript(
       },
     );
     release();
-    if (!response.ok) {
+    if (!responseOk(response)) {
       return {
-        status: response.status || 0,
+        status: responseStatus(response) || 0,
         source: "",
         bytes: EMPTY_BYTES,
         contentType: null,
@@ -814,15 +815,15 @@ export async function fetchInsertedScript(
         opaque: true,
       };
     }
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = new NativeUint8Array(await responseArrayBuffer(response));
     return {
-      status: response.status,
-      source: new TextDecoder("utf-8").decode(bytes),
+      status: responseStatus(response),
+      source: decodeBytes(bytes),
       bytes,
-      contentType: response.headers.get("content-type"),
-      nosniff: response.headers.get(KITESURF_NOSNIFF_HEADER),
-      opaque: responseIsOpaque(response.headers.get(KITESURF_CORS_VERDICT_HEADER)),
-      finalUrl: response.url || url,
+      contentType: responseHeaderGet(response, "content-type"),
+      nosniff: responseHeaderGet(response, KITESURF_NOSNIFF_HEADER),
+      opaque: responseIsOpaque(responseHeaderGet(response, KITESURF_CORS_VERDICT_HEADER)),
+      finalUrl: responseFollowedUrl(response) || url,
     };
   } catch {
     return {
@@ -1036,9 +1037,9 @@ export async function fetchResource(
         const imageNodes = snapshotImageNodes();
         try {
           noteSyncOp(`deliver:${kind}`);
-          const deliveryStartedAt = Date.now();
+          const deliveryStartedAt = nativeDateNow();
           const ok = deliverBytes();
-          recordDeliverMs(Date.now() - deliveryStartedAt);
+          recordDeliverMs(nativeDateNow() - deliveryStartedAt);
           if (kind === "Font") warnFontDelivery(id, ok, url);
           if (!ok) return;
           notifyImages(imageNodes, true);
@@ -1070,7 +1071,7 @@ export async function fetchTextResource(url: string, kind: string): Promise<stri
   addInflight(url);
   try {
     const result = await doRealFetch(url, kind);
-    return result.ok ? new TextDecoder("utf-8").decode(result.bytes) : null;
+    return result.ok ? decodeBytes(result.bytes) : null;
   } catch {
     return null;
   } finally {

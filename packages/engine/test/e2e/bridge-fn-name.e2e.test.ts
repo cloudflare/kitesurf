@@ -25,6 +25,10 @@ test("boa function name/length survive the bridge to V8", async ({ browser }) =>
     return {
       fnName: o.fn.name,
       fnLen: o.fn.length,
+      restLen: o.rest.length,
+      restDescriptor: Object.getOwnPropertyDescriptor(o.rest, "length").value,
+      defaultLen: o.defaults.length,
+      changedLen: o.changed.length,
       f32Name: o.f32.constructor && o.f32.constructor.name,
       u16Name: o.u16.constructor && o.u16.constructor.name,
       f32BPE: o.f32.BYTES_PER_ELEMENT,
@@ -40,10 +44,16 @@ test("boa function name/length survive the bridge to V8", async ({ browser }) =>
   // and cross the bridge into the V8 reader.
   const out = await page.evaluate(() => {
     function namedFn(_a: unknown, _b: unknown) {}
+    const rest = function namedFn(_a: unknown, ..._args: unknown[]) {};
+    const changed = function namedFn(_a: unknown, ..._args: unknown[]) {};
+    Object.defineProperty(changed, "length", { value: 2 });
     const read: unknown = Reflect.get(globalThis, "__ksReadFromV8");
     if (typeof read !== "function") throw new Error("__ksReadFromV8 is not installed");
     const result: unknown = read({
       fn: namedFn,
+      rest,
+      defaults: (_a: unknown, _b = 1, _c?: unknown) => 0,
+      changed,
       f32: new Float32Array(2),
       u16: new Uint16Array(2),
     });
@@ -53,6 +63,10 @@ test("boa function name/length survive the bridge to V8", async ({ browser }) =>
   expect(out).toEqual({
     fnName: "namedFn",
     fnLen: 2,
+    restLen: 1,
+    restDescriptor: 1,
+    defaultLen: 1,
+    changedLen: 2,
     f32Name: "Float32Array",
     u16Name: "Uint16Array",
     f32BPE: 4,

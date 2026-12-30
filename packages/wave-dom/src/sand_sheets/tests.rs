@@ -1,0 +1,114 @@
+use super::*;
+use sand::dom::DefaultMediaEnv;
+
+fn env(width: f32) -> DefaultMediaEnv {
+    DefaultMediaEnv {
+        width,
+        ..Default::default()
+    }
+}
+
+fn spec(css: &str) -> SheetSpec<'_> {
+    SheetSpec {
+        css: Arc::from(css),
+        owner: None,
+        tree: SheetTree::Document,
+        media: None,
+        disabled: false,
+    }
+}
+
+fn slot_of(sheets: &SandSheets, key: SheetKey) -> u16 {
+    let idx = sheets.index_of(key).expect("sheet");
+    sheets.entries[idx].slot.expect("slot")
+}
+
+#[test]
+fn insert_lands_between_two_sheets_in_tree_order() {
+    let media = env(800.0);
+    let mut sheets = SandSheets::new();
+    let first = sheets.add_sheet(spec("p { color: red }"), &media);
+    let last = sheets.add_sheet(spec("p { color: blue }"), &media);
+    let mid = sheets.insert_sheet(1, spec("p { color: green }"), &media);
+    assert!(sheets.publish());
+    let rank = |key| sheets.index.sheet_rank(slot_of(&sheets, key));
+    assert!(rank(first) < rank(mid) && rank(mid) < rank(last));
+}
+
+#[test]
+fn append_and_replace_update_the_index() {
+    let media = env(800.0);
+    let mut sheets = SandSheets::new();
+    let key = sheets.add_sheet(spec("p { color: red }"), &media);
+    sheets.publish();
+    assert_eq!(sheets.index.rules_for_tag("p").len(), 1);
+    assert!(sheets.append_css(key, " div { color: blue }", &media));
+    sheets.publish();
+    assert_eq!(sheets.index.rules_for_tag("div").len(), 1);
+    assert!(sheets.replace_sheet(key, Arc::from("span { color: green }"), &media));
+    sheets.publish();
+    assert_eq!(sheets.index.rules_for_tag("span").len(), 1);
+    assert!(sheets.index.rules_for_tag("p").is_empty());
+    assert!(sheets.index.rules_for_tag("div").is_empty());
+}
+
+#[test]
+fn media_text_disables_and_re_enables() {
+    let narrow = env(400.0);
+    let mut sheets = SandSheets::new();
+    let media = SheetSpec {
+        media: Some("(min-width: 600px)"),
+        ..spec("p { color: red }")
+    };
+    let key = sheets.add_sheet(media, &narrow);
+    assert_eq!(sheets.index.rules.len(), 0);
+    assert!(sheets.set_media(key, None, &narrow));
+    sheets.publish();
+    assert_eq!(sheets.index.rules.len(), 1);
+    assert!(sheets.set_disabled(key, true, &narrow));
+    sheets.publish();
+    assert_eq!(sheets.index.rules.len(), 0);
+    assert!(sheets.set_disabled(key, false, &narrow));
+    sheets.publish();
+    assert_eq!(sheets.index.rules.len(), 1);
+}
+
+#[test]
+fn viewport_change_reparses_media_rules() {
+    let narrow = env(400.0);
+    let wide = env(900.0);
+    let mut sheets = SandSheets::new();
+    let css = "@media (min-width: 600px) { p { color: red } }";
+    sheets.add_sheet(spec(css), &narrow);
+    sheets.publish();
+    assert_eq!(sheets.index.rules.len(), 0);
+    assert!(sheets.viewport_changed(&wide));
+    sheets.publish();
+    assert_eq!(sheets.index.rules.len(), 1);
+    assert!(!sheets.viewport_changed(&wide));
+}
+
+#[test]
+fn shadow_sheets_share_text_and_go_with_their_owner() {
+    let media = env(800.0);
+    let host = NodeId::from_index(1).expect("node");
+    let shadow = SheetTree::Shadow(host);
+    let mut sheets = SandSheets::new();
+    let doc = sheets.adopt_constructable(spec("p { color: red }"), &media);
+    let owned = SheetSpec {
+        owner: Some(host),
+        tree: shadow,
+        ..spec("p { color: blue }")
+    };
+    let inner = sheets.add_sheet(owned, &media);
+    let shared = sheets
+        .share_constructable(doc, 0, Some(host), shadow, &media)
+        .expect("shared");
+    let idx = |key| sheets.index_of(key).expect("sheet");
+    let css = |key| sheets.entries[idx(key)].css.clone();
+    assert!(Arc::ptr_eq(&css(doc), &css(shared)));
+    assert_eq!(sheets.entries[idx(inner)].tree, shadow);
+    assert!(sheets.remove_by_node(host));
+    assert!(sheets.index_of(inner).is_none() && sheets.index_of(shared).is_none());
+    assert!(sheets.index_of(doc).is_some());
+}

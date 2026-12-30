@@ -52,7 +52,7 @@ impl Document {
         if self.element(node).is_none() {
             return Some("not an element");
         }
-        if !self.is_in_document(node) {
+        if !self.is_in_document_fast(node) {
             return Some("not in document");
         }
         if !self.has_computed_style(node) {
@@ -145,6 +145,12 @@ impl Document {
     }
 
     pub(crate) fn has_auto_dir_scope_above(&self, node: NodeId) -> bool {
+        let names = &self.attr_pool.names;
+        if names.find(&local_name!("bdi"), NamespaceId::Html).is_none()
+            && names.find(&local_name!("dir"), NamespaceId::None).is_none()
+        {
+            return false;
+        }
         let mut current = Some(node);
         while let Some(id) = current {
             if self.is_auto_dir_element(id) {

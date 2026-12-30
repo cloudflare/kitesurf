@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 29 Dec 2026 18:39:31 +0000
+Subject: [PATCH] Reuse equal custom-property maps when a style is recascaded
+
+Recascading an element that sets many variables builds a new map with the same content, and every descendant's damage check then compares all values because the pointers differ. Swap in the old map pointers when the contents match so descendants inherit the pointers their old styles hold and the damage check is a pointer compare.
+---
+ context.rs                    |  3 +++
+ custom_properties.rs          | 11 +++++++++++
+ custom_properties_map.rs      | 13 +++++++++++++
+ properties/properties.mako.rs |  7 +++++++
+ style_resolver.rs             | 14 +++++++++++++-
+ traversal.rs                  |  4 ++++
+ 6 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/context.rs b/context.rs
+index 595e250..440e543 100644
+--- a/context.rs
++++ b/context.rs
+@@ -663,6 +663,8 @@ pub struct ThreadLocalStyleContext<E: TElement> {
+     pub selector_caches: SelectorCaches,
+     /// Caches for speeding up tree-counting function evaluations.
+     pub tree_counting_caches: TreeCountingCaches,
++    /// The custom properties that the element being styled had, until its new style takes them.
++    pub old_custom_properties: Option<crate::custom_properties::ComputedCustomProperties>,
+ }
+
+ impl<E: TElement> Default for ThreadLocalStyleContext<E> {
+@@ -686,6 +688,7 @@ impl<E: TElement> ThreadLocalStyleContext<E> {
+             ),
+             selector_caches: SelectorCaches::default(),
+             tree_counting_caches: TreeCountingCaches::default(),
++            old_custom_properties: None,
+         }
+     }
+ }
+diff --git a/custom_properties.rs b/custom_properties.rs
+index f61fc00..e3ac2b2 100644
+--- a/custom_properties.rs
++++ b/custom_properties.rs
+@@ -276,6 +276,17 @@ pub struct ComputedCustomProperties {
+ }
+
+ impl ComputedCustomProperties {
++    /// Reuses `old`'s maps where the contents match, so damage comparison sees equal pointers.
++    pub fn reuse_equal(&mut self, old: &Self) {
++        self.inherited.reuse_equal(&old.inherited);
++        self.non_inherited.reuse_equal(&old.non_inherited);
++    }
++
++    /// Whether the inherited map is the very map of `parent`.
++    pub fn inherits_from(&self, parent: &Self) -> bool {
++        self.inherited.is_same(&parent.inherited)
++    }
++
+     /// Return whether the inherited and non_inherited maps are none.
+     pub fn is_empty(&self) -> bool {
+         self.inherited.is_empty() && self.non_inherited.is_empty()
+diff --git a/custom_properties_map.rs b/custom_properties_map.rs
+index efe4509..e496793 100644
+--- a/custom_properties_map.rs
++++ b/custom_properties_map.rs
+@@ -177,6 +177,19 @@ impl Inner {
+ }
+
+ impl CustomPropertiesMap {
++    /// Replaces this map with `old`'s pointer when the contents match, so
++    /// descendants inherit the pointer their old styles hold.
++    pub fn reuse_equal(&mut self, old: &Self) {
++        if !self.is_same(old) && self == old {
++            self.0 = old.0.clone();
++        }
++    }
++
++    /// Whether both are the same allocation.
++    pub fn is_same(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.0, &other.0)
++    }
++
+     /// Returns whether the map has no properties in it.
+     pub fn is_empty(&self) -> bool {
+         self.0.is_empty()
+diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
+index 5d4e2fb..b310bc8 100644
+--- a/properties/properties.mako.rs
++++ b/properties/properties.mako.rs
+@@ -1707,6 +1707,13 @@ impl ComputedValues {
+         &self.custom_properties
+     }
+
++    /// Gets a mutable reference to the custom properties map.
++    pub fn custom_properties_mut(
++        &mut self,
++    ) -> &mut crate::custom_properties::ComputedCustomProperties {
++        &mut self.custom_properties
++    }
++
+ <%
+     # `get_page` / `get_position` would clash with the style struct getters.
+     style_struct_getters = set(s.name_lower for s in data.style_structs)
+diff --git a/style_resolver.rs b/style_resolver.rs
+index c541be0..c9ae792 100644
+--- a/style_resolver.rs
++++ b/style_resolver.rs
+@@ -506,7 +506,7 @@ where
+             implemented_pseudo.as_ref()
+         });
+         let mut conditions = Default::default();
+-        let values = if resolved_pseudo.is_none()
++        let mut values = if resolved_pseudo.is_none()
+             && inputs.visited_rules.is_none()
+             && parent_style.is_none_or(|s| s.visited_style().is_none())
+         {
+@@ -547,6 +547,18 @@ where
+             )
+         };
+
++        // Before the caches below get the style, while it has one owner. A map from the parent was
++        // already compared there.
++        if let (None, Some(old)) = (pseudo, thread_local.old_custom_properties.take()) {
++            let of_parent = parent_style.map(|parent| parent.custom_properties());
++            if let Some(style) = Arc::get_mut(&mut values) {
++                let custom = style.custom_properties_mut();
++                if !of_parent.is_some_and(|parent| custom.inherits_from(parent)) {
++                    custom.reuse_equal(&old);
++                }
++            }
++        }
++
+         if conditions.cacheable() {
+             thread_local.rule_cache.insert_if_possible(
+                 guards,
+diff --git a/traversal.rs b/traversal.rs
+index 5a1bb5e..49a34b5 100644
+--- a/traversal.rs
++++ b/traversal.rs
+@@ -504,6 +504,10 @@ where
+         data.set_restyled();
+     }
+
++    // Descendants whose old styles hold these maps then compare them by pointer.
++    let old = data.styles.primary.as_ref();
++    context.thread_local.old_custom_properties = old.map(|old| old.custom_properties().clone());
++
+     let mut important_rules_changed = false;
+     let new_styles = match kind {
+         MatchAndCascade => {

@@ -23,6 +23,7 @@ import {
   runCloneStepsDeep,
   nextSyntheticId,
   shadowRootModes,
+  fastpathEvictNode,
   fastpathMarkSpecial,
   createElementInternal,
   createElementNSInternal,
@@ -30,6 +31,9 @@ import {
   createDocumentFragmentInternal,
   hostDocument,
   inScriptlessDocument,
+  windowObj,
+  windowProxy,
+  WINDOW_KEY,
   AttrCls,
   DOCUMENT_ID,
   activeElement,
@@ -47,6 +51,7 @@ import {
   rangeAfterSplitText,
 } from "./range.js";
 import { hasNodeIterators, runIteratorPreRemove } from "./traversal.js";
+import { markBrandWrapped } from "./webidl.js";
 import { ksSpan } from "./otel.js";
 import {
   carryIsValue,
@@ -178,9 +183,7 @@ const REPLACE_FLAG_OLD_IN_DETACHED_PARENT = 32;
 function notifyConnectedCallbacks(child: NodeBase): void {
   const hook = ksInternals.notifyConnected;
   if (typeof hook === "function") {
-    try {
-      hook(child);
-    } catch {}
+    hook(child);
   }
 }
 
@@ -932,6 +935,7 @@ export function rebindWrapper(
   if (source.handle === dom) {
     if (cache.get(sourceId) === wrapper) cache.delete(sourceId);
     weakAdoptedWrappers.delete(sourceId);
+    fastpathEvictNode(sourceId);
   }
   wrapper._id = newId;
   for (const lists of [
@@ -1807,7 +1811,10 @@ function settleTemplateContent(parent: NodeBase): void {
 // keys. A node that moves into the page gets another prototype, and its id counts again.
 export const KEYED_BY_OBJECT: unique symbol = Symbol("keyedByObject");
 
-function eventTargetKey(target: KsEventTarget): number | KsEventTarget {
+function eventTargetKey(target: KsEventTarget): number | string | KsEventTarget {
+  if ((target as unknown) === windowObj || (target as unknown) === windowProxy) {
+    return WINDOW_KEY;
+  }
   const id = target._id;
   return typeof id === "number" && !target[KEYED_BY_OBJECT] ? id : target;
 }
@@ -1844,6 +1851,29 @@ class KsEventTarget implements Idl.EventTarget {
   }
   dispatchEvent(event: Idl.Event): boolean {
     return dispatchOnKey(() => eventTargetKey(this), event);
+  }
+}
+
+let eventTargetReceiverFallback = false;
+
+// Like Chrome's EventTarget bindings, a null or undefined receiver means the current window.
+export function installEventTargetReceiverFallback(): void {
+  if (eventTargetReceiverFallback) return;
+  eventTargetReceiverFallback = true;
+  const proto = KsEventTarget.prototype;
+  for (const name of ["addEventListener", "removeEventListener", "dispatchEvent"] as const) {
+    const desc = Object.getOwnPropertyDescriptor(proto, name);
+    if (!desc || typeof desc.value !== "function") continue;
+    const original = desc.value;
+    const wrapped = function (this: unknown) {
+      const receiver = this == null ? (windowProxy ?? windowObj ?? this) : this;
+      // eslint-disable-next-line prefer-rest-params
+      return Reflect.apply(original, receiver, arguments);
+    };
+    Object.defineProperty(wrapped, "name", { value: name, configurable: true });
+    Object.defineProperty(wrapped, "length", { value: original.length, configurable: true });
+    markBrandWrapped(wrapped);
+    Object.defineProperty(proto, name, { ...desc, value: wrapped });
   }
 }
 

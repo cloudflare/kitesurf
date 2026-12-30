@@ -11,7 +11,7 @@ async function ranCount(browserFactory: BrowserFactory, query: string): Promise<
   const browser = await browserFactory();
   const page = await browser.newPage();
   await page.goto(`${PAGE}${query}`, { waitUntil: "load" });
-  const n: unknown = await page.evaluate(`(() => globalThis.__ks_corp_ran || 0)()`);
+  const n: unknown = await page.evaluate(`(() => globalThis.__test_corp_ran || 0)()`);
   return Number(n);
 }
 

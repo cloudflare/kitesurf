@@ -339,6 +339,43 @@ impl Document {
         }
     }
 
+    /// Note that the box of `parent` has to be built again because its text changed between
+    /// nothing that makes a box and something that does. Returns false where all boxes must be
+    /// built again.
+    pub(crate) fn note_text_change(&mut self, parent: NodeId) -> bool {
+        if !self.is_in_document(parent) || self.has_emptied_element() {
+            return false;
+        }
+        if !self.can_rebuild_text_parent(parent) {
+            return false;
+        }
+        let Some(grandparent) = self.links(parent).and_then(|links| links.parent) else {
+            return false;
+        };
+        let prev = self.prev_sibling(parent);
+        let is_noted = self
+            .rare_doc_mut()
+            .child_changes
+            .note_new(grandparent, parent, prev);
+        if is_noted {
+            self.damage.insert(Damage::TEXT);
+        }
+        is_noted
+    }
+
+    /// Whether the box of `parent` can be built again on its own in the list of its parent.
+    fn can_rebuild_text_parent(&self, parent: NodeId) -> bool {
+        let Some(element) = self.element(parent) else {
+            return false;
+        };
+        let name: &str = self.tag_name(element);
+        if matches!(name, "html" | "body" | "slot") {
+            return false;
+        }
+        self.with_computed_style(parent, |cv| !cv.get_box().display.is_contents())
+            .unwrap_or(true)
+    }
+
     pub(crate) fn removed_child(&self, child: NodeId) -> RemovedChild {
         RemovedChild {
             child,

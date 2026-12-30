@@ -287,7 +287,7 @@ fn accessibility_full_handles_5000_nested_elements_without_layout() {
 }
 
 #[test]
-fn blitz_parent_links_cover_children_and_shadow_roots() {
+fn parent_links_cover_children_and_shadow_roots() {
     let dom = DomHandle::new("<div id='host'><i>light</i></div>", "https://example.test/");
     let host = node_id(&dom, "#host");
     let shadow_root = u32::try_from(dom.attach_shadow(host, "open")).unwrap();

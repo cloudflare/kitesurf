@@ -1,4 +1,4 @@
-load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_test")
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_test")
 load("@crates_hotpath//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
 load("@bazel_lib//lib:copy_file.bzl", "copy_file")
@@ -9,8 +9,21 @@ load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_n
 exports_files([
     "Cargo.lock",
     "Cargo.toml",
+    "boa-cases.mjs",
     "external-timing.patch",
 ])
+
+js_library(
+    name = "bridge_cases_source",
+    srcs = ["bridge-cases.mjs"],
+    visibility = ["//scripts:__pkg__"],
+)
+
+js_library(
+    name = "compare_source",
+    srcs = ["compare.mjs"],
+    visibility = ["//packages/wind/bench:__pkg__"],
+)
 
 bool_flag(
     name = "wasm",
@@ -93,6 +106,7 @@ _PLAIN_DATA = [
     ":plain_config",
     ":workerd_bench",
     "boa-cases.mjs",
+    "bridge-cases.mjs",
     "cases.mjs",
     "compare.mjs",
     "js-cases.mjs",
@@ -144,6 +158,20 @@ _CASES = [
     "dom.scan",
     "dom.set-text-1k",
     "dom.set-text-64k",
+    "js.bridge-accessors",
+    "js.bridge-boa-to-v8-calls",
+    "js.bridge-boa-to-v8-enum",
+    "js.bridge-boa-to-v8-index",
+    "js.bridge-boa-to-v8-props",
+    "js.bridge-construct-varargs",
+    "js.bridge-dom-like",
+    "js.bridge-pingpong",
+    "js.bridge-proto-ops",
+    "js.bridge-strings",
+    "js.bridge-typedarray-bulk",
+    "js.bridge-v8-to-boa-calls",
+    "js.bridge-v8-to-boa-enum-index",
+    "js.bridge-v8-to-boa-props",
     "js.dom-read",
     "js.dom-write",
     "js.execution",
@@ -257,8 +285,8 @@ _DIAGNOSTICS = [
 ]
 
 _MODES = {
-    "counters": "//packages/core/pkg:wasm_pkg_counts",
-    "phases": "//packages/core/pkg:wasm_pkg_phases",
+    "counters": "//packages/core/pkg:wasm_pkg",
+    "phases": "//packages/core/pkg:wasm_pkg",
 }
 
 [
@@ -289,18 +317,9 @@ js_test(
         ":counters_config",
         ":phases_config",
         "diagnose.mjs",
-    ] + _MODES.values(),
+        "//packages/core/pkg:wasm_pkg",
+    ],
     entry_point = "diagnostics.test.mjs",
-)
-
-js_test(
-    name = "boa_bench",
-    size = "medium",
-    args = ["$(rootpath :workerd_bench)"],
-    data = _BENCH_DATA + ["bench.mjs", "boa-bench.mjs"],
-    entry_point = "boa-bench.mjs",
-    env = {"HOTPATH_METRICS_SERVER_OFF": "1"},
-    tags = ["manual"],
 )
 
 rust_nesting_test(

@@ -20,6 +20,30 @@ e2e_files(
     tests = glob(["**/*.e2e.test.ts"]),
 )
 
+# The files that lean most on the JavaScript engine. Build this to check one engine change; run
+# `gate` before a release.
+filegroup(
+    name = "quick",
+    srcs = [
+        ":bridge-array-lazy",
+        ":dedicated-worker",
+        ":deep-source",
+        ":eval-microtask-chain-console",
+        ":inserted-script",
+        ":inserted-script-module",
+        ":large-script-bundles",
+        ":lazy-functions",
+        ":script-microtask-order",
+        ":wind-callback-result-rooting",
+        ":wind-callback-throw-identity",
+        ":wind-error-location",
+        ":wind-intl",
+        ":wind-proxy-function-prototype",
+        ":wind-value-conversion",
+        ":window-global-scope",
+    ],
+)
+
 js_library(
     name = "tests",
     srcs = glob(["**/*.e2e.test.ts"]),
@@ -30,6 +54,12 @@ js_library(
     name = "idl_gaps",
     srcs = ["idl-gaps.json"],
     visibility = ["//scripts:__pkg__"],
+)
+
+js_library(
+    name = "deep_source_shapes",
+    srcs = ["deep-source-shapes.ts"],
+    visibility = ["//tests/test262:__pkg__"],
 )
 
 js_library(
