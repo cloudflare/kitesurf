@@ -53,6 +53,7 @@ impl ChunkFlags {
     pub(crate) const SCAN_EXTRA_ARGS: u16 = 1 << 13;
     pub(crate) const SCAN_MASK: u16 =
         Self::SCAN_VALID | Self::SCAN_NEW_TARGET | Self::SCAN_AWAIT | Self::SCAN_EXTRA_ARGS;
+    pub(crate) const NOT_FLAT_CTOR: u16 = 1 << 14;
     /// Made by `bind`, or the parameters of a generator. Neither is code that a call can run.
     /// The two never meet, so they share the bit.
     pub(crate) const BOUND: u16 = 1 << 15;
