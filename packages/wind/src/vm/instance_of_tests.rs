@@ -10,7 +10,9 @@ use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
 
 use crate::counters::{Event, total};
+use crate::error::{ErrorKind, TerminationReason};
 use crate::value::Value;
+use crate::vm::FUEL_EXHAUSTED_MESSAGE;
 use crate::{Engine, eval_fresh};
 
 const SITE: &str = "
@@ -792,4 +794,345 @@ fn trivial_ctor_cache_bailouts_proto_dict_reflect_and_overflow() {
     "#,
         "true",
     );
+}
+
+#[test]
+fn instance_of_jmp_branches_layouts_order_and_fast_path_counts() {
+    check(
+        r#"
+        function Pair(a, b) { this.a = a; this.b = b; }
+        class A {}
+        class B extends A {}
+        class C extends B {}
+        class Node { constructor(next) { this.next = next; } }
+        function DictC() {}
+        for (let i = 0; i < 35; i++) DictC['k' + i] = i;
+        delete DictC.k0;
+        const p = new Pair(1, 2);
+        const a = new A();
+        const b = new B();
+        const c = new C();
+        const dc = new DictC();
+        const out = [];
+        if (p instanceof Pair) out.push('p');
+        if (!(p instanceof Pair)) out.push('badp');
+        if (a instanceof A) out.push('a'); else out.push('bada');
+        out.push(!(c instanceof C) ? 1 : 2);
+        const tail = new Node(null), mid = new Node(tail), head = new Node(mid);
+        let cur = head, count = 0;
+        while (cur instanceof Node) { count++; cur = cur.next; }
+        out.push(count);
+        out.push((p instanceof Pair && b instanceof A) ? 'andT' : 'andF');
+        out.push((a instanceof Pair || b instanceof A) ? 'orT' : 'orF');
+        out.push((p instanceof Pair || a instanceof Pair) ? 'orT2' : 'orF2');
+        const prims = [null, undefined, 's', 0, 1.5, false];
+        out.push(prims.map(v => (v instanceof Pair) ? 'T' : 'F').join(''));
+        out.push(prims.map(v => (v instanceof C) ? 'T' : 'F').join(''));
+        out.push(Object.create(null) instanceof Pair ? 'T' : 'F');
+        out.push({} instanceof Pair ? 'T' : 'F');
+        out.push(Object.create(Pair.prototype) instanceof Pair ? 'T' : 'F');
+        out.push(a instanceof A ? 'T' : 'F');
+        out.push(b instanceof A ? 'T' : 'F');
+        out.push(c instanceof A ? 'T' : 'F');
+        out.push(c instanceof B ? 'T' : 'F');
+        out.push(b instanceof B ? 'T' : 'F');
+        out.push(c instanceof C ? 'T' : 'F');
+        out.push(a instanceof B ? 'T' : 'F');
+        out.push(b instanceof C ? 'T' : 'F');
+        out.push(a instanceof C ? 'T' : 'F');
+        out.push(dc instanceof DictC ? 'T' : 'F');
+        out.push({} instanceof DictC ? 'T' : 'F');
+        out.push(1 instanceof DictC ? 'T' : 'F');
+        let x = new Pair(1, 2);
+        if (x instanceof (x = null, Pair)) out.push('orderT'); else out.push('orderF');
+        out.join('|')
+    "#,
+        "p|a|2|3|andT|orT|orT2|FFFFFF|FFFFFF|F|F|T|T|T|T|T|T|T|F|F|F|T|F|F|orderT",
+    );
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var Pair = function (a, b) { this.a = a; this.b = b; };
+             class A {}
+             class B extends A {}
+             var p = new Pair(1, 2), a = new A(), b = new B();
+             var bound = Pair.bind(null); 0",
+        )
+        .expect("setup");
+    let mut count = |source: &str| {
+        let before = total(Event::SlowInstanceOf);
+        let result = engine.eval_script(source).expect("script");
+        (result, total(Event::SlowInstanceOf) - before)
+    };
+    for (source, expected) in [
+        (
+            "var n = 0; for (let i = 0; i < 40; i++) if (p instanceof Pair) n++; n",
+            "40",
+        ),
+        (
+            "var n = 0; for (let i = 0; i < 40; i++) if (!(p instanceof Pair)) n++; n",
+            "0",
+        ),
+        (
+            "var n = 0; for (let i = 0; i < 40; i++) if ('s' instanceof Pair) n++; n",
+            "0",
+        ),
+        (
+            "var n = 0; for (let i = 0; i < 40; i++) if (b instanceof A) n++; n",
+            "40",
+        ),
+        (
+            "var n = 0; for (let i = 0; i < 40; i++) if (a instanceof A) n++; n",
+            "40",
+        ),
+        (
+            "var n = 0; for (let i = 0; i < 40; i++) if (1 instanceof A) n++; n",
+            "0",
+        ),
+    ] {
+        assert_eq!(count(source), (expected.to_owned(), 0), "{source}");
+    }
+    let (found, misses) =
+        count("var n = 0; for (let i = 0; i < 40; i++) if (p instanceof bound) n++; n");
+    assert_eq!(found, "40");
+    assert_eq!(misses, 40);
+}
+
+#[test]
+fn instance_of_jmp_mutations_handlers_bounds_proxies_and_errors() {
+    check(
+        r#"
+        const br = (v, r) => {
+            try { if (v instanceof r) return 'T'; return 'F'; } catch (e) { return e.name; }
+        };
+        const nbr = (v, r) => {
+            try { if (!(v instanceof r)) return 'F'; return 'T'; } catch (e) { return e.name; }
+        };
+        const warmBr = (v, r) => {
+            for (let i = 0; i < 6; i++) { br(v, r); nbr(v, r); }
+            return br(v, r) + nbr(v, r);
+        };
+        const seen = [];
+        function F() {}
+        const f = new F;
+        seen.push(warmBr(f, F));
+        Object.defineProperty(F, Symbol.hasInstance, { value: () => false });
+        seen.push(br(f, F), nbr(f, F), warmBr(f, F), warmBr(1, F));
+        class A {}
+        class B extends A {}
+        const a = new A, b = new B;
+        seen.push(warmBr(a, A), warmBr(b, A), warmBr(b, B));
+        Object.defineProperty(A, Symbol.hasInstance, { value: (v) => v === 1 });
+        seen.push(
+            br(a, A), nbr(a, A), br(b, A), nbr(b, A),
+            br(b, B), nbr(b, B), br(1, B), nbr(1, B), br(1, A), nbr(1, A)
+        );
+        function G() {}
+        const g = new G;
+        seen.push(warmBr(g, G), warmBr(1, G));
+        Object.setPrototypeOf(G, { [Symbol.hasInstance]: () => true });
+        seen.push(warmBr(g, G), warmBr(1, G));
+        function H() {}
+        const orig = H.prototype;
+        const h = new H;
+        seen.push(warmBr(h, H));
+        H.prototype = {};
+        seen.push(br(h, H), nbr(h, H));
+        const h2 = new H;
+        seen.push(warmBr(h2, H));
+        H['prototype'] = {};
+        seen.push(br(h2, H), nbr(h2, H));
+        const h3 = new H;
+        seen.push(warmBr(h3, H));
+        Object.defineProperty(H, 'prototype', { value: {}, writable: true });
+        seen.push(br(h3, H), nbr(h3, H));
+        H.prototype = 5;
+        seen.push(br(h, H), nbr(h, H), br(1, H), nbr(1, H));
+        H.prototype = orig;
+        seen.push(warmBr(h, H));
+        const obj = {};
+        Object.setPrototypeOf(obj, H.prototype);
+        seen.push(br(obj, H), nbr(obj, H));
+        Object.setPrototypeOf(obj, null);
+        seen.push(br(obj, H), nbr(obj, H));
+        function BF() {}
+        const bf = new BF;
+        const bound = BF.bind(null);
+        seen.push(br(bf, bound), nbr(bf, bound));
+        const p = {};
+        Object.defineProperty(bound, 'prototype', { value: p, writable: true });
+        seen.push(
+            br(bf, bound), nbr(bf, bound),
+            br(Object.create(p), bound), nbr(Object.create(p), bound)
+        );
+        function PF() {}
+        const pf = new PF;
+        seen.push(br(pf, new Proxy(PF, {})), nbr(pf, new Proxy(PF, {})));
+        const falseProxy = new Proxy(PF, {
+            get(t, k) { return k === Symbol.hasInstance ? () => false : Reflect.get(t, k); },
+        });
+        seen.push(br(pf, falseProxy), nbr(pf, falseProxy));
+        let traps = 0;
+        const proxy = new Proxy({}, { getPrototypeOf() { traps++; return PF.prototype; } });
+        seen.push(
+            br(proxy, PF), nbr(proxy, PF),
+            br(Object.create(proxy), PF), nbr(Object.create(proxy), PF), traps
+        );
+        const broken = new Proxy({}, { getPrototypeOf() { throw new RangeError; } });
+        seen.push(br(Object.create(broken), PF), nbr(Object.create(broken), PF));
+        const bad = [0, -0, NaN, null, undefined, 1, 'x', {}];
+        seen.push(bad.map(r => br(pf, r)).join(','));
+        seen.push(bad.map(r => nbr(pf, r)).join(','));
+        seen.join('|')
+    "#,
+        "TT|F|F|FF|FF|TT|TT|TT|F|F|F|F|F|F|T|T|T|T|TT|FF|TT|TT|TT|F|F|TT|F|F|TT|F|F|TypeError|TypeError|F|F|TT|T|T|F|F|T|T|T|T|F|F|T|T|F|F|T|T|T|T|4|RangeError|RangeError|TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+    );
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "function F() {} var o = new F();
+             for (let i = 0; i < 6; i++) if (o instanceof F) {} 0",
+        )
+        .expect("warm");
+    engine.realm_mut().vm.reset_fuel(50);
+    let error = engine
+        .eval_script("while (o instanceof F) {}")
+        .expect_err("fuel");
+    assert_eq!(error.kind, ErrorKind::InternalError);
+    assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
+    assert_eq!(
+        engine.realm().vm.termination_reason(),
+        Some(TerminationReason::FuelExhausted)
+    );
+}
+
+#[test]
+fn instance_of_jmp_gc_reuse_clone_and_epoch_wrap() {
+    let mut engine = Engine::new().expect("engine");
+    for round in 0..60 {
+        let warm = engine
+            .eval_script(
+                "(() => {
+                     let Temp = function () {};
+                     let t = new Temp();
+                     let ok = 0;
+                     for (let i = 0; i < 3; i++) {
+                         if (t instanceof Temp) ok++;
+                         if (!(t instanceof Temp)) ok += 100;
+                     }
+                     if (ok !== 3) throw new Error('warm');
+                     Temp = null;
+                     t = null;
+                     const junk = [];
+                     for (let i = 0; i < 200; i++) junk.push({ n: i });
+                     return junk.length;
+                 })()",
+            )
+            .expect("warm round");
+        assert_eq!(warm, "200", "round {round}");
+        {
+            let vm = &mut engine.realm_mut().vm;
+            vm.collect_young(&mut crate::DefaultHost);
+            vm.collect_garbage(&mut crate::DefaultHost);
+        }
+        let fresh = engine
+            .eval_script(
+                "(() => {
+                     const Fresh = function () {};
+                     const x = new Fresh();
+                     let ok = true;
+                     if (x instanceof Fresh) {} else ok = false;
+                     if (!(x instanceof Fresh)) ok = false;
+                     if ({} instanceof Fresh) ok = false;
+                     if (!({} instanceof Fresh)) {} else ok = false;
+                     return ok;
+                 })()",
+            )
+            .expect("fresh round");
+        assert_eq!(fresh, "true", "round {round}");
+    }
+
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(
+                "var F = function () {}; var f = new F;
+                 var warmed = 0;
+                 for (let i = 0; i < 6; i++) {
+                     if (f instanceof F) warmed++;
+                     if (!(f instanceof F)) warmed += 10;
+                 }
+                 warmed",
+            )
+            .expect("clone warm"),
+        "6"
+    );
+    let mut cloned = engine.realm().vm.clone();
+    let probe = "(() => { if (f instanceof F) return true; return false; })()";
+    assert_eq!(
+        engine
+            .eval_script(&format!("F.prototype = {{}}; {probe}"))
+            .expect("original mutation"),
+        "false"
+    );
+    assert_eq!(
+        cloned
+            .eval_source(probe, &mut crate::DefaultHost)
+            .expect("clone before mutation"),
+        Value::TRUE
+    );
+    assert_eq!(
+        cloned
+            .eval_source(
+                &format!("F.prototype = {{}}; {probe}"),
+                &mut crate::DefaultHost
+            )
+            .expect("clone mutation"),
+        Value::FALSE
+    );
+
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(
+                "function F() {}
+                 class A {}
+                 class B extends A {}
+                 var f = new F(), b = new B();
+                 var n = 0;
+                 for (let i = 0; i < 6; i++) {
+                     if (f instanceof F) n++;
+                     if (b instanceof A) n++;
+                 }
+                 n",
+            )
+            .expect("epoch warm"),
+        "12"
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.heap
+            .shapes
+            .set_global_proto_epoch_u32_for_test(u32::MAX - 1);
+        vm.heap.shapes.bump_proto_epoch(0);
+        assert_eq!(vm.heap.shapes.global_proto_epoch_u32(), u32::MAX);
+    }
+    assert_eq!(
+        engine
+            .eval_script(
+                "F.prototype = {};
+                 Object.defineProperty(A, Symbol.hasInstance, { value: () => false });
+                 var out = '';
+                 if (f instanceof F) out += 'T'; else out += 'F';
+                 if (b instanceof A) out += 'T'; else out += 'F';
+                 out",
+            )
+            .expect("epoch mutate"),
+        "FF"
+    );
+    let vm = &engine.realm().vm;
+    assert!(vm.heap.shapes.global_proto_epoch_u32() < 100);
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(vm.heap.shapes.global_proto_epoch_u32(), 1);
+    }
 }

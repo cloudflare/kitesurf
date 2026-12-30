@@ -78,7 +78,7 @@ pub mod compiler {
             use crate::compiler::verified::VerifiedChunkBody;
 
             // Every non-Invalid byte is below `Opcode::COUNT` and distinct from `Invalid`,
-            // matching the 71 `number::*` arms checked by `Vm::run_frames`.
+            // matching the 72 `number::*` arms checked by `Vm::run_frames`.
             const _: () = {
                 let mut byte = 0usize;
                 while byte <= u8::MAX as usize {

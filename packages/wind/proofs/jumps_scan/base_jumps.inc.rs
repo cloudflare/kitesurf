@@ -324,6 +324,45 @@ jump_proof!(
 );
 
 jump_proof!(
+    7,
+    const_opcode_instance_of_jmp,
+    stub_ext_nop,
+    fn prove_instance_of_jmp() {
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        let c: u8 = kani::any();
+        let payload: u32 = kani::any();
+        let max_regs: u16 = kani::any();
+        let hdr = word_abc(Opcode::InstanceOfJmp, a, b, c);
+        let body = build_2w_jump_body(hdr, payload, max_regs);
+        let mut jumps = smallvec::SmallVec::new();
+        let mut scan_bits = 0u8;
+        let mut last_iter_step = usize::MAX;
+        let next_pc = super::verify_instruction_slow(
+            &body,
+            2,
+            hdr,
+            &mut jumps,
+            &mut scan_bits,
+            &mut last_iter_step,
+        );
+        kani::assume(next_pc.is_ok());
+        assert_eq!(next_pc.ok(), Some(4));
+        kani::assume(super::verify_tail(&body, &jumps, |pc| pc != 1 && pc != 3).is_ok());
+        assert!(usize::from(a) < usize::from(max_regs));
+        assert!(usize::from(b) < usize::from(max_regs));
+        let target = 4 + decode::sign_extend_24(payload);
+        assert_2w_jump_boundary(target);
+        assert_eq!(decode::jump_target(&body.code, 2, hdr), Some(target));
+        kani::cover!(
+            target == 0 && usize::from(a.max(b)) + 1 == usize::from(max_regs),
+            "InstanceOfJmp accepts backward boundary target at highest register"
+        );
+        core::mem::forget(body);
+    }
+);
+
+jump_proof!(
     8,
     const_opcode_step_lt_jmp,
     stub_ext_nop,

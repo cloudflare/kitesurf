@@ -112,11 +112,12 @@ kani_proof_test(
 kani_proof_test(
     name = "verify_d2b_add_jmp",
     env_paths = _REAL_ENV_PATHS,
-    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    expect_output = "Complete - 3 successfully verified harnesses, 0 failures, 3 total.",
     extern_crates = {"smallvec": "smallvec_stub.rs"},
     harnesses = [
         "prove_add_int_imm_jmp",
         "prove_update_numeric_jmp",
+        "prove_instance_of_jmp",
     ],
     kani_args = ["-Z", "stubbing"],
     size = "large",

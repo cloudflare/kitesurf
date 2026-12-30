@@ -103,6 +103,9 @@ pub enum Opcode {
     /// Loads `undefined` or the marker of an uninitialized variable into a row of registers.
     /// Functions declare several variables at once far more often than a single one.
     LoadPrims = 71,
+    /// Tests `a instanceof b` and jumps when the result matches `JUMP_WHEN_TRUE` in word 1.
+    /// Word 1 also holds the signed 24-bit jump distance relative to `pc + 2`.
+    InstanceOfJmp = 72,
 }
 
 /// A number left out would cost every instruction of every program some time: decoding one then
@@ -122,7 +125,7 @@ const _: () = {
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 72;
+    pub const COUNT: usize = 73;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -199,6 +202,7 @@ impl Opcode {
             69 => Self::StepLtJmp,
             70 => Self::CmpConstJmp,
             71 => Self::LoadPrims,
+            72 => Self::InstanceOfJmp,
             _ => Self::Invalid,
         }
     }
