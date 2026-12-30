@@ -154,6 +154,43 @@ fn chunked_map_counts_defaults_edits_and_retains_entries() {
 }
 
 #[test]
+fn chunked_map_insert_moves_on_a_large_page() {
+    let count = 2000;
+    let items: String = (0..count)
+        .map(|i| format!("<div id='r{i}'>row {i}</div>"))
+        .collect();
+    let html = format!("<!doctype html><html><body>{items}</body></html>");
+    super::chunked_map::INSERT_MOVES.with(|moves| moves.set(0));
+    super::chunked_map::INSERT_COUNT.with(|count| count.set(0));
+    let (mut doc, mut text, mut engine) = crate::tests::incremental_layout(&html);
+    let first = super::chunked_map::INSERT_MOVES.with(|moves| moves.replace(0));
+    let first_inserts = super::chunked_map::INSERT_COUNT.with(|count| count.replace(0));
+    let target = doc
+        .query_selector(doc.root(), "#r0")
+        .expect("selector")
+        .expect("row");
+    let style = markup5ever::LocalName::from("style");
+    assert!(doc.set_attr(
+        target,
+        style,
+        wave_dom::element::NamespaceId::None,
+        None,
+        "height:31px"
+    ));
+    doc.resolve_styles();
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    let second = super::chunked_map::INSERT_MOVES.with(|moves| moves.replace(0));
+    let second_inserts = super::chunked_map::INSERT_COUNT.with(|count| count.replace(0));
+    eprintln!(
+        "chunked map inserts: first={first}/{first_inserts} second={second}/{second_inserts}"
+    );
+    // A full layout inserts boxes in ascending id order, so almost nothing moves.
+    assert!(first <= 8, "full layout shifted {first} entries");
+    // A relayout of a large page inserts out of order; keep the shift small per box.
+    assert!(second <= count * 16, "relayout shifted {second} entries");
+}
+
+#[test]
 fn parent_child_links_and_node_index() {
     let mut tree = FragmentTree::new();
     let root = tree.alloc_fragment(empty_fragment(0, Some(0)));

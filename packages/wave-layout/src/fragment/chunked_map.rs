@@ -6,14 +6,22 @@
 
 use crate::{BoxId, FragmentId};
 
-/// Grow a vector by an eighth of its length, at least 8 entries, so spare room stays small.
-fn grow_small<T>(vec: &mut Vec<T>, extra: usize) {
+/// Grow a vector by an eighth of its length, at least min entries, so spare room stays small.
+fn grow_small<T>(vec: &mut Vec<T>, extra: usize, min: usize) {
     let need = vec.len() + extra;
     if need <= vec.capacity() {
         return;
     }
-    let step = (vec.len() / 8).max(8);
+    let step = (vec.len() / 8).max(min);
     vec.reserve_exact((vec.capacity() + step).max(need) - vec.len());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many entries an insert shifted, so a test can count moves within a chunk.
+    pub(crate) static INSERT_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many inserts ran, so a test can read the average shift.
+    pub(crate) static INSERT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An id that is a place in an arena.
@@ -63,12 +71,24 @@ impl<V, K> Default for ChunkedMap<V, K> {
 
 #[derive(Debug)]
 pub(super) struct Chunk<V> {
-    /// The place in `entries` of each slot whose bit is set in `present`.
-    index: [u8; 256],
+    /// The slots that hold an entry; the entries stay sorted by slot.
     present: [u64; 4],
-    /// The slot of each entry, so removal can fix the index of the entry it moved.
-    slots: Vec<u8>,
     entries: Vec<V>,
+}
+
+/// The slots whose bit is set in the present bitset, in order.
+fn slots(present: [u64; 4]) -> impl Iterator<Item = u8> {
+    (0..4).flat_map(move |word| {
+        let mut bits = present[word];
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let slot = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(slot as u8)
+        })
+    })
 }
 
 impl<V> Chunk<V> {
@@ -78,53 +98,78 @@ impl<V> Chunk<V> {
 
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            index: [0; 256],
             present: [0; 4],
-            slots: Vec::with_capacity(capacity),
             entries: Vec::with_capacity(capacity),
         }
+    }
+
+    /// How many present slots come before this one.
+    fn rank(&self, slot: usize) -> usize {
+        let word = slot >> 6;
+        let before: usize = self.present[..word]
+            .iter()
+            .map(|bits| bits.count_ones() as usize)
+            .sum();
+        let lower = self.present[word] & ((1u64 << (slot & 63)) - 1);
+        before + lower.count_ones() as usize
     }
 
     fn position(&self, slot: usize) -> Option<usize> {
         if self.present[slot >> 6] & (1u64 << (slot & 63)) == 0 {
             return None;
         }
-        Some(self.index[slot] as usize)
+        Some(self.rank(slot))
     }
 
     /// Insert an entry, returning whether the slot was empty before.
     fn insert(&mut self, slot: u8, value: V) -> bool {
-        if let Some(at) = self.position(slot as usize) {
+        let slot = slot as usize;
+        if let Some(at) = self.position(slot) {
             self.entries[at] = value;
             return false;
         }
-        let at = self.entries.len();
-        grow_small(&mut self.entries, 1);
-        grow_small(&mut self.slots, 1);
-        self.entries.push(value);
-        self.slots.push(slot);
-        self.index[slot as usize] = at as u8;
-        self.present[(slot as usize) >> 6] |= 1u64 << (slot & 63);
+        let at = self.rank(slot);
+        #[cfg(test)]
+        {
+            INSERT_MOVES.with(|moves| moves.set(moves.get() + self.entries.len() - at));
+            INSERT_COUNT.with(|count| count.set(count.get() + 1));
+        }
+        grow_small(&mut self.entries, 1, 1);
+        self.entries.insert(at, value);
+        self.present[slot >> 6] |= 1u64 << (slot & 63);
         true
     }
 
     fn remove(&mut self, slot: u8) -> Option<V> {
-        let at = self.position(slot as usize)?;
-        self.present[(slot as usize) >> 6] &= !(1u64 << (slot & 63));
-        let removed = self.entries.swap_remove(at);
-        self.slots.swap_remove(at);
-        if let Some(&moved) = self.slots.get(at) {
-            self.index[moved as usize] = at as u8;
+        let slot = slot as usize;
+        let at = self.position(slot)?;
+        self.present[slot >> 6] &= !(1u64 << (slot & 63));
+        Some(self.entries.remove(at))
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(u8, &mut V) -> bool) -> usize {
+        let mut removed = 0;
+        for slot in (0..256usize).rev() {
+            if self.present[slot >> 6] & (1u64 << (slot & 63)) == 0 {
+                continue;
+            }
+            let at = self.rank(slot);
+            if keep(slot as u8, &mut self.entries[at]) {
+                continue;
+            }
+            self.present[slot >> 6] &= !(1u64 << (slot & 63));
+            self.entries.remove(at);
+            removed += 1;
         }
-        Some(removed)
+        removed
     }
 
     fn iter(&self) -> impl Iterator<Item = (u8, &V)> {
-        self.slots.iter().copied().zip(self.entries.iter())
+        slots(self.present).zip(self.entries.iter())
     }
 
     fn iter_mut(&mut self) -> impl Iterator<Item = (u8, &mut V)> {
-        self.slots.iter().copied().zip(self.entries.iter_mut())
+        slots(self.present).zip(self.entries.iter_mut())
     }
 }
 
@@ -132,7 +177,7 @@ impl<V> Chunk<V> {
 fn chunk_mut<V>(chunks: &mut Vec<Option<Box<Chunk<V>>>>, chunk_index: usize) -> &mut Chunk<V> {
     if chunk_index >= chunks.len() {
         let extra = chunk_index + 1 - chunks.len();
-        grow_small(chunks, extra);
+        grow_small(chunks, extra, 8);
         chunks.resize_with(chunk_index + 1, || None);
     }
     chunks[chunk_index].get_or_insert_with(|| Box::new(Chunk::new()))
@@ -250,8 +295,7 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
     #[cfg(test)]
     pub(crate) fn heap_bytes(&self) -> usize {
         let chunks = self.chunks.iter().flatten().map(|chunk| {
-            let entries = chunk.entries.capacity() * std::mem::size_of::<V>();
-            std::mem::size_of::<Chunk<V>>() + chunk.slots.capacity() + entries
+            std::mem::size_of::<Chunk<V>>() + chunk.entries.capacity() * std::mem::size_of::<V>()
         });
         self.chunks.capacity() * std::mem::size_of::<usize>() + chunks.sum::<usize>()
     }
@@ -262,8 +306,8 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
         let chunks = (0u32..).step_by(256).zip(self.chunks);
         chunks.flat_map(|(base, chunk)| {
             chunk.into_iter().flat_map(move |chunk| {
-                let entries = chunk.slots.into_iter().zip(chunk.entries);
-                entries.map(move |(slot, value)| {
+                let Chunk { present, entries } = *chunk;
+                slots(present).zip(entries).map(move |(slot, value)| {
                     let id = K::from_slot(base + u32::from(slot)).expect("a stored slot has an id");
                     (id, value)
                 })
@@ -279,18 +323,10 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
             let Some(chunk) = self.chunks[chunk_index].as_mut() else {
                 continue;
             };
-            let mut at = 0;
-            while at < chunk.entries.len() {
-                let slot = chunk.slots[at];
-                let index = base + u32::from(slot);
-                let id = K::from_slot(index).expect("a stored slot has an id");
-                if keep(id, &mut chunk.entries[at]) {
-                    at += 1;
-                    continue;
-                }
-                chunk.remove(slot);
-                removed += 1;
-            }
+            removed += chunk.retain(|slot, value| {
+                let id = K::from_slot(base + u32::from(slot)).expect("a stored slot has an id");
+                keep(id, value)
+            });
             if chunk.entries.is_empty() {
                 self.chunks[chunk_index] = None;
             }
@@ -314,12 +350,15 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
         let old = std::mem::take(&mut self.chunks);
         let old_len = old.len();
         self.len = 0;
-        self.chunks.resize_with(counts.len().max(old_len), || None);
+        let len = counts.len().max(old_len);
+        self.chunks = Vec::with_capacity(len);
+        self.chunks.resize_with(len, || None);
         for (base, chunk) in (0u32..).step_by(256).zip(old) {
             let Some(chunk) = chunk else {
                 continue;
             };
-            for (slot, value) in chunk.slots.into_iter().zip(chunk.entries) {
+            let Chunk { present, entries } = *chunk;
+            for (slot, value) in slots(present).zip(entries) {
                 let id = K::from_slot(base + u32::from(slot)).expect("a stored slot has an id");
                 let Some(new_id) = rename(id) else {
                     continue;
