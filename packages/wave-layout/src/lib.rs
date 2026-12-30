@@ -32,6 +32,8 @@ mod query_ext;
 #[cfg(test)]
 mod chrome_match_tests;
 #[cfg(test)]
+mod pass_tests;
+#[cfg(test)]
 mod freed_blocks_tests;
 #[cfg(test)]
 mod reshape_tests;

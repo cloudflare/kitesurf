@@ -394,8 +394,12 @@ impl LayoutEngine {
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         prev_fragments.clear();
         self.cache.prepared.end_pass();
-        if !self.has_laid_out || self.boxes.len() > PREPARED_CACHE_BOXES {
+        if !self.has_laid_out {
             self.cache.drop_prepared();
+        } else if self.boxes.len() > PREPARED_CACHE_BOXES {
+            // The prepared content is bounded by its own byte budget; only the stale
+            // measurements still go, as they did when the whole cache was dropped here.
+            self.cache.drop_stale_measures();
         }
         text.shaper.release_spare();
         self.fragments.drop_undo_log();
