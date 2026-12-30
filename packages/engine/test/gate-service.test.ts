@@ -102,7 +102,6 @@ describe("buildDocumentGate", () => {
       gateId: "gate-snapshot",
       sources: { scan: documentScan },
       sandbox: { scripts: true, sameOrigin: true, forms: true, topNavigation: true },
-      parserScripts: [{ allowed: true, body: "1" }],
     });
     documentScan.metaCsp.push("default-src 'none'");
     documentScan.metaCsp[0] = "script-src 'none'";
@@ -507,7 +506,104 @@ describe("createGateService", () => {
     });
     documentScan.metaCsp[0] = "script-src 'none'";
     documentScan.baseHref = "/v2/";
-    const reply = await svc.handle(scriptRequest("req-snapshot", { url: "app.js" }));
+    const reply = await svc.handle(scriptRequest("req-snapshot", { url: "https://example.com/v1/app.js" }));
     expect(reply.allowed).toBe(true);
+  });
+
+  it("judges an inline script by its own text", async () => {
+    const good = "window.good = 1;";
+    const hash = await sha256Base64(good);
+    const svc = service(gate({ sources: { scan: scan({ metaCsp: [`script-src 'sha256-${hash}'`] }) } }), {});
+    const inline = (requestId: string, body: string) => scriptRequest(requestId, { url: null, body });
+    expect(await svc.handle(inline("inline-ok", good))).toMatchObject({ allowed: true });
+    expect(await svc.handle(inline("inline-bad", "window.evil = 1;")))
+      .toMatchObject({ allowed: false, reason: "csp" });
+  });
+
+  it("reuses a prefetched body only for a matching URL, CORS mode, module type and integrity", async () => {
+    const url = "https://example.com/app.js";
+    const plain = "https://example.com/plain.js";
+    const prefetched = "window.prefetched = 1;";
+    const fetched = "window.fetched = 1;";
+    const integrity = `sha256-${await sha256Base64(prefetched)}`;
+    const otherIntegrity = `sha256-${await sha256Base64(fetched)}`;
+    const resources = new Map([
+      [`${url}\u0000no-cors`, { allowed: true, url, body: prefetched, integrity }],
+      [`${plain}\u0000no-cors`, { allowed: true, url: plain, body: prefetched }],
+    ]);
+    const svc = service(gate({ resources }), { "/app.js": JS(fetched), "/plain.js": JS(fetched) });
+    expect(await svc.handle(scriptRequest("match", { integrity })))
+      .toMatchObject({ allowed: true, body: prefetched });
+    expect(await svc.handle(scriptRequest("other-integrity", { integrity: otherIntegrity })))
+      .toMatchObject({ allowed: true, body: fetched });
+    expect(await svc.handle(scriptRequest("other-cors", { url: plain, corsMode: "cors" })))
+      .toMatchObject({ allowed: true, body: fetched });
+    expect(await svc.handle(scriptRequest("as-module", { url: plain, module: true })))
+      .toMatchObject({ allowed: true, body: fetched });
+  });
+
+  it("applies the request nonce to a prefetched body and allows a copied nonce", async () => {
+    const url = "https://example.com/app.js";
+    const resources = new Map([[`${url}\u0000no-cors`, { allowed: true, url, body: "window.prefetched = 1;" }]]);
+    const svc = service(gate({
+      sources: { scan: scan({ metaCsp: ["script-src 'nonce-abc'"] }) }, resources,
+    }), { "/app.js": JS("window.fetched = 1;") });
+    expect(await svc.handle(scriptRequest("n-ok", { nonce: "abc" })))
+      .toMatchObject({ allowed: true, body: "window.prefetched = 1;" });
+    expect(await svc.handle(scriptRequest("n-copied", { nonce: "abc" })))
+      .toMatchObject({ allowed: true, body: "window.prefetched = 1;" });
+    expect(await svc.handle(scriptRequest("n-wrong", { nonce: "other" })))
+      .toMatchObject({ allowed: false, reason: "csp" });
+    expect(await svc.handle(scriptRequest("n-none"))).toMatchObject({ allowed: false, reason: "csp" });
+  });
+
+  it("appends a later policy to every check and never lifts an earlier one", async () => {
+    const svc = service(gate({ sources: { scan: scan({ metaCsp: ["script-src 'self'"] }) } }), {
+      "/app.js": JS("1"), "/worker.js": JS("1"),
+    });
+    expect(await svc.handle(scriptRequest("p-before"))).toMatchObject({ allowed: true });
+    expect(await svc.handle({ requestId: "p-style-before", kind: "style-element", body: "p { color: red; }" }))
+      .toMatchObject({ allowed: true });
+    expect(await svc.handle({ requestId: "p-add", kind: "policy", content: "default-src 'none'" }))
+      .toEqual({ requestId: "p-add", allowed: true });
+    expect(await svc.handle(scriptRequest("p-after"))).toMatchObject({ allowed: false, reason: "csp" });
+    expect(await svc.handle({ requestId: "p-style", kind: "style-element", body: "p { color: red; }" }))
+      .toMatchObject({ allowed: false, reason: "csp" });
+    expect(await svc.handle({ requestId: "p-handler", kind: "handler", body: "return 1" }))
+      .toMatchObject({ allowed: false, reason: "csp" });
+    expect(await svc.handle({ requestId: "p-jsurl", kind: "javascript-url", body: "1" }))
+      .toMatchObject({ allowed: false, reason: "csp" });
+    expect(await svc.handle({ requestId: "p-worker", kind: "worker", url: "https://example.com/worker.js", module: false }))
+      .toMatchObject({ allowed: false, reason: "csp" });
+    expect(await svc.handle({ requestId: "p-add-2", kind: "policy",
+      content: "script-src 'unsafe-inline'; style-src 'unsafe-inline'" }))
+      .toEqual({ requestId: "p-add-2", allowed: true });
+    expect(await svc.handle({ requestId: "p-style-2", kind: "style-element", body: "p { color: red; }" }))
+      .toMatchObject({ allowed: false, reason: "csp" });
+  });
+
+  it("fetches again when a policy arrives that did not judge the prefetched body", async () => {
+    const url = "https://example.com/app.js";
+    const resources = new Map([[`${url}\u0000no-cors`, { allowed: true, url, body: "window.prefetched = 1;" }]]);
+    const known = "script-src 'self' https:";
+    const svc = service(gate({ sources: { scan: scan({ metaCsp: [known] }) }, resources }), {
+      "/app.js": JS("window.fetched = 1;"),
+    });
+    await svc.handle({ requestId: "r-known", kind: "policy", content: known });
+    expect(await svc.handle(scriptRequest("r-same")))
+      .toMatchObject({ allowed: true, body: "window.prefetched = 1;" });
+    await svc.handle({ requestId: "r-new", kind: "policy", content: "script-src 'self'" });
+    expect(await svc.handle(scriptRequest("r-after")))
+      .toMatchObject({ allowed: true, body: "window.fetched = 1;" });
+  });
+
+  it("refuses a relative script, stylesheet or worker URL", async () => {
+    const svc = service(gate(), {});
+    expect(await svc.handle(scriptRequest("rel-script", { url: "/app.js" })))
+      .toMatchObject({ allowed: false, reason: "url" });
+    expect(await svc.handle({ requestId: "rel-style", kind: "style-link", url: "/site.css", corsMode: "no-cors" }))
+      .toMatchObject({ allowed: false, reason: "url" });
+    expect(await svc.handle({ requestId: "rel-worker", kind: "worker", url: "/worker.js", module: false }))
+      .toMatchObject({ allowed: false, reason: "url" });
   });
 });
