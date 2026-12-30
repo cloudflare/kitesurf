@@ -12,7 +12,11 @@ use super::super::scratch::PlanScratch;
 use super::{PendingFragment, PlanBuilder};
 
 impl<'a> PlanBuilder<'a> {
-    pub(super) fn origin_for(&mut self, id: Piece, scratch: &mut PlanScratch) -> PhysicalPoint {
+    pub(in crate::stacking) fn origin_for(
+        &mut self,
+        id: Piece,
+        scratch: &mut PlanScratch,
+    ) -> PhysicalPoint {
         if let Some(origin) = scratch.state.origin(id) {
             return origin;
         }
