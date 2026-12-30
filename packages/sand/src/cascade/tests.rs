@@ -3678,6 +3678,7 @@ fn long_inline_style_keeps_every_declaration() {
             (TextMap::default(), Vec::new(), Vec::new(), String::new());
         let (decls, overflowed) = inline_decls(
             text,
+            None,
             &limits,
             &mut cache,
             &mut overflow,
@@ -3704,6 +3705,7 @@ fn inline_cache_charges_expanded_decls() {
     let style = "all:unset;".repeat(600);
     let (decls, overflow) = inline_decls(
         &style,
+        None,
         &limits,
         &mut cache,
         &mut overflow_buf,
@@ -3728,6 +3730,7 @@ fn inline_cache_counts_style_text_keys() {
         let t = format!("/*{i}{pad}*/");
         inline_decls(
             &t,
+            None,
             &l,
             &mut c,
             &mut o,

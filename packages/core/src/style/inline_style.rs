@@ -6,20 +6,11 @@
 //! attribute, so the page keeps no copy and a write parses one value.
 
 use sand::limits::StyleLimits;
-use style::font_face::DescriptorId;
-use style::properties::PropertyId;
-use style::stylesheets::CssRuleType;
 use wasm_bindgen::prelude::*;
 use wave_dom::sand_inline::InlineStyle;
 
-use super::cssom::{guarded, property_allowed_in_rule};
+use super::cssom::guarded;
 use crate::DomHandle;
-
-/// The kinds of rule that know a name, as bits. An element's style takes what a style rule does.
-/// The shim has the same constants.
-const IN_STYLE_RULE: u32 = 1;
-const IN_PAGE_RULE: u32 = 2;
-const IN_FONT_FACE_RULE: u32 = 4;
 
 impl DomHandle {
     fn read_inline_style<R: Default>(
