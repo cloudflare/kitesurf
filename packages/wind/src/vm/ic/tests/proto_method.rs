@@ -155,6 +155,7 @@ fn proto_method_replaces_on_prototype_and_object() {
         let vm = &mut engine.realm_mut().vm;
         let s = global_value(vm, "s");
         assert_eq!(call_global(vm, "callH", &[s]), Value::from_i32(12));
+        assert_eq!(call_global(vm, "callH", &[s]), Value::from_i32(12));
         if !cfg!(feature = "gc_zeal") {
             assert!(chunk_has_kind(vm, "callH", IcKind::ProtoMethod));
         }
@@ -166,6 +167,7 @@ fn proto_method_replaces_on_prototype_and_object() {
     {
         let vm = &mut engine.realm_mut().vm;
         let s = global_value(vm, "s");
+        assert_eq!(call_global(vm, "callH", &[s]), Value::from_i32(107));
         assert_eq!(call_global(vm, "callH", &[s]), Value::from_i32(107));
         if !cfg!(feature = "gc_zeal") {
             assert!(chunk_has_kind(vm, "callH", IcKind::ProtoMethod));
@@ -364,7 +366,11 @@ fn proto_method_collection_id_reuse_and_epoch_wrap() {
         assert_eq!(vm.heap.shapes.global_proto_epoch_u32(), u32::MAX);
         call_global(vm, "setM", &[Value::from_i32(333)]);
         assert_eq!(call_global(vm, "callWrap", &[f]), Value::from_i32(333));
+        assert_eq!(call_global(vm, "callWrap", &[f]), Value::from_i32(333));
         assert_eq!(vm.heap.shapes.global_proto_epoch_u32(), 1);
+        if !cfg!(feature = "gc_zeal") {
+            assert!(chunk_has_kind(vm, "callWrap", IcKind::ProtoMethod));
+        }
         call_global(vm, "setM", &[Value::from_i32(444)]);
         assert_eq!(call_global(vm, "callWrap", &[f]), Value::from_i32(444));
     }
@@ -480,12 +486,14 @@ fn proto_method_super_getter_args_captures_recursion_and_non_plain() {
     {
         let vm = &mut engine.realm_mut().vm;
         let f = global_value(vm, "f");
-        assert_eq!(call_global(vm, "callTwo0", &[f]), Value::from_i32(3005));
-        assert_eq!(call_global(vm, "callTwo1", &[f]), Value::from_i32(12008));
-        assert_eq!(call_global(vm, "callTwo2", &[f]), Value::from_i32(20012));
-        assert_eq!(call_global(vm, "callTwo4", &[f]), Value::from_i32(40012));
-        assert_eq!(call_global(vm, "callRest", &[f]), Value::from_i32(13));
-        assert_eq!(call_global(vm, "callCap", &[f]), Value::from_i32(105));
+        for _ in 0..2 {
+            assert_eq!(call_global(vm, "callTwo0", &[f]), Value::from_i32(3005));
+            assert_eq!(call_global(vm, "callTwo1", &[f]), Value::from_i32(12008));
+            assert_eq!(call_global(vm, "callTwo2", &[f]), Value::from_i32(20012));
+            assert_eq!(call_global(vm, "callTwo4", &[f]), Value::from_i32(40012));
+            assert_eq!(call_global(vm, "callRest", &[f]), Value::from_i32(13));
+            assert_eq!(call_global(vm, "callCap", &[f]), Value::from_i32(105));
+        }
         if !cfg!(feature = "gc_zeal") {
             for name in [
                 "callTwo0", "callTwo1", "callTwo2", "callTwo4", "callRest", "callCap",
@@ -659,6 +667,83 @@ fn proto_method_cloned_vm_and_lazy_compilation() {
         for _ in 0..3 {
             assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(15));
         }
+        if !cfg!(feature = "gc_zeal") {
+            assert!(chunk_has_kind(vm, "callM", IcKind::ProtoMethod));
+        }
+    }
+}
+
+#[test]
+fn proto_method_lazy_replaces_method_right_after_first_call() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    run(
+        &mut engine,
+        r#"
+            function Foo() {}
+            Foo.prototype.m = function(x) { return this.v + x };
+            var f = new Foo(); f.v = 5;
+            function callM(o) { return o.m(10); }
+            var otherProto = { z: 0 };
+            var otherChild = Object.create(otherProto);
+            otherChild.z;
+            var otherFar = Object.create(otherChild);
+            otherFar.z;
+            function bumpProto() { otherProto.z = (otherProto.z ^ 1) + 1; }
+        "#,
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let f = global_value(vm, "f");
+        assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(15));
+    }
+    run(
+        &mut engine,
+        "Foo.prototype.m = function(x) { return this.v * x };",
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let f = global_value(vm, "f");
+        assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(50));
+        assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(50));
+        if !cfg!(feature = "gc_zeal") {
+            assert!(chunk_has_kind(vm, "callM", IcKind::ProtoMethod));
+        }
+    }
+    run(
+        &mut engine,
+        "Foo.prototype.m = function(x) { return this.v + x + 100 };",
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let f = global_value(vm, "f");
+        assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(115));
+        assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(115));
+        if !cfg!(feature = "gc_zeal") {
+            assert!(chunk_has_kind(vm, "callM", IcKind::ProtoMethod));
+        }
+    }
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.heap
+            .shapes
+            .set_global_proto_epoch_u32_for_test(u32::MAX - 1);
+        call_global(vm, "bumpProto", &[]);
+        assert_eq!(vm.heap.shapes.global_proto_epoch_u32(), u32::MAX);
+    }
+    run(&mut engine, "Foo.prototype.m = function(x) { return 200 };");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let f = global_value(vm, "f");
+        assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(200));
+    }
+    run(&mut engine, "Foo.prototype.m = function(x) { return 300 };");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let f = global_value(vm, "f");
+        assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(300));
+        assert_eq!(call_global(vm, "callM", &[f]), Value::from_i32(300));
+        assert_eq!(vm.heap.shapes.global_proto_epoch_u32(), 1);
         if !cfg!(feature = "gc_zeal") {
             assert!(chunk_has_kind(vm, "callM", IcKind::ProtoMethod));
         }

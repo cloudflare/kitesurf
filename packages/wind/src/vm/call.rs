@@ -141,7 +141,8 @@ pub(crate) use callback::{
     with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use enter::{
-    FastCall, push_call, push_closure_fast, push_fn_call_fast, push_proto_method_fast,
+    FastCall, ProtoMethodCall, push_call, push_closure_fast, push_fn_call_fast,
+    push_proto_method_fast,
 };
 pub(crate) use forward::{
     apply_arguments, bound_function, is_bound_value, resolve_bound_new_target, unwind_bound_chain,

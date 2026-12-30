@@ -23,8 +23,8 @@ use super::dispatch_cold::{
 };
 pub(super) use super::dispatch_cold::bool_value;
 use super::call::{
-    FastCall, FastReturn, call_known_hint, call_leaf_hint, call_map_hint, fast_return,
-    pack_call_one,
+    FastCall, FastReturn, ProtoMethodCall, call_known_hint, call_leaf_hint, call_map_hint,
+    fast_return, pack_call_one,
 };
 use super::frame::METHOD_GET_DST;
 use super::compare_jumps::{
@@ -710,7 +710,7 @@ impl Vm {
                     let next = pin.index(pc);
                     if (slot_aux as u32) & 0xFF == IcKind::ProtoMethod as u32 {
                         let atom = ic.atom;
-                        if let Some(resume) = super::call::push_proto_method_fast(
+                        match super::call::push_proto_method_fast(
                             self,
                             receiver,
                             c,
@@ -720,9 +720,16 @@ impl Vm {
                             argc,
                             next,
                         ) {
-                            pin = resume.pin;
-                            pc = resume.pc;
-                            continue;
+                            ProtoMethodCall::Pushed(resume) => {
+                                pin = resume.pin;
+                                pc = resume.pc;
+                                continue;
+                            }
+                            ProtoMethodCall::Callee(callee) => {
+                                finish_call_hint!(self, host, pin, callee, a, argc, next, 0u32);
+                                continue;
+                            }
+                            ProtoMethodCall::Miss => {}
                         }
                     }
                     let view = pin.raw(self);

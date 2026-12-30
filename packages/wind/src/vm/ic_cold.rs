@@ -743,9 +743,7 @@ fn cache_proto_method(
         return None;
     }
     match vm.chunks.get(callee_chunk).map(|chunk| &chunk.storage) {
-        Some(ChunkStorage::Lazy(_)) if fresh.kind() == IcKind::Uninitialized => {
-            return Some(fresh);
-        }
+        Some(ChunkStorage::Lazy(_)) => return Some(fresh),
         Some(ChunkStorage::Resident(body)) if body.lazy_id().is_none() => {}
         _ => return None,
     }

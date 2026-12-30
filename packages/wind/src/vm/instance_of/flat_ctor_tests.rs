@@ -56,14 +56,9 @@ fn has_flat_plan(engine: &Engine, global_name: &str) -> bool {
 fn ctor_chunk(engine: &Engine, global_name: &str) -> ChunkId {
     let vm = &engine.realm().vm;
     let id = global_id(engine, global_name).expect(global_name);
-    let table = vm
-        .constructor_shapes
-        .ctor_cache
-        .as_deref()
-        .expect("ctor cache");
-    let entry = &table[ctor_cache_slot(id)];
-    assert_eq!(entry.callee_code as u32, id.raw());
-    ChunkId(core::num::NonZeroU32::new(entry.chunk_dict as u32).expect("chunk id"))
+    crate::vm::call::closure_parts(vm, id)
+        .expect("closure parts")
+        .1
 }
 
 fn has_not_flat_flag(engine: &Engine, global_name: &str) -> bool {
@@ -1012,7 +1007,9 @@ fn flat_ctor_dirty_proto_never_sets_flat_bit_and_mutation_clears_it() {
     "#,
     );
     assert_not_flat(&engine, "Shape");
-    assert!(!has_not_flat_flag(&engine, "Shape"));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(!has_not_flat_flag(&engine, "Shape"));
+    }
     assert_eq!(
         run(
             &mut engine,
@@ -1068,7 +1065,9 @@ fn flat_ctor_memoizes_negative_chunk_and_reuses_plan_across_outgrow_and_eviction
     "#,
     );
     assert_not_flat(&engine, "NonFlat");
-    assert!(has_not_flat_flag(&engine, "NonFlat"));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(has_not_flat_flag(&engine, "NonFlat"));
+    }
 
     run(
         &mut engine,
@@ -1079,20 +1078,24 @@ fn flat_ctor_memoizes_negative_chunk_and_reuses_plan_across_outgrow_and_eviction
     "#,
     );
     assert_flat(&engine, "Pair");
-    let pair_chunk = ctor_chunk(&engine, "Pair");
-    let slot = ctor_cache_slot(global_id(&engine, "Pair").expect("Pair"));
-    {
-        let vm = &engine.realm().vm;
-        let plans = vm
-            .constructor_shapes
-            .flat_ctors
-            .as_deref()
-            .expect("flat plans");
-        assert_eq!(plans[slot].chunk, pair_chunk.0.get());
+    if !cfg!(feature = "gc_zeal") {
+        let pair_chunk = ctor_chunk(&engine, "Pair");
+        let slot = ctor_cache_slot(global_id(&engine, "Pair").expect("Pair"));
+        {
+            let vm = &engine.realm().vm;
+            let plans = vm
+                .constructor_shapes
+                .flat_ctors
+                .as_deref()
+                .expect("flat plans");
+            assert_eq!(plans[slot].chunk, pair_chunk.0.get());
+        }
     }
     clear_ctor_cache(&mut engine.realm_mut().vm);
     assert_not_flat(&engine, "Pair");
-    {
+    if !cfg!(feature = "gc_zeal") {
+        let pair_chunk = ctor_chunk(&engine, "Pair");
+        let slot = ctor_cache_slot(global_id(&engine, "Pair").expect("Pair"));
         let vm = &engine.realm().vm;
         let plans = vm
             .constructor_shapes
@@ -1120,7 +1123,8 @@ fn flat_ctor_memoizes_negative_chunk_and_reuses_plan_across_outgrow_and_eviction
         ),
         "true"
     );
-    {
+    if !cfg!(feature = "gc_zeal") {
+        let slot = ctor_cache_slot(global_id(&engine, "Pair").expect("Pair"));
         let vm = &engine.realm().vm;
         let plans = vm
             .constructor_shapes

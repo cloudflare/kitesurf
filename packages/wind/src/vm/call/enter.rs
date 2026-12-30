@@ -26,6 +26,14 @@ pub(crate) enum FastCall {
     Other(u32),
 }
 
+/// Outcome of a `ProtoMethod` fast-path entry in `CallMethodIc`.
+/// Distinguishes a call-limit safe point from a cache miss so `ReadMiss` is not charged.
+pub(crate) enum ProtoMethodCall {
+    Pushed(Resume),
+    Callee(Value),
+    Miss,
+}
+
 #[inline(always)]
 fn try_forward_method(
     vm: &mut Vm,
@@ -138,8 +146,10 @@ pub(crate) fn push_proto_method_fast(
     a: u8,
     argc: u8,
     resume_pc: u32,
-) -> Option<Resume> {
-    let id = receiver.as_object()?;
+) -> ProtoMethodCall {
+    let Some(id) = receiver.as_object() else {
+        return ProtoMethodCall::Miss;
+    };
     let target = {
         let Some(entries) = vm.call_cache.methods_ref() else {
             return refill_proto_method(vm, id, ic_index, atom, slot, a, argc, resume_pc);
@@ -155,9 +165,12 @@ pub(crate) fn push_proto_method_fast(
         {
             return refill_proto_method(vm, id, ic_index, atom, slot, a, argc, resume_pc);
         }
+        let (Some(chunk), Some(closure)) = (cached.chunk, cached.closure) else {
+            return ProtoMethodCall::Miss;
+        };
         Target {
-            chunk: cached.chunk?,
-            closure: cached.closure?,
+            chunk,
+            closure,
             entry: cached.entry,
             body: cached.body,
             code: cached.code,
@@ -175,12 +188,14 @@ fn push_proto_method_target(
     a: u8,
     argc: u8,
     resume_pc: u32,
-) -> Option<Resume> {
+) -> ProtoMethodCall {
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
-    let caller = vm.frames.last_mut()?;
+    let Some(caller) = vm.frames.last_mut() else {
+        return ProtoMethodCall::Miss;
+    };
     if depth >= caller.call_depth(limit) {
-        return None;
+        return ProtoMethodCall::Callee(Value::from_object(target.closure));
     }
     let caller_base = caller.reg_base() as usize;
     let base = caller_base + usize::from(a) + 1;
@@ -192,11 +207,11 @@ fn push_proto_method_target(
         ..Place::new(base, usize::from(argc))
     };
     let frame = push(vm, target, place);
-    Some(Resume::at_code(vm, &frame, target.code))
+    ProtoMethodCall::Pushed(Resume::at_code(vm, &frame, target.code))
 }
 
 /// Refills a `ProtoMethod` slot in place after GC or prototype writes without counting an
-/// IC miss, returning `None` when the shape, prototype, or target kind changed.
+/// IC miss, returning `Miss` when the shape, prototype, or target kind changed.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -209,7 +224,21 @@ fn refill_proto_method(
     a: u8,
     argc: u8,
     resume_pc: u32,
-) -> Option<Resume> {
+) -> ProtoMethodCall {
+    let Some(target) = resolve_proto_method_refill(vm, id, ic_index, atom, slot) else {
+        return ProtoMethodCall::Miss;
+    };
+    push_proto_method_target(vm, &target, a, argc, resume_pc)
+}
+
+#[inline(always)]
+fn resolve_proto_method_refill(
+    vm: &mut Vm,
+    id: ObjectId,
+    ic_index: u8,
+    atom: Atom,
+    slot: usize,
+) -> Option<Target> {
     let ic_shape = super::super::dispatch_cold::active_ic(vm, ic_index).shape;
     let header = vm.heap.header(id);
     if header.shape != ic_shape
@@ -276,7 +305,7 @@ fn refill_proto_method(
     ) {
         return None;
     }
-    push_proto_method_target(vm, &target, a, argc, resume_pc)
+    Some(target)
 }
 
 slot_dispatch! {
