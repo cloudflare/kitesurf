@@ -236,7 +236,7 @@ fn parse_keyframes(doc: &Document, json: &str) -> Result<Arc<KeyframesAnimation>
             add(name, value);
         }
         if let Some(easing) = &frame.easing {
-            parse_easing(easing)?;
+            crate::sand_style::animations::parse_easing(easing)?;
             add("animation-timing-function", easing);
         }
         let keyframe = Keyframe {

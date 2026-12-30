@@ -6,7 +6,8 @@
 
 use ::style::properties::LonghandId;
 
-use crate::style::transitions::{occurrence_ordinals, AnimationEvent, TransitionEvent};
+use crate::sand_style::animations::occurrence_ordinals;
+use crate::style::transitions::{AnimationEvent, TransitionEvent};
 use crate::DomHandle;
 
 fn computed(dom: &DomHandle, node_id: u32, longhand: LonghandId) -> String {
@@ -695,14 +696,10 @@ fn inserting_an_animation_before_a_running_one_keeps_the_survivor_running() {
 
 #[test]
 fn occurrence_ordinals_count_from_the_right() {
-    use stylo_atoms::Atom;
-    let a = Atom::from("a");
-    let b = Atom::from("b");
-
-    assert_eq!(occurrence_ordinals([&a]), vec![0]);
-    assert_eq!(occurrence_ordinals([&a, &a]), vec![1, 0]);
-    assert_eq!(occurrence_ordinals([&a, &a, &a]), vec![2, 1, 0]);
-    assert_eq!(occurrence_ordinals([&a, &b]), vec![0, 0]);
+    assert_eq!(occurrence_ordinals(["a"]), vec![0]);
+    assert_eq!(occurrence_ordinals(["a", "a"]), vec![1, 0]);
+    assert_eq!(occurrence_ordinals(["a", "a", "a"]), vec![2, 1, 0]);
+    assert_eq!(occurrence_ordinals(["a", "b"]), vec![0, 0]);
 }
 
 #[test]

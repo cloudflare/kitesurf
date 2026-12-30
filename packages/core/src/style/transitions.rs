@@ -22,20 +22,6 @@ pub(crate) type TransitionStates = HashMap<TransitionKey, Tracked>;
 
 pub(crate) type AnimationKey = (usize, Atom, usize);
 
-pub(crate) fn occurrence_ordinals<'a>(
-    animations: impl IntoIterator<Item = &'a Atom>,
-) -> Vec<usize> {
-    // CSS matches duplicate names from the end, so occurrence counts run right to left.
-    let animations: Vec<&Atom> = animations.into_iter().collect();
-    let mut seen: HashMap<&Atom, usize> = HashMap::new();
-    let mut ordinals = vec![0; animations.len()];
-    for (index, name) in animations.iter().enumerate().rev() {
-        let count = seen.entry(*name).or_insert(0);
-        ordinals[index] = *count;
-        *count += 1;
-    }
-    ordinals
-}
 pub(crate) type AnimationStates = HashMap<AnimationKey, TrackedAnimation>;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -150,7 +136,8 @@ fn live_animations(
         };
         // One animation has ordinal 0; only repeated names need the occurrence map.
         let ordinals = if set.animations.len() > 1 {
-            occurrence_ordinals(set.animations.iter().map(|a| &a.name))
+            let names: Vec<String> = set.animations.iter().map(|a| a.name.to_string()).collect();
+            crate::sand_style::animations::occurrence_ordinals(names.iter().map(String::as_str))
         } else {
             Vec::new()
         };
