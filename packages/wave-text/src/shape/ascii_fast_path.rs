@@ -155,12 +155,8 @@ impl Shaper {
         let bytes = params.text.as_bytes();
         let unit_scale = 1.0 / f32::from(units_per_em);
         let scale = if unit_only { 1.0 } else { params.font_size_px };
-        let source_offset = params.source_offset;
         let spacing_active =
             !unit_only && (params.letter_spacing != 0.0 || params.word_spacing != 0.0);
-        let y_advance = 0.0_f32 * scale;
-        let x_offset = 0.0_f32 * scale;
-        let y_offset = -0.0_f32 * scale;
         let mark = out.glyphs.len();
         reserve_glyphs(&mut out.glyphs, bytes.len());
         let Self {
@@ -172,49 +168,21 @@ impl Shaper {
             ..
         } = self;
         let table = ascii_tables.get_mut(slot)?.table.as_mut()?;
-        let mut advance = 0.0;
-        let mut last_cluster: Option<u32> = None;
-        let scanned = table.scan_ascii(
-            bytes,
-            |table, index| {
-                let font = font_cache.get(&font_key)?;
-                ascii_pair_value(
-                    font, buffer, plan_cache, &params, features, font_key.3, table, index,
-                )
-            },
-            |table, byte, index, units, prev_pair| {
-                let flags = u8::from(prev_pair != 0) * FLAG_UNSAFE_TO_BREAK;
-                let cluster =
-                    source_offset.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
-                let unit_advance = units as f32 * unit_scale;
-                let mut x_advance = unit_advance * scale;
-                if spacing_active {
-                    let is_new_cluster = last_cluster != Some(cluster);
-                    if is_new_cluster {
-                        last_cluster = Some(cluster);
-                        let mut spacing = params.letter_spacing;
-                        if byte == b' ' {
-                            spacing += params.word_spacing;
-                        }
-                        x_advance += spacing;
-                    }
-                }
-                advance += x_advance;
-                out.glyphs.push(ShapedGlyph {
-                    glyph_id: u32::from(table.glyph(byte)),
-                    cluster,
-                    x_advance,
-                    y_advance,
-                    x_offset,
-                    y_offset,
-                    flags,
-                });
-            },
-        );
-        if scanned.is_none() {
+        let scanned = if spacing_active {
+            scan_ascii_piece::<true>(
+                table, bytes, &params, features, font_key, font_cache, buffer, plan_cache, out,
+                unit_scale, scale,
+            )
+        } else {
+            scan_ascii_piece::<false>(
+                table, bytes, &params, features, font_key, font_cache, buffer, plan_cache, out,
+                unit_scale, scale,
+            )
+        };
+        let Some(advance) = scanned else {
             out.glyphs.truncate(mark);
             return None;
-        }
+        };
         *ascii_hits = ascii_hits.saturating_add(1);
         Some(advance)
     }
@@ -315,6 +283,68 @@ impl Shaper {
         }
         Some(f32::from(delta) * params.font_size_px / f32::from(units_per_em))
     }
+}
+
+/// Visit one pure ASCII run, choosing the spacing loop once for the whole piece.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an ASCII run reads the shaper's tables, buffers and options"
+)]
+fn scan_ascii_piece<const SPACING: bool>(
+    table: &mut AsciiTable,
+    bytes: &[u8],
+    params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    font_key: FontKey,
+    font_cache: &FxHashMap<FontKey, Font>,
+    buffer: &mut Buffer,
+    plan_cache: &mut FxHashMap<PlanKey, ShapePlan>,
+    out: &mut ShapedBuffer,
+    unit_scale: f32,
+    scale: f32,
+) -> Option<f32> {
+    let y_advance = 0.0_f32 * scale;
+    let x_offset = 0.0_f32 * scale;
+    let y_offset = -0.0_f32 * scale;
+    let letter_spacing = params.letter_spacing;
+    let word_spacing = params.word_spacing;
+    let mut advance = 0.0;
+    let mut cluster = params.source_offset;
+    let mut last_cluster: Option<u32> = None;
+    let mut resolve = |table: &AsciiTable, index: usize| {
+        let font = font_cache.get(&font_key)?;
+        ascii_pair_value(
+            font, buffer, plan_cache, params, features, font_key.3, table, index,
+        )
+    };
+    table.scan_ascii(
+        bytes,
+        &mut resolve,
+        |table, byte, _index, units, prev_pair| {
+            let this_cluster = cluster;
+            cluster = cluster.saturating_add(1);
+            let mut x_advance = (units as f32 * unit_scale) * scale;
+            if SPACING && last_cluster != Some(this_cluster) {
+                last_cluster = Some(this_cluster);
+                let mut spacing = letter_spacing;
+                if byte == b' ' {
+                    spacing += word_spacing;
+                }
+                x_advance += spacing;
+            }
+            advance += x_advance;
+            out.glyphs.push(ShapedGlyph {
+                glyph_id: u32::from(table.glyph(byte)),
+                cluster: this_cluster,
+                x_advance,
+                y_advance,
+                x_offset,
+                y_offset,
+                flags: u8::from(prev_pair != 0) * FLAG_UNSAFE_TO_BREAK,
+            });
+        },
+    )?;
+    Some(advance)
 }
 
 /// Shape one ASCII pair to learn its kerning delta and reject non-pair positioning.
