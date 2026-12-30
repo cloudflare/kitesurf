@@ -1236,24 +1236,28 @@ impl DomHandle {
 
     /// Records a node the page does not render and returns whether its children still matter.
     fn record_unrendered(&self, doc: &Document, id: NodeId, out: &mut NotRenderedIds) -> bool {
-        use ::style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
-        use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+        use sand::computed::{DisplayMode, Visibility};
         if !doc.is_element(id) {
             return true;
         }
-        let Some(styles) = doc.primary_styles(id) else {
+        let Some(style) = doc.style_id(id) else {
             return true;
         };
-        let display = *styles.get_box().get_display();
-        if display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None {
+        let styles = doc.styles();
+        let pool = &styles.pool;
+        let box_ = pool.get(style);
+        if box_.display == DisplayMode::None {
+            drop(styles);
             out.display_none.push(self.external_node_id(id));
             return false;
         }
+        let invisible = pool.paint(box_.paint).visibility != Visibility::Visible;
+        drop(styles);
         if crate::dom::content_skip::is_skipped_by_parent(doc, id) {
             out.display_none.push(self.external_node_id(id));
             return false;
         }
-        if styles.get_inherited_box().visibility != StyloVisibility::Visible {
+        if invisible {
             out.invisible.push(self.external_node_id(id));
         }
         true

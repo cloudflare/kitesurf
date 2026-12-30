@@ -394,10 +394,16 @@ fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
                 return false;
             };
             let (bx0, _, bx1, by1) = transformed_box_bounds(matrix, rect.width, rect.height);
-            let has_transform = view
-                .node(piece)
-                .and_then(|n| doc.primary_styles(n))
-                .is_some_and(|cv| !cv.get_box().transform.0.is_empty());
+            let has_transform = view.node(piece).is_some_and(|n| {
+                let Some(style) = doc.dom.style_id(n) else {
+                    return false;
+                };
+                let styles = doc.dom.styles();
+                let pool = &styles.pool;
+                let box_ = pool.get(style);
+                let effects = pool.effects(pool.paint(box_.paint).effects);
+                !effects.transforms.is_empty()
+            });
             if has_transform {
                 min_x = min_x.min(bx0 - root_origin.0);
                 max_x = max_x.max(bx1 - root_origin.0);

@@ -45,28 +45,23 @@ pub fn parse_computed_color(css: &str) -> Option<SpecifiedColor> {
     }
 }
 
-/// A color with its missing channels resolved, keeping only its legacy-sRGB flag.
-fn resolved(color: Color) -> Color {
-    let legacy = color.flags & IS_LEGACY_SRGB != 0;
-    Color {
-        flags: if legacy { IS_LEGACY_SRGB } else { 0 },
-        ..color
-    }
-}
-
 /// Canvas's modern color parse: `currentcolor` resolves to black.
 pub(crate) fn parse_modern_css_color(css: &str) -> Option<Color> {
     match parse_computed_color(css)? {
-        SpecifiedColor::Absolute(color) => Some(resolved(color)),
+        SpecifiedColor::Absolute(color) => Some(color),
         SpecifiedColor::CurrentColor => Some(Color::BLACK),
         _ => None,
     }
 }
 
-/// Canvas's modern color serialization, matching Stylo's legacy hex/rgba output.
+/// Canvas's modern color serialization, matching Chrome's fillStyle read-back:
+/// opaque legacy syntax resolves missing channels to 0 and prints hex, other
+/// values keep `none` and their color space.
 pub fn serialize_modern_css_color(css: &str) -> Option<String> {
     let color = parse_modern_css_color(css)?;
-    if color.flags & IS_LEGACY_SRGB != 0 && color.alpha == 1.0 {
+    let legacy = color.flags & IS_LEGACY_SRGB != 0;
+    let opaque = color.alpha == 1.0;
+    if opaque && (legacy || (color.has_none() && color.is_legacy_syntax())) {
         let [r, g, b, _] = color.to_rgba8();
         return Some(format!("#{r:02x}{g:02x}{b:02x}"));
     }

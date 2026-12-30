@@ -344,11 +344,11 @@ impl Color {
     pub fn write(&self, out: &mut String) {
         serialize::write_color(self, out);
     }
-    pub(crate) fn is_legacy_syntax(&self) -> bool {
+    pub fn is_legacy_syntax(&self) -> bool {
         let legacy_space = matches!(self.space.meta().shape, Shape::Hsl | Shape::Hwb);
         legacy_space || (self.space == ColorSpace::Srgb && self.flags & IS_LEGACY_SRGB != 0)
     }
-    pub(crate) fn has_none(&self) -> bool {
+    pub fn has_none(&self) -> bool {
         self.flags & NONE_FLAGS != 0
     }
     pub(crate) fn c0(&self) -> Option<f32> {

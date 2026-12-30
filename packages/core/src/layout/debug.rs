@@ -33,10 +33,6 @@ impl DomHandle {
     }
 }
 
-fn node_display(styles: &style::properties::ComputedValues) -> String {
-    format!("{:?}", *styles.get_display())
-}
-
 fn inline_span_fragments(
     tree: &FragmentTree,
     fragment: &Fragment,
@@ -123,8 +119,9 @@ impl DomHandle {
         if let Some(element) = doc.element(internal_id) {
             let _ = writeln!(out, "  tag=<{}>", doc.tag_name(element));
         }
-        if let Some(styles) = doc.primary_styles(internal_id) {
-            let position = *styles.get_box().get_position();
+        if let Some(style) = doc.dom.style_id(internal_id) {
+            let styles = doc.dom.styles();
+            let position = styles.pool.get(style).position;
             let _ = writeln!(out, "  position={:?}", position);
         }
         out
@@ -266,14 +263,18 @@ impl DomHandle {
                     continue;
                 }
                 let rect = fragment.border_rect;
-                let styles = doc.primary_styles(nid);
-                let display = styles
-                    .as_deref()
-                    .map_or_else(|| "?".to_string(), node_display);
-                let text_align = styles.as_deref().map_or_else(
-                    || "?".to_string(),
-                    |styles| format!("{:?}", *styles.get_text_align()),
-                );
+                let style = doc.dom.style_id(nid);
+                let (display, text_align) = match style {
+                    Some(style) => {
+                        let styles = doc.dom.styles();
+                        let box_ = styles.pool.get(style);
+                        (
+                            format!("{:?}", box_.display),
+                            format!("{:?}", box_.text_align),
+                        )
+                    }
+                    None => ("?".to_string(), "?".to_string()),
+                };
                 let text = doc.text_content(nid);
                 let frags = inline_span_fragments(tree, fragment);
                 let _ = writeln!(
@@ -472,13 +473,14 @@ impl DomHandle {
     /// The containing block that claimed an out-of-flow box, or `None`
     /// for an in-flow box.
     pub fn test_containing_block(&self, node_id: u32) -> Option<u32> {
-        use style::properties::generated::longhands::position::computed_value::T as Position;
+        use sand::computed::PositionKind;
         let node_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
-        let position = doc
-            .primary_styles(node_id)
-            .map_or(Position::Static, |styles| *styles.get_box().get_position());
-        if !matches!(position, Position::Absolute | Position::Fixed) {
+        let position = doc.style_id(node_id).map_or(PositionKind::Static, |style| {
+            let styles = doc.styles();
+            styles.pool.get(style).position
+        });
+        if !matches!(position, PositionKind::Absolute | PositionKind::Fixed) {
             return None;
         }
         let tree = doc.layout.fragments();
@@ -490,7 +492,7 @@ impl DomHandle {
 
     /// Every `(out-of-flow box, containing block)` claim, sorted.
     pub fn test_oof_containing_blocks(&self) -> Vec<(u32, u32)> {
-        use style::properties::generated::longhands::position::computed_value::T as Position;
+        use sand::computed::PositionKind;
         let Ok(doc) = self.doc.try_borrow() else {
             return Vec::new();
         };
@@ -498,10 +500,11 @@ impl DomHandle {
         let mut claims: Vec<(u32, u32)> = doc
             .iter_nodes()
             .filter_map(|(node_id, _)| {
-                let position = doc
-                    .primary_styles(node_id)
-                    .map_or(Position::Static, |styles| *styles.get_box().get_position());
-                if !matches!(position, Position::Absolute | Position::Fixed) {
+                let position = doc.style_id(node_id).map_or(PositionKind::Static, |style| {
+                    let styles = doc.styles();
+                    styles.pool.get(style).position
+                });
+                if !matches!(position, PositionKind::Absolute | PositionKind::Fixed) {
                     return None;
                 }
                 let frag_id = tree.fragments_for_node(node_id).first().copied()?;

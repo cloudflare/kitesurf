@@ -305,8 +305,11 @@ impl<'a> InkWalk<'a> {
     fn shown_by(&self, node: NodeId) -> Option<Option<NodeId>> {
         let dom = &self.doc.dom;
         for id in successors(Some(node), |&id| flat_tree_parent(dom, id)) {
-            let display = dom.with_computed_style(id, |styles| styles.get_box().display);
-            if display.is_none_or(|display| display.is_none()) {
+            let display = dom.style_id(id).map(|style| {
+                let styles = dom.styles();
+                styles.pool.get(style).display
+            });
+            if display.is_none_or(|display| display == sand::computed::DisplayMode::None) {
                 return Some(None);
             }
             let element = dom.element(id)?;
