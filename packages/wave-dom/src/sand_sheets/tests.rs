@@ -113,3 +113,39 @@ fn shadow_sheets_share_text_and_go_with_their_owner() {
     assert!(sheets.index_of(inner).is_none() && sheets.index_of(shared).is_none());
     assert!(sheets.index_of(doc).is_some());
 }
+
+#[test]
+fn document_media_matches_follows_the_stylo_device() {
+    let mut doc = crate::Document::from_html("<!doctype html><html><body></body></html>");
+    let queries = [
+        None,
+        Some(""),
+        Some("screen"),
+        Some("print"),
+        Some("(min-width: 100px)"),
+        Some("(max-width: 100px)"),
+        Some("(prefers-color-scheme: dark)"),
+    ];
+    for print in [false, true] {
+        for dark in [false, true] {
+            doc.set_media_type(print);
+            doc.set_color_scheme(dark);
+            doc.resolve_styles();
+            for query in queries {
+                let list = doc.parse_media_list(query);
+                let guard = doc.shared_lock.read();
+                let want = crate::media_list_matches(
+                    list.read_with(&guard),
+                    doc.stylist.device(),
+                    doc.quirks_mode,
+                    &guard,
+                );
+                assert_eq!(
+                    doc.media_matches(query),
+                    want,
+                    "{query:?} print={print} dark={dark}"
+                );
+            }
+        }
+    }
+}

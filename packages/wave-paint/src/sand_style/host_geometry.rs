@@ -103,7 +103,7 @@ pub(crate) fn position(pool: &StylePool, style: StyleId) -> WavePositionKind {
 }
 
 /// Whether `style` makes its box visible to the paint walk.
-pub(crate) fn visibility_is_visible(pool: &StylePool, style: StyleId) -> bool {
+pub fn visibility_is_visible(pool: &StylePool, style: StyleId) -> bool {
     let paint = pool.paint(pool.get(style).paint);
     paint.visibility == Visibility::Visible
 }
@@ -112,7 +112,7 @@ fn ext_is_none(value: Option<&ExtValue>) -> bool {
     matches!(value, None | Some(ExtValue::Keyword("none")))
 }
 
-fn contains_layout_or_paint(value: Option<&ExtValue>) -> bool {
+pub fn contains_layout_or_paint(value: Option<&ExtValue>) -> bool {
     match value {
         Some(ExtValue::Keyword("strict" | "content" | "layout" | "paint")) => true,
         Some(ExtValue::List { items, .. }) => items
@@ -172,7 +172,7 @@ pub fn holds_placed_boxes(pool: &StylePool, style: StyleId) -> bool {
 }
 
 /// How far a list of Sand filters carries a change around its box.
-pub(crate) fn spread(filters: &[FilterOp]) -> f64 {
+pub fn spread(filters: &[FilterOp]) -> f64 {
     let reach = |filter: &FilterOp| match filter {
         FilterOp::Blur(deviation) => f64::from(deviation * BLUR_DEVIATIONS),
         FilterOp::DropShadow {
@@ -229,7 +229,7 @@ pub(crate) fn filter_reach(pool: &StylePool, style: StyleId) -> f64 {
 }
 
 /// How far from its box or text an element draws, or `None` if a filter carries that further.
-pub(crate) fn outset_reach(pool: &StylePool, style: StyleId) -> Option<f64> {
+pub fn outset_reach(pool: &StylePool, style: StyleId) -> Option<f64> {
     let box_ = pool.get(style);
     let paint = pool.paint(box_.paint);
     let effects = pool.effects(paint.effects);

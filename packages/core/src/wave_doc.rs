@@ -40,7 +40,7 @@ use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFami
 use wave_text::TextContext;
 
 use font_needs::FontNeeds;
-use crate::paint::damage::{damage_area, fills_screen, filter_reach, placed_outside, DamageArea};
+use crate::paint::damage::{damage_area, fills_screen, placed_outside, DamageArea};
 use crate::paint::scene_record::RecordingScene;
 use crate::layout::svg_geometry::SvgMeasurements;
 use crate::svg_snapshot::{
@@ -1060,7 +1060,7 @@ impl WaveDoc {
 
     /// Add what `nodes` drew before the restyle that replaced the styles in `restyled`. Those that
     /// are listed already were added when they first changed after the frame on screen.
-    fn note_moved_ink(&mut self, nodes: &[NodeId], restyled: &[(NodeId, ElementStyles)]) {
+    fn note_moved_ink(&mut self, nodes: &[NodeId], restyled: &[sand::cascade::changes::Restyled]) {
         let is_new = |node: &NodeId| !self.last_resolve_ink_nodes.has(*node);
         let nodes: Vec<NodeId> = nodes.iter().copied().filter(is_new).collect();
         if !nodes.is_empty() {
@@ -1117,6 +1117,7 @@ impl WaveDoc {
             self.dom.request_full_restyle();
         }
         self.dom.resolve_styles_at(now);
+        let sand_restyled = self.dom.take_restyled();
         let (restyled, all_new) = self.dom.take_replaced_styles();
         count_visits(if all_new {
             self.dom.node_count()
@@ -1177,7 +1178,10 @@ impl WaveDoc {
                 if shows_selection && !new_all.pseudos.is_empty() {
                     has_new_highlight |= highlight_changed(&ElementStyles::default(), new_all);
                 }
-                let reach = styles_filter_reach(new_all);
+                let reach = {
+                    let sand_styles = self.dom.styles();
+                    crate::sand_style::restyled::styles_filter_reach(&sand_styles, id)
+                };
                 if reach > 0.0 {
                     self.filter_reaches.insert(id, reach);
                     self.resource_nodes.insert(id);
@@ -1248,7 +1252,10 @@ impl WaveDoc {
                 || old_primary
                     .is_none_or(|old| !std::ptr::eq(old.get_effects(), new.get_effects()));
             if effects_changed {
-                let reach = styles_filter_reach(new_all);
+                let reach = {
+                    let sand_styles = self.dom.styles();
+                    crate::sand_style::restyled::styles_filter_reach(&sand_styles, id)
+                };
                 if reach > 0.0 {
                     self.filter_reaches.insert(id, reach);
                     self.resource_nodes.insert(id);
@@ -1422,7 +1429,7 @@ impl WaveDoc {
             paint_nodes.extend(marked);
         }
         if refined | Damage::PAINT == Damage::PAINT {
-            self.note_moved_ink(&ink_nodes, &restyled);
+            self.note_moved_ink(&ink_nodes, &sand_restyled);
         }
         drop(redrawn);
         drop(restyled);
@@ -4027,21 +4034,6 @@ pub(crate) fn count_visits(nodes: usize) {
 thread_local! {
     pub(crate) static FONT_DEMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FONT_TEXT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The filter reach of styles, skipping the check for the many styles that carry no filter.
-fn styles_filter_reach(styles: &ElementStyles) -> f64 {
-    let Some(primary) = styles.get_primary() else {
-        return 0.0;
-    };
-    let effects = primary.get_effects();
-    let plain = effects.filter.0.is_empty()
-        && effects.backdrop_filter.0.is_empty()
-        && styles.pseudos.is_empty();
-    if plain {
-        return 0.0;
-    }
-    filter_reach(styles)
 }
 
 /// Whether an SVG root or anything inside it can be referenced from outside by id.

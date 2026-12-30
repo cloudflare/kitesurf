@@ -4,8 +4,9 @@
 
 //! Query for nodes inside contents that an ancestor skips rendering.
 
-use ::style::values::computed::ContentVisibility;
 use html5ever::local_name;
+use sand::properties::ext::ExtValue;
+use sand::properties::PropertyId;
 use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree::{flat_parent, light_children};
 use wave_dom::{Document, NodeId};
@@ -53,8 +54,15 @@ pub(crate) fn is_auto_content_skipped(
 
 /// Whether `node`'s own computed style skips its contents.
 pub(crate) fn skips_own_contents(doc: &Document, node: NodeId) -> bool {
-    doc.primary_styles(node)
-        .is_some_and(|styles| *styles.get_content_visibility() == ContentVisibility::Hidden)
+    let Some(style) = doc.style_id(node) else {
+        return false;
+    };
+    let styles = doc.styles();
+    let ext = styles.pool.get(style).ext;
+    matches!(
+        styles.pool.ext_value(ext, PropertyId::ContentVisibility),
+        Some(ExtValue::Keyword("hidden"))
+    )
 }
 
 fn is_closed_details(doc: &Document, node: NodeId) -> bool {

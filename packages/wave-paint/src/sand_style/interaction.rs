@@ -93,7 +93,7 @@ pub(crate) fn is_hit_test_transparent(pool: &StylePool, style: StyleId) -> bool 
 }
 
 /// The `clip-path` of `style`, or `None` when it clips nothing.
-pub(crate) fn clip_path(pool: &StylePool, style: StyleId) -> Option<&ClipPathSpec> {
+pub fn clip_path(pool: &StylePool, style: StyleId) -> Option<&ClipPathSpec> {
     let effects = pool.effects(pool.paint(pool.get(style).paint).effects);
     match effects.clip_path.as_ref()? {
         ClipPathSpec::None => None,
@@ -140,7 +140,7 @@ pub(crate) fn overscroll_behavior_y(pool: &StylePool, style: StyleId) -> Overscr
 }
 
 /// Whether `style` is right-to-left.
-pub(crate) fn direction_is_rtl(pool: &StylePool, style: StyleId) -> bool {
+pub fn direction_is_rtl(pool: &StylePool, style: StyleId) -> bool {
     pool.get(style).direction == Direction::Rtl
 }
 

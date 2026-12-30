@@ -242,12 +242,39 @@ fn the_area_holds_all_pixels_that_a_restyle_changes() {
             "<p>some <b id=x>bold</b> text",
             0.15,
         ),
+        (
+            "a pseudo-element that changes color",
+            "#x::before{content:'tag';background:#0f0}#x.on::before{background:red}",
+            "<div id=x>text</div>",
+            0.1,
+        ),
+        (
+            "a shadow on a pseudo-element that goes",
+            "#x{margin:60px}#x::before{content:'';display:block;width:20px;height:20px;\
+             background:#0f0;box-shadow:30px 20px 10px 5px #000}#x.on::before{box-shadow:none}",
+            "<div id=x></div>",
+            0.3,
+        ),
     ];
     for (name, rules, body, share) in cases {
         let dom = page(rules, body);
         let frames = frames(&dom, 0, |dom| turn_on(dom, "#x"));
         assert_covers(name, &frames, 0, share);
     }
+}
+
+#[test]
+fn the_area_holds_all_pixels_that_hovering_a_link_changes() {
+    let rules = "body{margin:0;font:16px/20px monospace;color:#00f}a{text-decoration:none}\
+        #x{margin:40px}#x:hover{color:red;background:#ff0}";
+    let dom = page(rules, "<a id=x href=#x>link</a>");
+    let node = query_selector_id(&dom, "#x");
+    let (x, y, ..) = dom.test_client_rects(node)[0];
+    let frames = frames(&dom, 0, |dom| {
+        assert!(dom.set_hover_at(x + 5.0, y + 5.0));
+        dom.resolve_layout();
+    });
+    assert_covers("hover on a link", &frames, 0, 0.1);
 }
 
 #[test]

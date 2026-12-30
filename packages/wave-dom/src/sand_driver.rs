@@ -40,7 +40,7 @@ pub struct SandStyles {
     last_viewport: Option<Viewport>,
     full: bool,
     styled_once: bool,
-    sheets_dirty: bool,
+    built: bool,
     last_quirks: bool,
 }
 
@@ -58,7 +58,7 @@ impl SandStyles {
             last_viewport: None,
             full: false,
             styled_once: false,
-            sheets_dirty: true,
+            built: false,
             last_quirks: false,
         }
     }
@@ -68,7 +68,7 @@ impl SandStyles {
         Self {
             sheets: Self::build_sheets(doc),
             last_viewport: Some(doc.viewport()),
-            sheets_dirty: false,
+            built: true,
             last_quirks: doc.is_quirks_mode(),
             ..Self::empty()
         }
@@ -79,7 +79,28 @@ impl SandStyles {
         &self.styles
     }
 
-    fn build_sheets(doc: &Document) -> SandSheets {
+    /// The driver's parsed sheets.
+    pub fn sheets(&self) -> &SandSheets {
+        &self.sheets
+    }
+
+    /// The driver's sheets for changes; marks the rule index stale.
+    pub fn sheets_mut(&mut self) -> &mut SandSheets {
+        self.sheets.note_changed();
+        &mut self.sheets
+    }
+
+    /// The driver's animation set.
+    pub fn animations(&self) -> &AnimationSet {
+        &self.animations
+    }
+
+    /// The driver's animation set for changes.
+    pub fn animations_mut(&mut self) -> &mut AnimationSet {
+        &mut self.animations
+    }
+
+    fn build_ua_sheets(doc: &Document) -> SandSheets {
         let dom = SandDom::new(doc);
         let mut sheets = SandSheets::new();
         sheets.set_quirks(doc.is_quirks_mode());
@@ -87,6 +108,12 @@ impl SandStyles {
         if doc.is_quirks_mode() {
             sheets.add_ua_sheet(Arc::from(crate::ua_css::QUIRKS_UA_CSS), &dom);
         }
+        sheets
+    }
+
+    fn build_sheets(doc: &Document) -> SandSheets {
+        let dom = SandDom::new(doc);
+        let mut sheets = Self::build_ua_sheets(doc);
         for entry in &doc.author_stylesheets {
             let spec = SheetSpec {
                 css: entry.css.clone(),
@@ -123,9 +150,9 @@ impl SandStyles {
         sheets
     }
 
-    /// Notes that the document's author sheets changed, to be read on the next resolve.
+    /// Notes that the document's author sheets changed, to publish on the next resolve.
     pub fn note_sheets_changed(&mut self) {
-        self.sheets_dirty = true;
+        self.sheets.note_changed();
     }
 
     /// Marks one element alone or its whole subtree for the next resolve.
@@ -312,12 +339,28 @@ impl SandStyles {
         let dom = SandDom::new(doc);
         let viewport = doc.viewport();
         let quirks = doc.is_quirks_mode();
-        let rebuilt = self.sheets_dirty || quirks != self.last_quirks;
-        if rebuilt {
-            self.sheets = Self::build_sheets(doc);
-            self.sheets_dirty = false;
+        let mut rebuilt = false;
+        if !self.built {
+            let dom = SandDom::new(doc);
+            self.sheets.set_quirks(quirks);
+            self.sheets
+                .add_ua_sheet(Arc::from(crate::ua_css::HTML_UA_CSS), &dom);
+            if quirks {
+                self.sheets
+                    .add_ua_sheet(Arc::from(crate::ua_css::QUIRKS_UA_CSS), &dom);
+            }
+            self.built = true;
             self.last_quirks = quirks;
             self.last_viewport = Some(viewport);
+            rebuilt = true;
+        }
+        if quirks != self.last_quirks {
+            self.sheets.set_quirks(quirks);
+            self.sheets.reparse(&dom);
+            self.last_quirks = quirks;
+            self.full = true;
+        }
+        if rebuilt {
             self.full = true;
         }
         let resized = !rebuilt && self.last_viewport != Some(viewport);
@@ -360,7 +403,16 @@ impl SandStyles {
             &limits,
             &mut report,
         );
-        self.last_report = report;
+        for entry in report {
+            let seen = self
+                .last_report
+                .iter_mut()
+                .find(|seen| seen.node == entry.node && seen.pseudo == entry.pseudo);
+            match seen {
+                Some(seen) => seen.new = entry.new,
+                None => self.last_report.push(entry),
+            }
+        }
         self.full = false;
         self.styled_once = true;
         self.update_animations(doc, now, prev_len);

@@ -4,7 +4,6 @@
 
 //! Print output: PDF scenes, the page box, and the print media type.
 
-use std::fmt::Write as _;
 use std::panic;
 
 use wasm_bindgen::prelude::*;
@@ -619,198 +618,13 @@ impl DomHandle {
     /// The box of the first page. If `@page` rules with pseudo-classes exist, `laterPages` has
     /// those of the even and of the odd pages after it.
     fn compute_page_box(&self) -> Result<String, String> {
-        use ::style::stylesheets::PagePseudoClassFlags as Flags;
-
-        // @page descriptors live in the CascadeData, which only a resolve rebuilds, so a <style>
+        // @page rules are in the RuleIndex, which only a resolve rebuilds, so a <style>
         // edit or media change since the last one is not visible until layout is flushed.
         self.ensure_layout();
         let doc = self
             .doc
             .try_borrow()
             .map_err(|_| String::from("doc locked"))?;
-        let dom = &doc.dom;
-        let html = dom
-            .children(dom.root())
-            .into_iter()
-            .find(|&node| dom.element(node).is_some());
-        let is_ltr = html
-            .and_then(|html| dom.with_computed_style(html, |s| s.writing_mode.is_bidi_ltr()))
-            .unwrap_or(true);
-        let (odd, even) = if is_ltr {
-            (Flags::RIGHT, Flags::LEFT)
-        } else {
-            (Flags::LEFT, Flags::RIGHT)
-        };
-        let (mut json, has_selectors) = Self::page_box_of(&doc, Flags::FIRST | odd);
-        if has_selectors {
-            let (even, _) = Self::page_box_of(&doc, even);
-            let (odd, _) = Self::page_box_of(&doc, odd);
-            json.pop();
-            json.push_str(",\"laterPages\":[");
-            json.push_str(&even);
-            json.push(',');
-            json.push_str(&odd);
-            json.push_str("]}");
-        }
-        Ok(json)
-    }
-
-    /// The box of a page with these pseudo-classes, and whether any rule selects pages by them.
-    fn page_box_of(
-        doc: &WaveDoc,
-        flags: ::style::stylesheets::PagePseudoClassFlags,
-    ) -> (String, bool) {
-        use ::style::properties::PropertyDeclaration;
-        use ::style::stylesheets::Origin;
-        use ::style::values::generics::length::GenericMargin;
-        use ::style::values::generics::page::{GenericPageSize, PageOrientation, PageSizeOrientation};
-        use ::style::values::specified::length::{Length, LengthPercentage, NoCalcLength};
-        use ::style::values::specified::page::PaperSize;
-
-        fn px_to_pt(px: f32) -> f64 {
-            px as f64 * 0.75
-        }
-        fn nocalc_to_pt(l: &NoCalcLength) -> Option<f64> {
-            l.to_px_if_absolute().map(px_to_pt)
-        }
-        fn length_to_pt(l: &Length) -> Option<f64> {
-            l.to_computed_pixel_length_without_context()
-                .ok()
-                .map(px_to_pt)
-        }
-        fn margin_to_pt(v: &GenericMargin<LengthPercentage>) -> Option<f64> {
-            match v {
-                GenericMargin::Auto => Some(0.0),
-                GenericMargin::LengthPercentage(LengthPercentage::Length(nc)) => nocalc_to_pt(nc),
-                _ => None,
-            }
-        }
-        fn paper_edges(paper: PaperSize) -> (f64, f64) {
-            let short = nocalc_to_pt(&paper.short_edge().0).unwrap_or(0.0);
-            let long = nocalc_to_pt(&paper.long_edge().0).unwrap_or(0.0);
-            (short, long)
-        }
-        fn oriented(edges: (f64, f64), value: PageSizeOrientation) -> (f64, f64) {
-            if value == PageSizeOrientation::Landscape {
-                (edges.1, edges.0)
-            } else {
-                edges
-            }
-        }
-        fn set_margin(slot: &mut Option<f64>, value: &GenericMargin<LengthPercentage>) {
-            if let Some(points) = margin_to_pt(value) {
-                *slot = Some(points);
-            }
-        }
-        #[derive(Default)]
-        struct Margins {
-            top: Option<f64>,
-            right: Option<f64>,
-            bottom: Option<f64>,
-            left: Option<f64>,
-        }
-
-        let mut size_pt: Option<(f64, f64)> = None;
-        let mut margins = Margins::default();
-        let mut orientation = PageOrientation::Upright;
-
-        let mut has_selectors = false;
-        let guard = doc.dom.shared_lock().read();
-        {
-            let mut apply_declaration = |decl: &PropertyDeclaration| match decl {
-                PropertyDeclaration::Size(size) => {
-                    let sized = match size {
-                        GenericPageSize::Auto => None,
-                        GenericPageSize::Size(size2d) => {
-                            length_to_pt(&size2d.width.0).zip(length_to_pt(&size2d.height.0))
-                        }
-                        GenericPageSize::Orientation(value) => {
-                            Some(oriented(paper_edges(PaperSize::A4), *value))
-                        }
-                        GenericPageSize::PaperSize(paper, value) => {
-                            Some(oriented(paper_edges(*paper), *value))
-                        }
-                    };
-                    if let Some(pts) = sized {
-                        size_pt = Some(pts);
-                    }
-                }
-                PropertyDeclaration::PageOrientation(value) => orientation = *value,
-                PropertyDeclaration::MarginTop(value) => set_margin(&mut margins.top, value),
-                PropertyDeclaration::MarginRight(value) => set_margin(&mut margins.right, value),
-                PropertyDeclaration::MarginBottom(value) => set_margin(&mut margins.bottom, value),
-                PropertyDeclaration::MarginLeft(value) => set_margin(&mut margins.left, value),
-                _ => {}
-            };
-
-            for (extra_data, origin) in doc.dom.stylist().iter_extra_data_origins() {
-                if origin != Origin::Author {
-                    continue;
-                }
-                let empty_atom = ::stylo_atoms::Atom::default();
-                let Some(rules) = extra_data.pages.rules.get(&empty_atom) else {
-                    continue;
-                };
-                let mut matched = Vec::new();
-                for rule_data in rules.iter() {
-                    let page_rule = rule_data.rule.read_with(&guard);
-                    has_selectors |= !page_rule.selectors.is_empty();
-                    if let Some(specificity) = page_rule.match_specificity(flags) {
-                        matched.push((specificity, page_rule.block.read_with(&guard)));
-                    }
-                }
-                let order =
-                    crate::paint::scene_record::sorted_indices(matched.len(), &mut |&a, &b| {
-                        matched[a].0.cmp(&matched[b].0)
-                    });
-                for is_important in [false, true] {
-                    order
-                        .iter()
-                        .flat_map(|&index| matched[index].1.declaration_importance_iter())
-                        .filter(|(_, importance)| importance.important() == is_important)
-                        .for_each(|(decl, _)| apply_declaration(decl));
-                }
-            }
-        }
-
-        let had_size = size_pt.is_some();
-        let had_margin = [margins.top, margins.right, margins.bottom, margins.left]
-            .iter()
-            .any(|points| points.is_some());
-        let orient_str = match orientation {
-            PageOrientation::Upright => "upright",
-            PageOrientation::RotateLeft => "rotate-left",
-            PageOrientation::RotateRight => "rotate-right",
-        };
-
-        fn push_side(json: &mut String, value: Option<f64>) {
-            match value {
-                Some(points) => {
-                    let _ = write!(json, "{points}");
-                }
-                None => json.push_str("null"),
-            }
-        }
-        let mut json = String::new();
-        json.push_str("{\"hasSize\":");
-        json.push_str(if had_size { "true" } else { "false" });
-        json.push_str(",\"hasMargin\":");
-        json.push_str(if had_margin { "true" } else { "false" });
-        json.push_str(",\"widthPt\":");
-        let _ = write!(&mut json, "{}", size_pt.map_or(0.0, |size| size.0));
-        json.push_str(",\"heightPt\":");
-        let _ = write!(&mut json, "{}", size_pt.map_or(0.0, |size| size.1));
-        json.push_str(",\"marginTopPt\":");
-        push_side(&mut json, margins.top);
-        json.push_str(",\"marginRightPt\":");
-        push_side(&mut json, margins.right);
-        json.push_str(",\"marginBottomPt\":");
-        push_side(&mut json, margins.bottom);
-        json.push_str(",\"marginLeftPt\":");
-        push_side(&mut json, margins.left);
-        json.push_str(",\"orientation\":\"");
-        json.push_str(orient_str);
-        json.push_str("\"}");
-        (json, has_selectors)
+        Ok(crate::sand_style::print::compute_page_box(&doc.dom))
     }
 }

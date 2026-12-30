@@ -7,16 +7,15 @@
 
 use std::iter::{once, successors};
 
-use ::style::data::ElementStyles;
-use ::style::properties::generated::longhands::position::computed_value::T as Position;
-use ::style::properties::ComputedValues;
-use ::style::selector_parser::PseudoElement;
-use ::style::values::computed::{Filter, Visibility};
-use ::style::values::specified::box_::DisplayOutside;
+use ::style::values::computed::Filter;
 use kurbo::{Affine, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
+use sand::cascade::changes::Restyled;
+use sand::cascade::DocumentStyles;
+use sand::computed::{PositionKind, StyleId, StylePool};
+use sand::selectors::PseudoElement as SandPseudo;
 use wave_dom::flat_tree::for_each_flat_child;
-use wave_dom::{Document, NodeId, BOX_PSEUDOS};
+use wave_dom::{Document, NodeId};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::view::{LayoutView, Line, Piece, Rounded, ViewItem};
@@ -25,12 +24,11 @@ use wave_paint::style_extract::text_run_font;
 use wave_text::fonts::FontId;
 
 use super::render::{
-    clamped_root_scroll, fragment_document_affine, fragment_local_ink, ink_bounds, outset_reach,
-    root_scroll, transform_local_rect,
+    clamped_root_scroll, fragment_document_affine, fragment_local_ink, ink_bounds, root_scroll,
+    transform_local_rect,
 };
-use crate::layout::geometry::establishes_fixed_containing_block;
 use crate::layout::scroll::flat_tree_parent;
-use crate::wave_doc::{clips_to_box, count_visits, is_near_pseudo, WaveDoc};
+use crate::wave_doc::{clips_to_box, count_visits, WaveDoc};
 
 /// What a frame may repaint of the screen before a full one is better, as in PageScript
 /// (`MAX_PARTIAL_DAMAGE_COVERAGE`), which decides. A longer search for the rest is of no use.
@@ -45,6 +43,13 @@ const LINES_BELOW: f32 = 0.25;
 /// Glyphs that are slanted for want of an italic font lean by this share of their height. It is
 /// always added, since it is less than most fonts leave around their letters.
 const SLANT: f32 = 0.25;
+/// The pseudo-elements whose styles the ink walk reads, in `with_styles` order.
+const STYLE_PSEUDOS: [SandPseudo; 4] = [
+    SandPseudo::Before,
+    SandPseudo::After,
+    SandPseudo::FirstLetter,
+    SandPseudo::FirstLine,
+];
 
 /// Where the page changed since the last frame, in document coordinates. Pinned boxes have other
 /// ones after a scroll, so areas from before and after it do not add up.
@@ -99,11 +104,7 @@ fn is_same_place(a: PhysicalPoint, b: PhysicalPoint) -> bool {
 
 /// What `nodes` draw on the screen. The styles in `replaced` count instead of the current ones,
 /// to find what is still on screen after a restyle.
-pub(crate) fn damage_area(
-    doc: &WaveDoc,
-    nodes: &[NodeId],
-    replaced: &[(NodeId, ElementStyles)],
-) -> DamageArea {
+pub(crate) fn damage_area(doc: &WaveDoc, nodes: &[NodeId], replaced: &[Restyled]) -> DamageArea {
     doc.layout.with_view(&doc.dom, |view| {
         let mut walk = InkWalk::new(doc, view, replaced);
         if walk.add_nodes(nodes).is_none() || walk.meets_filter() {
@@ -125,26 +126,6 @@ pub(crate) fn fills_screen(doc: &WaveDoc, node: NodeId) -> bool {
     })
 }
 
-/// How far the filters of an element or its pseudo-elements carry a change around them. Those
-/// that only recolor carry it nowhere.
-pub(crate) fn filter_reach(styles: &ElementStyles) -> f64 {
-    let Some(primary) = styles.get_primary() else {
-        return 0.0;
-    };
-    let own = primary.get_effects();
-    let mut reach = spread(&own.filter.0) + spread(&own.backdrop_filter.0);
-    let pseudos = BOX_PSEUDOS.iter();
-    for pseudo in pseudos.filter_map(|pseudo| styles.pseudos.get(pseudo)) {
-        let effects = pseudo.get_effects();
-        let around = spread(&effects.filter.0) + spread(&effects.backdrop_filter.0);
-        if around > 0.0 && !is_near_pseudo(primary, pseudo) {
-            return f64::INFINITY;
-        }
-        reach = reach.max(around);
-    }
-    reach
-}
-
 pub(super) fn spread(filters: &[Filter]) -> f64 {
     const BLUR_DEVIATIONS: f32 = 3.0;
     let reach = |filter: &Filter| match filter {
@@ -159,13 +140,6 @@ pub(super) fn spread(filters: &[Filter]) -> f64 {
     filters.iter().map(reach).sum()
 }
 
-/// Whether a box with these styles has all placed boxes in it inside, even fixed ones. A stacking
-/// context does not. Inline boxes are left out, as they can break into several.
-fn holds_placed_boxes(styles: &ComputedValues) -> bool {
-    styles.get_box().display.outside() == DisplayOutside::Block
-        && establishes_fixed_containing_block(styles)
-}
-
 /// The descendants that an effect on `node` changes although their boxes are not inside its own,
 /// because they are placed in a box further out. `None` if one is a pseudo-element, without id.
 pub(crate) fn placed_outside(dom: &Document, node: NodeId) -> Option<Vec<NodeId>> {
@@ -173,27 +147,42 @@ pub(crate) fn placed_outside(dom: &Document, node: NodeId) -> Option<Vec<NodeId>
     let mut pending = vec![(node, false)];
     while let Some((id, is_contained)) = pending.pop() {
         count_visits(1);
-        let Some(wrapper) = dom.stylo_data(id) else {
+        let Some(style) = dom.style_id(id) else {
             continue;
         };
-        let data = wrapper.borrow();
-        let Some(primary) = data.styles.get_primary() else {
-            continue;
+        let (position, holds) = {
+            let styles = dom.styles();
+            let pool = &styles.pool;
+            (
+                pool.get(style).position,
+                wave_paint::sand_style::host_geometry::holds_placed_boxes(pool, style),
+            )
         };
-        let position = *primary.get_box().get_position();
-        let escapes = |position: Position, is_contained: bool| {
-            position == Position::Fixed || (position == Position::Absolute && !is_contained)
+        let escapes = |position: PositionKind, is_contained: bool| {
+            position == PositionKind::Fixed || (position == PositionKind::Absolute && !is_contained)
         };
         if id != node && escapes(position, is_contained) {
             outside.push(id);
         }
-        if holds_placed_boxes(primary) {
+        if holds {
             continue;
         }
-        let contains = is_contained || position != Position::Static;
-        let pseudos = BOX_PSEUDOS.iter();
-        let mut pseudos = pseudos.filter_map(|pseudo| data.styles.pseudos.get(pseudo));
-        if pseudos.any(|pseudo| escapes(*pseudo.get_box().get_position(), contains)) {
+        let contains = is_contained || position != PositionKind::Static;
+        let pseudo_escapes = {
+            let styles = dom.styles();
+            let pool = &styles.pool;
+            let index = id.index() as usize;
+            let pseudos = [
+                SandPseudo::Before,
+                SandPseudo::After,
+                SandPseudo::FirstLetter,
+            ];
+            pseudos
+                .into_iter()
+                .filter_map(|pseudo| styles.pseudo_style_for(index, pseudo))
+                .any(|pseudo| escapes(pool.get(pseudo).position, contains))
+        };
+        if pseudo_escapes {
             return None;
         }
         for_each_flat_child(dom, id, |child| pending.push((child, contains)));
@@ -221,7 +210,7 @@ struct InkWalk<'a> {
     view: LayoutView<'a>,
     scroll: ScrollState,
     screen: Rect,
-    replaced: FxHashMap<NodeId, &'a ElementStyles>,
+    replaced: FxHashMap<(NodeId, Option<SandPseudo>), StyleId>,
     listed: FxHashSet<NodeId>,
     /// Nodes known to be in no listed element. Only filled once `listed` is complete.
     unlisted: FxHashSet<NodeId>,
@@ -235,11 +224,7 @@ struct InkWalk<'a> {
 /// Finds the union of what is drawn on the screen. All that return an option return `None` where
 /// the extent is not certain, or once a full frame is better.
 impl<'a> InkWalk<'a> {
-    fn new(
-        doc: &'a WaveDoc,
-        view: LayoutView<'a>,
-        replaced: &'a [(NodeId, ElementStyles)],
-    ) -> Self {
+    fn new(doc: &'a WaveDoc, view: LayoutView<'a>, replaced: &[Restyled]) -> Self {
         let scroll = clamped_root_scroll(doc, view);
         let root = view.root_piece();
         let origin = root.map_or(PhysicalPoint::default(), |root| {
@@ -251,8 +236,11 @@ impl<'a> InkWalk<'a> {
             (f64::from(viewport.width), f64::from(viewport.height)),
         );
         let mut oldest = FxHashMap::default();
-        for (node, styles) in replaced {
-            oldest.entry(*node).or_insert(styles);
+        for restyle in replaced {
+            let Some(node) = NodeId::from_index(restyle.node.as_usize() as u32) else {
+                continue;
+            };
+            oldest.entry((node, restyle.pseudo)).or_insert(restyle.old);
         }
         Self {
             doc,
@@ -305,8 +293,11 @@ impl<'a> InkWalk<'a> {
     fn shown_by(&self, node: NodeId) -> Option<Option<NodeId>> {
         let dom = &self.doc.dom;
         for id in successors(Some(node), |&id| flat_tree_parent(dom, id)) {
-            let display = dom.with_computed_style(id, |styles| styles.get_box().display);
-            if display.is_none_or(|display| display.is_none()) {
+            let display = dom.style_id(id).map(|style| {
+                let styles = dom.styles();
+                styles.pool.get(style).display
+            });
+            if display.is_none_or(|display| display == sand::computed::DisplayMode::None) {
                 return Some(None);
             }
             let element = dom.element(id)?;
@@ -659,15 +650,14 @@ impl<'a> InkWalk<'a> {
         if let Some(&ink) = self.inks.get(&node) {
             return ink;
         }
-        let own = self.with_styles(node, |styles| {
-            let primary = styles.get_primary()?;
-            let pseudos = BOX_PSEUDOS.iter();
-            let pseudos = pseudos.filter_map(|pseudo| styles.pseudos.get(pseudo));
+        let own = self.with_styles(node, |pool, primary, pseudos| {
+            let primary = primary?;
             let reaches = once(primary)
-                .chain(pseudos)
-                .map(|style| outset_reach(style));
+                .chain(pseudos[..3].iter().flatten().copied())
+                .map(|style| wave_paint::sand_style::host_geometry::outset_reach(pool, style));
             let reach = reaches.reduce(farther).flatten();
-            let is_visible = primary.get_inherited_box().visibility == Visibility::Visible;
+            let is_visible =
+                wave_paint::sand_style::host_geometry::visibility_is_visible(pool, primary);
             Some(NodeInk { is_visible, reach })
         });
         let mut ink = own.flatten().unwrap_or(NodeInk {
@@ -692,19 +682,48 @@ impl<'a> InkWalk<'a> {
             path.push(id);
         }
         for id in path.into_iter().rev() {
-            let own = self.with_styles(id, reach_into_content);
+            let own = self.with_styles(id, |pool, primary, pseudos| {
+                crate::sand_style::host_paint::reach_into_content(
+                    pool,
+                    primary,
+                    pseudos[3].is_some(),
+                )
+            });
             reach = farther(reach, own.unwrap_or(Some(0.0)));
             self.content_reaches.insert(id, reach);
         }
         reach
     }
 
-    fn with_styles<R>(&self, node: NodeId, read: impl FnOnce(&ElementStyles) -> R) -> Option<R> {
-        if let Some(styles) = self.replaced.get(&node) {
-            return Some(read(styles));
+    fn with_styles<R>(
+        &self,
+        node: NodeId,
+        read: impl FnOnce(&StylePool, Option<StyleId>, [Option<StyleId>; 4]) -> R,
+    ) -> Option<R> {
+        if self.doc.dom.element(node).is_none() {
+            return None;
         }
-        let data = self.doc.dom.stylo_data(node)?.borrow();
-        Some(read(&data.styles))
+        let styles = self.doc.dom.styles();
+        let primary = self.style_at(node, None, &styles);
+        let pseudos = STYLE_PSEUDOS.map(|pseudo| self.style_at(node, Some(pseudo), &styles));
+        Some(read(&styles.pool, primary, pseudos))
+    }
+
+    /// The old style of a restyled element or pseudo, or its current one.
+    fn style_at(
+        &self,
+        node: NodeId,
+        pseudo: Option<SandPseudo>,
+        styles: &DocumentStyles,
+    ) -> Option<StyleId> {
+        let id = match self.replaced.get(&(node, pseudo)).copied() {
+            Some(old) => old,
+            None => match pseudo {
+                None => styles.style_for(node.index() as usize),
+                Some(pseudo) => styles.pseudo_style_for(node.index() as usize, pseudo)?,
+            },
+        };
+        (id != StyleId::INITIAL).then_some(id)
     }
 
     /// Whether a filter elsewhere reads from the area, and so changes what is outside of it. A
@@ -718,29 +737,6 @@ impl<'a> InkWalk<'a> {
             let ink = is_shown.then(|| ink_bounds(self.doc, node)).flatten();
             ink.is_some_and(|ink| do_touch(ink.inflate(reach, reach), found))
         })
-    }
-}
-
-/// How far an element makes the ink of all in it reach: with thick lines through text, or
-/// without a limit if it has a filter or another style for its first line.
-pub(crate) fn reach_into_content(styles: &ElementStyles) -> Option<f64> {
-    use ::style::values::generics::text::GenericTextDecorationLength::LengthPercentage;
-    // The line starts at the offset that `LINES_BELOW` has.
-    // A wavy one goes half its thickness to both sides of a straight one.
-    const WAVY: f64 = 1.5;
-    let Some(primary) = styles.get_primary() else {
-        return Some(0.0);
-    };
-    let has_first_line = styles.pseudos.get(&PseudoElement::FirstLine).is_some();
-    if has_first_line || spread(&primary.get_effects().filter.0) > 0.0 {
-        return None;
-    }
-    let text = primary.get_text();
-    match &text.text_decoration_thickness {
-        LengthPercentage(thickness) if !text.text_decoration_line.is_empty() => {
-            Some(f64::from(thickness.to_length()?.px()) * WAVY)
-        }
-        _ => Some(0.0),
     }
 }
 

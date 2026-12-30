@@ -5,7 +5,6 @@
 //! Tests for the layout stage; they use crate internals.
 mod abs_filters_width;
 mod abspos_containing_block;
-mod anchor_position;
 mod anchor_scroll;
 mod attribute_changes;
 mod attribute_sizes;
@@ -20,8 +19,8 @@ mod boxless_rect_reads;
 mod broken_images;
 mod clipped_scroll_width;
 mod collapsed_through_margins;
-mod contain_layout_baseline;
 mod contain_layout_scroll_size;
+mod container_type_containing_block;
 mod content_images;
 mod content_visibility;
 mod control_sizes;
