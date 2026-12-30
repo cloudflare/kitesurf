@@ -3,11 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 // Serves runtime gate requests from the document's recorded policy and fetches approved bodies.
 import {
-  checkScriptBeforeFetch, checkScriptRedirect, checkScriptResponse, checkStyleBeforeFetch,
-  checkStyleIntegrity, checkStyleResponse, checkWorkerRedirect, cspAllowsInlineHandler, cspAllowsWorker,
+  checkScriptBeforeFetch, checkScriptRedirect, checkScriptResponse, checkWorkerRedirect, cspAllowsInlineHandler, cspAllowsWorker,
   inlineBodyHashes, inlineHashAlgorithms, parseCspPolicies, responseIsOpaque,
-  type ScriptGateContext, type ScriptGateDecision, type StyleGateDecision,
+  type ScriptGateContext, type ScriptGateDecision,
 } from "@kitesurf/script-gate";
+import { styleAfterFetch, styleBeforeFetch, styleRedirectCheck } from "./style-gate-fetch.ts";
 import { KITESURF_CORS_VERDICT_HEADER, KITESURF_NOSNIFF_HEADER } from "@kitesurf/script-gate/gateway-headers";
 import type { DocumentGate, GateReply, GateRequest } from "@kitesurf/jsrpc-types/page-script";
 import { MAX_DOCUMENT_BYTES, readCapped } from "../read-capped.ts";
@@ -148,36 +148,37 @@ export function createGateService(options: GateServiceOptions): GateService {
     if (url === null) return refused(request.requestId, "url", `Invalid stylesheet URL '${request.url}'.`);
     const nonce = request.kind === "style-link" ? (request.nonce ?? null) : null;
     const integrity = request.kind === "style-link" ? (request.integrity ?? null) : null;
-    const before = await checkStyleBeforeFetch(ctx, { url, nonce });
-    if (!before.allowed) return refused(request.requestId, before.reason ?? "csp", before.message ?? "Stylesheet blocked.");
     const corsMode = request.kind === "style-link" ? request.corsMode : "no-cors";
+    const recorded = gate.resources.get(`${url}\u0000${corsMode}`);
+    if (recorded) {
+      if (!recorded.allowed) {
+        return refused(request.requestId, recorded.reason ?? "csp", recorded.message ?? "Stylesheet blocked.", recorded.reportOnly);
+      }
+      return { requestId: request.requestId, allowed: true,
+        ...(recorded.body === undefined ? {} : { body: recorded.body }),
+        ...(recorded.readable === undefined ? {} : { readable: recorded.readable }),
+        ...(recorded.reportOnly === undefined ? {} : { reportOnly: recorded.reportOnly }) };
+    }
+    const gateReq = { url, nonce, integrity, corsMode };
+    const before = await styleBeforeFetch(ctx, gateReq);
+    if (!before.allowed) return refused(request.requestId, before.reason ?? "csp", before.message ?? "Stylesheet blocked.");
     const redirectRefusal: { decision: StyleGateDecision | null } = { decision: null };
     const fetched = await fetchResource(before.upgradeTo ?? url, {
       "x-kitesurf-resource-type": "Stylesheet", "x-kitesurf-stylesheet-cors": corsMode,
-    }, async (hopUrl) => {
-      const hop = await checkStyleBeforeFetch(ctx, { url: hopUrl, nonce, redirected: true });
-      if (hop.allowed) return hop.upgradeTo ?? hopUrl;
-      redirectRefusal.decision = hop; return null;
-    });
+    }, styleRedirectCheck(ctx, gateReq, (decision) => { redirectRefusal.decision = decision; }));
     if (!fetched.ok) {
       const refusal = redirectRefusal.decision;
       return refused(request.requestId, refusal?.reason ?? "fetch", refusal?.message ?? fetched.message);
     }
-    const corsVerdict = fetched.headers.get(KITESURF_CORS_VERDICT_HEADER);
-    const response = checkStyleResponse({ url: fetched.finalUrl }, {
+    const after = await styleAfterFetch(pageOrigin, options.quirksMode === true, gateReq, {
+      finalUrl: fetched.finalUrl, bytes: fetched.bytes,
       contentType: fetched.headers.get("content-type"),
       contentTypeOptions: fetched.headers.get(KITESURF_NOSNIFF_HEADER),
-      sameOrigin: sameOrigin(fetched.finalUrl), quirksMode: options.quirksMode === true,
-      corsVerdict });
-    if (!response.allowed) return refused(request.requestId, response.reason ?? "csp", response.message ?? "Stylesheet blocked.");
-    const integrityVerdict = await checkStyleIntegrity({ url: fetched.finalUrl, integrity }, {
-      bytes: fetched.bytes, opaque: responseIsOpaque(corsVerdict) });
-    if (!integrityVerdict.allowed) {
-      return refused(request.requestId, integrityVerdict.reason ?? "sri-mismatch",
-        integrityVerdict.message ?? "Stylesheet blocked.");
-    }
+      corsVerdict: fetched.headers.get(KITESURF_CORS_VERDICT_HEADER),
+    });
+    if (!after.allowed) return refused(request.requestId, after.reason ?? "csp", after.message ?? "Stylesheet blocked.");
     return { requestId: request.requestId, allowed: true, body: decoder.decode(fetched.bytes),
-      ...(response.readable === undefined ? {} : { readable: response.readable }),
+      ...(after.readable === undefined ? {} : { readable: after.readable }),
       ...(before.reportOnly === undefined ? {} : { reportOnly: before.reportOnly }) };
   }
   async function workerReply(request: Extract<GateRequest, { kind: "worker" }>): Promise<GateReply> {

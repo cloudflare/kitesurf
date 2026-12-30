@@ -6,12 +6,18 @@
 // in parallel with script prefetching and module walking, handing completed responses
 // once to PageScript's session outbound.
 
-import type { SessionOutboundRequest } from "@kitesurf/jsrpc-types/page-script";
+import type {
+  ParserStyleDecision,
+  ResourceDecision,
+  SessionOutboundRequest,
+} from "@kitesurf/jsrpc-types/page-script";
 import {
   buildScriptGateContext,
   checkScriptBeforeFetch,
   cspAllowsScript,
 } from "@kitesurf/script-gate";
+import { KITESURF_CORS_VERDICT_HEADER, KITESURF_NOSNIFF_HEADER } from "@kitesurf/script-gate/gateway-headers";
+import { styleAfterFetch, styleBeforeFetch, styleRedirectCheck } from "./style-gate-fetch.ts";
 import { anyInterceptionMatches } from "../cdp/fetch-interception.ts";
 import {
   declaredOverCap,
@@ -33,17 +39,20 @@ const MAX_PREFETCH_TOTAL_BYTES = 4 * 1024 * 1024;
 const MAX_PREFETCH_CONCURRENCY = 8;
 const PREFETCH_TIMEOUT_MS = 10_000;
 const MAX_SCAN_HTML_CHARS = 4 * 1024 * 1024;
-
+const styleDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false });
 export interface ScannedStylesheetLink {
   url: string;
   corsMode: "cors" | "no-cors";
+  nonce?: string | null;
+  integrity?: string | null;
 }
 
 export interface PrefetchedStylesheets {
   take(req: SessionOutboundRequest): Promise<Response | null> | null;
   cancel(): void;
+  /** The gate's decisions for parser stylesheets, keyed by URL and cors mode. */
+  styleDecisions(): ReadonlyMap<string, ResourceDecision>;
 }
-
 export type EarlyResourceKind = "Stylesheet" | "Font" | "Module";
 
 export interface EarlyStylesheetPrefetch extends PrefetchedStylesheets {
@@ -51,6 +60,7 @@ export interface EarlyStylesheetPrefetch extends PrefetchedStylesheets {
   addResource(kind: EarlyResourceKind, url: string, corsMode: "cors" | "no-cors"): void;
   addScript(script: ScannedEarlyScript): void;
   addMetaCsp(policy: string): void;
+  parserStyles(): readonly ParserStyleDecision[];
   takeScript(
     descriptor: ParentScriptDescriptor,
     baseUrl: string,
@@ -65,6 +75,7 @@ export interface EarlyStylesheetPrefetch extends PrefetchedStylesheets {
       fonts?: readonly ScannedStylesheetLink[];
       scripts?: readonly ScannedEarlyScript[];
       metaCsp?: readonly string[];
+      parserStyles?: readonly ParserStyleDecision[];
     },
   ): boolean;
 }
@@ -262,7 +273,7 @@ function skipTemplateBlock(html: string, from: number, limit: number): number {
   return pos;
 }
 
-const TAG_OPEN_RE = /<(link|meta|base|script)(?=[\t\n\f\r />])/gi;
+const TAG_OPEN_RE = /<([a-zA-Z][^\t\n\f\r />]*)(?=[\t\n\f\r />])/gi;
 
 type LinkScanPending =
   | { kind: "comment" }
@@ -421,18 +432,7 @@ export class LinkTagScanner {
 
       if (cursor !== pos) continue;
       const rawName = (match[1] ?? "").toLowerCase();
-      const gt = findTagEnd(html, pos + 5, limit);
-      if (gt < 0) {
-        if (!done) {
-          this.cursor = pos;
-          this.searchFrom = pos;
-          this.enterRetry("tag", html.length - pos);
-          return;
-        }
-        break;
-      }
-      cursor = gt + 1;
-      const attrs = parseTagAttributes(html.slice(pos, gt + 1));
+      const gt = findTagEnd(html, pos + 1, limit);
       if (rawName === "script") {
         if (this.visit(attrs, rawName) === false) {
           this.stopped = true;
@@ -441,6 +441,30 @@ export class LinkTagScanner {
         const closeRe = /<\/script/gi;
         const end = rawBlockCloseEnd(html, gt + 1, limit, closeRe);
         if (end >= 0) {
+          cursor = end;
+          re.lastIndex = cursor;
+          searchFrom = cursor;
+          continue;
+        }
+        if (done) {
+          this.stopped = true;
+          return;
+        }
+        this.cursor = gt + 1;
+        this.searchFrom = gt + 1;
+        this.pending = end === CLOSE_TAG_CUT ? { kind: "close" } : { kind: "raw", closeRe };
+        return;
+      } else if (rawName === "style") {
+        const closeRe = /<\/style/gi;
+        const end = rawBlockCloseEnd(html, gt + 1, limit, closeRe);
+        if (end >= 0) {
+          closeRe.lastIndex = gt + 1;
+          const match = closeRe.exec(html);
+          const bodyEnd = match && match.index < end ? match.index : end;
+          if (this.visit(attrs, rawName, html.slice(gt + 1, bodyEnd)) === false) {
+            this.stopped = true;
+            return;
+          }
           cursor = end;
           re.lastIndex = cursor;
           searchFrom = cursor;
@@ -699,7 +723,14 @@ export class LinkPrefetchCollector {
         const key = `${resolved}\0${corsMode}`;
         if (!this.seenStylesheets.has(key)) {
           this.seenStylesheets.add(key);
-          const link = { url: resolved, corsMode };
+          const nonce = attrs.get("nonce") ?? null;
+          const integrity = attrs.get("integrity") ?? null;
+          const link: ScannedStylesheetLink = {
+            url: resolved,
+            corsMode,
+            ...(nonce ? { nonce } : {}),
+            ...(integrity ? { integrity } : {}),
+          };
           this.stylesheets.push(link);
           this.onStylesheet?.(link);
         }
@@ -805,6 +836,7 @@ export interface StylesheetPrefetchOptions {
   cookieKey: string;
   referrerPolicy?: string;
   cspHeaders: readonly string[];
+  quirksMode?: boolean;
   sandboxOutbound: SandboxOutboundOverride;
   /** Holds this navigation's early Network events until the document is announced. */
   networkHoldKey?: string;
@@ -824,7 +856,6 @@ type PrefetcherInternal = EarlyStylesheetPrefetch & { hasEntries(): boolean };
 export function startStylesheetPrefetch(
   opts: StartStylesheetPrefetchOptions,
 ): PrefetchedStylesheets | null {
-  if (cspMayRestrictStyles(opts.cspHeaders)) return null;
   const links = opts.scannedLinks;
   if (links.length === 0) return null;
 
@@ -860,8 +891,9 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     extraHeaders: opts.extraHeaders,
     connectionId: opts.connectionId,
     cookieKey: opts.cookieKey,
+    // The gate checks the stylesheet MIME itself, after CORS filtering.
+    gated: true,
   };
-  let deferEvents = opts.networkHoldKey !== undefined;
   let outboundDeferred: ReturnType<SandboxOutboundOverride["parent"]> | null = null;
   let outboundNormal: ReturnType<SandboxOutboundOverride["parent"]> | null = null;
   const getOutbound = () => {
@@ -895,6 +927,21 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     allCsp().some((policy) => /\b(?:font-src|default-src)\b/i.test(policy));
   const scriptGate = () =>
     buildScriptGateContext(opts.pageUrl, { cspHeaders: opts.cspHeaders, metaCsp });
+  const decisions = new Map<string, ResourceDecision>();
+  const parserStyleDecisions: ParserStyleDecision[] = [];
+  const decisionKey = (url: string, corsMode: string): string => `${url}\u0000${corsMode}`;
+  const styleRequest = (
+    url: string,
+    corsMode: "cors" | "no-cors",
+    link?: { nonce?: string | null; integrity?: string | null },
+  ) => ({ url, nonce: link?.nonce ?? null, integrity: link?.integrity ?? null, corsMode });
+  const refusal = (key: string, decision: { reason?: string; message?: string; reportOnly?: string }): CachedStylesheet => {
+    const reason = decision.reason ?? "csp";
+    const message = decision.message ?? "Stylesheet blocked by policy.";
+    decisions.set(key, { allowed: false, reason, message,
+      ...(decision.reportOnly === undefined ? {} : { reportOnly: decision.reportOnly }) });
+    return { status: 403, headers: [], bytes: new Uint8Array(0), stream: null };
+  };
   const scriptCspAllows = (url: string, nonce: string | null): boolean => {
     const gate = scriptGate();
     const target =
@@ -904,7 +951,6 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     const request = { url: target, documentUrl: opts.pageUrl, nonce, runtimeInserted: false };
     return cspAllowsScript(gate.policies, request).allowed;
   };
-
   // Own every handed-off stream: enforce a read deadline, keep its buffered head
   // charged against batchBytes until finished/cancelled, and cancel on teardown
   // even after take() has handed the Response to PageScript.
@@ -1067,7 +1113,7 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     kind: EarlyResourceKind,
     url: string,
     corsMode: "cors" | "no-cors",
-    script: { nonce?: string | null } = {},
+    script: { nonce?: string | null; integrity?: string | null } = {},
   ): void => {
     if (cancelled) return;
     const limit = kind === "Module" ? MAX_PRELOAD_SCRIPTS : MAX_PREFETCH_STYLESHEETS;
@@ -1110,7 +1156,6 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
       let chargedBatch = 0;
       let kept = false;
       try {
-        if (kind === "Stylesheet" && styleBlocked()) return null;
         if (kind === "Font" && fontBlocked()) return null;
         if (kind === "Module") {
           const decision = await checkScriptBeforeFetch(scriptGate(), {
@@ -1149,21 +1194,67 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
             stream: null,
           };
         }
-        const resp = await getOutbound().fetch(
-          new Request(url, {
-            method: "GET",
-            headers,
-            redirect: "manual",
+        const styleCtx = kind === "Stylesheet" ? scriptGate() : null;
+        const styleReq = styleRequest(url, corsMode, script);
+        const styleKey = decisionKey(url, corsMode);
+        let fetchUrl = url;
+        if (styleCtx) {
+          const before = await styleBeforeFetch(styleCtx, styleReq);
+          if (!before.allowed) return refusal(styleKey, before);
+          if (before.upgradeTo !== undefined) fetchUrl = before.upgradeTo;
+        }
+        let resp: Response;
+        let finalUrl = fetchUrl;
+        if (styleCtx) {
+          const redirectRefusal: { decision: { reason?: string; message?: string; reportOnly?: string } | null } = { decision: null };
+          const walk = await walkRedirects({
+            url: fetchUrl,
             signal: entryAbort.signal,
-          }),
-        );
+            headers,
+            taintOriginFrom: opts.pageOrigin || undefined,
+            fetchHop: (hopReq) => getOutbound().fetch(hopReq),
+            checkRedirect: styleRedirectCheck(styleCtx, styleReq, (d) => { redirectRefusal.decision = d; }),
+          });
+          if (!walk.ok) {
+            return redirectRefusal.decision ? refusal(styleKey, redirectRefusal.decision) : null;
+          }
+          resp = walk.response;
+          finalUrl = walk.finalUrl;
+        } else {
+          resp = await getOutbound().fetch(
+            new Request(fetchUrl, {
+              method: "GET",
+              headers,
+              redirect: "manual",
+              signal: entryAbort.signal,
+            }),
+          );
+        }
         if (cancelled || entryAbort.signal.aborted) {
           await resp.body?.cancel().catch(() => {});
           return null;
         }
         const respHeaders = extractStylesheetHeaders(resp);
+        const facts = (bytes: Uint8Array | null) => ({
+          finalUrl, bytes, contentType: resp.headers.get("content-type"),
+          contentTypeOptions: resp.headers.get(KITESURF_NOSNIFF_HEADER),
+          corsVerdict: resp.headers.get(KITESURF_CORS_VERDICT_HEADER),
+        });
+        const streamGate = async (body: ReadableStream<Uint8Array> | null): Promise<CachedStylesheet | null> => {
+          if (!styleCtx) return null;
+          if (styleReq.integrity !== null) {
+            await body?.cancel().catch(() => {});
+            return refusal(styleKey, { reason: "sri-mismatch", message: "Stylesheet is too large to verify its integrity." });
+          }
+          const after = await styleAfterFetch(opts.pageOrigin, opts.quirksMode === true, styleReq, facts(null));
+          if (!after.allowed) { await body?.cancel().catch(() => {}); return refusal(styleKey, after); }
+          decisions.set(styleKey, { allowed: true, url: finalUrl, readable: after.readable === true });
+          return null;
+        };
         const readCap = Math.min(MAX_STYLESHEET_BYTES, MAX_PREFETCH_TOTAL_BYTES);
         if (declaredOverCap(resp.headers, readCap) || batchBytes >= MAX_PREFETCH_TOTAL_BYTES) {
+          const blocked = await streamGate(resp.body);
+          if (blocked) return blocked;
           if (!resp.body) {
             return {
               status: resp.status,
@@ -1192,6 +1283,13 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
         );
         if (got.bytes !== null) {
           if (cancelled || entryAbort.signal.aborted) return null;
+          if (styleCtx) {
+            const after = await styleAfterFetch(opts.pageOrigin, opts.quirksMode === true, styleReq, facts(got.bytes));
+            if (!after.allowed) return refusal(styleKey, after);
+            decisions.set(styleKey, { allowed: true, url: finalUrl, body: styleDecoder.decode(got.bytes),
+              readable: after.readable === true,
+              ...(after.reportOnly === undefined ? {} : { reportOnly: after.reportOnly }) });
+          }
           kept = true;
           return { status: resp.status, headers: respHeaders, bytes: got.bytes, stream: null };
         }
@@ -1205,6 +1303,8 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
           await got.rest.cancel().catch(() => {});
           return null;
         }
+        const blockedStream = await streamGate(got.rest);
+        if (blockedStream) return blockedStream;
         kept = true;
         return {
           status: resp.status,
@@ -1316,8 +1416,56 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     });
   };
 
+  const lazyStyleFetch = (url: string, corsMode: "cors" | "no-cors"): Promise<Response | null> | null => {
+    const ctx = scriptGate();
+    let crossOrigin = true;
+    try { crossOrigin = opts.pageOrigin === "" || new URL(url).origin !== opts.pageOrigin; } catch {}
+    if (!styleBlocked() && !crossOrigin) return null;
+    return (async (): Promise<Response | null> => {
+      const req = styleRequest(url, corsMode);
+      const key = decisionKey(url, corsMode);
+      const deny = (decision: { reason?: string; message?: string; reportOnly?: string }): Response => {
+        refusal(key, decision);
+        return rpcSafeResponse(new Response(null, { status: 403 }));
+      };
+      const before = await styleBeforeFetch(ctx, req);
+      if (!before.allowed) return deny(before);
+      const headers: Record<string, string> = {
+        "x-kitesurf-resource-type": "Stylesheet", "x-kitesurf-initiator": "parser",
+        "x-kitesurf-allow-cross-origin": "1", "x-kitesurf-credentials": "same-origin",
+        "x-kitesurf-stylesheet-cors": corsMode,
+        ...(opts.connectionId ? { "x-kitesurf-connection-id": opts.connectionId } : {}),
+        ...(opts.mainFrameId ? { "x-kitesurf-frame-id": opts.mainFrameId } : {}),
+        ...(opts.cookieKey ? { "x-kitesurf-cookie-key": opts.cookieKey } : {}),
+      };
+      const redirectRefusal: { decision: { reason?: string; message?: string } | null } = { decision: null };
+      const walk = await walkRedirects({ url: before.upgradeTo ?? url, headers,
+        taintOriginFrom: opts.pageOrigin || undefined, fetchHop: (hopReq) => getOutbound().fetch(hopReq),
+        checkRedirect: styleRedirectCheck(ctx, req, (d) => { redirectRefusal.decision = d; }) });
+      if (!walk.ok) return redirectRefusal.decision ? deny(redirectRefusal.decision) : null;
+      const resp = walk.response;
+      const got = await readCapped(resp.body ? abortableBody(resp.body, controller.signal) : null, MAX_DOCUMENT_BYTES);
+      if (got.bytes === null) { await got.rest.cancel().catch(() => {}); return null; }
+      const after = await styleAfterFetch(opts.pageOrigin, opts.quirksMode === true, req, {
+        finalUrl: walk.finalUrl, bytes: got.bytes, contentType: resp.headers.get("content-type"),
+        contentTypeOptions: resp.headers.get(KITESURF_NOSNIFF_HEADER),
+        corsVerdict: resp.headers.get(KITESURF_CORS_VERDICT_HEADER),
+      });
+      if (!after.allowed) return deny(after);
+      decisions.set(key, { allowed: true, url: walk.finalUrl, body: styleDecoder.decode(got.bytes), readable: after.readable === true });
+      return rpcSafeResponse(new Response(got.bytes.byteLength > 0 ? got.bytes : null, {
+        status: resp.status, headers: extractStylesheetHeaders(resp),
+      }));
+    })().catch(() => null);
+  };
+
   const addLinks = (links: readonly ScannedStylesheetLink[]): void => {
-    for (const link of links) addFetch("Stylesheet", link.url, link.corsMode);
+    for (const link of links) {
+      addFetch("Stylesheet", link.url, link.corsMode, {
+        nonce: link.nonce ?? null,
+        integrity: link.integrity ?? null,
+      });
+    }
   };
 
   return {
@@ -1332,23 +1480,26 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
     addMetaCsp(policy) {
       if (policy) metaCsp.push(policy);
     },
+    parserStyles(): readonly ParserStyleDecision[] {
+      return parserStyleDecisions;
+    },
+    styleDecisions(): ReadonlyMap<string, ResourceDecision> {
+      return decisions;
+    },
     takeScript,
     takeModule,
     finalize(links, cspHeaders, extra = {}) {
       deferEvents = false;
       for (const policy of extra.metaCsp ?? []) if (policy) metaCsp.push(policy);
+      for (const decision of extra.parserStyles ?? []) parserStyleDecisions.push(decision);
       const combinedCsp = [...opts.cspHeaders, ...cspHeaders, ...metaCsp];
-      const styleBlocked = cspMayRestrictStyles(combinedCsp);
       const fontBlocked = combinedCsp.some((policy) =>
         /\b(?:font-src|default-src)\b/i.test(policy),
       );
       const keep = new Set<string>();
-      if (!styleBlocked) {
-        for (const link of links) {
-          if (connectionId && anyInterceptionMatches(connectionId, link.url, "Stylesheet"))
-            continue;
-          keep.add(keyOf("Stylesheet", link.url, link.corsMode));
-        }
+      for (const link of links) {
+        if (connectionId && anyInterceptionMatches(connectionId, link.url, "Stylesheet")) continue;
+        keep.add(keyOf("Stylesheet", link.url, link.corsMode));
       }
       for (const link of extra.modules ?? []) {
         if (!scriptCspAllows(link.url, link.nonce ?? null)) continue;
@@ -1364,11 +1515,12 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
       for (const key of [...entries.keys()]) {
         if (!keep.has(key)) cancelEntry(key);
       }
-      if (!styleBlocked) {
-        for (const link of links) {
-          if (keep.has(keyOf("Stylesheet", link.url, link.corsMode))) {
-            addFetch("Stylesheet", link.url, link.corsMode);
-          }
+      for (const link of links) {
+        if (keep.has(keyOf("Stylesheet", link.url, link.corsMode))) {
+          addFetch("Stylesheet", link.url, link.corsMode, {
+            nonce: link.nonce ?? null,
+            integrity: link.integrity ?? null,
+          });
         }
       }
       for (const link of extra.modules ?? []) {
@@ -1405,10 +1557,11 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
       if (requestHeader(req.headers, "x-kitesurf-initiator") !== "parser") return null;
       const resourceType = requestHeader(req.headers, "x-kitesurf-resource-type");
       let key: string;
+      let corsMode: "cors" | "no-cors" = "no-cors";
       if (resourceType === "Stylesheet") {
         if (requestHeader(req.headers, "x-kitesurf-credentials") !== "same-origin") return null;
         const rawCors = requestHeader(req.headers, "x-kitesurf-stylesheet-cors");
-        const corsMode = rawCors === "cors" ? "cors" : "no-cors";
+        corsMode = rawCors === "cors" ? "cors" : "no-cors";
         key = keyOf("Stylesheet", req.url, corsMode);
       } else if (resourceType === "Font") {
         key = keyOf("Font", req.url, "no-cors");
@@ -1416,7 +1569,9 @@ function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): Prefetcher
         return null;
       }
       const pending = entries.get(key);
-      if (!pending) return null;
+      if (!pending) {
+        return resourceType === "Stylesheet" ? lazyStyleFetch(req.url, corsMode) : null;
+      }
       entries.delete(key);
       return pending.then((cached) => {
         if (!cached) return null;

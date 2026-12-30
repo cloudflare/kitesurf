@@ -152,7 +152,7 @@ export type GateModuleType = "javascript" | "json" | "text";
 export interface ParserScriptDecision extends GateDecisionRecord {
   body?: string; url?: string; kind?: "classic" | "module"; moduleType?: GateModuleType;
 }
-export interface ParserStyleDecision extends GateDecisionRecord { body?: string; url?: string; readable?: boolean; }
+export interface ParserStyleDecision extends GateDecisionRecord { body?: string; url?: string; readable?: boolean; attribute?: boolean; }
 export interface ImportMapDecision { scriptDomIndex: number; baseUrl: string; source: string; }
 export interface ResourceDecision extends ParserStyleDecision { moduleType?: GateModuleType; }
 /** The engine's record for one document: a snapshot no page mutation can change. */
