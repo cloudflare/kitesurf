@@ -121,7 +121,7 @@ fn length_px(value: LengthPct) -> Option<f32> {
 
 /// The `break-before`, `break-after` and `break-inside` values of `style`.
 pub fn break_values(pool: &StylePool, style: StyleId) -> (BreakValue, BreakValue, BreakValue) {
-    let style = box_style(pool, style);
+    let style = box_style(pool, style, None);
     (
         style.break_before(),
         style.break_after(),

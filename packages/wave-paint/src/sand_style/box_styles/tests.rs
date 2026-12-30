@@ -34,7 +34,7 @@ fn pseudo_style_lookup_matches_stylo() {
             .probe_pseudo_style(node, stylo_pseudo)
             .map(|cv| extract_box_style(&cv));
         let actual =
-            pseudo_style(&styles, node, sand_pseudo).map(|style| box_style(&styles.pool, style));
+            pseudo_style(&styles, node, sand_pseudo).map(|style| box_style(&styles.pool, style, None));
         assert_eq!(actual, expected, "{id} {sand_pseudo:?}");
     }
 }

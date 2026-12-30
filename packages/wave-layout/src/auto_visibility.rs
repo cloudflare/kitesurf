@@ -10,7 +10,8 @@ use wave_dom::flat_tree::for_each_flat_child;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
-use crate::box_builder::{build_children, element_box_style};
+use crate::box_builder::build_children;
+use crate::sand_style::{box_inputs, markers};
 use crate::fragment::FragmentTree;
 use crate::in_place::is_plain_parent;
 use crate::query::ScrollState;
@@ -288,8 +289,8 @@ impl LayoutEngine {
         }
         if doc.has_unplaced_change()
             || !is_plain_parent(doc, node)
-            || doc.may_have_pseudo_rules(&style::selector_parser::PseudoElement::FirstLetter)
-            || doc.may_have_pseudo_rules(&style::selector_parser::PseudoElement::FirstLine)
+            || doc.has_pseudo_rules(sand::selectors::PseudoElement::FirstLetter)
+            || doc.has_pseudo_rules(sand::selectors::PseudoElement::FirstLine)
         {
             return false;
         }
@@ -300,10 +301,12 @@ impl LayoutEngine {
                 if doc.element(id).is_none() {
                     return;
                 }
-                let state = doc.with_computed_style(id, |cv| {
-                    let is_auto = *cv.get_content_visibility()
-                        == style::values::computed::ContentVisibility::Auto;
-                    (is_auto, cv.get_box().display.is_none())
+                let state = doc.style_id(id).map(|style| {
+                    let styles = doc.styles();
+                    (
+                        box_inputs::content_visibility_auto(&styles.pool, style),
+                        box_inputs::element_display(&styles.pool, style).0,
+                    )
                 });
                 let (is_auto, is_none) = state.unwrap_or((false, true));
                 if is_auto {
@@ -565,8 +568,9 @@ impl LayoutEngine {
             let Some(el) = doc.element(node) else {
                 continue;
             };
-            let Some(style) = doc.with_computed_style(node, |computed| {
-                let mut style = element_box_style(doc, node, el, computed);
+            let Some(style) = doc.style_id(node).map(|style_id| {
+                let styles = doc.styles();
+                let mut style = markers::element_box_style(doc, node, el, &styles.pool, style_id);
                 if self.auto_skipped.contains(&node) {
                     style.skip_auto_contents();
                     if let Some(size) = self.auto_sizes.get(&node).copied() {
@@ -623,8 +627,10 @@ impl LayoutEngine {
                 let Some(el) = doc.element(node) else {
                     return false;
                 };
-                let Some(new) = doc.with_computed_style(node, |computed| {
-                    let mut style = element_box_style(doc, node, el, computed);
+                let Some(new) = doc.style_id(node).map(|style_id| {
+                    let styles = doc.styles();
+                    let mut style =
+                        markers::element_box_style(doc, node, el, &styles.pool, style_id);
                     if self.auto_skipped.contains(&node) {
                         style.skip_auto_contents();
                         if let Some(size) = self.auto_sizes.get(&node).copied() {

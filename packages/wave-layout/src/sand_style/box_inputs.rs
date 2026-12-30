@@ -69,7 +69,7 @@ pub fn has_counters(pool: &StylePool, style: StyleId) -> bool {
         PropertyId::CounterSet,
     ]
     .into_iter()
-    .any(|prop| counter_items(pool, style, prop).is_some())
+    .any(|prop| counter_items(pool, style, prop).is_some_and(|items| !items.is_empty()))
 }
 
 pub fn counter_ops(pool: &StylePool, style: StyleId) -> Vec<CounterOp> {

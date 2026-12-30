@@ -268,7 +268,7 @@ pub(crate) fn outset_reach(pool: &StylePool, style: StyleId) -> Option<f64> {
 
 /// The font family list of `style`, for text shaping and synthetic oblique lookup.
 pub(crate) fn font_families(pool: &StylePool, style: StyleId) -> FontFamilies {
-    wave_layout::sand_style::box_style(pool, style).font_families
+    wave_layout::sand_style::box_style(pool, style, None).font_families
 }
 
 /// Whether any background layer of `style` uses fixed attachment.

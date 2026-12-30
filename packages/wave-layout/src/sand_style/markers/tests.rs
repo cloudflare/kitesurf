@@ -52,7 +52,7 @@ fn inline_and_box_style_match_stylo() {
         let el = doc.element(node).expect("element");
         let computed = doc.computed_style(node).expect("stylo");
         let style = styles.style_for(node.index() as usize);
-        let expected = crate::box_builder::computed_inline_check(&doc, el, &computed);
+        let expected = stylo_inline_check(&doc, el, &computed);
         let actual = computed_inline_check(&doc, el, &styles.pool, style);
         assert!(actual == expected, "{css} {body}");
         let expected = crate::box_builder::element_box_style(&doc, node, el, &computed);
@@ -125,7 +125,7 @@ fn marker_image_size_matches_stylo() {
         let (mut doc, styles, node) = both(css, "<ul><li id=x>item</li></ul>");
         assert!(doc.set_marker_image_size("https://a/a.png", size));
         let computed = doc.computed_style(node).expect("stylo");
-        let expected = crate::box_builder::markers::marker_image_size(&doc, &computed);
+        let expected = stylo_marker_image_size(&doc, &computed);
         let style = styles.style_for(node.index() as usize);
         let actual = marker_image_size(&doc, &styles.pool, style);
         assert_eq!(actual, expected, "{css}");
@@ -142,7 +142,7 @@ fn counter_ops_match_stylo() {
     ] {
         let (doc, styles, node) = both(css, "<div id=x>t</div>");
         let computed = doc.computed_style(node).expect("stylo");
-        let expected = crate::box_builder::counter_ops_from_computed(&computed);
+        let expected = stylo_counter_ops(&computed);
         let style = styles.style_for(node.index() as usize);
         let actual = counter_ops_from_computed(&styles.pool, style);
         assert_eq!(actual, expected, "{css}");
@@ -269,7 +269,7 @@ fn pseudo_reads_match_stylo() {
     assert_eq!(actual.content_pieces(), expected.content_pieces());
     assert_eq!(
         pseudo_counter_ops(&styles, pool, node, PseudoElement::Before),
-        crate::box_builder::counter_ops_from_computed(&stylo)
+        stylo_counter_ops(&stylo)
     );
     assert_eq!(
         pseudo_quotes(&styles, pool, node, PseudoElement::Before),
@@ -296,4 +296,143 @@ fn inline_flags_match_stylo() {
         let relative = crate::style_extract::is_relative_inline(&cv);
         assert!(is_relative_inline(&styles.pool, style) == relative, "{css}");
     }
+}
+
+fn stylo_inline_check(
+    doc: &Document,
+    el: &wave_dom::element::ElementData,
+    computed: &style::properties::ComputedValues,
+) -> crate::box_builder::InlineCheck {
+    use crate::box_builder::InlineCheck;
+    use style::values::computed::Display as D;
+    let box_style = computed.get_box();
+    let display = *box_style.get_display();
+    if display == D::None {
+        return InlineCheck::Skip;
+    }
+    let in_flow = box_style.position == style::values::computed::PositionProperty::Static
+        && box_style.float == style::values::computed::Float::None
+        && *computed.get_content_visibility() != style::values::computed::ContentVisibility::Auto;
+    let ruby = matches!(
+        display,
+        D::RubyBase | D::RubyBaseContainer | D::RubyTextContainer
+    );
+    let inline = display == D::Inline
+        || (ruby
+            && !crate::box_builder::is_replaced_tag(doc, el)
+            && crate::box_builder::default_display_for_element(doc, el)
+                == crate::style_extract::DisplayMode::Inline);
+    let html_control = el.ns().is_html()
+        && matches!(
+            &**doc.tag_name(el),
+            "button" | "fieldset" | "meter" | "progress" | "legend"
+        );
+    if in_flow && inline && !html_control {
+        return InlineCheck::Inline;
+    }
+    InlineCheck::Other
+}
+
+fn stylo_element_box_style(
+    doc: &Document,
+    node: NodeId,
+    el: &wave_dom::element::ElementData,
+    computed: &style::properties::ComputedValues,
+) -> crate::style_extract::BoxStyle {
+    use crate::style_extract::{BorderCollapse, DisplayMode, FlexDirection, LengthPct};
+    use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
+    use style::values::computed::{Appearance, Display as D};
+    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+    let mut style = crate::style_extract::extract_box_style(computed);
+    if computed.get_box().appearance != Appearance::None
+        && crate::box_builder::is_checkable(doc, node, el)
+    {
+        crate::box_builder::apply_native_control_style(&mut style);
+    }
+    let display = *computed.get_box().get_display();
+    let internal = matches!(
+        display.outside(),
+        DisplayOutside::InternalTable | DisplayOutside::InternalRuby
+    ) || matches!(display, D::TableCaption);
+    if crate::box_builder::is_replaced_tag(doc, el) && internal {
+        style.display = DisplayMode::InlineBlock;
+    } else if matches!(
+        display,
+        D::RubyBase | D::RubyBaseContainer | D::RubyTextContainer
+    ) {
+        let default = crate::box_builder::default_display_for_element(doc, el);
+        let inside_ruby = computed
+            .flags
+            .contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK);
+        style.display = if default == DisplayMode::Block && inside_ruby {
+            DisplayMode::InlineBlock
+        } else {
+            default
+        };
+    }
+    if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
+        && style.border_collapse() == BorderCollapse::Collapse
+    {
+        style.set_padding([LengthPct::Px(0.0); 4]);
+    }
+    if display.inside() == DisplayInside::WebkitBox {
+        style.display = DisplayMode::Flex;
+        let direction = match computed.get_xul().slow_clone__moz_box_orient() {
+            BoxOrient::Vertical => FlexDirection::Column,
+            _ => FlexDirection::Row,
+        };
+        style.set_flex_direction(direction);
+    }
+    if style.display == DisplayMode::Inline && el.ns().is_html() {
+        style.display = crate::box_builder::inline_display_of(doc, el);
+    }
+    let flows = !matches!(
+        style.display,
+        DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
+    );
+    if flows && el.ns().is_html() && &**doc.tag_name(el) == "button" {
+        crate::box_builder::button_align_content(&mut style);
+    }
+    style
+}
+
+fn stylo_marker_image_size(
+    doc: &Document,
+    computed: &style::properties::ComputedValues,
+) -> Option<NaturalSize> {
+    match &computed.get_list().list_style_image {
+        style::values::computed::Image::Url(url) => doc.marker_image_size(url.url()?.as_str()),
+        style::values::computed::Image::Gradient(_) | style::values::computed::Image::Image(_) => {
+            Some(NaturalSize::default())
+        }
+        _ => None,
+    }
+}
+
+fn stylo_counter_ops(
+    computed: &style::properties::ComputedValues,
+) -> Vec<crate::counters::CounterOp> {
+    use crate::counters::CounterOp;
+    let counters = computed.get_counters();
+    let mut ops = Vec::new();
+    for pair in counters.counter_reset.iter() {
+        ops.push(CounterOp::Reset {
+            name: pair.name.0.to_string(),
+            value: pair.value,
+            reversed: pair.is_reversed,
+        });
+    }
+    for pair in counters.counter_increment.iter() {
+        ops.push(CounterOp::Increment {
+            name: pair.name.0.to_string(),
+            delta: pair.value,
+        });
+    }
+    for pair in counters.counter_set.iter() {
+        ops.push(CounterOp::Set {
+            name: pair.name.0.to_string(),
+            value: pair.value,
+        });
+    }
+    ops
 }

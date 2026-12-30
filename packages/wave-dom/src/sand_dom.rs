@@ -58,7 +58,14 @@ impl<'a> SandDom<'a> {
         let is_html = !self.doc.is_xml() && el.ns().is_html();
         pool.attrs(el).iter().find_map(|attr| {
             let local: &str = pool.names.name(attr.name);
-            let is_same = local == name || (is_html && local.eq_ignore_ascii_case(name));
+            // HTML attr() and selectors lower the requested name.
+            let is_same = if is_html {
+                local
+                    .bytes()
+                    .eq(name.bytes().map(|b| b.to_ascii_lowercase()))
+            } else {
+                local == name
+            };
             (is_same && attr.name.ns() == crate::NamespaceId::None)
                 .then(|| self.doc.strings().get(attr.value))
         })

@@ -243,11 +243,7 @@ fn has_text_content(text: &str, white_space: WhiteSpaceMode) -> bool {
         || (!white_space.collapses_spaces() && text.chars().any(|c| !is_bidi_control_char(c)))
 }
 
-fn replay_box_nodes(
-    ctx: &mut LayoutCtx<'_>,
-    box_id: BoxId,
-    texts: &mut ReplayTexts,
-) -> Option<()> {
+fn replay_box_nodes(ctx: &mut LayoutCtx<'_>, box_id: BoxId, texts: &mut ReplayTexts) -> Option<()> {
     let mut stack: SmallVec<[BoxId; 8]> = ctx.boxes.children(box_id).collect();
     while let Some(id) = stack.pop() {
         let node = ctx.boxes.get(id).copied()?;

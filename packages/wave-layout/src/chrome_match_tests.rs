@@ -532,3 +532,74 @@ fn scrolling_to_auto_boxes_with_counters_still_builds() {
         .collect();
     assert!(scroll_matches_fresh(css, &body) > 0);
 }
+
+/// Boxes whose sizes and places were read in headless Chrome.
+#[test]
+fn box_style_cases_match_chrome() {
+    let rect = |css: &str, body: &str, selector: &str| -> PhysicalRect {
+        Page::new(css, body).rect(selector).expect("a box")
+    };
+    let clamp_css = "#a{width:40px;font-size:20px;line-height:20px;display:-webkit-box;\
+        -webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}";
+    let clamp = rect(clamp_css, "<div id=a>word word word word word</div>", "#a");
+    assert_eq!(
+        (clamp.x, clamp.y, clamp.width, clamp.height),
+        (0.0, 0.0, 40.0, 60.0)
+    );
+    let vertical = "#b{display:-webkit-box;-webkit-box-orient:vertical;width:100px}\
+        #b div{height:10px}";
+    let body = "<div id=b><div id=b1></div><div id=b2></div></div>";
+    assert_eq!(rect(vertical, body, "#b").height, 20.0);
+    assert_eq!(rect(vertical, body, "#b1").y, 0.0);
+    assert_eq!(rect(vertical, body, "#b2").y, 10.0);
+    let horizontal = "#c{display:-webkit-box;-webkit-box-orient:horizontal;width:100px}\
+        #c div{height:10px}#c1{width:30px}#c2{width:40px}";
+    let body = "<div id=c><div id=c1></div><div id=c2></div></div>";
+    assert_eq!(rect(horizontal, body, "#c").height, 10.0);
+    assert_eq!(rect(horizontal, body, "#c1").x, 0.0);
+    assert_eq!(rect(horizontal, body, "#c2").x, 30.0);
+    assert_eq!(rect(horizontal, body, "#c2").width, 40.0);
+    let counters = "#d,#e{width:10px;font-size:100px;line-height:100px;word-break:break-all}\
+        #d{counter-reset:none}#d::before{content:counter(k)}\
+        #e{counter-reset:k 99}#e::before{content:counter(k)}";
+    let body = "<div id=d></div><div id=e></div>";
+    assert_eq!(rect(counters, body, "#d").height, 100.0);
+    assert_eq!(rect(counters, body, "#e").height, 200.0);
+    let contents = "#f{display:contents}#g{width:50px;height:10px}";
+    let page = Page::new(contents, "<div id=f><div id=g></div></div>");
+    assert!(page.rect("#f").is_none());
+    let g = page.rect("#g").expect("a box");
+    assert_eq!((g.x, g.y, g.width, g.height), (0.0, 0.0, 50.0, 10.0));
+    let ruby = "ruby{font-size:20px;line-height:20px}rt{font-size:10px;line-height:10px}";
+    let page = Page::new(ruby, "<ruby id=r>x<rt id=rt>y</rt></ruby>");
+    let r = page.rect("#r").expect("ruby");
+    let rt = page.rect("#rt").expect("rt");
+    assert_eq!((r.x, r.y, r.width, r.height), (0.0, 0.0, 10.0, 23.0));
+    assert_eq!((rt.y, rt.height), (-10.0, 13.0));
+    let flex_list = "#h{display:flex;width:200px}#h ul{margin:0;padding:0}\
+        #h li{width:50px;height:20px}";
+    let body = "<div id=h><ul><li id=l>x</li></ul></div>";
+    assert_eq!(rect(flex_list, body, "#h").height, 20.0);
+    let l = rect(flex_list, body, "#l");
+    assert_eq!((l.x, l.width, l.height), (0.0, 50.0, 20.0));
+    let marker = "#m{list-style-image:url(https://a/a.png);list-style-position:inside;\
+        width:100px;line-height:20px;font-size:20px}";
+    let mut page = Page::new(
+        marker,
+        "<ul style='margin:0;padding:0'><li id=m><span id=ms>x</span></li></ul>",
+    );
+    let mut size = wave_dom::NaturalSize::default();
+    size.width = Some(10.0);
+    size.height = Some(10.0);
+    assert!(page.doc.set_marker_image_size("https://a/a.png", size));
+    let _ = page.engine.layout_document(&page.doc, &mut page.text);
+    assert_eq!(page.rect("#m").map(|rect| rect.height), Some(20.0));
+    assert_eq!(page.rect("#ms").map(|rect| rect.x), Some(17.0));
+    let quotes = "q{display:block;width:10px;font-size:100px;line-height:100px;\
+        overflow-wrap:anywhere}q:lang(fr){quotes:'\u{ab}' '\u{bb}'}\
+        q:lang(de){quotes:'\u{201e}' '\u{201c}'}";
+    let body = "<q id=q1 lang=fr>x<q id=q2 lang=de>x<q id=q3 lang=fr>x</q></q></q>";
+    assert_eq!(rect(quotes, body, "#q3").height, 300.0);
+    assert_eq!(rect(quotes, body, "#q2").height, 600.0);
+    assert_eq!(rect(quotes, body, "#q1").height, 900.0);
+}
