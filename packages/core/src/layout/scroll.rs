@@ -109,6 +109,13 @@ pub(crate) fn flat_tree_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
 
 /// The fragment, current offset, and scrollable extents of a node.
 fn scroll_target(doc: &WaveDoc, node_id: NodeId) -> Option<(FragmentId, PhysicalPoint, f32, f32)> {
+    // Text controls scroll programmatically even when their computed overflow is not a scroll
+    // container; other boxes need a scroll container (overflow clip and contain:paint do not).
+    let text_control =
+        is_single_line_input(&doc.dom, node_id) || has_local_name(&doc.dom, node_id, "textarea");
+    if !text_control && !is_scroll_container(&doc.dom, node_id) {
+        return None;
+    }
     let scroll = doc.layout.scroll();
     let metrics = doc
         .layout
@@ -600,8 +607,8 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "setPageScroll")]
     pub fn set_page_scroll(&self, x: f64, y: f64) {
         let next = crate::layout::sticky::PageScroll {
-            x: x as f32,
-            y: y as f32,
+            x: if x.is_finite() { x as f32 } else { 0.0 },
+            y: if y.is_finite() { y as f32 } else { 0.0 },
         };
         let cur = self.page_scroll.get();
         if (cur.x - next.x).abs() < 0.01 && (cur.y - next.y).abs() < 0.01 {
@@ -1001,5 +1008,64 @@ mod tests {
             .write_scroll_offset(scroller, 0.0, 50.0)
             .expect("write y=50");
         assert_eq!((clamped.x, clamped.y), (0.0, 20.0));
+    }
+
+    #[test]
+    fn non_scroll_containers_reject_scroll_writes() {
+        let dom = document(
+            r#"<!DOCTYPE html><body style="margin:0">
+            <div id="clip" style="overflow:clip;height:100px"><div style="height:300px"></div></div>
+            <div id="contain" style="contain:paint;height:100px"><div style="height:300px"></div></div>
+            <div id="plain" style="height:100px"><div style="height:300px"></div></div>
+            <div id="hidden" style="overflow:hidden;height:100px"><div style="height:300px"></div></div>
+            <div id="auto" style="overflow:auto;height:100px"><div style="height:300px"></div></div>
+            </body>"#,
+        );
+        for selector in ["#clip", "#contain", "#plain"] {
+            let id = query_selector_id(&dom, selector);
+            assert!(
+                dom.write_scroll_offset(id, 0.0, 50.0).is_none(),
+                "{selector} is not a scroll container"
+            );
+            assert_eq!(scroll_info(&dom, selector).scroll_top, 0.0, "{selector}");
+        }
+        for selector in ["#hidden", "#auto"] {
+            let id = query_selector_id(&dom, selector);
+            let offset = dom
+                .write_scroll_offset(id, 0.0, 50.0)
+                .unwrap_or_else(|| panic!("{selector} accepts a scroll offset"));
+            assert_eq!(offset.y, 50.0, "{selector}");
+        }
+    }
+
+    #[test]
+    fn non_finite_scroll_offsets_normalize_to_zero() {
+        let dom = document(
+            r#"<!DOCTYPE html><body style="margin:0">
+            <div id="auto" style="overflow:auto;height:100px"><div style="height:300px"></div></div>
+            </body>"#,
+        );
+        let id = query_selector_id(&dom, "#auto");
+        assert_eq!(dom.write_scroll_offset(id, 0.0, 50.0).unwrap().y, 50.0);
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let offset = dom
+                .write_scroll_offset(id, 0.0, value)
+                .expect("non-finite write clamps to zero");
+            assert_eq!(offset.y, 0.0, "y={value}");
+        }
+        let page_offset = |dom: &DomHandle| {
+            let doc = dom.doc_for_test().borrow();
+            let root = doc.layout.fragments().root().expect("root fragment");
+            let point = doc.layout.scroll().get(root);
+            (point.x, point.y)
+        };
+        dom.set_page_scroll(0.0, f64::INFINITY);
+        assert_eq!(page_offset(&dom), (0.0, 0.0));
+        dom.set_page_scroll(0.0, 50.0);
+        dom.set_page_scroll(0.0, f64::NAN);
+        assert_eq!(page_offset(&dom), (0.0, 0.0));
+        dom.set_page_scroll(0.0, 50.0);
+        dom.set_page_scroll(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        assert_eq!(page_offset(&dom), (0.0, 0.0));
     }
 }
