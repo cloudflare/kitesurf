@@ -137,6 +137,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("getOwnPropertySymbols", Shortcut::GET_OWN_PROPERTY_SYMBOLS),
             ("create", Shortcut::OBJECT_CREATE),
             ("defineProperties", Shortcut::OBJECT_DEFINE_PROPERTIES),
+            ("is", Shortcut::OBJECT_IS),
         ],
     ),
     (

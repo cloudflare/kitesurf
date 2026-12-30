@@ -448,6 +448,9 @@ pub(super) fn run_shortcut(
             return crate::builtins::object::define_properties_shortcut(vm, argc, first, second)
                 .to_bits();
         }
+        if shortcut == Shortcut::OBJECT_IS {
+            return object_is_shortcut(vm, first, second).to_bits();
+        }
         if shortcut.0 >= Shortcut::TA_SUBARRAY.0 && shortcut.0 <= Shortcut::DV_SET_F32.0 {
             return match shortcut {
                 Shortcut::TA_SUBARRAY => typed_array::subarray(vm, argc, this, first, second),
@@ -557,6 +560,15 @@ fn clz32_shortcut(first: Value) -> Value {
         ),
         None if first.is_undefined() || first.is_null() => Value::from_u32(32),
         None => Value::EMPTY,
+    }
+}
+
+#[inline(never)]
+fn object_is_shortcut(vm: &Vm, first: Value, second: Value) -> Value {
+    if crate::builtins::proxy::same_value(vm, first, second) {
+        Value::TRUE
+    } else {
+        Value::FALSE
     }
 }
 

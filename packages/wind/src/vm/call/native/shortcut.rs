@@ -120,6 +120,7 @@ impl Shortcut {
     pub(in crate::vm::call) const GET_OWN_PROPERTY_SYMBOLS: Self = Self(0x102);
     pub(in crate::vm::call) const OBJECT_CREATE: Self = Self(0x103);
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTIES: Self = Self(0x104);
+    pub(in crate::vm::call) const OBJECT_IS: Self = Self(0x105);
     pub(in crate::vm::call) const TA_SUBARRAY: Self = Self(0x118);
     pub(in crate::vm::call) const TA_SET: Self = Self(0x119);
     pub(in crate::vm::call) const TA_FILL: Self = Self(0x11A);

@@ -1189,3 +1189,183 @@ fn shallow_trapped_and_deep_trapless_proxy_meta_ops_succeed() {
         )
     );
 }
+
+#[test]
+fn same_value_agrees_with_code_units_across_encodings_and_primitives() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let ascii = vm.heap.strings.intern_latin1(b"xxabcyy");
+    let latin = vm.heap.strings.intern_latin1(b"\xC3\xA9t\xE9");
+    let wide = vm
+        .heap
+        .strings
+        .intern_utf16(&[0x61, 0x62, 0x63, 0x0394, 0xD83D, 0xDE00]);
+    let narrow_as_wide = vm.heap.strings.intern_utf16(&[0x61, 0x62, 0x63]);
+    let high_surrogate = vm.heap.strings.intern_utf16(&[0xD800]);
+    let low_surrogate = vm.heap.strings.intern_utf16(&[0xDC00]);
+    let abc = vm.heap.strings.slice(ascii, 2, 3);
+    let wide_abc = vm.heap.strings.slice(wide, 0, 3);
+    let single = vm.heap.strings.slice(ascii, 2, 1);
+    let empty_slice = vm.heap.strings.slice(ascii, 0, 0);
+    let rope = vm.heap.strings.rope(abc, latin);
+    let same_rope = vm.heap.strings.rope(wide_abc, latin);
+    let repeat_rope = vm.heap.strings.rope(abc, abc);
+    let flat_abcabc = vm.heap.strings.intern_latin1(b"abcabc");
+    let mixed_src =
+        "a".repeat(6000) + "\u{00E9}" + &"b".repeat(4000) + "\u{20AC}" + &"c".repeat(4000);
+    let wide_owned = vm.heap.alloc_string(mixed_src.clone());
+    let wide_borrowed = vm.heap.alloc_str(&mixed_src);
+    let samples = [
+        crate::value::StringId::EMPTY,
+        empty_slice,
+        crate::value::StringId(1 + 97),
+        single,
+        ascii,
+        latin,
+        wide,
+        narrow_as_wide,
+        high_surrogate,
+        low_surrogate,
+        abc,
+        wide_abc,
+        rope,
+        same_rope,
+        repeat_rope,
+        flat_abcabc,
+        wide_owned,
+        wide_borrowed,
+    ];
+    for &a in &samples {
+        for &b in &samples {
+            let expected = vm.heap.strings.code_units(a) == vm.heap.strings.code_units(b);
+            let actual = super::same_value(
+                vm,
+                crate::value::Value::from_string(a),
+                crate::value::Value::from_string(b),
+            );
+            assert_eq!(actual, expected, "{a:?} vs {b:?}");
+        }
+    }
+    let nan = crate::value::Value::from_f64(f64::NAN);
+    let pos_zero = crate::value::Value::from_f64(0.0);
+    let neg_zero = crate::value::Value::from_f64(-0.0);
+    let int_zero = crate::value::Value::from_i32(0);
+    assert!(super::same_value(vm, nan, nan));
+    assert!(!super::same_value(vm, pos_zero, neg_zero));
+    assert!(!super::same_value(vm, neg_zero, pos_zero));
+    assert!(super::same_value(vm, pos_zero, int_zero));
+    assert!(super::same_value(vm, int_zero, pos_zero));
+    assert!(!super::same_value(vm, neg_zero, int_zero));
+    assert!(!super::same_value(vm, int_zero, neg_zero));
+    assert!(super::same_value(vm, neg_zero, neg_zero));
+    let b1 = crate::value::Value::from_bigint(vm.heap.alloc_bigint(crate::bigint::BigInt::from(7)));
+    let b2 = crate::value::Value::from_bigint(vm.heap.alloc_bigint(crate::bigint::BigInt::from(7)));
+    let b3 = crate::value::Value::from_bigint(vm.heap.alloc_bigint(crate::bigint::BigInt::from(8)));
+    assert!(super::same_value(vm, b1, b1));
+    assert!(super::same_value(vm, b1, b2));
+    assert!(!super::same_value(vm, b1, b3));
+    assert!(!super::same_value(
+        vm,
+        crate::value::Value::from_string(crate::value::StringId::EMPTY),
+        crate::value::Value::FALSE,
+    ));
+    assert!(!super::same_value(
+        vm,
+        crate::value::Value::NULL,
+        crate::value::Value::UNDEFINED,
+    ));
+}
+
+#[test]
+fn object_is_and_proxy_invariants_match_same_value_across_string_encodings() {
+    let source = r#"
+(() => {
+  const out = [];
+  const join = (a, b) => a + b;
+  const ropeAscii = join("ab", "cd");
+  const sliceAscii = "xxabcdyy".slice(2, 6);
+  const latin1 = "\u00e9t\u00e9";
+  const latin1Rope = join("\u00e9", "t\u00e9");
+  const wideFromUtf16 = "\u00e9t\u00e9\u20ac".slice(0, 3);
+  const emoji = "\uD83D\uDE00";
+  const emojiRope = join("\uD83D", "\uDE00");
+  const loneHigh = "\uD800";
+  const loneLow = "\uDC00";
+  const sameObj = {};
+  out.push(
+    Object.is(NaN, NaN),
+    Object.is(0 / 0, Number("x")),
+    Object.is(0, -0),
+    Object.is(-0, 0),
+    Object.is(-0, -0),
+    Object.is(0, +0),
+    Object.is(ropeAscii, "abcd"),
+    Object.is(ropeAscii, sliceAscii),
+    Object.is(sliceAscii, "abce"),
+    Object.is("a", "xa".slice(1, 2)),
+    Object.is("", "x".slice(1)),
+    Object.is(latin1, latin1Rope),
+    Object.is(latin1, wideFromUtf16),
+    Object.is(latin1Rope, wideFromUtf16),
+    Object.is(wideFromUtf16, "ete"),
+    Object.is(emoji, emojiRope),
+    Object.is(loneHigh, "\uD800"),
+    Object.is(loneHigh, loneLow),
+    Object.is(10n, 5n + 5n),
+    Object.is(10n, 11n),
+    Object.is(sameObj, sameObj),
+    Object.is(sameObj, {}),
+    Object.is("0", 0),
+    Object.is(null, undefined),
+    Object.is(),
+    Object.is(undefined),
+    Object.is(1),
+    Object.is(1, 1, 2),
+  );
+  let hot = 0;
+  for (let i = 0; i < 32; i++) {
+    if (Object.is(i, i)) hot++;
+  }
+  out.push(hot);
+  const target = {};
+  Object.defineProperty(target, "s", {
+    value: latin1,
+    writable: false,
+    configurable: false,
+  });
+  const okProxy = new Proxy(target, { get: () => wideFromUtf16 });
+  out.push(okProxy.s === latin1);
+  const badProxy = new Proxy(target, { get: () => "other" });
+  let err = "none";
+  try { badProxy.s; } catch (e) { err = e.name; }
+  out.push(err);
+  const okDef = Reflect.defineProperty(
+    new Proxy(target, { defineProperty: () => true }),
+    "s",
+    { value: wideFromUtf16, writable: false, configurable: false },
+  );
+  out.push(okDef);
+  let defErr = "none";
+  try {
+    Reflect.defineProperty(
+      new Proxy(target, { defineProperty: () => true }),
+      "s",
+      { value: "other", writable: false, configurable: false },
+    );
+  } catch (e) {
+    defErr = e.name;
+  }
+  out.push(defErr);
+  return out.join(",");
+})()
+"#;
+    assert_eq!(
+        eval(source),
+        concat!(
+            "true,true,false,false,true,true,",
+            "true,true,false,true,true,true,true,true,false,",
+            "true,true,false,true,false,true,false,false,false,",
+            "true,true,false,true,32,true,TypeError,true,TypeError"
+        )
+    );
+}
