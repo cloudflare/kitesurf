@@ -1277,9 +1277,8 @@ pub(super) fn prepare(
         one_shot,
         data,
     };
-    // A large page drops them all at the end of the pass, so there they only have to last from the
-    // measuring of a box to its layout.
-    let keep = can_outlive_pass && repeat && ctx.boxes.len() <= crate::PREPARED_CACHE_BOXES;
+    // The store's byte budget bounds what it holds, so a large page keeps its content too.
+    let keep = can_outlive_pass && repeat;
     ctx.cache
         .prepared
         .insert(root, content, &s.dom_styles, keep);

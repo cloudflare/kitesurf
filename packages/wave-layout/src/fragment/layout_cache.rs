@@ -254,6 +254,11 @@ impl LayoutCache {
         self.prepared = PreparedInlines::default();
     }
 
+    /// Drop the stale measurements, keeping the prepared inline content.
+    pub(crate) fn drop_stale_measures(&mut self) {
+        self.measures.drop_stale();
+    }
+
     /// Move the layouts of boxes to their new ids and drop the others. The ids are places in the
     /// table, so nothing is searched or hashed.
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
