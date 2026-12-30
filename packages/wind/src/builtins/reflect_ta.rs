@@ -49,6 +49,9 @@ pub(super) fn define_own(
 /// Returns the number of integer index keys, or `None` for non-indexed objects.
 pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
     let view = crate::vm::property::typed_view(vm, id)?;
+    if vm.heap.is_inline_typed(id) {
+        return Some(view.length);
+    }
     if view.kind == TYPED_DATA_VIEW {
         return None;
     }

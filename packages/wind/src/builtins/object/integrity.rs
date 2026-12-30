@@ -71,6 +71,9 @@ fn materialize_elements(vm: &mut Vm, id: ObjectId) -> R<()> {
     Ok(())
 }
 fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
+    if let Some((_, len)) = vm.heap.inline_typed_meta(id) {
+        return (false, len > 0);
+    }
     let h = vm.heap.header(id);
     let Some(view) = vm.heap.typed_arrays.get_raw(h.payload as u32).copied() else {
         return (false, false);

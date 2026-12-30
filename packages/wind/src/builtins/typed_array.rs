@@ -8,7 +8,7 @@ pub mod view;
 
 mod buffer;
 pub(crate) mod bytes;
-mod construct;
+pub(crate) mod construct;
 mod external;
 mod methods;
 use alloc::vec::Vec;
@@ -53,6 +53,12 @@ fn ta_to_string_tag(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<
     };
     if vm.heap.kind_of(id) != ObjectKind::TypedArray {
         return Ok(Value::UNDEFINED);
+    }
+    if let Some((code, _)) = vm.heap.inline_typed_meta(id) {
+        return match Kind::from_code(code) {
+            Some(kind) => Ok(sval(vm, kind.name())),
+            None => Ok(Value::UNDEFINED),
+        };
     }
     let header = vm.heap.header(id);
     let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {

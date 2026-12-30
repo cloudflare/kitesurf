@@ -222,7 +222,7 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
         // SAFETY: same live object header as above with no intervening allocation, so word 2
         // (`payload`) lies inside the same 4-word header in `cells`.
         let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_get_fast(vm, payload, index);
+        return typed_get_fast(vm, id, payload, index);
     }
     let elements_raw = word1 as u32;
     if elements_raw == 0 || kind == ObjectKind::Host as u64 {
@@ -272,7 +272,7 @@ pub(super) fn fast_set_elem_index(vm: &mut Vm, target: Value, index: u32, value:
         // SAFETY: same live object header as above with no intervening heap mutation, so word 2
         // (`payload`) lies inside the same 4-word header in `cells`.
         let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_set_fast(vm, payload, index, value) == Some(true);
+        return typed_set_fast(vm, id, payload, index, value) == Some(true);
     }
     let elements_raw = word1 as u32;
     if kind == ObjectKind::Array as u64 {
@@ -330,10 +330,10 @@ fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) -
     true
 }
 #[inline(always)]
-fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
+fn typed_get_fast(vm: &Vm, id: ObjectId, payload_word: u64, index: u32) -> Option<Value> {
     let fast = (payload_word >> 32) as u32;
     if fast == 0 {
-        let value = typed_get_view(vm, payload_word as u32, index);
+        let value = typed_get_view(vm, id, index);
         return (!value.is_empty()).then_some(value);
     }
     let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
@@ -367,10 +367,16 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
     (!miss.is_empty()).then_some(miss)
 }
 #[inline(always)]
-fn typed_set_fast(vm: &mut Vm, payload_word: u64, index: u32, value: Value) -> Option<bool> {
+fn typed_set_fast(
+    vm: &mut Vm,
+    id: ObjectId,
+    payload_word: u64,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
     let fast = (payload_word >> 32) as u32;
     if fast == 0 {
-        return match typed_set_view(vm, payload_word as u32, index, value) {
+        return match typed_set_view(vm, id, index, value) {
             1 => Some(false),
             2 => Some(true),
             _ => None,
@@ -511,16 +517,39 @@ fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> 
 /// so `run_u32` never allocates a shadow-stack sret slot for `Option<Value>`.
 #[cold]
 #[inline(never)]
-fn typed_get_view(vm: &Vm, payload: u32, index: u32) -> Value {
-    typed_get_view_inner(vm, payload, index).unwrap_or(Value::EMPTY)
+fn typed_get_view(vm: &Vm, id: ObjectId, index: u32) -> Value {
+    let Some(&[payload, word3]) = vm.heap.cells.get(id.raw() as usize + 1) else {
+        return Value::EMPTY;
+    };
+    if word3 & u64::from(crate::heap::FLAG_INLINE_TYPED) != 0 {
+        let len = ((word3 >> 32) & 0xFF) as u32;
+        let code = ((word3 >> 40) & 0xFF) as u8;
+        return vm
+            .heap
+            .inline_typed_read_elem(id, code, len, index)
+            .unwrap_or(Value::EMPTY);
+    }
+    typed_get_view_inner(vm, payload as u32, index).unwrap_or(Value::EMPTY)
 }
 
 /// Out-of-line write fallback for non-plain views; returning a single byte keeps the call
 /// cold and avoids an aggregate return in `run_u32`.
 #[cold]
 #[inline(never)]
-fn typed_set_view(vm: &mut Vm, payload: u32, index: u32, value: Value) -> u8 {
-    match typed_set_view_inner(vm, payload, index, value) {
+fn typed_set_view(vm: &mut Vm, id: ObjectId, index: u32, value: Value) -> u8 {
+    let Some(&[payload, word3]) = vm.heap.cells.get(id.raw() as usize + 1) else {
+        return 0;
+    };
+    if word3 & u64::from(crate::heap::FLAG_INLINE_TYPED) != 0 {
+        let len = ((word3 >> 32) & 0xFF) as u32;
+        let code = ((word3 >> 40) & 0xFF) as u8;
+        return match vm.heap.inline_typed_write_elem(id, code, len, index, value) {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+    }
+    match typed_set_view_inner(vm, payload as u32, index, value) {
         None => 0,
         Some(false) => 1,
         Some(true) => 2,

@@ -318,9 +318,17 @@ pub(super) fn fill(
     if ((word3 >> 16) & 0xFF) != ObjectKind::TypedArray as u64 {
         return Value::EMPTY;
     }
-    let fast = (payload >> 32) as u32;
-    let kind_code = (fast & 0xF) as u8;
-    if fast == 0 || kind_code > TYPED_FLOAT64 {
+    let inline = word3 & u64::from(crate::heap::FLAG_INLINE_TYPED) != 0;
+    let (kind_code, len) = if inline {
+        (((word3 >> 40) & 0xFF) as u8, ((word3 >> 32) & 0xFF) as u32)
+    } else {
+        let fast = (payload >> 32) as u32;
+        if fast == 0 {
+            return Value::EMPTY;
+        }
+        ((fast & 0xF) as u8, (word3 >> 32) as u32)
+    };
+    if kind_code > TYPED_FLOAT64 {
         return Value::EMPTY;
     }
     let Some(kind) = Kind::from_code(kind_code) else {
@@ -344,7 +352,6 @@ pub(super) fn fill(
     } else {
         return Value::EMPTY;
     };
-    let len = (word3 >> 32) as u32;
     let start = if argc < 2 || second.is_undefined() {
         0
     } else {
@@ -371,6 +378,12 @@ pub(super) fn fill(
     let size = kind.elem_size() as usize;
     let byte_start = start as usize * size;
     let byte_end = end as usize * size;
+    if inline {
+        vm.heap
+            .inline_typed_fill(id, byte_start, byte_end, size, raw_bits);
+        return this;
+    }
+    let fast = (payload >> 32) as u32;
     let Some(span) = vm
         .heap
         .array_buffers
