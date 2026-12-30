@@ -206,7 +206,7 @@ impl Lexer<'_> {
             if !ident::is_ascii_ident_start(first) {
                 break;
             }
-            let (end, slow) = ident::scan_ascii_ident_end(bytes, pos);
+            let (end, slow) = super::scan_ascii_ident_end(bytes, pos);
             if slow {
                 break;
             }
@@ -242,7 +242,7 @@ impl Lexer<'_> {
         if !ident::is_ascii_ident_start(first) {
             return Ok(None);
         }
-        let (end, slow) = ident::scan_ascii_ident_end(bytes, start);
+        let (end, slow) = super::scan_ascii_ident_end(bytes, start);
         if slow {
             return Ok(None);
         }
