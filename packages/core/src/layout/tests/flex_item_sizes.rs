@@ -166,3 +166,29 @@ fn an_auto_cross_margin_takes_an_item_out_of_baseline_alignment() {
     assert_eq!(marker_y("margin-top:auto"), 12.0);
     assert_eq!(marker_y("margin-top:10px"), 30.0);
 }
+
+#[test]
+fn a_grid_flex_item_takes_its_intrinsic_width() {
+    let width = |track: &str, flex: &str| {
+        let html = format!(
+            "<div style=\"display:flex;width:300px\">\
+             <b style=\"display:grid;grid-template-columns:{track};{flex}\">\
+             <u style=\"width:40px;height:10px\"></u></b></div>"
+        );
+        rects(&html, "b")[0][2]
+    };
+    for (track, flex, want) in [
+        ("100px", "flex:none", 100.0),
+        ("100px", "flex:1", 300.0),
+        ("auto", "flex:none", 40.0),
+        ("1fr", "flex:none", 40.0),
+        ("minmax(50px,100px)", "flex:none", 100.0),
+        ("repeat(2,100px)", "flex:none", 200.0),
+        ("100px", "flex:1;min-width:0", 300.0),
+    ] {
+        assert_eq!(width(track, flex), want, "{track} {flex}");
+    }
+    let nested = "<div style=\"display:flex;width:300px\"><b style=\"display:flex;flex:1\">\
+        <i style=\"display:grid;grid-template-columns:100px;flex:1\"><u style=\"height:10px\"></u></i></b></div>";
+    assert_eq!(rects(nested, "i")[0][2], 300.0);
+}

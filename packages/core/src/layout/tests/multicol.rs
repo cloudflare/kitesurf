@@ -1751,3 +1751,98 @@ fn many_boxes_that_avoid_breaks_stay_cheap() {
     dom.resolve_layout();
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
+
+#[test]
+fn multicol_intrinsic_inline_size_matches_chrome() {
+    let items = "<div class=item style=\"width:80px\"></div>".repeat(6);
+    let span300 = "<div class=item style=\"width:300px;column-span:all\"></div>";
+    let span200 = "<div class=item style=\"width:200px;column-span:all\"></div>";
+    let width = |style: &str, extra: &str, items: &str| -> (f32, f32) {
+        let html = format!(
+            "<!DOCTYPE html><style>body{{margin:0}}.item{{height:10px}}</style>\
+             <div id=a style=\"width:min-content;{style}\">{items}{extra}</div>\
+             <div id=b style=\"width:max-content;{style}\">{items}{extra}</div>"
+        );
+        let dom = DomHandle::new(&html, "https://example.com/");
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let id = |s: &str| dom.query_selector(s).expect("query parses") as u32;
+        let (a, b) = (
+            dom.test_get_inline_aware_rect(id("#a")),
+            dom.test_get_inline_aware_rect(id("#b")),
+        );
+        (a.2, b.2)
+    };
+    let one = "<div class=item style=\"width:80px\"></div>";
+    let cases: [(&str, &str, &str, (f32, f32)); 10] = [
+        ("column-count:3;column-gap:14px", "", &items, (268.0, 268.0)),
+        ("column-count:3;column-gap:14px", "", one, (268.0, 268.0)),
+        ("column-count:3", "", &items, (272.0, 272.0)),
+        (
+            "column-width:100px;column-gap:14px",
+            "",
+            &items,
+            (80.0, 100.0),
+        ),
+        (
+            "column-width:30px;column-gap:14px",
+            "",
+            &items,
+            (30.0, 80.0),
+        ),
+        (
+            "column-width:100px;column-count:2;column-gap:14px",
+            "",
+            &items,
+            (80.0, 214.0),
+        ),
+        (
+            "column-width:100px;column-count:3;column-gap:14px",
+            "",
+            &items,
+            (80.0, 328.0),
+        ),
+        (
+            "column-width:50px;column-count:3;column-gap:14px",
+            "",
+            &items,
+            (50.0, 268.0),
+        ),
+        (
+            "column-count:3;column-gap:14px",
+            span300,
+            &items,
+            (300.0, 300.0),
+        ),
+        (
+            "column-count:3;column-gap:14px",
+            span200,
+            &items,
+            (268.0, 268.0),
+        ),
+    ];
+    for (style, extra, content, want) in cases {
+        let got = width(style, extra, content);
+        assert!(
+            (got.0 - want.0).abs() < 0.02 && (got.1 - want.1).abs() < 0.02,
+            "{style}: got {got:?}, want {want:?}"
+        );
+    }
+    let flex = |style: &str| -> f32 {
+        let html = format!(
+            "<!DOCTYPE html><style>body{{margin:0}}.item{{height:10px}}</style>\
+             <div style=\"display:flex;width:300px\">\
+             <div id=f style=\"{style};flex:0 0 auto\">{items}</div></div>"
+        );
+        let dom = DomHandle::new(&html, "https://example.com/");
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let id = dom.query_selector("#f").expect("query parses") as u32;
+        dom.test_get_inline_aware_rect(id).2
+    };
+    assert_eq!(flex("column-count:3;column-gap:14px"), 268.0);
+    assert_eq!(
+        flex("column-width:100px;column-count:3;column-gap:14px"),
+        328.0
+    );
+}

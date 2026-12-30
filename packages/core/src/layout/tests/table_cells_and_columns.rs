@@ -334,3 +334,42 @@ fn percentage_offsets_look_through_anonymous_blocks() {
     let inner = rects(html, "#inner")[0];
     assert_eq!(inner[1], 0.0);
 }
+
+#[test]
+fn nested_tables_with_overflow_auto_fill_the_viewport() {
+    let html = r#"<!DOCTYPE html><style>
+    ::-webkit-scrollbar { width:.75rem; height:.75rem }
+    html, body, x-table, table, div { width: 100%; height: 100%; }
+    x-table { display: table; }
+    </style><body id="target" style="overflow: auto;">
+      <x-table>
+        <div style="position: relative; overflow: auto;">
+          <div style="position: absolute; top: 0; left: 0;">
+            <x-table><x-table><x-table><x-table><x-table><x-table><x-table><x-table><x-table><x-table>
+              <table><tr></tr><tr><td>
+                <div style="position: relative; overflow: auto;">
+                  <div style="position: absolute; top: 0; left: 0;">
+                    <x-table><x-table></x-table></x-table>
+                  </div>
+                </div>
+              </td></tr></table>
+            </x-table></x-table></x-table></x-table></x-table></x-table></x-table></x-table></x-table></x-table>
+          </div>
+        </div>
+      </x-table>
+    </body>"#;
+    let tables = rects(html, "x-table");
+    let body = rects(html, "body")[0];
+    assert!(body[3] > 500.0, "body height {}", body[3]);
+    assert!(
+        close(tables[0][3], body[3]),
+        "outer {:?}, body {:?}",
+        tables[0],
+        body
+    );
+    assert!(
+        tables.last().expect("tables")[3] > 400.0,
+        "innermost {:?}",
+        tables.last()
+    );
+}

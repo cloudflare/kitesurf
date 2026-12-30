@@ -547,6 +547,11 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
     if let Some(rect) = svg_descendant_rect_for_node(doc, node, true, false) {
         return rect;
     }
+    if let Some(rect) = crate::layout::svg_geometry::document_rect(doc, node) {
+        let (x, y) = (rect.x0 as f32, rect.y0 as f32);
+        let (width, height) = ((rect.x1 - rect.x0) as f32, (rect.y1 - rect.y0) as f32);
+        return Rect::resolved(x, y, width, height);
+    }
     if is_br_element(&doc.dom, node) {
         let ends = doc.layout.text_rects(&doc.dom, &doc.text, node, 0..0);
         if let Some(&end) = ends.first() {

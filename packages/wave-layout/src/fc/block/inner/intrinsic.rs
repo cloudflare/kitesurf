@@ -428,22 +428,26 @@ pub(crate) fn finalize_intrinsic(
             | LengthPctAuto::CalcSize { .. }
     );
     if !ignore_inline_style && inline_auto && style.is_multicol() {
-        if style.column_count() > 0 {
-            let count = style.column_count() as f32;
-            if count > 1.0 {
-                let gap = if style.column_gap_normal() {
-                    style.font_size.max(0.0)
-                } else {
-                    style.column_gap().resolve_or_zero(None).max(0.0)
-                };
-                let scale = |value: f32| value * count + gap * (count - 1.0);
-                accum.min = scale(accum.min);
-                accum.max = scale(accum.max);
+        let count = style.column_count() as f32;
+        let gap = || {
+            if style.column_gap_normal() {
+                style.font_size.max(0.0)
+            } else {
+                style.column_gap().resolve_or_zero(None).max(0.0)
             }
-        } else if let Some(width) = style.column_width() {
-            let width = width.max(0.0);
-            accum.min = accum.min.max(width);
-            accum.max = accum.max.max(width);
+        };
+        if let Some(width) = style.column_width().map(|width| width.max(0.0)) {
+            accum.min = accum.min.min(width);
+            if count > 1.0 {
+                let column = accum.max.max(width);
+                accum.max = column * count + gap() * (count - 1.0);
+            } else {
+                accum.max = accum.max.max(width);
+            }
+        } else if count > 1.0 {
+            let scale = |value: f32| value * count + gap() * (count - 1.0);
+            accum.min = scale(accum.min);
+            accum.max = scale(accum.max);
         }
     }
     accum.min = accum.min.max(accum.spanning[0]);
