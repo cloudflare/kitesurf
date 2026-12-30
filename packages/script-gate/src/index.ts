@@ -20,6 +20,7 @@ export {
 export {
   cspAllowsInlineHandler,
   cspAllowsScript,
+  cspAllowsWasm,
   inlineHashAlgorithms,
   parseCspPolicies,
   scriptSourceList,

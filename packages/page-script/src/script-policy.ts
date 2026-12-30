@@ -11,6 +11,7 @@ import {
   checkScriptResponse,
   cspAllowsInlineHandler,
   cspAllowsScript,
+  cspAllowsWasm,
   scriptGateIsNoop,
   inlineHashAlgorithms,
   type ScriptGateContext,
@@ -46,6 +47,12 @@ function gateContext(): ScriptGateContext {
     },
   );
   return cached;
+}
+
+/** The enforced directive refusing wasm compilation, or null when the document allows it. */
+export function wasmCompileDirective(): string | null {
+  const verdict = cspAllowsWasm(gateContext().policies);
+  return verdict.allowed ? null : (verdict.directive ?? "");
 }
 
 export interface InsertedScriptMetadata {

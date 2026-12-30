@@ -19,6 +19,7 @@ import {
   newNativePromise,
   newResponse,
   readerRead,
+  recordResponseUrl,
   requestHeaders,
   responseBody,
   responseHeaderGet,
@@ -2857,6 +2858,7 @@ export function installFetchShim(): void {
           parsedUrl.hash = "";
           responseUrl = parsedUrl.href;
         } catch {}
+        recordResponseUrl(response, responseUrl);
         Object.defineProperty(response, "url", {
           value: responseUrl,
           configurable: true,
