@@ -715,6 +715,7 @@ impl WaveWindEngine {
             s.console_entries = Vec::new();
             s.cookie_writes = Vec::new();
             s.binding_calls = Vec::new();
+            s.model_context_events = Vec::new();
             s.pending_fetches = Vec::new();
             s.custom_elements = Default::default();
             s.pending_scripts = Vec::new();

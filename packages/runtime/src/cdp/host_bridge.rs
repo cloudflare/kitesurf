@@ -1181,6 +1181,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
     let console = std::mem::take(&mut s.console_entries);
     let cookie_writes = std::mem::take(&mut s.cookie_writes);
     let bindings = std::mem::take(&mut s.binding_calls);
+    let model_context_events = std::mem::take(&mut s.model_context_events);
     let navs = std::mem::take(&mut s.same_doc_navigations);
     let traversals = std::mem::take(&mut s.pending_history_traversals);
     let errors = std::mem::take(&mut s.errors);
@@ -1353,6 +1354,10 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
             ])
         })
         .collect();
+    let model_context_json: Vec<Json> = model_context_events
+        .into_iter()
+        .filter_map(|raw| super::json::parse_json(&raw).ok())
+        .collect();
     let nav_json: Vec<Json> = navs.into_iter().map(same_doc_nav_json).collect();
     let traversal_json: Vec<Json> = traversals
         .into_iter()
@@ -1371,6 +1376,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         ("cookieWrites", Json::Array(cookie_json)),
         ("storageEvents", Json::Array(storage_json)),
         ("bindings", Json::Array(binding_json)),
+        ("modelContextEvents", Json::Array(model_context_json)),
         ("pendingFetches", Json::Array(pending_json)),
         ("pendingXhrs", Json::Array(xhr_json)),
         ("pendingCrypto", Json::Array(crypto_json)),

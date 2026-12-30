@@ -314,6 +314,15 @@ node_test(
     ],
 )
 
+node_test(
+    name = "query_dom_webmcp_test",
+    args = ["ts/query-dom-webmcp.test.ts"],
+    data = [
+        ":worker_srcs",
+        "//packages/jsrpc-types:pkg",
+    ],
+)
+
 rust_test(
     name = "runtime_test",
     srcs = glob(["src/**/*.rs"]),

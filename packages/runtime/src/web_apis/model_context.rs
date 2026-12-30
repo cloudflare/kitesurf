@@ -5,8 +5,14 @@
 //! WebMCP `ModelContext`, `Tool`, `ToolActivatedEvent` and `ToolCancelEvent` bindings.
 //! Implemented as an in-realm script so WebIDL dictionaries, promises and events match the page.
 
+use wind::error::JsError;
 use wind::host::HostHooks;
+use wind::value::Value;
 use wind::vm::Vm;
+
+use crate::state::{WaveWindState, install_method, with_state_mut};
+
+use super::helpers::{arg_string, global_object_id};
 
 const MODEL_CONTEXT_JS: &str = r##"(function(g) {
 "use strict";
@@ -20,6 +26,10 @@ var docContexts = new WeakMap();
 var toolSlots = new WeakMap();
 var handlers = new WeakMap();
 var activeForms = new WeakMap();
+var activeToolExecutions = new g.Map();
+var mainContext = null;
+var declarativeWatchActive = false;
+var declarativeWatchRevision = 0;
 var NAME_OK = /^[A-Za-z0-9_.\-]+$/;
 var MAX_NAME = 128;
 var MAX_HOPS = 10000;
@@ -360,11 +370,6 @@ function notifyChanged(ctx) {
     dispatchToolChange(ctx);
   });
 }
-function notifyChangedNow(ctx) {
-  var st = contexts.get(ctx);
-  if (!st || st.changeQueued) return;
-  dispatchToolChange(ctx);
-}
 function makeToolEventCtor(interfaceName) {
   var proto = O.create(g.Event.prototype);
   function Ctor(type, init) {
@@ -580,7 +585,6 @@ function clearRejected(st, form) {
 }
 function scanDeclarative(ctx, st) {
   var found = O.create(null);
-  if (!documentOrigin()) return found;
   var forms = [];
   try {
     var list = st.doc.querySelectorAll("form[toolname][tooldescription]");
@@ -620,13 +624,18 @@ function scanDeclarative(ctx, st) {
     try { autosubmit = typeof c.form.hasAttribute === "function" ? c.form.hasAttribute("toolautosubmit") : getAttr(c.form, "toolautosubmit") !== null; } catch (e) { autosubmit = false; }
     var title = getAttr(c.form, "tooltitle") || "";
     var schema = declarativeSchema(c.form);
+    var descriptor = { name: c.name, description: c.description, inputSchema: schema };
+    if (autosubmit) descriptor.annotations = { autosubmit: true };
+    var nodeId = 0;
+    try { if (typeof g.__ks_modelContextNodeId === "function") nodeId = g.__ks_modelContextNodeId(c.form); } catch (e) { nodeId = 0; }
+    if (typeof nodeId === "number" && nodeId > 0) descriptor.backendNodeId = nodeId;
     var before = st.entries[c.name];
     var id = before && before.form === c.form ? before.id : {};
     var sig = "";
-    try { sig = g.JSON.stringify([c.name, c.description, title, autosubmit, schema]); } catch (e) { sig = c.name + "|" + title + "|" + c.description; }
+    try { sig = g.JSON.stringify([descriptor, title, autosubmit]); } catch (e) { sig = c.name + "|" + title + "|" + c.description; }
     found[c.name] = {
       id: id, form: c.form, name: c.name, title: title, description: c.description,
-      autosubmit: autosubmit, schema: schema, sig: sig
+      autosubmit: autosubmit, schema: schema, descriptor: descriptor, sig: sig
     };
   }
   return found;
@@ -665,17 +674,168 @@ function refreshDeclarative(ctx, st, notify) {
     if (!after || after.form !== before.form) cancelPendingForForm(st, before.form);
   }
   if (!notify) return next;
-  var changed = false;
+  var removed = [];
+  var added = [];
   for (var pname in prev) {
-    if (next[pname] === undefined) changed = true;
+    if (next[pname] === undefined) removed.push(pname);
   }
   for (var nname in next) {
     var n = next[nname];
     var p = prev[nname];
-    if (!p || p.form !== n.form || p.sig !== n.sig) changed = true;
+    if (!p || p.sig !== n.sig) {
+      if (p) removed.push(nname);
+      added.push(n.descriptor);
+    }
   }
-  if (changed) notifyChangedNow(ctx);
+  if (removed.length === 0 && added.length === 0) return next;
+  if (declarativeWatchActive && st.isMain) {
+    if (removed.length > 0) sendDelta({ event: "kitesurf.modelContextToolsRemoved", params: { names: removed } });
+    if (added.length > 0) sendDelta({ event: "kitesurf.modelContextToolsAdded", params: { tools: added } });
+  }
+  if (st.isMain && mainContext) notifyChanged(mainContext);
   return next;
+}
+function sendDelta(message) {
+  if (typeof g.__ks_modelContextEmit !== "function") return;
+  try { g.__ks_modelContextEmit(g.JSON.stringify(message)); } catch (e) {}
+}
+function toCdpTool(def) {
+  var out = { name: def.name, description: def.description };
+  if (def.inputSchema !== "") {
+    try { out.inputSchema = g.JSON.parse(def.inputSchema); } catch (e) {}
+  }
+  if (def.annotations !== null) {
+    out.annotations = {
+      readOnly: def.annotations.readOnlyHint,
+      untrustedContent: def.annotations.untrustedContentHint,
+      consequential: def.annotations.consequentialHint,
+      debugging: def.annotations.debugging
+    };
+  }
+  return out;
+}
+function ensureMainContext() {
+  var doc = null;
+  try { doc = g.document; } catch (e) { doc = null; }
+  if (!isObjectLike(doc)) return null;
+  if (mainContext) {
+    var current = contexts.get(mainContext);
+    if (current && current.doc === doc) return mainContext;
+    mainContext = null;
+    declarativeWatchActive = false;
+    declarativeWatchRevision = 0;
+    activeToolExecutions.clear();
+  }
+  var existing = docContexts.get(doc);
+  if (existing) { mainContext = existing; return existing; }
+  return makeModelContext(doc);
+}
+function listModelContextTools(watchRevision) {
+  var ctx = ensureMainContext();
+  var out = [];
+  var st = ctx ? contexts.get(ctx) : null;
+  if (st) {
+    for (var i = 0; i < st.order.length; i++) {
+      var def = st.tools[st.order[i]];
+      if (def) out.push(toCdpTool(def));
+    }
+  }
+  var revision = typeof watchRevision === "number" ? watchRevision : 0;
+  if (revision >= declarativeWatchRevision) {
+    declarativeWatchRevision = revision;
+    declarativeWatchActive = true;
+    if (ctx && st) refreshDeclarative(ctx, st, false);
+  }
+  if (st) {
+    for (var name in st.entries) out.push(st.entries[name].descriptor);
+  }
+  return out;
+}
+function stopModelContextToolWatch(watchRevision) {
+  var revision = typeof watchRevision === "number" ? watchRevision : 0;
+  if (revision < declarativeWatchRevision) return;
+  declarativeWatchRevision = revision;
+  declarativeWatchActive = false;
+}
+function jsonSafe(value) {
+  try {
+    var json = g.JSON.stringify(value);
+    return json === undefined ? null : g.JSON.parse(json);
+  } catch (e) { return null; }
+}
+function normalizeResult(out) {
+  if (out === undefined || out === null) return { content: [], isError: false };
+  if (typeof out === "string") return { content: [{ type: "text", text: out }], isError: false };
+  if (g.Array.isArray(out.content)) {
+    return { content: jsonSafe(out.content) || [], isError: out.isError === true };
+  }
+  var safe = jsonSafe(out);
+  return { content: [{ type: "text", text: safe === null ? String(out) : g.JSON.stringify(safe) }], isError: false };
+}
+function declarativeResult(out) {
+  if (out === undefined) return { content: [], isError: false, rawOutput: true };
+  var serialized = g.JSON.stringify(out);
+  if (serialized === undefined) throw typeError("WebMCP tool result is not JSON-serializable");
+  return { content: [], isError: false, rawOutput: true, output: g.JSON.parse(serialized) };
+}
+function createExecutionController() {
+  var C = g.AbortController;
+  if (typeof C !== "function") throw new g.Error("WebMCP tool execution requires AbortController");
+  return new C();
+}
+function callModelContextTool(name, input, invocationId) {
+  var key = typeof name === "string" ? name : String(name === undefined || name === null ? "" : name);
+  var ctx = ensureMainContext();
+  var st = ctx ? contexts.get(ctx) : null;
+  var def = st ? st.tools[key] : undefined;
+  var execute = def ? def.execute : undefined;
+  var returnsDeclarativeOutput = false;
+  if (!execute && st) {
+    refreshDeclarative(ctx, st, false);
+    var declarative = st.entries[key];
+    if (declarative) {
+      execute = makeDeclarativeExec(ctx, st, declarative);
+      returnsDeclarativeOutput = true;
+    }
+  }
+  if (!execute) {
+    return g.Promise.resolve({ content: [], isError: true, error: "no such tool: " + key, notFound: true });
+  }
+  var id = typeof invocationId === "string" ? invocationId : "";
+  var controller;
+  try { controller = createExecutionController(); }
+  catch (err) { return g.Promise.reject(err); }
+  if (id !== "") activeToolExecutions.set(id, { controller: controller, name: key });
+  var args = isObjectLike(input) ? input : {};
+  var pending;
+  try { pending = execute(args, { signal: controller.signal }); }
+  catch (err) { pending = g.Promise.reject(err); }
+  if (mainContext) dispatchToolEvent(mainContext, "toolactivated", key);
+  return g.Promise.resolve(pending).then(function(result) {
+    return returnsDeclarativeOutput ? declarativeResult(result) : normalizeResult(result);
+  }).catch(function(err) {
+    if (isObjectLike(err) && err.__ks_declarativeCancel) {
+      var context = mainContext;
+      if (context) queueTask(function() { dispatchToolEvent(context, "toolcancel", key); });
+      return { content: [], isError: true, error: "tool canceled", canceled: true };
+    }
+    var message = err instanceof g.Error ? err.message : String(err);
+    return { content: [{ type: "text", text: message }], isError: true, error: message, threw: true };
+  }).then(function(out) {
+    var entry = activeToolExecutions.get(id);
+    if (entry && entry.controller === controller) activeToolExecutions.delete(id);
+    return out;
+  });
+}
+function cancelModelContextTool(invocationId) {
+  var id = typeof invocationId === "string" ? invocationId : "";
+  if (id === "") return false;
+  var execution = activeToolExecutions.get(id);
+  if (!execution) return false;
+  activeToolExecutions.delete(id);
+  execution.controller.abort();
+  if (mainContext) dispatchToolEvent(mainContext, "toolcancel", execution.name);
+  return true;
 }
 function startObserver(ctx, st) {
   var MO = g.MutationObserver;
@@ -692,9 +852,13 @@ function startObserver(ctx, st) {
 
 function makeModelContext(doc) {
   var ctx = O.create(ModelContext.prototype);
+  var isMain = false;
+  try { isMain = doc === g.document; } catch (e) { isMain = false; }
   var st = {
     doc: doc,
+    isMain: isMain,
     tools: O.create(null),
+    order: [],
     entries: O.create(null),
     rejected: [],
     pending: [],
@@ -703,6 +867,14 @@ function makeModelContext(doc) {
   };
   contexts.set(ctx, st);
   docContexts.set(doc, ctx);
+  if (isMain) {
+    if (mainContext && mainContext !== ctx) {
+      declarativeWatchActive = false;
+      declarativeWatchRevision = 0;
+      activeToolExecutions.clear();
+    }
+    mainContext = ctx;
+  }
   startObserver(ctx, st);
   return ctx;
 }
@@ -911,12 +1083,17 @@ function registerTool(tool, options) {
     }
   }
   st.tools[def.name] = def;
+  st.order.push(def.name);
+  if (st.isMain) sendDelta({ event: "kitesurf.modelContextToolsAdded", params: { tools: [toCdpTool(def)] } });
   return new g.Promise(function(resolve, reject) {
     if (signal && typeof signal.addEventListener === "function") {
       try {
         signal.addEventListener("abort", function() {
           if (st.tools[def.name] === def) {
             delete st.tools[def.name];
+            var idx = st.order.indexOf(def.name);
+            if (idx >= 0) st.order.splice(idx, 1);
+            if (st.isMain) sendDelta({ event: "kitesurf.modelContextToolsRemoved", params: { names: [def.name] } });
             notifyChanged(ctx);
           }
           reject(extractAbortReason(signal));
@@ -947,10 +1124,11 @@ function getTools(options) {
       }
     }
   }
-  refreshDeclarative(ctx, st, false);
+  refreshDeclarative(ctx, st, st.isMain);
   var out = [];
-  for (var name in st.tools) {
-    var def = st.tools[name];
+  for (var i = 0; i < st.order.length; i++) {
+    var def = st.tools[st.order[i]];
+    if (!def) continue;
     out.push(mintTool({
       id: def.id, context: ctx, declarative: false,
       name: def.name, title: def.title, description: def.description,
@@ -1099,6 +1277,29 @@ if (g.Element && g.Element.prototype && typeof g.Element.prototype.matches === "
     });
   } catch (e) {}
 }
+function webmcpGetToolsReply(watchRevision) {
+  try { return { tools: listModelContextTools(watchRevision) }; }
+  catch (err) { return { tools: [], error: err instanceof g.Error ? err.message : String(err) }; }
+}
+g.__ks_webmcpGetTools = function(watchRevision) {
+  return g.JSON.stringify(webmcpGetToolsReply(watchRevision));
+};
+g.__ks_webmcpStopWatchingTools = function(watchRevision) {
+  stopModelContextToolWatch(watchRevision);
+  return "{}";
+};
+g.__ks_webmcpCancelTool = function(invocationId) {
+  return g.JSON.stringify({ aborted: cancelModelContextTool(invocationId) });
+};
+g.__ks_webmcpCallTool = function(name, argsJson, invocationId) {
+  var args = null;
+  try { args = g.JSON.parse(argsJson); } catch (e) { args = null; }
+  return callModelContextTool(name, args, invocationId).then(function(result) {
+    return g.JSON.stringify(result);
+  }, function(err) {
+    return g.JSON.stringify({ content: [], isError: true, error: err instanceof g.Error ? err.message : String(err), threw: true });
+  });
+};
 })(globalThis);
 "##;
 
@@ -1117,7 +1318,46 @@ fn relink_model_context_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let _ = vm.eval_source(MODEL_CONTEXT_RELINK_JS, host);
 }
 
+fn model_context_node_id(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = args
+        .first()
+        .and_then(|value| WaveWindState::unwrap_node(vm, *value))
+        .map_or(0, |node| node.raw());
+    Ok(Value::from_u32(raw))
+}
+
+fn model_context_emit(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let json = arg_string(vm, host, args, 0)?;
+    with_state_mut(|s| s.model_context_events.push(json));
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) fn install_model_context(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let global = global_object_id(vm);
+    install_method(
+        vm,
+        host,
+        global,
+        "__ks_modelContextNodeId",
+        model_context_node_id,
+    );
+    install_method(
+        vm,
+        host,
+        global,
+        "__ks_modelContextEmit",
+        model_context_emit,
+    );
     let _ = vm.eval_source(MODEL_CONTEXT_JS, host);
     crate::register_late_install(relink_model_context_events);
 }

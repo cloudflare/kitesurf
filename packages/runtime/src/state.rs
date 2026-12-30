@@ -880,6 +880,8 @@ pub struct WaveWindState {
     pub cookie_writes: Vec<String>,
     /// Host binding calls `(name, payload)` recorded for host dispatch.
     pub binding_calls: Vec<(String, String)>,
+    /// WebMCP upstream events awaiting host drain, as JSON strings.
+    pub model_context_events: Vec<String>,
     /// Names installed via `__ks.installBindings`, re-installed on each page load.
     pub binding_names: Vec<String>,
     /// Init scripts evaluated before page `<script>` tags on each load.
@@ -1077,6 +1079,7 @@ impl WaveWindState {
             console_entries: Vec::new(),
             cookie_writes: Vec::new(),
             binding_calls: Vec::new(),
+            model_context_events: Vec::new(),
             binding_names: Vec::new(),
             init_scripts: Vec::new(),
             async_fetch_enabled: false,

@@ -278,6 +278,19 @@ function absorbStorageEvents(session: SessionHost, events: JsonRecord): number {
   return count;
 }
 
+function absorbModelContextEvents(session: SessionHost, events: JsonRecord): number {
+  let count = 0;
+  for (const raw of arrayValue(events.modelContextEvents)) {
+    const item = isRecord(raw) ? raw : null;
+    const event = typeof item?.event === "string" ? item.event : "";
+    if (!event) continue;
+    const params = isRecord(item?.params) ? item.params : {};
+    session.emitUpstream(event, params);
+    count += 1;
+  }
+  return count;
+}
+
 function absorbBindings(
   session: SessionHost,
   events: JsonRecord,
@@ -370,6 +383,7 @@ function absorbHostEventsDetailed(
   count += absorbConsoleEntries(session, events);
   count += absorbCookieWrites(session, events);
   count += absorbStorageEvents(session, events);
+  count += absorbModelContextEvents(session, events);
   const bound = absorbBindings(session, events);
   count += bound.count;
   count += absorbSameDocumentNavigations(session, events);

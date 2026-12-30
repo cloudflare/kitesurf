@@ -801,3 +801,162 @@ fn ks_font_families_returns_empty_array_and_unknown_method_still_errors() {
         .and_then(Json::as_f64);
     assert_eq!(code, Some(-32601.0));
 }
+
+#[test]
+fn webmcp_queries_events_and_cancellation_match_the_page() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = r##"<!doctype html><html><body>
+<form toolname="form_tool" tooldescription="Form tool"><input name="q"></form>
+<script>
+window.__canceled = false;
+document.modelContext.registerTool({
+  name: "echo", description: "Echo",
+  inputSchema: { type: "object" },
+  annotations: { readOnlyHint: true },
+  execute: (args) => ({ content: [{ type: "text", text: "echo:" + args.message }] })
+});
+document.modelContext.registerTool({
+  name: "wait", description: "Wait",
+  execute: (args, opts) => new Promise((resolve) => {
+    opts.signal.addEventListener("abort", () => { window.__canceled = true; resolve("late"); });
+  })
+});
+</script></body></html>"##;
+    let metrics = engine.load_page("https://example.test/", html, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+    let response = call(&mut engine, "__ks.drainHostEvents", "{}");
+    let events = match result_of(&response).get("modelContextEvents") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected events: {other:?}"),
+    };
+    assert_eq!(events.len(), 2, "events: {events:?}");
+    assert_eq!(
+        node_str(&events[0], "event"),
+        "kitesurf.modelContextToolsAdded"
+    );
+    let added = match events[0]
+        .get("params")
+        .and_then(|params| params.get("tools"))
+    {
+        Some(Json::Array(tools)) => tools.first().expect("first added tool").clone(),
+        other => panic!("unexpected added tools: {other:?}"),
+    };
+    assert_eq!(node_str(&added, "name"), "echo");
+    assert_eq!(
+        added
+            .get("annotations")
+            .and_then(|ann| ann.get("readOnly"))
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        added
+            .get("inputSchema")
+            .and_then(|schema| schema.get("type"))
+            .and_then(Json::as_str),
+        Some("object")
+    );
+
+    let response = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"globalThis.__ks_webmcpGetTools(1)","returnByValue":true}"#,
+    );
+    let raw = node_str(result_of(&response).get("result").expect("remote"), "value");
+    let reply = parse_json(raw).expect("tools reply");
+    let tools = match reply.get("tools") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected tools: {other:?}"),
+    };
+    assert_eq!(tools.len(), 3, "tools: {tools:?}");
+    assert_eq!(node_str(&tools[0], "name"), "echo");
+    assert_eq!(node_str(&tools[1], "name"), "wait");
+    assert_eq!(node_str(&tools[2], "name"), "form_tool");
+    assert!(node_num(&tools[2], "backendNodeId") > 0.0);
+    assert_eq!(
+        tools[2]
+            .get("inputSchema")
+            .and_then(|schema| schema.get("type"))
+            .and_then(Json::as_str),
+        Some("object")
+    );
+
+    let call_params = json_obj(vec![
+        (
+            "expression",
+            Json::String(
+                r#"globalThis.__ks_webmcpCallTool("echo", "{\"message\":\"hi\"}", "inv1")"#
+                    .to_owned(),
+            ),
+        ),
+        ("returnByValue", Json::Bool(true)),
+        ("awaitPromise", Json::Bool(true)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "Runtime.evaluate", &call_params);
+    let raw = node_str(result_of(&response).get("result").expect("remote"), "value");
+    let reply = parse_json(raw).expect("call reply");
+    assert_eq!(reply.get("isError"), Some(&Json::Bool(false)));
+    let text = match reply.get("content") {
+        Some(Json::Array(items)) => items
+            .first()
+            .and_then(|item| item.get("text"))
+            .and_then(Json::as_str),
+        other => panic!("unexpected content: {other:?}"),
+    };
+    assert_eq!(text, Some("echo:hi"));
+
+    let missing_params = json_obj(vec![
+        (
+            "expression",
+            Json::String(r#"globalThis.__ks_webmcpCallTool("missing", "{}", "inv3")"#.to_owned()),
+        ),
+        ("returnByValue", Json::Bool(true)),
+        ("awaitPromise", Json::Bool(true)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "Runtime.evaluate", &missing_params);
+    let raw = node_str(result_of(&response).get("result").expect("remote"), "value");
+    let reply = parse_json(raw).expect("missing reply");
+    assert_eq!(reply.get("notFound"), Some(&Json::Bool(true)));
+
+    let start_params = json_obj(vec![
+        (
+            "expression",
+            Json::String(r#"void globalThis.__ks_webmcpCallTool("wait", "{}", "inv2")"#.to_owned()),
+        ),
+        ("returnByValue", Json::Bool(true)),
+        ("awaitPromise", Json::Bool(false)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "Runtime.evaluate", &start_params);
+    assert!(response.get("error").is_none(), "start failed");
+    let cancel = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"globalThis.__ks_webmcpCancelTool(\"inv2\")","returnByValue":true}"#,
+    );
+    let raw = node_str(result_of(&cancel).get("result").expect("remote"), "value");
+    assert_eq!(
+        parse_json(raw).expect("cancel reply"),
+        Json::Object(vec![("aborted", Json::Bool(true))])
+    );
+    assert_eq!(
+        engine.eval_js("window.__canceled").expect("eval canceled"),
+        "true"
+    );
+    let cancel_again = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"globalThis.__ks_webmcpCancelTool(\"inv2\")","returnByValue":true}"#,
+    );
+    let raw = node_str(
+        result_of(&cancel_again).get("result").expect("remote"),
+        "value",
+    );
+    assert_eq!(
+        parse_json(raw).expect("second cancel reply"),
+        Json::Object(vec![("aborted", Json::Bool(false))])
+    );
+}

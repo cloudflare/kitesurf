@@ -6,6 +6,7 @@
 
 import { base64ToBytes, bytesToBase64 } from "./base64.ts";
 import { queryDomDiagnostics } from "./query-dom-diagnostics.ts";
+import { queryDomWebMcp } from "./query-dom-webmcp.ts";
 import {
   CONTEXT_DESTROYED_MESSAGE,
   NAVIGATION_DESTROYED_MESSAGE,
@@ -1332,5 +1333,9 @@ export async function queryDom(
   if (runtime !== NOT_HANDLED) return runtime;
   const diagnostics = queryDomDiagnostics(session, method, a);
   if (diagnostics !== undefined) return diagnostics;
-  return {};
+  const webmcp = await queryDomWebMcp(method, a, (expression, opts) =>
+    evaluate(session, expression, opts),
+  );
+  if (webmcp !== undefined) return webmcp;
+  throw new Error(`queryDom: unhandled method "${method}"`);
 }
