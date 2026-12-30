@@ -185,6 +185,10 @@ impl Document {
     }
 
     pub(super) fn refresh_inserted_inherited_states(&mut self, parent: NodeId, child: NodeId) {
+        let leaf = self.element(child).is_none() && self.last_child(child).is_none();
+        if leaf {
+            return;
+        }
         if let Some(el) = self.element(child) {
             let child_editable = el.flags & EL_CONTENTEDITABLE != 0;
             if self.has_contenteditable_attr() || child_editable {

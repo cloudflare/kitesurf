@@ -88,6 +88,26 @@ impl Document {
         ns: NamespaceId,
         prefix: Option<Prefix>,
     ) -> NodeId {
+        self.create_element_with_state(local_name, ns, prefix, true)
+    }
+
+    /// Allocate a parser-created element without the state refresh that an insert repeats.
+    pub fn create_element_parsed(
+        &mut self,
+        local_name: LocalName,
+        ns: NamespaceId,
+        prefix: Option<Prefix>,
+    ) -> NodeId {
+        self.create_element_with_state(local_name, ns, prefix, false)
+    }
+
+    fn create_element_with_state(
+        &mut self,
+        local_name: LocalName,
+        ns: NamespaceId,
+        prefix: Option<Prefix>,
+        refresh_state: bool,
+    ) -> NodeId {
         if !self.can_alloc_node() {
             return NodeId::OVERFLOW;
         }
@@ -126,8 +146,10 @@ impl Document {
             if let Some(el) = self.element_mut(id) {
                 el.set_state(ElementState::DEFINED | ElementState::READONLY);
             }
-        } else {
+        } else if refresh_state {
             self.refresh_element_state(id);
+        } else {
+            self.rare_doc_mut().parse_state_pending.insert(id);
         }
         id
     }

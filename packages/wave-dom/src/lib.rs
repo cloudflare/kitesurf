@@ -627,6 +627,8 @@ pub(crate) struct RareDocumentData {
     pub disabled_container_attr_count: u32,
     /// Whether any element of [`has_state_from_children`] was ever made. Most pages have none.
     pub has_state_from_children: bool,
+    /// Parsed elements created without a state refresh, waiting for an insert or the parse end.
+    pub parse_state_pending: FxHashSet<NodeId>,
     pub dirty_controls: FxHashSet<NodeId>,
     pub form_validity_dirty: bool,
     pub form_invalid: FxHashSet<NodeId>,
@@ -817,9 +819,9 @@ pub(crate) struct AuthorSheetEntry {
     pub owner: Option<NodeId>,
     pub media: Option<String>,
     pub disabled: bool,
+    pub has_font_face: bool,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
-    pub has_font_face: bool,
     pub rule_texts: Option<KnownRules>,
     pub load: u32,
 }

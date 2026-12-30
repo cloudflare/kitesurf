@@ -1310,3 +1310,142 @@ fn only_html_options_close_into_the_selection() {
     let svg_option = find_element(&svg, "option").expect("svg option");
     assert_eq!(svg.html_tag(svg_option), None, "an SVG option is not HTML");
 }
+
+#[test]
+fn parsed_element_states_match_the_same_page_built_with_dom_calls() {
+    let parsed = parse(
+        "<!doctype html><html><body>\
+             <a id=link href=/next>l</a>\
+             <input id=inp required disabled>\
+             <select id=sel><option id=opt selected>o</option></select>\
+             <textarea id=ta required>t</textarea>\
+             <button id=btn disabled>b</button>\
+             <x-widget id=custom data-x=1>c</x-widget>\
+             </body></html>",
+    );
+    fn add_element(
+        doc: &mut Document,
+        parent: NodeId,
+        tag: &str,
+        id: &str,
+        attrs: &[(&str, &str)],
+    ) -> NodeId {
+        let node = doc.create_element(LocalName::from(tag), NamespaceId::Html, None);
+        doc.set_attr(node, local_name!("id"), NamespaceId::None, None, id);
+        for &(name, value) in attrs {
+            doc.set_attr(node, LocalName::from(name), NamespaceId::None, None, value);
+        }
+        doc.append_child(parent, node);
+        node
+    }
+    let mut built = Document::new();
+    let body = built.create_element(LocalName::from("body"), NamespaceId::Html, None);
+    built.append_child(built.root(), body);
+    let link = add_element(&mut built, body, "a", "link", &[("href", "/next")]);
+    let input = add_element(
+        &mut built,
+        body,
+        "input",
+        "inp",
+        &[("required", ""), ("disabled", "")],
+    );
+    let select = add_element(&mut built, body, "select", "sel", &[]);
+    let option = built.create_element(LocalName::from("option"), NamespaceId::Html, None);
+    built.set_attr(option, local_name!("id"), NamespaceId::None, None, "opt");
+    built.set_attr(option, local_name!("selected"), NamespaceId::None, None, "");
+    built.append_child(select, option);
+    let textarea = add_element(&mut built, body, "textarea", "ta", &[("required", "")]);
+    let text = built.create_text("t");
+    built.append_child(textarea, text);
+    let button = add_element(&mut built, body, "button", "btn", &[("disabled", "")]);
+    let custom = add_element(&mut built, body, "x-widget", "custom", &[("data-x", "1")]);
+    for (tag, id, built_node) in [
+        ("a", "link", link),
+        ("input", "inp", input),
+        ("select", "sel", select),
+        ("option", "opt", option),
+        ("textarea", "ta", textarea),
+        ("button", "btn", button),
+        ("x-widget", "custom", custom),
+    ] {
+        let parsed_node = find_by_id(&parsed, tag, id).expect("parsed element");
+        let parsed_state = parsed.element(parsed_node).expect("parsed data").state();
+        let built_state = built.element(built_node).expect("built data").state();
+        assert_eq!(parsed_state, built_state, "{tag} #{id}");
+    }
+}
+
+#[test]
+fn a_parsed_element_that_is_never_inserted_still_gets_its_state() {
+    use html5ever::interface::Attribute;
+    use stylo_dom::ElementState;
+    let sink = WaveTreeSink::new(Box::new(Document::new()));
+    let name = QualName::new(None, ns!(html), LocalName::from("input"));
+    let attr = Attribute {
+        name: QualName::new(None, ns!(), LocalName::from("disabled")),
+        value: StrTendril::from_slice(""),
+    };
+    let input = sink.create_element(name, vec![attr], ElementFlags::default());
+    let id = input.id;
+    let doc = *TreeSink::finish(sink);
+    let state = doc.element(id).expect("input survives").state();
+    assert!(state.contains(ElementState::DISABLED));
+    assert!(state.contains(ElementState::DEFINED));
+}
+
+#[test]
+fn text_inserts_into_text_controls_title_and_style_still_take_effect() {
+    use crate::FormControlState;
+    use style::color::AbsoluteColor;
+    use stylo_dom::ElementState;
+    let mut doc = parse(
+        "<!doctype html><html><head><title id=title></title><style id=style></style></head>\
+             <body><textarea id=ta required placeholder=p></textarea>\
+             <select id=sel><option id=opt selected>one</option></select>\
+             <p id=p>x</p></body></html>",
+    );
+    fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
+        let node = doc.create_text(text);
+        assert!(doc.append_child(parent, node));
+    }
+    let ta = find_by_id(&doc, "textarea", "ta").expect("textarea");
+    append_text(&mut doc, ta, "hello");
+    assert_eq!(doc.text_content(ta), "hello");
+    let ta_state = doc.element(ta).expect("textarea data").state();
+    assert!(ta_state.contains(ElementState::VALID));
+    assert!(!ta_state.contains(ElementState::PLACEHOLDER_SHOWN));
+    let opt = find_by_id(&doc, "option", "opt").expect("option");
+    append_text(&mut doc, opt, "!");
+    assert_eq!(doc.text_content(opt), "one!");
+    let sel = find_by_id(&doc, "select", "sel").expect("select");
+    match doc.default_form_control_state(sel) {
+        Some(FormControlState::Select { label, .. }) => assert_eq!(label, "one!"),
+        other => panic!("unexpected select state {other:?}"),
+    }
+    let title = find_by_id(&doc, "title", "title").expect("title");
+    append_text(&mut doc, title, "Page");
+    assert_eq!(doc.text_content(title), "Page");
+    let style = find_by_id(&doc, "style", "style").expect("style");
+    append_text(&mut doc, style, "p#p { color: rgb(1, 2, 3) }");
+    doc.resolve_styles();
+    let p = find_by_id(&doc, "p", "p").expect("paragraph");
+    let color = *doc.computed_style(p).expect("style").get_color();
+    assert_eq!(color, AbsoluteColor::srgb_legacy(1, 2, 3, 1.0));
+}
+
+#[test]
+fn a_font_face_in_a_second_style_element_is_still_found() {
+    let mut doc = parse(
+        "<!doctype html><html><head><style id=a>p{color:red}</style>\
+             <style id=b>@font-face{font-family:\"X\";src:url(\"x.woff2\")}</style>\
+             </head><body><p>x</p></body></html>",
+    );
+    assert_eq!(doc.collect_font_face_rules().len(), 1);
+    let a = find_by_id(&doc, "style", "a").expect("first style");
+    let b = find_by_id(&doc, "style", "b").expect("second style");
+    let mut count_a = 0;
+    doc.for_each_owner_font_face(a, |_| count_a += 1);
+    let mut count_b = 0;
+    doc.for_each_owner_font_face(b, |_| count_b += 1);
+    assert_eq!((count_a, count_b), (0, 1));
+}

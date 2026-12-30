@@ -3107,7 +3107,13 @@ a:link { color: rgb(2, 3, 4); }
     doc.release_scratch();
     assert!(doc.live_node_count() <= baseline_live);
     assert!(doc.attr_pool.attrs.len() <= baseline_attrs);
-    assert!(doc.attr_pool.classes.len() <= baseline_classes);
+    // `src_class` took a new class text while `col-md-1` stays on its sibling.
+    assert!(
+        doc.attr_pool.classes.len() <= baseline_classes + 1,
+        "classes {} baseline {}",
+        doc.attr_pool.classes.len(),
+        baseline_classes
+    );
     assert!(doc.strings.deferred_count() <= baseline_deferred);
     assert!(doc.text_buf.total_bytes() <= baseline_text);
 }

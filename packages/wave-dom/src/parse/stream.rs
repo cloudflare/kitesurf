@@ -430,15 +430,16 @@ impl Document {
         owner: NodeId,
         mut f: impl FnMut(&style::font_face::Descriptors),
     ) {
-        let guard = self.shared_lock.read();
+        let mut guard = None;
         for entry in &self.author_stylesheets {
-            if entry.owner != Some(owner) || entry.disabled {
+            if entry.owner != Some(owner) || entry.disabled || !entry.has_font_face {
                 continue;
             }
-            let contents = entry.sheet.contents.read_with(&guard);
-            for rule in contents.rules(&guard) {
+            let guard = guard.get_or_insert_with(|| self.shared_lock.read());
+            let contents = entry.sheet.contents.read_with(guard);
+            for rule in contents.rules(guard) {
                 if let style::stylesheets::CssRule::FontFace(rule) = rule {
-                    let rule = rule.read_with(&guard);
+                    let rule = rule.read_with(guard);
                     f(&rule.descriptors);
                 }
             }

@@ -562,14 +562,21 @@ impl Document {
         old_parent: Option<NodeId>,
         child: NodeId,
     ) {
-        if self.form_validity_referenced() && self.element(child).is_some() {
+        let is_element = self.element(child).is_some();
+        if is_element && self.form_validity_referenced() {
             self.rare_doc_mut().form_validity_dirty = true;
         }
         if !self.has_state_from_children() {
             return;
         }
+        if !is_element
+            && !self.is_html_tag(parent, &local_name!("datalist"))
+            && !old_parent.is_some_and(|old| self.is_html_tag(old, &local_name!("datalist")))
+        {
+            return;
+        }
         let datalist = self.is_html_tag(parent, &local_name!("datalist"))
-            || self.is_html_tag(child, &local_name!("datalist"))
+            || (is_element && self.is_html_tag(child, &local_name!("datalist")))
             || old_parent.is_some_and(|old| self.is_html_tag(old, &local_name!("datalist")));
         if datalist {
             self.rare_doc_mut().has_datalist = true;
@@ -800,7 +807,10 @@ impl Document {
     }
 
     pub(super) fn maybe_sync_inserted_selectedcontent(&mut self, parent: NodeId, child: NodeId) {
-        if !self.has_selectedcontent_elements() || !self.is_selectedcontent_insertion(child) {
+        if self.element(child).is_none()
+            || !self.has_selectedcontent_elements()
+            || !self.is_selectedcontent_insertion(child)
+        {
             return;
         }
         if self.has_selectedcontent_ancestor(parent) {
