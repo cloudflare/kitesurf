@@ -84,8 +84,12 @@ impl SandStyles {
         let mut sheets = SandSheets::new();
         sheets.set_quirks(doc.is_quirks_mode());
         sheets.add_ua_sheet(Arc::from(crate::ua_css::HTML_UA_CSS), &dom);
-        if doc.is_quirks_mode() {
-            sheets.add_ua_sheet(Arc::from(crate::ua_css::QUIRKS_UA_CSS), &dom);
+        if doc.scripting() {
+            let css = format!(
+                "@namespace url(http://www.w3.org/1999/xhtml);\n{}",
+                crate::ua_css::SCRIPTING_UA_CSS
+            );
+            sheets.add_ua_sheet(Arc::from(css), &dom);
         }
         for entry in &doc.author_stylesheets {
             let spec = SheetSpec {
@@ -94,7 +98,7 @@ impl SandStyles {
                 tree: SheetTree::Document,
                 media: entry.media.as_deref(),
                 disabled: entry.disabled,
-                base: entry.base_url.as_ref(),
+                base: Some(entry.base_url.as_ref().unwrap_or_else(|| doc.base_url())),
             };
             sheets.add_sheet(spec, &dom);
         }

@@ -7,7 +7,7 @@
 
 use sand::cascade::DocumentStyles;
 use sand::computed::{Direction, StyleId, StylePool, WritingMode};
-use sand::properties::{property_meta, resolve_logical_property, PropertyId};
+use sand::properties::{property_meta, resolve_logical_property, PropertyId, ShorthandId};
 use sand::selectors::PseudoElement;
 use serde::Serialize;
 use wave_dom::flat_tree;
@@ -19,7 +19,7 @@ use wave_layout::sand_style::computed::{
 
 use crate::wave_doc::WaveDoc;
 
-/// One `getComputedStyle` entry, with the same JSON shape as `style::computed::CdpComputedProp`.
+/// One `getComputedStyle` entry, serialized for CDP.
 #[derive(Serialize)]
 pub(crate) struct CdpComputedProp {
     pub(crate) name: String,
@@ -49,11 +49,11 @@ impl CdpComputedProp {
 
 /// The node's Sand style, `None` outside the flat tree. Sand styles every node, including
 /// `display: none` subtrees, so no on-demand resolution is needed.
-pub fn element_styles(doc: &Document, styles: &DocumentStyles, node: NodeId) -> Option<StyleId> {
+pub fn element_styles(doc: &Document, node: NodeId) -> Option<StyleId> {
     if !connected_to_document(doc, node) {
         return None;
     }
-    Some(styles.style_for(node.index() as usize))
+    doc.style_id(node)
 }
 
 /// Whether the node's flat-tree parent chain reaches the document root.
@@ -94,26 +94,30 @@ pub fn pseudo_element(name: &str) -> Option<PseudoElement> {
 }
 
 /// The pseudo-element's longhands, or an empty list when Sand stores no style for it.
-pub fn computed_pseudo_props(
-    styles: &DocumentStyles,
-    node: NodeId,
-    pseudo: &str,
-) -> Vec<CdpComputedProp> {
+pub fn computed_pseudo_props(doc: &Document, node: NodeId, pseudo: &str) -> Vec<CdpComputedProp> {
     let Some(pseudo) = pseudo_element(pseudo) else {
         return Vec::new();
     };
-    let Some(style) = styles.pseudo_style_for(node.index() as usize, pseudo) else {
+    if element_styles(doc, node).is_none() {
+        return Vec::new();
+    }
+    let Some(probed) = doc.pseudo_id(node, pseudo) else {
         return Vec::new();
     };
+    let styles = doc.styles();
+    let pool = &styles.pool;
     let mut out = Vec::new();
     for_each_longhand(|id| {
-        let Some(value) = resolved_value(&styles.pool, style, id) else {
+        let Some(computed) = plain_computed_value(pool, probed.style, id) else {
+            return;
+        };
+        let Some(value) = resolved_value(pool, probed.style, id) else {
             return;
         };
         out.push(CdpComputedProp::resolved(
             property_meta(id).name(),
             value,
-            None,
+            computed,
             None,
         ));
     });
@@ -127,7 +131,7 @@ pub fn computed_props(
     styles: &DocumentStyles,
     resolved_insets: Option<[Option<f32>; 4]>,
 ) -> Vec<CdpComputedProp> {
-    let Some(style) = element_styles(&doc.dom, styles, node) else {
+    let Some(style) = element_styles(&doc.dom, node) else {
         return Vec::new();
     };
     let cx = longhand_context(doc, node, styles, style);
@@ -153,7 +157,7 @@ fn longhand_context(
     style: StyleId,
 ) -> LonghandContext {
     LonghandContext::new(&doc.dom, node, &styles.pool, style, |id| {
-        Some(styles.style_for(id.index() as usize))
+        doc.dom.style_id(id)
     })
 }
 
@@ -167,8 +171,9 @@ pub fn resolved_longhand(
     prop: PropertyId,
     resolved_insets: Option<[Option<f32>; 4]>,
 ) -> Option<CdpComputedProp> {
+    let computed = plain_computed_value(pool, style, prop)?;
     if let Some((name, value)) = own_value_longhand(&doc.layout, node, pool, style, prop) {
-        return Some(CdpComputedProp::resolved(name, value, None, None));
+        return Some(CdpComputedProp::resolved(name, value, computed, None));
     }
     let mut value = match resolved_value(pool, style, prop) {
         Some(value) => value,
@@ -177,7 +182,7 @@ pub fn resolved_longhand(
             return Some(CdpComputedProp::resolved(
                 property_meta(prop).name(),
                 used,
-                None,
+                computed,
                 None,
             ));
         }
@@ -196,11 +201,12 @@ pub fn resolved_longhand(
     )
     .unwrap_or(value);
     value = anchor_zero_inset_used_value(&doc.layout, node, prop, &value, cx).unwrap_or(value);
-    let unresolved = unresolved_alternative(pool, style, prop, &value);
+    let unresolved = resolved_value_with(pool, style, prop, Some(ShorthandId::TextDecoration))
+        .filter(|alternative| alternative != &value);
     Some(CdpComputedProp::resolved(
         property_meta(prop).name(),
         value,
-        None,
+        computed,
         unresolved,
     ))
 }
@@ -235,7 +241,7 @@ pub fn computed_style_value(
     name: &str,
     resolved_insets: Option<[Option<f32>; 4]>,
 ) -> Option<String> {
-    let style = element_styles(&doc.dom, styles, node)?;
+    let style = element_styles(&doc.dom, node)?;
     if let Some(custom) = name.strip_prefix("--") {
         return computed_custom_property(&styles.pool, style, custom);
     }
@@ -252,7 +258,7 @@ pub fn computed_style_value(
     resolved_value(&styles.pool, style, id)
 }
 
-fn computed_style_overrides(prop: PropertyId) -> bool {
+pub(crate) fn computed_style_overrides(prop: PropertyId) -> bool {
     is_size_longhand(prop)
         || is_box_edge(prop)
         || is_inset_longhand(prop)
@@ -308,5 +314,87 @@ fn is_min_size_longhand(prop: PropertyId) -> bool {
     .contains(&property_meta(prop).name())
 }
 
+/// Whether Typed OM may need the plain computed serialization in addition to CSSOM's
+/// resolved value. Most longhands are byte-for-byte identical.
+fn needs_plain_computed_value(prop: PropertyId) -> bool {
+    matches!(
+        prop,
+        PropertyId::AccentColor
+            | PropertyId::AnimationDuration
+            | PropertyId::BackdropFilter
+            | PropertyId::BackgroundColor
+            | PropertyId::BackgroundImage
+            | PropertyId::BorderBlockEndColor
+            | PropertyId::BorderBlockStartColor
+            | PropertyId::BorderBottomColor
+            | PropertyId::BorderImageSource
+            | PropertyId::BorderInlineEndColor
+            | PropertyId::BorderInlineStartColor
+            | PropertyId::BorderLeftColor
+            | PropertyId::BorderRightColor
+            | PropertyId::BorderTopColor
+            | PropertyId::BoxShadow
+            | PropertyId::CaretColor
+            | PropertyId::ColumnRuleColor
+            | PropertyId::Color
+            | PropertyId::Content
+            | PropertyId::Fill
+            | PropertyId::Filter
+            | PropertyId::ListStyleImage
+            | PropertyId::MaskImage
+            | PropertyId::OutlineColor
+            | PropertyId::ScrollbarColor
+            | PropertyId::ShapeOutside
+            | PropertyId::Stroke
+            | PropertyId::TextDecorationColor
+            | PropertyId::TextEmphasisColor
+            | PropertyId::TextShadow
+            | PropertyId::WebkitTextFillColor
+    ) || computed_style_overrides(prop)
+}
+
+/// Sand twin of `style::computed::plain_computed_value`: the computed serialization when
+/// Typed OM may need it beside CSSOM's resolved value.
+fn plain_computed_value(
+    pool: &StylePool,
+    style: StyleId,
+    prop: PropertyId,
+) -> Option<Option<String>> {
+    if !needs_plain_computed_value(prop) {
+        return Some(None);
+    }
+    Some(Some(resolved_value(pool, style, prop)?))
+}
+
+/// Sand twin of `style::computed::resolved_value_with`: one longhand's CSS text, with a
+/// shorthand context deciding how `text-decoration-color: currentcolor` serializes.
+pub(crate) fn resolved_value_with(
+    pool: &StylePool,
+    style: StyleId,
+    prop: PropertyId,
+    for_property: Option<ShorthandId>,
+) -> Option<String> {
+    let value = resolved_value(pool, style, prop)?;
+    match for_property {
+        Some(ShorthandId::TextDecoration) => {
+            Some(unresolved_alternative(pool, style, prop, &value).unwrap_or(value))
+        }
+        _ => Some(value),
+    }
+}
+
+/// Sand twin of `style_change::write_computed_value`: appends one longhand's CSS text.
+pub(crate) fn write_computed_value(
+    pool: &StylePool,
+    style: StyleId,
+    prop: PropertyId,
+    dest: &mut String,
+) -> bool {
+    let Some(css) = pool.serialize_property(style, property_meta(prop).name()) else {
+        return false;
+    };
+    dest.push_str(&css);
+    true
+}
 #[cfg(test)]
 mod tests;
