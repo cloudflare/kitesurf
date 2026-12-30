@@ -170,9 +170,7 @@ fn element_visibility_visible(doc: &Document, node: NodeId, styles: &DocumentSty
 
 fn text_is_non_empty_for_empty_cells(text: &str, collapse: WhiteSpaceCollapse) -> bool {
     let skip: &[char] = match collapse {
-        WhiteSpaceCollapse::Preserve
-        | WhiteSpaceCollapse::BreakSpaces
-        | WhiteSpaceCollapse::PreserveSpaces => return !text.is_empty(),
+        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => return !text.is_empty(),
         WhiteSpaceCollapse::PreserveBreaks => &[' ', '\t', '\r', '\x0C'],
         WhiteSpaceCollapse::Collapse => &[' ', '\t', '\n', '\r', '\x0C'],
     };

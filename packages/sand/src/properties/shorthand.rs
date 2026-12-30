@@ -3668,7 +3668,6 @@ fn is_collapse_keyword(tok: &str) -> bool {
             "preserve",
             "preserve-breaks",
             "break-spaces",
-            "preserve-spaces",
         ],
     )
 }

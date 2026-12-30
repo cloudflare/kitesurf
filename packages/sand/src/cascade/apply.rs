@@ -2603,10 +2603,6 @@ fn white_space_mode(collapse: WhiteSpaceCollapseValue, wrap: TextWrapModeValue) 
         }
         (WhiteSpaceCollapseValue::PreserveBreaks, TextWrapModeValue::Nowrap) => WhiteSpaceMode::Pre,
         (WhiteSpaceCollapseValue::BreakSpaces, _) => WhiteSpaceMode::BreakSpaces,
-        (WhiteSpaceCollapseValue::PreserveSpaces, TextWrapModeValue::Wrap) => {
-            WhiteSpaceMode::PreWrap
-        }
-        (WhiteSpaceCollapseValue::PreserveSpaces, TextWrapModeValue::Nowrap) => WhiteSpaceMode::Pre,
     }
 }
 

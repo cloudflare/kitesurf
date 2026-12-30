@@ -907,7 +907,7 @@ keyword_enum! {
     OverflowMode default Visible { Visible => "visible", Hidden => "hidden", Clip => "clip", Scroll => "scroll", Auto => "auto" };
     TextAlign default Start { Start => "start", End => "end", Left => "left", Right => "right", Center => "center", Justify => "justify", WebkitCenter => "-webkit-center", WebkitLeft => "-webkit-left", WebkitRight => "-webkit-right" };
     WhiteSpaceMode default Normal { Normal => "normal", Nowrap => "nowrap", Pre => "pre", PreWrap => "pre-wrap", PreLine => "pre-line", BreakSpaces => "break-spaces" };
-    WhiteSpaceCollapse default Collapse { Collapse => "collapse", Preserve => "preserve", PreserveBreaks => "preserve-breaks", BreakSpaces => "break-spaces", PreserveSpaces => "preserve-spaces" };
+    WhiteSpaceCollapse default Collapse { Collapse => "collapse", Preserve => "preserve", PreserveBreaks => "preserve-breaks", BreakSpaces => "break-spaces" };
     TextWrapMode default Wrap { Wrap => "wrap", Nowrap => "nowrap" };
     TextWrapStyle default Auto { Auto => "auto", Stable => "stable", Balance => "balance", Pretty => "pretty" };
     WordBreak default Normal { Normal => "normal", BreakAll => "break-all", KeepAll => "keep-all", BreakWord => "break-word", AutoPhrase => "auto-phrase", Manual => "manual" };
@@ -985,7 +985,6 @@ impl WhiteSpaceCollapse {
             1 => Self::Preserve,
             2 => Self::PreserveBreaks,
             3 => Self::BreakSpaces,
-            4 => Self::PreserveSpaces,
             _ => Self::Collapse,
         }
     }

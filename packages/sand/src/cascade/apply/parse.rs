@@ -112,7 +112,7 @@ enum_parsers!(
     (parse_clear_physical, ClearSide, [None, Left, Right, Both]);
     (parse_box_sizing, BoxSizing, [ContentBox, BorderBox]);
     (parse_direction, Direction, [Ltr, Rtl]);
-    (parse_white_space_collapse, WhiteSpaceCollapse, [Collapse, Preserve, PreserveBreaks, BreakSpaces, PreserveSpaces]);
+    (parse_white_space_collapse, WhiteSpaceCollapse, [Collapse, Preserve, PreserveBreaks, BreakSpaces]);
     (parse_text_wrap_mode, TextWrapMode, [Wrap, Nowrap]);
     (parse_text_wrap, TextWrapStyle, [Auto, Stable, Balance, Pretty]);
     (parse_word_break, WordBreak, [Normal, BreakAll, KeepAll, BreakWord, AutoPhrase, Manual]);
