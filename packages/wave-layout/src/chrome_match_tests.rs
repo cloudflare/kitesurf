@@ -403,6 +403,40 @@ fn a_read_in_closed_details_builds_boxes_for_only_one_details() {
 }
 
 #[test]
+fn a_read_of_a_list_in_closed_details_lays_out_only_that_details() {
+    let body: String = (0..50)
+        .map(|i| {
+            format!(
+                "<details><summary>s{i}</summary>\
+                 <ol><li>a<li id=l{i} style='height:20px'>b</ol></details>"
+            )
+        })
+        .collect::<String>()
+        + "<ol><li>c</ol>";
+    let mut page = Page::new("body{margin:0}", &body);
+    reset_work();
+    let got = page.read_rect("#l25");
+    let (builds, laid_out) = work();
+    assert_eq!(builds, 0);
+    assert!(laid_out < 20, "laid out {laid_out}");
+    assert_eq!(page.rect("#l24"), None);
+    let opened = body.replace("<details><summary>s25<", "<details open><summary>s25<");
+    assert_eq!(got, Page::new("body{margin:0}", &opened).rect("#l25"));
+    assert!(got.is_some());
+}
+
+#[test]
+fn a_counter_that_leaves_closed_details_rebuilds_the_text_after_it() {
+    let css = "body{margin:0} p{counter-increment:c 1000} #after{float:left}\
+        #after::before{content:counter(c)}";
+    let body = "<details><summary>s</summary><p id=in>x</p></details><div id=after></div>";
+    let mut page = Page::new(css, body);
+    reset_work();
+    assert!(page.read_rect("#in").is_some());
+    assert_eq!(work().0, 1);
+}
+
+#[test]
 fn a_text_edit_after_a_details_read_lays_out_no_other_details_content() {
     let body: String = (0..20)
         .map(|i| {

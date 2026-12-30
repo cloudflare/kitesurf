@@ -304,11 +304,10 @@ impl LayoutEngine {
     }
 
     fn built_children_fit(&self, block: BoxId, new: &NewChildren) -> bool {
-        let changed = self.boxes.changed_by_boxes(&new.boxes);
         !new.reads_outside
             && !new.has_loose_items
             && !new.has_loose_numbers
-            && !self.boxes.counters().are_read(changed)
+            && !self.boxes.counters().are_read(new.changed_after)
             && !self.boxes.has_ruby()
             && !self.boxes.has_split_inlines()
             && self.auto_children_fit(block, &new.boxes)
