@@ -537,7 +537,7 @@ function buildWindow(document: DocumentImpl) {
     onLine: true,
     cookieEnabled: false,
     sendBeacon(url: string, _data?: string | object | null) {
-      new URL(url, getCurrentUrl());
+      new URL(url, document.baseURI || getCurrentUrl());
       return true;
     },
   };

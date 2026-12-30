@@ -10,6 +10,7 @@ import {
   liveWindow,
   windowProxy as window,
   getCurrentUrl,
+  getDocumentUrl,
   nodeFor,
   elementFor,
   isElementNode,
@@ -491,7 +492,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       configurable: false,
     });
     Object.defineProperty(this, "baseURI", {
-      get: () => documentBaseURI(getCurrentUrl()),
+      // A cross-document location write advances the page URL before the new document
+      // commits; until then, relative URLs still resolve against the current document.
+      get: () => documentBaseURI(getDocumentUrl()),
       enumerable: true,
       configurable: false,
     });

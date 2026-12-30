@@ -121,13 +121,30 @@ struct KsModuleLoader {
     cache: ModuleCache,
 }
 
+// The document's base URL (`<base href>`, and the committed document while a navigation is
+// pending), falling back to `location.href` in realms without a document.
 #[inline(never)]
 fn page_base_url() -> Option<String> {
     let global = js_sys::global();
+    if let Some(base) = document_base_uri(&global) {
+        return Some(base);
+    }
     let loc = Reflect::get(&global, &JsValue::from_str("location")).ok()?;
     Reflect::get(&loc, &JsValue::from_str("href"))
         .ok()?
         .as_string()
+}
+
+#[inline(never)]
+fn document_base_uri(global: &js_sys::Object) -> Option<String> {
+    let doc = Reflect::get(global, &JsValue::from_str("document")).ok()?;
+    if !doc.is_object() {
+        return None;
+    }
+    Reflect::get(&doc, &JsValue::from_str("baseURI"))
+        .ok()?
+        .as_string()
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(target_arch = "wasm32")]

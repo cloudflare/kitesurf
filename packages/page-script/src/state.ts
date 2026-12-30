@@ -190,3 +190,13 @@ export const state: PageScriptState = {
 
   darkColorScheme: false,
 };
+
+// Returns the document's active base URL (<base href> when present), falling back to the
+// document/page URL in worker realms or before a document exists.
+export function getDocumentBaseUrl(): string {
+  try {
+    const base = state.document?.baseURI;
+    if (typeof base === "string" && base) return base;
+  } catch {}
+  return state.documentUrl || state.pageUrl;
+}

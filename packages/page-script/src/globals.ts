@@ -27,6 +27,7 @@ import { installMessageChannel } from "./message-channel.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
   DEFAULT_VIEWPORT_WIDTH_PX,
+  getDocumentBaseUrl,
   ksEventCtors,
   ksGlobal,
   ksGlobalByKey,
@@ -765,7 +766,10 @@ export function installGlobals(
   }
   if (!ksGlobal.__ks_resolve_import_map) {
     ksGlobal.__ks_resolve_import_map = function (spec: unknown, referrerUrl?: string): string {
-      return resolveImportMap(spec, referrerUrl || ksGlobal.location?.href || "about:blank");
+      return resolveImportMap(
+        spec,
+        referrerUrl || getDocumentBaseUrl() || ksGlobal.location?.href || "about:blank",
+      );
     };
   }
   if (!ksGlobal.__ks_import) {
@@ -787,7 +791,7 @@ export function installGlobals(
       if (isBlob) retainBlobModule(specifier);
       const pending = ks_import(
         specifier,
-        referrerUrl || ksGlobal.location?.href || "about:blank",
+        referrerUrl || getDocumentBaseUrl() || ksGlobal.location?.href || "about:blank",
         type,
       );
       return (

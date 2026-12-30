@@ -29,15 +29,26 @@ export function takeTrustedRequestMeta(init: unknown): TrustedRequestMeta | unde
   return trustedMetaGet(init);
 }
 
+// Every init trustedFetch hands the shim, so the shim can tell engine requests from page fetch().
+const trustedInits = new WeakSet<object>();
+const trustedInitsHas = WeakSet.prototype.has.bind(trustedInits);
+const trustedInitsAdd = WeakSet.prototype.add.bind(trustedInits);
+
+export function isTrustedInit(init: unknown): boolean {
+  if ((typeof init !== "object" || init === null) && typeof init !== "function") return false;
+  return trustedInitsHas(init);
+}
+
 export function trustedFetch(
   input: Parameters<typeof globalThis.fetch>[0],
   init?: Parameters<typeof globalThis.fetch>[1],
   meta?: TrustedRequestMeta,
 ): Promise<Response> {
   const f = trusted ?? globalThis.fetch;
-  if (!meta || trusted === null) return f(input, init);
+  if (trusted === null) return f(input, init);
   // SAFETY: A page-owned Object.prototype getter could capture the trusted metadata key.
   const withMeta = { __proto__: null, ...(init ?? {}) };
-  trustedMetaSet(withMeta, meta);
+  if (meta) trustedMetaSet(withMeta, meta);
+  trustedInitsAdd(withMeta);
   return f(input, withMeta as typeof init);
 }
