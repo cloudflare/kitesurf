@@ -159,6 +159,13 @@ fn unsupported_host_op() -> JsError {
 /// Embedder hooks for native objects, promises, clocks, and modules.
 /// `V` is the VM context type; standalone tests use the default `()`.
 pub trait HostHooks<V = ()> {
+    /// Returns the refusal message when `source` may not be compiled as string code, or
+    /// `None` to allow it. `kind` is `"eval"` for `eval` and `"function"` for the dynamic
+    /// `Function` constructors. The default allows every string.
+    fn dynamic_code_refusal(&mut self, _kind: &str, _source: &str) -> Option<String> {
+        None
+    }
+
     /// Reads a named property from a native host object.
     fn host_get_prop(
         &mut self,

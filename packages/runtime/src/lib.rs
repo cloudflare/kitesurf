@@ -16,6 +16,7 @@ pub mod ffi;
 pub mod idl;
 pub mod observers;
 pub mod resources;
+pub mod script_gate;
 pub mod state;
 pub mod strings;
 pub mod traits;
@@ -294,6 +295,9 @@ pub(crate) fn run_sync_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         match sync_script_info(node) {
             SyncScript::Inline(code) => {
                 mark_script_started(node);
+                if !crate::script_gate::inline_script_allowed(node, &code) {
+                    continue;
+                }
                 with_state_mut(|s| s.current_script = Some(node));
                 let res = vm.eval_source_named(host, &code, Some("<inline>"));
                 with_state_mut(|s| s.current_script = None);
@@ -1203,6 +1207,10 @@ impl WaveWindEngine {
 
         let large = code.len() >= LARGE_SCRIPT_BYTES;
         let external = name != "<inline>";
+        if !external && !crate::script_gate::inline_script_allowed(node, &code) {
+            mark_script_started(node);
+            return false;
+        }
         mark_script_started(node);
         self.state.borrow_mut().current_script = Some(node);
         if large {
@@ -1332,8 +1340,9 @@ impl WaveWindEngine {
             {
                 continue;
             }
-            let source = format!("(function(event){{{body_text}}})");
-            if let Ok(func) = self.realm.vm.eval_source(&source, host) {
+            if let Some(func) =
+                crate::script_gate::compile_event_handler(&mut self.realm.vm, host, &body_text)
+            {
                 self.state
                     .borrow_mut()
                     .events
@@ -1843,6 +1852,7 @@ mod tests {
     use super::*;
 
     mod gc_roots;
+    mod script_gate;
 
     #[test]
     fn tiny_page_runs_script_layout_and_computed_style() {

@@ -13,6 +13,7 @@ import {
   textEncoder,
 } from "./constants.ts";
 import { errorMessage } from "./http.ts";
+import { decideDocumentGate, type DocumentGatePolicy } from "./script-gate.ts";
 import { matchBakedWasmByBytes } from "./wasm-registry.ts";
 import type {
   AllocStats,
@@ -55,6 +56,9 @@ interface HostRequest {
   tagId?: number;
   payload?: unknown[];
   traceStack?: boolean;
+  kind?: string;
+  body?: string;
+  nonce?: string | null;
 }
 
 interface CbResult {
@@ -101,10 +105,29 @@ const constructWasmModule = (bytes: Uint8Array): WebAssembly.Module => {
 };
 const wasmTagCtor = (): WasmTagCtor => getWasmMember("Tag") as WasmTagCtor;
 const wasmLinkErrorCtor = (): ErrorCtor => getWasmMember("LinkError") as ErrorCtor;
-const wasmExceptionCtor = (): WasmExceptionCtor =>
-  getWasmMember("Exception") as WasmExceptionCtor;
+const wasmExceptionCtor = (): WasmExceptionCtor => getWasmMember("Exception") as WasmExceptionCtor;
 
 const readSymbolProp = (target: object, key: symbol): unknown => Reflect.get(target, key);
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+function readDocumentGate(value: unknown): DocumentGatePolicy | null {
+  if (!value || typeof value !== "object") return null;
+  const gate = value as Record<string, unknown>;
+  const policies = gate.policies;
+  if (!policies || typeof policies !== "object") return null;
+  const lists = policies as Record<string, unknown>;
+  if (!isStringArray(lists.enforced) || !isStringArray(lists.reportOnly)) return null;
+  if (typeof gate.documentUrl !== "string" || typeof gate.sandboxScripts !== "boolean") return null;
+  if (typeof gate.scriptExecutionDisabled !== "boolean") return null;
+  return {
+    documentUrl: gate.documentUrl,
+    policies: { enforced: lists.enforced, reportOnly: lists.reportOnly },
+    sandboxScripts: gate.sandboxScripts,
+    scriptExecutionDisabled: gate.scriptExecutionDisabled,
+  };
+}
 
 const isAllZeroWords = (words: Uint32Array): boolean => {
   for (let i = 0; i < words.length; i++) {
@@ -131,7 +154,9 @@ export function createWasm(): WasmRuntime {
   const hostU32 = new Uint32Array(hostF64.buffer);
 
   let lastNumFallback: JsonRecord | null = null;
+  let documentGate: DocumentGatePolicy | null = null;
   const resetWasmHostBridge = (): void => {
+    documentGate = null;
     wasmHandles.clear();
     wasmObjToId = new WeakMap<object, number>();
     wasmNextId = 1;
@@ -248,18 +273,26 @@ export function createWasm(): WasmRuntime {
     if (!d || typeof d !== "object") return undefined;
     const rec = d as EncodedHostVal;
     switch (rec.t) {
-      case "u": return undefined;
-      case "nl": return null;
-      case "b": return !!rec.v;
-      case "n": return rec.v;
+      case "u":
+        return undefined;
+      case "nl":
+        return null;
+      case "b":
+        return !!rec.v;
+      case "n":
+        return rec.v;
       case "nb":
         hostU32[0] = rec.lo! >>> 0;
         hostU32[1] = rec.hi! >>> 0;
         return hostF64[0];
-      case "bi": return BigInt(rec.v as string);
-      case "s": return rec.v;
-      case "h": return hostHandle(rec.id);
-      case "cb": return makeCbWrapper(rec.id!);
+      case "bi":
+        return BigInt(rec.v as string);
+      case "s":
+        return rec.v;
+      case "h":
+        return hostHandle(rec.id);
+      case "cb":
+        return makeCbWrapper(rec.id!);
       case "ref": {
         let s = wasmRefSentinels.get(rec.id!);
         if (!s) {
@@ -268,8 +301,10 @@ export function createWasm(): WasmRuntime {
         }
         return s;
       }
-      case "arr": return (rec.v as unknown[]).map(decodeHostVal);
-      default: return undefined;
+      case "arr":
+        return (rec.v as unknown[]).map(decodeHostVal);
+      default:
+        return undefined;
     }
   };
 
@@ -293,11 +328,17 @@ export function createWasm(): WasmRuntime {
       }
     }
     const errKind =
-      err instanceof WebAssembly.CompileError ? "CompileError" :
-      isLinkError(err) ? "LinkError" :
-      err instanceof WebAssembly.RuntimeError ? "RuntimeError" :
-      err instanceof TypeError ? "TypeError" :
-      err instanceof RangeError ? "RangeError" : "Error";
+      err instanceof WebAssembly.CompileError
+        ? "CompileError"
+        : isLinkError(err)
+          ? "LinkError"
+          : err instanceof WebAssembly.RuntimeError
+            ? "RuntimeError"
+            : err instanceof TypeError
+              ? "TypeError"
+              : err instanceof RangeError
+                ? "RangeError"
+                : "Error";
     return { ok: false, errKind, message: errorMessage(err) };
   };
 
@@ -521,6 +562,18 @@ export function createWasm(): WasmRuntime {
     }
   };
 
+  const runScriptGateOp = (req: HostRequest): JsonRecord | undefined => {
+    if (req.op !== "script_gate") return undefined;
+    const reply = decideDocumentGate(
+      documentGate,
+      typeof req.kind === "string" ? req.kind : "",
+      typeof req.body === "string" ? req.body : "",
+      typeof req.nonce === "string" ? req.nonce : null,
+    );
+    if (reply.allowed) return { ok: true, allowed: true };
+    return { ok: true, allowed: false, message: reply.message ?? "Refused to execute script." };
+  };
+
   const dispatchHostOp = (req: HostRequest, binPtr: number, binLen: number): JsonRecord => {
     const reply =
       runModuleOp(req, binPtr, binLen) ??
@@ -529,7 +582,8 @@ export function createWasm(): WasmRuntime {
       runMemoryOp(req, binPtr, binLen) ??
       runTableOp(req) ??
       runGlobalOp(req) ??
-      runExceptionOp(req);
+      runExceptionOp(req) ??
+      runScriptGateOp(req);
     if (reply !== undefined) return reply;
     return { ok: false, errKind: "TypeError", message: "unknown wasm op: " + String(req.op) };
   };
@@ -570,11 +624,15 @@ export function createWasm(): WasmRuntime {
     const fn = hostHandle<(...args: number[]) => unknown>(fnId);
     try {
       const ret =
-        argc === 0 ? fn() :
-        argc === 1 ? fn(a0) :
-        argc === 2 ? fn(a0, a1) :
-        argc === 3 ? fn(a0, a1, a2) :
-        fn(a0, a1, a2, a3);
+        argc === 0
+          ? fn()
+          : argc === 1
+            ? fn(a0)
+            : argc === 2
+              ? fn(a0, a1)
+              : argc === 3
+                ? fn(a0, a1, a2)
+                : fn(a0, a1, a2, a3);
       if (typeof ret === "number") {
         new Float64Array(mem.buffer, outF64Ptr, 1)[0] = ret;
         return 1;
@@ -647,15 +705,11 @@ export function createWasm(): WasmRuntime {
     }
     return end;
   };
-  const encodeChunkSlice = (
-    scratchPtr: number,
-    piece: string,
-    offset: number,
-  ): number | null => {
+  const encodeChunkSlice = (scratchPtr: number, piece: string, offset: number): number | null => {
     const slice = offset === 0 ? piece : piece.slice(offset);
     const view = new Uint8Array(mem.buffer, scratchPtr, STREAM_PARSE_CHUNK);
     const encoded = textEncoder.encodeInto(slice, view);
-      if (encoded.written > 0 && ex.rt_parse_chunk!(scratchPtr, encoded.written) !== 0) {
+    if (encoded.written > 0 && ex.rt_parse_chunk!(scratchPtr, encoded.written) !== 0) {
       return null;
     }
     return encoded.read;
@@ -687,20 +741,23 @@ export function createWasm(): WasmRuntime {
     runFlag: number,
     paintFlag: number,
   ): number => {
-      if (ex.rt_parse_begin!(urlPtr, urlLen) !== 0) return 0;
+    if (ex.rt_parse_begin!(urlPtr, urlLen) !== 0) return 0;
     const scratchLen = STREAM_PARSE_CHUNK;
-      const scratchPtr = ex.rt_alloc(scratchLen);
+    const scratchPtr = ex.rt_alloc(scratchLen);
     try {
       if (!streamChunks(html, scratchPtr)) return 0;
-        return ex.rt_parse_finish!(runFlag, paintFlag);
+      return ex.rt_parse_finish!(runFlag, paintFlag);
     } finally {
-        ex.rt_dealloc(scratchPtr, scratchLen);
+      ex.rt_dealloc(scratchPtr, scratchLen);
     }
   };
   return {
     resetWasmHostBridge,
+    setDocumentGate(gate: unknown): void {
+      documentGate = readDocumentGate(gate);
+    },
     init(width: number, height: number): boolean {
-        return ex.rt_init(width, height) === 0;
+      return ex.rt_init(width, height) === 0;
     },
     preload(url: string, status: number, contentType: string, body: Uint8Array | string): void {
       const u = textEncoder.encode(url);

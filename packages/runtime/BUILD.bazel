@@ -1,7 +1,7 @@
 load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_run_binary")
 load("@npm//:typescript/package_json.bzl", tsc = "bin")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
-load("//bazel:checks.bzl", "tsc_test", "workspace_configs")
+load("//bazel:checks.bzl", "node_test", "tsc_test", "workspace_configs")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:paths.bzl", "bin_relative", "exec_path")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
@@ -224,7 +224,10 @@ js_binary(
 
 js_run_binary(
     name = "runtime_worker_bundle",
-    srcs = [":worker_srcs"],
+    srcs = [
+        ":worker_srcs",
+        "//packages/script-gate:pkg",
+    ],
     outs = [
         "dist/runtime_worker.glue.js",
         "dist/runtime_worker.glue.d.ts",
@@ -271,7 +274,9 @@ tsc_test(
     data = [
         ":worker_srcs",
         "//:node_modules/@cloudflare/workers-types",
+        "//:node_modules/@types/node",
         "//packages/jsrpc-types:pkg",
+        "//packages/script-gate:pkg",
     ],
     project = "tsconfig.json",
     project_in_data = True,
@@ -287,6 +292,15 @@ js_library(
         "src/idl/types.generated.rs",
     ],
     visibility = ["//scripts:__pkg__"],
+)
+
+node_test(
+    name = "script_gate_test",
+    args = ["ts/script-gate.test.ts"],
+    data = [
+        ":worker_srcs",
+        "//packages/script-gate:pkg",
+    ],
 )
 
 rust_test(

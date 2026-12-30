@@ -12,7 +12,7 @@ mod dom;
 pub(crate) mod frames;
 mod host_bridge;
 pub(crate) mod input;
-mod json;
+pub(crate) mod json;
 pub(crate) mod mutations;
 pub(crate) mod paint;
 pub(crate) mod pdf;

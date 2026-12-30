@@ -153,8 +153,7 @@ fn ensure_inline_handler_from_attr(
     let Some(body) = body else {
         return;
     };
-    let source = format!("(function(event){{{body}}})");
-    if let Ok(func) = vm.eval_source(&source, host) {
+    if let Some(func) = crate::script_gate::compile_event_handler(vm, host, &body) {
         crate::state::with_state_mut(|s| s.events.set_inline_handler(key, atom, func));
     }
 }

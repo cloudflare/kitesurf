@@ -25,7 +25,8 @@ use super::helpers::{
     registry_set, set_hidden, set_prop_named, str_value, to_bool, value_to_string, wrap_node_value,
 };
 use super::event_init::create_event_obj;
-use super::event_overrides::{compile_event_handler, perform_click_on_node};
+use crate::script_gate::{compile_event_handler, JAVASCRIPT_URL};
+use super::event_overrides::perform_click_on_node;
 use super::location_history::dispatch_hashchange;
 use super::dom_exception::throw_dom_exception;
 
@@ -726,7 +727,9 @@ pub(super) fn run_activation_behavior(
             if let Some(href) = node_attr(node, "href") {
                 if let Some(code) = href.strip_prefix("javascript:") {
                     let code = code.to_owned();
-                    let _ = vm.eval_source(&code, host);
+                    if crate::script_gate::allowed(JAVASCRIPT_URL, &code, None) {
+                        let _ = vm.eval_source(&code, host);
+                    }
                 } else if let Some(resolved) = with_state(|s| s.resolve_url(&href)) {
                     let old_url = with_state(|s| s.url.clone());
                     let same_document =

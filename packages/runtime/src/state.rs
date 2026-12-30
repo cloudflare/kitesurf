@@ -1386,6 +1386,11 @@ impl WaveWindHost {
 }
 
 impl HostHooks<Vm> for WaveWindHost {
+    fn dynamic_code_refusal(&mut self, kind: &str, _source: &str) -> Option<String> {
+        // The policy for string code reads no source, so none is copied to the host.
+        crate::script_gate::refusal(kind, "", None)
+    }
+
     fn now_ms(&self) -> f64 {
         let s = self.state.borrow();
         s.date_base_ms + s.timers.now_ms

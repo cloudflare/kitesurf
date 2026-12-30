@@ -474,9 +474,13 @@ pub(super) fn try_eval_literal_str(vm: &mut Vm, text: &str) -> Option<Result<Val
 #[inline(never)]
 fn direct_source(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     source_id: StringId,
 ) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
     if let Some(text) = vm.heap.strings.ascii_text(source_id) {
+        if let Some(message) = host.dynamic_code_refusal("eval", text) {
+            return ControlFlow::Break(Err(JsError::new(ErrorKind::EvalError, message)));
+        }
         if peel_json_literal(text).is_some() {
             let taken = vm.heap.strings.take_parse_text(source_id);
             let result = try_parse_literal(vm, taken.as_str(), true);
@@ -489,6 +493,9 @@ fn direct_source(
     }
     let known_ascii = vm.heap.strings.is_ascii(source_id);
     let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
+    if let Some(message) = host.dynamic_code_refusal("eval", &text) {
+        return ControlFlow::Break(Err(JsError::new(ErrorKind::EvalError, message)));
+    }
     if !decode_surrogates && let Some(result) = try_parse_literal(vm, &text, known_ascii) {
         return ControlFlow::Break(result);
     }
@@ -504,6 +511,9 @@ fn indirect_source(
     source_id: StringId,
 ) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
     if let Some(text) = vm.heap.strings.ascii_text(source_id) {
+        if let Some(message) = host.dynamic_code_refusal("eval", text) {
+            return ControlFlow::Break(Err(JsError::new(ErrorKind::EvalError, message)));
+        }
         if peel_json_literal(text).is_some() {
             let taken = vm.heap.strings.take_parse_text(source_id);
             let result = try_parse_literal(vm, taken.as_str(), true);
@@ -529,6 +539,9 @@ fn indirect_source(
     }
     let known_ascii = vm.heap.strings.is_ascii(source_id);
     let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
+    if let Some(message) = host.dynamic_code_refusal("eval", &text) {
+        return ControlFlow::Break(Err(JsError::new(ErrorKind::EvalError, message)));
+    }
     if !decode_surrogates {
         if let Some(result) = try_parse_literal(vm, &text, known_ascii) {
             return ControlFlow::Break(result);
@@ -920,7 +933,7 @@ pub(super) fn direct_eval(
     let root_base = vm.enter_roots();
     vm.root_temp(Value::from_string(source_id));
     vm.collect_if_due(host, vm.heap.strings.len(source_id) as usize);
-    let found = direct_source(vm, source_id);
+    let found = direct_source(vm, host, source_id);
     vm.exit_roots(root_base);
     let (source, decode_surrogates) = match found {
         ControlFlow::Break(result) => {
