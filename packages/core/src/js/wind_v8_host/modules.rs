@@ -602,9 +602,14 @@ async fn import_entry(
     let entry_url = resolved.clone();
     let entry_type = module_type.clone();
     let id = with_page_realm(|vm, host, shared| {
+        let mut scope = VmRootScope::enter(vm);
         let mut converted = HashMap::with_capacity(map.len());
         for (key, source) in map {
-            converted.insert(key, source.into_module_source(vm, shared));
+            let module_source = source.into_module_source(scope.vm(), shared);
+            if let ModuleSource::Namespace(value) = &module_source {
+                scope.root(*value);
+            }
+            converted.insert(key, module_source);
         }
         let mut loader = CacheLoader {
             sources: &converted,
@@ -613,14 +618,14 @@ async fn import_entry(
             let result = {
                 let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
                 state.runtime.start_import(
-                    vm,
+                    scope.vm(),
                     Some(hooks),
                     &mut loader,
                     &entry_url,
                     entry_type.as_deref(),
                 )
             };
-            result.map_err(|error| wind_error_to_runtime(vm, host, shared, &error, None))
+            result.map_err(|error| wind_error_to_runtime(scope.vm(), host, shared, &error, None))
         })
         .ok_or_else(RuntimeError::busy)?;
         started

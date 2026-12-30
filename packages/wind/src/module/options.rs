@@ -21,12 +21,19 @@ pub(crate) fn import_request(
     specifier: Value,
     options: Value,
 ) -> Res<(String, Option<String>)> {
-    let spec = to_string_value_with_host(vm, host, specifier)?;
-    let id = spec
-        .as_string()
-        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "bad spec"))?;
-    let text = vm.heap.strings.to_rust_string_lossy(id);
-    Ok((text, module_options_type(vm, host, options)?))
+    let base = vm.enter_roots();
+    vm.root_temp(specifier);
+    vm.root_temp(options);
+    let result = (|| -> Res<(String, Option<String>)> {
+        let spec = to_string_value_with_host(vm, host, specifier)?;
+        let id = spec
+            .as_string()
+            .ok_or_else(|| JsError::new(ErrorKind::TypeError, "bad spec"))?;
+        let text = vm.heap.strings.to_rust_string_lossy(id);
+        Ok((text, module_options_type(vm, host, options)?))
+    })();
+    vm.exit_roots(base);
+    result
 }
 
 fn module_options_type(vm: &mut Vm, host: Host<'_>, options: Value) -> Res<Option<String>> {

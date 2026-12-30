@@ -8,20 +8,20 @@
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
-use crate::builtins::promise::Job;
+use crate::builtins::promise::{
+    Job, new_rejected_promise_deferred, new_resolved_promise, report_deferred_rejection,
+};
 use crate::error::{ErrorKind, JsError};
 use crate::host::{BufferViewSpec, HostHandle, HostHooks, RejectionOp};
 use crate::module::graph::{EvaluationError, ModuleGraph, ModuleHost, ModuleId};
 use crate::module::namespace::run_chunk;
 use crate::realm::Intrinsics;
 use crate::value::Value;
-use crate::vm::Vm;
+use crate::vm::{Vm, get_property};
 
-use super::{
-    ModuleKind, ModuleSourceLoader, Modules, Res, err, error_value, internal, promise_from_value,
-    raise, settle_import,
-};
+use super::{ModuleKind, ModuleSourceLoader, Modules, Res, err, internal, raise};
 
 pub(super) struct EvalHooks<'a, 'h> {
     loader: &'a mut dyn ModuleSourceLoader,
@@ -31,6 +31,7 @@ pub(super) struct EvalHooks<'a, 'h> {
     referrer: String,
     graph: &'a ModuleGraph,
     modules: &'a Modules,
+    error_roots: &'a RefCell<Vec<u32>>,
     outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
 }
 
@@ -42,6 +43,7 @@ pub(super) fn eval_hooks<'a, 'h>(
     intrinsics: Intrinsics,
     graph: &'a ModuleGraph,
     modules: &'a Modules,
+    error_roots: &'a RefCell<Vec<u32>>,
     outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
 ) -> EvalHooks<'a, 'h> {
     EvalHooks {
@@ -52,6 +54,7 @@ pub(super) fn eval_hooks<'a, 'h>(
         referrer: String::new(),
         graph,
         modules,
+        error_roots,
         outer,
     }
 }
@@ -72,6 +75,7 @@ impl EvalHooks<'_, '_> {
             referrer: String::new(),
             graph,
             modules,
+            error_roots: self.error_roots,
             outer: self.outer.as_deref_mut(),
         };
         let mut host = EvalHost(vm, hooks, modules, &mut no_pending);
@@ -192,23 +196,26 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
     ) -> Result<crate::value::ObjectId, JsError> {
         // Specifier coercion may run page code that calls module host hooks, which only
         // this host owns; the outer host still creates the promise and coerces options.
+        let base = vm.enter_roots();
+        vm.root_temp(opts);
         let spec = match crate::vm::ops::to_string_value_with_host(vm, self, spec) {
             Ok(value) => value,
             Err(error) => {
-                return settle_import(vm, self, Err(error))
+                let result = settle_import(vm, self, Err(error))
                     .as_object()
                     .ok_or_else(|| internal("dynamic import did not return a promise"));
+                vm.exit_roots(base);
+                return result;
             }
         };
+        vm.root_temp(spec);
         let referrer = referrer
             .map(str::to_owned)
             .or_else(|| (!self.referrer.is_empty()).then(|| self.referrer.clone()));
-        let Some(outer) = self.outer.as_deref_mut() else {
-            return Err(err(ErrorKind::TypeError, "dynamic import is unavailable"));
+        let result = match self.outer.as_deref_mut() {
+            Some(outer) => outer.host_import_dynamic(vm, spec, referrer.as_deref(), opts),
+            None => Err(err(ErrorKind::TypeError, "dynamic import is unavailable")),
         };
-        let base = vm.enter_roots();
-        vm.root_temp(spec);
-        let result = outer.host_import_dynamic(vm, spec, referrer.as_deref(), opts);
         vm.exit_roots(base);
         result
     }
@@ -218,8 +225,92 @@ pub(super) struct EvalHost<'a, 'h>(
     pub(super) &'a mut Vm,
     pub(super) EvalHooks<'a, 'h>,
     pub(super) &'a Modules,
-    pub(super) &'a mut Vec<(ModuleId, Value)>,
+    pub(super) &'a mut Vec<(ModuleId, Value, Option<u32>)>,
 );
+
+pub fn error_value(vm: &mut Vm, error: &JsError) -> Value {
+    let value = crate::vm::caught_value(vm, error);
+    vm.heap.keep_alive_until_job_end(value);
+    value
+}
+
+pub(super) fn promise_from_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    fulfilled: bool,
+) -> Value {
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    let id = if fulfilled {
+        new_resolved_promise(vm, host, value)
+    } else {
+        let id = new_rejected_promise_deferred(vm, value);
+        vm.root_temp(Value::from_object(id));
+        report_deferred_rejection(vm, host, id);
+        id
+    };
+    let result = Value::from_object(id);
+    vm.heap.keep_alive_until_job_end(result);
+    vm.exit_roots(base);
+    result
+}
+
+pub(super) fn settle_import(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    outcome: Res<Value>,
+) -> Value {
+    match outcome {
+        Ok(namespace) => promise_from_value(vm, host, namespace, true),
+        Err(error) => {
+            let reason = error_value(vm, &error);
+            promise_from_value(vm, host, reason, false)
+        }
+    }
+}
+
+pub(super) fn rejection_failure(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    reason: Value,
+) -> EvaluationError {
+    vm.with_root(reason, |vm| {
+        let error = if reason.as_object().is_some() {
+            let name_atom = vm.atoms.intern("name");
+            let message_atom = vm.atoms.intern("message");
+            let name = get_property(vm, host, reason, name_atom)
+                .ok()
+                .and_then(Value::as_string)
+                .map(|id| vm.heap.strings.to_rust_string_lossy(id))
+                .unwrap_or_default();
+            let message = get_property(vm, host, reason, message_atom)
+                .ok()
+                .and_then(Value::as_string)
+                .map(|id| vm.heap.strings.to_rust_string_lossy(id))
+                .unwrap_or_default();
+            let kind = match name.as_str() {
+                "TypeError" => ErrorKind::TypeError,
+                "RangeError" => ErrorKind::RangeError,
+                "ReferenceError" => ErrorKind::ReferenceError,
+                "SyntaxError" => ErrorKind::SyntaxError,
+                "URIError" | "UriError" => ErrorKind::UriError,
+                "EvalError" => ErrorKind::EvalError,
+                "AggregateError" => ErrorKind::AggregateError,
+                _ => ErrorKind::Error,
+            };
+            JsError::new(kind, message)
+        } else if let Some(id) = reason.as_string() {
+            JsError::new(ErrorKind::Error, vm.heap.strings.to_rust_string_lossy(id))
+        } else {
+            JsError::new(ErrorKind::Error, "uncaught exception")
+        };
+        EvaluationError {
+            error,
+            thrown: Some(reason),
+        }
+    })
+}
 
 impl ModuleHost for EvalHost<'_, '_> {
     fn execute(&mut self, graph: &ModuleGraph, module: ModuleId) -> Result<(), EvaluationError> {
@@ -235,12 +326,12 @@ impl ModuleHost for EvalHost<'_, '_> {
                 Err(error) => {
                     let thrown = self.0.take_thrown_value(&error);
                     if let Some(value) = thrown {
-                        self.0.heap.keep_alive_until_job_end(value);
+                        super::push_error_root(self.0, self.1.error_roots, value);
                     }
                     Err(EvaluationError { error, thrown })
                 }
             },
-            ModuleKind::Json | ModuleKind::Text | ModuleKind::Namespace(_) => Ok(()),
+            ModuleKind::Json | ModuleKind::Text | ModuleKind::Namespace(_, _) => Ok(()),
         }
     }
     fn execute_async(&mut self, graph: &ModuleGraph, module: ModuleId) {
@@ -256,7 +347,7 @@ impl ModuleHost for EvalHost<'_, '_> {
                 promise_from_value(self.0, &mut self.1, reason, false)
             }
         };
-        self.0.native_objects.push(promise);
-        self.3.push((module, promise));
+        let root = self.0.add_module_root(promise);
+        self.3.push((module, promise, root));
     }
 }
