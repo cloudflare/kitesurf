@@ -1363,28 +1363,43 @@ fn white_space_between_blocks_makes_no_boxes() {
 }
 
 #[test]
-fn pre_wrap_and_pre_line_keep_the_space_between_blocks() {
-    for style in ["white-space:pre-wrap", "white-space:pre-line"] {
+fn white_space_between_blocks_has_a_box_only_where_it_shows() {
+    let has_text = |style: &str, space: &str| {
         let doc = parse_resolved(&format!(
-            "<div id=\"host\" style=\"{style}\"><p></p> <p></p></div>"
+            "<div id=\"host\" style=\"{style}\"><p></p>{space}<p></p></div>"
         ));
         let tree = build_box_tree(&doc);
         let host = box_for(&tree, &doc, "host");
-        let has_space = tree.children(host).any(|id| {
+        let found = tree.children(host).any(|id| {
             tree.children(id)
-                .any(|child| tree.text(child, &doc) == Some(" "))
+                .any(|child| tree.text(child, &doc) == Some(space))
         });
-        assert!(has_space, "{style}");
-    }
-    let doc =
-        parse_resolved("<div id=\"host\" style=\"white-space:pre-line\"><p></p>\n<p></p></div>");
-    let tree = build_box_tree(&doc);
-    let host = box_for(&tree, &doc, "host");
-    let has_newline = tree.children(host).any(|id| {
-        tree.children(id)
-            .any(|child| tree.text(child, &doc) == Some("\n"))
-    });
-    assert!(has_newline, "pre-line keeps a newline");
+        found
+    };
+    assert!(has_text("white-space:pre-wrap", " "));
+    assert!(has_text("white-space:pre-line", "\n"));
+    assert!(!has_text("white-space:pre-line", " "));
+    assert!(!has_text("white-space:normal", "\n"));
+}
+
+#[test]
+fn white_space_beside_a_float_still_parts_two_words() {
+    let width = |html: &str| {
+        let doc = parse_resolved(&format!(
+            "<!doctype html><style>body{{margin:0;font:20px/30px monospace}}\
+             i{{float:right;width:5px;height:5px}}</style>\
+             <div style='width:400px'><span id=x>{html}</span></div>"
+        ));
+        let mut text = wave_text::TextContext::new();
+        let mut engine = crate::LayoutEngine::new();
+        engine.layout_document(&doc, &mut text);
+        let rect = engine.bounding_client_rect(find_by_id(&doc, "x"));
+        rect.expect("rect").width
+    };
+    let (one_word, two_words) = (width("ab"), width("a b"));
+    assert!(two_words > one_word);
+    assert_eq!(width("a<i></i> <i></i>b"), two_words);
+    assert_eq!(width("a<i></i> b"), two_words);
 }
 
 #[test]

@@ -759,6 +759,8 @@ impl Builder<'_> {
         }
     }
 
+    /// Whether an element ends the line beside it. A float does not: text goes on around it, so
+    /// the space beside one can still part two words.
     fn sibling_is_block(&self, id: NodeId) -> bool {
         if self.doc.element(id).is_none() {
             return false;
@@ -772,7 +774,7 @@ impl Builder<'_> {
                     return false;
                 }
                 let kind = BoxKind::from_display(style.display).unwrap_or(BoxKind::Block);
-                style.float != FloatSide::None || !is_inline_level_box(kind, style.display)
+                style.float == FloatSide::None && !is_inline_level_box(kind, style.display)
             })
             .unwrap_or(false)
     }
