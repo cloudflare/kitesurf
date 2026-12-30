@@ -846,6 +846,9 @@ impl<'a> Compiler<'a> {
         if let Some(reg) = obj {
             self.compile_for_rhs(left, right, reg, span)?;
         }
+        if obj.is_none() && self.is_pure_nullish(right)? {
+            return Ok(());
+        }
         let (scope_exit, resets) = self.enter_for_head_scope(left, span)?;
         let close = scope_exit
             .as_ref()
@@ -902,11 +905,14 @@ impl<'a> Compiler<'a> {
             }
         };
         let iter = self.alloc_hidden_locals(4, span)?;
-        self.emit_ext(ExtOp::ForInStart, iter as u16, obj as u32, span);
         let loop_label = self.new_label();
         let cont_label = self.new_label();
         let done = self.new_label();
         let break_label = self.new_label();
+        let start_pc = self.ctx().code.len();
+        let start_arg = (iter as u16) | ((obj as u16) << 8);
+        self.emit_ext(ExtOp::ForInStart, start_arg, 0, span);
+        self.add_fixup(start_pc, done, FixupKind::ExtRel24);
         let ident_target = self.simple_ident_target(left);
         self.bind_label(loop_label);
         let iter_mark = self.temp_mark();

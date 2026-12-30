@@ -1054,3 +1054,138 @@ return parts.join("|");
 })()"#;
     assert_eq!(eval(final_source), "a,b:a|20:19|0,1:0|own,p:");
 }
+
+#[test]
+fn for_in_nullish_empty_direct_skip_and_mutations() {
+    let source = r#"(() => {
+        const out = [];
+        let inits = 0, lhs = 0, rhs = 0, bodies = 0;
+        const getNull = () => { rhs++; return null; };
+        const getUndef = () => { rhs++; return undefined; };
+        const bumpInit = () => { inits++; return "init"; };
+        const lhsObj = () => { lhs++; return {}; };
+        for (var x = bumpInit() in getNull()) { bodies++; }
+        for (lhsObj().p in getUndef()) { bodies++; }
+        for (const k in undefined) { bodies++; }
+        for (const k in null) { bodies++; }
+        out.push([x, inits, lhs, rhs, bodies].join(","));
+
+        const runKeys = (o) => {
+            const ks = [];
+            for (const k in o) ks.push(k);
+            return ks.join(",");
+        };
+        const nonEnum = {};
+        Object.defineProperty(nonEnum, "h", { value: 1, enumerable: false });
+        const emptyDict = {};
+        for (let i = 0; i < 20; i++) emptyDict["k" + i] = i;
+        for (let i = 0; i < 20; i++) delete emptyDict["k" + i];
+        const emptyProxy = new Proxy({}, { ownKeys: () => [] });
+        let emptyRes = [];
+        for (let r = 0; r < 3; r++) {
+            emptyRes = [
+                runKeys({}), runKeys(Object.create(null)), runKeys([]),
+                runKeys(nonEnum), runKeys(emptyDict), runKeys(42), runKeys(""),
+                runKeys(emptyProxy),
+            ];
+        }
+        out.push(emptyRes.every((s) => s === "") ? "empty_ok" : emptyRes.join(";"));
+
+        const wide = {};
+        for (let i = 0; i < 12; i++) wide["k" + i] = i;
+        let sum = 0;
+        for (let r = 0; r < 4; r++) {
+            for (const k in wide) sum += wide[k];
+        }
+        out.push(String(sum));
+
+        Object.prototype.extra = 7;
+        const withExtra = [
+            runKeys({}), runKeys(Object.create(null)), runKeys(nonEnum),
+            runKeys(wide).split(",").length,
+        ];
+        delete Object.prototype.extra;
+        Object.prototype[0] = "z";
+        const withElem = [runKeys({}), runKeys({ a: 1 })];
+        delete Object.prototype[0];
+        const afterClean = [runKeys({}), runKeys({ a: 1 })];
+        out.push([withExtra.join(":"), withElem.join(":"), afterClean.join(":")].join("/"));
+
+        const mut = { a: 1, b: 2, c: 3, d: 4 };
+        const seen = [];
+        for (const k in mut) {
+            seen.push(k + "=" + mut[k]);
+            if (k === "a") { delete mut.c; mut.e = 5; }
+            if (k === "b") {
+                Object.defineProperty(mut, "d", {
+                    get() { return 40; }, enumerable: true, configurable: true,
+                });
+            }
+        }
+        out.push(seen.join(","));
+
+        const outerSeen = [];
+        outer: for (const src of [{ a: 1, b: 2 }, null, {}, { c: 3 }]) {
+            for (const k in src) {
+                outerSeen.push(k);
+                if (k === "a") continue outer;
+            }
+        }
+        out.push(outerSeen.join(","));
+        return out.join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "init,1,0,2,0|empty_ok|264|extra::extra:13/0:a,0/:a|a=1,b=2,d=40|a,c"
+    );
+}
+
+#[test]
+fn for_in_pure_nullish_elision_preserves_semantics() {
+    for rhs in ["undefined", "null", "void 0", "(undefined)"] {
+        let source = format!("let r = 0; for (const k in {rhs}) r = k; String(r)");
+        assert_eq!(eval(&source), "0", "{rhs}");
+    }
+    assert_eq!(eval("1; for (const k in undefined) {}"), "undefined");
+    assert_eq!(eval("1; for (const k in null) {}"), "undefined");
+    assert_eq!(
+        eval("let ran = 0; for (var x = (ran = 1) in undefined) {} [ran, x].join(',')"),
+        "1,1"
+    );
+    assert_eq!(
+        eval("(function() { for (const k in undefined) { var y = 1; } return typeof y; })()"),
+        "undefined"
+    );
+    assert_eq!(
+        eval("let side = 0; for (const k in void (side = 1)) {} side"),
+        "1"
+    );
+    assert_eq!(
+        eval(
+            "(function(undefined) { let out = ''; \
+             for (const k in undefined) out += k; return out; })({ a: 1, b: 2 })"
+        ),
+        "ab"
+    );
+    assert_eq!(
+        eval(
+            "(function() { let out = ''; with ({ undefined: { a: 1 } }) { \
+             for (const k in undefined) out += k; } return out; })()"
+        ),
+        "a"
+    );
+    assert_eq!(
+        eval(
+            "(function() { eval('var undefined = { a: 1 }'); let out = ''; \
+             for (const k in undefined) out += k; return out; })()"
+        ),
+        "a"
+    );
+    assert_eq!(
+        eval(
+            "(function() { try { for (const undefined in undefined) {} \
+             return 'no'; } catch (e) { return e.name; } })()"
+        ),
+        "ReferenceError"
+    );
+}

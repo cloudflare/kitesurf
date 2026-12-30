@@ -36,7 +36,8 @@ fn ext_jumps(raw: u8) -> bool {
     matches!(
         ExtOp::from_byte(raw),
         Some(
-            ExtOp::ForInNext
+            ExtOp::ForInStart
+                | ExtOp::ForInNext
                 | ExtOp::JmpIfNullish
                 | ExtOp::JmpIfNotNullish
                 | ExtOp::IterOpen

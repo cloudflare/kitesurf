@@ -886,7 +886,7 @@ fn for_in_enumerates_values() {
         .expect("define k")
     );
     let mut for_in_code = Vec::new();
-    for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInStart, 2, 0));
+    for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInStart, 2, 2));
     for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInNext, 0x0201, 0));
     for_in_code.push(encode_abx(Opcode::Return, 1, 0));
     let for_in_id = register(&mut vm, body(6, for_in_code));

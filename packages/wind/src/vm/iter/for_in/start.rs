@@ -196,12 +196,18 @@ pub(super) fn start_dict_regs(
 }
 
 #[inline(never)]
-pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: Value) -> bool {
+pub(super) fn for_in_start_other_fast(
+    vm: &mut Vm,
+    pin: Pin,
+    d: usize,
+    source: Value,
+    done_step: i32,
+) -> i32 {
     let Some(id) = source.as_object() else {
-        return false;
+        return 0;
     };
     let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
-        return false;
+        return 0;
     };
     let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
     let shape = ShapeId(word0 as u32);
@@ -209,15 +215,14 @@ pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: V
     let elements = ElementsId::from_raw(word1 as u32);
     if elements.is_none() && kind == ObjectKind::Ordinary && shape == ShapeId::DICT {
         if !proto.is_none_or(|p| crate::vm::name_lists::is_known_empty_for_in_proto(vm, p)) {
-            return false;
+            return 0;
         }
         let aux = (word1 >> 32) as u32;
         let Some(dict) = vm.heap.dicts.get_raw(aux) else {
-            return false;
+            return 0;
         };
         if dict.is_empty() {
-            write_fast_empty(pin, d);
-            return true;
+            return finish_fast_empty(pin, d, done_step);
         }
         let dict_epoch = dict.layout_epoch();
         let epoch = vm.heap.shapes.global_proto_epoch_u32();
@@ -228,37 +233,41 @@ pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: V
             dict_epoch,
             epoch,
         ) else {
-            return false;
+            return 0;
         };
-        write_fast_cached(vm, pin, d, source, FIRST_DICT_ITEM, list, list_elems);
-        return true;
+        return write_fast_cached(
+            vm,
+            pin,
+            d,
+            source,
+            FIRST_DICT_ITEM,
+            list,
+            list_elems,
+            done_step,
+        );
     }
     let Some(elems_id) = elements else {
-        return false;
+        return 0;
     };
     let elem_fast = (kind == ObjectKind::Ordinary && shape == ShapeId::EMPTY)
         || (kind == ObjectKind::Array && shape == ShapeId::DENSE_ARRAY);
     if !elem_fast
         || !proto.is_none_or(|p| crate::vm::name_lists::is_known_empty_for_in_proto(vm, p))
     {
-        return false;
+        return 0;
     }
     let epoch = vm.heap.shapes.global_proto_epoch_u32();
     let Some(kind_ref) = vm.heap.elements.get(elems_id) else {
-        return false;
+        return 0;
     };
     match kind_ref {
-        ElementsKind::Empty => {
-            write_fast_empty(pin, d);
-            return true;
-        }
+        ElementsKind::Empty => finish_fast_empty(pin, d, done_step),
         ElementsKind::PackedI32(_)
         | ElementsKind::PackedF64(_)
         | ElementsKind::InlineI32 { .. } => {
             let len = kind_ref.len();
             if len == 0 {
-                write_fast_empty(pin, d);
-                return true;
+                return finish_fast_empty(pin, d, done_step);
             }
             if let Some((list, list_elems)) = vm.name_lists.find_obj_for_in(
                 crate::vm::name_lists::OBJ_FOR_IN_DENSE_LEN,
@@ -268,8 +277,9 @@ pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: V
                 epoch,
             ) {
                 write_fast_list(pin, d, source, FIRST_ITEM, list, list_elems);
-                return true;
+                return 2;
             }
+            0
         }
         ElementsKind::InlineValue(v) if !v.is_empty() => {
             if let Some((list, list_elems)) = vm.name_lists.find_obj_for_in(
@@ -280,8 +290,9 @@ pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: V
                 epoch,
             ) {
                 write_fast_list(pin, d, source, FIRST_ITEM, list, list_elems);
-                return true;
+                return 2;
             }
+            0
         }
         ElementsKind::PackedValues(_) | ElementsKind::Sparse(_) => {
             let elems_epoch = vm.heap.elements.layout_epoch();
@@ -292,11 +303,12 @@ pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: V
                 elems_epoch,
                 epoch,
             ) {
-                write_fast_cached(vm, pin, d, source, FIRST_ITEM, list, list_elems);
-                return true;
+                return write_fast_cached(
+                    vm, pin, d, source, FIRST_ITEM, list, list_elems, done_step,
+                );
             }
+            0
         }
-        _ => {}
+        _ => 0,
     }
-    false
 }

@@ -247,6 +247,28 @@ fn for_in_unpack_array_and_skip_done_are_verified() {
     assert!(verify_chunk(&for_in_next(5)).is_ok());
     assert!(verify_chunk(&for_in_next(4)).is_err());
 
+    let bad_for_in_obj = ChunkBody {
+        max_regs: 5,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::ForInStart as u8, 5 << 8),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&bad_for_in_obj).is_err());
+
+    let bad_for_in_jump = ChunkBody {
+        max_regs: 5,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::ForInStart as u8, 1),
+            100,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&bad_for_in_jump).is_err());
+
     let unpack = |max_regs, payload| ChunkBody {
         max_regs,
         code: Box::from([
@@ -462,7 +484,7 @@ fn verify_split_handles_63_64_and_512_word_boundaries_and_damage() {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Filled from the assertion message when the verifier changes on purpose.
-const EXPECTED_VERIFY_HASH: u64 = 0xc40a_8c74_1dfc_8e6e;
+const EXPECTED_VERIFY_HASH: u64 = 0xb8d4_0a7b_1eaa_2136;
 const MAX_REGS: u16 = 4;
 
 // Operand words above the opcode byte: register, index and jump boundaries.

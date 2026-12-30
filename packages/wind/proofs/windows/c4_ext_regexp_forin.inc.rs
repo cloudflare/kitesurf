@@ -129,8 +129,10 @@ fn prove_c4_for_in_start_instructions() {
     kani::assume(super::verify_instructions(&body, &mut jumps, |_| {}).is_ok());
 
     let limit = usize::from(max_regs);
-    let dst = usize::from(decode_bx(hdr) as u8);
-    let src = usize::from(payload as u8);
+    let arg0 = decode_bx(hdr);
+    let dst = usize::from(arg0 as u8);
+    let src = usize::from((arg0 >> 8) as u8);
+    let target = 2 + crate::compiler::bytecode::decode::sign_extend_24(payload);
 
     // ForInStart has no 256-register cap because the VM widens dst to usize before
     // indexing the dst..dst+4 window, so only max_regs bounds it.
@@ -146,4 +148,6 @@ fn prove_c4_for_in_start_instructions() {
     assert!(src < limit, "ForInStart src register out of bounds");
     assert!(dst + 3 < limit, "ForInStart window exceeds max_regs");
     assert!(dst + 4 <= limit, "ForInStart window exceeds max_regs");
+    assert_eq!(jumps.len(), 1, "ForInStart must record its jump target");
+    assert_eq!(jumps[0], (0, target), "ForInStart jump target mismatch");
 }

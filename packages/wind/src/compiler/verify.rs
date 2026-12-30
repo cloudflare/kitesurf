@@ -221,10 +221,12 @@ fn verify_ext(
         | ExtOp::ToAddPrim
         | ExtOp::SetHomeObject => check_reg2(arg0 as u8, b0, max)?,
         ExtOp::ForInStart => {
-            check_reg(b0, max)?;
+            check_reg((arg0 >> 8) as u8, max)?;
             if u16::from(arg0 as u8) + 3 >= max {
                 return Err(invalid("for-in registers out of range"));
             }
+            let delta = sign_extend_24(payload);
+            jumps.push((pc, (pc as i64) + 2 + delta));
         }
         ExtOp::Await => check_reg3(arg0 as u8, b0, b1.saturating_sub(1), max)?,
         ExtOp::Yield | ExtOp::YieldStar => {

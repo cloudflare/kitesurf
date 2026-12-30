@@ -12,7 +12,8 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::ExtOp;
 use crate::compiler::emit::Compiler;
 use crate::error::Span;
-use crate::parser::ast::{ExprId, StmtId, StmtKind};
+use crate::parser::PError as JsError;
+use crate::parser::ast::{ExprId, ExprKind, StmtId, StmtKind};
 
 use super::for_await::IterKind;
 use super::{Ctx, R, is_iteration_stmt};
@@ -157,6 +158,20 @@ impl<'a> Compiler<'a> {
                 self.compile_for_head(kind, left, *right, *body, labels, span, ctx)
             }
             _ => Ok(()),
+        }
+    }
+    pub(super) fn is_pure_nullish(&mut self, expr: ExprId) -> Result<bool, JsError> {
+        let inner = crate::compiler::expr::unwrap_paren(self.arena, expr);
+        match &self.arena.expr(inner).kind {
+            ExprKind::Null => Ok(true),
+            ExprKind::Identifier(atom) => self.is_global_undefined(*atom),
+            _ => Ok(matches!(
+                self.fold_expr(inner),
+                Some(
+                    crate::compiler::const_fold::Folded::Null
+                        | crate::compiler::const_fold::Folded::Undefined
+                )
+            )),
         }
     }
 }

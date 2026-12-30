@@ -828,8 +828,10 @@ fn run_iter(
     let reg = args.reg0();
     match op {
         ExtOp::ForInStart => {
-            let source = read_reg(vm, base, args.b0());
-            iter::for_in_start_register(vm, host, source, base + usize::from(reg), instr_pc)?;
+            let source = read_reg(vm, base, (args.arg0 >> 8) as u8);
+            if iter::for_in_start_register(vm, host, source, base + usize::from(reg), instr_pc)? {
+                *pc = (i64::from(instr_pc) + 2 + super::sign_extend_24(args.payload)) as u32;
+            }
             Ok(ExtOutcome::Continue)
         }
         ExtOp::ForInNext => {

@@ -47,10 +47,10 @@ pub(crate) fn for_in_start_register(
     source: Value,
     dst: usize,
     _instr_pc: u32,
-) -> Result<(), JsError> {
+) -> Result<bool, JsError> {
     if source.is_nullish() {
         write_empty_regs(vm, dst);
-        return Ok(());
+        return Ok(true);
     }
     let base = vm.enter_roots();
     vm.root_temp(source);
@@ -68,7 +68,7 @@ fn write_empty_regs(vm: &mut Vm, dst: usize) {
     }
 }
 
-fn start_for_in(vm: &mut Vm, host: Host<'_>, source: Value, dst: usize) -> Result<(), JsError> {
+fn start_for_in(vm: &mut Vm, host: Host<'_>, source: Value, dst: usize) -> Result<bool, JsError> {
     let (target, first_cursor, list) = match start_named_regs(vm, source)? {
         Some(started) => started,
         None => {
@@ -88,21 +88,21 @@ fn start_for_in(vm: &mut Vm, host: Host<'_>, source: Value, dst: usize) -> Resul
     };
     if target.is_null() {
         write_empty_regs(vm, dst);
-        return Ok(());
+        return Ok(true);
     }
     let Some(list_elems) = list.as_object().and_then(|id| vm.heap.elements_of(id)) else {
         write_empty_regs(vm, dst);
-        return Ok(());
+        return Ok(true);
     };
     if vm.heap.elements.len(list_elems) <= first_cursor as u32 {
         write_empty_regs(vm, dst);
-        return Ok(());
+        return Ok(true);
     }
     vm.regs[dst] = target;
     vm.regs[dst + 1] = Value::from_i32(first_cursor);
     vm.regs[dst + 2] = list;
     vm.regs[dst + 3] = Value::from_i32(list_elems.raw() as i32);
-    Ok(())
+    Ok(false)
 }
 
 /// Lists the keys of any object. Proxies and the embedder answer for their own objects, which can
@@ -460,40 +460,45 @@ fn for_in_next_parts(
 /// frame. Returns the word offset from `ipc` on a hit, or `0` to fall back untouched.
 #[inline(never)]
 pub(crate) fn for_in_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> i32 {
-    let op_byte = (word >> 8) as u8;
-    let arg0 = crate::compiler::bytecode::decode_bx(word);
-    if op_byte == crate::compiler::bytecode::ExtOp::ForInStart as u8 {
-        return if for_in_start_fast(vm, pin, arg0 as u8, payload as u8) {
-            2
-        } else {
-            0
-        };
+    if ((word >> 8) as u8) == crate::compiler::bytecode::ExtOp::ForInStart as u8 {
+        return for_in_start_fast(vm, pin, word, payload);
     }
-    for_in_next_fast(vm, pin, arg0 as u8, (arg0 >> 8) as u8, payload)
+    for_in_next_fast(vm, pin, word, payload)
 }
 
-/// Starts a cached plain-object `for-in` loop without `exec_ext`. Returns `false` on a
-/// cache miss, elements, globals, or exotic objects so `for_in_start_register` takes over.
 #[inline(always)]
-fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
+fn finish_fast_empty(pin: Pin, d: usize, done_step: i32) -> i32 {
+    if !pin.reg(d).is_null() {
+        write_fast_empty(pin, d);
+    }
+    done_step
+}
+
+/// Starts a cached plain-object `for-in` loop without `exec_ext`, jumping directly to
+/// `done` on nullish or empty objects; returns `0` on miss so `for_in_start_register` runs.
+#[inline(never)]
+fn for_in_start_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> i32 {
+    let dst = (word >> 16) as u8;
+    let src = (word >> 24) as u8;
     let source = pin.reg(usize::from(src));
     let d = usize::from(dst);
+    let done_step = 2 + super::super::sign_extend_24(payload) as i32;
     if source.is_nullish() {
-        write_fast_empty(pin, d);
-        return true;
+        return finish_fast_empty(pin, d, done_step);
     }
     let Some(id) = source.as_object() else {
-        return false;
+        return 0;
     };
     let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
-        return false;
+        return 0;
     };
     let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
     let elements = ElementsId::from_raw(word1 as u32);
     let shape = ShapeId(word0 as u32);
-    let proto = ObjectId::from_raw((word0 >> 32) as u32);
+    let proto_raw = (word0 >> 32) as u32;
+    let proto = ObjectId::from_raw(proto_raw);
     if vm.global_object == Some(id) {
-        return false;
+        return 0;
     }
     let plain_kind = matches!(kind, ObjectKind::Ordinary | ObjectKind::NativeFn)
         || (kind == ObjectKind::Closure
@@ -502,36 +507,37 @@ fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
     if elements.is_none() && plain_kind && shape.is_dynamic() {
         let epoch = vm.heap.shapes.global_proto_epoch_u32();
         let Some((list, elems_id, first)) = vm.name_lists.find_for_in(shape, proto, epoch) else {
-            return false;
+            return 0;
         };
-        let mut cur = proto;
-        while let Some(p) = cur {
-            let Some((word0, word1, _)) = vm.heap.array_header_words(p) else {
-                return false;
-            };
-            if (word1 as u32) != 0 {
-                return false;
+        if proto_raw != 0 && !vm.heap.shapes.is_clean_add_proto(proto_raw) {
+            let mut cur = proto;
+            while let Some(p) = cur {
+                let Some((pw0, pw1, _)) = vm.heap.array_header_words(p) else {
+                    return 0;
+                };
+                if (pw1 as u32) != 0 {
+                    return 0;
+                }
+                cur = ObjectId::from_raw((pw0 >> 32) as u32);
             }
-            cur = ObjectId::from_raw((word0 >> 32) as u32);
         }
         if first == 0 {
-            write_fast_empty(pin, d);
-            return true;
+            return finish_fast_empty(pin, d, done_step);
         }
         write_fast_list(pin, d, source, u32::from(first), list, elems_id);
-        return true;
+        return 2;
     }
     if elements.is_none() && plain_kind && shape == ShapeId::EMPTY {
         if crate::vm::name_lists::proto_is_empty_for_in(vm, proto) {
-            write_fast_empty(pin, d);
-            return true;
+            return finish_fast_empty(pin, d, done_step);
         }
-        return false;
+        return 0;
     }
-    start::for_in_start_other_fast(vm, pin, d, source)
+    start::for_in_start_other_fast(vm, pin, d, source, done_step)
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn write_fast_cached(
     vm: &Vm,
     pin: Pin,
@@ -540,11 +546,13 @@ fn write_fast_cached(
     first: u32,
     list: ObjectId,
     list_elems: ElementsId,
-) {
+    done_step: i32,
+) -> i32 {
     if vm.heap.elements.len(list_elems) <= first {
-        write_fast_empty(pin, d);
+        finish_fast_empty(pin, d, done_step)
     } else {
         write_fast_list(pin, d, source, first, list, list_elems);
+        2
     }
 }
 
@@ -571,70 +579,71 @@ fn write_fast_list(
 }
 
 #[inline(always)]
-fn for_in_next_fast(vm: &mut Vm, pin: Pin, val_reg: u8, iter_reg: u8, payload: u32) -> i32 {
-    let slot = usize::from(iter_reg);
+fn for_in_next_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> i32 {
+    let slot = usize::from((word >> 24) as u8);
     let target_val = pin.reg(slot);
     if target_val.is_null() {
         return 2 + super::super::sign_extend_24(payload) as i32;
     }
-    let Some(cursor_i32) = pin.reg(slot + 1).as_i32() else {
+    let cursor_val = pin.reg(slot + 1);
+    let elems_val = pin.reg(slot + 3);
+    if !Value::both_i32(cursor_val, elems_val) {
         return 0;
-    };
+    }
+    let cursor_i32 = cursor_val.as_i32_unchecked();
     if cursor_i32 < 0 {
         return 0;
     }
-    let cursor = cursor_i32 as usize;
     let Some(target_id) = target_val.as_object() else {
         return 0;
     };
-    let Some(elems_raw) = pin.reg(slot + 3).as_i32() else {
-        return 0;
-    };
-    let Some(elements_id) = ElementsId::from_raw(elems_raw as u32) else {
+    let Some(elements_id) = ElementsId::from_raw(elems_val.as_i32_unchecked() as u32) else {
         return 0;
     };
     let Some(ElementsKind::PackedValues(items)) = vm.heap.elements.get(elements_id) else {
         return 0;
     };
-    let Some(listed) = items.first().and_then(|v| v.as_i32()) else {
+    let Some(&head) = items.first() else {
         return 0;
     };
     let shape = vm.heap.shape_of(target_id);
-    if listed != shape.0 as i32 {
-        if listed == NO_SHAPE_I32 {
+    if head != Value::from_i32(shape.0 as i32) {
+        if head == NO_SHAPE {
             return 0;
         }
-        return for_in_next_other(vm, pin, val_reg, iter_reg, payload)
-            .map_or(0, core::num::NonZeroI32::get);
+        return for_in_next_other(vm, pin, word, payload);
     }
+    let cursor = cursor_i32 as usize;
     let next = cursor + 2;
     let Some(&[key, offset]) = items.get(cursor..next) else {
-        if cursor >= items.len() {
-            write_fast_empty(pin, slot);
-            return 2 + super::super::sign_extend_24(payload) as i32;
-        }
         return 0;
     };
-    let Some(key_id) = key.as_string() else {
+    if !key.is_string() {
         return 0;
-    };
+    }
     if next >= items.len() {
         write_fast_empty(pin, slot);
     } else {
         pin.set_reg(slot + 1, Value::from_i32(next as i32));
     }
-    if let Some(off) = offset.as_i32()
-        && off >= 0
-    {
+    let off = offset.to_bits().wrapping_sub(crate::value::TAG_INT32);
+    if off < 0x1_0000 {
+        let key_id = crate::value::StringId(key.to_bits() as u32);
         let gc = vm.heap.gc_count() as u32;
         vm.name_lists.set_hint(shape, key_id, off as u16, gc);
     }
-    pin.set_reg(usize::from(val_reg), key);
+    pin.set_reg(usize::from((word >> 16) as u8), key);
     2
 }
 
+#[cold]
 #[inline(never)]
-fn for_in_next_other(
+fn for_in_next_other(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> i32 {
+    for_in_next_other_inner(vm, pin, (word >> 16) as u8, (word >> 24) as u8, payload)
+        .map_or(0, core::num::NonZeroI32::get)
+}
+
+fn for_in_next_other_inner(
     vm: &mut Vm,
     pin: Pin,
     val_reg: u8,
