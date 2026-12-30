@@ -93,7 +93,10 @@ pub enum ObjectKind {
     /// `String` object that has not stored its characters as properties.
     BoxedString,
     /// Internal 32-byte cell packing `(getter_id, setter_id)` in `payload`.
-    AccessorPair,
+    AccessorPair = 22,
+    /// Embedder node wrapper with opaque payload and aux words.
+    /// Behaves as an ordinary object for JS property semantics.
+    DomNode = 23,
 }
 
 impl ObjectKind {
@@ -101,6 +104,13 @@ impl ObjectKind {
     #[inline(always)]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// Returns `true` for object kinds with ordinary property semantics.
+    /// Keeps node wrappers on the same fast paths as ordinary objects.
+    #[inline(always)]
+    pub const fn is_ordinary_like(self) -> bool {
+        matches!(self, Self::Ordinary | Self::DomNode)
     }
 
     /// Decodes a kind byte, mapping unknown values to `Free`.
@@ -128,6 +138,7 @@ impl ObjectKind {
             20 => Self::Arguments,
             21 => Self::BoxedString,
             22 => Self::AccessorPair,
+            23 => Self::DomNode,
             _ => Self::Free,
         }
     }

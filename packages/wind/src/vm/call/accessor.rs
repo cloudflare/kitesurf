@@ -6,6 +6,7 @@
 //! one field, so starting a nested loop for each would take several times as long as its work.
 
 use crate::compiler::bytecode::{IcKind, InlineCache};
+use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, Value};
 
@@ -14,7 +15,11 @@ use super::super::dispatch_cold::Resume;
 use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 mod prop_enter;
 
-use super::super::ic::{Entered, cached_getter, cached_setter, record_accessor, store_accessor_slot};
+use super::super::ic::{
+    Entered, FastTarget, GETTER_SLOTS, cached_getter, cached_setter, fast_native_index,
+    pic_accessor_slot, record_accessor, record_native_getter, record_native_setter, setter_at,
+    store_accessor_slot,
+};
 pub(crate) use prop_enter::{enter_prop_get_fast, enter_prop_set_fast, reflect_get_packed};
 use super::start::{Place, Target, find_plain, push};
 
@@ -28,6 +33,7 @@ struct Call {
 
 /// Pushes a JS getter frame or calls a stateless built-in getter directly. `Absent` or `Failed`
 /// leaves the read to the general miss path.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enter_getter(
     vm: &mut Vm,
@@ -39,7 +45,7 @@ pub(crate) fn enter_getter(
     chunk: ChunkId,
     ic_index: usize,
 ) -> Entered {
-    let Some(function) = cached_getter(vm, cache, object) else {
+    let Some((function, cacheable)) = cached_getter(vm, cache, object) else {
         return Entered::Absent;
     };
     let call = Call {
@@ -49,9 +55,18 @@ pub(crate) fn enter_getter(
         dest,
         resume_pc: instr_pc + 1,
     };
-    if let Some(target) = enter(vm, call) {
-        cache_entered_accessor(vm, chunk, ic_index, cache, object, target, false);
+    if let Some(target) = enter(vm, &call) {
+        if cacheable {
+            cache_entered_accessor(vm, chunk, ic_index, cache, object, target, false);
+        }
         return Entered::Entered;
+    }
+    if cacheable
+        && (cache.aux() & 0xFF == IcKind::Accessor as u32
+            || cache.aux() == IcKind::Polymorphic as u32)
+        && let Some(result) = enter_native_accessor(vm, host, &call, (cache, chunk, ic_index))
+    {
+        return Entered::Done(result);
     }
     if let Some(result) = super::native::call_getter(vm, host, function, object, instr_pc) {
         return Entered::Done(result);
@@ -80,8 +95,11 @@ pub(crate) fn call_getter(
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enter_setter(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     cache: InlineCache,
     object: Value,
     value: Value,
@@ -89,7 +107,26 @@ pub(crate) fn enter_setter(
     chunk: ChunkId,
     ic_index: usize,
 ) -> Entered {
-    let Some(function) = cached_setter(vm, cache, object) else {
+    if object.as_object() == vm.global_object {
+        return Entered::Absent;
+    }
+    if cache.aux() & 0xFF == IcKind::Accessor as u32
+        && cache.slot_or_pic() < GETTER_SLOTS
+        && let Some(id) = object.as_object()
+        && vm.heap.shape_of(id) == cache.shape
+        && let Some(entered) =
+            fast_setter(vm, host, cache, id, value, instr_pc, cache.slot_or_pic())
+    {
+        return entered;
+    }
+    if cache.aux() == IcKind::Polymorphic as u32
+        && let Some(id) = object.as_object()
+        && let Some(slot) = pic_accessor_slot(vm, cache.slot_or_pic(), vm.heap.shape_of(id))
+        && let Some(entered) = fast_setter(vm, host, cache, id, value, instr_pc, slot)
+    {
+        return entered;
+    }
+    let Some((function, cacheable)) = cached_setter(vm, cache, object) else {
         return Entered::Absent;
     };
     let call = Call {
@@ -99,12 +136,171 @@ pub(crate) fn enter_setter(
         dest: NO_RESULT,
         resume_pc: instr_pc + 1,
     };
-    if let Some(target) = enter(vm, call) {
-        cache_entered_accessor(vm, chunk, ic_index, cache, object, target, true);
-        Entered::Entered
-    } else {
-        Entered::Failed(function)
+    if let Some(target) = enter(vm, &call) {
+        if cacheable {
+            cache_entered_accessor(vm, chunk, ic_index, cache, object, target, true);
+        }
+        return Entered::Entered;
     }
+    if cacheable
+        && (cache.aux() & 0xFF == IcKind::Accessor as u32
+            || cache.aux() == IcKind::Polymorphic as u32)
+        && let Some(result) = enter_native_accessor(vm, host, &call, (cache, chunk, ic_index))
+    {
+        return Entered::Done(result);
+    }
+    Entered::Failed(function)
+}
+
+/// Records a cacheable prototype native accessor and invokes it once on the miss path.
+/// Kept out of line so accessor-miss setup stays compact without duplicating getter/setter code.
+#[inline(never)]
+fn enter_native_accessor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    call: &Call,
+    (cache, ch, ix): (InlineCache, ChunkId, usize),
+) -> Option<OpResult> {
+    let index = fast_native_index(vm, call.function)?;
+    let is_setter = call.argument.is_some();
+    if let Some((id, callee)) = call.this.as_object().zip(call.function.as_object())
+        && let Some(slot) = if is_setter {
+            record_native_setter(vm, id, cache.atom, callee, index)
+        } else {
+            record_native_getter(vm, id, cache.atom, callee, index)
+        }
+    {
+        let shape = vm.heap.shape_of(id);
+        store_accessor_slot(vm, ch, ix, cache, shape, slot, false, is_setter);
+    }
+    let instr_pc = call.resume_pc - 1;
+    Some(match call.argument {
+        Some(value) => call_native_accessor(vm, host, index, call.this, &[value], instr_pc, true),
+        None => call_native_accessor(vm, host, index, call.this, &[], instr_pc, false),
+    })
+}
+
+/// Tries a cached fast setter for `cache` at `slot`, or returns `None` to fall back.
+/// Reads the slot entry before running either a JS setter frame or a native setter.
+fn fast_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    cache: InlineCache,
+    id: crate::value::ObjectId,
+    value: Value,
+    instr_pc: u32,
+    slot: u32,
+) -> Option<Entered> {
+    let header = vm.heap.header(id);
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    if !vm
+        .frames
+        .last()
+        .is_some_and(|caller| depth < caller.call_depth(limit))
+    {
+        return None;
+    }
+    let target = setter_at(vm, header, id, cache.atom, slot)?;
+    match target {
+        FastTarget::Js(target) => {
+            let base = vm.register_top();
+            let place = Place {
+                ret_dst: NO_RESULT,
+                ..Place::new(base, 1)
+            };
+            push(vm, &target, place);
+            vm.regs[base] = Value::from_object(id);
+            vm.regs[base + 1] = value;
+            Some(Entered::Entered)
+        }
+        FastTarget::Native(index) => {
+            let object = Value::from_object(id);
+            Some(Entered::Done(call_native_accessor(
+                vm,
+                host,
+                index,
+                object,
+                &[value],
+                instr_pc,
+                true,
+            )))
+        }
+    }
+}
+
+/// Calls a stateless native accessor with the same safety checks as `vm.call_value`.
+/// Enforces fuel/termination, roots receiver and args, and bounds native recursion.
+pub(crate) fn call_native_accessor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    index: u32,
+    receiver: Value,
+    args: &[Value],
+    instr_pc: u32,
+    is_setter: bool,
+) -> OpResult {
+    if let Err(error) = vm.check_runnable() {
+        return exception::raise_error(vm, instr_pc, error);
+    }
+    let Some(native) = vm.natives.get(index as usize).copied() else {
+        let error = JsError::new(ErrorKind::InternalError, "native function is missing");
+        return exception::raise_error(vm, instr_pc, error);
+    };
+    let base = vm.enter_roots();
+    vm.root_temp(receiver);
+    for &arg in args {
+        vm.root_temp(arg);
+    }
+    let outcome = {
+        let Some(guard) = super::super::stack_guard::NativeCallGuard::enter(vm) else {
+            vm.exit_roots(base);
+            let error = JsError::new(ErrorKind::RangeError, super::ERR_MAX_STACK);
+            return exception::raise_error(vm, instr_pc, error);
+        };
+        let vm = &mut *guard.vm;
+        match native.invoke(vm, host, receiver, args) {
+            Ok(value) => Ok(value),
+            Err(error) => native.call_host(vm, host, receiver, args, error),
+        }
+    };
+    vm.exit_roots(base);
+    match outcome {
+        Ok(_) if is_setter => OpResult::Value(Value::TRUE),
+        Ok(value) => OpResult::Value(value),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+/// Runs a cached native getter from `packed::read_prop_ic` without re-probing the cache.
+/// Pre-call object ids stay dead; `apply_op_result!` reloads `pin` and stores the result.
+#[inline(always)]
+pub(crate) fn call_native_getter_fast(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    index: u32,
+    object: Value,
+    instr_pc: u32,
+) -> OpResult {
+    super::store_pc(vm, instr_pc + 1);
+    vm.safe_point(host);
+    call_native_accessor(vm, host, index, object, &[], instr_pc, false)
+}
+
+/// Runs a cached native setter from `packed::set_prop_ic` without re-probing the cache.
+/// Pre-call object ids stay dead; `apply_void_result!` reloads `pin` and handles errors.
+#[inline(always)]
+pub(crate) fn call_native_setter_fast(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    index: u32,
+    object: Value,
+    value: Value,
+    instr_pc: u32,
+) -> OpResult {
+    super::store_pc(vm, instr_pc + 1);
+    vm.safe_point(host);
+    call_native_accessor(vm, host, index, object, &[value], instr_pc, true)
 }
 
 /// Does the same for the getter or setter of a private member. The caller has found it in the
@@ -124,7 +320,7 @@ pub(crate) fn enter_private(
         dest: dest.map_or(NO_RESULT, u16::from),
         resume_pc: instr_pc + 1,
     };
-    enter(vm, call).is_some()
+    enter(vm, &call).is_some()
 }
 
 /// Starts the function that sets the fields of `object`. It gets registers above all others, so
@@ -186,7 +382,7 @@ fn cache_entered_accessor(
 
 /// `this` is always an object here, so sloppy functions need no conversion. Classes, bound
 /// functions, generators and async functions do more than to run a frame, or throw.
-fn enter(vm: &mut Vm, call: Call) -> Option<Target> {
+fn enter(vm: &mut Vm, call: &Call) -> Option<Target> {
     let callee = call.function.as_object()?;
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return None;

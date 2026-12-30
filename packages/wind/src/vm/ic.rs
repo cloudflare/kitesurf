@@ -36,12 +36,15 @@ pub(super) use accessors::{fast_native_getter_tag, typed_length_fill};
 use accessors::{pic_typed_length, view_elsewhere};
 pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_no_index_push};
 pub(super) use proto_cache::NO_HOLDER;
+#[cfg(test)]
+pub(crate) use proto_cache::getter_at;
 pub(crate) use proto_cache::{
-    Found, GETTER_SLOTS, NATIVE_AB_BYTE_LENGTH, NATIVE_DV_BYTE_LENGTH, NATIVE_MAP_SIZE,
+    FastTarget, Found, GETTER_SLOTS, NATIVE_AB_BYTE_LENGTH, NATIVE_DV_BYTE_LENGTH, NATIVE_MAP_SIZE,
     NATIVE_SET_SIZE, ProtoCache, accessor as proto_accessor, accessor_target_at,
-    accessor_target_ordinary, describe, find, inherited, is_absent_in_shape, lookup,
-    note_getter_miss, place, place_inline, probe_has_on_proto, probe_or_search,
-    probe_ordinary_getter_set, probe_place, record_accessor, watch,
+    accessor_target_ordinary, describe, fast_native_index, find, inherited, is_absent_in_shape,
+    lookup, note_getter_miss, place, place_inline, probe_has_on_proto, probe_or_search,
+    probe_ordinary_getter_set, probe_place, record_accessor, record_native_getter,
+    record_native_setter, setter_at, watch,
 };
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
@@ -241,7 +244,9 @@ pub(crate) fn fast_pic_set(
     if word3 & u64::from(FLAG_EXTENSIBLE) == 0 {
         return false;
     }
-    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
+    let object_kind = ((word3 >> 16) & 0xFF) as u8;
+    if object_kind != ObjectKind::Ordinary as u8
+        && object_kind != ObjectKind::DomNode as u8
         && !allows_fast_transition_raw(vm, word3, atom)
     {
         return false;
@@ -304,7 +309,8 @@ fn fast_transition_set(
     if flags != u64::from(FLAG_EXTENSIBLE) || offset >= ((word3 >> 24) & 0xFF) as u32 {
         return false;
     }
-    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8 {
+    let object_kind = ((word3 >> 16) & 0xFF) as u8;
+    if object_kind != ObjectKind::Ordinary as u8 && object_kind != ObjectKind::DomNode as u8 {
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
         debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
         if !allows_fast_transition_raw(vm, word3, atom) {
@@ -440,8 +446,7 @@ fn set_elsewhere(
 fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defines: bool) -> bool {
     let header = vm.heap.header(id);
     let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
-    let plain =
-        header.kind == ObjectKind::Ordinary || (header.kind == ObjectKind::Array && !defines);
+    let plain = header.kind.is_ordinary_like() || (header.kind == ObjectKind::Array && !defines);
     if header.shape != cache.shape || header.flags & checked != FLAG_EXTENSIBLE || !plain {
         return false;
     }
@@ -463,7 +468,7 @@ fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defi
 /// path on a changed value so the epoch bumps, and the global object must sync its binding.
 fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT || is_global(vm, id) {
+    if !header.kind.is_ordinary_like() || header.shape != ShapeId::DICT || is_global(vm, id) {
         return false;
     }
     if header.elements.is_some() && super::property_cold::atom_index(vm, atom).is_some() {
@@ -504,8 +509,7 @@ fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, valu
 /// An assignment to the global object also has to reach the binding of that name.
 fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.flags & FLAG_IS_PROTO != 0 || is_global(vm, id)
-    {
+    if !header.kind.is_ordinary_like() || header.flags & FLAG_IS_PROTO != 0 || is_global(vm, id) {
         return false;
     }
     match place(vm, header.shape, atom) {

@@ -91,7 +91,7 @@ pub(crate) fn can_collect_plain(vm: &Vm, items: Value) -> bool {
         return items.as_string().is_some();
     };
     let header = vm.heap.header(id);
-    header.kind != crate::heap::ObjectKind::Ordinary
+    !header.kind.is_ordinary_like()
         || header.shape == crate::value::ShapeId::DICT
         || Some(header.shape) == vm.intrinsics.array_iterator_shape
         || header.elements.is_some()

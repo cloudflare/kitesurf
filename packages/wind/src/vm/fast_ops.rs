@@ -224,7 +224,7 @@ pub(super) fn set_lone_element(
     value: Value,
 ) -> Option<bool> {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.flags & FLAG_IS_PROTO != 0 {
+    if !header.kind.is_ordinary_like() || header.flags & FLAG_IS_PROTO != 0 {
         return None;
     }
     let current = vm.heap.elements.get_elem(elements, index);

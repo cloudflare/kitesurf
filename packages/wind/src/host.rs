@@ -341,6 +341,10 @@ pub trait HostHooks<V = ()> {
     /// Runs before each collection, while every host object that is about to be freed still exists.
     fn before_gc(&mut self, _vm: &mut V) {}
 
+    /// Visits embedder-held roots belonging to `vm` before a young or full collection.
+    /// Values must belong to `vm`; the host must not allocate or run JavaScript here.
+    fn visit_roots(&mut self, _vm: &V, _visit: &mut dyn FnMut(Value)) {}
+
     /// Returns the live byte length and detached state of an external ArrayBuffer.
     fn host_buffer_len(&mut self, _vm: &mut V, _h: HostHandle) -> Option<(u32, bool)> {
         None
@@ -392,6 +396,10 @@ pub trait HostHooks<V = ()> {
 
     /// Notifies the host that a native host object was swept by the GC.
     fn on_host_object_swept(&mut self, _h: HostHandle) {}
+
+    /// Called during the sweep of a young or full collection when a `DomNode` is freed.
+    /// The host may only update its own tables, and must not call into the VM.
+    fn on_dom_node_swept(&mut self, _payload: u64) {}
 
     /// Notifies the host that a Wind external buffer or view was swept by the GC.
     fn on_external_object_swept(&mut self, _h: HostHandle) {}

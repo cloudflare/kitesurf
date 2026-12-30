@@ -22,7 +22,7 @@ use crate::compiler::bytecode::{
     ChunkArena, ChunkStorage, ExtOp, HAS_THROUGH_CACHE, IcKind, InlineCache, PicEntry,
 };
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
+use crate::heap::{FLAG_IS_PROTO, ObjHeader};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::SmallMap;
@@ -170,7 +170,7 @@ impl PrivateSite {
         };
         let kind = if slot.offset < u16::from(before.inline_cap) {
             IcKind::TransitionInline
-        } else if after.kind == ObjectKind::Ordinary {
+        } else if after.kind.is_ordinary_like() {
             IcKind::TransitionOverflow
         } else {
             return;

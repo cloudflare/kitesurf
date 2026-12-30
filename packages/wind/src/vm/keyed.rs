@@ -111,7 +111,7 @@ fn parse_index(text: &[u8]) -> Option<u32> {
 }
 
 fn is_plain(header: &ObjHeader) -> bool {
-    header.kind == ObjectKind::Ordinary && header.shape != ShapeId::PROXY
+    header.kind.is_ordinary_like() && header.shape != ShapeId::PROXY
 }
 
 /// Ordinary reads cover every kind without exotic property lookup rules.
@@ -121,6 +121,7 @@ fn is_readable(header: &ObjHeader) -> bool {
         && matches!(
             header.kind,
             ObjectKind::Ordinary
+                | ObjectKind::DomNode
                 | ObjectKind::Array
                 | ObjectKind::Date
                 | ObjectKind::RegExp
@@ -231,7 +232,9 @@ pub(super) fn read_text(vm: &mut Vm, object: ObjectId, key: Value, text: StringI
     let shape = ShapeId(w0 as u32);
     let elements = w1 as u32;
     let w3_lo = w3 as u32;
-    if (((w3_lo & 0x00FF_0000) ^ ((ObjectKind::Ordinary as u32) << 16)) | elements) != 0 {
+    if (((w3_lo & 0x00FF_0000) ^ ((ObjectKind::Ordinary as u32) << 16)) | elements) != 0
+        && (((w3_lo & 0x00FF_0000) ^ ((ObjectKind::DomNode as u32) << 16)) | elements) != 0
+    {
         return read_slow(vm, object, key);
     }
     if shape.0.wrapping_sub(ShapeId::FIRST_DYNAMIC)
@@ -481,7 +484,7 @@ pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> 
             None => write_slow(vm, object, key, value),
         };
     };
-    if kind == ObjectKind::Ordinary as u8 && elements == 0 {
+    if (kind == ObjectKind::Ordinary as u8 || kind == ObjectKind::DomNode as u8) && elements == 0 {
         if shape == ShapeId::DICT {
             return write_dict(vm, object, (g0[1] >> 32) as u32, flags, text, value);
         }
@@ -601,7 +604,7 @@ fn plain_ancestor(vm: &Vm, pid: ObjectId) -> Option<ObjHeader> {
         return None;
     }
     let h = vm.heap.header(pid);
-    let plain = h.kind == ObjectKind::Ordinary && h.elements.is_none() && h.shape != ShapeId::PROXY;
+    let plain = h.kind.is_ordinary_like() && h.elements.is_none() && h.shape != ShapeId::PROXY;
     plain.then_some(h)
 }
 
@@ -776,7 +779,7 @@ pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: V
     if shape == ShapeId::DICT {
         return plain_object::assign(vm, id, atom, value);
     }
-    if kind != ObjectKind::Ordinary as u8 {
+    if kind != ObjectKind::Ordinary as u8 && kind != ObjectKind::DomNode as u8 {
         return false;
     }
     let header = vm.heap.header(id);

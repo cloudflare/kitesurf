@@ -13,7 +13,7 @@ use crate::heap::{
 };
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
 use crate::builtins::{R, alloc_dense_values, charge_dense_growth, grow_dense_values};
@@ -46,15 +46,16 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) -> R<()> {
 /// storage. Returns `false` when growth, frozen/sealed/shared/proto flags, or dict mode apply.
 #[inline(always)]
 pub(in crate::vm) fn shrink_dense_array_fast(vm: &mut Vm, id: ObjectId, new_len: u32) -> bool {
-    let header = vm.heap.header(id);
-    const BLOCKED: u16 = FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS | FLAG_IS_PROTO;
-    if header.kind != ObjectKind::Array
-        || header.shape != ShapeId::DENSE_ARRAY
-        || header.flags & BLOCKED != 0
-    {
+    const BLOCKED: u64 = (FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS | FLAG_IS_PROTO) as u64;
+    const KIND_MASK: u64 = 0xFF << 16;
+    const EXPECTED: u64 = (ObjectKind::Array as u64) << 16;
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
+        return false;
+    };
+    if word0 as u32 != ShapeId::DENSE_ARRAY.0 || (word3 & (KIND_MASK | BLOCKED)) != EXPECTED {
         return false;
     }
-    let Some(elements_id) = header.elements else {
+    let Some(elements_id) = ElementsId::from_raw(word1 as u32) else {
         return new_len == 0;
     };
     let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {

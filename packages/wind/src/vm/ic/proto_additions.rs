@@ -178,7 +178,7 @@ fn check_root_addition(
 fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> bool {
     let header = vm.heap.header(start);
     if header.proto.is_none()
-        && header.kind == ObjectKind::Ordinary
+        && header.kind.is_ordinary_like()
         && !is_global(vm, start)
         && (header.shape == ShapeId::EMPTY || header.shape.is_dynamic())
     {
@@ -197,7 +197,7 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
         if creates_on_first_use(vm, header, atom) {
             return false;
         }
-        if is_length && header.kind != ObjectKind::Ordinary {
+        if is_length && !header.kind.is_ordinary_like() {
             return false;
         }
         if atom == vm.atom_prototype && header.kind == ObjectKind::Closure {

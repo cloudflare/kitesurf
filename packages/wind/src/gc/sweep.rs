@@ -69,6 +69,10 @@ fn dispose_complex<V>(
         heap.external.remove_wrapper();
         host.on_host_object_swept(header.host_handle());
     }
+    if header.kind == ObjectKind::DomNode {
+        heap.external.remove_dom_node();
+        host.on_dom_node_swept(header.payload);
+    }
 }
 
 /// Forgets what the host shares with a dead buffer or view, and returns the handle that the host

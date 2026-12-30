@@ -459,16 +459,15 @@ impl Vm {
                             continue;
                         }
                     }
-                    if let Some(callee) = super::call::enter_prop_get_fast(
+                    let entered = super::call::enter_prop_get_fast(
                         self,
                         c,
                         slot_aux,
                         obj,
                         u16::from(a),
                         pin.index(pc),
-                    )
-                    .into_option()
-                    {
+                    );
+                    if let Some(callee) = entered.into_resume() {
                         pin = callee.pin;
                         pc = callee.pc;
                         continue;
@@ -476,7 +475,14 @@ impl Vm {
                     apply_op_result!(
                         self,
                         pin,
-                        packed::read_prop_ic(self, host, word, obj, pin.index(ipc)),
+                        packed::read_prop_ic(
+                            self,
+                            host,
+                            word,
+                            obj,
+                            pin.index(ipc),
+                            entered.native_bits(),
+                        ),
                         a
                     );
                 }
@@ -492,25 +498,36 @@ impl Vm {
                     if fast_set_prop(self, view, c, slot_aux, target, value, defines) {
                         continue;
                     }
-                    if !defines
-                        && let Some(callee) = super::call::enter_prop_set_fast(
+                    let native_bits = if !defines {
+                        let entered = super::call::enter_prop_set_fast(
                             self,
                             c,
                             slot_aux,
                             target,
                             value,
                             pin.index(pc),
-                        )
-                        .into_option()
-                    {
-                        pin = callee.pin;
-                        pc = callee.pc;
-                        continue;
-                    }
+                        );
+                        if let Some(callee) = entered.into_resume() {
+                            pin = callee.pin;
+                            pc = callee.pc;
+                            continue;
+                        }
+                        entered.native_bits()
+                    } else {
+                        0
+                    };
                     apply_void_result!(
                         self,
                         pin,
-                        packed::set_prop_ic(self, host, word, target, value, pin.index(ipc))
+                        packed::set_prop_ic(
+                            self,
+                            host,
+                            word,
+                            target,
+                            value,
+                            pin.index(ipc),
+                            native_bits,
+                        )
                     );
                 }
                 number::GetElem | number::GetElemRef => {
@@ -750,7 +767,7 @@ impl Vm {
                                 METHOD_GET_DST | u16::from(a),
                                 next,
                             )
-                            .into_option()
+                            .into_resume()
                             {
                                 pin = callee.pin;
                                 pc = callee.pc;

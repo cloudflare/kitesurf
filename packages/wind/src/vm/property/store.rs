@@ -19,7 +19,7 @@ use super::{bump_proto_if_needed, read_own_slot, type_error, write_own_slot};
 /// make another shape, which costs more than an entry in a dictionary and is never freed.
 pub(super) fn leave_shape_of_map(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<(), JsError> {
     let header = vm.heap.header(id);
-    let is_map = header.kind == ObjectKind::Ordinary
+    let is_map = header.kind.is_ordinary_like()
         && header.flags & FLAG_IS_PROTO == 0
         && header.shape.is_dynamic()
         && !vm.heap.shapes.admit_computed(header.shape, atom);
@@ -295,7 +295,9 @@ pub(crate) fn store_in_shape(
     // for a read-only length. The global object also has bindings to keep up to date.
     let suited = match header.kind {
         ObjectKind::Array => atom != Atom::LENGTH,
-        ObjectKind::Ordinary | ObjectKind::Closure | ObjectKind::NativeFn => true,
+        ObjectKind::Ordinary | ObjectKind::DomNode | ObjectKind::Closure | ObjectKind::NativeFn => {
+            true
+        }
         _ => false,
     };
     if !suited

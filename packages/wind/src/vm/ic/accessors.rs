@@ -370,7 +370,8 @@ fn eval_trivial(
             shape,
             offset,
         } => {
-            if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 {
+            let kind = (word3 >> 16) & 0xFF;
+            if kind != ObjectKind::Ordinary as u64 && kind != ObjectKind::DomNode as u64 {
                 return Value::EMPTY;
             }
             let id_shape = ShapeId(word0 as u32);
@@ -465,7 +466,8 @@ fn eval_proto(
         };
         let mut found = None;
         if word0 as u32 == ShapeId::DICT.0 {
-            if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 {
+            let kind = (word3 >> 16) & 0xFF;
+            if kind != ObjectKind::Ordinary as u64 && kind != ObjectKind::DomNode as u64 {
                 return Value::EMPTY;
             }
             let set = proto_cache::getter_set(id.raw(), atom);
@@ -803,7 +805,7 @@ fn pic_promises_accessor(vm: &Vm, cache: InlineCache, shape: ShapeId) -> bool {
 
 /// Returns the accessor that `cache` promises for objects like this one. The chunk of the
 /// running frame has to own the cache, because that is where its table is.
-fn cached_accessor(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Accessor> {
+fn cached_accessor(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<(Accessor, bool)> {
     debug_assert!(may_have_accessor(cache.aux()));
     let kind = cache.aux() & 0xFF;
     let id = object.as_object()?;
@@ -821,20 +823,28 @@ fn cached_accessor(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Acc
     // `caller` and `arguments` of all functions share one function that throws, as getter and as
     // setter. The general path knows the functions for which it has to answer instead.
     proto_cache::accessor(vm, id, cache.atom, kind == IcKind::Megamorphic as u32)
-        .filter(|found| found.getter.to_bits() != found.setter.to_bits())
+        .filter(|(found, _)| found.getter.to_bits() != found.setter.to_bits())
 }
 
-pub(crate) fn cached_getter(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Value> {
-    cached_accessor(vm, cache, object).map(|accessor| accessor.getter)
+pub(crate) fn cached_getter(
+    vm: &mut Vm,
+    cache: InlineCache,
+    object: Value,
+) -> Option<(Value, bool)> {
+    cached_accessor(vm, cache, object).map(|(accessor, cacheable)| (accessor.getter, cacheable))
 }
 
 /// An assignment to the global object can also change a binding outside of it. The general path
 /// takes care of that, so it keeps all assignments to that object.
-pub(crate) fn cached_setter(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Value> {
+pub(crate) fn cached_setter(
+    vm: &mut Vm,
+    cache: InlineCache,
+    object: Value,
+) -> Option<(Value, bool)> {
     if is_global(vm, object.as_object()?) {
         return None;
     }
-    cached_accessor(vm, cache, object).map(|accessor| accessor.setter)
+    cached_accessor(vm, cache, object).map(|(accessor, cacheable)| (accessor.setter, cacheable))
 }
 
 /// Every typed array has its length in its view when its lookup reaches the original getter.
